@@ -60,7 +60,7 @@ use tokio::runtime::{Builder, Runtime};
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
     CdcEventPayload, MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState,
-    MultiBatchStage, NOT_APPLICABLE, SinkKind, record as record_cdc_trace,
+    MultiBatchErrorClass, MultiBatchStage, NOT_APPLICABLE, SinkKind, record as record_cdc_trace,
 };
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
@@ -327,6 +327,7 @@ impl MultiBatchTraceMeta {
         record_cdc_trace(CdcEventPayload::MultiBatch {
             task_sequence: NOT_APPLICABLE,
             stage: MultiBatchStage::EnqueueAttempt,
+            error_class: MultiBatchErrorClass::NotApplicable,
             region_id: NOT_APPLICABLE,
             batch_cdc_id: self.batch_cdc_id,
             current_cdc_id: NOT_APPLICABLE,
@@ -342,6 +343,7 @@ impl MultiBatchTraceMeta {
         record_cdc_trace(CdcEventPayload::MultiBatch {
             task_sequence,
             stage,
+            error_class: MultiBatchErrorClass::NotApplicable,
             region_id: NOT_APPLICABLE,
             batch_cdc_id: self.batch_cdc_id,
             current_cdc_id: NOT_APPLICABLE,
@@ -356,11 +358,13 @@ impl MultiBatchTraceMeta {
         self,
         task_sequence: u64,
         stage: MultiBatchStage,
+        error_class: MultiBatchErrorClass,
         current_cdc_id: u64,
     ) {
         record_cdc_trace(CdcEventPayload::MultiBatch {
             task_sequence,
             stage,
+            error_class,
             region_id: self.region_id,
             batch_cdc_id: self.batch_cdc_id,
             current_cdc_id,
@@ -459,6 +463,39 @@ pub(crate) fn trace_observe_id(observe_id: ObserveId) -> u64 {
     let mut hasher = DefaultHasher::new();
     observe_id.hash(&mut hasher);
     hasher.finish()
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DelegateErrorOrigin {
+    Request,
+    SinkData,
+    SinkCdcExtra,
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+pub(crate) fn classify_delegate_error(
+    error: &Error,
+    origin: DelegateErrorOrigin,
+) -> MultiBatchErrorClass {
+    let is_request_error = match error {
+        Error::Request(_) => true,
+        Error::Other(_)
+        | Error::Rocks(_)
+        | Error::Io(_)
+        | Error::Kv(_)
+        | Error::Txn(_)
+        | Error::Mvcc(_)
+        | Error::EngineTraits(_)
+        | Error::Sink(_)
+        | Error::MemoryQuotaExceeded(_) => false,
+    };
+    match origin {
+        DelegateErrorOrigin::Request if is_request_error => MultiBatchErrorClass::RequestError,
+        DelegateErrorOrigin::Request => MultiBatchErrorClass::Other,
+        DelegateErrorOrigin::SinkData => MultiBatchErrorClass::SinkData,
+        DelegateErrorOrigin::SinkCdcExtra => MultiBatchErrorClass::SinkCdcExtra,
+    }
 }
 
 pub enum Task {
@@ -1388,6 +1425,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     trace_meta.record_batch(
                         trace_task_sequence,
                         MultiBatchStage::SkippedDelegateFailed,
+                        MultiBatchErrorClass::NotApplicable,
                         current_cdc_id,
                     );
                     continue;
@@ -1397,14 +1435,19 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     trace_meta.record_batch(
                         trace_task_sequence,
                         MultiBatchStage::DiscardedStaleCdcId,
+                        MultiBatchErrorClass::NotApplicable,
                         current_cdc_id,
                     );
                     continue;
                 }
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                let mut error_class = MultiBatchErrorClass::NotApplicable;
                 if let Err(e) = delegate.on_batch(
                     batch,
                     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
                     trace_task_sequence,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    &mut error_class,
                     &old_value_cb,
                     txn_file_loader.as_ref(),
                     &mut self.old_value_cache,
@@ -1414,6 +1457,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     trace_meta.record_batch(
                         trace_task_sequence,
                         MultiBatchStage::DelegateError,
+                        error_class,
                         current_cdc_id,
                     );
                     delegate.mark_failed();
@@ -1428,6 +1472,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                     trace_meta.record_batch(
                         trace_task_sequence,
                         MultiBatchStage::Applied,
+                        MultiBatchErrorClass::NotApplicable,
                         current_cdc_id,
                     );
                 }
@@ -1436,6 +1481,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                 trace_meta.record_batch(
                     trace_task_sequence,
                     MultiBatchStage::DroppedNoDelegate,
+                    MultiBatchErrorClass::NotApplicable,
                     NOT_APPLICABLE,
                 );
             }
@@ -4370,15 +4416,16 @@ pub mod tests {
     }
 
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
-    fn cdc_trace_stages(task_sequence: u64) -> Vec<MultiBatchStage> {
+    fn cdc_trace_stages(task_sequence: u64) -> Vec<(MultiBatchStage, MultiBatchErrorClass)> {
         drain_sorted()
             .into_iter()
             .filter_map(|event| match event.payload {
                 CdcEventPayload::MultiBatch {
                     task_sequence: event_task_sequence,
                     stage,
+                    error_class,
                     ..
-                } if event_task_sequence == task_sequence => Some(stage),
+                } if event_task_sequence == task_sequence => Some((stage, error_class)),
                 _ => None,
             })
             .collect()
@@ -4602,8 +4649,14 @@ pub mod tests {
         assert_eq!(
             cdc_trace_stages(100),
             [
-                MultiBatchStage::Dequeued,
-                MultiBatchStage::DroppedNoDelegate
+                (
+                    MultiBatchStage::Dequeued,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
+                (
+                    MultiBatchStage::DroppedNoDelegate,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
             ]
         );
         set_cdc_trace_recorder(0);
@@ -4632,8 +4685,14 @@ pub mod tests {
         assert_eq!(
             cdc_trace_stages(101),
             [
-                MultiBatchStage::Dequeued,
-                MultiBatchStage::SkippedDelegateFailed,
+                (
+                    MultiBatchStage::Dequeued,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
+                (
+                    MultiBatchStage::SkippedDelegateFailed,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
             ]
         );
         set_cdc_trace_recorder(0);
@@ -4661,8 +4720,14 @@ pub mod tests {
         assert_eq!(
             cdc_trace_stages(102),
             [
-                MultiBatchStage::Dequeued,
-                MultiBatchStage::DiscardedStaleCdcId,
+                (
+                    MultiBatchStage::Dequeued,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
+                (
+                    MultiBatchStage::DiscardedStaleCdcId,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
             ]
         );
         set_cdc_trace_recorder(0);
@@ -4695,9 +4760,51 @@ pub mod tests {
         });
         assert_eq!(
             cdc_trace_stages(103),
-            [MultiBatchStage::Dequeued, MultiBatchStage::DelegateError]
+            [
+                (
+                    MultiBatchStage::Dequeued,
+                    MultiBatchErrorClass::NotApplicable,
+                ),
+                (
+                    MultiBatchStage::DelegateError,
+                    MultiBatchErrorClass::RequestError,
+                ),
+            ]
         );
         set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_delegate_error_classes() {
+        assert_eq!(
+            classify_delegate_error(
+                &Error::request(ErrorHeader::default()),
+                DelegateErrorOrigin::Request,
+            ),
+            MultiBatchErrorClass::RequestError,
+        );
+        assert_eq!(
+            classify_delegate_error(
+                &Error::Rocks("old-value read failed".to_owned()),
+                DelegateErrorOrigin::SinkData,
+            ),
+            MultiBatchErrorClass::SinkData,
+        );
+        assert_eq!(
+            classify_delegate_error(
+                &Error::Rocks("txn-file load failed".to_owned()),
+                DelegateErrorOrigin::SinkCdcExtra,
+            ),
+            MultiBatchErrorClass::SinkCdcExtra,
+        );
+        assert_eq!(
+            classify_delegate_error(
+                &Error::Sink(SendError::Disconnected),
+                DelegateErrorOrigin::Request,
+            ),
+            MultiBatchErrorClass::Other,
+        );
     }
 
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc", feature = "failpoints"))]

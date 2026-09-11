@@ -967,7 +967,8 @@ mod tests {
     #[test]
     fn test_panic_hook_dumps_cdc_trace_once() {
         use trace_event::cdc_trace::{
-            CdcEventPayload, MultiBatchStage, NOT_APPLICABLE, record, set_cdc_trace_recorder,
+            CdcEventPayload, MultiBatchErrorClass, MultiBatchStage, NOT_APPLICABLE, record,
+            set_cdc_trace_recorder,
         };
 
         const CHILD_ENV: &str = "TIKV_TEST_CDC_TRACE_PANIC_CHILD";
@@ -978,6 +979,7 @@ mod tests {
             record(CdcEventPayload::MultiBatch {
                 task_sequence: 0,
                 stage: MultiBatchStage::Enqueued,
+                error_class: MultiBatchErrorClass::NotApplicable,
                 region_id: 1,
                 batch_cdc_id: 2,
                 current_cdc_id: NOT_APPLICABLE,

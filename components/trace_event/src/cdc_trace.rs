@@ -119,6 +119,21 @@ pub enum MultiBatchStage {
     DelegateError,
 }
 
+/// Coarse source of a delegate batch failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiBatchErrorClass {
+    /// The stage is not `DelegateError`.
+    NotApplicable,
+    /// The Raft response or admin request carried a request error.
+    RequestError,
+    /// Decoding applied rows or reading old values failed.
+    SinkData,
+    /// Loading or decoding a transaction file failed.
+    SinkCdcExtra,
+    /// A failure outside the preceding classes.
+    Other,
+}
+
 /// How a delegate lock-tracker entry changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DelegateLockAction {
@@ -260,6 +275,8 @@ pub enum CdcEventPayload {
         /// Correlates producer, dequeue, and terminal records of one task.
         task_sequence: u64,
         stage: MultiBatchStage,
+        /// Failure source for `DelegateError`; otherwise `NotApplicable`.
+        error_class: MultiBatchErrorClass,
         region_id: u64,
         batch_cdc_id: u64,
         current_cdc_id: u64,
@@ -539,6 +556,7 @@ mod tests {
         CdcEventPayload::MultiBatch {
             task_sequence: 0,
             stage: MultiBatchStage::Enqueued,
+            error_class: MultiBatchErrorClass::NotApplicable,
             region_id: 1,
             batch_cdc_id: 2,
             current_cdc_id: NOT_APPLICABLE,

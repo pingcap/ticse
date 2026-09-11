@@ -49,13 +49,15 @@ use tikv_util::{
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
     ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
-    MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchStage,
-    NOT_APPLICABLE, SinkKind, SinkResult, record as record_cdc_trace,
+    MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchErrorClass,
+    MultiBatchStage, NOT_APPLICABLE, SinkKind, SinkResult, record as record_cdc_trace,
 };
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
-use crate::endpoint::{MultiBatchTraceMeta, trace_observe_id};
+use crate::endpoint::{
+    DelegateErrorOrigin, MultiBatchTraceMeta, classify_delegate_error, trace_observe_id,
+};
 use crate::{
     Error, Result,
     channel::{CDC_EVENT_MAX_BYTES, CdcEvent, SendError, Sink},
@@ -83,6 +85,18 @@ struct ApplyMeta {
 struct TxnFileApplyMeta<'a> {
     keyspace_prefix: &'a [u8],
     apply: ApplyMeta,
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+fn classify_delegate_result(
+    result: Result<()>,
+    error_class: &mut MultiBatchErrorClass,
+    origin: DelegateErrorOrigin,
+) -> Result<()> {
+    result.map_err(|error| {
+        *error_class = classify_delegate_error(&error, origin);
+        error
+    })
 }
 
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
@@ -1050,6 +1064,8 @@ impl Delegate {
         &mut self,
         batch: CmdBatch,
         #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_task_sequence: u64,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        trace_error_class: &mut MultiBatchErrorClass,
         old_value_cb: &OldValueCallback,
         txn_file_loader: Option<&TxnFileLoaderContext>,
         old_value_cache: &mut OldValueCache,
@@ -1061,6 +1077,7 @@ impl Delegate {
             MultiBatchTraceMeta::from_batches(std::slice::from_ref(&batch)).record_batch(
                 trace_task_sequence,
                 MultiBatchStage::DiscardedStaleCdcId,
+                MultiBatchErrorClass::NotApplicable,
                 trace_observe_id(self.handle.id),
             );
             return Ok(());
@@ -1087,13 +1104,19 @@ impl Delegate {
             };
             if response.get_header().has_error() {
                 let err_header = response.mut_header().take_error();
-                return Err(Error::request(err_header));
+                let error = Error::request(err_header);
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    *trace_error_class =
+                        classify_delegate_error(&error, DelegateErrorOrigin::Request);
+                }
+                return Err(error);
             }
             if !request.has_admin_request() {
                 let is_one_pc =
                     WriteBatchFlags::from_bits_truncate(request.get_header().get_flags())
                         .contains(WriteBatchFlags::ONE_PC);
-                self.sink_data(
+                let sink_result = self.sink_data(
                     request.requests.into(),
                     is_one_pc,
                     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
@@ -1101,11 +1124,28 @@ impl Delegate {
                     old_value_cb,
                     old_value_cache,
                     statistics,
+                );
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                classify_delegate_result(
+                    sink_result,
+                    trace_error_class,
+                    DelegateErrorOrigin::SinkData,
                 )?;
+                #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
+                sink_result?;
             } else {
-                self.sink_admin(request.take_admin_request(), response.take_admin_response())?;
+                let sink_result =
+                    self.sink_admin(request.take_admin_request(), response.take_admin_response());
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                classify_delegate_result(
+                    sink_result,
+                    trace_error_class,
+                    DelegateErrorOrigin::Request,
+                )?;
+                #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
+                sink_result?;
             }
-            self.sink_cdc_extra(
+            let sink_result = self.sink_cdc_extra(
                 cdc_extra,
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
                 apply_meta,
@@ -1113,7 +1153,15 @@ impl Delegate {
                 old_value_cb,
                 old_value_cache,
                 statistics,
+            );
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            classify_delegate_result(
+                sink_result,
+                trace_error_class,
+                DelegateErrorOrigin::SinkCdcExtra,
             )?;
+            #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
+            sink_result?;
         }
         Ok(())
     }
