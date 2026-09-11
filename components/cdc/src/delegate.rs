@@ -1054,7 +1054,9 @@ impl Delegate {
         }
         #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
         let cdc_id = trace_observe_id(batch.cdc_id);
-        for (_ordinal, cmd) in batch.into_iter(self.region_id).enumerate() {
+        for (ordinal, cmd) in batch.into_iter(self.region_id).enumerate() {
+            #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
+            let _ = ordinal;
             let Cmd {
                 index: _index,
                 term: _term,
@@ -1068,7 +1070,7 @@ impl Delegate {
                 cdc_id,
                 index: _index,
                 term: _term,
-                ordinal: _ordinal.try_into().unwrap_or(u32::MAX),
+                ordinal: ordinal.try_into().unwrap_or(u32::MAX),
             };
             if response.get_header().has_error() {
                 let err_header = response.mut_header().take_error();
