@@ -50,7 +50,7 @@ use tikv_util::{
 use trace_event::cdc_trace::{
     ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
     MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchStage,
-    NOT_APPLICABLE, record as record_cdc_trace,
+    NOT_APPLICABLE, SinkKind, record as record_cdc_trace,
 };
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
@@ -265,13 +265,50 @@ impl Downstream {
     // no more events can be pushed to the sink after an `EventError` is sent.
     pub fn sink_event(&self, mut event: Event, force: bool) -> Result<()> {
         event.set_request_id(self.req_id.0);
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let sink_trace = if event.has_entries() {
+            let entries = event.get_entries().get_entries();
+            let mut commit_timestamps = entries.iter().map(|entry| entry.commit_ts);
+            let first_commit_ts = commit_timestamps.next().unwrap_or(0);
+            let (min_ts, max_ts) = commit_timestamps.fold(
+                (first_commit_ts, first_commit_ts),
+                |(min_ts, max_ts), commit_ts| {
+                    (
+                        std::cmp::min(min_ts, commit_ts),
+                        std::cmp::max(max_ts, commit_ts),
+                    )
+                },
+            );
+            Some((
+                event.region_id,
+                u32::try_from(entries.len()).unwrap_or(u32::MAX),
+                min_ts,
+                max_ts,
+            ))
+        } else {
+            None
+        };
         if self.sink.is_none() {
             info!("cdc drop event, no sink"; "downstream_id" => ?self.id,
                 "request_id" => ?self.req_id, "conn_id" => ?self.conn_id);
             return Err(Error::Sink(SendError::Disconnected));
         }
         let sink = self.sink.as_ref().unwrap();
-        match sink.unbounded_send(CdcEvent::Event(event), force) {
+        let send_result = sink.unbounded_send(CdcEvent::Event(event), force);
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        if let Some((region_id, entry_count, min_ts, max_ts)) = sink_trace {
+            record_cdc_trace(CdcEventPayload::Sink {
+                kind: SinkKind::Committed,
+                conn_id: self.conn_id.into_inner() as u64,
+                request_id: self.req_id.0,
+                region_id,
+                entry_count,
+                min_ts,
+                max_ts,
+                result: crate::channel::sink_result_for_trace(&send_result),
+            });
+        }
+        match send_result {
             Ok(_) => Ok(()),
             Err(SendError::Disconnected) => {
                 debug!("cdc send event failed, disconnected"; "downstream_id" => ?self.id,
@@ -2203,7 +2240,7 @@ mod tests {
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use trace_event::cdc_trace::{
         ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
-        MinTsBlockedReason, MinTsStage, drain_sorted, set_cdc_trace_recorder,
+        MinTsBlockedReason, MinTsStage, SinkKind, SinkResult, drain_sorted, set_cdc_trace_recorder,
     };
 
     use super::*;
@@ -2218,6 +2255,126 @@ mod tests {
             term: 1,
             ordinal: 0,
         }
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_committed_sink_rejected_outcomes() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+
+        let disconnected_conn_id = ConnId::new();
+        let disconnected_request_id = RequestId(60_081);
+        let (disconnected_sink, disconnected_drain) = channel(
+            disconnected_conn_id,
+            1,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+        );
+        drop(disconnected_drain);
+        let mut disconnected_downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            disconnected_request_id,
+            disconnected_conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        disconnected_downstream.set_sink(disconnected_sink);
+        let disconnected_event = Event {
+            region_id: 60_082,
+            event: Some(Event_oneof_event::Entries(EventEntries {
+                entries: vec![EventRow {
+                    commit_ts: 81,
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            disconnected_downstream.sink_event(disconnected_event, false),
+            Err(Error::Sink(SendError::Disconnected))
+        ));
+
+        let congested_conn_id = ConnId::new();
+        let congested_request_id = RequestId(60_083);
+        let (congested_sink, _congested_drain) =
+            channel(congested_conn_id, 1, Arc::new(MemoryQuota::new(0)));
+        let mut congested_downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            congested_request_id,
+            congested_conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        congested_downstream.set_sink(congested_sink);
+        let congested_event = Event {
+            region_id: 60_084,
+            event: Some(Event_oneof_event::Entries(EventEntries {
+                entries: vec![EventRow {
+                    commit_ts: 83,
+                    ..Default::default()
+                }]
+                .into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            congested_downstream.sink_event(congested_event, false),
+            Err(Error::Sink(SendError::Congested))
+        ));
+
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::Sink {
+                    kind: SinkKind::Committed,
+                    conn_id,
+                    request_id,
+                    region_id,
+                    entry_count,
+                    min_ts,
+                    max_ts,
+                    result,
+                } => Some((
+                    conn_id,
+                    request_id,
+                    region_id,
+                    entry_count,
+                    min_ts,
+                    max_ts,
+                    result,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    disconnected_conn_id.into_inner() as u64,
+                    disconnected_request_id.0,
+                    60_082,
+                    1,
+                    81,
+                    81,
+                    SinkResult::Disconnected,
+                ),
+                (
+                    congested_conn_id.into_inner() as u64,
+                    congested_request_id.0,
+                    60_084,
+                    1,
+                    83,
+                    83,
+                    SinkResult::Congested,
+                ),
+            ]
+        );
+        set_cdc_trace_recorder(0);
     }
 
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]

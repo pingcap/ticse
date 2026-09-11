@@ -60,7 +60,7 @@ use tokio::runtime::{Builder, Runtime};
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
     CdcEventPayload, MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState,
-    MultiBatchStage, NOT_APPLICABLE, record as record_cdc_trace,
+    MultiBatchStage, NOT_APPLICABLE, SinkKind, record as record_cdc_trace,
 };
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
@@ -707,9 +707,28 @@ impl Advance {
             resolved_ts.request_id = req_id.0;
             *resolved_ts.mut_regions() = regions;
 
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let trace_region_id = resolved_ts
+                .regions
+                .first()
+                .copied()
+                .unwrap_or(NOT_APPLICABLE);
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let trace_region_count = u32::try_from(resolved_ts.regions.len()).unwrap_or(u32::MAX);
             let res = conn
                 .get_sink()
                 .unbounded_send(CdcEvent::ResolvedTs(resolved_ts), false);
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            record_cdc_trace(CdcEventPayload::Sink {
+                kind: SinkKind::Resolved,
+                conn_id: conn.get_id().into_inner() as u64,
+                request_id: req_id.0,
+                region_id: trace_region_id,
+                entry_count: trace_region_count,
+                min_ts: ts,
+                max_ts: ts,
+                result: crate::channel::sink_result_for_trace(&res),
+            });
             handle_send_result(conn, res);
         };
 
@@ -1820,16 +1839,19 @@ pub mod tests {
 
     use futures::executor::block_on;
     use kvengine::test_engine::{TestEngine, new_test_engine_api_v2};
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use kvproto::{
+        cdcpb::{Event, EventEntries, EventRow},
+        kvrpcpb::ExtraOp as TxnExtraOp,
+        metapb::RegionEpoch,
+        raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, Request},
+    };
     use kvproto::{
         cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
     };
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
-    use kvproto::{
-        kvrpcpb::ExtraOp as TxnExtraOp,
-        metapb::RegionEpoch,
-        raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, Request},
-    };
+    use protobuf::Message;
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use raftstore::coprocessor::{Cmd, CmdBatch, CmdObserveInfo, ObserveHandle};
     use raftstore::store::fsm::ChangeObserver;
@@ -1849,7 +1871,7 @@ pub mod tests {
     use trace_event::cdc_trace::{
         ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
         MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchStage,
-        NOT_APPLICABLE, drain_sorted, set_cdc_trace_recorder,
+        NOT_APPLICABLE, SinkKind, SinkResult, drain_sorted, set_cdc_trace_recorder,
     };
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use txn_types::{Lock, LockType, Write, WriteType};
@@ -3704,6 +3726,118 @@ pub mod tests {
         assert_eq!(ts, 3.into());
         assert_eq!(regions.len(), 1);
         assert!(regions.contains(&3));
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_interleaved_committed_and_resolved_sink_order() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+        let conn_id = ConnId::new();
+        let request_id = RequestId(60_080);
+        let committed_region_id = 60_081;
+        let resolved_region_id = 60_082;
+        let (sink, mut drain) =
+            channel::channel(conn_id, 1, Arc::new(MemoryQuota::new(usize::MAX)));
+        let mut downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            request_id,
+            conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        downstream.set_sink(sink.clone());
+        let conn = Conn::new(conn_id, sink, String::new());
+        let mut connections = HashMap::default();
+        connections.insert(conn_id, conn);
+
+        let committed = Event {
+            region_id: committed_region_id,
+            event: Some(Event_oneof_event::Entries(EventEntries {
+                entries: vec![
+                    EventRow {
+                        commit_ts: 17,
+                        ..Default::default()
+                    },
+                    EventRow {
+                        commit_ts: 11,
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let mut expected_committed = committed.clone();
+        expected_committed.set_request_id(request_id.0);
+        let expected_committed_bytes = expected_committed.write_to_bytes().unwrap();
+        downstream.sink_event(committed, false).unwrap();
+
+        let mut advance = Advance::default();
+        advance
+            .multiplexing
+            .entry((conn_id, request_id))
+            .or_default()
+            .push(resolved_region_id, TimeStamp::from(23));
+        advance.emit_resolved_ts(&connections);
+
+        let mut received = drain.drain();
+        let committed_wire = recv_timeout(&mut received, Duration::from_millis(100))
+            .unwrap()
+            .unwrap()
+            .0;
+        assert_eq!(
+            committed_wire.event().write_to_bytes().unwrap(),
+            expected_committed_bytes
+        );
+        let resolved_wire = recv_timeout(&mut received, Duration::from_millis(100))
+            .unwrap()
+            .unwrap()
+            .0;
+        let mut expected_resolved = ResolvedTs::default();
+        expected_resolved.set_ts(23);
+        expected_resolved.set_request_id(request_id.0);
+        expected_resolved.mut_regions().push(resolved_region_id);
+        assert_eq!(
+            resolved_wire.resolved_ts().write_to_bytes().unwrap(),
+            expected_resolved.write_to_bytes().unwrap()
+        );
+
+        let sink_events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter(|event| matches!(event.payload, CdcEventPayload::Sink { .. }))
+            .collect();
+        assert_eq!(sink_events.len(), 2);
+        assert!(sink_events[0].sequence < sink_events[1].sequence);
+        assert_eq!(
+            sink_events[0].payload,
+            CdcEventPayload::Sink {
+                kind: SinkKind::Committed,
+                conn_id: conn_id.into_inner() as u64,
+                request_id: request_id.0,
+                region_id: committed_region_id,
+                entry_count: 2,
+                min_ts: 11,
+                max_ts: 17,
+                result: SinkResult::Accepted,
+            }
+        );
+        assert_eq!(
+            sink_events[1].payload,
+            CdcEventPayload::Sink {
+                kind: SinkKind::Resolved,
+                conn_id: conn_id.into_inner() as u64,
+                request_id: request_id.0,
+                region_id: resolved_region_id,
+                entry_count: 1,
+                min_ts: 23,
+                max_ts: 23,
+                result: SinkResult::Accepted,
+            }
+        );
+        set_cdc_trace_recorder(0);
     }
 
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]

@@ -29,6 +29,8 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use trace_event::cdc_trace::SinkResult;
 
 use crate::{metrics::*, service::ConnId};
 
@@ -229,6 +231,16 @@ impl std::error::Error for SendError {}
 
 impl_display_as_debug!(SendError);
 
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+pub(crate) fn sink_result_for_trace(result: &Result<(), SendError>) -> SinkResult {
+    match result {
+        Ok(()) => SinkResult::Accepted,
+        Err(SendError::Disconnected) => SinkResult::Disconnected,
+        Err(SendError::Full) => SinkResult::Full,
+        Err(SendError::Congested) => SinkResult::Congested,
+    }
+}
+
 macro_rules! impl_from_future_send_error {
     ($($f:ty,)+) => {
         $(
@@ -326,6 +338,9 @@ impl Sink {
     }
 
     /// Only scaned events can be sent by `send_all`.
+    ///
+    /// Incremental-scan ordering remains protected by its completion barrier;
+    /// sink tracing intentionally covers only steady-state unbounded sends.
     pub async fn send_all(
         &mut self,
         scaned_events: Vec<CdcEvent>,
@@ -496,6 +511,8 @@ mod tests {
         ChangeDataEvent, Event, Event_oneof_event, EventEntries, EventRow, ResolvedTs,
     };
     use matches::assert_matches;
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use trace_event::cdc_trace::SinkResult;
 
     use super::*;
 
@@ -513,6 +530,24 @@ mod tests {
             }
         };
         (Box::new(send), rx)
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_sink_result_maps_every_send_outcome() {
+        assert_eq!(sink_result_for_trace(&Ok(())), SinkResult::Accepted);
+        assert_eq!(
+            sink_result_for_trace(&Err(SendError::Disconnected)),
+            SinkResult::Disconnected
+        );
+        assert_eq!(
+            sink_result_for_trace(&Err(SendError::Full)),
+            SinkResult::Full
+        );
+        assert_eq!(
+            sink_result_for_trace(&Err(SendError::Congested)),
+            SinkResult::Congested
+        );
     }
 
     #[test]
