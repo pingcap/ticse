@@ -439,7 +439,7 @@ mod tests {
     #[test]
     fn test_cdc_trace_multi_batch_schedule_failure() {
         let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
-        set_cdc_trace_recorder(16);
+        set_cdc_trace_recorder(4096);
         let (scheduler, _rx) = dummy_scheduler();
         scheduler.stop();
         let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
@@ -456,6 +456,7 @@ mod tests {
             1,
             Cmd::new(11, 12, Default::default(), Default::default()),
         );
+        let batch_cdc_id = crate::endpoint::trace_observe_id(batch.cdc_id);
 
         <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
             &observer,
@@ -463,7 +464,18 @@ mod tests {
             &mut vec![batch],
         );
 
-        let events = drain_sorted();
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.payload,
+                    CdcEventPayload::MultiBatch {
+                        batch_cdc_id: event_cdc_id,
+                        ..
+                    } if event_cdc_id == batch_cdc_id
+                )
+            })
+            .collect();
         let stages: Vec<_> = events
             .iter()
             .filter_map(|event| match event.payload {

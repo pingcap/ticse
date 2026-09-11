@@ -1922,12 +1922,24 @@ mod tests {
 
     use api_version::ApiV2;
     use futures::{executor::block_on, stream::StreamExt};
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use kvengine::{
+        GLOBAL_SHARD_END_KEY,
+        dfs::{self, FileType},
+        table::{PessimisticAction, TXN_FILE_FORMAT_V2, txn_file::TxnChunkBuilder},
+    };
     use kvengine::{
         table::InnerKey,
         test_engine::{DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, new_test_engine_opt},
     };
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use kvenginepb::{TxnFileRef, TxnFileRefs};
     use kvproto::{errorpb::Error as ErrorHeader, metapb::Region};
     use tikv_util::{config::ReadableSize, memory::MemoryQuota};
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use trace_event::cdc_trace::{
+        ApplyRowKind, CdcEventPayload, KeyIdentity, drain_sorted, set_cdc_trace_recorder,
+    };
 
     use super::*;
     use crate::channel::{channel, recv_timeout};
@@ -1941,6 +1953,188 @@ mod tests {
             term: 1,
             ordinal: 0,
         }
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    fn cdc_trace_txn_file_record(
+        engine: &kvengine::test_engine::TestEngine,
+        chunk_id: u64,
+        key: &[u8],
+        start_ts: u64,
+        commit_ts: Option<u64>,
+    ) -> TxnFileCdcRecord {
+        let mut builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
+        builder.add_entry(
+            InnerKey::from_outer_key(key),
+            kvengine::table::txn_file::OP_PUT,
+            PessimisticAction::SkipCheck,
+            b"value",
+        );
+        let mut data = Vec::new();
+        builder.finish(&mut data);
+        engine
+            .fs
+            .get_runtime()
+            .block_on(engine.fs.create(
+                chunk_id,
+                data.into(),
+                dfs::Options::default().with_type(FileType::TxnChunk),
+            ))
+            .unwrap();
+        engine
+            .get_txn_chunk_manager()
+            .prepare(
+                chunk_id,
+                cloud_encryption::EncryptionState::Disabled,
+                IoType::Export,
+            )
+            .unwrap();
+
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.mut_chunk_ids().push(chunk_id);
+        txn_file_ref.set_shard_ver(1);
+        txn_file_ref.set_start_ts(start_ts);
+        txn_file_ref.set_inner_lower_bound(Vec::new());
+        txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+        match commit_ts {
+            None => {
+                let mut lock = Lock::new(
+                    LockType::Put,
+                    key.to_vec(),
+                    start_ts.into(),
+                    3000,
+                    None,
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                );
+                lock.is_txn_file = true;
+                txn_file_ref.set_lock_val_prefix(lock.to_bytes());
+            }
+            Some(commit_ts) => {
+                txn_file_ref.set_user_meta(UserMeta::new(start_ts, commit_ts).to_array().to_vec())
+            }
+        }
+        let mut txn_file_refs = TxnFileRefs::new();
+        txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+        TxnFileCdcRecord::new(
+            8,
+            protobuf::Message::write_to_bytes(&txn_file_refs)
+                .unwrap()
+                .into(),
+        )
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_txn_file_apply_commands() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let mut delegate = Delegate::new(
+            9,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        assert!(delegate.init_lock_tracker());
+        let mut region = Region::default();
+        region.set_id(9);
+        delegate.finish_scan_locks(region, BTreeMap::new()).unwrap();
+        let loader = TxnFileLoaderContext {
+            region_id: 9,
+            region_version: 8,
+            keyspace_id: 1,
+            txn_chunk_manager: engine.get_txn_chunk_manager(),
+            encryption_key: None,
+        };
+        let old_value_cb: OldValueCallback = Box::new(|_, _, _, _| Ok(None));
+        let mut old_value_cache = OldValueCache::new(ReadableSize(usize::MAX as u64));
+        let mut statistics = Statistics::default();
+        let cases = [
+            (31, b"txn-prewrite".as_slice(), 5, None),
+            (32, b"txn-commit".as_slice(), 5, Some(9)),
+            (33, b"txn-rollback".as_slice(), 7, Some(0)),
+        ];
+
+        for (ordinal, (chunk_id, key, start_ts, commit_ts)) in cases.into_iter().enumerate() {
+            delegate
+                .sink_txn_file_record(
+                    cdc_trace_txn_file_record(&engine, chunk_id, key, start_ts, commit_ts),
+                    ApplyMeta {
+                        region_id: 9,
+                        cdc_id: 77,
+                        index: 100 + chunk_id,
+                        term: 200 + chunk_id,
+                        ordinal: ordinal.try_into().unwrap(),
+                    },
+                    Some(&loader),
+                    &old_value_cb,
+                    &mut old_value_cache,
+                    &mut statistics,
+                )
+                .unwrap();
+        }
+
+        let apply_rows: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::ApplyCommand {
+                    region_id,
+                    cdc_id: 77,
+                    index,
+                    term,
+                    ordinal,
+                    row_kind,
+                    key,
+                    start_ts,
+                    commit_ts,
+                } => Some((
+                    region_id, index, term, ordinal, row_kind, key, start_ts, commit_ts,
+                )),
+                _ => None,
+            })
+            .collect();
+        let expected_key = |raw_key: &[u8]| {
+            let mut event_key = ApiV2::get_keyspace_prefix_by_id(1);
+            event_key.extend_from_slice(raw_key);
+            KeyIdentity::from_encoded(Key::from_raw(&event_key).as_encoded())
+        };
+        assert_eq!(
+            apply_rows,
+            [
+                (
+                    9,
+                    131,
+                    231,
+                    0,
+                    ApplyRowKind::Prewrite,
+                    expected_key(b"txn-prewrite"),
+                    5,
+                    None
+                ),
+                (
+                    9,
+                    132,
+                    232,
+                    1,
+                    ApplyRowKind::Commit,
+                    expected_key(b"txn-commit"),
+                    5,
+                    Some(9)
+                ),
+                (
+                    9,
+                    133,
+                    233,
+                    2,
+                    ApplyRowKind::Rollback,
+                    expected_key(b"txn-rollback"),
+                    7,
+                    None
+                ),
+            ]
+        );
+        set_cdc_trace_recorder(0);
     }
 
     fn shared_lock_value(start_ts: u64) -> Vec<u8> {
