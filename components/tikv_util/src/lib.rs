@@ -659,6 +659,11 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
     let data_dir = data_dir.to_string();
 
     panic::set_hook(Box::new(move |info: &panic::PanicHookInfo<'_>| {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            trace_event::cdc_trace::dump_to_stderr_once();
+        }));
+
         let msg = match info.payload().downcast_ref::<&'static str>() {
             Some(s) => *s,
             None => match info.payload().downcast_ref::<String>() {
@@ -956,6 +961,46 @@ mod tests {
             get_panic_region_count(panic_region_file_path(dir.path(), REGION_ID)),
             1
         );
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_panic_hook_dumps_cdc_trace_once() {
+        use trace_event::cdc_trace::{
+            CdcEventPayload, MultiBatchStage, NOT_APPLICABLE, record, set_cdc_trace_recorder,
+        };
+
+        const CHILD_ENV: &str = "TIKV_TEST_CDC_TRACE_PANIC_CHILD";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            set_panic_hook(false, "./");
+            set_cdc_trace_recorder(4);
+            record(CdcEventPayload::MultiBatch {
+                task_sequence: 0,
+                stage: MultiBatchStage::Enqueued,
+                region_id: 1,
+                batch_cdc_id: 2,
+                current_cdc_id: NOT_APPLICABLE,
+                batch_count: 1,
+                command_count: 1,
+                first_index: 10,
+                last_index: 10,
+            });
+            panic!("panic with a CDC ordering trace");
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::test_panic_hook_dumps_cdc_trace_once")
+            .arg("--nocapture")
+            .env(CHILD_ENV, "1")
+            .env("RUST_TEST_THREADS", "1")
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.matches("CDC ordering trace").count(), 1, "{stderr}");
     }
 
     #[test]

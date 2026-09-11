@@ -36,6 +36,23 @@ const TEST_DURATION: u64 = 120;
 const GROUP0_TSO_SKEW: Duration = Duration::from_secs(600);
 const TSO_LOGICAL_BITS: u32 = 18;
 
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+const DEFAULT_CDC_TRACE_CAPACITY: usize = 262_144;
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+fn parse_cdc_trace_capacity(env_value: Option<String>) -> std::result::Result<usize, String> {
+    let Some(value) = env_value else {
+        return Ok(DEFAULT_CDC_TRACE_CAPACITY);
+    };
+    let capacity = value
+        .parse::<usize>()
+        .map_err(|_| format!("CDC_TRACE_CAPACITY must be a positive integer, got `{value}`"))?;
+    if capacity == 0 {
+        return Err("CDC_TRACE_CAPACITY must be greater than zero".to_owned());
+    }
+    Ok(capacity)
+}
+
 #[test]
 fn test_random_cdc() {
     // Initialize the CDC random test workspace and runtime.
@@ -43,6 +60,23 @@ fn test_random_cdc() {
     let _cdc_dir_guard = tempfile::Builder::new().prefix("cdc_").tempdir().unwrap();
     let cdc_dir = _cdc_dir_guard.path().to_path_buf();
     tikv_util::set_panic_hook(false, cdc_dir.to_str().unwrap());
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    {
+        let env_value = match std::env::var("CDC_TRACE_CAPACITY") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(value)) => {
+                panic!(
+                    "CDC_TRACE_CAPACITY must be a Unicode positive integer, got {:?}",
+                    value
+                )
+            }
+        };
+        let capacity =
+            parse_cdc_trace_capacity(env_value).unwrap_or_else(|error| panic!("{}", error));
+        trace_event::cdc_trace::set_cdc_trace_recorder(capacity);
+    }
 
     let prepare_time = Instant::now_coarse();
     let switches = normalized_cdc_switches();
@@ -472,4 +506,43 @@ fn new_tpcc(case: &CdcKeyspaceCase, tpc_bin: &str) -> Tpc {
         .warehouses(TPCC_WAREHOUSES)
         .max_procs(TPCC_MAX_PROCS);
     tpc
+}
+
+#[cfg(all(test, debug_assertions, feature = "debug-trace-cdc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_cdc_trace_capacity_defaults_when_absent() {
+        assert_eq!(parse_cdc_trace_capacity(None), Ok(262_144));
+    }
+
+    #[test]
+    fn test_parse_cdc_trace_capacity_accepts_explicit_default() {
+        assert_eq!(
+            parse_cdc_trace_capacity(Some("262144".to_owned())),
+            Ok(262_144)
+        );
+    }
+
+    #[test]
+    fn test_parse_cdc_trace_capacity_accepts_valid_value() {
+        assert_eq!(parse_cdc_trace_capacity(Some("4096".to_owned())), Ok(4096));
+    }
+
+    #[test]
+    fn test_parse_cdc_trace_capacity_rejects_zero() {
+        assert_eq!(
+            parse_cdc_trace_capacity(Some("0".to_owned())),
+            Err("CDC_TRACE_CAPACITY must be greater than zero".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_parse_cdc_trace_capacity_rejects_malformed_value() {
+        assert_eq!(
+            parse_cdc_trace_capacity(Some("invalid".to_owned())),
+            Err("CDC_TRACE_CAPACITY must be a positive integer, got `invalid`".to_owned())
+        );
+    }
 }
