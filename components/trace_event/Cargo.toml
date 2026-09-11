@@ -5,10 +5,17 @@ edition = "2021"
 publish = false
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+# Enables the bounded, debug-only CDC ordering trace recorder. The recorder is
+# still compiled out unless debug assertions are also enabled, and it stays
+# disabled at runtime until a test installs a recorder explicitly.
+debug-trace-cdc = []
+
 [dependencies]
 arc-swap = { workspace = true }
 bitflags = { workspace = true }
 byteorder = { workspace = true }
+crossbeam = { workspace = true }
 hex = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
