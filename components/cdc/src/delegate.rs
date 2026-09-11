@@ -46,8 +46,14 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use trace_event::cdc_trace::{
+    ApplyRowKind, CdcEventPayload, KeyIdentity, MultiBatchStage, record as record_cdc_trace,
+};
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use crate::endpoint::{MultiBatchTraceMeta, trace_observe_id};
 use crate::{
     Error, Result,
     channel::{CDC_EVENT_MAX_BYTES, CdcEvent, SendError, Sink},
@@ -59,6 +65,44 @@ use crate::{
 };
 
 static DOWNSTREAM_ID_ALLOC: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+#[derive(Clone, Copy)]
+struct ApplyMeta {
+    region_id: u64,
+    cdc_id: u64,
+    index: u64,
+    term: u64,
+    ordinal: u32,
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+#[derive(Clone, Copy)]
+struct TxnFileApplyMeta<'a> {
+    keyspace_prefix: &'a [u8],
+    apply: ApplyMeta,
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+fn record_apply(
+    meta: ApplyMeta,
+    key: &Key,
+    row_kind: ApplyRowKind,
+    start_ts: u64,
+    commit_ts: Option<u64>,
+) {
+    record_cdc_trace(CdcEventPayload::ApplyCommand {
+        region_id: meta.region_id,
+        cdc_id: meta.cdc_id,
+        index: meta.index,
+        term: meta.term,
+        ordinal: meta.ordinal,
+        row_kind,
+        key: KeyIdentity::from_encoded(key.as_encoded()),
+        start_ts,
+        commit_ts,
+    });
+}
 
 /// A unique identifier of a Downstream.
 #[derive(Clone, Copy, Debug, PartialEq, Hash)]
@@ -735,6 +779,7 @@ impl Delegate {
     pub fn on_batch(
         &mut self,
         batch: CmdBatch,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_task_sequence: u64,
         old_value_cb: &OldValueCallback,
         txn_file_loader: Option<&TxnFileLoaderContext>,
         old_value_cache: &mut OldValueCache,
@@ -742,16 +787,32 @@ impl Delegate {
     ) -> Result<()> {
         // Stale CmdBatch, drop it silently.
         if batch.cdc_id != self.handle.id {
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            MultiBatchTraceMeta::from_batches(std::slice::from_ref(&batch)).record_batch(
+                trace_task_sequence,
+                MultiBatchStage::DiscardedStaleCdcId,
+                trace_observe_id(self.handle.id),
+            );
             return Ok(());
         }
-        for cmd in batch.into_iter(self.region_id) {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let cdc_id = trace_observe_id(batch.cdc_id);
+        for (_ordinal, cmd) in batch.into_iter(self.region_id).enumerate() {
             let Cmd {
-                index: _,
-                term: _,
+                index: _index,
+                term: _term,
                 mut request,
                 mut response,
                 cdc_extra,
             } = cmd;
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let apply_meta = ApplyMeta {
+                region_id: self.region_id,
+                cdc_id,
+                index: _index,
+                term: _term,
+                ordinal: _ordinal.try_into().unwrap_or(u32::MAX),
+            };
             if response.get_header().has_error() {
                 let err_header = response.mut_header().take_error();
                 return Err(Error::request(err_header));
@@ -763,6 +824,8 @@ impl Delegate {
                 self.sink_data(
                     request.requests.into(),
                     is_one_pc,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    apply_meta,
                     old_value_cb,
                     old_value_cache,
                     statistics,
@@ -772,6 +835,8 @@ impl Delegate {
             }
             self.sink_cdc_extra(
                 cdc_extra,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                apply_meta,
                 txn_file_loader,
                 old_value_cb,
                 old_value_cache,
@@ -784,6 +849,7 @@ impl Delegate {
     fn sink_cdc_extra(
         &mut self,
         cdc_extra: CdcExtra,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] apply_meta: ApplyMeta,
         txn_file_loader: Option<&TxnFileLoaderContext>,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
@@ -792,6 +858,8 @@ impl Delegate {
         if let Some(txn_file) = cdc_extra.txn_file {
             self.sink_txn_file_record(
                 txn_file,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                apply_meta,
                 txn_file_loader,
                 old_value_cb,
                 old_value_cache,
@@ -804,6 +872,7 @@ impl Delegate {
     fn sink_txn_file_record(
         &mut self,
         record: TxnFileCdcRecord,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] apply_meta: ApplyMeta,
         txn_file_loader: Option<&TxnFileLoaderContext>,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
@@ -890,7 +959,13 @@ impl Delegate {
                 })?;
             return self.sink_locked_txn_file_rows(
                 &mut iter,
+                #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
                 &keyspace_prefix,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                TxnFileApplyMeta {
+                    keyspace_prefix: &keyspace_prefix,
+                    apply: apply_meta,
+                },
                 &lock,
                 old_value_cb,
                 old_value_cache,
@@ -903,7 +978,13 @@ impl Delegate {
         if is_commit {
             self.sink_committed_txn_file_rows(
                 &mut iter,
+                #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
                 &keyspace_prefix,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                TxnFileApplyMeta {
+                    keyspace_prefix: &keyspace_prefix,
+                    apply: apply_meta,
+                },
                 user_meta,
                 old_value_cb,
                 old_value_cache,
@@ -913,7 +994,13 @@ impl Delegate {
             assert!(user_meta.is_rollback());
             self.sink_rollback_txn_file_rows(
                 &mut iter,
+                #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))]
                 &keyspace_prefix,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                TxnFileApplyMeta {
+                    keyspace_prefix: &keyspace_prefix,
+                    apply: apply_meta,
+                },
                 user_meta,
                 old_value_cb,
                 old_value_cache,
@@ -925,12 +1012,15 @@ impl Delegate {
     fn sink_locked_txn_file_rows(
         &mut self,
         iter: &mut SkipOpTxnFileIterator,
-        keyspace_prefix: &[u8],
+        #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))] keyspace_prefix: &[u8],
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_meta: TxnFileApplyMeta<'_>,
         lock: &Lock,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
     ) -> Result<()> {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let keyspace_prefix = trace_meta.keyspace_prefix;
         let mut rows = Vec::new();
         let mut rows_size = 0usize;
 
@@ -951,6 +1041,14 @@ impl Delegate {
                 set_event_row_type(&mut row.v, EventLogType::Prewrite);
                 row.lock_count_modify =
                     self.push_lock(tracking_key, MiniLock::new(lock.ts, lock.txn_source))?;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                record_apply(
+                    trace_meta.apply,
+                    &Key::from_raw(&row.v.key),
+                    ApplyRowKind::Prewrite,
+                    row.v.start_ts,
+                    None,
+                );
                 rows_size += row.v.key.len();
                 rows.push(row);
             }
@@ -968,12 +1066,15 @@ impl Delegate {
     fn sink_committed_txn_file_rows(
         &mut self,
         iter: &mut SkipOpTxnFileIterator,
-        keyspace_prefix: &[u8],
+        #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))] keyspace_prefix: &[u8],
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_meta: TxnFileApplyMeta<'_>,
         user_meta: UserMeta,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
     ) -> Result<()> {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let keyspace_prefix = trace_meta.keyspace_prefix;
         let mut rows = Vec::new();
         let mut rows_size = 0usize;
 
@@ -1008,6 +1109,14 @@ impl Delegate {
                 row.needs_old_value = Some(TimeStamp::from(value.version).prev());
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                record_apply(
+                    trace_meta.apply,
+                    &Key::from_raw(&row.v.key),
+                    ApplyRowKind::Commit,
+                    row.v.start_ts,
+                    Some(row.v.commit_ts),
+                );
                 rows_size += row.v.key.len() + row.v.value.len();
                 rows.push(row);
             }
@@ -1025,12 +1134,15 @@ impl Delegate {
     fn sink_rollback_txn_file_rows(
         &mut self,
         iter: &mut SkipOpTxnFileIterator,
-        keyspace_prefix: &[u8],
+        #[cfg(not(all(debug_assertions, feature = "debug-trace-cdc")))] keyspace_prefix: &[u8],
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_meta: TxnFileApplyMeta<'_>,
         user_meta: UserMeta,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
     ) -> Result<()> {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let keyspace_prefix = trace_meta.keyspace_prefix;
         let mut rows = Vec::new();
         let mut rows_size = 0usize;
 
@@ -1048,6 +1160,14 @@ impl Delegate {
                 // downstream event stream.
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                record_apply(
+                    trace_meta.apply,
+                    &Key::from_raw(&row.v.key),
+                    ApplyRowKind::Rollback,
+                    row.v.start_ts,
+                    None,
+                );
                 rows_size += row.v.key.len();
                 rows.push(row);
             }
@@ -1208,6 +1328,7 @@ impl Delegate {
         &mut self,
         requests: Vec<Request>,
         is_one_pc: bool,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] apply_meta: ApplyMeta,
         old_value_cb: &OldValueCallback,
         old_value_cache: &mut OldValueCache,
         statistics: &mut Statistics,
@@ -1225,7 +1346,12 @@ impl Delegate {
         rows_builder.is_one_pc = is_one_pc;
         for mut req in requests {
             match req.get_cmd_type() {
-                CmdType::Put => self.sink_txn_put(req.take_put(), &mut rows_builder)?,
+                CmdType::Put => self.sink_txn_put(
+                    req.take_put(),
+                    &mut rows_builder,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    apply_meta,
+                )?,
                 _ => debug!("cdc skip other command";
                     "region_id" => self.region_id,
                     "command" => ?req),
@@ -1342,7 +1468,12 @@ impl Delegate {
         Ok(())
     }
 
-    fn sink_txn_put(&mut self, mut put: PutRequest, rows: &mut RowsBuilder) -> Result<()> {
+    fn sink_txn_put(
+        &mut self,
+        mut put: PutRequest,
+        rows: &mut RowsBuilder,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] apply_meta: ApplyMeta,
+    ) -> Result<()> {
         match put.cf.as_str() {
             "write" => {
                 let key = Key::from_encoded_slice(&put.key).truncate_ts().unwrap();
@@ -1366,6 +1497,22 @@ impl Delegate {
                     set_event_row_type(&mut row.v, EventLogType::Committed);
                 }
                 row.lock_count_modify = self.pop_lock(key, start_ts)?;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                record_apply(
+                    apply_meta,
+                    &Key::from_raw(&row.v.key),
+                    if row.v.r_type == EventLogType::Rollback {
+                        ApplyRowKind::Rollback
+                    } else {
+                        ApplyRowKind::Commit
+                    },
+                    row.v.start_ts,
+                    if row.v.r_type == EventLogType::Rollback {
+                        None
+                    } else {
+                        Some(row.v.commit_ts)
+                    },
+                );
             }
             "lock" => {
                 let lock_type = txn_types::decode_lock_type(put.get_value()).unwrap();
@@ -1401,6 +1548,14 @@ impl Delegate {
                 assert_eq!(row.lock_count_modify, 0);
                 let mini_lock = MiniLock::new(row.v.start_ts, txn_source);
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                record_apply(
+                    apply_meta,
+                    &Key::from_raw(&row.v.key),
+                    ApplyRowKind::Prewrite,
+                    row.v.start_ts,
+                    None,
+                );
                 // No need to fetch old_value in next-gen.
                 // let read_old_ts = std::cmp::max(for_update_ts,
                 // row.v.start_ts.into()); row.needs_old_value =
@@ -1777,6 +1932,17 @@ mod tests {
     use super::*;
     use crate::channel::{channel, recv_timeout};
 
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    fn cdc_trace_apply_meta() -> ApplyMeta {
+        ApplyMeta {
+            region_id: 1,
+            cdc_id: 1,
+            index: 1,
+            term: 1,
+            ordinal: 0,
+        }
+    }
+
     fn shared_lock_value(start_ts: u64) -> Vec<u8> {
         let mut shared_locks = txn_types::SharedLocks::new();
         shared_locks
@@ -1851,6 +2017,8 @@ mod tests {
         let err = delegate
             .sink_txn_file_record(
                 record,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                cdc_trace_apply_meta(),
                 Some(&loader),
                 &old_value_cb,
                 &mut old_value_cache,
@@ -1893,7 +2061,14 @@ mod tests {
         put.set_key(Key::from_raw(b"k1").into_encoded());
         put.set_value(shared_lock_value(10));
 
-        delegate.sink_txn_put(put, &mut rows).unwrap();
+        delegate
+            .sink_txn_put(
+                put,
+                &mut rows,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                cdc_trace_apply_meta(),
+            )
+            .unwrap();
 
         assert!(rows.txns_by_key.is_empty());
     }
@@ -2192,7 +2367,14 @@ mod tests {
             put.value = txn_types::Write::new(WriteType::Put, 1.into(), Some(b"test".to_vec()))
                 .as_ref()
                 .to_bytes();
-            delegate.sink_txn_put(put, &mut rows_builder).unwrap();
+            delegate
+                .sink_txn_put(
+                    put,
+                    &mut rows_builder,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    cdc_trace_apply_meta(),
+                )
+                .unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
 
@@ -2250,7 +2432,14 @@ mod tests {
                 write = write.set_txn_source(txn_source.into());
             }
             put.value = write.as_ref().to_bytes();
-            delegate.sink_txn_put(put, &mut rows_builder).unwrap();
+            delegate
+                .sink_txn_put(
+                    put,
+                    &mut rows_builder,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    cdc_trace_apply_meta(),
+                )
+                .unwrap();
         }
         assert_eq!(rows_builder.txns_by_key.len(), 5);
 

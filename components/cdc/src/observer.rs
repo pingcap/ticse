@@ -11,7 +11,11 @@ use raft::StateRole;
 use raftstore::{Error as RaftStoreError, coprocessor::*};
 use tikv::storage::Statistics;
 use tikv_util::{error, memory::MemoryQuota, warn, worker::Scheduler};
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use trace_event::cdc_trace::MultiBatchStage;
 
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use crate::endpoint::MultiBatchTraceMeta;
 use crate::{
     Error as CdcError,
     endpoint::{Deregister, Task, TxnFileLoaderContext},
@@ -142,12 +146,27 @@ impl CmdObserver for CdcObserver {
 
         let size = cmd_batches.iter().map(|b| b.size()).sum();
         self.memory_quota.alloc_force(size);
-        if let Err(e) = self.sched.schedule(Task::MultiBatch {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let trace_meta = MultiBatchTraceMeta::from_batches(&cmd_batches);
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let trace_task_sequence = trace_meta.record_enqueue_attempt();
+        let schedule_result = self.sched.schedule(Task::MultiBatch {
             multi: cmd_batches,
             old_value_cb: Box::new(get_old_value),
             txn_file_loader,
-        }) {
-            warn!("cdc schedule task failed"; "error" => ?e);
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            trace_task_sequence,
+        });
+        match schedule_result {
+            Ok(()) => {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_meta.record_task(trace_task_sequence, MultiBatchStage::Enqueued);
+            }
+            Err(e) => {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_meta.record_task(trace_task_sequence, MultiBatchStage::EnqueueFailed);
+                warn!("cdc schedule task failed"; "error" => ?e);
+            }
         }
     }
 
@@ -224,6 +243,10 @@ mod tests {
     use kvproto::metapb::Region;
     use raftstore::coprocessor::RoleChange;
     use tikv_util::{store::new_peer, worker::dummy_scheduler};
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use trace_event::cdc_trace::{
+        CdcEventPayload, MultiBatchStage, NOT_APPLICABLE, drain_sorted, set_cdc_trace_recorder,
+    };
     use txn_types::{ReqType, TxnExtra, TxnExtraScheduler};
 
     use super::*;
@@ -410,5 +433,67 @@ mod tests {
 
         let err = task_rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
         assert_eq!(err, std::sync::mpsc::RecvTimeoutError::Timeout);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_multi_batch_schedule_failure() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+        let (scheduler, _rx) = dummy_scheduler();
+        scheduler.stop();
+        let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let (engine, _) = new_test_engine_api_v2();
+        let observer = CdcObserver::new(scheduler, memory_quota, engine.engine.clone());
+        let observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        let mut batch = CmdBatch::new(&observe_info, 1);
+        batch.push(
+            &observe_info,
+            1,
+            Cmd::new(11, 12, Default::default(), Default::default()),
+        );
+
+        <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
+            &observer,
+            batch.level,
+            &mut vec![batch],
+        );
+
+        let events = drain_sorted();
+        let stages: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::MultiBatch { stage, .. } => Some(stage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                MultiBatchStage::EnqueueAttempt,
+                MultiBatchStage::EnqueueFailed
+            ]
+        );
+        let attempt_sequence = events[0].sequence;
+        assert!(matches!(
+            events[0].payload,
+            CdcEventPayload::MultiBatch {
+                task_sequence: NOT_APPLICABLE,
+                command_count: 1,
+                first_index: 11,
+                last_index: 11,
+                ..
+            }
+        ));
+        assert!(matches!(
+            events[1].payload,
+            CdcEventPayload::MultiBatch { task_sequence, .. }
+                if task_sequence == attempt_sequence
+        ));
+        set_cdc_trace_recorder(0);
     }
 }

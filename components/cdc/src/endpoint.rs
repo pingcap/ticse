@@ -11,6 +11,11 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use std::{
+    collections::hash_map::DefaultHasher,
+    hash::{Hash, Hasher},
+};
 
 use cloud_encryption::EncryptionKey;
 use collections::{HashMap, HashMapEntry, HashSet};
@@ -52,6 +57,10 @@ use tikv_util::{
     worker::{Runnable, RunnableWithTimer, ScheduleError, Scheduler},
 };
 use tokio::runtime::{Builder, Runtime};
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+use trace_event::cdc_trace::{
+    CdcEventPayload, MultiBatchStage, NOT_APPLICABLE, record as record_cdc_trace,
+};
 use txn_types::{Key, TimeStamp, TxnExtra, TxnExtraScheduler};
 
 use crate::{
@@ -69,6 +78,9 @@ use crate::{
 };
 
 const METRICS_FLUSH_INTERVAL: u64 = 1_000; // 1s
+
+#[cfg(all(test, debug_assertions, feature = "debug-trace-cdc"))]
+pub(crate) static CDC_TRACE_TEST_SERIAL: StdMutex<()> = StdMutex::new(());
 
 fn incremental_scan_timeout(local_file_gc_lifetime: Duration) -> Duration {
     local_file_gc_lifetime * 2 / 3
@@ -270,6 +282,102 @@ pub struct TxnFileLoaderContext {
     pub encryption_key: Option<EncryptionKey>,
 }
 
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+#[derive(Clone, Copy)]
+pub(crate) struct MultiBatchTraceMeta {
+    region_id: u64,
+    batch_cdc_id: u64,
+    batch_count: u32,
+    command_count: u32,
+    first_index: u64,
+    last_index: u64,
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+impl MultiBatchTraceMeta {
+    pub(crate) fn from_batches(batches: &[CmdBatch]) -> Self {
+        let mut commands = batches.iter().flat_map(|batch| batch.cmds.iter());
+        let first_index = commands.next().map_or(NOT_APPLICABLE, |cmd| cmd.index);
+        let last_index = commands.last().map_or(first_index, |cmd| cmd.index);
+        MultiBatchTraceMeta {
+            region_id: batches
+                .first()
+                .map_or(NOT_APPLICABLE, |batch| batch.region_id),
+            batch_cdc_id: batches
+                .first()
+                .map_or(NOT_APPLICABLE, |batch| trace_observe_id(batch.cdc_id)),
+            batch_count: batches.len().try_into().unwrap_or(u32::MAX),
+            command_count: batches
+                .iter()
+                .map(CmdBatch::len)
+                .sum::<usize>()
+                .try_into()
+                .unwrap_or(u32::MAX),
+            first_index,
+            last_index,
+        }
+    }
+
+    fn from_batch(batch: &CmdBatch) -> Self {
+        Self::from_batches(std::slice::from_ref(batch))
+    }
+
+    pub(crate) fn record_enqueue_attempt(self) -> u64 {
+        record_cdc_trace(CdcEventPayload::MultiBatch {
+            task_sequence: NOT_APPLICABLE,
+            stage: MultiBatchStage::EnqueueAttempt,
+            region_id: NOT_APPLICABLE,
+            batch_cdc_id: self.batch_cdc_id,
+            current_cdc_id: NOT_APPLICABLE,
+            batch_count: self.batch_count,
+            command_count: self.command_count,
+            first_index: self.first_index,
+            last_index: self.last_index,
+        })
+        .unwrap_or(NOT_APPLICABLE)
+    }
+
+    pub(crate) fn record_task(self, task_sequence: u64, stage: MultiBatchStage) {
+        record_cdc_trace(CdcEventPayload::MultiBatch {
+            task_sequence,
+            stage,
+            region_id: NOT_APPLICABLE,
+            batch_cdc_id: self.batch_cdc_id,
+            current_cdc_id: NOT_APPLICABLE,
+            batch_count: self.batch_count,
+            command_count: self.command_count,
+            first_index: self.first_index,
+            last_index: self.last_index,
+        });
+    }
+
+    pub(crate) fn record_batch(
+        self,
+        task_sequence: u64,
+        stage: MultiBatchStage,
+        current_cdc_id: u64,
+    ) {
+        record_cdc_trace(CdcEventPayload::MultiBatch {
+            task_sequence,
+            stage,
+            region_id: self.region_id,
+            batch_cdc_id: self.batch_cdc_id,
+            current_cdc_id,
+            batch_count: self.batch_count,
+            command_count: self.command_count,
+            first_index: self.first_index,
+            last_index: self.last_index,
+        });
+    }
+}
+
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+pub(crate) fn trace_observe_id(observe_id: ObserveId) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    observe_id.hash(&mut hasher);
+    hasher.finish()
+}
+
 pub enum Task {
     Register {
         request: ChangeDataRequest,
@@ -283,6 +391,8 @@ pub enum Task {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
         txn_file_loader: Option<TxnFileLoaderContext>,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        trace_task_sequence: u64,
     },
     MinTs {
         regions: Vec<u64>,
@@ -344,10 +454,18 @@ impl fmt::Debug for Task {
                 .field("type", &"open_conn")
                 .field("conn_id", &conn.get_id())
                 .finish(),
-            Task::MultiBatch { multi, .. } => de
-                .field("type", &"multi_batch")
-                .field("multi_batch", &multi.len())
-                .finish(),
+            Task::MultiBatch {
+                multi,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_task_sequence,
+                ..
+            } => {
+                de.field("type", &"multi_batch")
+                    .field("multi_batch", &multi.len());
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                de.field("trace_task_sequence", trace_task_sequence);
+                de.finish()
+            }
             Task::MinTs {
                 ref min_ts,
                 ref current_ts,
@@ -1142,6 +1260,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         multi: Vec<CmdBatch>,
         old_value_cb: OldValueCallback,
         txn_file_loader: Option<TxnFileLoaderContext>,
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))] trace_task_sequence: u64,
     ) {
         fail_point!("cdc_before_handle_multi_batch", |_| {});
         let size = multi.iter().map(|b| b.size()).sum();
@@ -1149,19 +1268,46 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let mut statistics = Statistics::default();
         for batch in multi {
             let region_id = batch.region_id;
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            let trace_meta = MultiBatchTraceMeta::from_batch(&batch);
             let mut deregister = None;
             if let Some(delegate) = self.capture_regions.get_mut(&region_id) {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                let current_cdc_id = trace_observe_id(delegate.handle.id);
                 if delegate.has_failed() {
                     // Skip the batch if the delegate has failed.
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_meta.record_batch(
+                        trace_task_sequence,
+                        MultiBatchStage::SkippedDelegateFailed,
+                        current_cdc_id,
+                    );
+                    continue;
+                }
+                if batch.cdc_id != delegate.handle.id {
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_meta.record_batch(
+                        trace_task_sequence,
+                        MultiBatchStage::DiscardedStaleCdcId,
+                        current_cdc_id,
+                    );
                     continue;
                 }
                 if let Err(e) = delegate.on_batch(
                     batch,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_task_sequence,
                     &old_value_cb,
                     txn_file_loader.as_ref(),
                     &mut self.old_value_cache,
                     &mut statistics,
                 ) {
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_meta.record_batch(
+                        trace_task_sequence,
+                        MultiBatchStage::DelegateError,
+                        current_cdc_id,
+                    );
                     delegate.mark_failed();
                     // Delegate has error, deregister the delegate.
                     deregister = Some(Deregister::Delegate {
@@ -1169,7 +1315,21 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
                         observe_id: delegate.handle.id,
                         err: e,
                     });
+                } else {
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_meta.record_batch(
+                        trace_task_sequence,
+                        MultiBatchStage::Applied,
+                        current_cdc_id,
+                    );
                 }
+            } else {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_meta.record_batch(
+                    trace_task_sequence,
+                    MultiBatchStage::DroppedNoDelegate,
+                    NOT_APPLICABLE,
+                );
             }
             if let Some(deregister) = deregister {
                 self.on_deregister(deregister);
@@ -1363,7 +1523,20 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta + Send> Runnable for Endpoint<T,
                 multi,
                 old_value_cb,
                 txn_file_loader,
-            } => self.on_multi_batch(multi, old_value_cb, txn_file_loader),
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_task_sequence,
+            } => {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                MultiBatchTraceMeta::from_batches(&multi)
+                    .record_task(trace_task_sequence, MultiBatchStage::Dequeued);
+                self.on_multi_batch(
+                    multi,
+                    old_value_cb,
+                    txn_file_loader,
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    trace_task_sequence,
+                )
+            }
             Task::OpenConn { conn } => self.on_open_conn(conn),
             Task::RegisterMinTsEvent {
                 leader_resolver,
@@ -1512,6 +1685,13 @@ pub mod tests {
         cdcpb::{Event_oneof_event, Header},
         errorpb::Error as ErrorHeader,
     };
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use kvproto::{
+        kvrpcpb::ExtraOp as TxnExtraOp,
+        raft_cmdpb::{CmdType, PutRequest, RaftCmdRequest, Request},
+    };
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use raftstore::coprocessor::{Cmd, CmdBatch, CmdObserveInfo, ObserveHandle};
     use raftstore::store::fsm::ChangeObserver;
     use rfstore::{
         errors::{Error as RfStoreError, Result as RaftStoreResult},
@@ -1525,6 +1705,13 @@ pub mod tests {
         config::{ReadableDuration, ReadableSize},
         worker::{ReceiverWrapper, dummy_scheduler},
     };
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use trace_event::cdc_trace::{
+        ApplyRowKind, CdcEventPayload, MultiBatchStage, NOT_APPLICABLE, drain_sorted,
+        set_cdc_trace_recorder,
+    };
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    use txn_types::{Lock, LockType, Write, WriteType};
 
     use super::*;
     use crate::{
@@ -3417,5 +3604,332 @@ pub mod tests {
             downstream,
         });
         assert!(suite.connections.is_empty());
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    fn cdc_trace_batch(observe_info: &CmdObserveInfo, region_id: u64) -> CmdBatch {
+        let mut batch = CmdBatch::new(observe_info, region_id);
+        batch.push(
+            observe_info,
+            region_id,
+            Cmd::new(11, 12, Default::default(), Default::default()),
+        );
+        batch
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    fn cdc_trace_apply_batch(observe_info: &CmdObserveInfo, region_id: u64) -> CmdBatch {
+        let make_cmd = |index, cf: &str, key: Key, value| {
+            let mut put = PutRequest::default();
+            put.set_cf(cf.to_owned());
+            put.set_key(key.into_encoded());
+            put.set_value(value);
+            let mut request = Request::default();
+            request.set_cmd_type(CmdType::Put);
+            request.set_put(put);
+            let mut raft_request = RaftCmdRequest::default();
+            raft_request.mut_requests().push(request);
+            Cmd::new(index, 20 + index, raft_request, Default::default())
+        };
+        let prewrite = Lock::new(
+            LockType::Put,
+            b"primary".to_vec(),
+            5.into(),
+            100,
+            Some(b"value".to_vec()),
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+        let commit = Write::new(WriteType::Put, 5.into(), Some(b"value".to_vec()));
+        let rollback = Write::new(WriteType::Rollback, 7.into(), None);
+        let mut batch = CmdBatch::new(observe_info, region_id);
+        batch.push(
+            observe_info,
+            region_id,
+            make_cmd(11, "lock", Key::from_raw(b"prewrite"), prewrite.to_bytes()),
+        );
+        batch.push(
+            observe_info,
+            region_id,
+            make_cmd(
+                12,
+                "write",
+                Key::from_raw(b"commit").append_ts(9.into()),
+                commit.as_ref().to_bytes(),
+            ),
+        );
+        batch.push(
+            observe_info,
+            region_id,
+            make_cmd(
+                13,
+                "write",
+                Key::from_raw(b"rollback").append_ts(7.into()),
+                rollback.as_ref().to_bytes(),
+            ),
+        );
+        batch
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    fn cdc_trace_stages() -> Vec<MultiBatchStage> {
+        drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::MultiBatch { stage, .. } => Some(stage),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_multi_batch_successful_ordering() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(32);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V2);
+        let mut delegate = Delegate::new(
+            1,
+            suite.sink_memory_quota.clone(),
+            Arc::new(AtomicCell::new(TxnExtraOp::ReadOldValue)),
+        );
+        let observe_info = CmdObserveInfo::from_handle(
+            delegate.handle.clone(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        assert!(delegate.init_lock_tracker());
+        let mut region = Region::default();
+        region.set_id(1);
+        delegate
+            .finish_scan_locks(region, Default::default())
+            .unwrap();
+        suite.capture_regions.insert(1, delegate);
+        let mut batches = vec![cdc_trace_apply_batch(&observe_info, 1)];
+
+        <CdcObserver as raftstore::coprocessor::CmdObserver>::on_flush_applied_cmd_batch(
+            &suite.observer,
+            batches[0].level,
+            &mut batches,
+        );
+        let task = suite
+            .task_rx
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap()
+            .unwrap();
+        suite.run(task);
+
+        let events = drain_sorted();
+        println!("typed CDC producer-to-terminal events: {events:?}");
+        let stages: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::MultiBatch { stage, .. } => Some(stage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            [
+                MultiBatchStage::EnqueueAttempt,
+                MultiBatchStage::Enqueued,
+                MultiBatchStage::Dequeued,
+                MultiBatchStage::Applied,
+            ]
+        );
+        let attempt_sequence = events
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.payload,
+                    CdcEventPayload::MultiBatch {
+                        stage: MultiBatchStage::EnqueueAttempt,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+            .sequence;
+        let task_events: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::MultiBatch {
+                    task_sequence,
+                    stage,
+                    batch_cdc_id,
+                    current_cdc_id,
+                    batch_count,
+                    command_count,
+                    first_index,
+                    last_index,
+                    ..
+                } => Some((
+                    task_sequence,
+                    stage,
+                    batch_cdc_id,
+                    current_cdc_id,
+                    batch_count,
+                    command_count,
+                    first_index,
+                    last_index,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(task_events[0].0, NOT_APPLICABLE);
+        assert!(
+            task_events[1..]
+                .iter()
+                .all(|event| event.0 == attempt_sequence)
+        );
+        assert!(task_events.iter().all(|event| event.4 == 1));
+        assert!(task_events.iter().all(|event| event.5 == 3));
+        assert!(task_events.iter().all(|event| event.6 == 11));
+        assert!(task_events.iter().all(|event| event.7 == 13));
+        assert_eq!(task_events[3].2, task_events[3].3);
+        assert_ne!(task_events[3].3, NOT_APPLICABLE);
+        let apply_rows: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::ApplyCommand {
+                    index,
+                    term,
+                    ordinal,
+                    row_kind,
+                    start_ts,
+                    commit_ts,
+                    ..
+                } => Some((index, term, ordinal, row_kind, start_ts, commit_ts)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            apply_rows,
+            [
+                (11, 31, 0, ApplyRowKind::Prewrite, 5, None),
+                (12, 32, 1, ApplyRowKind::Commit, 5, Some(9)),
+                (13, 33, 2, ApplyRowKind::Rollback, 7, None),
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_multi_batch_no_delegate() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V2);
+        let observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        suite.run(Task::MultiBatch {
+            multi: vec![cdc_trace_batch(&observe_info, 7)],
+            old_value_cb: Box::new(|_, _, _, _| Ok(None)),
+            txn_file_loader: None,
+            trace_task_sequence: 100,
+        });
+        assert_eq!(
+            cdc_trace_stages(),
+            [
+                MultiBatchStage::Dequeued,
+                MultiBatchStage::DroppedNoDelegate
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_multi_batch_failed_delegate() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V2);
+        let mut delegate = Delegate::new(1, suite.sink_memory_quota.clone(), Default::default());
+        let observe_info = CmdObserveInfo::from_handle(
+            delegate.handle.clone(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        delegate.mark_failed();
+        suite.capture_regions.insert(1, delegate);
+        suite.run(Task::MultiBatch {
+            multi: vec![cdc_trace_batch(&observe_info, 1)],
+            old_value_cb: Box::new(|_, _, _, _| Ok(None)),
+            txn_file_loader: None,
+            trace_task_sequence: 100,
+        });
+        assert_eq!(
+            cdc_trace_stages(),
+            [
+                MultiBatchStage::Dequeued,
+                MultiBatchStage::SkippedDelegateFailed,
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_multi_batch_stale_cdc_id() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V2);
+        let delegate = Delegate::new(1, suite.sink_memory_quota.clone(), Default::default());
+        suite.capture_regions.insert(1, delegate);
+        let stale_observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        suite.run(Task::MultiBatch {
+            multi: vec![cdc_trace_batch(&stale_observe_info, 1)],
+            old_value_cb: Box::new(|_, _, _, _| Ok(None)),
+            txn_file_loader: None,
+            trace_task_sequence: 100,
+        });
+        assert_eq!(
+            cdc_trace_stages(),
+            [
+                MultiBatchStage::Dequeued,
+                MultiBatchStage::DiscardedStaleCdcId,
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_multi_batch_delegate_error() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(16);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V2);
+        let delegate = Delegate::new(1, suite.sink_memory_quota.clone(), Default::default());
+        let observe_info = CmdObserveInfo::from_handle(
+            delegate.handle.clone(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        suite.observer.subscribe_region(1, delegate.handle.id);
+        suite.capture_regions.insert(1, delegate);
+        let mut batch = cdc_trace_batch(&observe_info, 1);
+        batch.cmds[0]
+            .response
+            .mut_header()
+            .set_error(ErrorHeader::default());
+        suite.run(Task::MultiBatch {
+            multi: vec![batch],
+            old_value_cb: Box::new(|_, _, _, _| Ok(None)),
+            txn_file_loader: None,
+            trace_task_sequence: 100,
+        });
+        assert_eq!(
+            cdc_trace_stages(),
+            [MultiBatchStage::Dequeued, MultiBatchStage::DelegateError]
+        );
+        set_cdc_trace_recorder(0);
     }
 }
