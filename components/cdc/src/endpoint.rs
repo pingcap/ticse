@@ -1707,8 +1707,8 @@ pub mod tests {
     };
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use trace_event::cdc_trace::{
-        ApplyRowKind, CdcEventPayload, KeyIdentity, MultiBatchStage, NOT_APPLICABLE, drain_sorted,
-        set_cdc_trace_recorder,
+        ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
+        MultiBatchStage, NOT_APPLICABLE, drain_sorted, set_cdc_trace_recorder,
     };
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use txn_types::{Lock, LockType, Write, WriteType};
@@ -3229,6 +3229,88 @@ pub mod tests {
         assert_eq!(ts, 3.into());
         assert_eq!(regions.len(), 1);
         assert!(regions.contains(&3));
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_finish_scan_locks_uses_current_delegate_identity() {
+        let _guard = CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut suite = mock_endpoint(&CdcConfig::default(), None, ApiVersion::V1);
+        let region_id = 60_004;
+        let mut delegate = Delegate::new(
+            region_id,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let observe_id = delegate.handle.id;
+        let cdc_id = trace_observe_id(observe_id);
+        assert!(delegate.init_lock_tracker());
+        suite.capture_regions.insert(region_id, delegate);
+        let mut region = Region::default();
+        region.set_id(region_id);
+        let mut locks = BTreeMap::new();
+        locks.insert(Key::from_raw(b"todo6-endpoint-scan"), MiniLock::from_ts(70));
+
+        suite.run(Task::FinishScanLocks {
+            observe_id,
+            region,
+            locks,
+        });
+
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::DelegateLock {
+                    action,
+                    region_id: 60_004,
+                    cdc_id: event_cdc_id,
+                    phase,
+                    key,
+                    start_ts,
+                    lock_count_delta,
+                    resulting_min_ts,
+                } if event_cdc_id == cdc_id => Some((
+                    action,
+                    phase,
+                    key,
+                    start_ts,
+                    lock_count_delta,
+                    resulting_min_ts,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    DelegateLockAction::ScanLoaded,
+                    LockTrackerPhase::Preparing,
+                    KeyIdentity {
+                        hash: 0,
+                        prefix: [0; 8],
+                        len: 0,
+                    },
+                    0,
+                    1,
+                    Some(70),
+                ),
+                (
+                    DelegateLockAction::ReplayComplete,
+                    LockTrackerPhase::Prepared,
+                    KeyIdentity {
+                        hash: 0,
+                        prefix: [0; 8],
+                        len: 0,
+                    },
+                    0,
+                    0,
+                    Some(70),
+                ),
+            ]
+        );
+        set_cdc_trace_recorder(0);
     }
 
     #[test]

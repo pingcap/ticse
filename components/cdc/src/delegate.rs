@@ -48,7 +48,8 @@ use tikv_util::{
 };
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
-    ApplyRowKind, CdcEventPayload, KeyIdentity, MultiBatchStage, record as record_cdc_trace,
+    ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
+    MultiBatchStage, record as record_cdc_trace,
 };
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
@@ -341,6 +342,26 @@ impl fmt::Debug for LockTracker {
     }
 }
 
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+impl LockTracker {
+    fn trace_phase(&self) -> LockTrackerPhase {
+        match self {
+            LockTracker::Pending => LockTrackerPhase::Pending,
+            LockTracker::Preparing(_) => LockTrackerPhase::Preparing,
+            LockTracker::Prepared { .. } => LockTrackerPhase::Prepared,
+        }
+    }
+
+    fn trace_min_ts(&self) -> Option<u64> {
+        match self {
+            LockTracker::Pending | LockTracker::Preparing(_) => None,
+            LockTracker::Prepared { locks, .. } => {
+                locks.values().map(|lock| lock.ts.into_inner()).min()
+            }
+        }
+    }
+}
+
 /// `MiniLock` is like `Lock`, but only contains fields that CDC cares about.
 #[derive(Eq, PartialEq, Debug)]
 pub struct MiniLock {
@@ -415,14 +436,24 @@ impl Drop for Delegate {
 
 impl Delegate {
     fn push_lock(&mut self, key: Key, start_ts: MiniLock) -> Result<isize> {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let key_identity = KeyIdentity::from_encoded(key.as_encoded());
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let trace_start_ts = start_ts.ts.into_inner();
         let bytes = key.approximate_heap_size();
         let mut lock_count_modify = 0;
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let action;
         match &mut self.lock_tracker {
             LockTracker::Pending => unreachable!(),
             LockTracker::Preparing(locks) => {
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Track { key, start_ts });
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    action = DelegateLockAction::BufferedTrack;
+                }
             }
             LockTracker::Prepared { locks, .. } => {
                 if locks.insert(key, start_ts).is_none() {
@@ -430,13 +461,32 @@ impl Delegate {
                     CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                     lock_count_modify = 1;
                 }
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    action = DelegateLockAction::EffectiveInsert;
+                }
             }
         }
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        record_cdc_trace(CdcEventPayload::DelegateLock {
+            action,
+            region_id: self.region_id,
+            cdc_id: trace_observe_id(self.handle.id),
+            phase: self.lock_tracker.trace_phase(),
+            key: key_identity,
+            start_ts: trace_start_ts,
+            lock_count_delta: i64::try_from(lock_count_modify).unwrap_or(0),
+            resulting_min_ts: self.lock_tracker.trace_min_ts(),
+        });
         Ok(lock_count_modify)
     }
 
     fn pop_lock(&mut self, key: Key, start_ts: TimeStamp) -> Result<isize> {
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let key_identity = KeyIdentity::from_encoded(key.as_encoded());
         let mut lock_count_modify = 0;
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let action;
         match &mut self.lock_tracker {
             LockTracker::Pending => unreachable!(),
             LockTracker::Preparing(locks) => {
@@ -444,6 +494,10 @@ impl Delegate {
                 self.memory_quota.alloc(bytes)?;
                 CDC_PENDING_BYTES_GAUGE.add(bytes as _);
                 locks.push(PendingLock::Untrack { key, start_ts });
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    action = DelegateLockAction::BufferedUntrack;
+                }
             }
             LockTracker::Prepared { locks, .. } => {
                 if let BTreeMapEntry::Occupied(x) = locks.entry(key) {
@@ -455,8 +509,23 @@ impl Delegate {
                         lock_count_modify = -1;
                     }
                 }
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    action = DelegateLockAction::EffectiveRemove;
+                }
             }
         }
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        record_cdc_trace(CdcEventPayload::DelegateLock {
+            action,
+            region_id: self.region_id,
+            cdc_id: trace_observe_id(self.handle.id),
+            phase: self.lock_tracker.trace_phase(),
+            key: key_identity,
+            start_ts: start_ts.into_inner(),
+            lock_count_delta: i64::try_from(lock_count_modify).unwrap_or(0),
+            resulting_min_ts: self.lock_tracker.trace_min_ts(),
+        });
         Ok(lock_count_modify)
     }
 
@@ -477,6 +546,24 @@ impl Delegate {
             LockTracker::Preparing(locks) => locks,
             _ => unreachable!(),
         };
+
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let scanned_lock_count = i64::try_from(locks.len()).unwrap_or(i64::MAX);
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        record_cdc_trace(CdcEventPayload::DelegateLock {
+            action: DelegateLockAction::ScanLoaded,
+            region_id: self.region_id,
+            cdc_id: trace_observe_id(self.handle.id),
+            phase: LockTrackerPhase::Preparing,
+            key: KeyIdentity {
+                hash: 0,
+                prefix: [0; 8],
+                len: 0,
+            },
+            start_ts: 0,
+            lock_count_delta: scanned_lock_count,
+            resulting_min_ts: locks.values().map(|lock| lock.ts.into_inner()).min(),
+        });
 
         let mut free_bytes = 0usize;
         for delta_lock in delta_locks {
@@ -508,7 +595,24 @@ impl Delegate {
         }
         self.memory_quota.alloc(alloc_bytes)?;
         CDC_PENDING_BYTES_GAUGE.add(alloc_bytes as _);
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let replayed_lock_count = i64::try_from(locks.len()).unwrap_or(i64::MAX);
         self.lock_tracker = LockTracker::Prepared { region, locks };
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        record_cdc_trace(CdcEventPayload::DelegateLock {
+            action: DelegateLockAction::ReplayComplete,
+            region_id: self.region_id,
+            cdc_id: trace_observe_id(self.handle.id),
+            phase: LockTrackerPhase::Prepared,
+            key: KeyIdentity {
+                hash: 0,
+                prefix: [0; 8],
+                len: 0,
+            },
+            start_ts: 0,
+            lock_count_delta: replayed_lock_count.saturating_sub(scanned_lock_count),
+            resulting_min_ts: self.lock_tracker.trace_min_ts(),
+        });
         Ok(())
     }
 
@@ -714,6 +818,11 @@ impl Delegate {
             }
         };
 
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let trace_region_id = self.region_id;
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        let trace_cdc_id = trace_observe_id(self.handle.id);
+
         let mut handle_downstream = |downstream: &mut Downstream| -> Option<TimeStamp> {
             if !downstream.state.load().ready_for_advancing_ts() {
                 advance.blocked_on_scan += 1;
@@ -723,10 +832,31 @@ impl Delegate {
 
             if downstream.lock_heap.is_none() {
                 let mut lock_heap = BTreeMap::<TimeStamp, isize>::new();
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                let mut loaded_lock_count = 0i64;
                 for (_, lock) in locks.range(downstream.observed_range.to_range()) {
                     let lock_count = lock_heap.entry(lock.ts).or_default();
                     *lock_count += 1;
+                    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                    {
+                        loaded_lock_count = loaded_lock_count.saturating_add(1);
+                    }
                 }
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                record_cdc_trace(CdcEventPayload::DelegateLock {
+                    action: DelegateLockAction::ScanLoaded,
+                    region_id: trace_region_id,
+                    cdc_id: trace_cdc_id,
+                    phase: LockTrackerPhase::Prepared,
+                    key: KeyIdentity {
+                        hash: 0,
+                        prefix: [0; 8],
+                        len: 0,
+                    },
+                    start_ts: 0,
+                    lock_count_delta: loaded_lock_count,
+                    resulting_min_ts: lock_heap.keys().next().map(|ts| ts.into_inner()),
+                });
                 downstream.lock_heap = Some(lock_heap);
             }
 
@@ -1039,6 +1169,10 @@ impl Delegate {
                 } as _;
                 row.v.txn_source = lock.txn_source;
                 set_event_row_type(&mut row.v, EventLogType::Prewrite);
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    row.trace_lock_key = Some(KeyIdentity::from_encoded(tracking_key.as_encoded()));
+                }
                 row.lock_count_modify =
                     self.push_lock(tracking_key, MiniLock::new(lock.ts, lock.txn_source))?;
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
@@ -1107,6 +1241,10 @@ impl Delegate {
                 // TODO: Support txn_source.
                 set_event_row_type(&mut row.v, EventLogType::Committed);
                 row.needs_old_value = Some(TimeStamp::from(value.version).prev());
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    row.trace_lock_key = Some(KeyIdentity::from_encoded(tracking_key.as_encoded()));
+                }
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
@@ -1158,6 +1296,10 @@ impl Delegate {
                 // update downstream lock heaps. `sink_downstream_tidb` applies
                 // `lock_count_modify` before filtering Unknown rows from the
                 // downstream event stream.
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    row.trace_lock_key = Some(KeyIdentity::from_encoded(tracking_key.as_encoded()));
+                }
                 row.lock_count_modify =
                     self.pop_lock(tracking_key, TimeStamp::from(user_meta.start_ts))?;
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
@@ -1386,6 +1528,8 @@ impl Delegate {
                 v,
                 lock_count_modify,
                 needs_old_value,
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_lock_key,
                 ..
             } in &mut entries
             {
@@ -1400,6 +1544,12 @@ impl Delegate {
 
                 if *lock_count_modify != 0 {
                     if let Some(lock_heap) = downstream.lock_heap.as_mut() {
+                        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                        let action = if *lock_count_modify > 0 {
+                            DelegateLockAction::EffectiveInsert
+                        } else {
+                            DelegateLockAction::EffectiveRemove
+                        };
                         match lock_heap.entry(v.start_ts.into()) {
                             BTreeMapEntry::Vacant(x) => {
                                 x.insert(*lock_count_modify);
@@ -1415,6 +1565,19 @@ impl Delegate {
                                     x.remove();
                                 }
                             }
+                        }
+                        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                        if let Some(key) = trace_lock_key {
+                            record_cdc_trace(CdcEventPayload::DelegateLock {
+                                action,
+                                region_id: self.region_id,
+                                cdc_id: trace_observe_id(self.handle.id),
+                                phase: LockTrackerPhase::Prepared,
+                                key: *key,
+                                start_ts: v.start_ts,
+                                lock_count_delta: i64::try_from(*lock_count_modify).unwrap_or(0),
+                                resulting_min_ts: lock_heap.keys().next().map(|ts| ts.into_inner()),
+                            });
                         }
                     }
                 }
@@ -1496,6 +1659,10 @@ impl Delegate {
                     // In next-gen, here must be a default cf modification or short value.
                     set_event_row_type(&mut row.v, EventLogType::Committed);
                 }
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    row.trace_lock_key = Some(KeyIdentity::from_encoded(key.as_encoded()));
+                }
                 row.lock_count_modify = self.pop_lock(key, start_ts)?;
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
                 record_apply(
@@ -1547,6 +1714,10 @@ impl Delegate {
 
                 assert_eq!(row.lock_count_modify, 0);
                 let mini_lock = MiniLock::new(row.v.start_ts, txn_source);
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                {
+                    row.trace_lock_key = Some(KeyIdentity::from_encoded(key.as_encoded()));
+                }
                 row.lock_count_modify = self.push_lock(key, mini_lock)?;
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
                 record_apply(
@@ -1656,6 +1827,8 @@ struct RowInBuilding {
     has_value: bool,
     lock_count_modify: isize,
     needs_old_value: Option<TimeStamp>,
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    trace_lock_key: Option<KeyIdentity>,
 }
 
 impl RowsBuilder {
@@ -1938,7 +2111,8 @@ mod tests {
     use tikv_util::{config::ReadableSize, memory::MemoryQuota};
     #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
     use trace_event::cdc_trace::{
-        ApplyRowKind, CdcEventPayload, KeyIdentity, drain_sorted, set_cdc_trace_recorder,
+        ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
+        drain_sorted, set_cdc_trace_recorder,
     };
 
     use super::*;
@@ -2841,5 +3015,345 @@ mod tests {
             .unwrap();
         assert_eq!(delegate.push_lock(key, MiniLock::new(10, 3)).unwrap(), 0);
         assert_eq!(quota.in_use(), after_first_track);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_delegate_lock_preparing_replay() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut delegate = Delegate::new(
+            60_001,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let cdc_id = trace_observe_id(delegate.handle.id);
+        let tracked_key = Key::from_raw(b"todo6-preparing-track");
+        let untracked_key = Key::from_raw(b"todo6-preparing-untrack");
+        let scanned_key = Key::from_raw(b"todo6-scan-lock");
+        assert!(delegate.init_lock_tracker());
+
+        delegate
+            .push_lock(tracked_key.clone(), MiniLock::from_ts(30))
+            .unwrap();
+        delegate
+            .pop_lock(untracked_key.clone(), TimeStamp::from(20))
+            .unwrap();
+        let mut scanned_locks = BTreeMap::new();
+        scanned_locks.insert(untracked_key.clone(), MiniLock::from_ts(20));
+        scanned_locks.insert(scanned_key, MiniLock::from_ts(40));
+        delegate
+            .finish_prepare_lock_tracker(Region::default(), scanned_locks)
+            .unwrap();
+
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::DelegateLock {
+                    action,
+                    region_id: 60_001,
+                    cdc_id: event_cdc_id,
+                    phase,
+                    key,
+                    start_ts,
+                    lock_count_delta,
+                    resulting_min_ts,
+                } if event_cdc_id == cdc_id => Some((
+                    action,
+                    phase,
+                    key,
+                    start_ts,
+                    lock_count_delta,
+                    resulting_min_ts,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    DelegateLockAction::BufferedTrack,
+                    LockTrackerPhase::Preparing,
+                    KeyIdentity::from_encoded(tracked_key.as_encoded()),
+                    30,
+                    0,
+                    None,
+                ),
+                (
+                    DelegateLockAction::BufferedUntrack,
+                    LockTrackerPhase::Preparing,
+                    KeyIdentity::from_encoded(untracked_key.as_encoded()),
+                    20,
+                    0,
+                    None,
+                ),
+                (
+                    DelegateLockAction::ScanLoaded,
+                    LockTrackerPhase::Preparing,
+                    KeyIdentity {
+                        hash: 0,
+                        prefix: [0; 8],
+                        len: 0,
+                    },
+                    0,
+                    2,
+                    Some(20),
+                ),
+                (
+                    DelegateLockAction::ReplayComplete,
+                    LockTrackerPhase::Prepared,
+                    KeyIdentity {
+                        hash: 0,
+                        prefix: [0; 8],
+                        len: 0,
+                    },
+                    0,
+                    0,
+                    Some(30),
+                ),
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_delegate_lock_prepared_changes() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut delegate = Delegate::new(
+            60_002,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let cdc_id = trace_observe_id(delegate.handle.id);
+        let key = Key::from_raw(b"todo6-prepared-key");
+        assert!(delegate.init_lock_tracker());
+        delegate
+            .finish_prepare_lock_tracker(Region::default(), BTreeMap::new())
+            .unwrap();
+        drain_sorted();
+
+        delegate
+            .push_lock(key.clone(), MiniLock::from_ts(50))
+            .unwrap();
+        delegate
+            .push_lock(key.clone(), MiniLock::from_ts(50))
+            .unwrap();
+        delegate.pop_lock(key.clone(), TimeStamp::from(49)).unwrap();
+        delegate.pop_lock(key.clone(), TimeStamp::from(50)).unwrap();
+
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::DelegateLock {
+                    action,
+                    region_id: 60_002,
+                    cdc_id: event_cdc_id,
+                    phase: LockTrackerPhase::Prepared,
+                    key: event_key,
+                    start_ts,
+                    lock_count_delta,
+                    resulting_min_ts,
+                } if event_cdc_id == cdc_id
+                    && event_key == KeyIdentity::from_encoded(key.as_encoded()) =>
+                {
+                    Some((action, start_ts, lock_count_delta, resulting_min_ts))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (DelegateLockAction::EffectiveInsert, 50, 1, Some(50)),
+                (DelegateLockAction::EffectiveInsert, 50, 0, Some(50)),
+                (DelegateLockAction::EffectiveRemove, 49, 0, Some(50)),
+                (DelegateLockAction::EffectiveRemove, 50, -1, None),
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_downstream_lock_heap_count_to_zero() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut delegate = Delegate::new(
+            60_003,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let cdc_id = trace_observe_id(delegate.handle.id);
+        assert!(delegate.init_lock_tracker());
+        delegate
+            .finish_prepare_lock_tracker(Region::default(), BTreeMap::new())
+            .unwrap();
+        let downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            RequestId(1),
+            ConnId::default(),
+            false,
+            ObservedRange::default(),
+        );
+        on_init_downstream(&downstream.get_state());
+        post_init_downstream(&downstream.get_state());
+        delegate.add_downstream(downstream);
+        delegate.on_min_ts(
+            TimeStamp::from(100),
+            TimeStamp::from(100),
+            &mut Advance::default(),
+        );
+        drain_sorted();
+
+        let row = |lock_count_modify| RowInBuilding {
+            v: EventRow {
+                key: b"todo6-downstream-key".to_vec(),
+                start_ts: 60,
+                ..Default::default()
+            },
+            lock_count_modify,
+            trace_lock_key: Some(KeyIdentity::from_encoded(
+                Key::from_raw(b"todo6-downstream-key").as_encoded(),
+            )),
+            ..Default::default()
+        };
+        delegate
+            .sink_downstream_tidb(
+                vec![row(1), row(1), row(-1), row(-1)],
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+
+        let key = Key::from_raw(b"todo6-downstream-key");
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::DelegateLock {
+                    action,
+                    region_id: 60_003,
+                    cdc_id: event_cdc_id,
+                    phase: LockTrackerPhase::Prepared,
+                    key: event_key,
+                    start_ts: 60,
+                    lock_count_delta,
+                    resulting_min_ts,
+                } if event_cdc_id == cdc_id
+                    && event_key == KeyIdentity::from_encoded(key.as_encoded()) =>
+                {
+                    Some((action, lock_count_delta, resulting_min_ts))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (DelegateLockAction::EffectiveInsert, 1, Some(60)),
+                (DelegateLockAction::EffectiveInsert, 1, Some(60)),
+                (DelegateLockAction::EffectiveRemove, -1, Some(60)),
+                (DelegateLockAction::EffectiveRemove, -1, None),
+            ]
+        );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_downstream_lock_heap_scan_load_and_remove() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut delegate = Delegate::new(
+            60_005,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let cdc_id = trace_observe_id(delegate.handle.id);
+        let key = Key::from_raw(b"todo6-downstream-scanned-key");
+        assert!(delegate.init_lock_tracker());
+        let mut locks = BTreeMap::new();
+        locks.insert(key.clone(), MiniLock::from_ts(80));
+        delegate
+            .finish_prepare_lock_tracker(Region::default(), locks)
+            .unwrap();
+        let downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            RequestId(1),
+            ConnId::default(),
+            false,
+            ObservedRange::default(),
+        );
+        on_init_downstream(&downstream.get_state());
+        post_init_downstream(&downstream.get_state());
+        delegate.add_downstream(downstream);
+        drain_sorted();
+
+        delegate.on_min_ts(
+            TimeStamp::from(100),
+            TimeStamp::from(100),
+            &mut Advance::default(),
+        );
+        delegate
+            .sink_downstream_tidb(
+                vec![RowInBuilding {
+                    v: EventRow {
+                        key: b"todo6-downstream-scanned-key".to_vec(),
+                        start_ts: 80,
+                        ..Default::default()
+                    },
+                    lock_count_modify: -1,
+                    trace_lock_key: Some(KeyIdentity::from_encoded(key.as_encoded())),
+                    ..Default::default()
+                }],
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+
+        let events: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::DelegateLock {
+                    action,
+                    region_id: 60_005,
+                    cdc_id: event_cdc_id,
+                    phase: LockTrackerPhase::Prepared,
+                    key,
+                    start_ts,
+                    lock_count_delta,
+                    resulting_min_ts,
+                } if event_cdc_id == cdc_id => {
+                    Some((action, key, start_ts, lock_count_delta, resulting_min_ts))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (
+                    DelegateLockAction::ScanLoaded,
+                    KeyIdentity {
+                        hash: 0,
+                        prefix: [0; 8],
+                        len: 0,
+                    },
+                    0,
+                    1,
+                    Some(80),
+                ),
+                (
+                    DelegateLockAction::EffectiveRemove,
+                    KeyIdentity::from_encoded(key.as_encoded()),
+                    80,
+                    -1,
+                    None,
+                ),
+            ]
+        );
+        set_cdc_trace_recorder(0);
     }
 }
