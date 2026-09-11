@@ -788,7 +788,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         bypass_locks,
                         !ctx.get_not_fill_cache(),
                         false,
-                    );
+                    )
+                    .with_access_locks(TsSet::vec_from_u64s(ctx.take_committed_locks()));
                     let res = if snap_store.is_snapshot_sync() {
                         if let Some(sample) = quota_sample.as_mut() {
                             let _guard = sample.observe_cpu();
@@ -1115,7 +1116,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         _isolation_level,
                         fill_cache,
                         bypass_locks,
-                        _access_locks,
+                        access_locks,
                         region_id,
                         query_guard,
                         id,
@@ -1134,7 +1135,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     bypass_locks,
                                     fill_cache,
                                     false,
-                                );
+                                )
+                                .with_access_locks(access_locks);
                                 let mut stat = Statistics::default();
                                 let v = if cloud_store.is_snapshot_sync() {
                                     cloud_store.get(&key, &mut stat)
@@ -1308,6 +1310,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             !ctx.get_not_fill_cache(),
                             false,
                         )
+                        .with_access_locks(TsSet::from_u64s(ctx.take_committed_locks()))
                         .with_read_reschedule_options(read_reschedule_options);
                         let mut stats = Statistics::default();
                         let res = if let Some(sample) = quota_sample.as_mut() {
