@@ -50,7 +50,7 @@ use tikv_util::{
 use trace_event::cdc_trace::{
     ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
     MinTsBlockedReason, MinTsPdResult, MinTsStage, MinTsTrackerState, MultiBatchStage,
-    NOT_APPLICABLE, SinkKind, record as record_cdc_trace,
+    NOT_APPLICABLE, SinkKind, SinkResult, record as record_cdc_trace,
 };
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
@@ -289,6 +289,19 @@ impl Downstream {
             None
         };
         if self.sink.is_none() {
+            #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+            if let Some((region_id, entry_count, min_ts, max_ts)) = sink_trace {
+                record_cdc_trace(CdcEventPayload::Sink {
+                    kind: SinkKind::Committed,
+                    conn_id: self.conn_id.into_inner() as u64,
+                    request_id: self.req_id.0,
+                    region_id,
+                    entry_count,
+                    min_ts,
+                    max_ts,
+                    result: SinkResult::NoSink,
+                });
+            }
             info!("cdc drop event, no sink"; "downstream_id" => ?self.id,
                 "request_id" => ?self.req_id, "conn_id" => ?self.conn_id);
             return Err(Error::Sink(SendError::Disconnected));
@@ -2265,6 +2278,39 @@ mod tests {
         let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
         set_cdc_trace_recorder(16);
 
+        let no_sink_conn_id = ConnId::new();
+        let no_sink_request_id = RequestId(60_079);
+        let no_sink_downstream = Downstream::new(
+            String::new(),
+            RegionEpoch::default(),
+            no_sink_request_id,
+            no_sink_conn_id,
+            false,
+            ObservedRange::default(),
+        );
+        let no_sink_event = Event {
+            region_id: 60_080,
+            event: Some(Event_oneof_event::Entries(EventEntries {
+                entries: vec![
+                    EventRow {
+                        commit_ts: 79,
+                        ..Default::default()
+                    },
+                    EventRow {
+                        commit_ts: 73,
+                        ..Default::default()
+                    },
+                ]
+                .into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(matches!(
+            no_sink_downstream.sink_event(no_sink_event, false),
+            Err(Error::Sink(SendError::Disconnected))
+        ));
+
         let disconnected_conn_id = ConnId::new();
         let disconnected_request_id = RequestId(60_081);
         let (disconnected_sink, disconnected_drain) = channel(
@@ -2356,6 +2402,15 @@ mod tests {
         assert_eq!(
             events,
             [
+                (
+                    no_sink_conn_id.into_inner() as u64,
+                    no_sink_request_id.0,
+                    60_080,
+                    2,
+                    73,
+                    79,
+                    SinkResult::NoSink,
+                ),
                 (
                     disconnected_conn_id.into_inner() as u64,
                     disconnected_request_id.0,

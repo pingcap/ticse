@@ -200,6 +200,8 @@ pub enum SinkKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SinkResult {
     Accepted,
+    /// The downstream had no sink, so no channel send was attempted.
+    NoSink,
     Disconnected,
     Full,
     Congested,
@@ -317,7 +319,8 @@ pub enum CdcEventPayload {
         computed_advanced_to: u64,
         final_advanced_to: u64,
     },
-    /// One committed/resolved chunk handed to a downstream sink, recorded
+    /// One committed/resolved chunk offered to a downstream sink. An absent
+    /// sink is recorded before returning; attempted sends are recorded
     /// immediately after the synchronous send call. Never per row.
     Sink {
         kind: SinkKind,
