@@ -510,24 +510,22 @@ impl ServiceWorker {
             (
                 ObjectStorageTransition::Enable {
                     epoch_id: writer_position.0,
-                    callback,
                 },
                 Some(writer_position),
             )
         } else {
-            (ObjectStorageTransition::Disable { callback }, None)
+            (ObjectStorageTransition::Disable, None)
         };
 
         self.lightweight.store(enabled, Ordering::SeqCst);
-        let task = ObjectStorageTask::SetEnabled(transition);
-        if let Err(SendError(ObjectStorageTask::SetEnabled(transition))) =
+        let task = ObjectStorageTask::SetEnabled {
+            transition,
+            callback,
+        };
+        if let Err(SendError(ObjectStorageTask::SetEnabled { callback, .. })) =
             dfs_worker_handle.task_sender.send(task)
         {
             self.lightweight.store(!enabled, Ordering::SeqCst);
-            let callback = match transition {
-                ObjectStorageTransition::Enable { callback, .. }
-                | ObjectStorageTransition::Disable { callback } => callback,
-            };
             let _ = callback.send(Err(Error::Backup("dfs worker is closed".to_string())));
             return;
         }
