@@ -873,6 +873,52 @@ mod tests {
         Lock::new(lock_type, primary.to_vec(), ts, 0, None, 0.into(), 1, ts)
     }
 
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[tokio::test]
+    async fn test_cdc_trace_global_min_sampling_order() {
+        use trace_event::cdc_trace::{self, CdcEventPayload, CmLockAction};
+
+        let _serial = crate::key_handle::CDC_TRACE_TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cdc_trace::set_cdc_trace_recorder(8192);
+
+        let concurrency_manager = ConcurrencyManager::new(1.into());
+        assert_eq!(concurrency_manager.global_min_lock_ts(), None);
+        let key = Key::from_raw(b"cdc-trace-global-min");
+        let guard = concurrency_manager.lock_key(&key).await;
+        guard.with_lock(|l| *l = Some(new_lock(10, b"a", LockType::Put)));
+        // The insert must be traced before any positive global minimum.
+        assert_eq!(concurrency_manager.global_min_lock_ts(), Some(10.into()));
+        drop(guard);
+        // The removal must be traced before the minimum falls back to `None`.
+        assert_eq!(concurrency_manager.global_min_lock_ts(), None);
+
+        let expected_key = trace_event::cdc_trace::KeyIdentity::from_encoded(key.as_encoded());
+        let events: Vec<_> = cdc_trace::drain_sorted()
+            .into_iter()
+            .filter(|event| {
+                matches!(
+                    event.payload,
+                    CdcEventPayload::CmLock { key, .. } if key == expected_key
+                )
+            })
+            .collect();
+        let actions: Vec<_> = events
+            .iter()
+            .map(|event| match event.payload {
+                CdcEventPayload::CmLock { action, .. } => action,
+                other => panic!("unexpected payload {:?}", other),
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            vec![CmLockAction::Inserted, CmLockAction::RemovedByGuardDrop]
+        );
+        assert!(events[0].sequence < events[1].sequence);
+        cdc_trace::set_cdc_trace_recorder(0);
+    }
+
     #[tokio::test]
     async fn test_global_min_lock_ts() {
         let concurrency_manager = ConcurrencyManager::new(1.into());
