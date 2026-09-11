@@ -18,8 +18,8 @@ use std::{
     hash::{Hash, Hasher},
     io::Write,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -246,6 +246,9 @@ pub enum CdcEventPayload {
         region_id: u64,
         /// Current delegate `cdc_id`.
         cdc_id: u64,
+        /// The affected downstream heap, or [`NOT_APPLICABLE`] for
+        /// delegate-wide tracker/map changes.
+        downstream_id: u64,
         phase: LockTrackerPhase,
         /// A zeroed identity (`len == 0`) marks whole-map actions
         /// (`ReplayComplete`, `ScanLoaded`), which real keys cannot have.
@@ -553,6 +556,7 @@ mod tests {
     #[test]
     fn test_cdc_trace_event_is_bounded() {
         assert!(std::mem::size_of::<CdcTraceEvent>() <= 128);
+        assert_eq!(std::mem::size_of::<CdcTraceEvent>(), 104);
         assert_eq!(std::mem::size_of::<KeyIdentity>(), 24);
         // No variant may own variable-sized data.
         assert_eq!(std::mem::size_of::<CdcEventPayload>(), 96);

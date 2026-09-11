@@ -3265,6 +3265,7 @@ pub mod tests {
                     action,
                     region_id: 60_004,
                     cdc_id: event_cdc_id,
+                    downstream_id,
                     phase,
                     key,
                     start_ts,
@@ -3272,6 +3273,7 @@ pub mod tests {
                     resulting_min_ts,
                 } if event_cdc_id == cdc_id => Some((
                     action,
+                    downstream_id,
                     phase,
                     key,
                     start_ts,
@@ -3286,6 +3288,7 @@ pub mod tests {
             [
                 (
                     DelegateLockAction::ScanLoaded,
+                    NOT_APPLICABLE,
                     LockTrackerPhase::Preparing,
                     KeyIdentity {
                         hash: 0,
@@ -3298,6 +3301,7 @@ pub mod tests {
                 ),
                 (
                     DelegateLockAction::ReplayComplete,
+                    NOT_APPLICABLE,
                     LockTrackerPhase::Prepared,
                     KeyIdentity {
                         hash: 0,

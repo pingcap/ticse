@@ -49,7 +49,7 @@ use tikv_util::{
 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
 use trace_event::cdc_trace::{
     ApplyRowKind, CdcEventPayload, DelegateLockAction, KeyIdentity, LockTrackerPhase,
-    MultiBatchStage, record as record_cdc_trace,
+    MultiBatchStage, NOT_APPLICABLE, record as record_cdc_trace,
 };
 use txn_types::{Key, Lock, LockType, TimeStamp, WriteBatchFlags, WriteRef, WriteType};
 
@@ -112,6 +112,11 @@ pub struct DownstreamId(usize);
 impl DownstreamId {
     pub fn new() -> DownstreamId {
         DownstreamId(DOWNSTREAM_ID_ALLOC.fetch_add(1, Ordering::SeqCst))
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    const fn trace_id(self) -> u64 {
+        self.0 as u64
     }
 }
 
@@ -472,6 +477,7 @@ impl Delegate {
             action,
             region_id: self.region_id,
             cdc_id: trace_observe_id(self.handle.id),
+            downstream_id: NOT_APPLICABLE,
             phase: self.lock_tracker.trace_phase(),
             key: key_identity,
             start_ts: trace_start_ts,
@@ -520,6 +526,7 @@ impl Delegate {
             action,
             region_id: self.region_id,
             cdc_id: trace_observe_id(self.handle.id),
+            downstream_id: NOT_APPLICABLE,
             phase: self.lock_tracker.trace_phase(),
             key: key_identity,
             start_ts: start_ts.into_inner(),
@@ -554,6 +561,7 @@ impl Delegate {
             action: DelegateLockAction::ScanLoaded,
             region_id: self.region_id,
             cdc_id: trace_observe_id(self.handle.id),
+            downstream_id: NOT_APPLICABLE,
             phase: LockTrackerPhase::Preparing,
             key: KeyIdentity {
                 hash: 0,
@@ -603,6 +611,7 @@ impl Delegate {
             action: DelegateLockAction::ReplayComplete,
             region_id: self.region_id,
             cdc_id: trace_observe_id(self.handle.id),
+            downstream_id: NOT_APPLICABLE,
             phase: LockTrackerPhase::Prepared,
             key: KeyIdentity {
                 hash: 0,
@@ -847,6 +856,7 @@ impl Delegate {
                     action: DelegateLockAction::ScanLoaded,
                     region_id: trace_region_id,
                     cdc_id: trace_cdc_id,
+                    downstream_id: downstream.id.trace_id(),
                     phase: LockTrackerPhase::Prepared,
                     key: KeyIdentity {
                         hash: 0,
@@ -1572,6 +1582,7 @@ impl Delegate {
                                 action,
                                 region_id: self.region_id,
                                 cdc_id: trace_observe_id(self.handle.id),
+                                downstream_id: downstream.id.trace_id(),
                                 phase: LockTrackerPhase::Prepared,
                                 key: *key,
                                 start_ts: v.start_ts,
@@ -3053,6 +3064,7 @@ mod tests {
                     action,
                     region_id: 60_001,
                     cdc_id: event_cdc_id,
+                    downstream_id,
                     phase,
                     key,
                     start_ts,
@@ -3060,6 +3072,7 @@ mod tests {
                     resulting_min_ts,
                 } if event_cdc_id == cdc_id => Some((
                     action,
+                    downstream_id,
                     phase,
                     key,
                     start_ts,
@@ -3074,6 +3087,7 @@ mod tests {
             [
                 (
                     DelegateLockAction::BufferedTrack,
+                    NOT_APPLICABLE,
                     LockTrackerPhase::Preparing,
                     KeyIdentity::from_encoded(tracked_key.as_encoded()),
                     30,
@@ -3082,6 +3096,7 @@ mod tests {
                 ),
                 (
                     DelegateLockAction::BufferedUntrack,
+                    NOT_APPLICABLE,
                     LockTrackerPhase::Preparing,
                     KeyIdentity::from_encoded(untracked_key.as_encoded()),
                     20,
@@ -3090,6 +3105,7 @@ mod tests {
                 ),
                 (
                     DelegateLockAction::ScanLoaded,
+                    NOT_APPLICABLE,
                     LockTrackerPhase::Preparing,
                     KeyIdentity {
                         hash: 0,
@@ -3102,6 +3118,7 @@ mod tests {
                 ),
                 (
                     DelegateLockAction::ReplayComplete,
+                    NOT_APPLICABLE,
                     LockTrackerPhase::Prepared,
                     KeyIdentity {
                         hash: 0,
@@ -3151,6 +3168,7 @@ mod tests {
                     action,
                     region_id: 60_002,
                     cdc_id: event_cdc_id,
+                    downstream_id: NOT_APPLICABLE,
                     phase: LockTrackerPhase::Prepared,
                     key: event_key,
                     start_ts,
@@ -3199,6 +3217,7 @@ mod tests {
             false,
             ObservedRange::default(),
         );
+        let downstream_id = downstream.id.trace_id();
         on_init_downstream(&downstream.get_state());
         post_init_downstream(&downstream.get_state());
         delegate.add_downstream(downstream);
@@ -3236,12 +3255,14 @@ mod tests {
                     action,
                     region_id: 60_003,
                     cdc_id: event_cdc_id,
+                    downstream_id: event_downstream_id,
                     phase: LockTrackerPhase::Prepared,
                     key: event_key,
                     start_ts: 60,
                     lock_count_delta,
                     resulting_min_ts,
                 } if event_cdc_id == cdc_id
+                    && event_downstream_id == downstream_id
                     && event_key == KeyIdentity::from_encoded(key.as_encoded()) =>
                 {
                     Some((action, lock_count_delta, resulting_min_ts))
@@ -3287,6 +3308,7 @@ mod tests {
             false,
             ObservedRange::default(),
         );
+        let downstream_id = downstream.id.trace_id();
         on_init_downstream(&downstream.get_state());
         post_init_downstream(&downstream.get_state());
         delegate.add_downstream(downstream);
@@ -3320,12 +3342,13 @@ mod tests {
                     action,
                     region_id: 60_005,
                     cdc_id: event_cdc_id,
+                    downstream_id: event_downstream_id,
                     phase: LockTrackerPhase::Prepared,
                     key,
                     start_ts,
                     lock_count_delta,
                     resulting_min_ts,
-                } if event_cdc_id == cdc_id => {
+                } if event_cdc_id == cdc_id && event_downstream_id == downstream_id => {
                     Some((action, key, start_ts, lock_count_delta, resulting_min_ts))
                 }
                 _ => None,
@@ -3354,6 +3377,86 @@ mod tests {
                 ),
             ]
         );
+        set_cdc_trace_recorder(0);
+    }
+
+    #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+    #[test]
+    fn test_cdc_trace_identical_heap_changes_distinguish_downstreams() {
+        let _guard = crate::endpoint::CDC_TRACE_TEST_SERIAL.lock().unwrap();
+        set_cdc_trace_recorder(4096);
+        let mut delegate = Delegate::new(
+            60_006,
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            Default::default(),
+        );
+        let cdc_id = trace_observe_id(delegate.handle.id);
+        assert!(delegate.init_lock_tracker());
+        delegate
+            .finish_prepare_lock_tracker(Region::default(), BTreeMap::new())
+            .unwrap();
+        let mut expected_downstream_ids = Vec::new();
+        for request_id in [1, 2] {
+            let downstream = Downstream::new(
+                String::new(),
+                RegionEpoch::default(),
+                RequestId(request_id),
+                ConnId::default(),
+                false,
+                ObservedRange::default(),
+            );
+            expected_downstream_ids.push(downstream.id.trace_id());
+            on_init_downstream(&downstream.get_state());
+            post_init_downstream(&downstream.get_state());
+            delegate.add_downstream(downstream);
+        }
+        delegate.on_min_ts(
+            TimeStamp::from(100),
+            TimeStamp::from(100),
+            &mut Advance::default(),
+        );
+        drain_sorted();
+
+        let key = Key::from_raw(b"todo6-identical-downstream-key");
+        delegate
+            .sink_downstream_tidb(
+                vec![RowInBuilding {
+                    v: EventRow {
+                        key: b"todo6-identical-downstream-key".to_vec(),
+                        start_ts: 90,
+                        ..Default::default()
+                    },
+                    lock_count_modify: 1,
+                    trace_lock_key: Some(KeyIdentity::from_encoded(key.as_encoded())),
+                    ..Default::default()
+                }],
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+
+        let downstream_ids: Vec<_> = drain_sorted()
+            .into_iter()
+            .filter_map(|event| match event.payload {
+                CdcEventPayload::DelegateLock {
+                    action: DelegateLockAction::EffectiveInsert,
+                    region_id: 60_006,
+                    cdc_id: event_cdc_id,
+                    downstream_id,
+                    phase: LockTrackerPhase::Prepared,
+                    key: event_key,
+                    start_ts: 90,
+                    lock_count_delta: 1,
+                    resulting_min_ts: Some(90),
+                } if event_cdc_id == cdc_id
+                    && event_key == KeyIdentity::from_encoded(key.as_encoded()) =>
+                {
+                    Some(downstream_id)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downstream_ids, expected_downstream_ids);
+        assert_ne!(downstream_ids[0], downstream_ids[1]);
         set_cdc_trace_recorder(0);
     }
 }
