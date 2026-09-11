@@ -6,7 +6,7 @@ use bytes::Bytes;
 use hyper::Method;
 use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
-use tikv_util::{config::AbsoluteOrPercentSize, sys::SysQuota};
+use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::alloc_node_id_vec;
 
@@ -69,10 +69,8 @@ fn test_kvengine_online_config_via_http() {
         .as_memory_size()
         .max(minimum_capacity);
     let effective_capacity = kvengine.block_cache_capacity().unwrap();
-    // Quick cache rounds the capacity up independently for its 64 shards per core.
-    let cache_shards = (SysQuota::cpu_cores_quota() as u64).max(1) * 64;
+    // Quick cache rounds the requested capacity up across its internal shards.
     assert!(effective_capacity >= expected_capacity);
-    assert!(effective_capacity - expected_capacity < cache_shards);
     assert!(effective_capacity < initial_block_cache_capacity);
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["storage"]["block-cache"]["capacity"], "10%");

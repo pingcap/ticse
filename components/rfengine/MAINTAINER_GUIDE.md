@@ -934,12 +934,8 @@ Rule of thumb:
 - `compaction_concurrency` limits how many sub-compaction workers can generate
   rlog files for one epoch at the same time.
 - `compaction_batch_size` caps the peer count of each sub-compaction task.
-- When omitted, `compaction_concurrency` restores the CPU core reserved for
-  sidecars, then selects one worker per nominal eight-core tier using floor
-  division and clamps the result to `[2, 4]`, preserving the previous minimum
-  default. CPU quotas of 3, 7, 15, and 31 cores therefore produce 2, 2, 2, and
-  4 workers.
-- An explicit value takes precedence over this calculation.
+- The default `compaction_concurrency` is 2. An explicit value takes
+  precedence.
 - Both settings must be at least `1`; rfengine now rejects `0` during config
   validation and engine open instead of silently coercing it to `1`.
 - Planning is still size-aware: heavier peer batches are spread across tasks to
@@ -995,11 +991,7 @@ durability and retention implications.
 
 - Only used when lightweight backup and snapshot rlog multipart upload are
   enabled.
-- When omitted, the startup default restores the CPU core reserved for sidecars,
-  then selects one upload per nominal four-core tier using floor division and
-  clamps the result to `[1, 4]`. CPU quotas of 3, 7, 15, and 31 cores therefore
-  produce concurrency values of 1, 2, 4, and 4.
-- An explicit value takes precedence over this calculation.
+- The default is 4. An explicit value takes precedence.
 - Bounds the number of snapshot rlog parts uploading concurrently, limiting
   memory used by part buffers during large snapshot backup.
 

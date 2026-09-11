@@ -26,6 +26,7 @@
 
 ## Memory usage limit for the TiKV instance. Generally it's unnecessary to configure it
 ## explicitly, in which case it will be set to 75% of the process-visible memory quota.
+## The legacy value 0B is treated as omitted and uses the same derived default.
 ## This leaves 25% memory for the OS and page cache. A percentage block-cache capacity is
 ## independent of this limit, so reducing the cache does not reduce memory available to other
 ## TiKV components.

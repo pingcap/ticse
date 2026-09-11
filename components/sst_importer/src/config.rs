@@ -3,16 +3,13 @@
 
 use std::{error::Error, result::Result};
 
-use tikv_util::{
-    config::{ReadableDuration, cpu_tier_for_default_config},
-    sys::SysQuota,
-};
+use tikv_util::{config::ReadableDuration, sys::SysQuota};
 
 const CPU_CORES_PER_IMPORT_THREAD: usize = 2;
 const MAX_DEFAULT_IMPORT_THREADS: usize = 8;
 
 fn default_num_threads(cpu_cores_quota: f64) -> usize {
-    cpu_tier_for_default_config(cpu_cores_quota, CPU_CORES_PER_IMPORT_THREAD)
+    (cpu_cores_quota.floor() as usize / CPU_CORES_PER_IMPORT_THREAD)
         .clamp(1, MAX_DEFAULT_IMPORT_THREADS)
 }
 
@@ -22,8 +19,8 @@ fn default_num_threads(cpu_cores_quota: f64) -> usize {
 pub struct Config {
     /// Number of threads that handle import RPC requests.
     ///
-    /// The default follows the nominal 2-core CPU tier after restoring the core
-    /// reserved for sidecars, clamped to [1, 8].
+    /// The default is one thread per two process-visible CPU cores, using floor
+    /// division and clamped to [1, 8].
     pub num_threads: usize,
     pub stream_channel_window: usize,
     /// The timeout for going back into normal mode from import mode.
@@ -84,7 +81,7 @@ mod tests {
             default_num_threads(SysQuota::cpu_cores_quota())
         );
 
-        for (cpu_cores, expected) in [(3.0, 2), (7.0, 4), (15.0, 8), (31.0, 8)] {
+        for (cpu_cores, expected) in [(3.0, 1), (7.0, 3), (15.0, 7), (31.0, 8)] {
             assert_eq!(
                 default_num_threads(cpu_cores),
                 expected,

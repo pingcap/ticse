@@ -3001,6 +3001,11 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
+        // `0B` is the historical spelling for an omitted memory limit.
+        if self.memory_usage_limit == Some(ReadableSize(0)) {
+            self.memory_usage_limit = None;
+        }
+
         let total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
             if memory_usage_limit.0 > total_mem_quota {
@@ -5455,6 +5460,21 @@ mod tests {
             cfg.memory_usage_limit,
             Some(TikvConfig::suggested_memory_usage_limit())
         );
+
+        // The legacy 0B spelling has the same semantics as an omitted limit.
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(0));
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.memory_usage_limit,
+            Some(TikvConfig::suggested_memory_usage_limit())
+        );
+
+        let mut cfg = TikvConfig::default();
+        cfg.memory_usage_limit = Some(ReadableSize(0));
+        cfg.storage.block_cache.capacity = Some(config::AbsoluteOrPercentSize::Percent(90.0));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("exceeds memory-usage-limit"), "{}", err);
 
         let mut cfg = TikvConfig::default();
         cfg.memory_usage_limit = None;
