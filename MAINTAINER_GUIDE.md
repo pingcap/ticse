@@ -545,6 +545,12 @@ Keyspace fairness and admission:
   them is ever active for a given scan. `ScanRescheduleOptions` carries both
   the key cadence and the fallback slice, so a request snapshots one policy
   instead of threading independent scalars.
+- Transactional key-only scans must return visible keys with empty values in
+  both synchronous and asynchronous CloudStore scanners. Check visibility and
+  skip tombstones using the stored value before omitting the response payload;
+  key-only mode does not bypass locks, MVCC checks, bounds, or scan direction.
+  This keeps descriptor/name inventories from returning large stored values
+  that clients did not request and exceeding their gRPC response limits.
 - Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
   not fold scheduling policy into that capability. Point reads and scanner
   construction use async implementations only for non-local snapshots.

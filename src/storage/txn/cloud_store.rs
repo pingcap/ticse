@@ -218,7 +218,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     async fn scanner(
         &mut self,
         desc: bool,
-        _key_only: bool,
+        key_only: bool,
         check_has_newer_ts_data: bool,
         load_commit_ts: bool,
         lower_bound: Option<Key>,
@@ -234,15 +234,18 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "upper_bound" => ?upper_bound
         );
 
-        self.scanner_inner(
-            desc,
-            lower_bound,
-            upper_bound,
-            false,
-            check_has_newer_ts_data,
-            load_commit_ts,
-        )
-        .await
+        let mut scanner = self
+            .scanner_inner(
+                desc,
+                lower_bound,
+                upper_bound,
+                false,
+                check_has_newer_ts_data,
+                load_commit_ts,
+            )
+            .await?;
+        scanner.key_only = key_only;
+        Ok(scanner)
     }
 
     fn get_kvengine_snap(&self) -> Option<kvengine::SnapAccess> {
@@ -985,6 +988,7 @@ pub struct CloudStoreScanner {
     lower_bound: Bytes,
     upper_bound: Bytes,
     output_delete: bool,
+    key_only: bool,
     met_newer_ts_data: NewerTsCheckState,
     load_commit_ts: bool,
     fair_cpu_checkpoint_entries: usize,
@@ -1021,6 +1025,7 @@ impl CloudStoreScanner {
             lower_bound,
             upper_bound,
             output_delete,
+            key_only: false,
             met_newer_ts_data: if check_has_newer_ts_data {
                 NewerTsCheckState::NotMetYet
             } else {
@@ -1133,7 +1138,14 @@ impl CloudStoreScanner {
                 // Tick processed_key because it's visible to user.
                 self.stats.write.processed_keys += 1;
                 self.stats.processed_size += key_len + val.len();
-                return Ok(Some((key, user_meta, val.to_vec())));
+                // Determine visibility from the stored value before omitting it.
+                // An empty stored value is a tombstone, even for key-only scans.
+                let value = if self.key_only {
+                    Vec::new()
+                } else {
+                    val.to_vec()
+                };
+                return Ok(Some((key, user_meta, value)));
             }
             self.stats.write.next_tombstone += 1;
             self.iter.next().await;
@@ -1546,6 +1558,84 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_cloud_store_key_only_scans_preserve_visibility_and_order() {
+        for is_sync in [true, false] {
+            let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+            let kb = engine.key_builder();
+            let keys: Vec<_> = (40..43).map(|i| kb.i_to_outer_key(i)).collect();
+            let value = vec![b'x'; 2 * 1024 * 1024];
+            for key in &keys {
+                write_value(&applier_tx, key, &value, 100, 110);
+            }
+            write_delete(&applier_tx, &keys[1], 120, 130);
+            for desc in [false, true] {
+                for key_only in [false, true] {
+                    let mut store = cloud_store(&engine, 200);
+                    let lower = Some(Key::from_raw(&kb.i_to_outer_key(40)));
+                    let upper = Some(Key::from_raw(&kb.i_to_outer_key(43)));
+                    let mut scanner = if is_sync {
+                        store
+                            .scanner(desc, key_only, false, false, lower, upper)
+                            .unwrap()
+                    } else {
+                        block_on(store.scanner_async(desc, key_only, false, false, lower, upper))
+                            .unwrap()
+                    };
+                    let mut expected = vec![keys[0].clone(), keys[2].clone()];
+                    if desc {
+                        expected.reverse();
+                    }
+                    for expected_key in expected {
+                        let (key, actual_value) = if is_sync {
+                            scanner.next().unwrap().unwrap()
+                        } else {
+                            block_on(scanner.next_async()).unwrap().unwrap()
+                        };
+                        assert_eq!(key, Key::from_raw(&expected_key));
+                        assert_eq!(
+                            actual_value.as_slice(),
+                            if key_only { &[] } else { &value[..] }
+                        );
+                    }
+                    let end = if is_sync {
+                        scanner.next().unwrap()
+                    } else {
+                        block_on(scanner.next_async()).unwrap()
+                    };
+                    assert!(end.is_none());
+                }
+            }
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(
+                LOCK_CF,
+                &keys[0],
+                &lock_bytes_with_type(&keys[0], 150, LockType::Put),
+                0,
+                &[],
+                0,
+            );
+            write_data(wb, &applier_tx);
+            let mut store = cloud_store(&engine, 200);
+            let lower = Some(Key::from_raw(&kb.i_to_outer_key(40)));
+            let upper = Some(Key::from_raw(&kb.i_to_outer_key(43)));
+            let mut scanner = if is_sync {
+                store
+                    .scanner(false, true, false, false, lower, upper)
+                    .unwrap()
+            } else {
+                block_on(store.scanner_async(false, true, false, false, lower, upper)).unwrap()
+            };
+            let locked = if is_sync {
+                scanner.next()
+            } else {
+                block_on(scanner.next_async())
+            };
+            assert!(locked.is_err(), "key-only scans must still check locks");
+        }
     }
 
     #[test]
