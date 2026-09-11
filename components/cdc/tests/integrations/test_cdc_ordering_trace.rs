@@ -23,9 +23,30 @@ fn event_sequence(events: &[CdcTraceEvent], predicate: impl Fn(&CdcEventPayload)
         .sequence
 }
 
+#[cfg(feature = "failpoints")]
+fn drain_until(
+    events: &mut Vec<CdcTraceEvent>,
+    predicate: impl Fn(&CdcTraceEvent) -> bool,
+    timeout: std::time::Duration,
+) -> Option<u64> {
+    let wait_started = Instant::now();
+    loop {
+        events.extend(cdc_trace::drain_sorted());
+        if let Some(event) = events.iter().find(|event| predicate(event)) {
+            return Some(event.sequence);
+        }
+        if wait_started.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
     let _serial = TRACE_TEST_SERIAL.lock().unwrap();
+    #[cfg(feature = "failpoints")]
+    let _fail_scenario = fail::FailScenario::setup();
     cdc_trace::set_cdc_trace_recorder(16_384);
     let mut suite = TestSuite::new(1, ApiVersion::V2);
     let region = get_ready_region(&mut suite, b"xkey0");
@@ -57,6 +78,58 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
     prewrite_req.lock_ttl = 3_000;
     prewrite_req.min_commit_ts = start_ts.next().into_inner();
     prewrite_req.use_async_commit = true;
+    let mut events = Vec::new();
+    #[cfg(feature = "failpoints")]
+    let prewrite_resp = {
+        fail::cfg("txn::prewrite_process_write_finish", "pause").unwrap();
+        let prewrite_client = suite.get_tikv_client(region_id);
+        std::thread::scope(|scope| {
+            let prewrite_task = scope.spawn(move || prewrite_client.kv_prewrite(&prewrite_req));
+            let timeout = std::time::Duration::from_secs(60);
+            let cm_insert = drain_until(
+                &mut events,
+                |event| {
+                    matches!(event.payload, CdcEventPayload::CmLock {
+                        action: CmLockAction::Inserted,
+                        key: event_key,
+                        new_start_ts: Some(event_start_ts),
+                        ..
+                    } if event_key == key_identity && event_start_ts == start_ts.into_inner())
+                },
+                timeout,
+            );
+            let cm_clamp = cm_insert.and_then(|cm_insert| {
+                drain_until(
+                    &mut events,
+                    |event| {
+                        event.sequence > cm_insert
+                            && matches!(event.payload, CdcEventPayload::MinTs {
+                                stage: MinTsStage::PdResult,
+                                pd_result: MinTsPdResult::Success,
+                                cm_min_lock_ts: Some(cm_lock_ts),
+                                final_min_ts,
+                                ..
+                            } if cm_lock_ts == start_ts.into_inner()
+                                && final_min_ts == start_ts.into_inner())
+                    },
+                    timeout,
+                )
+            });
+            fail::cfg("txn::prewrite_process_write_finish", "off").unwrap();
+            let response = prewrite_task.join().unwrap().unwrap();
+            let cm_insert = cm_insert.unwrap_or_else(|| {
+                panic!("timed out waiting for prewrite CM lock insertion in {events:#?}")
+            });
+            let cm_clamp = cm_clamp.unwrap_or_else(|| {
+                panic!(
+                    "timed out waiting for MinTs PdResult clamped by the live prewrite CM lock in {events:#?}"
+                )
+            });
+            assert!(cm_insert < cm_clamp);
+            response
+        })
+    };
+    #[cfg(not(feature = "failpoints"))]
     let prewrite_resp = suite
         .get_tikv_client(region_id)
         .kv_prewrite(&prewrite_req)
@@ -113,7 +186,7 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
     }
 
     suite.stop();
-    let events = cdc_trace::drain_sorted();
+    events.extend(cdc_trace::drain_sorted());
     assert!(
         events
             .windows(2)
