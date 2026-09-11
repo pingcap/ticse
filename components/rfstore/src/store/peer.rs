@@ -2790,14 +2790,13 @@ impl PreprocessRef<'_> {
                 "region" => tag,
                 "seq" => cs.get_sequence(),
             );
-        } else if cs.has_ingest_files()
-            && kvengine::is_legacy_ingest(cs.get_ingest_files()).is_none()
-        {
-            // Legacy BR instead uses the conservative all-CF topmost-level
-            // placement in `ShardMeta::get_ingest_level_legacy`; see
-            // `Ingest::convert_sst`.
+        } else if cs.has_ingest_files() {
+            let ingest_files = cs.get_ingest_files();
+            // Level selection happens before proposal, so a compaction can
+            // create a same-level WRITE_CF overlap while an ingest SST is
+            // being built. Revalidate both load-data and legacy ingest here.
             if let Some((existed_file_id, ingest_file_id)) =
-                shard_meta.check_overlap_for_load_data(cs.get_ingest_files())
+                shard_meta.check_overlap_for_ingest(ingest_files)
             {
                 warn!(
                     "shard meta is overlapped ingest files";
@@ -2815,24 +2814,26 @@ impl PreprocessRef<'_> {
                 };
             }
 
-            let encode_key = |key: &[u8]| {
-                let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
-                Key::from_raw(&outer_key).into_encoded()
-            };
-            let region = self.get_preprocessed_region();
-            if let Err(err) = check_ingest_files_bounds(cs.get_ingest_files(), region, encode_key) {
-                warn!(
-                    "check ingest files bounds failed";
-                    "region" => tag,
-                    "keyspace_id" => shard_meta.range.keyspace_id,
-                    "region_start_key" => ?region.get_start_key(),
-                    "region_end_key" => ?region.get_end_key(),
-                    "err" => ?err,
-                );
-                return PreprocessResult::Rejected {
-                    reason: RejectedReason::PreprocessError,
-                    report_err: Some(err),
+            if kvengine::is_legacy_ingest(ingest_files).is_none() {
+                let encode_key = |key: &[u8]| {
+                    let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
+                    Key::from_raw(&outer_key).into_encoded()
                 };
+                let region = self.get_preprocessed_region();
+                if let Err(err) = check_ingest_files_bounds(ingest_files, region, encode_key) {
+                    warn!(
+                        "check ingest files bounds failed";
+                        "region" => tag,
+                        "keyspace_id" => shard_meta.range.keyspace_id,
+                        "region_start_key" => ?region.get_start_key(),
+                        "region_end_key" => ?region.get_end_key(),
+                        "err" => ?err,
+                    );
+                    return PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(err),
+                    };
+                }
             }
         } else if cs.has_compaction() || cs.has_major_compaction() {
             // Check if compaction output overlaps with existing files

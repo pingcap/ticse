@@ -21,7 +21,10 @@ use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use raftstore::coprocessor::{RegionInfoAccessor, RegionInfoProvider};
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
-use tikv_util::Either;
+use tikv_util::{
+    Either,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 use txn_types::{Key, LockType, TimeStamp, WriteType};
 
 use crate::storage::{
@@ -69,8 +72,10 @@ pub(crate) fn reject_new_txn_file_prewrite_by_lock_limit(
         "threshold" => threshold,
     );
     let mut err = errorpb::Error::default();
-    err.mut_server_is_busy()
-        .set_reason(TXN_FILE_LOCK_LIMIT_REACHED_REASON.to_owned());
+    err.set_server_is_busy(new_server_is_busy(
+        ServerIsBusyType::TxnFile,
+        TXN_FILE_LOCK_LIMIT_REACHED_REASON,
+    ));
     Some(kv::ErrorInner::Request(err).into())
 }
 
@@ -1020,6 +1025,7 @@ impl TxnFileCommand {
                 deadline: resolve_lock.deadline,
                 txn_status: resolve_lock.txn_status,
                 scan_key: None,
+                is_background: resolve_lock.is_background,
             };
             return Ok(ProcessResult::NextCommand {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
@@ -1984,6 +1990,7 @@ mod tests {
             scan_key: None,
             key_locks: vec![],
             txn_file_status,
+            is_background: false,
         };
         let mut cmd = new_missing_test_txn_file_command(42);
 

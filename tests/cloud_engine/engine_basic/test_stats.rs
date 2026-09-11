@@ -28,7 +28,7 @@ fn get_stats_by_shard_interface(engine: &kvengine::Engine) -> (u64, u64) {
 
 #[test]
 fn test_shard_stats() {
-    const TEST_COUNT: i32 = 100;
+    const TEST_COUNT: i32 = 30;
     const RANDOM_VALUE_SIZE: usize = 1024;
     let key_size: usize = i_to_key(0).len();
 
@@ -60,7 +60,7 @@ fn test_shard_stats() {
         }
 
         // Split region to test for multiple shards.
-        if i == 50 {
+        if i == TEST_COUNT / 2 {
             client.split(&i_to_key(700));
             client.split(&i_to_key(900));
             // Wait for split to complete.

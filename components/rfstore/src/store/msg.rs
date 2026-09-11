@@ -726,6 +726,9 @@ pub enum CasualMessage {
     /// Restore from backup data.
     RestoreShard {
         cs: kvenginepb::ChangeSet,
+        /// Expected target membership captured when the RestoreShard payload
+        /// was generated. `None` preserves compatibility for offline restore.
+        expected_conf_ver: Option<u64>,
         callback: Callback,
     },
     TriggerTrimOverBound(TrimOverBoundParameter),

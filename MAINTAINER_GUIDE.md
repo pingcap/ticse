@@ -452,18 +452,135 @@ Why this matters:
 - Read amplification and scan workloads can stall if not isolated.
 - The read pool improves tail latency under load.
 
-Transactional point gets normally execute synchronous value reads on the
-request executor after snapshot acquisition. Operators whose point gets can
-block on disk or object-store IO can set `storage.enable-get-in-read-pool` to
-route that value-read stage through the storage read pool, matching the
-isolation used by batched gets. Snapshot acquisition remains on the request
-executor, and asynchronous snapshots continue to use the read pool regardless
-of this option.
+Transactional point gets normally execute API checks, snapshot acquisition, and
+synchronous value reads in the gRPC request future. Setting
+`storage.enable-get-in-read-pool` to true online moves the entire storage-side
+task to the unified read pool. Each request loads the setting once before
+choosing its executor. Keyspace fairness takes precedence: when the keyspace
+fair queue is enabled, point gets always use that queue regardless of this
+setting. Once submitted, one read-pool task and its admission state span
+snapshot acquisition and value reading until the future completes, including
+asynchronous waits. The gRPC service still decodes requests and encodes
+responses.
+
+Keyspace fairness and admission:
+- Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
+  read pool unless that runtime grows an equivalent custom queue and accounting
+  path.
+- The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
+  `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
+  `YatpKeyspaceFairQueue` routes tasks by keyspace, and
+  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
+  selected keyspace.
+- `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
+  Virtual time is measured in microseconds and is charged by the read-pool
+  execution path, not by queue pop itself.
+- The shared fairness utilities in `tikv_util::fairness` provide bounded
+  scheduler consistency, not strict linearizability. `len()` is a progress hint:
+  after a `push` returns, or after the producer notifies using that return as the
+  boundary, later pops should not report empty while that task remains
+  unpopped. A `pop` racing with an in-progress `push` is allowed to see no ready
+  task.
+- `FairRegistry` and `MultiGroupFairQueue` are designed for a small or moderate
+  number of mostly stable groups, such as active keyspaces. Group creation and
+  cleanup take the registry write lock and should remain rare; per-task or
+  high-churn group keys are a poor fit.
+- Per-keyspace read-pool metrics are disabled by default. When
+  `readpool.unified.enable-yatp-keyspace-metrics` is enabled and the keyspace-fair
+  YATP queue is in use, the fair queue reports a histogram of each keyspace
+  queue length observed when tasks enter the queue, the task-slice scheduling
+  interval since the later of the previous pop and current enqueue, task-slice
+  CPU duration after every poll, plus a periodically refreshed gauge for the
+  current number of keyspace groups.
+- The `yatp-sim` developer tool and its configuration and report contracts are
+  documented in [`tools/yatp-sim/README.md`](tools/yatp-sim/README.md). It runs
+  controlled workloads against the keyspace-fair or regular multilevel YATP
+  queue and uses `KeyspaceMetrics` for internal scheduler measurements. Its
+  global CPU modes use the production fair controller or legacy token handle;
+  keep every fair scenario paired with an otherwise identical legacy scenario.
+- CPU token bucket capacity is based on `cpu-throttle.burst-window`, while the
+  sustainable refill quantum is based on `refill-interval`. Retry paths must
+  use the exhausted bucket's absolute next-refill deadline so waiters on the
+  same bucket naturally share a timer boundary.
+- `ObserveReadPoolTaskFuture` installs a poll-scoped cooperative-reschedule
+  context whenever keyspace fairness is enabled. This rollout policy is kept at
+  the read-pool boundary; read-path helpers inspect only whether the context
+  exists. The context starts at the beginning of each `Future::poll`, is
+  discarded whenever that poll returns, and is rebuilt after `Pending`.
+  Deadline-bypassed tasks therefore still receive wall-time rescheduling even
+  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
+  and standalone remote-coprocessor execution do not.
+- `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
+  contains `poll_started_at` and the slice snapshotted when the context was
+  installed, and its helper performs a work-conserving Yatp reschedule when that
+  slice expires. It does not own a shared work counter or a forced-check/reset
+  policy; each loop owns the cadence at which it calls the helper. The slice
+  comes from `readpool.unified.keyspace-fairness.max-time-slice-us` and travels
+  with the task: the read-pool handle owns the current value, each task
+  snapshots it when it is spawned, and each poll installs that snapshot in its
+  context. An online change therefore applies to later tasks, matching the
+  other keyspace-fairness knobs, and never moves a slice that is already being
+  measured.
+- Fair-CPU accounting is independent of wall-time rescheduling.
+  `tikv_util::yatp_pool::yield_if_fair_cpu_exhausted` consumes actual thread CPU
+  from the active permit and returns a task with exhausted tokens to the fair
+  scheduler. Explicit fair-CPU checkpoints are rate-limited to once per
+  millisecond before reading the thread CPU clock or touching the shared token
+  bucket. `tikv_util::cooperative_checkpoint` checks fair-CPU first. If that
+  check yields, it ends the safe point so the cached timestamp is not reused
+  after the await; otherwise the wall-time check reuses the same lazily sampled
+  monotonic instant. Each safe point therefore performs at most one scheduling
+  action. `FairCpuGuard` bypasses the rate limit and charges any CPU used after
+  the last completed checkpoint when a dispatch ends, including when wall-time
+  rescheduling makes the current poll return `Pending`.
+- The wall-time and fair-CPU helpers are independently inert when their own
+  contexts are absent. `RangesScanner` explicitly falls back to its own
+  wall-time / 32-key checker when neither new context is active, preserving
+  Tokio, remote-coprocessor, Analyze/Checksum, and other legacy coprocessor
+  behavior. That fallback slice is a separate mechanism from the read pool's:
+  it restarts after each yield and covers only the scanner loop, whereas the
+  poll slice starts at the poll and covers all work in that poll. The two are
+  therefore configured separately, by `storage.range-scan-max-time-slice-us`
+  and `readpool.unified.keyspace-fairness.max-time-slice-us`, and only one of
+  them is ever active for a given scan. `ScanRescheduleOptions` carries both
+  the key cadence and the fallback slice, so a request snapshots one policy
+  instead of threading independent scalars.
+- Upper storage traits expose snapshot locality as `is_snapshot_sync`; they do
+  not fold scheduling policy into that capability. Point reads and scanner
+  construction use async implementations only for non-local snapshots.
+  Scanner iteration also uses its async implementation when cooperative safe
+  points are active, because bottom-level physical-entry checkpoints are not
+  present in its synchronous counterpart.
+- Each potentially long loop owns a local counter appropriate to its work:
+  BatchGet checks between configured key batches, KV Scan and coprocessor range
+  loops check between repeated calls, and executor checkpoints cover CPU work
+  performed after scanning. These counters do not share or reset one another.
+  `CloudStoreScanner` also checkpoints while its initialization scans lock
+  entries and while `next_inner` skips bottom-level MVCC entries, so neither
+  loop can hide arbitrarily long physical scans inside one upper `next` call.
+  KV ScanLock applies the same cadence to its persisted `LOCK_CF` scan,
+  including entries skipped by the initial seek or rejected by its filter.
+  Physical lock/write entry deltas are accounted exactly once. A single engine
+  iterator operation or lock-value parse remains non-interruptible and is
+  charged at the next safe boundary.
+- Storage exposes online cadences for the range loop (32 operations), BatchGet
+  loop (32 keys), and physical-entry checks shared by bottom CloudStore scans
+  and storage-backed KV ScanLock (512 iterator entries). A request snapshots
+  all three values at its start. All three cadences invoke both independent
+  helpers. Zero disables only the checkpoints owned by that setting.
 
 ### 8.3 Remote coprocessor execution
 
 cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
+
+For cache-enabled HTTP offload, the worker checks its reconstructed snapshot,
+while the origin TiKV vetoes `can_be_cached` if local lock scanning or memtable
+serialization observed data absent from that snapshot. The origin
+`RemoteDagDispatcher` also sets `cache_last_version` from the captured
+`SnapAccess.write_sequence`. Remote-read ChangeSets intentionally omit both
+`Snapshot.base_version` and `Snapshot.data_sequence`; do not transport the write
+sequence by overloading either persisted snapshot metadata field.
 
 Why remote cop exists:
 - It isolates heavy compute from core TiKV server threads.
@@ -722,6 +839,13 @@ Why it is designed this way:
 - Safe point update after success avoids blocking GC on failed backups.
 - Raw KV backup avoids tight coupling to PD metadata formats.
 
+Temporary backup is client-orchestrated. The caller temporarily enables the
+normal DFS workers through `/config`, polls until every store reports healthy,
+and invokes the ordinary cloud-worker instant-backup API. That API uses the
+normal `/rfengine/backup` fan-out and cluster WAL Flush before returning the
+backup name; the caller then restores the initial disabled state. There is no
+dedicated on-demand task or native_br backup path.
+
 ### 13.2 WAL and snapshot artifacts
 
 Artifacts stored in object storage:
@@ -915,6 +1039,16 @@ Key rfengine signals:
 Key rfstore signals:
 - Apply worker queue size indicates apply lag.
 - Raft ready batching and persistence timing indicate IO pressure.
+- `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
+  main router -> raft worker queue when raft-message backlog is being bounded.
+- `tikv_channel_full_total{type=normal}` preserves the cross-engine channel-full
+  signal for that same bounded peer-sender rejection.
+
+Cross-component error signals:
+- Every `ServerIsBusy` response intended for a client is constructed with
+  `tikv_util::metrics::new_server_is_busy`, which records
+  `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
+  detail rather than complete response totals.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.

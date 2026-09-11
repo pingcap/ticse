@@ -9,7 +9,7 @@ use std::{
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{StatusCode, Uri};
-use hyper::client::HttpConnector;
+use hyper::{Body, body::HttpBody, client::HttpConnector};
 use kvengine::{
     dfs,
     dfs::{Dfs, FileType, Options},
@@ -35,6 +35,8 @@ pub struct BuiltinDfsFileMeta {
 }
 const PD_CLIENT_INTERVAL: Duration = Duration::from_secs(2);
 const PD_CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_FILE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_FILE_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 enum RegionStoreMode {
@@ -73,6 +75,55 @@ fn collect_region_stores(region: &Region, mode: RegionStoreMode) -> Vec<u64> {
     } else {
         region.get_peers().iter().map(|p| p.store_id).collect()
     }
+}
+
+async fn get_with_timeout(
+    http_client: &hyper::Client<HttpConnector>,
+    uri: Uri,
+    timeout: Duration,
+) -> dfs::Result<hyper::Response<Body>> {
+    tokio::time::timeout(timeout, http_client.get(uri))
+        .await
+        .map_err(|_| {
+            dfs::Error::Other(format!(
+                "DFS file read request timed out after {:?}",
+                timeout
+            ))
+        })?
+        .map_err(Into::into)
+}
+
+async fn next_body_chunk(body: &mut Body, timeout: Duration) -> dfs::Result<Option<Bytes>> {
+    match tokio::time::timeout(timeout, body.data())
+        .await
+        .map_err(|_| dfs::Error::Other(format!("DFS file read body stalled for {:?}", timeout)))?
+    {
+        Some(Ok(chunk)) => Ok(Some(chunk)),
+        Some(Err(err)) => Err(err.into()),
+        None => Ok(None),
+    }
+}
+
+async fn read_body_with_timeout(mut body: Body, timeout: Duration) -> dfs::Result<Bytes> {
+    let Some(first) = next_body_chunk(&mut body, timeout).await? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = next_body_chunk(&mut body, timeout).await? else {
+        return Ok(first);
+    };
+
+    let remaining = (body.size_hint().lower() as usize).min(16 * 1024);
+    let capacity = first
+        .len()
+        .saturating_add(second.len())
+        .saturating_add(remaining);
+    let mut data = Vec::with_capacity(capacity);
+    data.extend_from_slice(&first);
+    data.extend_from_slice(&second);
+    while let Some(chunk) = next_body_chunk(&mut body, timeout).await? {
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data.into())
 }
 
 impl BuiltinDfs {
@@ -287,14 +338,14 @@ impl BuiltinDfs {
             store_addr, file_id, opts.file_type, opts.start_off, end_off
         ))
         .unwrap();
-        let resp = self.http_client.get(uri).await?;
+        let resp = get_with_timeout(&self.http_client, uri, READ_FILE_REQUEST_TIMEOUT).await?;
         if !resp.status().is_success() {
             return Err(dfs::Error::Other(format!(
                 "read file failed: {}",
                 resp.status()
             )));
         }
-        let data = hyper::body::to_bytes(resp.into_body()).await?;
+        let data = read_body_with_timeout(resp.into_body(), READ_FILE_BODY_IDLE_TIMEOUT).await?;
         Ok(data)
     }
 
@@ -340,7 +391,7 @@ impl BuiltinDfs {
             let tx = tx.clone();
             let resp_store_id = store_id;
             self.get_runtime().spawn(async move {
-                let res = http_client.get(uri).await;
+                let res = get_with_timeout(&http_client, uri, READ_FILE_REQUEST_TIMEOUT).await;
                 let _ = tx.send((resp_store_id, res)).await;
             });
         }
@@ -569,10 +620,15 @@ impl Dfs for BuiltinDfs {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use http::Uri;
+    use hyper::{Body, Client};
     use kvproto::metapb::Region;
     use tikv_util::store::{new_learner_peer, new_peer};
+    use tokio::net::TcpListener;
 
-    use super::{RegionStoreMode, collect_region_stores};
+    use super::{RegionStoreMode, collect_region_stores, get_with_timeout, read_body_with_timeout};
 
     #[test]
     fn test_collect_region_stores_can_filter_by_access() {
@@ -589,5 +645,36 @@ mod tests {
             collect_region_stores(&region, RegionStoreMode::Write),
             vec![11, 13]
         );
+    }
+
+    #[tokio::test]
+    async fn test_get_with_timeout_when_response_headers_stall() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.unwrap();
+            std::future::pending::<()>().await;
+        });
+
+        let client = Client::new();
+        let uri = Uri::try_from(format!("http://{}/dfs/1", addr)).unwrap();
+        let err = get_with_timeout(&client, uri, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("request timed out"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_read_body_with_timeout_when_body_stalls() {
+        let (sender, body) = Body::channel();
+
+        let err = read_body_with_timeout(body, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("body stalled"));
+        drop(sender);
     }
 }

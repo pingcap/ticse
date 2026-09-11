@@ -22,7 +22,6 @@ use std::{
     fmt::Display,
     future::Future,
     mem::MaybeUninit,
-    ops::DerefMut,
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -517,14 +516,13 @@ impl ConcurrencyManager {
     }
 
     pub fn replace_backup_ts(&self, backup_ts: TimeStamp) -> bool /* replaced */ {
-        // Hold the write lock when insert into `backup_ts_set`.
-        // Otherwise, a concurrent request will miss to wait for the old backup_ts.
-        // Be cautious for deadlock. There is another lock in
-        // `TrackedBackupTsSet::insert()`.
-        let mut curr = self.latest_backup_ts.write();
-        if curr.get() < backup_ts {
-            let old = std::mem::replace(curr.deref_mut(), TrackedBackupTs::new(backup_ts));
-            self.old_backup_ts_set.insert(old);
+        // Hold the write lock when inserting into `old_backup_ts_set`.
+        // Otherwise, a concurrent request can miss waiting for the old backup_ts.
+        let mut current_backup_ts = self.latest_backup_ts.write();
+        if current_backup_ts.get() < backup_ts {
+            let old_backup_ts =
+                std::mem::replace(&mut *current_backup_ts, TrackedBackupTs::new(backup_ts));
+            self.old_backup_ts_set.insert(old_backup_ts);
             true
         } else {
             false
@@ -570,18 +568,18 @@ impl ConcurrencyManager {
     }
 }
 
-/// The backup timestamp using reference counting to track the transactions
-/// which has checked `commit_ts` with it but not applied yet.
+/// The backup timestamp using reference counting to track transactions that
+/// have checked `commit_ts` against it but have not applied yet.
 #[derive(Clone)]
-pub struct TrackedBackupTs(Arc<AtomicU64>);
+pub struct TrackedBackupTs(Arc<TimeStamp>);
 
 impl TrackedBackupTs {
     pub fn new(ts: TimeStamp) -> Self {
-        TrackedBackupTs(Arc::new(AtomicU64::new(ts.into_inner())))
+        TrackedBackupTs(Arc::new(ts))
     }
 
     pub fn get(&self) -> TimeStamp {
-        TimeStamp::new(self.0.load(Ordering::SeqCst))
+        *self.0
     }
 
     pub fn external_ref_count(&self) -> usize {
@@ -603,7 +601,8 @@ impl TrackedBackupTsSet {
         self.inner.lock().push(backup_ts);
     }
 
-    /// Return false when timeout.
+    /// Returns false when an old marker is still referenced after its TTL or
+    /// the wait timeout expires.
     async fn wait_released(
         &self,
         current_backup_ts: TimeStamp,
@@ -613,7 +612,6 @@ impl TrackedBackupTsSet {
     ) -> bool /* ok */ {
         let ttl_secs = ttl.as_secs();
 
-        let mut no_dropped = true;
         let start_time = Instant::now_coarse();
         loop {
             {
@@ -622,7 +620,7 @@ impl TrackedBackupTsSet {
                 // Transactions tracked on larger `backup_ts` must have larger `commit_ts` as
                 // well.
                 let Some(pos) = set.iter().position(|x| x.get() < current_backup_ts) else {
-                    return no_dropped;
+                    return true;
                 };
 
                 let ref_count = set[pos].external_ref_count();
@@ -630,12 +628,13 @@ impl TrackedBackupTsSet {
                     set.remove(pos);
                 } else if set[pos].elapsed_secs(current_backup_ts) >= ttl_secs {
                     warn!(
-                        "backup_ts is dropped: {}: ref count: {}",
+                        "backup_ts expired while still referenced: {}: ref count: {}",
                         set[pos].get(),
                         ref_count
                     );
-                    set.remove(pos);
-                    no_dropped = false;
+                    // Keep the marker visible to later waiters. Removing it would make a
+                    // retry interpret an outstanding apply as already released.
+                    return false;
                 } else if start_time.saturating_elapsed() > wait_timeout {
                     warn!(
                         "backup_ts: wait_released timeout: {}: ref count: {}",
@@ -646,7 +645,7 @@ impl TrackedBackupTsSet {
                 }
 
                 if set.is_empty() {
-                    return no_dropped;
+                    return true;
                 }
             }
 
@@ -802,7 +801,11 @@ impl TimeProvider for CoarseInstantTimeProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, sync::Mutex};
+    use std::{
+        future::ready,
+        sync::{Barrier, Mutex},
+        thread,
+    };
 
     use futures::FutureExt;
     use txn_types::LockType;
@@ -919,6 +922,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_concurrent_backup_ts_replacements_track_old_readers() {
+        let cm = ConcurrencyManager::new_with_config(
+            10.into(),
+            DEFAULT_LIMIT_VALID_DURATION,
+            ActionOnInvalidMaxTs::Panic,
+            None,
+            DEFAULT_LIMIT_VALID_DURATION + Duration::from_secs(1),
+            true,
+        );
+        let initial_backup_ts = cm.get_latest_backup_ts().unwrap();
+        let barrier = Arc::new(Barrier::new(3));
+
+        thread::scope(|scope| {
+            for backup_ts in [20, 30] {
+                let cm = cm.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    cm.replace_backup_ts(backup_ts.into());
+                });
+            }
+            barrier.wait();
+        });
+
+        assert_eq!(cm.get_latest_backup_ts().unwrap().get(), 30.into());
+        assert!(
+            !cm.wait_old_backup_ts_released(
+                30.into(),
+                Duration::from_millis(10),
+                Duration::MAX,
+                Duration::from_millis(1),
+            )
+            .await
+        );
+
+        drop(initial_backup_ts);
+        assert!(
+            cm.wait_old_backup_ts_released(
+                30.into(),
+                Duration::from_millis(10),
+                Duration::MAX,
+                Duration::from_millis(1),
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
     async fn test_tracked_backup_ts_set() {
         let retry_interval = Duration::from_millis(100);
         let dur100ms = Duration::from_millis(100);
@@ -963,12 +1014,17 @@ mod tests {
             !set.wait_released(ts30, Duration::MAX, Duration::from_secs(10), retry_interval)
                 .await
         );
-        // Should be dropped.
+        // An expired marker with an outstanding reference must remain visible to
+        // retries.
+        assert!(
+            !set.wait_released(ts30, Duration::MAX, Duration::from_secs(10), retry_interval)
+                .await
+        );
+        drop(bts20);
         assert!(
             set.wait_released(ts30, Duration::MAX, Duration::MAX, retry_interval)
                 .await
         );
-        assert_eq!(Arc::strong_count(&bts20.0), 1);
 
         // Test parallel.
         let bts30 = TrackedBackupTs::new(ts30);

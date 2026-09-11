@@ -1,10 +1,13 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
-use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query};
-use kvenginepb::fts::FullTextIndexDef;
+use clara_fts::test_util::{PlainFtsQueryInfo, make_unscored_query, ngram_index_field};
+use kvenginepb::fts::{
+    FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
+};
+use tantivy::{DocSet, postings::Postings, schema::FieldType};
 use tidb_query_datatype::FieldTypeTp;
 
 use super::{ColumnarToFtsL0Opts, columnar_to_fts_l0};
@@ -12,9 +15,76 @@ use crate::table::{
     SnapVersion,
     fts::{
         IntPk, PackedFile, PkReader, lp_key,
-        test_util::{SchemaBuilder, new_columnar, new_schema_file},
+        test_util::{SchemaBuilder, make_exact_match_expr_query, new_columnar, new_schema_file},
     },
 };
+
+fn legacy_index_layouts(
+    index_pairs: &[(i64, i64)],
+) -> HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout> {
+    index_pairs
+        .iter()
+        .map(|&(table_id, index_id)| {
+            let meta = crate::table::fts::new_legacy_tracked_index_meta(table_id, index_id);
+            (
+                (table_id, index_id),
+                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta, &[]).unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+    let mut field = FullTextIndexFieldDef::new();
+    field.set_col_id(col_id);
+    field
+}
+
+fn tracked_field_with_analyzer(
+    col_id: i64,
+    analyzer_type: FullTextAnalyzerType,
+) -> FullTextIndexFieldDef {
+    tracked_field_with_option(col_id, analyzer_type, true, None)
+}
+
+fn tracked_field_with_option(
+    col_id: i64,
+    analyzer_type: FullTextAnalyzerType,
+    enable_bm25: bool,
+    delimiter: Option<&str>,
+) -> FullTextIndexFieldDef {
+    let mut field = tracked_field(col_id);
+    let option = field.mut_index_field_option();
+    option.set_analyzer_type(analyzer_type);
+    option.set_enable_bm25(enable_bm25);
+    if let Some(delimiter) = delimiter {
+        option
+            .mut_path_hierarchy()
+            .set_delimiter(delimiter.to_string());
+    }
+    field
+}
+
+fn ordinal_index_layouts(
+    entries: &[((i64, i64), Vec<FullTextIndexFieldDef>)],
+    columns: &[tipb::ColumnInfo],
+) -> HashMap<(i64, i64), crate::table::fts::TrackedIndexLayout> {
+    entries
+        .iter()
+        .map(|((table_id, index_id), index_fields)| {
+            let meta = crate::table::fts::new_tracked_index_meta(
+                *table_id,
+                *index_id,
+                index_fields.clone(),
+                FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            );
+            (
+                (*table_id, *index_id),
+                crate::table::fts::tracked_index_layout_from_tracked_meta(&meta, columns).unwrap(),
+            )
+        })
+        .collect()
+}
 
 #[tokio::test]
 async fn test_columnar_l0_to_fts_basic() -> Result<()> {
@@ -49,10 +119,13 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
         .finish_as_file();
 
     // Convert to FTS L0
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1)], // Specify the explicit index_id from fts_index definition
+        index_pairs, // Specify the explicit index_id from fts_index definition
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -134,6 +207,505 @@ async fn test_columnar_l0_to_fts_basic() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_columnar_l0_to_fts_multi_column_layout_selects_requested_field() -> Result<()> {
+    let table_id = 31;
+
+    let mut index_def = FullTextIndexDef {
+        index_id: 2,
+        col_id: 7,
+        parser_type: "STANDARD_V1".to_string(),
+        ..Default::default()
+    };
+    let index_fields = [7, 8]
+        .iter()
+        .map(|&col_id| {
+            tracked_field_with_analyzer(col_id, FullTextAnalyzerType::FtsAnalyzerStandardV1)
+        })
+        .collect::<Vec<_>>();
+    for index_field in &index_fields {
+        index_def.mut_index_fields().push(index_field.clone());
+    }
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .column(8, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("alpha");
+                datum("target");
+            });
+            row(1, 990, false, |datum| {
+                datum("target");
+                datum("beta");
+            });
+        })
+        .finish_as_file();
+
+    let index_pairs = &[(table_id, 2)];
+    let index_layouts = ordinal_index_layouts(&[((table_id, 2), index_fields)], &schema.columns);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs,
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, 2))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "target".to_string(),
+        column_id: 8,
+        index_id: 2,
+        ..Default::default()
+    });
+    let tracked_index_layout = index_layouts.get(&(table_id, 2)).unwrap();
+    let query = clara_fts::Query::new_with_index_layout(
+        query.info().clone(),
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
+    )?;
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].doc_id, 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_columnar_l0_to_fts_multi_column_layout_uses_per_field_tokenizers() -> Result<()> {
+    let table_id = 32;
+
+    let mut index_def = FullTextIndexDef {
+        index_id: 3,
+        ..Default::default()
+    };
+    let index_fields = vec![
+        tracked_field_with_analyzer(7, FullTextAnalyzerType::FtsAnalyzerStandardV1),
+        tracked_field_with_analyzer(8, FullTextAnalyzerType::FtsAnalyzerExactValueV1),
+    ];
+    for index_field in &index_fields {
+        index_def.mut_index_fields().push(index_field.clone());
+    }
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .column(8, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("hello world");
+                datum("hello world");
+            });
+            row(1, 990, false, |datum| {
+                datum("greetings earth");
+                datum("greetings earth");
+            });
+        })
+        .finish_as_file();
+
+    let index_pairs = &[(table_id, 3)];
+    let index_layouts = ordinal_index_layouts(&[((table_id, 3), index_fields)], &schema.columns);
+    let opts = ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs,
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    };
+
+    let outputs = columnar_to_fts_l0(opts).await?;
+    let packed_file = PackedFile::from_buffer(&outputs[0].data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, 3))
+        .await?
+        .unwrap();
+    let lp = lp.as_int_lp().unwrap();
+    let reader = lp.cached_read_index()?;
+    let tracked_index_layout = index_layouts.get(&(table_id, 3)).unwrap();
+
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "hello".to_string(),
+        column_id: 7,
+        index_id: 3,
+        tokenizer: "STANDARD_V1".to_string(),
+        ..Default::default()
+    });
+    let query = clara_fts::Query::new_with_index_layout(
+        query.info().clone(),
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
+    )?;
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 1);
+
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "hello world".to_string(),
+        column_id: 8,
+        index_id: 3,
+        tokenizer: "EXACT_VALUE_V1".to_string(),
+        ..Default::default()
+    });
+    let query = clara_fts::Query::new_with_index_layout(
+        query.info().clone(),
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
+    )?;
+    results.clear();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 1);
+
+    let query = make_unscored_query(&PlainFtsQueryInfo {
+        query: "hello".to_string(),
+        column_id: 8,
+        index_id: 3,
+        tokenizer: "EXACT_VALUE_V1".to_string(),
+        ..Default::default()
+    });
+    let query = clara_fts::Query::new_with_index_layout(
+        query.info().clone(),
+        &tracked_index_layout.index_fields,
+        &tracked_index_layout.index_layout,
+    )?;
+    results.clear();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 0);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_build_stable_fts_l0_with_ngram_field_options() -> Result<()> {
+    let table_id = 34;
+    let index_id = 5;
+    let index_fields = vec![ngram_index_field(7, 3, 3, "WORD", false, true)];
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        ..Default::default()
+    };
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("Théllo Théllo");
+            });
+        })
+        .finish_as_file();
+
+    let index_layouts =
+        ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema.columns);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let layout = index_layouts.get(&(table_id, index_id)).unwrap();
+    let field = layout.index_layout.first_field().field();
+
+    let tantivy_schema = reader.tantivy_index().schema();
+    let FieldType::Str(text_options) = tantivy_schema.get_field_entry(field).field_type() else {
+        panic!("expected text field");
+    };
+    assert_eq!(
+        text_options.get_indexing_options().unwrap().tokenizer(),
+        "NGRAM_V1_FIELD_0"
+    );
+
+    let searcher = reader.tantivy_reader().searcher();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "Thé"))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "thé"))?,
+        0
+    );
+    let inverted_index = searcher.segment_readers()[0].inverted_index(field)?;
+    let mut postings = inverted_index
+        .read_postings(
+            &tantivy::Term::from_field_text(field, "Thé"),
+            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+        )?
+        .unwrap();
+    assert_eq!(postings.doc(), 0);
+    assert_eq!(postings.term_freq(), 2);
+    let mut positions = Vec::new();
+    postings.positions(&mut positions);
+    assert_eq!(positions, [0, 7]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_build_stable_fts_l0_with_char_lowercase_and_bm25() -> Result<()> {
+    let table_id = 35;
+    let index_id = 6;
+    let index_fields = vec![ngram_index_field(7, 3, 3, "CHAR", true, true)];
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        ..Default::default()
+    };
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("Théllo World");
+            });
+        })
+        .finish_as_file();
+
+    let index_layouts =
+        ordinal_index_layouts(&[((table_id, index_id), index_fields)], &schema.columns);
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let layout = index_layouts.get(&(table_id, index_id)).unwrap();
+    let field = layout.index_layout.first_field().field();
+
+    let tantivy_schema = reader.tantivy_index().schema();
+    let FieldType::Str(text_options) = tantivy_schema.get_field_entry(field).field_type() else {
+        panic!("expected text field");
+    };
+    let indexing_options = text_options.get_indexing_options().unwrap();
+    assert_eq!(indexing_options.tokenizer(), "NGRAM_V1_FIELD_0");
+    assert!(indexing_options.fieldnorms());
+    assert_eq!(
+        indexing_options.index_option(),
+        tantivy::schema::IndexRecordOption::WithFreqsAndPositions
+    );
+
+    let searcher = reader.tantivy_reader().searcher();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "thé"))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(field, "Thé"))?,
+        0
+    );
+    let inverted_index = searcher.segment_readers()[0].inverted_index(field)?;
+    let mut postings = inverted_index
+        .read_postings(
+            &tantivy::Term::from_field_text(field, "o w"),
+            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+        )?
+        .unwrap();
+    assert_eq!(postings.doc(), 0);
+    assert_eq!(postings.term_freq(), 1);
+    let mut positions = Vec::new();
+    postings.positions(&mut positions);
+    assert_eq!(positions, [5]);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_columnar_l0_to_fts_exact_and_path_prefix_filters() -> Result<()> {
+    let table_id = 33;
+    let index_id = 4;
+    let index_fields = vec![
+        tracked_field_with_option(7, FullTextAnalyzerType::FtsAnalyzerStandardV1, true, None),
+        tracked_field_with_option(
+            8,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        ),
+        tracked_field_with_option(
+            8,
+            FullTextAnalyzerType::FtsAnalyzerPathHierarchyV1,
+            false,
+            Some("/"),
+        ),
+        tracked_field_with_option(
+            9,
+            FullTextAnalyzerType::FtsAnalyzerExactValueV1,
+            false,
+            None,
+        ),
+    ];
+    let mut index_def = FullTextIndexDef {
+        index_id,
+        ..Default::default()
+    };
+    index_def.set_index_fields(index_fields.clone().into());
+
+    let schema = SchemaBuilder::<IntPk>::new(table_id)
+        .column(7, FieldTypeTp::String)
+        .column(8, FieldTypeTp::String)
+        .column(9, FieldTypeTp::LongLong)
+        .fts_index(index_def)
+        .schema();
+    let schema_file = new_schema_file(&[&schema]);
+    let columnar_file = new_columnar(1, 0)
+        .table::<IntPk>(&schema, |row| {
+            row(0, 1000, false, |datum| {
+                datum("target");
+                datum("/src/pkg/main.go");
+                datum(7i64);
+            });
+            row(1, 990, false, |datum| {
+                datum("target");
+                datum("/test/main.go");
+                datum(-9i64);
+            });
+            row(2, 980, false, |datum| {
+                datum("other");
+                datum("/src/lib.rs");
+                datum(7i64);
+            });
+            row(3, 970, false, |datum| {
+                datum("target");
+                datum("");
+                datum(11i64);
+            });
+        })
+        .finish_as_file();
+
+    let index_layouts = ordinal_index_layouts(
+        &[((table_id, index_id), index_fields.clone())],
+        &schema.columns,
+    );
+    let outputs = columnar_to_fts_l0(ColumnarToFtsL0Opts {
+        columnar_files: &[columnar_file],
+        schema_file,
+        index_pairs: &[(table_id, index_id)],
+        index_layouts: &index_layouts,
+        encryption_key: None,
+        snap_version: SnapVersion::zero(),
+        l0_file_max_size: 0,
+    })
+    .await?;
+
+    let packed_file = PackedFile::from_buffer(&outputs.into_iter().next().unwrap().data)?;
+    let lp = packed_file
+        .cached_get_lp(&lp_key(table_id, index_id))
+        .await?
+        .unwrap();
+    let reader = lp.as_int_lp().unwrap().cached_read_index()?;
+    let searcher = reader.tantivy_reader().searcher();
+    let layout = index_layouts.get(&(table_id, index_id)).unwrap();
+
+    let exact_field = layout.index_layout.fields()[1].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(
+            exact_field,
+            "/src/pkg/main.go"
+        ))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(exact_field, "/src/"))?,
+        0
+    );
+    let query = make_exact_match_expr_query("", 8, index_id, &index_fields, &layout.index_layout)?;
+    let mut results = Vec::new();
+    reader.search(&query, &mut results)?;
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].doc_id, 3);
+
+    let prefix_field = layout.index_layout.fields()[2].field();
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src"))?,
+        2
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src/pkg"))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(
+            prefix_field,
+            "/src/pkg/main.go"
+        ))?,
+        1
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_text(prefix_field, "/src/"))?,
+        0
+    );
+
+    let integer_field = layout.index_layout.fields()[3].field();
+    assert!(matches!(
+        reader
+            .tantivy_index()
+            .schema()
+            .get_field_entry(integer_field)
+            .field_type(),
+        FieldType::I64(_)
+    ));
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_i64(integer_field, 7))?,
+        2
+    );
+    assert_eq!(
+        searcher.doc_freq(&tantivy::Term::from_field_i64(integer_field, -9))?,
+        1
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_columnar_l0_to_fts_invalid_utf8_should_not_fail() -> Result<()> {
     let table_id = 30;
 
@@ -162,10 +734,13 @@ async fn test_columnar_l0_to_fts_invalid_utf8_should_not_fail() -> Result<()> {
         })
         .finish_as_file();
 
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1)],
+        index_pairs,
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -219,10 +794,13 @@ async fn test_columnar_l0_to_fts_not_null_text_column() -> Result<()> {
         })
         .finish_as_file();
 
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1)],
+        index_pairs,
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -260,10 +838,13 @@ async fn test_edge_cases() -> Result<()> {
         .finish_as_file();
 
     // Edge Case 1: Empty index pairs list (no indexes to process)
+    let empty_index_pairs = &[];
+    let empty_index_layouts = legacy_index_layouts(empty_index_pairs);
     let opts_empty = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file.clone()],
         schema_file: schema_file.clone(),
-        index_pairs: &[], // Empty index pairs list
+        index_pairs: empty_index_pairs, // Empty index pairs list
+        index_layouts: &empty_index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -275,10 +856,13 @@ async fn test_edge_cases() -> Result<()> {
     );
 
     // Edge Case 2: Index pairs that don't exist in schema
+    let nonexistent_index_pairs = &[(999, 1)];
+    let nonexistent_index_layouts = legacy_index_layouts(nonexistent_index_pairs);
     let opts_nonexistent = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(999, 1)], // Non-existent table ID
+        index_pairs: nonexistent_index_pairs, // Non-existent table ID
+        index_layouts: &nonexistent_index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -341,10 +925,13 @@ async fn test_multiple_columnar_tables() -> Result<()> {
         .finish_as_file();
 
     // Convert both tables to FTS L0
+    let index_pairs = &[(table_id_1, 1), (table_id_2, 2)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file_1, columnar_file_2],
         schema_file,
-        index_pairs: &[(table_id_1, 1), (table_id_2, 2)], // Specify both (table, index) pairs
+        index_pairs, // Specify both (table, index) pairs
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -437,10 +1024,13 @@ async fn test_multiple_indexes_per_table() -> Result<()> {
         .finish_as_file();
 
     // Convert to FTS L0
+    let index_pairs = &[(table_id, 1), (table_id, 3)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1), (table_id, 3)], // Specify both index IDs for the same table
+        index_pairs, // Specify both index IDs for the same table
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -567,10 +1157,13 @@ async fn test_multiple_columnar_files() -> Result<()> {
     ];
 
     // Convert to FTS L0
+    let index_pairs = &[(table_id, 1)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &columnar_files,
         schema_file,
-        index_pairs: &[(table_id, 1)], // Specify the explicit index_id
+        index_pairs, // Specify the explicit index_id
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -741,10 +1334,13 @@ async fn test_index_id_filtering() -> Result<()> {
         .finish_as_file();
 
     // KEY TEST: Only specify index_id=2, even though schema has indexes 1, 2, 3
+    let index_pairs = &[(table_id, 2)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 2)], // Only index_id=2, NOT 1 or 3
+        index_pairs, // Only index_id=2, NOT 1 or 3
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 0,
@@ -842,10 +1438,13 @@ async fn test_columnar_to_fts_splits_l0_files() -> Result<()> {
         })
         .finish_as_file();
 
+    let index_pairs = &[(table_id, 1), (table_id, 2), (table_id, 3)];
+    let index_layouts = legacy_index_layouts(index_pairs);
     let opts = ColumnarToFtsL0Opts {
         columnar_files: &[columnar_file],
         schema_file,
-        index_pairs: &[(table_id, 1), (table_id, 2), (table_id, 3)],
+        index_pairs,
+        index_layouts: &index_layouts,
         encryption_key: None,
         snap_version: SnapVersion::zero(),
         l0_file_max_size: 1, // Force split at every LP boundary.

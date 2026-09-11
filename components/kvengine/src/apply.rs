@@ -404,8 +404,11 @@ pub(crate) fn create_snapshot_tables(
                 None
             }
         }));
+        for meta in snap.get_fts_index_metas() {
+            fts_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for tbl_idx_id in snap.get_fts_indexes() {
-            fts_levels.track_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
+            fts_levels.track_legacy_index(tbl_idx_id.table_id, tbl_idx_id.index_id);
         }
         fts_levels.l0_snap_version = SnapVersion::from(snap.get_fts_l0_snap_version());
         fts_levels.mut_pending_columnar_l0_ids(|ids| {
@@ -1464,9 +1467,11 @@ impl EngineCore {
         for table_index_id in update.get_remove_tracked_indexes() {
             new_levels.untrack_index(table_index_id.table_id, table_index_id.index_id);
         }
-
+        for meta in update.get_add_tracked_index_metas() {
+            new_levels.track_index_meta(meta.get_table_id(), meta.get_index_id(), meta.clone());
+        }
         for table_index_id in update.get_add_tracked_indexes() {
-            new_levels.track_index(table_index_id.table_id, table_index_id.index_id);
+            new_levels.track_legacy_index(table_index_id.table_id, table_index_id.index_id);
         }
 
         // Apply remove files first to avoid overlapping with add files.

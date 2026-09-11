@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
+    compaction::CURRENT_COMPACTOR_VERSION,
     ia::util::IaConfig,
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
@@ -18,7 +19,7 @@ use crate::{
     },
 };
 
-pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = 3;
+pub(crate) const DEFAULT_COMPACTION_REQUEST_VERSION: u32 = CURRENT_COMPACTOR_VERSION;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_RATIO: f64 = 0.3;
 pub(crate) const DEFAULT_COMPACTION_TOMBS_COUNT: u64 = 10000;
 /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
@@ -237,8 +238,10 @@ pub struct Config {
     #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
-    /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
-    /// memory limit for file loading based on system memory.
+    /// Memory ratio for required DFS file loading (0.0-1.0), used to
+    /// calculate its memory limit from system memory. Best-effort cache reads
+    /// use spare process-memory headroom, with their burst ceiling and bounded
+    /// unreserved allowance derived from this value.
     #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 

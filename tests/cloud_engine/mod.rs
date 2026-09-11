@@ -41,6 +41,7 @@ mod merged_engine;
 mod native_backup;
 mod replica_read;
 mod rfengine;
+mod rfengine_online_config;
 mod rfstore;
 mod split;
 mod storage_class;

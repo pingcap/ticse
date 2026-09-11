@@ -106,6 +106,12 @@ impl TableMeta {
         self.keyspace_id
     }
 
+    /// Rewrites the owning keyspace when cloned table metadata is restored into
+    /// another keyspace.
+    pub fn rewrite_keyspace_id(&mut self, keyspace_id: u32) {
+        self.keyspace_id = keyspace_id;
+    }
+
     pub fn db_name(&self) -> &str {
         &self.db_name
     }

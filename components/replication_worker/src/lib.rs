@@ -63,7 +63,11 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    Either, box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota,
+    Either, box_err, box_try,
+    config::ReadableDuration,
+    debug, error, info,
+    memory::MemoryQuota,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     warn,
 };
 use txn_types::{LockType, TimeStamp};
@@ -530,9 +534,10 @@ impl ReplicationService {
             .send(CdcMsg::EnsurePinnedShardLoaded { region_id, trigger });
 
         let mut region_err = kvproto::errorpb::Error::default();
-        region_err
-            .mut_server_is_busy()
-            .set_reason(format!("pinned shard not loaded: region {}", region_id));
+        region_err.set_server_is_busy(new_server_is_busy(
+            ServerIsBusyType::ReplicationWorker,
+            format!("pinned shard not loaded: region {}", region_id),
+        ));
         Some(region_err)
     }
 

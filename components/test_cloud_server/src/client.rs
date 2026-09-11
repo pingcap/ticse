@@ -67,6 +67,7 @@ use crate::{
 
 const MAX_WAIT_LOCK_DURATION: Duration = Duration::from_millis(500);
 const SCAN_REGIONS_MAX_BATCH_SIZE: usize = 1024;
+const TEST_PESSIMISTIC_LOCK_TTL: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug)]
 pub struct PrewriteOptions {
@@ -275,6 +276,7 @@ pub type GenIndexFn = Box<dyn Fn(u64 /* start_ts */, &[Mutation]) -> Vec<(Bytes,
 
 pub struct MutateOptions {
     pub start_ts: Option<TimeStamp>,
+    pub lock_ttl: Duration,
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
     pub gen_index: Option<GenIndexFn>,
@@ -285,6 +287,7 @@ impl Default for MutateOptions {
     fn default() -> Self {
         Self {
             start_ts: None,
+            lock_ttl: TEST_PESSIMISTIC_LOCK_TTL,
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
             gen_index: None,
@@ -436,12 +439,14 @@ impl ClusterClient {
         ))?;
         let mut txn = self.begin_transaction(options.start_ts);
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+        let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = options.lock_ttl;
         self.kv_prewrite_ext(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
             &mut txn,
-            PrewriteExt::default(),
+            prewrite_ext,
         )?;
 
         let commit_ts = match options.commit_action {
@@ -537,7 +542,9 @@ impl ClusterClient {
         let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
         let no_verify = options.no_verify;
         let put_time = Instant::now();
-        let commit_ts = self.prewrite_and_commit(mutations, options, PrewriteExt::default())?;
+        let mut prewrite_ext = PrewriteExt::default();
+        prewrite_ext.lock_ttl = options.lock_ttl;
+        let commit_ts = self.prewrite_and_commit(mutations, options, prewrite_ext)?;
 
         if !no_commit && !no_verify {
             self.verify_key_value(
@@ -2833,8 +2840,7 @@ impl ClusterTxnClient {
         let limit = ref_cnt + 1; // +1 to check if there are more keys
         let kv_pairs = self
             .kv_scan(range, limit, Duration::from_secs(60))
-            .await
-            .unwrap()
+            .await?
             .collect::<Vec<_>>();
 
         let mut db_cnt = 0;
@@ -2954,7 +2960,7 @@ impl ClusterTxnClient {
             .await
             {
                 Ok(Ok(kvs)) => return Ok(kvs),
-                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err) => {
+                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err, false) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2989,7 +2995,12 @@ impl ClusterTxnClient {
         Ok(())
     }
 
-    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(
+        &self,
+        muts: Vec<Mutation>,
+        timeout: Duration,
+        opts: KvMutateOptions,
+    ) -> Result<()> {
         assert!(!muts.is_empty());
         let tag = self.tag_from_key("kv_mutate", muts[0].get_key());
         let muts: Vec<TxnMutation> = muts
@@ -3016,7 +3027,9 @@ impl ClusterTxnClient {
                 .await
             {
                 Ok(_) => return Ok(()),
-                Err(err) if Self::is_kv_error_retryable(&tag, &err) => {
+                Err(err)
+                    if Self::is_kv_error_retryable(&tag, &err, opts.retry_undetermined_error) =>
+                {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3041,7 +3054,7 @@ impl ClusterTxnClient {
         let is_error_retryable = |err: &tikv_client::Error| {
             // Will get `MultipleKeyErrors` when region version not match.
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
-                || Self::is_kv_error_retryable(&tag, err)
+                || Self::is_kv_error_retryable(&tag, err, false)
         };
 
         let start_time = Instant::now();
@@ -3068,20 +3081,27 @@ impl ClusterTxnClient {
         Err(last_error.unwrap().into())
     }
 
-    pub(crate) fn is_kv_error_retryable(tag: &str, err: &tikv_client::Error) -> bool {
+    // `retry_undetermined_error` is only meaningful for transactional writes.
+    pub(crate) fn is_kv_error_retryable(
+        tag: &str,
+        err: &tikv_client::Error,
+        retry_undetermined_error: bool,
+    ) -> bool {
         match err {
             tikv_client::Error::Grpc(_)
             | tikv_client::Error::GrpcAPI(_)
             | tikv_client::Error::Channel(_) => true,
             tikv_client::Error::RegionError(_) => true,
+            tikv_client::Error::LeaderNotFound { .. } => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
-                Self::is_kv_error_retryable(tag, inner)
+                Self::is_kv_error_retryable(tag, inner, retry_undetermined_error)
             }
             tikv_client::Error::MultipleKeyErrors(key_errors) => key_errors
                 .iter()
-                .all(|err| Self::is_kv_error_retryable(tag, err)),
+                .all(|err| Self::is_kv_error_retryable(tag, err, retry_undetermined_error)),
             tikv_client::Error::KeyError(_) => Self::is_key_error_retryable(tag, err),
             tikv_client::Error::ResolveLockError(_) => true,
+            tikv_client::Error::UndeterminedError(_) => retry_undetermined_error,
             _ => false,
         }
     }
@@ -3160,7 +3180,21 @@ impl ClusterTxnClient {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Default, Clone, Copy)]
+pub struct KvMutateOptions {
+    // Set to true when the mutation is idempotent.
+    pub retry_undetermined_error: bool,
+}
+
+impl KvMutateOptions {
+    pub fn idempotent() -> Self {
+        Self {
+            retry_undetermined_error: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnWriteMethod {
     Normal,
     FileBased,

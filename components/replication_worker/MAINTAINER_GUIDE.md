@@ -545,7 +545,8 @@
 
 ## Error handling patterns and invariants
 - Many operations return `server_is_busy` to force client retries instead of
-  accepting inconsistent state.
+  accepting inconsistent state. These constructions increment the shared
+  `tikv_server_is_busy_total{type="replication_worker"}` counter.
 - Delegate version mismatches are treated as stale and trigger retries.
 - `InitId` prevents a stale scan from completing a newer registration.
 - Store progress mismatches are treated as fatal because they imply WAL

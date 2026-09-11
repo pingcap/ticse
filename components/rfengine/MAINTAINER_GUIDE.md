@@ -42,6 +42,9 @@ and the MANIFEST as the index tying everything together.
 - `engine.rs`:
   - Public engine entry points, write/apply/persist flow.
   - Lifecycle: open, load, close, and worker wiring.
+- `config.rs` and `config_manager.rs`:
+  - Static configuration and the deliberately narrow online adapter for
+    lightweight backup.
 - `writer.rs`:
   - WAL file format, alignment, rotation, and double-writer logic.
 - `iterator.rs`:
@@ -582,9 +585,11 @@ Tasks handled:
 - `Rotate` (trigger compaction and DFS rotation)
 - `Dump` (read WAL chunk for HTTP and tools)
 - `GetProgress` (async WAL progress)
+- `GetDfsWorkerStatus` (runtime enable and health state)
 - `Backup` (lightweight backup metadata)
 - `Truncates` (drop in-memory raft log blocks returned from `apply`)
 - `Upload` (manual WAL chunk flush)
+- `SetLightweightBackup` (runtime enable or disable)
 - `Close` (shutdown workers)
 
 ### Worker split
@@ -592,7 +597,8 @@ Tasks handled:
 - `engine.rs` spawns one `ServiceWorker` thread for ordering and coordination.
 - `ServiceWorker::new` spawns a dedicated `compact-wal-worker` thread that owns
   `CompactWorker`.
-- When lightweight backup is enabled, it also spawns the DFS worker thread.
+- When DFS is configured, it also spawns the DFS worker thread. The thread is
+  dormant while lightweight backup is disabled.
 - `CompactWorker` may further fan out one epoch into `sub-compact-wkr` tasks,
   but it still aggregates their results synchronously before touching MANIFEST.
 
@@ -611,14 +617,46 @@ Tasks handled:
 
 ## Lightweight backup and DFS worker
 
-Lightweight backup is enabled when:
+Lightweight backup can be enabled either by static configuration or at runtime.
+Runtime changes use TiKV's normal online-config path with
+`rfengine.lightweight-backup`. `RfEngineConfigManager` translates only that
+field to the existing engine state transition; all other rfengine fields remain
+restart-only. The online-config encoder still exposes the complete rfengine
+configuration so reads keep their existing shape.
+The DFS worker is available when:
 
-- `lightweight_backup = true`, and
 - DFS is configured with S3 access, and
 - The panic mark file is absent.
 
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
+
+Runtime enable carries no WAL generation or epoch. The DFS worker reads the
+current epoch from the service worker's shared progress, runs the same
+unhealthy-to-healthy initialization as static startup, and the service worker
+then sends the ordinary `Sync(epoch, offset)` message for the latest async WAL.
+Initialization reuses an existing snapshot and continuous WAL chain. It asks
+the compact worker for a snapshot only under the normal recovery conditions:
+initialization failure or excessive snapshot lag.
+
+Initialization deliberately does not inspect the open epoch, because async WAL
+may still be catching up during process startup. Runtime enable keeps the same
+path, so its first `Sync` may resend the open epoch from offset zero. WAL chunk
+assembly already supports overlapping chunks, and this extra upload is
+acceptable because temporary runtime enablement is expected to be infrequent.
+
+Runtime disable stops forwarding `Sync`, `Rotate`, and snapshot work and marks
+the worker unhealthy. It is not a durability barrier. A caller that needs a
+fixed backup boundary must first obtain `StoreBackupMeta`, then issue the
+ordered `Upload`/Flush request. Flush runs after prior Sync messages, uploads
+the buffered WAL tail, waits for in-flight uploads, and succeeds at the HTTP
+layer only while the worker remains healthy.
+
+The compact worker always creates and populates the rlog cache, independently
+of the current lightweight-backup state. This keeps the cache warm across
+runtime enable and disable transitions. Deployments that do not need
+lightweight backup can set `rlog_cache_capacity` to zero to disable the cache
+and avoid its memory usage.
 
 ### WAL chunk format
 
@@ -654,7 +692,7 @@ The helper `get_integral_wal_chunks` implements this greedy selection.
 The DFS worker is modeled as a small state machine:
 
 - `Idle`: no snapshot being processed.
-- `Preparing`: waiting for compaction worker to prepare a snapshot.
+- `Preparing(token)`: waiting for the matching compaction-worker snapshot request.
 - `WaitingWal`: snapshot prepared, waiting for WAL uploads to finish.
 - `Persisting`: snapshot upload in progress.
 
@@ -962,11 +1000,13 @@ durability and retention implications.
 
 ### `rlog_cache_capacity` and `rlog_cache_size_threshold`
 
-- Only used when lightweight backup is enabled.
+- The cache is created and populated regardless of whether lightweight backup
+  is enabled, so it is ready for runtime enable and disable transitions.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
-- `rlog_cache_size_threshold` must be non-zero when lightweight backup is
-  enabled, otherwise engine open rejects the configuration.
+- Setting `rlog_cache_capacity` to zero disables the cache completely.
+- `rlog_cache_size_threshold` must be non-zero when the capacity is non-zero,
+  otherwise engine open rejects the configuration.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 

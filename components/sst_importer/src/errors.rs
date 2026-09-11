@@ -9,7 +9,10 @@ use error_code::{self, ErrorCode, ErrorCodeExt};
 use futures::channel::oneshot::Canceled;
 use grpcio::Error as GrpcError;
 use kvproto::{errorpb, import_sstpb, kvrpcpb::ApiVersion};
-use tikv_util::codec::Error as CodecError;
+use tikv_util::{
+    codec::Error as CodecError,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 use uuid::Error as UuidError;
 
 use crate::{metrics::*, sst_writer::SstWriterType};
@@ -31,6 +34,7 @@ pub fn error_inc(type_: &str, err: &Error) {
         Error::BadFormat(..) => "bad_format",
         Error::Encryption(..) => "encryption",
         Error::CodecError(..) => "codec",
+        Error::ResourceNotEnough(..) => "server_is_busy",
         _ => return,
     };
     IMPORTER_ERROR_VEC.with_label_values(&[type_, label]).inc();
@@ -156,7 +160,10 @@ impl From<Error> for import_sstpb::Error {
             Error::ResourceNotEnough(ref msg) => {
                 let mut import_err = errorpb::Error::default();
                 import_err.set_message(msg.clone());
-                import_err.set_server_is_busy(errorpb::ServerIsBusy::default());
+                import_err.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::SstImporter,
+                    String::new(),
+                ));
                 err.set_store_error(import_err);
                 err.set_message(format!("{}", e));
             }
@@ -198,5 +205,24 @@ impl ErrorCodeExt for Error {
             Error::InvalidKeyMode { .. } => error_code::sst_importer::INVALID_KEY_MODE,
             Error::ResourceNotEnough(_) => error_code::sst_importer::RESOURCE_NOT_ENOUTH,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resource_not_enough_records_busy_error() {
+        let counter =
+            IMPORTER_ERROR_VEC.with_label_values(&["test_resource_not_enough", "server_is_busy"]);
+        let before = counter.get();
+        let err = Error::ResourceNotEnough("memory is limited".to_owned());
+
+        error_inc("test_resource_not_enough", &err);
+        let pb_err: import_sstpb::Error = err.into();
+
+        assert_eq!(counter.get(), before + 1);
+        assert!(pb_err.get_store_error().has_server_is_busy());
     }
 }

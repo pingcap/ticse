@@ -4,6 +4,7 @@
 extern crate tikv_util;
 
 mod pd;
+mod pd_control;
 mod real_pd;
 
 use std::time::Duration;
@@ -13,7 +14,7 @@ mod service;
 
 use kvproto::{metapb, pdpb};
 
-pub use crate::{pd::*, service::*};
+pub use crate::{pd::*, pd_control::*, service::*};
 
 /// Extension trait of `PdClient` for test purpose.
 ///

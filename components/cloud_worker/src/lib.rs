@@ -66,7 +66,6 @@ use tikv_util::{
     AsyncSafeRuntime,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     memory::MemoryLimiter,
-    quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
         SysQuota,
@@ -464,7 +463,6 @@ fn start_server_impl(
         txn_chunk_handler,
         master_key,
         encryption_key_manager,
-        quota_limiter: Arc::new(QuotaLimiter::default()),
         keyspace_encryption_info_cache: Default::default(),
         memory_limiter,
         block_cache,
@@ -1153,6 +1151,7 @@ impl Config {
             skip_keyspace_meta: self.native_br.backup_skip_keyspace_meta,
         }
     }
+
     pub fn to_restore_config(&self) -> RestoreConfig {
         let tolerate_err = usize::from(self.native_br.restore_tolerate_err);
         RestoreConfig {
@@ -1167,7 +1166,16 @@ impl Config {
             max_retry: self.native_br.restore_max_retry,
             store_concurrency: self.native_br.restore_store_concurrency,
             tolerate_err,
+            strict_tolerate: self.native_br.restore_strict_tolerate,
             coarse_split_regions_factor: self.native_br.restore_coarse_split_regions_factor,
+            online_snapshot_max_unaligned_voter_peers: self
+                .native_br
+                .online_snapshot_max_unaligned_voter_peers,
+            online_snapshot_attempt_timeout: self.native_br.online_snapshot_attempt_timeout,
+            online_snapshot_capture_concurrency: self.native_br.online_snapshot_capture_concurrency,
+            online_snapshot_placement_concurrency: self
+                .native_br
+                .online_snapshot_placement_concurrency,
             lower_memory: self.native_br.lower_memory,
             cache_for_decompressed_wal_chunks: self
                 .native_br

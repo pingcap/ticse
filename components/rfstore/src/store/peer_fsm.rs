@@ -2,7 +2,7 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
     sync::{Arc, atomic::Ordering},
@@ -18,7 +18,11 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, ShardRange, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
-    table::{DataBound, InnerKey, schema_file::SchemaFile},
+    table::{
+        DataBound, InnerKey,
+        fts::{TrackedFtsIndexMap, new_legacy_tracked_index_meta},
+        schema_file::SchemaFile,
+    },
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
 use kvproto::{
@@ -43,7 +47,9 @@ use raftstore::{
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
-    debug, error, info, spawn_anonymous_thread_with,
+    debug, error, info,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+    spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
     trace, warn,
@@ -93,6 +99,48 @@ const _MAX_REGIONS_IN_ERROR: usize = 10;
 // Bound each peer's tick to about 8K tombstones because every version can have
 // both a raft state key and a region state key. Later ticks continue the GC.
 const OBSOLETE_VERSION_GC_BATCH_SIZE: usize = 4096;
+
+fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for idx in snapshot.get_fts_index_metas() {
+        let meta = idx.clone();
+        tracked_indexes
+            .entry(meta.get_table_id())
+            .or_default()
+            .insert(meta.get_index_id(), meta);
+    }
+    for idx in snapshot.get_fts_indexes() {
+        tracked_indexes
+            .entry(idx.get_table_id())
+            .or_default()
+            .entry(idx.get_index_id())
+            .or_insert_with(|| {
+                new_legacy_tracked_index_meta(idx.get_table_id(), idx.get_index_id())
+            });
+    }
+    tracked_indexes
+}
+
+fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> TrackedFtsIndexMap {
+    let mut tracked_indexes = TrackedFtsIndexMap::default();
+    for indexes in shard_meta.fts_index_metas.values() {
+        for meta in indexes.values() {
+            let meta = meta.clone();
+            tracked_indexes
+                .entry(meta.get_table_id())
+                .or_default()
+                .insert(meta.get_index_id(), meta);
+        }
+    }
+    for &(table_id, index_id) in &shard_meta.fts_indexes {
+        tracked_indexes
+            .entry(table_id)
+            .or_default()
+            .entry(index_id)
+            .or_insert_with(|| new_legacy_tracked_index_meta(table_id, index_id));
+    }
+    tracked_indexes
+}
 
 fn new_read_index_request(
     region_id: u64,
@@ -686,7 +734,11 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
             } => self.on_delete_prefix(region_version, prefix, callback),
             CasualMessage::IngestFiles { cs, callback } => self.on_ingest_files(cs, callback),
-            CasualMessage::RestoreShard { cs, callback } => self.on_restore_shard(cs, callback),
+            CasualMessage::RestoreShard {
+                cs,
+                expected_conf_ver,
+                callback,
+            } => self.on_restore_shard(cs, expected_conf_ver, callback),
             CasualMessage::TriggerTrimOverBound(parameter) => {
                 self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter)
             }
@@ -1880,31 +1932,14 @@ impl<'a> PeerMsgHandler<'a> {
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
             }
-            let source_fts_indexes = {
-                let mut source_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for idx in source_meta_cs.get_snapshot().get_fts_indexes() {
-                    source_fts_indexes
-                        .entry(idx.get_table_id())
-                        .or_default()
-                        .insert(idx.get_index_id());
-                }
-                source_fts_indexes
-            };
+            let source_fts_indexes =
+                tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
 
             let Some(target_meta) = self.fsm.get_peer().get_store().shard_meta.as_ref() else {
                 return Ok(());
             };
 
-            let target_fts_indexes = {
-                let mut target_fts_indexes: HashMap<i64, HashSet<i64>> = HashMap::new();
-                for &(table_id, index_id) in &target_meta.fts_indexes {
-                    target_fts_indexes
-                        .entry(table_id)
-                        .or_default()
-                        .insert(index_id);
-                }
-                target_fts_indexes
-            };
+            let target_fts_indexes = tracked_fts_indexes_from_shard_meta(target_meta);
 
             let source_snap = source_meta_cs.get_snapshot();
             let source_data_bound = DataBound::new(
@@ -2917,7 +2952,7 @@ impl<'a> PeerMsgHandler<'a> {
         // Adjust the ingest level to avoid overlap with existing files. The
         // level here uses a pre-proposal `shard_meta` snapshot and may be
         // stale; apply-time revalidation by
-        // `ShardMeta::check_overlap_for_load_data` in `preprocess_change_set`
+        // `ShardMeta::check_overlap_for_ingest` in `preprocess_change_set`
         // rejects with `IngestOverlap` if it would create same-level overlap.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
@@ -3017,8 +3052,10 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         resp.mut_header()
             .mut_error()
-            .mut_server_is_busy()
-            .set_reason("compaction in progress for L0 ingest overlap".to_string());
+            .set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::RaftstoreIngest,
+                "compaction in progress for L0 ingest overlap",
+            ));
         callback.invoke_with_response(resp);
     }
 
@@ -3908,7 +3945,12 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    pub(crate) fn on_restore_shard(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
+    pub(crate) fn on_restore_shard(
+        &mut self,
+        mut cs: kvenginepb::ChangeSet,
+        expected_conf_ver: Option<u64>,
+        callback: Callback,
+    ) {
         let tag = self.peer.tag();
         let region = self.peer.get_preprocessed_region();
 
@@ -3948,6 +3990,18 @@ impl<'a> PeerMsgHandler<'a> {
                 vec![region.clone()],
             )));
             return;
+        }
+        if let Some(expected_conf_ver) = expected_conf_ver {
+            let actual_conf_ver = region.get_region_epoch().get_conf_ver();
+            if actual_conf_ver != expected_conf_ver
+                || self.fsm.peer.raft_group.raft.has_pending_conf()
+            {
+                callback.invoke_with_response(new_error(Error::EpochNotMatch(
+                    "restore_shard conf version fence".to_owned(),
+                    vec![region.clone()],
+                )));
+                return;
+            }
         }
 
         let shard = match self.ctx.global.engines.kv.get_shard(self.region_id()) {
@@ -4573,6 +4627,9 @@ fn should_refresh_file_gc_hint(
 
 #[cfg(test)]
 mod tests {
+    use kvengine::table::fts::new_tracked_index_meta;
+    use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
+
     use super::*;
 
     #[test]
@@ -4666,6 +4723,12 @@ mod tests {
         ));
     }
 
+    fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
+        let mut field = FullTextIndexFieldDef::new();
+        field.set_col_id(col_id);
+        field
+    }
+
     // Across the whole window each shard refreshes exactly once, on the tick
     // selected by `shard_id % WINDOW`. That selection is the stagger: which
     // tick a shard lands on is spread out by its id.
@@ -4724,5 +4787,48 @@ mod tests {
                 shard_id, after, changed_at, tick_ns
             ));
         }
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_preserves_explicit_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+        shard_meta.fts_index_metas.entry(7).or_default().insert(
+            9,
+            new_tracked_index_meta(
+                7,
+                9,
+                vec![tracked_field(101)],
+                FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+            ),
+        );
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert_eq!(tracked_meta.get_index_fields()[0].get_col_id(), 101);
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
+        );
+    }
+
+    #[test]
+    fn test_tracked_fts_indexes_from_shard_meta_backfills_legacy_meta() {
+        let mut shard_meta = kvengine::ShardMeta::default();
+        shard_meta.fts_indexes.insert((7, 9));
+
+        let tracked_indexes = tracked_fts_indexes_from_shard_meta(&shard_meta);
+        let tracked_meta = tracked_indexes
+            .get(&7)
+            .and_then(|indexes| indexes.get(&9))
+            .unwrap();
+        assert!(tracked_meta.get_index_fields().is_empty());
+        assert_eq!(
+            tracked_meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
     }
 }

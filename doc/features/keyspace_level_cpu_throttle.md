@@ -2,8 +2,6 @@
 
 The current resource control mechanisms of nextgen tikv are as follows:
 
-- **QuotaLimiter**: Limit the bytes/CPU time for foreground and background tasks
-    
 - **IoRateLimiter**: Limit the IO (WriteOnly/ReadOnly/All_IO) rate and perform traffic control based on priority (High/Medium/Low)
     
 - **WriteRateLimiter**: Limit the write rate to prevent the storage layer from being overloaded
@@ -468,10 +466,12 @@ pd-override-config = true
 estimated-cpu-per-request-us = 1000
 keyspace-estimated-cpu-per-request-us = "1:1500,2:5000"
 enable-adaptive-estimated-cpu-per-request-us = true
-refill-interval = "100ms"
+refill-interval = "10ms"
+burst-window = "100ms"
 enable-dynamic-adjustment = true
 high-watermark = 0.8
 low-watermark = 0.5
+# Legacy admission burst-share guard; separate from read-pool keyspace fairness.
 enable-fair-allocation = true
 fair-allocation-threshold = 0.7
 enable-burst = true
@@ -485,12 +485,40 @@ additional-allocation-threshold = 0.5
 per-allocation-us = 4000
 ```
 
-Global bucket capacity is derived as:
-`cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000`.
-Per-keyspace quotas are configured in millicores and converted to microseconds
-per refill interval.
-Burst allocations from the global bucket are capped per refill interval to
-`burst-threshold * global_capacity`.
+`resource-control.max-read-cpu-ratio` can be updated online while CPU throttle
+is disabled, which updates the legacy read-limiter budget. When CPU throttle is
+enabled, the value determines the startup global token-bucket capacity and an
+online change is rejected; update the static configuration and restart instead.
+
+Global bucket capacity is derived from the CPU rate and `burst-window`, while
+each refill adds CPU rate times `refill-interval`. Per-keyspace quotas are
+configured in millicores and converted to microseconds per refill interval.
+Burst allocations from the global bucket remain capped by the per-interval
+refill budget, so a larger burst capacity does not increase the long-term CPU
+rate.
+
+The `100ms` burst-window default is a compatibility choice rather than a claim
+that it is optimal for every workload. Before capacity and refill cadence were
+decoupled, the default `100ms` refill budget was also the bucket capacity, so
+retaining a `100ms` capacity window avoids silently increasing burst allowance.
+For the same CPU rate, `300ms` or `500ms` would cache three or five times as many
+tokens and permit correspondingly larger short-term bursts. Such values remain
+configurable, but should be selected with workload-specific CPU-cap and tail
+latency validation rather than used as a larger fleet-wide default.
+
+Upgrade compatibility notes:
+
+- `refill-interval` and `burst-window` are restart-only. A deployment that does
+  not explicitly configure `refill-interval` adopts the new `10ms` default at
+  its next restart, including when keyspace fairness is disabled. Legacy
+  deployments that need the previous retry cadence should explicitly set
+  `refill-interval = "100ms"`; `50ms` is an intermediate option.
+- Legacy admission and runtime allocation wait for the exhausted bucket's next
+  refill boundary. Token refunds do not proactively wake an already-armed
+  timer. With an explicit `100ms` refill interval, a waiter refunded just after
+  it starts sleeping can therefore wait until that boundary. The implementation
+  intentionally avoids a fixed 10ms poll, which would increase retries for all
+  throttled requests.
 
 # Metrics
 

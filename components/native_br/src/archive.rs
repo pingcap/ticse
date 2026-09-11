@@ -298,13 +298,18 @@ impl ArchiveBackup {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArchiveCandidateErrorClass {
-    SkipCandidate,
+    SkipCandidate(&'static str),
     Fatal,
 }
 
 fn classify_archive_candidate_error(error: &Error) -> ArchiveCandidateErrorClass {
     match error {
-        Error::RejectReplayRestore => ArchiveCandidateErrorClass::SkipCandidate,
+        Error::RejectReplayRestore => {
+            ArchiveCandidateErrorClass::SkipCandidate("reject_replay_restore")
+        }
+        Error::ShardRangeIntegrityError(_) => {
+            ArchiveCandidateErrorClass::SkipCandidate("shard_range_integrity")
+        }
         _ => ArchiveCandidateErrorClass::Fatal,
     }
 }
@@ -455,9 +460,14 @@ impl ArchiveState {
         ) {
             Ok(archive_backup) => archive_backup,
             Err(error) => match classify_archive_candidate_error(&error) {
-                ArchiveCandidateErrorClass::SkipCandidate => {
+                ArchiveCandidateErrorClass::SkipCandidate(reason) => {
+                    crate::metrics::NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL
+                        .with_label_values(&[reason])
+                        .inc();
                     warn!(
-                        "archive backup candidate rejected during replay; skipping candidate date and trying next backup date";
+                        "archive backup candidate rejected during reconstruction; skipping candidate date and trying next backup date";
+                        "reason" => reason,
+                        "error" => %error,
                         "candidate_backup_date" => %backup_date,
                         "candidate_backup" => if self.current_backup_name.is_empty() {
                             "<unknown>"
@@ -1976,11 +1986,13 @@ mod tests {
 
     use bytes::Bytes;
     use chrono::{DateTime, NaiveTime, Utc};
+    use kvproto::raft_serverpb::PeerState;
     use protobuf::Message;
     use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
     use test_cloud_server::oss::prepare_dfs;
 
     use super::*;
+    use crate::restore_keyspace::reconstruct_full_range_with_peer_states;
 
     fn add_backup_listing(dfs: &dyn Dfs, date: NaiveDate, hour: u32) -> String {
         let datetime = DateTime::<Utc>::from_utc(
@@ -2003,11 +2015,16 @@ mod tests {
 
     #[test]
     fn test_classify_archive_candidate_error() {
-        let cases: [(&str, fn() -> Error, ArchiveCandidateErrorClass); 3] = [
+        let cases: [(&str, fn() -> Error, ArchiveCandidateErrorClass); 4] = [
             (
                 "reject replay restore",
                 || Error::RejectReplayRestore,
-                ArchiveCandidateErrorClass::SkipCandidate,
+                ArchiveCandidateErrorClass::SkipCandidate("reject_replay_restore"),
+            ),
+            (
+                "shard range integrity error",
+                || Error::ShardRangeIntegrityError("gap".to_string()),
+                ArchiveCandidateErrorClass::SkipCandidate("shard_range_integrity"),
             ),
             (
                 "archive error",
@@ -2045,6 +2062,9 @@ mod tests {
         let previous = state_backup(date_a, "A");
         let mut state = ArchiveState::new(date_b, date_c);
         state.previous_backup = Some(previous);
+        let skipped_candidate = crate::metrics::NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL
+            .with_label_values(&["reject_replay_restore"]);
+        let skipped_before = skipped_candidate.get();
 
         let mut evaluated = Vec::new();
         assert!(
@@ -2056,6 +2076,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(evaluated, vec![(date_b, "A".to_string())]);
+        assert!(skipped_candidate.get() > skipped_before);
         assert_eq!(state.current_date, date_c);
         assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
 
@@ -2138,6 +2159,95 @@ mod tests {
         assert!(matches!(error, Error::ArchiveError(message) if message == "fatal"));
         assert_eq!(state.current_date, date_b);
         assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_shard_range_failure_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_shard_range_failure_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+        let skipped_candidate = crate::metrics::NATIVE_BR_ARCHIVE_CANDIDATE_SKIPPED_TOTAL
+            .with_label_values(&["shard_range_integrity"]);
+        let skipped_before = skipped_candidate.get();
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_b);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    Err(Error::ShardRangeIntegrityError("gap".to_string()))
+                })
+                .unwrap()
+        );
+        assert!(skipped_candidate.get() > skipped_before);
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_c);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_c))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
+
+        oss.shutdown();
+    }
+
+    #[test]
+    fn test_archive_state_skips_all_tombstone_reconstruction_and_retains_previous() {
+        test_util::init_log_for_test();
+
+        let (_temp_dir, mut oss, dfs_config) =
+            prepare_dfs("test_archive_state_skips_all_tombstone_reconstruction_");
+        let dfs = new_dfs_from_config(dfs_config);
+        let date_a = NaiveDate::from_ymd_opt(2026, 4, 19).unwrap();
+        let date_b = date_a + chrono::Duration::days(1);
+        let date_c = date_b + chrono::Duration::days(1);
+        add_backup_listing(dfs.as_ref(), date_b, 0);
+        let name_c = add_backup_listing(dfs.as_ref(), date_c, 0);
+        let mut state = ArchiveState::new(date_b, date_c);
+        state.previous_backup = Some(state_backup(date_a, "A"));
+        let mut file_inventory_attempts = 0;
+
+        assert!(
+            state
+                .advance(dfs.as_ref(), |date, old| {
+                    assert_eq!(date, date_b);
+                    assert_eq!(old.unwrap().backup_name, "A");
+                    reconstruct_full_range_with_peer_states(&[
+                        PeerState::Tombstone,
+                        PeerState::Tombstone,
+                    ])?;
+                    file_inventory_attempts += 1;
+                    Ok(state_backup(date, "B"))
+                })
+                .unwrap()
+        );
+        assert_eq!(file_inventory_attempts, 0);
+        assert_eq!(state.current_date, date_c);
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, "A");
+
+        state
+            .advance(dfs.as_ref(), |date, old| {
+                assert_eq!(date, date_c);
+                assert_eq!(old.unwrap().backup_name, "A");
+                Ok(state_backup(date, &name_c))
+            })
+            .unwrap();
+        assert_eq!(state.previous_backup.as_ref().unwrap().backup_name, name_c);
 
         oss.shutdown();
     }

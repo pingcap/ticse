@@ -160,29 +160,43 @@ fn test_merge_pessimistic_locks_repeated_merge() {
 
     cluster.run();
 
-    let mut stores = cluster.engines.keys().cloned().collect::<Vec<_>>();
-    stores.sort();
-    {
-        let region = cluster.get_region(b"k1");
-        cluster.must_transfer_leader(
-            region.id,
-            region
-                .peers
-                .iter()
-                .find(|p| p.store_id == stores[0])
-                .cloned()
-                .unwrap(),
-        );
-    }
-
     cluster.must_put(b"k1", b"v1");
     cluster.must_put(b"k3", b"v3");
+
+    let mut stores = cluster.engines.keys().cloned().collect::<Vec<_>>();
+    stores.sort();
+    let region = cluster.get_region(b"k1");
+    cluster.must_transfer_leader(
+        region.id,
+        region
+            .peers
+            .iter()
+            .find(|p| p.store_id == stores[0])
+            .cloned()
+            .unwrap(),
+    );
 
     let region = cluster.get_region(b"k1");
     cluster.must_split(&region, Key::from_raw(b"k2").as_encoded());
     let left = cluster.get_region(b"k1");
     let right = cluster.get_region(b"k3");
     must_wait_initial_flushed(&cluster, &[left.id, right.id], &stores);
+
+    let initial_flush_finished = (0..100).any(|_| {
+        let finished = [left.id, right.id].iter().all(|&region_id| {
+            stores.iter().all(|&store_id| {
+                cluster
+                    .get_engine(store_id)
+                    .get_shard(region_id)
+                    .is_some_and(|shard| shard.get_initial_flushed())
+            })
+        });
+        if !finished {
+            thread::sleep(Duration::from_millis(10));
+        }
+        finished
+    });
+    assert!(initial_flush_finished, "initial flush should finish");
 
     let snapshot = cluster.must_get_snapshot_of_region(left.id);
     let txn_ext = snapshot.txn_ext.clone().unwrap();
@@ -209,14 +223,18 @@ fn test_merge_pessimistic_locks_repeated_merge() {
     ));
     cluster.merge_region(left.id, right.id, Callback::None);
     cluster.merge_region(left.id, right.id, Callback::None);
-    thread::sleep(Duration::from_millis(150));
 
     // After that, the pessimistic locks status should remain in Merging state.
     // Failing to propose the second merge region will not revert the state
-    assert_eq!(
-        txn_ext.pessimistic_locks.read().status,
-        LocksStatus::MergingRegion
-    );
+    let merging = (0..100).any(|_| {
+        if txn_ext.pessimistic_locks.read().status == LocksStatus::MergingRegion {
+            true
+        } else {
+            thread::sleep(Duration::from_millis(10));
+            false
+        }
+    });
+    assert!(merging, "pessimistic locks should enter merging state");
 
     cluster.clear_send_filters();
     pd_client.check_merged_timeout(left.id, Duration::from_secs(5));

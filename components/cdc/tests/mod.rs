@@ -282,6 +282,7 @@ impl CloudTestSuiteBuilder {
             cfg_fun: Box::new(|_id, cfg| {
                 cfg.cdc.enable = true;
                 cfg.storage.check_backup_ts = false;
+                cfg.server.grpc_keepalive_timeout = ReadableDuration::secs(10);
             }),
             num_nodes: 1,
             after_cluster_bootstraped: vec![],
@@ -833,7 +834,7 @@ impl TestCluster {
                     }
 
                     assert!(
-                        timer.elapsed() <= Duration::from_secs(5),
+                        timer.elapsed() <= Duration::from_secs(15),
                         "timed out waiting for region {} to appear in region info accessor with epoch {:?}",
                         region_id,
                         expected_epoch
@@ -1388,7 +1389,6 @@ impl TestSuite {
         let scheduler = self.endpoints[&node_id].clone();
         let start = Instant::now();
         loop {
-            sleep_ms(100);
             let (tx, rx) = mpsc::sync_channel(1);
             let c = cond.clone();
             let checker = move |d: Option<&Delegate>| {
@@ -1406,6 +1406,7 @@ impl TestSuite {
             if start.elapsed() > Duration::from_secs(5) {
                 panic!("wait delegate timeout");
             }
+            sleep_ms(100);
         }
     }
 

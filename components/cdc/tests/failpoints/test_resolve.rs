@@ -56,6 +56,7 @@ fn assert_initialized_and_committed(receive_event: &(dyn Fn(bool) -> ChangeDataE
 
 fn test_stale_resolver_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
+    suite.cluster.pd_client().disable_default_operator();
 
     let fp = "before_schedule_resolver_ready";
     fail::cfg(fp, "pause").unwrap();
@@ -129,9 +130,7 @@ fn test_region_error() {
         .build();
 
     let multi_batch_fp = "cdc_before_handle_multi_batch";
-    fail::cfg(multi_batch_fp, "return").unwrap();
     let deregister_fp = "cdc_before_handle_deregister";
-    fail::cfg(deregister_fp, "return").unwrap();
 
     // Split region
     let region = get_ready_region(&mut suite, &[]);
@@ -161,6 +160,8 @@ fn test_region_error() {
         &req,
         "test_region_error target subscribe",
     );
+    fail::cfg(multi_batch_fp, "return").unwrap();
+    fail::cfg(deregister_fp, "return").unwrap();
     sleep_ms(200);
 
     suite.cluster.must_merge(source.get_id(), target.get_id());

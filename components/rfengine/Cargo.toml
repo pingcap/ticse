@@ -29,6 +29,7 @@ lazy_static = { workspace = true }
 libc = { workspace = true }
 log_wrappers = { workspace = true }
 lz4 = { workspace = true }
+online_config = { workspace = true }
 papaya = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }
@@ -49,6 +50,7 @@ tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true } # For `JoinHandle`...
 tracker = { workspace = true }
+uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]

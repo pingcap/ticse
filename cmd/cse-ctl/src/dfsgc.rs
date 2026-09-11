@@ -22,7 +22,7 @@ use kvengine::{
 };
 use kvproto::metapb::Store;
 use native_br::{
-    common::create_pd_client,
+    common::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, create_pd_client},
     error::{Error, Result},
 };
 use pd_client::{RpcClient, util::get_all_stores_except_tiflash};
@@ -87,7 +87,8 @@ pub struct DfsGcArgs {
 
     /// Start time safe interval, in duration string (see `ReadableDuration`).
     /// GC `start_time` = now() - `start-time-safe-interval`.
-    /// It's recommended to be at least 1 hour.
+    /// Production requires at least 30 minutes; 1 hour is recommended.
+    /// Test profiles that set `gc-lifetime` may use a shorter interval.
     #[clap(long, default_value = "1h")]
     pub start_time_safe_interval: ReadableDuration,
 
@@ -122,7 +123,8 @@ fn convert_file_types(file_types: &[String]) -> StdResult<Vec<FileType>, String>
 
 pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     let config = DfsGcConfig::from_args(&arg);
-    validate_config(&config);
+    let start_time_safe_interval = Duration::from(arg.start_time_safe_interval);
+    validate_config(&config, start_time_safe_interval);
 
     let start_after = arg.start.unwrap_or_default();
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
@@ -130,8 +132,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     if let Some(s3fs) = (dfs.as_ref() as &dyn std::any::Any).downcast_ref::<kvengine::dfs::S3Fs>() {
         s3fs.set_removed_files_to_ia(arg.removed_files_to_ia);
     }
-    let start_time_safe_interval =
-        chrono::Duration::from_std(Duration::from(arg.start_time_safe_interval)).unwrap();
+    let start_time_safe_interval = chrono::Duration::from_std(start_time_safe_interval).unwrap();
     let progress_file_path = PathBuf::from(format!("{}/{}", &config.data_dir, "dfsgc.progress"));
 
     let file_types_whitelist =
@@ -178,7 +179,7 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
     }
 }
 
-fn validate_config(config: &DfsGcConfig) {
+fn validate_config(config: &DfsGcConfig, start_time_safe_interval: Duration) {
     if config.gc_lifetime.is_some() {
         let s3_endpoint = url::Url::parse(&config.dfs.s3_endpoint).expect("parse dfs.s3_endpoint");
         // Assume that in test environment (e.g. minio) s3 endpoint must be configured
@@ -188,7 +189,14 @@ fn validate_config(config: &DfsGcConfig) {
             "gc_lifetime should be used on test environment only (dfs.s3_endpoint: {:?})",
             config.dfs.s3_endpoint
         );
+        return;
     }
+
+    assert!(
+        start_time_safe_interval >= DFS_GC_MIN_START_TIME_SAFE_INTERVAL,
+        "start_time_safe_interval must be at least {:?} in production",
+        DFS_GC_MIN_START_TIME_SAFE_INTERVAL
+    );
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -552,5 +560,33 @@ impl GcWorker {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "start_time_safe_interval must be at least")]
+    fn test_validate_config_rejects_short_interval_in_production() {
+        validate_config(
+            &DfsGcConfig::default(),
+            DFS_GC_MIN_START_TIME_SAFE_INTERVAL - Duration::from_secs(1),
+        );
+    }
+
+    #[test]
+    fn test_validate_config_accepts_minimum_interval_in_production() {
+        validate_config(&DfsGcConfig::default(), DFS_GC_MIN_START_TIME_SAFE_INTERVAL);
+    }
+
+    #[test]
+    fn test_validate_config_accepts_short_interval_in_test_profile() {
+        let mut config = DfsGcConfig::default();
+        config.gc_lifetime = Some(Duration::from_secs(1));
+        config.dfs.s3_endpoint = "http://127.0.0.1:9000".to_owned();
+
+        validate_config(&config, Duration::from_secs(1));
     }
 }

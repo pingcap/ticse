@@ -79,6 +79,11 @@ impl SkipListExt {
         self.skl.put_batch(batch, snap, cf);
     }
 
+    /// Inserts a remotely reconstructed batch without eliding tombstones.
+    pub fn put_batch_preserve_tombstones(&self, batch: &mut WriteBatch, cf: usize) {
+        self.skl.put_batch_preserve_tombstones(batch, cf);
+    }
+
     pub fn new_iterator(&self, reverse: bool) -> Box<dyn Iterator> {
         let skl_iter = self.skl.new_iterator(reverse);
         if self.txn_files.is_empty() {
