@@ -911,6 +911,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
+        #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+        trace_cdc_txn_command(cid, &cmd);
 
         let tag = cmd.tag();
         let priority_tag = get_priority_tag(cmd.priority());
@@ -1352,6 +1354,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             // remain not updated after receiving signal from the callback.
             let now = std::time::SystemTime::now();
             for (start_ts, commit_ts) in known_txn_status {
+                #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+                trace_cdc_txn_commit_ts(cid, tag, start_ts, commit_ts);
                 self.inner.txn_status_cache.insert(start_ts, commit_ts, now);
             }
         }
@@ -2657,6 +2661,314 @@ enum PessimisticLockMode {
     Pipelined,
     // Try to store pessimistic locks only in the memory.
     InMemory,
+}
+
+/// Records the earliest CSE-visible observation of a transaction command.
+///
+/// Transaction timestamps are allocated by external TiDB/PD processes; this
+/// records their first in-process observation, never the allocation itself.
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+fn trace_cdc_txn_command(cid: u64, cmd: &Command) {
+    use trace_event::cdc_trace::{record, CdcEventPayload, KeyIdentity, TxnCommandKind};
+
+    let region_id = cmd.ctx().get_region_id();
+    let emit = |kind, key, start_ts, commit_ts| {
+        record(CdcEventPayload::TxnCommand {
+            cid,
+            region_id,
+            kind,
+            key,
+            start_ts,
+            commit_ts,
+        });
+    };
+    let first_key = |keys: &[Key]| {
+        keys.first()
+            .map(|k| KeyIdentity::from_encoded(k.as_encoded()))
+    };
+    match cmd {
+        Command::Prewrite(c) => emit(
+            TxnCommandKind::Prewrite,
+            c.mutations
+                .first()
+                .map(|m| KeyIdentity::from_encoded(m.key().as_encoded())),
+            c.start_ts.into_inner(),
+            None,
+        ),
+        Command::PrewritePessimistic(c) => emit(
+            TxnCommandKind::Prewrite,
+            c.mutations
+                .first()
+                .map(|(m, _)| KeyIdentity::from_encoded(m.key().as_encoded())),
+            c.start_ts.into_inner(),
+            None,
+        ),
+        Command::Commit(c) => emit(
+            TxnCommandKind::Commit,
+            first_key(&c.keys),
+            c.lock_ts.into_inner(),
+            Some(c.commit_ts.into_inner()),
+        ),
+        Command::Cleanup(c) => emit(
+            TxnCommandKind::Rollback,
+            Some(KeyIdentity::from_encoded(c.key.as_encoded())),
+            c.start_ts.into_inner(),
+            None,
+        ),
+        Command::Rollback(c) => emit(
+            TxnCommandKind::Rollback,
+            first_key(&c.keys),
+            c.start_ts.into_inner(),
+            None,
+        ),
+        Command::PessimisticRollback(c) => emit(
+            TxnCommandKind::Rollback,
+            first_key(&c.keys),
+            c.start_ts.into_inner(),
+            None,
+        ),
+        Command::ResolveLock(c) => {
+            for (lock_ts, commit_ts) in &c.txn_status {
+                if commit_ts.is_zero() {
+                    emit(TxnCommandKind::ResolveLockRollback, None, lock_ts.into_inner(), None);
+                } else {
+                    emit(
+                        TxnCommandKind::ResolveLockCommit,
+                        None,
+                        lock_ts.into_inner(),
+                        Some(commit_ts.into_inner()),
+                    );
+                }
+            }
+        }
+        Command::ResolveLockLite(c) => {
+            if c.commit_ts.is_zero() {
+                emit(
+                    TxnCommandKind::ResolveLockRollback,
+                    first_key(&c.resolve_keys),
+                    c.start_ts.into_inner(),
+                    None,
+                );
+            } else {
+                emit(
+                    TxnCommandKind::ResolveLockCommit,
+                    first_key(&c.resolve_keys),
+                    c.start_ts.into_inner(),
+                    Some(c.commit_ts.into_inner()),
+                );
+            }
+        }
+        _ => emit(TxnCommandKind::Other, None, cmd.ts().into_inner(), None),
+    }
+}
+
+/// Records commit timestamps learned at the write-result boundary, covering
+/// command variants whose ingress event had no commit timestamp yet (for
+/// example 1PC or async-commit prewrites).
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+fn trace_cdc_txn_commit_ts(
+    cid: u64,
+    tag: CommandKind,
+    start_ts: TimeStamp,
+    commit_ts: TimeStamp,
+) {
+    use trace_event::cdc_trace::{
+        record, CdcEventPayload, TxnCommandKind, NOT_APPLICABLE,
+    };
+
+    let kind = match tag {
+        CommandKind::prewrite => TxnCommandKind::Prewrite,
+        CommandKind::commit => TxnCommandKind::Commit,
+        CommandKind::cleanup | CommandKind::rollback | CommandKind::pessimistic_rollback => {
+            TxnCommandKind::Rollback
+        }
+        CommandKind::resolve_lock
+        | CommandKind::resolve_lock_lite
+        | CommandKind::resolve_lock_async => TxnCommandKind::ResolveLockCommit,
+        _ => TxnCommandKind::Other,
+    };
+    record(CdcEventPayload::TxnCommand {
+        cid,
+        region_id: NOT_APPLICABLE,
+        kind,
+        key: None,
+        start_ts: start_ts.into_inner(),
+        commit_ts: Some(commit_ts.into_inner()),
+    });
+}
+
+#[cfg(all(test, debug_assertions, feature = "debug-trace-cdc"))]
+mod cdc_trace_tests {
+    use std::sync::Mutex;
+
+    use kvproto::kvrpcpb::Context;
+    use trace_event::cdc_trace::{
+        self, CdcEventPayload, KeyIdentity, TxnCommandKind, NOT_APPLICABLE,
+    };
+    use txn_types::{Key, Mutation, TimeStamp};
+
+    use super::{trace_cdc_txn_command, trace_cdc_txn_commit_ts};
+    use crate::storage::{metrics::CommandKind, txn::commands};
+
+    /// Serializes tests that install/reset the process-global recorder.
+    static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn install() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        cdc_trace::set_cdc_trace_recorder(64);
+        guard
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn take_txn_events() -> Vec<(u64, u64, TxnCommandKind, Option<KeyIdentity>, u64, Option<u64>)> {
+        cdc_trace::drain_sorted()
+            .into_iter()
+            .map(|event| match event.payload {
+                CdcEventPayload::TxnCommand {
+                    cid,
+                    region_id,
+                    kind,
+                    key,
+                    start_ts,
+                    commit_ts,
+                } => (cid, region_id, kind, key, start_ts, commit_ts),
+                other => panic!("unexpected payload {other:?}"),
+            })
+            .collect()
+    }
+
+    fn key_identity(raw: &[u8]) -> Option<KeyIdentity> {
+        Some(KeyIdentity::from_encoded(Key::from_raw(raw).as_encoded()))
+    }
+
+    #[test]
+    fn test_cdc_trace_prewrite_ingress() {
+        let _guard = install();
+        let cmd = commands::Prewrite::with_defaults(
+            vec![Mutation::make_put(Key::from_raw(b"k"), b"v".to_vec())],
+            b"k".to_vec(),
+            10.into(),
+        )
+        .cmd;
+        trace_cdc_txn_command(7, &cmd);
+        let events = take_txn_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            (7, 0, TxnCommandKind::Prewrite, key_identity(b"k"), 10, None)
+        );
+        cdc_trace::set_cdc_trace_recorder(0);
+    }
+
+    #[test]
+    fn test_cdc_trace_commit_ingress() {
+        let _guard = install();
+        let cmd = commands::Commit::new(
+            vec![Key::from_raw(b"k")],
+            10.into(),
+            20.into(),
+            false,
+            false,
+            Context::default(),
+        )
+        .cmd;
+        trace_cdc_txn_command(8, &cmd);
+        let events = take_txn_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            (8, 0, TxnCommandKind::Commit, key_identity(b"k"), 10, Some(20))
+        );
+        cdc_trace::set_cdc_trace_recorder(0);
+    }
+
+    #[test]
+    fn test_cdc_trace_resolve_lock_commit_ingress() {
+        let _guard = install();
+        let cmd = commands::ResolveLockLite::new(
+            10.into(),
+            25.into(),
+            vec![Key::from_raw(b"k")],
+            false,
+            Context::default(),
+        )
+        .cmd;
+        trace_cdc_txn_command(9, &cmd);
+        let events = take_txn_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            (
+                9,
+                0,
+                TxnCommandKind::ResolveLockCommit,
+                key_identity(b"k"),
+                10,
+                Some(25)
+            )
+        );
+        cdc_trace::set_cdc_trace_recorder(0);
+    }
+
+    #[test]
+    fn test_cdc_trace_rollback_and_resolve_lock_rollback_ingress() {
+        let _guard = install();
+        let rollback = commands::Rollback::new(
+            vec![Key::from_raw(b"k")],
+            10.into(),
+            false,
+            Context::default(),
+        )
+        .cmd;
+        trace_cdc_txn_command(11, &rollback);
+        let resolve = commands::ResolveLockLite::new(
+            12.into(),
+            TimeStamp::zero(),
+            vec![Key::from_raw(b"k2")],
+            false,
+            Context::default(),
+        )
+        .cmd;
+        trace_cdc_txn_command(12, &resolve);
+        let events = take_txn_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            events[0],
+            (11, 0, TxnCommandKind::Rollback, key_identity(b"k"), 10, None)
+        );
+        assert_eq!(
+            events[1],
+            (
+                12,
+                0,
+                TxnCommandKind::ResolveLockRollback,
+                key_identity(b"k2"),
+                12,
+                None
+            )
+        );
+        cdc_trace::set_cdc_trace_recorder(0);
+    }
+
+    #[test]
+    fn test_cdc_trace_commit_ts_write_boundary() {
+        let _guard = install();
+        trace_cdc_txn_commit_ts(13, CommandKind::prewrite, 10.into(), 25.into());
+        let events = take_txn_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0],
+            (
+                13,
+                NOT_APPLICABLE,
+                TxnCommandKind::Prewrite,
+                None,
+                10,
+                Some(25)
+            )
+        );
+        cdc_trace::set_cdc_trace_recorder(0);
+    }
 }
 
 #[cfg(test)]
