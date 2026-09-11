@@ -1,16 +1,19 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::{btree_map, BTreeMap, Bound},
     fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use collections::HashMap;
-use kvproto::metapb;
+use kvproto::{
+    errorpb::{self, EpochNotMatch, StaleCommand},
+    metapb,
+};
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
 use prometheus::{register_int_gauge, IntGauge};
-use txn_types::{Key, PessimisticLock};
+use txn_types::{Key, Lock, PessimisticLock};
 
 /// Transaction extensions related to a peer.
 #[derive(Default)]
@@ -49,18 +52,24 @@ impl fmt::Debug for TxnExt {
 }
 
 lazy_static! {
-    pub static ref GLOBAL_MEM_SIZE: IntGauge = register_int_gauge!(
+    pub static ref INSTANCE_MEM_SIZE: IntGauge = register_int_gauge!(
         "tikv_pessimistic_lock_memory_size",
         "Total memory size of pessimistic locks in bytes."
     )
     .unwrap();
+
+    /// Serializes the check against `INSTANCE_MEM_SIZE` in `insert_with_limits`
+    /// with the corresponding update. The gauge itself is only the exported
+    /// metric, it cannot be used as a compare-and-swap target, so without this
+    /// lock two peers could both pass the check against the same stale value and
+    /// exceed the per-instance limit. Decrements do not need the lock: they only
+    /// free memory, which can make a concurrent check more conservative but
+    /// never too permissive.
+    static ref INSTANCE_MEM_SIZE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 }
 
-const GLOBAL_MEM_SIZE_LIMIT: usize = 100 << 20; // 100 MiB
-
-// 512 KiB, so pessimistic locks in one region can be proposed in a single
-// command.
-const PEER_MEM_SIZE_LIMIT: usize = 512 << 10;
+const DEFAULT_PEER_MEM_SIZE_LIMIT: usize = 512 << 10;
+const DEFAULT_INSTANCE_MEM_SIZE_LIMIT: usize = 100 << 20;
 
 /// Pessimistic locks of a region peer.
 #[derive(PartialEq)]
@@ -73,40 +82,48 @@ pub struct PeerPessimisticLocks {
     /// whether this lock should be migrated to other peers on leader or region
     /// changes:
     ///
-    /// - Transfer leader The lock with the deleted mark SHOULD NOT be proposed
-    ///   before transferring leader. Considering the following cases with
-    ///   different orders: 1. Propose write -> propose locks -> apply write ->
-    ///   apply locks -> transfer leader Because the locks marking deleted will
-    ///   not be proposed. The lock will be deleted when applying the write
-    ///   while not showing up again after applying the locks. 2. Propose locks
-    ///   -> propose write -> transfer leader No lock will be lost in normal
-    ///   cases because the write request has been sent to the raftstore, it is
-    ///   likely to be proposed successfully, while the leader will need at
-    ///   least another round to receive the transfer leader message from the
-    ///   transferee.
-    ///  
-    /// - Split region The lock with the deleted mark SHOULD be moved to new
-    ///   regions on region split. Considering the following cases with
-    ///   different orders: 1. Propose write -> propose split -> apply write ->
-    ///   execute split The write will be applied earlier than split. So, the
-    ///   lock will be deleted earlier than moving locks to new regions. 2.
-    ///   Propose split -> propose write -> ready split -> apply write The write
-    ///   will be skipped because its version is lower than the new region. So,
-    ///   no lock should be deleted in this case. 3. Propose split -> ready
-    ///   split -> propose write The write proposal will be rejected because of
-    ///   version mismatch.
+    /// - **Transfer leader**: The lock with the deleted mark SHOULD NOT be
+    ///   proposed before transferring leader. Considering the following cases:
     ///
-    /// - Merge region The lock with the deleted mark SHOULD be included in the
-    ///   catch up logs on region merge. Considering the following cases with
-    ///   different orders: 1. Propose write -> propose prepare merge -> apply
-    ///   write -> execute merge The locks marked deleted will be deleted when
-    ///   applying the write request. So, the deleted locks will not be included
-    ///   again in the commit merge request. 2. Propose prepare merge -> propose
-    ///   write -> execute merge -> apply write Applying the write will be
-    ///   skipped because of version mismatch. So, no lock should be deleted.
-    ///   It's correct that we include the locks that are marked deleted in the
-    ///   commit merge request.
-    map: HashMap<Key, (PessimisticLock, bool)>,
+    ///   1. Propose write -> propose locks -> apply write -> apply locks ->
+    ///      transfer leader: The locks marked deleted will not be proposed. The
+    ///      lock will be deleted when applying the write while not showing up
+    ///      again after applying the locks.
+    ///
+    ///   2. Propose locks -> propose write -> transfer leader: No lock will be
+    ///      lost in normal cases because the write request has been sent to the
+    ///      raftstore, it is *likely* to be proposed successfully, while the
+    ///      leader will need at least another round to receive the transfer
+    ///      leader message from the transferee.
+    ///
+    /// - **Split region**: The lock with the deleted mark SHOULD be moved to
+    ///   new regions on region split. Considering the following cases:
+    ///
+    ///   1. Propose write -> propose split -> apply write -> execute split: The
+    ///      write will be applied earlier than split. So, the lock will be
+    ///      deleted earlier than moving locks to new regions.
+    ///
+    ///   2. Propose split -> propose write -> ready split -> apply write: The
+    ///      write will be skipped because its version is lower than the new
+    ///      region. So, no lock should be deleted in this case.
+    ///
+    ///   3. Propose split -> ready split -> propose write: The write proposal
+    ///      will be rejected because of version mismatch.
+    ///
+    /// - **Merge region**: The lock with the deleted mark SHOULD be included in
+    ///   the catch up logs on region merge. Considering the following cases:
+    ///
+    ///   1. Propose write -> propose prepare merge -> apply write -> execute
+    ///      merge: The locks marked deleted will be deleted when applying the
+    ///      write request. So, the deleted locks will not be included again in
+    ///      the commit merge request.
+    ///
+    ///   2. Propose prepare merge -> propose write -> execute merge -> apply
+    ///      write: Applying the write will be skipped because of version
+    ///      mismatch. So, no lock should be deleted. It's correct that we
+    ///      include the locks that are marked deleted in the commit merge
+    ///      request.
+    map: BTreeMap<Key, (PessimisticLock, bool)>,
     /// Status of the pessimistic lock map.
     /// The map is writable only in the Normal state.
     pub status: LocksStatus,
@@ -142,7 +159,7 @@ impl fmt::Debug for PeerPessimisticLocks {
 impl Default for PeerPessimisticLocks {
     fn default() -> Self {
         PeerPessimisticLocks {
-            map: HashMap::default(),
+            map: BTreeMap::default(),
             status: LocksStatus::Normal,
             term: 0,
             version: 0,
@@ -152,33 +169,107 @@ impl Default for PeerPessimisticLocks {
 }
 
 impl PeerPessimisticLocks {
-    /// Inserts pessimistic locks into the map.
+    /// Rejects reads from a different leader term or Region epoch.
+    pub fn check_term_version_status(
+        &self,
+        expected_term: u64,
+        expected_version: u64,
+    ) -> std::result::Result<(), errorpb::Error> {
+        if expected_term != 0 && self.term != expected_term {
+            let mut err = errorpb::Error::default();
+            err.set_stale_command(StaleCommand::default());
+            return Err(err);
+        }
+        if expected_version != 0 && self.version != expected_version {
+            let mut err = errorpb::Error::default();
+            err.set_epoch_not_match(EpochNotMatch::default());
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Inserts pessimistic locks using default memory limits.
+    ///
+    /// This is a convenience wrapper for tests only. Production code should use
+    /// `insert_with_limits` with actual memory limits from configuration.
+    pub fn insert<P: PessimisticLockPair>(&mut self, pairs: Vec<P>) -> Result<(), Vec<P>> {
+        self.insert_with_limits(
+            pairs,
+            DEFAULT_PEER_MEM_SIZE_LIMIT,
+            DEFAULT_INSTANCE_MEM_SIZE_LIMIT,
+        )
+    }
+
+    /// Inserts pessimistic locks into the map with custom memory limits.
+    ///
+    /// The memory charged for a lock is `key.len() + lock.memory_size()`. Both
+    /// `memory_size` and the process-wide `INSTANCE_MEM_SIZE` are kept exactly
+    /// in sync with the map, including when a batch replaces an existing
+    /// lock whose size differs and when it contains the same key more than
+    /// once (a re-acquired lock may carry a different primary, and
+    /// duplicate mutations are not rejected by the command layer).
     ///
     /// Returns whether the operation succeeds.
-    pub fn insert<P: PessimisticLockPair>(&mut self, pairs: Vec<P>) -> Result<(), Vec<P>> {
-        let mut incr = 0;
-        // Pre-check the memory limit of pessimistic locks.
-        for pair in &pairs {
-            let (key, lock) = pair.as_pair();
-            // If the key already exists in the map, it's an overwrite.
-            // The primary lock does not change during an overwrite, so we don't need to
-            // update the memory size.
-            if !self.map.contains_key(key) {
-                incr += key.len() + lock.memory_size();
+    pub fn insert_with_limits<P: PessimisticLockPair>(
+        &mut self,
+        pairs: Vec<P>,
+        peer_mem_size_limit: usize,
+        instance_mem_size_limit: usize,
+    ) -> Result<(), Vec<P>> {
+        // Compute the exact size delta this batch applies to the map. The map keeps
+        // only the last value of a duplicated key, and an entry that is already
+        // present is replaced, so neither case can be charged as a fresh insertion.
+        let delta = {
+            let mut last_sizes: BTreeMap<&Key, usize> = BTreeMap::default();
+            let mut delta: isize = 0;
+            for pair in &pairs {
+                let (key, lock) = pair.as_pair();
+                let size = key.len() + lock.memory_size();
+                match last_sizes.entry(key) {
+                    // Another entry of the same key appears earlier in this batch.
+                    btree_map::Entry::Occupied(mut entry) => {
+                        delta += size as isize - *entry.get() as isize;
+                        entry.insert(size);
+                    }
+                    btree_map::Entry::Vacant(entry) => {
+                        let old_size = self
+                            .map
+                            .get(key)
+                            .map_or(0, |(lock, _)| key.len() + lock.memory_size());
+                        delta += size as isize - old_size as isize;
+                        entry.insert(size);
+                    }
+                }
             }
+            delta
+        };
+
+        if delta > 0 {
+            let incr = delta as usize;
+            // The instance limit is shared by all peers, so the check and the
+            // reservation have to be atomic with respect to insertions into other
+            // lock tables.
+            let _guard = INSTANCE_MEM_SIZE_LOCK.lock();
+            if self.memory_size + incr > peer_mem_size_limit
+                || INSTANCE_MEM_SIZE.get() as usize + incr > instance_mem_size_limit
+            {
+                return Err(pairs);
+            }
+            self.memory_size += incr;
+            INSTANCE_MEM_SIZE.add(incr as i64);
+        } else if delta < 0 {
+            // A replacement may shrink an existing lock. The delta of a batch can
+            // never release more than the map currently accounts for.
+            let desc = (-delta) as usize;
+            self.memory_size -= desc;
+            INSTANCE_MEM_SIZE.sub(desc as i64);
         }
-        if self.memory_size + incr > PEER_MEM_SIZE_LIMIT
-            || GLOBAL_MEM_SIZE.get() as usize + incr > GLOBAL_MEM_SIZE_LIMIT
-        {
-            return Err(pairs);
-        }
-        // Insert after check has passed.
+
+        // Insert after the check has passed.
         for pair in pairs {
             let (key, lock) = pair.into_pair();
             self.map.insert(key, (lock, false));
         }
-        self.memory_size += incr;
-        GLOBAL_MEM_SIZE.add(incr as i64);
         Ok(())
     }
 
@@ -186,13 +277,13 @@ impl PeerPessimisticLocks {
         if let Some((lock, _)) = self.map.remove(key) {
             let desc = key.len() + lock.memory_size();
             self.memory_size -= desc;
-            GLOBAL_MEM_SIZE.sub(desc as i64);
+            INSTANCE_MEM_SIZE.sub(desc as i64);
         }
     }
 
     pub fn clear(&mut self) {
-        self.map = HashMap::default();
-        GLOBAL_MEM_SIZE.sub(self.memory_size as i64);
+        self.map = BTreeMap::default();
+        INSTANCE_MEM_SIZE.sub(self.memory_size as i64);
         self.memory_size = 0;
     }
 
@@ -214,6 +305,39 @@ impl PeerPessimisticLocks {
 
     pub fn get_mut(&mut self, key: &Key) -> Option<&mut (PessimisticLock, bool)> {
         self.map.get_mut(key)
+    }
+
+    /// Scans in-memory pessimistic locks in the given key range.
+    ///
+    /// Returns locks that satisfy the filter function. The `limit` parameter
+    /// specifies the maximum number of locks to return (0 means unlimited).
+    ///
+    /// Returns `(locks, has_remain)` where `has_remain` indicates whether there
+    /// MAY be remaining locks that can be scanned.
+    pub fn scan_locks<F>(
+        &self,
+        start: Option<&Key>,
+        end: Option<&Key>,
+        filter: F,
+        limit: usize,
+    ) -> (Vec<(Key, Lock)>, bool)
+    where
+        F: Fn(&Key, &PessimisticLock) -> bool,
+    {
+        let mut locks = Vec::new();
+        let mut iter = self.map.range((
+            start.map_or(Bound::Unbounded, Bound::Included),
+            end.map_or(Bound::Unbounded, Bound::Excluded),
+        ));
+        while let Some((key, (lock, _))) = iter.next() {
+            if filter(key, lock) {
+                locks.push((key.clone(), lock.to_lock()));
+            }
+            if limit > 0 && locks.len() >= limit {
+                return (locks, iter.next().is_some());
+            }
+        }
+        (locks, false)
     }
 
     /// Group pessimistic locks in the original region to the split regions.
@@ -240,21 +364,30 @@ impl PeerPessimisticLocks {
             .iter()
             .map(|_| PeerPessimisticLocks::default())
             .collect();
+
         // Locks that are marked deleted still need to be moved to the new regions,
         // and the deleted mark should also be cleared.
         // Refer to the comment in `PeerPessimisticLocks` for details.
-        let removed_locks = self.map.extract_if(|key, _| {
-            let key = &**key.as_encoded();
-            let (start_key, end_key) = (derived.get_start_key(), derived.get_end_key());
-            key < start_key || (!end_key.is_empty() && key >= end_key)
+        // There is no drain_filter for BTreeMap, so extra clone is needed.
+        let mut removed_locks = Vec::new();
+        let (start_key, end_key) = (derived.get_start_key(), derived.get_end_key());
+        self.map.retain(|key, value| {
+            let key_ref = key.as_encoded().as_slice();
+            if key_ref < start_key || (!end_key.is_empty() && key_ref >= end_key) {
+                removed_locks.push((key.clone(), value.clone()));
+                false
+            } else {
+                // A write carrying the old epoch can be rejected after split. Its
+                // deletion mark must not hide this lock in the derived Region.
+                value.1 = false;
+                true
+            }
         });
+
         for (key, (lock, _)) in removed_locks {
-            let idx = match regions
+            let idx = regions
                 .binary_search_by_key(&&**key.as_encoded(), |region| region.get_start_key())
-            {
-                Ok(idx) => idx,
-                Err(idx) => idx - 1,
-            };
+                .unwrap_or_else(|idx| idx.saturating_sub(1));
             let size = key.len() + lock.memory_size();
             self.memory_size -= size;
             res[idx].map.insert(key, (lock, false));
@@ -276,7 +409,7 @@ impl PeerPessimisticLocks {
 
 impl<'a> IntoIterator for &'a PeerPessimisticLocks {
     type Item = (&'a Key, &'a (PessimisticLock, bool));
-    type IntoIter = std::collections::hash_map::Iter<'a, Key, (PessimisticLock, bool)>;
+    type IntoIter = std::collections::btree_map::Iter<'a, Key, (PessimisticLock, bool)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.map.iter()
@@ -285,7 +418,7 @@ impl<'a> IntoIterator for &'a PeerPessimisticLocks {
 
 impl Drop for PeerPessimisticLocks {
     fn drop(&mut self) {
-        GLOBAL_MEM_SIZE.sub(self.memory_size as i64);
+        INSTANCE_MEM_SIZE.sub(self.memory_size as i64);
     }
 }
 
@@ -307,7 +440,10 @@ impl PessimisticLockPair for (Key, PessimisticLock) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{
+        sync::{Arc, Barrier, Mutex},
+        thread,
+    };
 
     use tikv_util::defer;
 
@@ -331,19 +467,35 @@ mod tests {
 
     #[test]
     fn test_memory_size() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        // Recover from a poisoned lock so that one failing test does not turn the
+        // others into confusing failures.
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
         let mut locks1 = PeerPessimisticLocks::default();
         let mut locks2 = PeerPessimisticLocks::default();
         let k1 = Key::from_raw(b"k1");
         let k2 = Key::from_raw(b"k22");
         let k3 = Key::from_raw(b"k333");
+        let peer_mem_size_limit = 512 << 10;
+        let instance_mem_size_limit = 100 << 20;
 
         // Test the memory size of peer pessimistic locks after inserting.
-        locks1.insert(vec![(k1.clone(), lock(b"k1"))]).unwrap();
+        locks1
+            .insert_with_limits(
+                vec![(k1.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks1.get(&k1), Some(&(lock(b"k1"), false)));
         assert_eq!(locks1.memory_size, k1.len() + lock(b"k1").memory_size());
-        locks1.insert(vec![(k2.clone(), lock(b"k1"))]).unwrap();
+        locks1
+            .insert_with_limits(
+                vec![(k2.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks1.get(&k2), Some(&(lock(b"k1"), false)));
         assert_eq!(
             locks1.memory_size,
@@ -351,22 +503,34 @@ mod tests {
         );
 
         // Test the global memory size after inserting.
-        locks2.insert(vec![(k3.clone(), lock(b"k1"))]).unwrap();
+        locks2
+            .insert_with_limits(
+                vec![(k3.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks2.get(&k3), Some(&(lock(b"k1"), false)));
         assert_eq!(
-            GLOBAL_MEM_SIZE.get() as usize,
+            INSTANCE_MEM_SIZE.get() as usize,
             locks1.memory_size + locks2.memory_size
         );
 
         // Test the memory size after replacing, it should not change.
-        locks1.insert(vec![(k2.clone(), lock(b"k2"))]).unwrap();
+        locks1
+            .insert_with_limits(
+                vec![(k2.clone(), lock(b"k2"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
         assert_eq!(locks1.get(&k2), Some(&(lock(b"k2"), false)));
         assert_eq!(
             locks1.memory_size,
             k1.len() + k2.len() + 2 * lock(b"k1").memory_size()
         );
         assert_eq!(
-            GLOBAL_MEM_SIZE.get() as usize,
+            INSTANCE_MEM_SIZE.get() as usize,
             locks1.memory_size + locks2.memory_size
         );
 
@@ -375,7 +539,7 @@ mod tests {
         assert!(locks1.get(&k1).is_none());
         assert_eq!(locks1.memory_size, k2.len() + lock(b"k2").memory_size());
         assert_eq!(
-            GLOBAL_MEM_SIZE.get() as usize,
+            INSTANCE_MEM_SIZE.get() as usize,
             locks1.memory_size + locks2.memory_size
         );
 
@@ -383,35 +547,190 @@ mod tests {
         locks2.clear();
         assert!(locks2.is_empty());
         assert_eq!(locks2.memory_size, 0);
-        assert_eq!(GLOBAL_MEM_SIZE.get() as usize, locks1.memory_size);
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, locks1.memory_size);
 
         // Test the global memory size after dropping.
         drop(locks1);
         drop(locks2);
-        assert_eq!(GLOBAL_MEM_SIZE.get(), 0);
+        assert_eq!(INSTANCE_MEM_SIZE.get(), 0);
     }
 
     #[test]
     fn test_insert_checking_memory_limit() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        defer!(GLOBAL_MEM_SIZE.set(0));
+        // Recover from a poisoned lock so that one failing test does not turn the
+        // others into confusing failures.
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        defer!(INSTANCE_MEM_SIZE.set(0));
+        let peer_mem_size_limit = 512 << 10;
+        let instance_mem_size_limit = 100 << 20;
 
         let mut locks = PeerPessimisticLocks::default();
         locks
-            .insert(vec![(Key::from_raw(b"k1"), lock(&[0; 512000]))])
+            .insert_with_limits(
+                vec![(Key::from_raw(b"k1"), lock(&[0; 512000]))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
             .unwrap();
 
         // Exceeding the region limit
         locks
-            .insert(vec![(Key::from_raw(b"k2"), lock(&[0; 32000]))])
+            .insert_with_limits(
+                vec![(Key::from_raw(b"k2"), lock(&[0; 32000]))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
             .unwrap_err();
         assert!(locks.get(&Key::from_raw(b"k2")).is_none());
 
         // Not exceeding the region limit, but exceeding the global limit
-        GLOBAL_MEM_SIZE.set(101 << 20);
-        let res = locks.insert(vec![(Key::from_raw(b"k2"), lock(b"abc"))]);
+        INSTANCE_MEM_SIZE.set((instance_mem_size_limit - 10) as i64);
+        let res = locks.insert_with_limits(
+            vec![(Key::from_raw(b"k2"), lock(b"abc"))],
+            peer_mem_size_limit,
+            instance_mem_size_limit,
+        );
         res.unwrap_err();
         assert!(locks.get(&Key::from_raw(b"k2")).is_none());
+    }
+
+    #[test]
+    fn test_insert_replacing_a_lock_keeps_the_accounting_exact() {
+        // Recover from a poisoned lock so that one failing test does not turn the
+        // others into confusing failures.
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        defer!(INSTANCE_MEM_SIZE.set(0));
+        let peer_mem_size_limit = 512 << 10;
+        let instance_mem_size_limit = 100 << 20;
+
+        let k1 = Key::from_raw(b"k1");
+        let mut locks = PeerPessimisticLocks::default();
+        locks
+            .insert_with_limits(
+                vec![(k1.clone(), lock(b"p"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
+        let first_size = k1.len() + lock(b"p").memory_size();
+        assert_eq!(locks.memory_size, first_size);
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, first_size);
+
+        // Re-acquiring a lock for the same key can carry a different primary, so the
+        // replacement can change the size of the entry. `remove` releases the size of
+        // the lock that is actually stored, so the replacement has to be charged.
+        let long_primary = vec![b'p'; 1024];
+        locks
+            .insert_with_limits(
+                vec![(k1.clone(), lock(&long_primary))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
+        let second_size = k1.len() + lock(&long_primary).memory_size();
+        assert!(second_size > first_size);
+        assert_eq!(locks.memory_size, second_size);
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, second_size);
+
+        locks.remove(&k1);
+        assert_eq!(locks.memory_size, 0);
+        assert_eq!(INSTANCE_MEM_SIZE.get(), 0);
+
+        // A replacement that grows the entry is subject to the same limits as a
+        // fresh insertion, and a rejected one must not change the accounting.
+        locks
+            .insert_with_limits(
+                vec![(k1.clone(), lock(b"p"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
+        locks
+            .insert_with_limits(
+                vec![(k1.clone(), lock(&long_primary))],
+                peer_mem_size_limit,
+                first_size,
+            )
+            .unwrap_err();
+        assert_eq!(locks.memory_size, first_size);
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, first_size);
+        assert_eq!(locks.get(&k1).unwrap().0, lock(b"p"));
+    }
+
+    #[test]
+    fn test_insert_charges_a_duplicated_key_once() {
+        // Recover from a poisoned lock so that one failing test does not turn the
+        // others into confusing failures.
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        defer!(INSTANCE_MEM_SIZE.set(0));
+        let peer_mem_size_limit = 512 << 10;
+        let instance_mem_size_limit = 100 << 20;
+
+        let k1 = Key::from_raw(b"k1");
+        let mut locks = PeerPessimisticLocks::default();
+        // Duplicate mutations are not rejected by the command layer, and the map keeps
+        // only the last entry, so the batch has to be charged exactly once.
+        locks
+            .insert_with_limits(
+                vec![(k1.clone(), lock(b"k1")), (k1.clone(), lock(b"k1"))],
+                peer_mem_size_limit,
+                instance_mem_size_limit,
+            )
+            .unwrap();
+        let size = k1.len() + lock(b"k1").memory_size();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks.memory_size, size);
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, size);
+
+        locks.remove(&k1);
+        assert_eq!(locks.memory_size, 0);
+        assert_eq!(INSTANCE_MEM_SIZE.get(), 0);
+    }
+
+    #[test]
+    fn test_instance_mem_size_limit_is_reserved_atomically() {
+        // Recover from a poisoned lock so that one failing test does not turn the
+        // others into confusing failures.
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        defer!(INSTANCE_MEM_SIZE.set(0));
+        let peer_mem_size_limit = 512 << 10;
+
+        let key = Key::from_raw(b"k1");
+        let batch_size = key.len() + lock(b"k1").memory_size();
+        // Room for exactly one batch.
+        let instance_mem_size_limit = batch_size;
+
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let key = key.clone();
+                thread::spawn(move || {
+                    let mut locks = PeerPessimisticLocks::default();
+                    barrier.wait();
+                    let res = locks.insert_with_limits(
+                        vec![(key, lock(b"k1"))],
+                        peer_mem_size_limit,
+                        instance_mem_size_limit,
+                    );
+                    // Keep the table alive, dropping it would release the reservation
+                    // before the assertion below.
+                    (locks, res)
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        let succeeded = results.iter().filter(|(_, res)| res.is_ok()).count();
+        assert_eq!(succeeded, 1, "only one peer may reserve the last batch");
+        assert_eq!(INSTANCE_MEM_SIZE.get() as usize, instance_mem_size_limit);
+
+        drop(results);
+        assert_eq!(INSTANCE_MEM_SIZE.get(), 0);
     }
 
     #[test]
@@ -439,15 +758,18 @@ mod tests {
             region.set_end_key(end_key.to_vec());
             region
         }
-        let _guard = TEST_MUTEX.lock().unwrap();
-        defer!(GLOBAL_MEM_SIZE.set(0));
+        // Recover from a poisoned lock so that one failing test does not turn the
+        // others into confusing failures.
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        defer!(INSTANCE_MEM_SIZE.set(0));
 
         let mut original = PeerPessimisticLocks::from_locks(vec![
             lock(b"a", true),
             lock(b"c", false),
             lock(b"e", true),
             lock(b"g", false),
-            lock(b"i", false),
+            // A retained lock must also have its stale deletion mark cleared.
+            lock(b"i", true),
         ]);
         let regions = vec![
             region(b"", b"b"),  // test leftmost region

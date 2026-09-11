@@ -7,6 +7,7 @@ mod commit;
 mod extra_cf_differential;
 mod helper;
 mod ia;
+mod in_memory_pessimistic_lock;
 mod old_value;
 mod optimistic_2pc;
 mod pessimistic;

@@ -24,6 +24,8 @@ use kvproto::kvrpcpb::LockInfo;
 use thiserror::Error;
 use txn_types::{Key, TimeStamp, Value};
 
+#[cfg(feature = "testexport")]
+pub use self::actions::acquire_pessimistic_lock::acquire_pessimistic_lock_failpoint_name;
 pub use self::{
     actions::{
         acquire_pessimistic_lock::{acquire_pessimistic_lock, acquire_pessimistic_lock_async},
