@@ -1412,6 +1412,14 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         self.sink_memory_quota.free(size);
         let mut statistics = Statistics::default();
         for batch in multi {
+            #[cfg(feature = "failpoints")]
+            let batch = {
+                let mut batch = batch;
+                if fail::eval("cdc_force_stale_multi_batch", |_| true).unwrap_or(false) {
+                    batch.cdc_id = ObserveId::new();
+                }
+                batch
+            };
             let region_id = batch.region_id;
             #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
             let trace_meta = MultiBatchTraceMeta::from_batch(&batch);

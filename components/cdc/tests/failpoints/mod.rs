@@ -8,6 +8,8 @@ mod test_endpoint;
 mod test_memory_quota;
 mod test_observe;
 mod test_old_value;
+#[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
+mod test_ordering_trace;
 mod test_register;
 mod test_resolve;
 
