@@ -7,7 +7,7 @@ use kvproto::{cdcpb::EventLogType, kvrpcpb::*};
 use pd_client::PdClient;
 use trace_event::cdc_trace::{
     self, ApplyRowKind, CdcEventPayload, CdcTraceEvent, CmLockAction, DelegateLockAction,
-    KeyIdentity, MinTsStage, MultiBatchStage, SinkKind, SinkResult, TxnCommandKind,
+    KeyIdentity, MinTsPdResult, MinTsStage, MultiBatchStage, SinkKind, SinkResult, TxnCommandKind,
 };
 use txn_types::Key;
 
@@ -144,13 +144,14 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
         matches!(payload, CdcEventPayload::CmLock { action: CmLockAction::RemovedByGuardDrop | CmLockAction::RemovedByClosure, key: event_key, prior_start_ts: Some(event_start_ts), .. }
             if *event_key == key_identity && *event_start_ts == start_ts.into_inner())
     });
-    let (apply_commit, cdc_id, apply_index) = events
+    let (apply_commit, cdc_id, apply_index, apply_term) = events
         .iter()
         .find_map(|event| match event.payload {
             CdcEventPayload::ApplyCommand {
                 region_id: event_region,
                 cdc_id,
                 index,
+                term,
                 row_kind: ApplyRowKind::Commit,
                 key: event_key,
                 start_ts: event_start_ts,
@@ -161,11 +162,12 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
                 && event_start_ts == start_ts.into_inner()
                 && event_commit_ts == commit_ts.into_inner() =>
             {
-                Some((event.sequence, cdc_id, index))
+                Some((event.sequence, cdc_id, index, term))
             }
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing applied commit in {events:#?}"));
+    assert!(apply_term > 0);
     let applied_batch = events
         .iter()
         .find(|event| {
@@ -200,11 +202,39 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
         matches!(payload, CdcEventPayload::DelegateLock { action: DelegateLockAction::EffectiveRemove, region_id: event_region, cdc_id: event_cdc_id, key: event_key, start_ts: event_start_ts, .. }
             if *event_region == region_id && *event_cdc_id == cdc_id && *event_key == key_identity && *event_start_ts == start_ts.into_inner())
     });
-    let committed_sink = event_sequence(&events, |payload| {
-        matches!(payload, CdcEventPayload::Sink { kind: SinkKind::Committed, request_id: event_request, region_id: event_region, min_ts, max_ts, result: SinkResult::Accepted, .. }
-            if *event_request == request_id && *event_region == region_id && *min_ts == commit_ts.into_inner() && *max_ts == commit_ts.into_inner())
-    });
-    let (min_ts_advanced, min_ts_task, conn_id, resolved_ts) = events
+    let (committed_sink, committed_conn_id) = events
+        .iter()
+        .find_map(|event| match event.payload {
+            CdcEventPayload::Sink {
+                kind: SinkKind::Committed,
+                conn_id,
+                request_id: event_request,
+                region_id: event_region,
+                min_ts,
+                max_ts,
+                result: SinkResult::Accepted,
+                ..
+            } if event_request == request_id
+                && event_region == region_id
+                && min_ts == commit_ts.into_inner()
+                && max_ts == commit_ts.into_inner() =>
+            {
+                Some((event.sequence, conn_id))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing committed sink event in {events:#?}"));
+    let (
+        min_ts_advanced,
+        min_ts_task,
+        conn_id,
+        resolved_ts,
+        advanced_pd_current_ts,
+        advanced_final_min_ts,
+        delegate_min_lock_ts,
+        previous_advanced_to,
+        computed_advanced_to,
+    ) = events
         .iter()
         .find_map(|event| match event.payload {
             CdcEventPayload::MinTs {
@@ -213,27 +243,69 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
                 region_id: event_region,
                 conn_id,
                 request_id: event_request,
+                pd_current_ts,
+                final_min_ts,
+                delegate_min_lock_ts,
+                previous_advanced_to,
+                computed_advanced_to,
                 final_advanced_to,
                 ..
             } if event_region == region_id
                 && event_request == request_id
                 && final_advanced_to > commit_ts.into_inner() =>
             {
-                Some((event.sequence, task_sequence, conn_id, final_advanced_to))
+                Some((
+                    event.sequence,
+                    task_sequence,
+                    conn_id,
+                    final_advanced_to,
+                    pd_current_ts,
+                    final_min_ts,
+                    delegate_min_lock_ts,
+                    previous_advanced_to,
+                    computed_advanced_to,
+                ))
             }
             _ => None,
         })
         .unwrap_or_else(|| panic!("missing MinTs advancement in {events:#?}"));
-    assert!(events.iter().any(|event| {
-        event.sequence == min_ts_task
-            && matches!(
-                event.payload,
-                CdcEventPayload::MinTs {
-                    stage: MinTsStage::PdResult,
-                    ..
-                }
-            )
-    }));
+    let (pd_current_ts, cm_min_lock_ts, final_min_ts) = events
+        .iter()
+        .find_map(|event| match event.payload {
+            CdcEventPayload::MinTs {
+                stage: MinTsStage::PdResult,
+                pd_result: MinTsPdResult::Success,
+                pd_current_ts,
+                cm_min_lock_ts,
+                final_min_ts,
+                ..
+            } if event.sequence == min_ts_task => {
+                Some((pd_current_ts, cm_min_lock_ts, final_min_ts))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing MinTs PD result in {events:#?}"));
+    let min_ts_enqueued = event_sequence(&events, |payload| {
+        matches!(payload, CdcEventPayload::MinTs { task_sequence, stage: MinTsStage::Enqueued, .. }
+            if *task_sequence == min_ts_task)
+    });
+    let min_ts_dequeued = event_sequence(&events, |payload| {
+        matches!(payload, CdcEventPayload::MinTs { task_sequence, stage: MinTsStage::Dequeued, .. }
+            if *task_sequence == min_ts_task)
+    });
+    assert_eq!(pd_current_ts, advanced_pd_current_ts);
+    assert_eq!(final_min_ts, advanced_final_min_ts);
+    assert_eq!(
+        final_min_ts,
+        cm_min_lock_ts.map_or(pd_current_ts, |lock_ts| lock_ts.min(pd_current_ts))
+    );
+    assert_eq!(
+        computed_advanced_to,
+        delegate_min_lock_ts.map_or(final_min_ts, |lock_ts| lock_ts.min(final_min_ts))
+    );
+    assert_eq!(computed_advanced_to, resolved_ts);
+    assert!(previous_advanced_to < computed_advanced_to);
+    assert_eq!(conn_id, committed_conn_id);
     let resolved_sink = event_sequence(&events, |payload| {
         matches!(payload, CdcEventPayload::Sink { kind: SinkKind::Resolved, conn_id: event_conn, request_id: event_request, region_id: event_region, min_ts, max_ts, result: SinkResult::Accepted, .. }
             if *event_conn == conn_id && *event_request == request_id && *event_region == region_id && *min_ts == resolved_ts && *max_ts == resolved_ts)
@@ -249,6 +321,9 @@ fn test_cdc_ordering_trace_correlates_transaction_to_resolved_sink() {
     assert!(apply_commit < committed_sink);
     assert!(committed_sink < applied_batch.sequence);
     assert!(applied_batch.sequence < min_ts_advanced);
+    assert!(min_ts_task < min_ts_enqueued);
+    assert!(min_ts_enqueued < min_ts_dequeued);
+    assert!(min_ts_dequeued < min_ts_advanced);
     assert!(min_ts_advanced < resolved_sink);
     cdc_trace::set_cdc_trace_recorder(0);
 }
