@@ -511,8 +511,11 @@ impl ObjectStorageWorker {
                 return;
             }
             match task {
-                ObjectStorageTask::SetEnabled(transition) => {
-                    self.handle_set_enabled(transition);
+                ObjectStorageTask::SetEnabled {
+                    transition,
+                    callback,
+                } => {
+                    self.handle_set_enabled(transition, callback);
                 }
                 ObjectStorageTask::Sync { epoch_id, file_off } => {
                     if !self.enabled {
@@ -602,9 +605,13 @@ impl ObjectStorageWorker {
         }
     }
 
-    fn handle_set_enabled(&mut self, transition: ObjectStorageTransition) {
+    fn handle_set_enabled(
+        &mut self,
+        transition: ObjectStorageTransition,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    ) {
         match transition {
-            ObjectStorageTransition::Enable { epoch_id, callback } => {
+            ObjectStorageTransition::Enable { epoch_id } => {
                 if self.enabled {
                     let _ = callback.send(Ok(()));
                     return;
@@ -615,7 +622,7 @@ impl ObjectStorageWorker {
                 let _ = callback.send(Ok(()));
                 self.start(epoch_id);
             }
-            ObjectStorageTransition::Disable { callback } => {
+            ObjectStorageTransition::Disable => {
                 if !self.enabled {
                     let _ = callback.send(Ok(()));
                     return;
@@ -1352,7 +1359,12 @@ impl ChunkHeader {
 
 #[derive(Debug)]
 pub(crate) enum ObjectStorageTask {
-    SetEnabled(ObjectStorageTransition),
+    // Transition the worker enabled state; the callback is invoked once the
+    // transition completes.
+    SetEnabled {
+        transition: ObjectStorageTransition,
+        callback: tokio::sync::oneshot::Sender<Result<()>>,
+    },
     Sync {
         epoch_id: u32,
         file_off: u64,
@@ -1373,13 +1385,8 @@ pub(crate) enum ObjectStorageTask {
 /// Runtime DFS worker ownership transition.
 #[derive(Debug)]
 pub(crate) enum ObjectStorageTransition {
-    Enable {
-        epoch_id: u32,
-        callback: tokio::sync::oneshot::Sender<Result<()>>,
-    },
-    Disable {
-        callback: tokio::sync::oneshot::Sender<Result<()>>,
-    },
+    Enable { epoch_id: u32 },
+    Disable,
 }
 
 pub(crate) struct PreparedSnapshot {
@@ -1793,14 +1800,14 @@ mod tests {
 
                 // Finish disabling A, then start B with a new snapshot request.
                 let (disable_callback, _disable_result) = tokio::sync::oneshot::channel();
-                worker.handle_set_enabled(ObjectStorageTransition::Disable {
-                    callback: disable_callback,
-                });
+                worker.handle_set_enabled(ObjectStorageTransition::Disable, disable_callback);
                 let (enable_callback, _enable_result) = tokio::sync::oneshot::channel();
-                worker.handle_set_enabled(ObjectStorageTransition::Enable {
-                    epoch_id: EPOCH_SNAPSHOT_LEN,
-                    callback: enable_callback,
-                });
+                worker.handle_set_enabled(
+                    ObjectStorageTransition::Enable {
+                        epoch_id: EPOCH_SNAPSHOT_LEN,
+                    },
+                    enable_callback,
+                );
                 let current_request_token = take_snapshot_request(&compact_rx);
                 assert!(matches!(
                     &worker.snapshot_state,
@@ -1892,10 +1899,7 @@ mod tests {
 
         // When runtime enable initializes and fails because remote chunks lag.
         let (callback, _result) = tokio::sync::oneshot::channel();
-        worker.handle_set_enabled(ObjectStorageTransition::Enable {
-            epoch_id: 75,
-            callback,
-        });
+        worker.handle_set_enabled(ObjectStorageTransition::Enable { epoch_id: 75 }, callback);
 
         // Then catch-up retains and reads from the captured epoch-75 position.
         assert!(!worker.healthy.is_healthy());
