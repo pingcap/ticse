@@ -497,10 +497,13 @@ fn write_dump(
 /// Dumps to stderr at most once per recorder. Subsequent calls are no-ops.
 /// Used by the panic hook; never panics itself.
 pub fn dump_to_stderr_once() {
-    let recorder = CDC_TRACE_DUMP_RECORDER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let Some(recorder) = recorder.as_ref() else {
+    let recorder = {
+        let recorder = CDC_TRACE_DUMP_RECORDER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        recorder.as_ref().map(Arc::clone)
+    };
+    let Some(recorder) = recorder else {
         return;
     };
     if recorder.dumped.swap(true, Ordering::SeqCst) {
@@ -619,6 +622,17 @@ mod tests {
         dump_to_stderr_once();
         assert!(drain_sorted().is_empty());
         dump_to_stderr_once();
+        set_cdc_trace_recorder(0);
+    }
+
+    #[test]
+    fn test_cdc_trace_second_stderr_dump_returns() {
+        let _guard = install(1);
+        record(sample_payload());
+
+        dump_to_stderr_once();
+        dump_to_stderr_once();
+
         set_cdc_trace_recorder(0);
     }
 
