@@ -244,25 +244,29 @@ impl PeerPessimisticLocks {
             delta
         };
 
-        if delta > 0 {
-            let incr = delta as usize;
-            // The instance limit is shared by all peers, so the check and the
-            // reservation have to be atomic with respect to insertions into other
-            // lock tables.
-            let _guard = INSTANCE_MEM_SIZE_LOCK.lock();
-            if self.memory_size + incr > peer_mem_size_limit
-                || INSTANCE_MEM_SIZE.get() as usize + incr > instance_mem_size_limit
-            {
-                return Err(pairs);
+        match delta.cmp(&0) {
+            std::cmp::Ordering::Greater => {
+                let incr = delta as usize;
+                // The instance limit is shared by all peers, so the check and the
+                // reservation have to be atomic with respect to insertions into other
+                // lock tables.
+                let _guard = INSTANCE_MEM_SIZE_LOCK.lock();
+                if self.memory_size + incr > peer_mem_size_limit
+                    || INSTANCE_MEM_SIZE.get() as usize + incr > instance_mem_size_limit
+                {
+                    return Err(pairs);
+                }
+                self.memory_size += incr;
+                INSTANCE_MEM_SIZE.add(incr as i64);
             }
-            self.memory_size += incr;
-            INSTANCE_MEM_SIZE.add(incr as i64);
-        } else if delta < 0 {
-            // A replacement may shrink an existing lock. The delta of a batch can
-            // never release more than the map currently accounts for.
-            let desc = (-delta) as usize;
-            self.memory_size -= desc;
-            INSTANCE_MEM_SIZE.sub(desc as i64);
+            std::cmp::Ordering::Less => {
+                // A replacement may shrink an existing lock. The delta of a batch can
+                // never release more than the map currently accounts for.
+                let desc = (-delta) as usize;
+                self.memory_size -= desc;
+                INSTANCE_MEM_SIZE.sub(desc as i64);
+            }
+            std::cmp::Ordering::Equal => {}
         }
 
         // Insert after the check has passed.
