@@ -99,6 +99,7 @@ pub enum EventFieldValue {
     None,
 }
 
+#[allow(clippy::wrong_self_convention)]
 pub trait AsEventFieldValue {
     fn as_event_field_value(self) -> EventFieldValue;
 }
