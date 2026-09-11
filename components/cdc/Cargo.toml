@@ -14,6 +14,11 @@ portable = ["tikv/portable"]
 sse = ["tikv/sse"]
 mem-profiling = ["tikv/mem-profiling"]
 failpoints = ["tikv/failpoints"]
+debug-trace-cdc = [
+    "trace_event/debug-trace-cdc",
+    "concurrency_manager/debug-trace-cdc",
+    "tikv_util/debug-trace-cdc",
+]
 
 [dependencies]
 api_version = { workspace = true }
@@ -52,6 +57,7 @@ tikv = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
+trace_event = { workspace = true }
 txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 

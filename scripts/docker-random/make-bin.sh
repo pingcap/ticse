@@ -19,6 +19,7 @@ show_help() {
 	echo "  --debug            Make test binary as debug target"
 	echo "  --env-logger       Enable env-logger"
 	echo "  --debug-trace-xxx  Enable debug trace"
+	echo "  --debug-trace-cdc  Enable the CDC ordering debug trace"
 }
 
 RELEASE=1
@@ -37,6 +38,9 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--debug-trace-txn-tasks)
 		EXTRA_FEATURES+=("debug-trace-txn-tasks")
+		;;
+	--debug-trace-cdc)
+		EXTRA_FEATURES+=("debug-trace-cdc")
 		;;
 	--help)
 		show_help

@@ -7,6 +7,7 @@ edition = "2021"
 [features]
 testexport = ["cloud_server/testexport", "rfengine/testexport"]
 debug-trace-txn-tasks = ["tikv/debug-trace-txn-tasks"]
+debug-trace-cdc = ["tikv/debug-trace-cdc"]
 
 [dependencies]
 anyhow = { workspace = true }

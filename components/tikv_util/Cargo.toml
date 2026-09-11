@@ -9,6 +9,7 @@ failpoints = ["fail/failpoints"]
 test-cgroup = []
 env-logger = ["dep:slog-envlogger"]
 testexport = []
+debug-trace-cdc = ["trace_event/debug-trace-cdc"]
 
 [dependencies]
 async-speed-limit = { workspace = true }

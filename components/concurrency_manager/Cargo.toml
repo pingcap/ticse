@@ -4,6 +4,9 @@ name = "concurrency_manager"
 publish = false
 version = "0.0.1"
 
+[features]
+debug-trace-cdc = ["trace_event/debug-trace-cdc"]
+
 [dependencies]
 crossbeam = { workspace = true }
 crossbeam-skiplist = { workspace = true }

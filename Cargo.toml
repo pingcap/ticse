@@ -43,6 +43,11 @@ testing = []
 
 # For debug trace
 debug-trace-txn-tasks = []
+debug-trace-cdc = [
+    "trace_event/debug-trace-cdc",
+    "concurrency_manager/debug-trace-cdc",
+    "tikv_util/debug-trace-cdc",
+]
 
 [lib]
 name = "tikv"

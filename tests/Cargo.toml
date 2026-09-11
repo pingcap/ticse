@@ -108,6 +108,13 @@ debug-trace-txn-tasks = [
     "tikv/debug-trace-txn-tasks",
     "test_cloud_server/debug-trace-txn-tasks",
 ]
+debug-trace-cdc = [
+    "cdc/debug-trace-cdc",
+    "tikv/debug-trace-cdc",
+    "tikv_util/debug-trace-cdc",
+    "trace_event/debug-trace-cdc",
+    "test_cloud_server/debug-trace-cdc",
+]
 
 [dependencies]
 api_version = { workspace = true }
@@ -178,6 +185,7 @@ tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 toml = { workspace = true }
+trace_event = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
 url = { workspace = true }

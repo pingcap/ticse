@@ -1799,6 +1799,7 @@ dependencies = [
  "tikv_kv",
  "tikv_util",
  "tokio",
+ "trace_event",
  "txn_types",
  "workspace-hack",
 ]
@@ -10752,6 +10753,7 @@ dependencies = [
  "tipb_helper",
  "tokio",
  "toml",
+ "trace_event",
  "tracker",
  "txn_types",
  "url",
