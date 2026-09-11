@@ -6,6 +6,10 @@
 //! bounded ring and emits them at most once, synchronously, from the panic
 //! hook. It adds no steady-state logging, files, metrics, or background work,
 //! and it never changes CDC behavior: call sites only observe existing state.
+//! An enabled recorder reserves both its ring and its panic-dump snapshot at
+//! installation, for at most `2 * capacity * 128B` of event storage (64MiB at
+//! the default capacity), plus fixed metadata. The dump therefore allocates no
+//! memory while handling a panic.
 //!
 //! Events carry no component-owned types: timestamps are raw `TimeStamp`
 //! values and IDs (region, observe, downstream, connection, request) are raw
@@ -18,7 +22,7 @@ use std::{
     hash::{Hash, Hasher},
     io::Write,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -342,10 +346,13 @@ pub struct CdcTraceEvent {
 // the default capacity stays cheap (262144 * 128B = 32MiB worst case).
 const _: () = assert!(std::mem::size_of::<CdcTraceEvent>() <= 128);
 
-/// Bounded, overwrite-on-full recorder. All counters are atomic so recording
-/// needs no lock; `ArrayQueue::force_push` provides the bounded window.
+/// Bounded, overwrite-on-full recorder. Recording needs no lock;
+/// `ArrayQueue::force_push` provides the bounded window. A second event buffer
+/// of the same capacity is reserved at installation for allocation-free panic
+/// dumping, so event storage is bounded by `2 * capacity * 128B`.
 pub struct CdcTraceRecorder {
     events: ArrayQueue<CdcTraceEvent>,
+    dump_snapshot: Mutex<Vec<CdcTraceEvent>>,
     next_sequence: AtomicU64,
     overwritten: AtomicU64,
     dumped: AtomicBool,
@@ -361,6 +368,7 @@ impl CdcTraceRecorder {
         assert!(capacity > 0, "CDC trace capacity must be nonzero");
         CdcTraceRecorder {
             events: ArrayQueue::new(capacity),
+            dump_snapshot: Mutex::new(Vec::with_capacity(capacity)),
             next_sequence: AtomicU64::new(0),
             overwritten: AtomicU64::new(0),
             dumped: AtomicBool::new(false),
@@ -381,6 +389,22 @@ impl CdcTraceRecorder {
     pub fn overwritten(&self) -> u64 {
         self.overwritten.load(Ordering::Relaxed)
     }
+
+    fn dump_preallocated(&self, writer: &mut dyn Write) -> std::io::Result<()> {
+        let mut events = self
+            .dump_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        events.clear();
+        while events.len() < events.capacity() {
+            let Some(event) = self.events.pop() else {
+                break;
+            };
+            events.push(event);
+        }
+        events.sort_unstable_by_key(|event| event.sequence);
+        write_dump(writer, self, &events)
+    }
 }
 
 lazy_static! {
@@ -389,14 +413,21 @@ lazy_static! {
     static ref CDC_TRACE_RECORDER: ArcSwapOption<CdcTraceRecorder> = ArcSwapOption::from(None);
 }
 
+static CDC_TRACE_DUMP_RECORDER: Mutex<Option<Arc<CdcTraceRecorder>>> = Mutex::new(None);
+
 /// Installs a fresh recorder, replacing any previous one. `capacity == 0`
 /// disables recording and frees the queue.
 pub fn set_cdc_trace_recorder(capacity: usize) {
-    if capacity == 0 {
-        CDC_TRACE_RECORDER.store(None);
+    let recorder = if capacity == 0 {
+        None
     } else {
-        CDC_TRACE_RECORDER.store(Some(Arc::new(CdcTraceRecorder::new(capacity))));
-    }
+        Some(Arc::new(CdcTraceRecorder::new(capacity)))
+    };
+    let mut dump_recorder = CDC_TRACE_DUMP_RECORDER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    CDC_TRACE_RECORDER.store(recorder.clone());
+    *dump_recorder = recorder;
 }
 
 /// Records one event. Returns the assigned sequence, or `None` when disabled.
@@ -437,19 +468,27 @@ pub fn dump_to(writer: &mut dyn Write) -> std::io::Result<()> {
         return Ok(());
     };
     let events = recorder.drain_sorted();
-    if events.is_empty() {
+    write_dump(writer, recorder, &events)
+}
+
+fn write_dump(
+    writer: &mut dyn Write,
+    recorder: &CdcTraceRecorder,
+    events: &[CdcTraceEvent],
+) -> std::io::Result<()> {
+    let (Some(first), Some(last)) = (events.first(), events.last()) else {
         return Ok(());
-    }
+    };
     writeln!(
         writer,
         "CDC ordering trace: capacity={} retained={} first_seq={} last_seq={} overwritten={}",
         recorder.capacity(),
         events.len(),
-        events.first().unwrap().sequence,
-        events.last().unwrap().sequence,
+        first.sequence,
+        last.sequence,
         recorder.overwritten(),
     )?;
-    for event in &events {
+    for event in events {
         writeln!(writer, "#{} {:?}", event.sequence, event.payload)?;
     }
     Ok(())
@@ -458,17 +497,18 @@ pub fn dump_to(writer: &mut dyn Write) -> std::io::Result<()> {
 /// Dumps to stderr at most once per recorder. Subsequent calls are no-ops.
 /// Used by the panic hook; never panics itself.
 pub fn dump_to_stderr_once() {
-    let guard = CDC_TRACE_RECORDER.load();
-    let Some(recorder) = guard.as_ref() else {
+    let recorder = CDC_TRACE_DUMP_RECORDER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let Some(recorder) = recorder.as_ref() else {
         return;
     };
     if recorder.dumped.swap(true, Ordering::SeqCst) {
         return;
     }
-    drop(guard);
     let stderr = std::io::stderr();
     let mut locked = stderr.lock();
-    let _ = dump_to(&mut locked);
+    let _ = recorder.dump_preallocated(&mut locked);
     let _ = locked.flush();
 }
 
@@ -579,6 +619,42 @@ mod tests {
         dump_to_stderr_once();
         assert!(drain_sorted().is_empty());
         dump_to_stderr_once();
+        set_cdc_trace_recorder(0);
+    }
+
+    #[test]
+    fn test_cdc_trace_preallocated_dump_matches_dump_to_after_overflow() {
+        let _guard = install(4);
+        for _ in 0..6 {
+            record(sample_payload());
+        }
+        let mut expected = Vec::new();
+        dump_to(&mut expected).unwrap();
+
+        set_cdc_trace_recorder(4);
+        for _ in 0..6 {
+            record(sample_payload());
+        }
+        let recorder_guard = CDC_TRACE_RECORDER.load();
+        let recorder = recorder_guard.as_ref().unwrap();
+        let reserved_capacity = recorder
+            .dump_snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .capacity();
+        let mut actual = Vec::new();
+        recorder.dump_preallocated(&mut actual).unwrap();
+
+        assert_eq!(actual, expected);
+        assert_eq!(
+            recorder
+                .dump_snapshot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .capacity(),
+            reserved_capacity
+        );
+        drop(recorder_guard);
         set_cdc_trace_recorder(0);
     }
 
