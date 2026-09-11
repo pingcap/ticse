@@ -658,7 +658,7 @@ impl RaftBatchSystem {
         {
             if *last_disk_status != cur_disk_status {
                 warn!(
-                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), separated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
                     *last_disk_status,
                     cur_disk_status,
                     raft_disk_status,

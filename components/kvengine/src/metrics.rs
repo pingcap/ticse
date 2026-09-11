@@ -583,19 +583,9 @@ lazy_static! {
         "kv_engine_value_cache_hit",
         "Total number of value cache hit",
     ).unwrap();
-    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_trigger_counter",
-        "Total number of kvengine compaction with a label of compaction type triggered",
-        &["type"]
-    ).unwrap();
     pub static ref ENGINE_DUPLICATED_CHANGE_SET_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_duplicated_changeset_counter",
         "Total number of kvengine duplicated change set",
-    ).unwrap();
-    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
-        "kv_engine_compaction_result_counter",
-        "Total number of kvengine compaction with a label of compaction result",
-        &["result"]
     ).unwrap();
     pub static ref COLUMNAR_PREFETCH_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_columnar_prefetch_duration_seconds",
@@ -646,6 +636,51 @@ lazy_static! {
 
     pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+// Keep compaction metrics in their own `lazy_static!` block to keep the
+// TT-muncher recursion depth within the default limit.
+lazy_static! {
+    pub static ref ENGINE_COMPACTION_TRIGGER_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_trigger_counter",
+        "Total number of kvengine compaction with a label of compaction type triggered",
+        &["type"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_RESULT_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_compaction_result_counter",
+        "Total number of kvengine compaction with a label of compaction result",
+        &["result"]
+    ).unwrap();
+    pub static ref ENGINE_COMPACTION_PROCESS_BYTES_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_bytes_total",
+            "Total bytes processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_PROCESS_ROWS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_compaction_process_rows_total",
+            "Total rows processed by compaction",
+            &["type", "kind", "format"]
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_bytes_throughput",
+            "Per-task compaction handled input kv size (uncompressed) throughput in bytes per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_COMPACTION_TASK_HANDLED_ROWS_THROUGHPUT: HistogramVec =
+        register_histogram_vec!(
+            "kv_engine_compaction_task_handled_rows_throughput",
+            "Per-task compaction handled input rows throughput in rows per second",
+            &["type"],
+            exponential_buckets(1024.0, 2.0, 22).unwrap()
+        )
+        .unwrap();
 }
 
 // Keep file-GC metrics in their own `lazy_static!` block. The macro is a
