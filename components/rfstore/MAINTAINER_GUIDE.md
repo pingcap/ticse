@@ -482,6 +482,16 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 ## Apply pipeline (applier and apply pool)
+
+Adaptive foreground admission observes, but never gates, committed engine work.
+`IoTask` owns a `write_pressure.wal` ticket from enqueue until persistence.
+`MsgApply` owns an apply ticket from the producer until the entire committed batch
+finishes; replication batches are observed too. Splitting clones the ticket,
+and pausing retains/transfers it. Dropping the first completed prefix must not
+hide a stalled suffix. Keep the original timestamp across pauses and splits so
+pressure remains visible without completions. Only the scheduler consumes these
+observations to throttle new foreground writes; apply and WAL must drain.
+
 Apply is the state machine execution path for committed entries.
 It runs on an async apply pool to avoid blocking the raft loop.
 

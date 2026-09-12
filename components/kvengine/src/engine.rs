@@ -211,6 +211,7 @@ impl Engine {
             managed_safe_ts: AtomicU64::new(0),
             rate_limiter,
             store_limiter,
+            write_pressure: Default::default(),
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
@@ -509,6 +510,8 @@ pub struct EngineCore {
     pub(crate) managed_safe_ts: AtomicU64,
     pub(crate) rate_limiter: Arc<IoRateLimiter>,
     pub(crate) store_limiter: Arc<StoreLimiter>,
+    /// Store-local observations shared with foreground write admission.
+    pub write_pressure: crate::write_pressure::WritePressure,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,

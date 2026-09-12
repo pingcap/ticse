@@ -665,6 +665,7 @@ fn test_serde_custom_tikv_config() {
         titan: titan_db_config,
     };
     value.storage = StorageConfig {
+        write_admission: Default::default(),
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,
         max_key_size: 4096,

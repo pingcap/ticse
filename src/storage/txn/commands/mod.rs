@@ -6,6 +6,7 @@
 mod macros;
 pub(crate) mod acquire_pessimistic_lock;
 pub(crate) mod acquire_pessimistic_lock_resumed;
+mod admission;
 pub(crate) mod check_secondary_locks;
 pub(crate) mod check_txn_status;
 pub(crate) mod cleanup;

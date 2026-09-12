@@ -46,6 +46,7 @@ pub mod table_stats;
 pub mod txn_chunk_manager;
 pub mod util;
 pub mod write;
+pub mod write_pressure;
 
 #[macro_use]
 extern crate serde_derive;

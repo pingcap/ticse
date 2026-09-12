@@ -74,6 +74,15 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
         } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
             // TODO: support OnlineConfig for kvengine's flow_control
         }
+        if let Some(ConfigValue::Module(mut write_admission)) = change.remove("write_admission") {
+            if let Some(mode) = write_admission.remove("mode") {
+                let mode: String = mode.into();
+                self.scheduler
+                    .lock()
+                    .unwrap()
+                    .set_write_admission_mode(&mode)?;
+            }
+        }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
             if let Some(limit) = io_rate_limit.remove("max_bytes_per_sec") {
                 let limit: ReadableSize = limit.into();

@@ -494,6 +494,18 @@ Key design points.
 - Flow control is enabled via storage config.
 
 ### Resource controller
+
+The storage scheduler also owns experimental adaptive foreground write admission
+under `storage.write-admission` (default `off`; `dryrun` and `auto` available).
+It runs after TxnFile conversion and before latches/task slots, with one Store
+budget and equal-cost keyspace service. WAL/apply lifetime observations come from
+rfstore; LSM epochs come from kvengine's existing usage collector. Missing/stale
+observations do not authorize recovery. Permits last through actual completion,
+including after early RPC responses. Existing downstream flow control and
+high-priority cleanup bypasses remain in force. This is separate from physical IO
+isolation and from the read CPU controls below; see
+[adaptive write admission](../../doc/features/adaptive-write-admission.md).
+
 `ResourceController` coordinates resource control subscriptions.
 It registers subscribers for read and transfer leader tasks.
 

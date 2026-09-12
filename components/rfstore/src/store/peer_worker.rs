@@ -1012,6 +1012,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
     let io_task = IoTask {
+        pressure_ticket: ctx.global.engines.kv.write_pressure.wal.start(),
         raft_wb,
         readies,
         remove_dependents,
@@ -1240,6 +1241,7 @@ impl IoWorker {
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
+            drop(task.pressure_ticket);
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {

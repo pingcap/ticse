@@ -365,6 +365,7 @@ pub struct PersistReady {
 
 /// IOTask contains I/O tasks which need to be persisted to raft db.
 pub(crate) struct IoTask {
+    pub(crate) pressure_ticket: kvengine::write_pressure::WorkTicket,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
@@ -403,6 +404,8 @@ impl RaftCommand {
 
 #[derive(Debug)]
 pub struct MsgApply {
+    // Shared across split batches and retained through paused apply.
+    pub(crate) pressure_ticket: Option<kvengine::write_pressure::WorkTicket>,
     pub(crate) term: u64,
     pub(crate) entries: Vec<eraftpb::Entry>,
     pub(crate) new_role: Option<raft::StateRole>,
@@ -433,6 +436,7 @@ impl MsgApply {
         std::mem::swap(&mut split_cbs, &mut self.cbs);
 
         Some(MsgApply {
+            pressure_ticket: self.pressure_ticket.clone(),
             term: self.term,
             entries: split_entries,
             new_role: self.new_role,
@@ -453,8 +457,12 @@ impl MsgApply {
         self.entries.last().map(|e| e.get_index())
     }
 
-    pub fn new_for_replication(entries: Vec<eraftpb::Entry>) -> Self {
+    pub fn new_for_replication(
+        entries: Vec<eraftpb::Entry>,
+        pressure_ticket: Option<kvengine::write_pressure::WorkTicket>,
+    ) -> Self {
         Self {
+            pressure_ticket,
             term: 1,
             entries,
             new_role: None,
@@ -828,6 +836,37 @@ mod tests {
     use kvproto::raft_cmdpb::{CmdType, Request};
 
     use super::*;
+
+    #[test]
+    fn test_apply_pressure_retains_original_batch_across_split_and_pause() {
+        let pressure = kvengine::write_pressure::WorkTracker::default();
+        let mut message = MsgApply {
+            pressure_ticket: Some(pressure.start()),
+            term: 1,
+            entries: (1..=3)
+                .map(|index| {
+                    let mut entry = eraftpb::Entry::default();
+                    entry.set_index(index);
+                    entry
+                })
+                .collect(),
+            new_role: None,
+            cbs: vec![],
+            bucket_meta: None,
+        };
+        let prefix = message.split_off(2).unwrap();
+        drop(prefix);
+        let now = std::time::Instant::now();
+        let (pending, age) = pressure.sample(now + std::time::Duration::from_secs(1));
+        assert_eq!(pending, 1);
+        assert!(age >= std::time::Duration::from_secs(1));
+        // Pausing the suffix must not create a new timestamp or lose the ticket.
+        let paused = message.pressure_ticket.take();
+        drop(message);
+        assert_eq!(pressure.sample(now).0, 1);
+        drop(paused);
+        assert_eq!(pressure.sample(now).0, 0);
+    }
 
     #[test]
     fn test_raft_command_size_includes_normal_write_value() {

@@ -1,0 +1,973 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Deterministic admission state machine. Callers supply monotonic time and
+//! fresh pressure samples; this module never runs callbacks or waits.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    convert::TryFrom,
+    time::{Duration, Instant},
+};
+
+// Provisional relative costs, not physical IO bytes or calibrated CPU time.
+pub const KEY_COST: u64 = 64;
+pub const REQUEST_COST: u64 = 256;
+pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+const BURST: Duration = Duration::from_millis(100);
+const MAX_LARGE_REQUEST_DEBT: Duration = Duration::from_millis(250);
+const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const ADJUST_INTERVAL: Duration = Duration::from_millis(500);
+const HEALTHY_WINDOW: Duration = Duration::from_secs(2);
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const LSM_MAX_AGE: Duration = Duration::from_secs(30);
+const DECREASE: f64 = 0.8;
+const INCREASE: f64 = 0.05;
+const ENTRY_OVERHEAD: usize = 1024;
+const MAX_ACTIVE_TENANTS: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Off,
+    DryRun,
+    Auto,
+}
+
+impl TryFrom<&str> for Mode {
+    type Error = &'static str;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        match value {
+            "off" => Ok(Self::Off),
+            "dryrun" => Ok(Self::DryRun),
+            "auto" => Ok(Self::Auto),
+            _ => Err("storage.write-admission.mode must be off, dryrun or auto"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Bootstrap,
+    Open,
+    Regulated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Health {
+    Healthy,
+    Pressured,
+    Unknown,
+}
+
+/// One source epoch. Re-reading a snapshot must keep its epoch and timestamp.
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub generation: u64,
+    pub at: Instant,
+    pub health: Health,
+}
+
+/// WAL/apply are live fast observations; LSM comes from the engine collector.
+#[derive(Clone, Copy, Debug)]
+pub struct Pressure {
+    pub wal: Sample,
+    pub apply: Sample,
+    pub lsm: Sample,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub pending_bytes: usize,
+    pub tenant_pending_bytes: usize,
+    pub inflight_bytes: usize,
+    pub inflight_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Request {
+    pub tenant: u32,
+    pub cost: u64,
+    pub memory: usize,
+    pub deadline: Instant,
+}
+
+impl Request {
+    pub fn cost(bytes: usize, keys: usize) -> Option<u64> {
+        let cost = u64::try_from(bytes)
+            .ok()?
+            .checked_add(u64::try_from(keys).ok()?.checked_mul(KEY_COST)?)?
+            .checked_add(REQUEST_COST)?;
+        // The budget uses f64; reject values outside its exact integer range.
+        (cost <= (1 << 53)).then_some(cost)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rejection {
+    Deadline,
+    Memory,
+    ModeChange,
+    Closed,
+}
+
+/// Accounting follows the reservation until actual scheduler completion.
+#[derive(Debug)]
+pub struct Reservation {
+    tenant: u32,
+    pub cost: u64,
+    memory: usize,
+    charged: bool,
+    epoch: u64,
+}
+
+pub enum Action<T> {
+    Run(T, Reservation),
+    Reject(T, Rejection),
+}
+
+struct Pending<T> {
+    request: Request,
+    payload: T,
+}
+
+#[derive(Default)]
+struct Tenant {
+    pending: BTreeSet<u64>,
+    memory: usize,
+    inflight: usize,
+    service: u128,
+}
+
+pub struct Controller<T> {
+    pub mode: Mode,
+    pub state: State,
+    pub rate: Option<f64>,
+    pub tokens: f64,
+    pub pending_bytes: usize,
+    pub inflight_bytes: usize,
+    pub inflight_count: usize,
+    pub reason: &'static str,
+    pub memory_pressure: bool,
+    limits: Limits,
+    requests: BTreeMap<u64, Pending<T>>,
+    deadlines: BTreeSet<(Instant, u64)>,
+    tenants: BTreeMap<u32, Tenant>,
+    ready: BTreeSet<(u128, u32)>,
+    reserved_head: Option<u64>,
+    floor: u128,
+    next_id: u64,
+    last_refill: Instant,
+    last_adjust: Instant,
+    last_admitted: Instant,
+    next_probe: Instant,
+    healthy_since: Option<Instant>,
+    pressured_since: [Option<Instant>; 3],
+    epochs: [u64; 3],
+    decrease_pending: [bool; 3],
+    budget_epoch: u64,
+    observed_cost: f64,
+    observation_start: Instant,
+    recent_rate: Option<f64>,
+    token_bound: bool,
+    bootstrap_completed: bool,
+    closed: bool,
+}
+
+impl<T> Controller<T> {
+    pub fn new(limits: Limits, now: Instant) -> Self {
+        Self {
+            mode: Mode::Off,
+            state: State::Bootstrap,
+            rate: None,
+            tokens: 0.0,
+            pending_bytes: 0,
+            inflight_bytes: 0,
+            inflight_count: 0,
+            reason: "disabled",
+            memory_pressure: false,
+            limits,
+            requests: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+            tenants: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            reserved_head: None,
+            floor: 0,
+            next_id: 0,
+            last_refill: now,
+            last_adjust: now,
+            last_admitted: now,
+            next_probe: now,
+            healthy_since: None,
+            pressured_since: [None; 3],
+            epochs: [0; 3],
+            decrease_pending: [false; 3],
+            budget_epoch: 0,
+            observed_cost: 0.0,
+            observation_start: now,
+            recent_rate: None,
+            token_bound: false,
+            bootstrap_completed: false,
+            closed: false,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: Mode, now: Instant) {
+        if mode == self.mode {
+            return;
+        }
+        self.refill(now);
+        self.mode = mode;
+        self.budget_epoch += 1;
+        self.bootstrap(now, "mode_change");
+        // Keep negative balances and live reservations across every switch.
+        self.tokens = self.tokens.min(0.0);
+        self.observed_cost = 0.0;
+        self.observation_start = now;
+        self.recent_rate = None;
+        self.epochs = [0; 3];
+        self.decrease_pending = [false; 3];
+    }
+
+    pub fn close(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.requests.len()
+    }
+
+    pub fn active_tenants(&self) -> usize {
+        self.tenants.len()
+    }
+
+    /// Dry-run records actual traffic only. It owns no shadow pending queue,
+    /// virtual tenant state, or permits that could affect real requests.
+    pub fn observe(&mut self, cost: u64, now: Instant) {
+        self.observed_cost += cost as f64;
+        self.last_admitted = now;
+        if self.mode == Mode::DryRun {
+            self.bootstrap_completed = true;
+        }
+    }
+
+    pub fn enqueue(
+        &mut self,
+        mut request: Request,
+        payload: T,
+        now: Instant,
+    ) -> Result<(), (T, Rejection)> {
+        if self.closed {
+            return Err((payload, Rejection::Closed));
+        }
+        if now >= request.deadline {
+            return Err((payload, Rejection::Deadline));
+        }
+        request.memory = match request.memory.checked_add(ENTRY_OVERHEAD) {
+            Some(memory) => memory,
+            None => return Err((payload, Rejection::Memory)),
+        };
+        let tenant_memory = self.tenants.get(&request.tenant).map_or(0, |t| t.memory);
+        if !self.tenants.contains_key(&request.tenant) && self.tenants.len() >= MAX_ACTIVE_TENANTS {
+            return Err((payload, Rejection::Memory));
+        }
+        if request.memory > self.limits.inflight_bytes
+            || request.memory > self.limits.pending_bytes.saturating_sub(self.pending_bytes)
+            || request.memory
+                > self
+                    .limits
+                    .tenant_pending_bytes
+                    .saturating_sub(tenant_memory)
+        {
+            return Err((payload, Rejection::Memory));
+        }
+        // A long idle interval is not the same as a backlog that cannot get
+        // tokens. Only an actually empty controller forgets its old baseline.
+        if self.requests.is_empty()
+            && self.inflight_count == 0
+            && now.saturating_duration_since(self.last_admitted) >= IDLE_TIMEOUT
+        {
+            self.bootstrap(now, "idle");
+            self.recent_rate = None;
+            self.tokens = self.tokens.min(0.0);
+        }
+        self.next_id = match self.next_id.checked_add(1) {
+            Some(id) => id,
+            None => return Err((payload, Rejection::Closed)),
+        };
+        let id = self.next_id;
+        let floor = self.floor;
+        let tenant = self
+            .tenants
+            .entry(request.tenant)
+            .or_insert_with(|| Tenant {
+                service: floor,
+                ..Tenant::default()
+            });
+        if tenant.pending.is_empty() {
+            // Do not accrue idle credit while a previous permit is settling.
+            tenant.service = tenant.service.max(self.floor);
+            self.ready.insert((tenant.service, request.tenant));
+        }
+        tenant.pending.insert(id);
+        tenant.memory += request.memory;
+        self.pending_bytes += request.memory;
+        self.deadlines.insert((request.deadline, id));
+        self.requests.insert(id, Pending { request, payload });
+        Ok(())
+    }
+
+    /// Cancels a queued request. Already admitted work belongs to its permit.
+    #[cfg(test)]
+    fn cancel(&mut self, id: u64) -> Option<T> {
+        if !self.requests.contains_key(&id) {
+            return None;
+        }
+        let pending = self.remove(id);
+        self.forget_idle(pending.request.tenant);
+        Some(pending.payload)
+    }
+
+    fn remove(&mut self, id: u64) -> Pending<T> {
+        let pending = self.requests.remove(&id).unwrap();
+        let r = pending.request;
+        self.deadlines.remove(&(r.deadline, id));
+        let tenant = self.tenants.get_mut(&r.tenant).unwrap();
+        self.ready.remove(&(tenant.service, r.tenant));
+        tenant.pending.remove(&id);
+        tenant.memory -= r.memory;
+        self.pending_bytes -= r.memory;
+        if !tenant.pending.is_empty() {
+            self.ready.insert((tenant.service, r.tenant));
+        }
+        if self.reserved_head == Some(id) {
+            self.reserved_head = None;
+        }
+        pending
+    }
+
+    fn forget_idle(&mut self, tenant_id: u32) {
+        let tenant = self.tenants.get(&tenant_id).unwrap();
+        if tenant.pending.is_empty() && tenant.inflight == 0 {
+            self.tenants.remove(&tenant_id);
+        }
+    }
+
+    fn fits(&self, request: Request) -> bool {
+        !self.memory_pressure
+            && self.inflight_count < self.limits.inflight_count
+            && request.memory
+                <= self
+                    .limits
+                    .inflight_bytes
+                    .saturating_sub(self.inflight_bytes)
+    }
+
+    fn eligible(&self, request: Request) -> bool {
+        if !self.fits(request) {
+            return false;
+        }
+        if self.state == State::Regulated {
+            let rate = self.rate.unwrap();
+            let capacity = rate * BURST.as_secs_f64();
+            if request.cost as f64 > capacity {
+                return self.tokens >= 0.0
+                    && (request.cost as f64 - capacity) / rate
+                        <= MAX_LARGE_REQUEST_DEBT.as_secs_f64();
+            }
+        }
+        true
+    }
+
+    pub fn poll(&mut self, now: Instant) -> Option<Action<T>> {
+        self.refill(now);
+        if let Some(&(deadline, id)) = self.deadlines.first() {
+            if self.closed || self.mode != Mode::Auto || deadline <= now {
+                let pending = self.remove(id);
+                self.forget_idle(pending.request.tenant);
+                let reason = if self.closed {
+                    Rejection::Closed
+                } else if deadline <= now {
+                    Rejection::Deadline
+                } else {
+                    Rejection::ModeChange
+                };
+                return Some(Action::Reject(pending.payload, reason));
+            }
+        }
+        if self.mode != Mode::Auto
+            || self.closed
+            || self.memory_pressure
+            || self.inflight_count >= self.limits.inflight_count
+        {
+            return None;
+        }
+        if now.saturating_duration_since(self.last_admitted) >= IDLE_TIMEOUT
+            && self.state != State::Bootstrap
+            && self.requests.is_empty()
+            && self.inflight_count == 0
+        {
+            self.bootstrap(now, "idle");
+            self.recent_rate = None;
+            self.tokens = self.tokens.min(0.0);
+        }
+        if self.state == State::Bootstrap
+            && (now < self.next_probe || self.inflight_count != 0 || self.tokens < 0.0)
+        {
+            return None;
+        }
+        let id = self
+            .reserved_head
+            .filter(|id| {
+                self.requests
+                    .get(id)
+                    .is_some_and(|p| self.eligible(p.request))
+            })
+            .or_else(|| {
+                self.ready.iter().find_map(|(_, tenant_id)| {
+                    let id = *self.tenants[tenant_id].pending.first().unwrap();
+                    self.eligible(self.requests[&id].request).then_some(id)
+                })
+            });
+        let Some(id) = id else {
+            // A budget too small for every oversized head is still a lack of
+            // budget, not lack of demand. Healthy recovery must be able to grow
+            // out of this situation without admitting unbounded debt.
+            if self.state == State::Regulated
+                && self.ready.iter().any(|(_, tenant)| {
+                    let id = self.tenants[tenant].pending.first().unwrap();
+                    self.fits(self.requests[id].request)
+                })
+            {
+                self.token_bound = true;
+            }
+            return None;
+        };
+        let request = self.requests[&id].request;
+        if self.state == State::Regulated {
+            let capacity = self.rate.unwrap() * BURST.as_secs_f64();
+            let needed = (request.cost as f64).min(capacity);
+            if self.tokens < needed {
+                self.reserved_head = Some(id);
+                self.token_bound = true;
+                return None;
+            }
+        }
+        let pending = self.remove(id);
+        let tenant = self.tenants.get_mut(&request.tenant).unwrap();
+        self.ready.remove(&(tenant.service, request.tenant));
+        self.floor = self.floor.max(tenant.service);
+        tenant.service = tenant.service.saturating_add(request.cost as u128);
+        tenant.inflight += 1;
+        if !tenant.pending.is_empty() {
+            self.ready.insert((tenant.service, request.tenant));
+        }
+        self.inflight_count += 1;
+        self.inflight_bytes += request.memory;
+        let charged = self.state == State::Regulated;
+        if charged {
+            self.tokens -= request.cost as f64;
+        }
+        if self.state == State::Bootstrap {
+            self.next_probe = now + PROBE_INTERVAL;
+        }
+        self.observe(request.cost, now);
+        Some(Action::Run(
+            pending.payload,
+            Reservation {
+                tenant: request.tenant,
+                cost: request.cost,
+                memory: request.memory,
+                charged,
+                epoch: self.budget_epoch,
+            },
+        ))
+    }
+
+    /// Only work proven not to have started may refund cost. Completion always
+    /// releases in-flight resources, even after a mode switch or early
+    /// response.
+    pub fn complete(&mut self, reservation: Reservation, started: bool, now: Instant) {
+        self.refill(now);
+        self.inflight_count -= 1;
+        self.inflight_bytes -= reservation.memory;
+        let tenant = self.tenants.get_mut(&reservation.tenant).unwrap();
+        self.ready.remove(&(tenant.service, reservation.tenant));
+        tenant.inflight -= 1;
+        if !started {
+            tenant.service = tenant
+                .service
+                .saturating_sub(reservation.cost as u128)
+                .max(self.floor);
+            if reservation.charged {
+                self.tokens += reservation.cost as f64;
+                if reservation.epoch != self.budget_epoch {
+                    self.tokens = self.tokens.min(0.0);
+                }
+                self.clip_tokens();
+            }
+        } else {
+            self.bootstrap_completed = true;
+        }
+        // Reborrow after updating the shared bucket.
+        let tenant = &self.tenants[&reservation.tenant];
+        if !tenant.pending.is_empty() {
+            self.ready.insert((tenant.service, reservation.tenant));
+        }
+        self.forget_idle(reservation.tenant);
+    }
+
+    fn clip_tokens(&mut self) {
+        let capacity = self.rate.map_or(0.0, |rate| rate * BURST.as_secs_f64());
+        self.tokens = self.tokens.min(capacity);
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if let Some(rate) = self.rate {
+            self.tokens += elapsed * rate;
+            self.clip_tokens();
+        }
+        self.last_refill = now;
+    }
+
+    fn bootstrap(&mut self, now: Instant, reason: &'static str) {
+        self.state = State::Bootstrap;
+        self.reason = reason;
+        self.healthy_since = None;
+        self.pressured_since = [None; 3];
+        self.bootstrap_completed = false;
+        self.next_probe = now;
+        self.last_adjust = now;
+        self.token_bound = false;
+    }
+
+    /// Each domain votes independently. A new LSM epoch may shrink the shared
+    /// budget once; fast samples cannot repeatedly spend the same slow
+    /// evidence.
+    pub fn update_pressure(&mut self, pressure: Pressure, now: Instant) {
+        self.refill(now);
+        let elapsed = now.saturating_duration_since(self.observation_start);
+        if elapsed >= ADJUST_INTERVAL {
+            if self.observed_cost > 0.0 {
+                self.recent_rate = Some(self.observed_cost / elapsed.as_secs_f64());
+            }
+            self.observed_cost = 0.0;
+            self.observation_start = now;
+        }
+        if self.mode == Mode::Off {
+            return;
+        }
+        let samples = [pressure.wal, pressure.apply, pressure.lsm];
+        let mut healthy = true;
+        let mut unknown = false;
+
+        for (domain, sample) in samples.iter().enumerate() {
+            let max_age = if domain == 2 {
+                LSM_MAX_AGE
+            } else {
+                SAMPLE_INTERVAL * 5
+            };
+            let health = if now.saturating_duration_since(sample.at) > max_age {
+                Health::Unknown
+            } else {
+                sample.health
+            };
+            healthy &= health == Health::Healthy;
+            unknown |= health == Health::Unknown;
+            if sample.generation <= self.epochs[domain] {
+                continue;
+            }
+            self.epochs[domain] = sample.generation;
+            if health == Health::Pressured {
+                let start = *self.pressured_since[domain].get_or_insert(now);
+                if domain == 2 || now.saturating_duration_since(start) >= Duration::from_millis(300)
+                {
+                    self.decrease_pending[domain] = true;
+                }
+            } else {
+                self.pressured_since[domain] = None;
+                self.decrease_pending[domain] = false;
+            }
+        }
+        healthy &= !self.memory_pressure;
+        if !healthy {
+            self.healthy_since = None;
+        }
+        if unknown {
+            self.decrease_pending = [false; 3];
+            self.pressured_since = [None; 3];
+            if self.state != State::Bootstrap {
+                self.bootstrap(now, "unknown_pressure");
+            }
+            return;
+        }
+        if let Some(domain) = self.decrease_pending.iter().position(|pending| *pending) {
+            let reason = ["wal", "apply", "lsm"][domain];
+            if now.saturating_duration_since(self.last_adjust) >= ADJUST_INTERVAL {
+                let base = if self.state == State::Regulated {
+                    self.rate
+                } else {
+                    self.recent_rate
+                };
+                if let Some(base) = base {
+                    let rate = base * DECREASE;
+                    if rate.is_normal() && rate > 0.0 {
+                        self.rate = Some(rate);
+                        self.clip_tokens();
+                        self.state = State::Regulated;
+                        self.reason = reason;
+                        self.last_adjust = now;
+                        self.decrease_pending = [false; 3];
+                    } else {
+                        self.bootstrap(now, "budget_precision");
+                    }
+                }
+            }
+            self.token_bound = false;
+            return;
+        }
+        if !healthy {
+            return;
+        }
+        let healthy_since = *self.healthy_since.get_or_insert(now);
+        if now.saturating_duration_since(healthy_since) < HEALTHY_WINDOW {
+            return;
+        }
+        match self.state {
+            State::Bootstrap if self.bootstrap_completed && self.tokens >= 0.0 => {
+                self.state = State::Open;
+                self.reason = "healthy";
+                self.rate = None;
+                self.tokens = 0.0;
+            }
+            State::Regulated
+                if now.saturating_duration_since(self.last_adjust) >= ADJUST_INTERVAL =>
+            {
+                if self.token_bound {
+                    self.rate = self
+                        .rate
+                        .map(|rate| (rate * (1.0 + INCREASE)).min((1u64 << 53) as f64));
+                    self.reason = "healthy_probe";
+                    self.last_adjust = now;
+                } else if self.tokens >= 0.0 && self.requests.is_empty() {
+                    self.state = State::Open;
+                    self.rate = None;
+                    self.tokens = 0.0;
+                    self.reason = "healthy";
+                }
+                self.token_bound = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn next_wakeup(&self, now: Instant) -> Instant {
+        let mut next = now + SAMPLE_INTERVAL;
+        if let Some(&(deadline, _)) = self.deadlines.first() {
+            next = next.min(deadline);
+        }
+        if let (Some(id), Some(rate)) = (self.reserved_head, self.rate) {
+            if let Some(pending) = self.requests.get(&id) {
+                let cost = (pending.request.cost as f64).min(rate * BURST.as_secs_f64());
+                let wait = ((cost - self.tokens) / rate).max(0.001);
+                if wait.is_finite() && wait < SAMPLE_INTERVAL.as_secs_f64() {
+                    next = next.min(now + Duration::from_secs_f64(wait));
+                }
+            }
+        }
+        next.max(now + Duration::from_millis(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn controller(now: Instant) -> Controller<u64> {
+        let mut c = Controller::new(
+            Limits {
+                pending_bytes: 100_000,
+                tenant_pending_bytes: 50_000,
+                inflight_bytes: 50_000,
+                inflight_count: 8,
+            },
+            now,
+        );
+        c.set_mode(Mode::Auto, now);
+        c
+    }
+
+    fn request(tenant: u32, cost: u64, now: Instant) -> Request {
+        Request {
+            tenant,
+            cost,
+            memory: 10,
+            deadline: now + Duration::from_secs(10),
+        }
+    }
+
+    fn run(c: &mut Controller<u64>, now: Instant) -> (u64, Reservation) {
+        match c.poll(now).expect("expected admission") {
+            Action::Run(payload, permit) => (payload, permit),
+            Action::Reject(_, reason) => panic!("unexpected rejection {:?}", reason),
+        }
+    }
+
+    fn pressure(now: Instant, generation: u64, lsm: Health) -> Pressure {
+        let sample = Sample {
+            generation,
+            at: now,
+            health: Health::Healthy,
+        };
+        Pressure {
+            wal: sample,
+            apply: sample,
+            lsm: Sample {
+                health: lsm,
+                ..sample
+            },
+        }
+    }
+
+    #[test]
+    fn test_bootstrap_probes_bound_concurrency_and_require_fresh_health() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        for i in 0..3 {
+            c.enqueue(request(i, 100, now), i as u64, now).unwrap();
+        }
+        let (_, p) = run(&mut c, now);
+        assert!(c.poll(now + PROBE_INTERVAL).is_none());
+        c.complete(p, true, now + PROBE_INTERVAL);
+        let (_, p) = run(&mut c, now + PROBE_INTERVAL);
+        c.complete(p, true, now + PROBE_INTERVAL);
+        assert!(c.poll(now + PROBE_INTERVAL).is_none());
+        c.update_pressure(pressure(now, 1, Health::Unknown), now);
+        assert_eq!(c.state, State::Bootstrap);
+        for i in 1..=22 {
+            let at = now + SAMPLE_INTERVAL * i;
+            c.update_pressure(pressure(at, i as u64 + 1, Health::Healthy), at);
+        }
+        assert_eq!(c.state, State::Open);
+        c.update_pressure(pressure(now, 100, Health::Healthy), now + LSM_MAX_AGE * 2);
+        assert_eq!(c.state, State::Bootstrap);
+    }
+
+    #[test]
+    fn test_equal_cost_service_and_idle_rejoin_without_credit() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Open;
+        for i in 0..20 {
+            c.enqueue(request(1, 100, now), 1, now).unwrap();
+            if i < 10 {
+                c.enqueue(request(2, 200, now), 2, now).unwrap();
+            }
+        }
+        let mut service = [0u64; 2];
+        for _ in 0..24 {
+            let (id, permit) = run(&mut c, now);
+            service[id as usize - 1] += permit.cost;
+            c.complete(permit, true, now);
+            assert!(service[0].abs_diff(service[1]) <= 200);
+        }
+        let floor = c.floor;
+        c.enqueue(request(3, 100, now), 3, now).unwrap();
+        assert_eq!(c.tenants[&3].service, floor);
+        let id = c.next_id;
+        assert_eq!(c.cancel(id), Some(3));
+        assert!(!c.tenants.contains_key(&3));
+    }
+
+    #[test]
+    fn test_reserved_head_cannot_be_bypassed_and_large_debt_is_single() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        c.enqueue(request(1, 80, now), 1, now).unwrap();
+        assert!(c.poll(now).is_none());
+        c.enqueue(request(2, 10, now), 2, now).unwrap();
+        assert!(c.poll(now + Duration::from_millis(20)).is_none());
+        let at = now + BURST;
+        let (id, p) = run(&mut c, at);
+        assert_eq!(id, 1);
+        c.complete(p, true, at);
+        let (_, p) = run(&mut c, at);
+        c.complete(p, true, at);
+        c.enqueue(request(1, 250, now), 3, now).unwrap();
+        c.enqueue(request(2, 250, now), 4, now).unwrap();
+        let at = at + BURST;
+        let (_, p) = run(&mut c, at);
+        assert_eq!(c.tokens, -150.0);
+        c.complete(p, true, at);
+        assert_eq!(c.tokens, -150.0); // completion never refunds executed work
+        assert!(c.poll(at).is_none());
+        assert!(c.poll(at + BURST).is_none());
+        let (_, p) = run(&mut c, at + MAX_LARGE_REQUEST_DEBT);
+        c.complete(p, true, at + MAX_LARGE_REQUEST_DEBT);
+    }
+
+    #[test]
+    fn test_ineligible_large_head_does_not_block_other_tenants() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        c.tokens = 100.0;
+        c.enqueue(request(1, 10000, now), 1, now).unwrap();
+        c.enqueue(request(2, 10, now), 2, now).unwrap();
+        let (id, p) = run(&mut c, now);
+        assert_eq!(id, 2);
+        c.complete(p, true, now);
+        assert!(c.poll(now).is_none());
+        assert!(matches!(
+            c.poll(now + Duration::from_secs(10)),
+            Some(Action::Reject(1, Rejection::Deadline))
+        ));
+        assert_eq!(c.pending_bytes, 0);
+        assert_eq!(c.active_tenants(), 0);
+    }
+
+    #[test]
+    fn test_pending_and_inflight_memory_are_distinct_and_bounded() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.limits.tenant_pending_bytes = 2000;
+        c.limits.pending_bytes = 2500;
+        c.limits.inflight_count = 1;
+        c.state = State::Open;
+        c.enqueue(request(1, 100, now), 1, now).unwrap();
+        assert_eq!(
+            c.enqueue(request(1, 100, now), 2, now),
+            Err((2, Rejection::Memory))
+        );
+        c.enqueue(request(2, 100, now), 2, now).unwrap();
+        assert_eq!(
+            c.enqueue(request(3, 100, now), 3, now),
+            Err((3, Rejection::Memory))
+        );
+        let (_, permit) = run(&mut c, now);
+        assert_eq!(c.pending_bytes, 1034);
+        assert_eq!(c.inflight_bytes, 1034);
+        assert!(c.poll(now).is_none());
+        c.complete(permit, false, now);
+        let (_, permit) = run(&mut c, now);
+        c.complete(permit, true, now);
+        assert_eq!(
+            (c.pending_bytes, c.inflight_bytes, c.active_tenants()),
+            (0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn test_budget_uses_admitted_cost_and_each_lsm_epoch_once() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.observe(100, now);
+        c.enqueue(request(1, 1_000_000, now), 1, now).unwrap();
+        c.update_pressure(pressure(now, 1, Health::Pressured), now);
+        let at = now + ADJUST_INTERVAL;
+        // A new sample arriving before the adjustment interval is not lost.
+        c.update_pressure(pressure(now, 1, Health::Pressured), at);
+        assert_eq!(c.rate, Some(160.0));
+        let old_lsm = pressure(now, 1, Health::Pressured).lsm;
+        for i in 1..=10 {
+            let at = at + SAMPLE_INTERVAL * i;
+            let mut p = pressure(at, i as u64 + 1, Health::Healthy);
+            p.lsm = old_lsm;
+            c.update_pressure(p, at);
+        }
+        assert_eq!(c.rate, Some(160.0));
+        let at = at + Duration::from_secs(2);
+        c.update_pressure(pressure(at, 20, Health::Pressured), at);
+        assert_eq!(c.rate, Some(128.0));
+    }
+
+    #[test]
+    fn test_rate_has_no_positive_floor_and_recovery_needs_demand_and_all_domains() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1.0);
+        for i in 1..=10 {
+            let at = now + ADJUST_INTERVAL * i;
+            c.update_pressure(pressure(at, i as u64, Health::Pressured), at);
+        }
+        let rate = c.rate.unwrap();
+        assert!(rate > 0.0 && rate < 0.2);
+        // Keep pending demand so a demand-free transition to Open cannot occur.
+        let at = now + Duration::from_secs(5);
+        c.enqueue(request(1, 100, at), 1, at).unwrap();
+        for i in 1..=21 {
+            let at = at + SAMPLE_INTERVAL * i;
+            c.update_pressure(pressure(at, 20 + i as u64, Health::Healthy), at);
+        }
+        assert_eq!(c.rate, Some(rate));
+        c.token_bound = true;
+        let at = at + Duration::from_secs(3);
+        c.update_pressure(pressure(at, 50, Health::Healthy), at);
+        assert_eq!(c.rate, Some(rate * (1.0 + INCREASE)));
+    }
+
+    #[test]
+    fn test_mode_change_drains_queue_and_late_refund_cannot_seed_new_budget() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        c.tokens = 100.0;
+        c.enqueue(request(1, 200, now), 1, now).unwrap();
+        let (_, p) = run(&mut c, now);
+        c.enqueue(request(2, 100, now), 2, now).unwrap();
+        c.set_mode(Mode::Off, now);
+        assert_eq!(c.tokens, -100.0);
+        assert!(matches!(
+            c.poll(now),
+            Some(Action::Reject(2, Rejection::ModeChange))
+        ));
+        c.set_mode(Mode::Auto, now);
+        c.complete(p, false, now);
+        assert_eq!(c.tokens, 0.0);
+        assert_eq!(c.active_tenants(), 0);
+        c.enqueue(request(1, 100, now), 3, now).unwrap();
+        c.close();
+        assert!(matches!(
+            c.poll(now),
+            Some(Action::Reject(3, Rejection::Closed))
+        ));
+        assert_eq!(c.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_zero_size_still_costs_and_overflow_is_rejected() {
+        assert_eq!(Request::cost(0, 0), Some(REQUEST_COST));
+        assert_eq!(Request::cost(10, 2), Some(10 + 2 * KEY_COST + REQUEST_COST));
+        assert_eq!(Request::cost(usize::MAX, usize::MAX), None);
+    }
+
+    #[test]
+    fn test_budget_starvation_is_not_idle_and_large_demand_can_recover() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        let mut r = request(1, 10000, now);
+        r.deadline = now + Duration::from_secs(60);
+        c.enqueue(r, 1, now).unwrap();
+        let at = now + IDLE_TIMEOUT;
+        assert!(c.poll(at).is_none());
+        assert_eq!(c.state, State::Regulated);
+        assert!(c.token_bound);
+        for i in 0..=20 {
+            let at = at + SAMPLE_INTERVAL * i;
+            assert!(c.poll(at).is_none());
+            c.update_pressure(pressure(at, i as u64 + 1, Health::Healthy), at);
+        }
+        assert_eq!(c.rate, Some(1050.0));
+        assert_eq!(c.inflight_count, 0);
+    }
+}

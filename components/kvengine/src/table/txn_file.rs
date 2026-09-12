@@ -415,6 +415,32 @@ pub struct TxnFileInner {
 }
 
 impl TxnFileInner {
+    /// Conservative retained metadata for a queued owner of this file. Count
+    /// shared chunk indexes in full; exclude file contents and the
+    /// independently bounded block cache. This does not load blocks or
+    /// refresh hash-index TTLs.
+    pub fn retained_metadata_size(&self) -> usize {
+        let context = self
+            .txn_ctx
+            .user_meta
+            .len()
+            .saturating_add(self.txn_ctx.lock_val_prefix.len())
+            .saturating_add(self.txn_ctx.lower_bound().len())
+            .saturating_add(self.txn_ctx.upper_bound().len());
+        self.chunks.iter().fold(
+            std::mem::size_of::<Self>().saturating_add(context)
+                .saturating_add(self.chunks.capacity().saturating_mul(std::mem::size_of::<TxnChunk>())),
+            |total, chunk| {
+                total.saturating_add(1024) // file/cache handles and allocator overhead
+                    .saturating_add(chunk.index.block_offs.len())
+                    .saturating_add(chunk.index.key_offs.len())
+                    .saturating_add(chunk.index.keys.len())
+                    .saturating_add(chunk.check_constraint_blocks.data.capacity())
+                    .saturating_add((chunk.footer.properties_offset - chunk.footer.hash_index_offset) as usize)
+            },
+        )
+    }
+
     fn new(id: TxnFileId, chunks: Vec<TxnChunk>, txn_ctx: TxnCtx, size: usize) -> Self {
         Self {
             id,

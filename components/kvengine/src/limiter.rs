@@ -143,6 +143,12 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         }
     }
 
+    /// Configured memory boundary, also available when legacy throttling is
+    /// off.
+    pub fn soft_resource_limit(&self) -> u64 {
+        self.options.soft_limit
+    }
+
     pub fn speed_limit(&self) -> f64 {
         self.limiter.speed_limit()
     }

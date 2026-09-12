@@ -1953,6 +1953,7 @@ impl Applier {
                 "callbacks must be moved into pending_cmds before entries are executed"
             );
             let paused_apply = MsgApply {
+                pressure_ticket: apply.pressure_ticket.take(),
                 term: apply.term,
                 entries: remaining_entries,
                 new_role: take_new_role_for_paused_suffix(apply, applied_count),
@@ -4149,6 +4150,7 @@ mod tests {
                 })
                 .collect();
             MsgApply {
+                pressure_ticket: None,
                 term: 0,
                 entries,
                 new_role: None,
@@ -4304,6 +4306,7 @@ mod tests {
     fn test_encryption_pause_new_role_follows_unapplied_suffix() {
         fn new_apply() -> MsgApply {
             MsgApply {
+                pressure_ticket: None,
                 term: 1,
                 entries: vec![
                     Entry {

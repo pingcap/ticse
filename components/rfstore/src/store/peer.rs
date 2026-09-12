@@ -2599,6 +2599,7 @@ impl Peer {
         let apply_msg = ApplyMsg::Apply {
             start: StdInstant::now(),
             apply: MsgApply {
+                pressure_ticket: Some(ctx.global.engines.kv.write_pressure.apply.start()),
                 term: self.term(),
                 entries: committed_entries,
                 new_role,
@@ -5782,7 +5783,10 @@ impl<'a> PreprocessContext<'a> {
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
         let msg = ApplyMsg::Apply {
             start: StdInstant::now(),
-            apply: MsgApply::new_for_replication(entries),
+            apply: MsgApply::new_for_replication(
+                entries,
+                self.kv().map(|kv| kv.write_pressure.apply.start()),
+            ),
         };
         self.apply_msgs.msgs.push(msg);
     }

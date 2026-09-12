@@ -399,6 +399,8 @@ pub struct Config {
     // support online config currently.
     #[online_config(submodule)]
     pub flow_control: FlowControlConfig,
+    #[online_config(submodule)]
+    pub write_admission: WriteAdmissionConfig,
     // TODO: Do not support online config currently.
     #[online_config(submodule)]
     pub block_cache: BlockCacheConfig,
@@ -443,6 +445,7 @@ impl Default for Config {
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
+            write_admission: WriteAdmissionConfig::default(),
             block_cache: BlockCacheConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
@@ -523,6 +526,7 @@ impl Config {
             self.scheduler_low_priority_worker_pool_size = Some(pool_size);
         }
         self.flow_control.validate()?;
+        self.write_admission.validate()?;
         self.io_rate_limit.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
@@ -908,9 +912,58 @@ impl MaxTsConfig {
     }
 }
 
+/// Store-local adaptive foreground-write admission. Resource caps derive from
+/// scheduler_pending_write_threshold; no throughput rate is configured here.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct WriteAdmissionConfig {
+    /// off (default), dryrun (observations only), or auto (enforce admission).
+    pub mode: String,
+    /// Maximum time retained before acquiring any scheduler latch.
+    #[online_config(skip)]
+    pub max_wait: ReadableDuration,
+}
+
+impl Default for WriteAdmissionConfig {
+    fn default() -> Self {
+        Self {
+            mode: "off".to_owned(),
+            max_wait: ReadableDuration::secs(3),
+        }
+    }
+}
+
+impl WriteAdmissionConfig {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        crate::storage::txn::write_admission::Mode::try_from(self.mode.as_str())?;
+        if self.max_wait.0.is_zero() || self.max_wait.0 > std::time::Duration::from_secs(60) {
+            return Err("storage.write-admission.max-wait must be in (0s, 60s]".into());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_write_admission_config_validation() {
+        let mut config = WriteAdmissionConfig::default();
+        assert_eq!(config.mode, "off");
+        for mode in ["off", "dryrun", "auto"] {
+            config.mode = mode.to_owned();
+            config.validate().unwrap();
+        }
+        config.mode = "enabled".to_owned();
+        assert!(config.validate().is_err());
+        config.mode = "auto".to_owned();
+        for wait in [0, 61] {
+            config.max_wait = ReadableDuration::secs(wait);
+            assert!(config.validate().is_err());
+        }
+    }
 
     #[test]
     fn test_check_backup_ts_enabled_by_default() {

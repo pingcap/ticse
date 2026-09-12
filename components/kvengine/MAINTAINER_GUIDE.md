@@ -1471,6 +1471,19 @@ Why:
 
 ## 26. Observability And Debug Aids
 
+### Adaptive write-admission observations
+
+- `EngineCore::write_pressure` shares Store-wide WAL/apply batch lifetime
+  observations with the foreground scheduler. It never blocks engine work.
+- The existing `collect_store_usage_stats` pass publishes a separate LSM epoch:
+  max Store/region memtable and region L0 occupancy relative to soft limits.
+  A missing usable limit means Unknown, not Healthy. Reading a snapshot must
+  not refresh its timestamp or epoch; do not add a full shard-stat scan here.
+- TxnFile admission memory uses retained metadata/index sizes, independently
+  of command cost and file bytes; it must not load data or refresh cache TTLs.
+- See [adaptive write admission](../../doc/features/adaptive-write-admission.md)
+  for the experimental scheduler policy and its physical-IO boundary.
+
 ### 26.1 Metrics
 
 - Compaction trigger and result counters track scheduler behavior.

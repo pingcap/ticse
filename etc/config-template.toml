@@ -431,6 +431,13 @@
 ## If it's not set, 45% of available system memory will be used.
 # capacity = "1GB"
 
+[storage.write-admission]
+## Experimental Store-local adaptive write admission before scheduler latches.
+## Mode is online configurable; dryrun only observes. No configured throughput rate.
+# mode = "off"
+## Maximum admission wait, also bounded by the request deadline. Startup only.
+# max-wait = "3s"
+
 [storage.flow-control]
 ## Flow controller is used to throttle the write rate at scheduler level, aiming
 ## to substitute the write stall mechanism of RocksDB. It features in two points:

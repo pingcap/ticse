@@ -113,6 +113,7 @@ pub struct RaftBatchSystem {
 
 impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
+        engines.kv.write_pressure.attach_raftstore();
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();

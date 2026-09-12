@@ -1,0 +1,125 @@
+# Adaptive foreground write admission (experimental)
+
+CSE can bound foreground writes before scheduler latches, using one adaptive
+Store budget and equal-cost service across active keyspaces. It does not configure
+per-tenant throughput or claim physical disk IO isolation. The default is **off**.
+
+```toml
+[storage.write-admission]
+mode = "off" # off | dryrun | auto; online configurable
+max-wait = "3s" # startup only; must be in (0s, 60s]
+```
+
+The configuration lives beside the scheduler's existing storage controls.
+`dryrun` observes actual commands and pressure without allocating a shadow queue,
+waiting, or rejecting requests. It is useful for checking estimates and signals,
+but cannot validate the closed-loop behavior of `auto`.
+
+## Cost and placement
+
+Admission runs after TxnFile conversion and before latch acquisition/task-slot
+insertion. It follows `need_flow_control()`: reads and the existing high-priority
+recovery/cleanup paths bypass it. Resumed pessimistic locks that may already own
+latches also bypass; a newly materialized write phase goes through admission.
+There is no new client-controlled bypass setting.
+
+Cost is `C = B + 64 * K + 256`, where B uses the transformed command's existing
+`write_bytes()` semantics and K counts explicit mutation/key operations. **64 (α)
+and 256 (β) are provisional relative weights**, not physical IO bytes, calibrated
+CPU time, or a SKU-to-bandwidth conversion. File-only prewrites have no explicit
+mutations (K = 0); B includes the TxnFile size estimate. Files are not scanned to
+infer row counts. Estimates outside the representable cost range are rejected in
+Auto; DryRun only records the invalid-estimate outcome.
+
+Queue accounting separately includes command/key/value capacities, secondary keys,
+context, latch-hash storage, and retained TxnFile metadata. It does not use C or
+on-disk file size as memory. Shared chunk indexes are conservatively counted in
+full; independently bounded engine/block caches keep their existing controls.
+
+## Budget and fairness
+
+| State | Behavior |
+| --- | --- |
+| Bootstrap | One outstanding probe, at least 250 ms apart; memory/count limits still apply. Used after cold start, 30 s idle, mode changes, and unknown/stale pressure. |
+| Open | No token-rate limit; keyspace fairness and memory/count caps remain active. Entered after 2 s of healthy evidence and completed bootstrap work, or healthy demand-free regulated operation. |
+| Regulated | A shared cost bucket with 100 ms burst capacity. Initial R comes from actually admitted cost in the recent observation window. Pressure reduces R by 20%; healthy token-bound demand increases R by 5%, at most once per 500 ms. |
+
+No positive rate floor and no zero-rate Critical state are used. A large request
+is charged its full cost. It can overdraw a full bucket only with no prior debt
+and at most 250 ms of repayment at the current rate. An ineligible large tenant
+head does not stop other tenants; a selected token-blocked head reserves its turn
+so small arrivals cannot continually bypass it. Requests that cannot fit the
+current budget may time out, rather than accumulate unlimited debt.
+
+Each tenant has FIFO order and a virtual-service counter. The eligible tenant
+with least service wins; successful admission adds full C. A monotonic virtual
+floor prevents idle/new tenants from accumulating credit. Active metadata includes
+outstanding permits and disappears when the tenant has neither pending nor
+in-flight work. There are no per-tenant rate buckets, top-K penalties, or weights
+in this version.
+
+The existing scheduler pending-write threshold is divided equally between pending
+and admitted command memory. A tenant may use 30% of the pending half. In-flight
+count is bounded by 64 times the configured scheduler worker count; at most 8192
+tenant records exist. These are resource bounds, not throughput settings. Existing
+global process-memory pressure blocks new grants while deadlines still expire.
+Waiting callbacks are dispatched outside the controller lock, at most 64 per
+worker turn. The effective admission deadline is the earlier of the command
+deadline and `max-wait`.
+
+A permit stays with TaskContext until execution actually ends, including after
+pipelined/async-apply early responses. Completion releases resource reservations;
+cost is refunded only if write processing never started. Mode changes preserve
+old permits and debt, discard positive credit, and reject the pending backlog in
+bounded batches. Shutdown/drop completes still-owned queued callbacks. The
+scheduler callback API has no client-disconnect signal; abandoned queued RPCs are
+reclaimed by their admission deadline or shutdown.
+
+## Pressure feedback
+
+| Domain | Source and initial guardrail |
+| --- | --- |
+| WAL | Batch lifetime from IO-worker enqueue through persistence; outstanding age or completed interval peak >= 20 ms. |
+| Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
+| LSM | Existing 10 s usage collection: maximum of Store memtable usage, per-region memtable usage and L0 bytes relative to their configured soft limits. Ratio >= 1 is pressure. |
+
+Fast observations run every 100 ms and need 300 ms of persistent evidence to
+reduce the budget. Each LSM generation may cause at most one reduction; its age
+and generation are preserved when read. Fast samples expire after 500 ms, LSM
+after 30 s. Missing observers/thresholds are Unknown, never Healthy. Recovery
+requires all domains healthy; CPU utilization alone is not a pressure signal.
+These initial latency/feedback constants also need workload validation.
+
+WAL/apply observers are Store-wide and see followers and background work, although
+admission controls only this scheduler's foreground commands. Heavy restore,
+replication, ingest or compaction traffic can therefore keep foreground admission
+restricted without being directly limited by it. L0/memtable occupancy is the
+initial LSM proxy, not a calibrated compaction-debt model. Existing region/Store
+flow control remains in place as downstream protection.
+
+Metrics use the `tikv_storage_write_admission_` prefix: mode/state/reason, effective
+pressure per domain, R/tokens, pending/in-flight usage, active keyspaces, admitted
+and DryRun-observed cost, decisions, and pre-latch wait latency. No per-keyspace
+Prometheus labels are introduced.
+
+## Validation and evolution
+
+Deterministic controller tests cover cost fairness, idle rejoin, queue/in-flight
+bounds, deadlines, large-request debt and head reservation, stale/independent
+pressure epochs, reduction without a rate floor, recovery, and mode/refund
+accounting. Scheduler tests check pre-latch waiting and DryRun behavior; producer
+tests check split-batch lifetime. These tests do not establish production latency
+or the accuracy of α/β.
+
+Before enabling Auto broadly, compare Off/DryRun/Auto with small KV, large values,
+TxnFile and mixed batches, several backlogged tenants, idle/rejoining tenants,
+slow WAL, paused apply, and slowed/recovered compaction. Check P99, total throughput,
+cost shares, memory peaks, debt convergence and compounded downstream throttling.
+Use these results to calibrate α/β and feedback guardrails. Cost-unit changes must
+not mix old/new live accounting.
+
+For multi-tenant resource control, extend this admission/permit boundary with
+resource attribution and policy (weights, guarantees, ceilings). Physical IO
+isolation additionally needs attribution and arbitration in WAL, flush,
+compaction, ingest/restore and read paths. The foreground admission budget is one
+layer in that direction; it cannot substitute for those physical IO controls.
