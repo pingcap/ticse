@@ -276,6 +276,134 @@ impl ColumnarTableReader {
     }
 }
 
+/// Reads only the columns requested by a late-materialization gather run.
+///
+/// Unlike [`ColumnarTableReader`], this reader does not unconditionally read
+/// handle and version packs. Unrequested internal columns are represented by
+/// dummy buffers solely to preserve [`Block`] row alignment.
+pub(crate) struct ColumnarDeferredSourceReader {
+    schema: Schema,
+    handle_reader: Option<ColumnarColumnReader>,
+    version_reader: Option<ColumnarColumnReader>,
+    columns_readers: Vec<ColumnarColumnReader>,
+}
+
+impl ColumnarDeferredSourceReader {
+    pub(crate) fn new(
+        columnar_file: &ColumnarFile,
+        schema: Schema,
+        read_handle: bool,
+        read_version: bool,
+        encryption_key: Option<EncryptionKey>,
+    ) -> table::Result<Self> {
+        let table_meta = columnar_file.try_get_table(schema.table_id)?;
+        let file = columnar_file.get_file();
+        let encryption_ver = columnar_file.get_encryption_ver();
+        let encryption_fid = columnar_file.encryption_fid();
+        let make_reader = |col_meta: Arc<ColumnMeta>| {
+            ColumnarColumnReader::new(
+                file.clone(),
+                col_meta,
+                false,
+                encryption_key.clone(),
+                encryption_ver,
+                encryption_fid,
+                None,
+            )
+        };
+        let handle_reader = read_handle
+            .then(|| make_reader(table_meta.handle_column.clone()))
+            .transpose()?;
+        let version_reader = read_version
+            .then(|| make_reader(table_meta.version_column.clone()))
+            .transpose()?;
+        let columns_readers = schema
+            .columns
+            .iter()
+            .map(|col| {
+                let col_id = col.get_column_id() as i32;
+                if let Some(col_meta) = table_meta.columns.get(&col_id) {
+                    make_reader(col_meta.clone())
+                } else {
+                    ColumnarColumnReader::new(
+                        file.clone(),
+                        Arc::new(ColumnMeta::new(col.clone(), false)),
+                        true,
+                        encryption_key.clone(),
+                        encryption_ver,
+                        encryption_fid,
+                        None,
+                    )
+                }
+            })
+            .collect::<table::Result<Vec<_>>>()?;
+        Ok(Self {
+            schema,
+            handle_reader,
+            version_reader,
+            columns_readers,
+        })
+    }
+
+    pub(crate) async fn read_ordinal_range(
+        &mut self,
+        first_ordinal: usize,
+        row_count: usize,
+        block: &mut Block,
+    ) -> table::Result<()> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        if let Some(reader) = self.handle_reader.as_mut() {
+            reader.set_row_idx(first_ordinal).await?;
+            let (rows, skipped, _) = reader.read(&mut block.handles, row_count).await?;
+            Self::validate_read("handle", rows, row_count, skipped)?;
+        } else if self.schema.is_common_handle() {
+            block.handles.append_const_value(&[], false, row_count);
+        } else {
+            block
+                .handles
+                .append_const_value(&0_i64.to_le_bytes(), false, row_count);
+        }
+
+        if let Some(reader) = self.version_reader.as_mut() {
+            reader.set_row_idx(first_ordinal).await?;
+            let (rows, skipped, _) = reader.read(&mut block.versions, row_count).await?;
+            Self::validate_read("version", rows, row_count, skipped)?;
+        } else {
+            block
+                .versions
+                .append_const_value(&0_u64.to_le_bytes(), false, row_count);
+        }
+
+        for (column, reader) in block.columns.iter_mut().zip(&mut self.columns_readers) {
+            reader.set_row_idx(first_ordinal).await?;
+            let (rows, skipped, _) = reader.read(column, row_count).await?;
+            Self::validate_read(
+                &format!("column {}", column.col_id()),
+                rows,
+                row_count,
+                skipped,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn validate_read(
+        column: &str,
+        rows: usize,
+        expected: usize,
+        skipped: bool,
+    ) -> table::Result<()> {
+        if rows != expected || skipped {
+            return Err(table::Error::Other(format!(
+                "late-materialization {column} row count mismatch: read={rows}, expected={expected}, skipped={skipped}"
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ColumnarReader for ColumnarTableReader {
     fn schema(&self) -> &Schema {

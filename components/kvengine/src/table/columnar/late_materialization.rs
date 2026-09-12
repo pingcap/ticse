@@ -6,11 +6,22 @@
 //! the storage contracts used by later late-materialization stages while the
 //! existing eager reader remains the only query path.
 
-use std::{cmp::Ordering, collections::BinaryHeap, convert::TryFrom, mem::size_of, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BinaryHeap, HashSet},
+    convert::TryFrom,
+    mem::size_of,
+    sync::Arc,
+    time::Instant,
+};
 
 use cloud_encryption::EncryptionKey;
 
-use super::{Block, ColumnarFile, ColumnarReader, ColumnarTableReader};
+use super::{
+    Block, ColumnarDeferredSourceReader, ColumnarFile, ColumnarReader, ColumnarTableReader,
+    HANDLE_COL_ID, VERSION_COL_ID,
+    filter::{FilterOpResult, FilterOperator},
+};
 use crate::{
     WRITE_CF,
     table::{self, memtable::CfTable, schema_file::Schema, sstable::L0Table},
@@ -543,11 +554,136 @@ impl RowSet {
         )
     }
 
-    /// Builds physically ordered contiguous runs.
+    /// Intersects visible rows with pack-level predicate candidates.
     ///
-    /// Stage 1 has no logical scatter positions. Later TopN/Join stages may
-    /// attach them without changing RowSet membership semantics.
+    /// This must be called only after global MVCC winner selection. A
+    /// `FilterOpResult::None` can remove a whole pack; `Some` and `Unknown`
+    /// remain candidates for the Stage 3 exact predicate.
+    pub(crate) fn apply_post_mvcc_rough_check(
+        &mut self,
+        catalog: &SourceCatalog,
+        filter_op: &FilterOperator,
+    ) -> table::Result<RoughCheckStats> {
+        self.validate_catalog(catalog)?;
+        let mut stats = RoughCheckStats::default();
+        for source in catalog.sources() {
+            let file = source.columnar_file().ok_or_else(|| {
+                table::Error::Other("rough-check cannot inspect a non-columnar source".to_owned())
+            })?;
+            let table_meta = file.try_get_table(source.physical_table_id)?;
+            let results = filter_op.rough_check(&table_meta);
+            let mask = &mut self.masks[source.id.get() as usize];
+            for (pack_index, result) in results.into_iter().enumerate() {
+                let (pack_start, pack_end) = table_meta.pack_row_range(pack_index);
+                let selected = mask
+                    .selected_ordinals()
+                    .filter(|ordinal| *ordinal >= pack_start as u64 && *ordinal < pack_end as u64)
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
+                    continue;
+                }
+                stats.input_packs += 1;
+                match result {
+                    FilterOpResult::None => {
+                        stats.rejected_packs += 1;
+                        stats.rejected_rows += selected.len() as u64;
+                        for ordinal in selected {
+                            let cleared = mask.clear(ordinal);
+                            debug_assert!(cleared);
+                            self.selected_rows -= 1;
+                        }
+                    }
+                    FilterOpResult::Some | FilterOpResult::Unknown => {
+                        stats.accepted_packs += 1;
+                    }
+                }
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Builds source- and pack-ordered physical runs.
+    ///
+    /// Each touched pack contributes one bounded run whose mask represents
+    /// sparse survivors without turning them into row-at-a-time seeks.
     pub(crate) fn build_gather_plan(&self, catalog: &SourceCatalog) -> table::Result<GatherPlan> {
+        self.validate_catalog(catalog)?;
+        let mut runs = Vec::new();
+        for mask in &self.masks {
+            let source = catalog.source(mask.source_id).ok_or_else(|| {
+                table::Error::Other("GatherPlan source is absent from SourceCatalog".to_owned())
+            })?;
+            let file = source.columnar_file().ok_or_else(|| {
+                table::Error::Other(
+                    "GatherPlan cannot materialize a non-columnar source".to_owned(),
+                )
+            })?;
+            let table_meta = file.try_get_table(source.physical_table_id)?;
+            let source_rows = table_meta.handle_column.rows() as u64;
+            let mask_end = mask
+                .base_ordinal
+                .checked_add(mask.row_count)
+                .ok_or_else(|| {
+                    table::Error::Other("RowSet source ordinal span overflowed".to_owned())
+                })?;
+            if mask_end > source_rows {
+                return Err(table::Error::Other(format!(
+                    "RowSet ordinal span [{}, {}) exceeds source {} row count {}",
+                    mask.base_ordinal,
+                    mask_end,
+                    mask.source_id.get(),
+                    source_rows
+                )));
+            }
+
+            let selected_ordinals = mask.selected_ordinals().collect::<Vec<_>>();
+            let mut selected_index = 0;
+            for pack_index in 0..table_meta.handle_column.pack_offsets.num_packs() {
+                let (pack_start, pack_end) = table_meta.pack_row_range(pack_index);
+                let first_ordinal = (pack_start as u64).max(mask.base_ordinal);
+                let end_ordinal = (pack_end as u64).min(mask_end);
+                if first_ordinal >= end_ordinal {
+                    continue;
+                }
+                while selected_index < selected_ordinals.len()
+                    && selected_ordinals[selected_index] < first_ordinal
+                {
+                    selected_index += 1;
+                }
+                let row_count = u32::try_from(end_ordinal - first_ordinal).map_err(|_| {
+                    table::Error::Other(format!(
+                        "late-materialization pack {} contains too many rows",
+                        pack_index
+                    ))
+                })?;
+                let mut selected_mask = RunMask::new(row_count);
+                while selected_index < selected_ordinals.len()
+                    && selected_ordinals[selected_index] < end_ordinal
+                {
+                    selected_mask.set((selected_ordinals[selected_index] - first_ordinal) as u32);
+                    selected_index += 1;
+                }
+                if selected_mask.selected_count() == 0 {
+                    continue;
+                }
+                runs.push(PhysicalRun {
+                    source_id: mask.source_id,
+                    first_ordinal,
+                    row_count,
+                    pack_index: pack_index as u32,
+                    selected_mask,
+                });
+            }
+        }
+        Ok(GatherPlan {
+            snapshot_identity: self.snapshot_identity,
+            physical_runs: runs,
+            scatter_positions: None,
+            selected_rows: self.selected_rows,
+        })
+    }
+
+    fn validate_catalog(&self, catalog: &SourceCatalog) -> table::Result<()> {
         if self.snapshot_identity != catalog.snapshot_identity {
             return Err(table::Error::Other(
                 "RowSet and SourceCatalog snapshot identities differ".to_owned(),
@@ -569,49 +705,65 @@ impl RowSet {
                 "RowSet masks do not belong to the SourceCatalog".to_owned(),
             ));
         }
-        let mut runs = Vec::new();
-        for mask in &self.masks {
-            let mut run_start = None;
-            let mut previous = 0;
-            for ordinal in mask.selected_ordinals() {
-                match run_start {
-                    None => run_start = Some(ordinal),
-                    Some(_) if ordinal != previous + 1 => {
-                        let first_ordinal = run_start.take().unwrap();
-                        runs.push(PhysicalRun {
-                            source_id: mask.source_id,
-                            first_ordinal,
-                            row_count: previous - first_ordinal + 1,
-                        });
-                        run_start = Some(ordinal);
-                    }
-                    Some(_) => {}
-                }
-                previous = ordinal;
-            }
-            if let Some(first_ordinal) = run_start {
-                runs.push(PhysicalRun {
-                    source_id: mask.source_id,
-                    first_ordinal,
-                    row_count: previous - first_ordinal + 1,
-                });
-            }
-        }
-        Ok(GatherPlan {
-            snapshot_identity: self.snapshot_identity,
-            physical_runs: runs,
-            scatter_positions: None,
-            selected_rows: self.selected_rows,
-        })
+        Ok(())
     }
 }
 
-/// A contiguous source-local physical read run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RoughCheckStats {
+    pub(crate) input_packs: u64,
+    pub(crate) accepted_packs: u64,
+    pub(crate) rejected_packs: u64,
+    pub(crate) rejected_rows: u64,
+}
+
+/// Dense selected-row mask relative to one physical run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunMask {
+    row_count: u32,
+    words: Vec<u64>,
+    selected_rows: u32,
+}
+
+impl RunMask {
+    fn new(row_count: u32) -> Self {
+        Self {
+            row_count,
+            words: vec![0; (row_count as usize).div_ceil(64)],
+            selected_rows: 0,
+        }
+    }
+
+    fn set(&mut self, relative_ordinal: u32) {
+        debug_assert!(relative_ordinal < self.row_count);
+        let word = &mut self.words[relative_ordinal as usize / 64];
+        let bit = 1_u64 << (relative_ordinal % 64);
+        if *word & bit == 0 {
+            *word |= bit;
+            self.selected_rows += 1;
+        }
+    }
+
+    pub(crate) fn get(&self, relative_ordinal: u32) -> bool {
+        if relative_ordinal >= self.row_count {
+            return false;
+        }
+        self.words[relative_ordinal as usize / 64] & (1_u64 << (relative_ordinal % 64)) != 0
+    }
+
+    pub(crate) fn selected_count(&self) -> u32 {
+        self.selected_rows
+    }
+}
+
+/// A pack-bounded source-local physical read run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PhysicalRun {
     pub(crate) source_id: SourceId,
     pub(crate) first_ordinal: u64,
-    pub(crate) row_count: u64,
+    pub(crate) row_count: u32,
+    pub(crate) pack_index: u32,
+    pub(crate) selected_mask: RunMask,
 }
 
 /// Physical read order plus optional future logical scatter positions.
@@ -635,6 +787,508 @@ impl GatherPlan {
     pub(crate) fn selected_rows(&self) -> u64 {
         self.selected_rows
     }
+
+    pub(crate) fn touched_packs(&self) -> usize {
+        self.physical_runs.len()
+    }
+}
+
+pub(crate) type ColumnId = i64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LateMaterializationMode {
+    VisibilityFirstWithoutFilter,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReaderState {
+    Created,
+    PreparingVisibility,
+    PreparingGatherPlan,
+    ReadingDeferredColumns,
+    Drained,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ColumnarProjectionPath {
+    PackClean,
+    VisibilityFirst,
+    #[default]
+    Eager,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProjectionFallbackReason {
+    VisibilityFirstDisabled,
+    VisibilityFirstUnsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectionPathDecision {
+    pub(crate) selected_path: ColumnarProjectionPath,
+    pub(crate) fallback_reason: Option<ProjectionFallbackReason>,
+}
+
+/// Applies the Stage 2 path priority after the existing pack-clean guards have
+/// been evaluated by the caller.
+pub(crate) fn choose_projection_path(
+    pack_clean_valid: bool,
+    visibility_first_enabled: bool,
+    visibility_first_supported: bool,
+) -> ProjectionPathDecision {
+    if pack_clean_valid {
+        return ProjectionPathDecision {
+            selected_path: ColumnarProjectionPath::PackClean,
+            fallback_reason: None,
+        };
+    }
+    if !visibility_first_enabled {
+        return ProjectionPathDecision {
+            selected_path: ColumnarProjectionPath::Eager,
+            fallback_reason: Some(ProjectionFallbackReason::VisibilityFirstDisabled),
+        };
+    }
+    if !visibility_first_supported {
+        return ProjectionPathDecision {
+            selected_path: ColumnarProjectionPath::Eager,
+            fallback_reason: Some(ProjectionFallbackReason::VisibilityFirstUnsupported),
+        };
+    }
+    ProjectionPathDecision {
+        selected_path: ColumnarProjectionPath::VisibilityFirst,
+        fallback_reason: None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LateMaterializationStats {
+    pub(crate) selected_path: ColumnarProjectionPath,
+    pub(crate) fallback_reason: Option<ProjectionFallbackReason>,
+    pub(crate) columnar_sources: u64,
+    pub(crate) memtable_sources: u64,
+    pub(crate) unconverted_l0_sources: u64,
+    pub(crate) columnar_sources_by_level: BTreeMap<u32, u64>,
+    pub(crate) mvcc_input_rows: u64,
+    pub(crate) mvcc_visible_rows: u64,
+    pub(crate) rowset_bytes: u64,
+    pub(crate) rough_check: RoughCheckStats,
+    pub(crate) gather_runs: u64,
+    pub(crate) gather_packs: u64,
+    pub(crate) deferred_physical_rows: u64,
+    pub(crate) deferred_decoded_bytes_by_column: BTreeMap<ColumnId, u64>,
+    pub(crate) output_rows: u64,
+    pub(crate) output_bytes: u64,
+    pub(crate) visibility_mvcc_ns: u64,
+    pub(crate) gather_plan_ns: u64,
+    pub(crate) deferred_read_ns: u64,
+    pub(crate) assembly_ns: u64,
+}
+
+pub(crate) struct MaterializedBlock {
+    pub(crate) physical_table_id: i64,
+    pub(crate) block: Block,
+}
+
+/// Storage-internal Stage 2 reader. Production selection remains disabled
+/// until the Stage 3 settings and FFI contract are available.
+pub(crate) struct ColumnarLateMaterializationReader {
+    mode: LateMaterializationMode,
+    source_catalog: Arc<SourceCatalog>,
+    mvcc_rowset: RowSet,
+    final_rowset: RowSet,
+    gather_plan: GatherPlan,
+    schema: Schema,
+    projected_columns: Vec<ColumnId>,
+    read_handle: bool,
+    read_version: bool,
+    encryption_key: Option<EncryptionKey>,
+    state: ReaderState,
+    stats: LateMaterializationStats,
+    run_index: usize,
+    run_physical_offset: u32,
+    source_reader: Option<(SourceId, ColumnarDeferredSourceReader)>,
+    pending_block: Block,
+    pending_row_offset: usize,
+}
+
+impl ColumnarLateMaterializationReader {
+    const DEFERRED_READ_BATCH_ROWS: usize = 4096;
+
+    pub(crate) async fn prepare_projection_only(
+        source_catalog: Arc<SourceCatalog>,
+        scan_range: ScanRange,
+        read_ts: u64,
+        rowset_memory_limit: u64,
+        schema: Schema,
+        projected_columns: Vec<ColumnId>,
+        encryption_key: Option<EncryptionKey>,
+        rough_check: Option<&FilterOperator>,
+    ) -> table::Result<LateMaterializationDecision<Self>> {
+        let mut stats = Self::source_stats(&source_catalog);
+        let started = Instant::now();
+        let decision = MvccRowSetBuilder::new(
+            source_catalog.clone(),
+            scan_range,
+            read_ts,
+            rowset_memory_limit,
+            encryption_key.clone(),
+        )
+        .build()
+        .await?;
+        stats.visibility_mvcc_ns = elapsed_ns(started);
+        let rowset = match decision {
+            LateMaterializationDecision::Available(rowset) => rowset,
+            LateMaterializationDecision::Unavailable(reason) => {
+                return Ok(LateMaterializationDecision::Unavailable(reason));
+            }
+        };
+        let reader = Self::from_mvcc_rowset(
+            source_catalog,
+            rowset,
+            schema,
+            projected_columns,
+            encryption_key,
+            rough_check,
+            stats,
+        )?;
+        Ok(LateMaterializationDecision::Available(reader))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_mvcc_rowset(
+        source_catalog: Arc<SourceCatalog>,
+        mvcc_rowset: RowSet,
+        schema: Schema,
+        projected_columns: Vec<ColumnId>,
+        encryption_key: Option<EncryptionKey>,
+        rough_check: Option<&FilterOperator>,
+        mut stats: LateMaterializationStats,
+    ) -> table::Result<Self> {
+        Self::validate_projection(&schema, &projected_columns)?;
+        let read_handle = projected_columns
+            .iter()
+            .any(|id| *id == HANDLE_COL_ID as i64 || *id == schema.handle_column.get_column_id());
+        let read_version = projected_columns
+            .iter()
+            .any(|id| *id == VERSION_COL_ID as i64 || *id == schema.version_column.get_column_id());
+        let mut final_rowset = mvcc_rowset.clone();
+        let started = Instant::now();
+        if let Some(filter_op) = rough_check {
+            stats.rough_check =
+                final_rowset.apply_post_mvcc_rough_check(&source_catalog, filter_op)?;
+        }
+        let gather_plan = final_rowset.build_gather_plan(&source_catalog)?;
+        stats.gather_plan_ns = elapsed_ns(started);
+        stats.mvcc_input_rows = mvcc_rowset.masks().iter().map(SourceMask::row_count).sum();
+        stats.mvcc_visible_rows = mvcc_rowset.selected_count();
+        stats.rowset_bytes = mvcc_rowset
+            .estimate_memory()
+            .saturating_add(final_rowset.estimate_memory());
+        stats.gather_runs = gather_plan.physical_runs().len() as u64;
+        stats.gather_packs = gather_plan.touched_packs() as u64;
+        let pending_block = Block::new(&schema);
+        Ok(Self {
+            mode: LateMaterializationMode::VisibilityFirstWithoutFilter,
+            source_catalog,
+            mvcc_rowset,
+            final_rowset,
+            gather_plan,
+            schema,
+            projected_columns,
+            read_handle,
+            read_version,
+            encryption_key,
+            state: ReaderState::ReadingDeferredColumns,
+            stats,
+            run_index: 0,
+            run_physical_offset: 0,
+            source_reader: None,
+            pending_block,
+            pending_row_offset: 0,
+        })
+    }
+
+    fn validate_projection(schema: &Schema, projected_columns: &[ColumnId]) -> table::Result<()> {
+        let mut unique = HashSet::with_capacity(projected_columns.len());
+        if projected_columns.iter().any(|id| !unique.insert(*id)) {
+            return Err(table::Error::Other(
+                "late-materialization projection contains duplicate column IDs".to_owned(),
+            ));
+        }
+        let handle_id = schema.handle_column.get_column_id();
+        let version_id = schema.version_column.get_column_id();
+        let projected_payload = projected_columns
+            .iter()
+            .copied()
+            .filter(|id| {
+                *id != HANDLE_COL_ID as i64
+                    && *id != VERSION_COL_ID as i64
+                    && *id != handle_id
+                    && *id != version_id
+            })
+            .collect::<HashSet<_>>();
+        let schema_payload = schema
+            .columns
+            .iter()
+            .map(|column| column.get_column_id())
+            .collect::<HashSet<_>>();
+        if projected_payload != schema_payload {
+            return Err(table::Error::Other(format!(
+                "late-materialization projected payload columns {:?} differ from schema columns {:?}",
+                projected_payload, schema_payload
+            )));
+        }
+        Ok(())
+    }
+
+    fn source_stats(catalog: &SourceCatalog) -> LateMaterializationStats {
+        let mut stats = LateMaterializationStats {
+            selected_path: ColumnarProjectionPath::VisibilityFirst,
+            ..Default::default()
+        };
+        for source in catalog.sources() {
+            match source.kind {
+                SourceKind::ColumnarFile => {
+                    stats.columnar_sources += 1;
+                    if let PhysicalSourceIdentity::ColumnarFile { level, .. } = source.identity {
+                        *stats.columnar_sources_by_level.entry(level).or_default() += 1;
+                    }
+                }
+                SourceKind::MemTable => stats.memtable_sources += 1,
+                SourceKind::UnconvertedL0 => stats.unconverted_l0_sources += 1,
+            }
+        }
+        stats
+    }
+
+    pub(crate) fn mode(&self) -> LateMaterializationMode {
+        self.mode
+    }
+
+    pub(crate) fn state(&self) -> ReaderState {
+        self.state
+    }
+
+    pub(crate) fn mvcc_rowset(&self) -> &RowSet {
+        &self.mvcc_rowset
+    }
+
+    pub(crate) fn final_rowset(&self) -> &RowSet {
+        &self.final_rowset
+    }
+
+    pub(crate) fn gather_plan(&self) -> &GatherPlan {
+        &self.gather_plan
+    }
+
+    pub(crate) fn stats(&self) -> &LateMaterializationStats {
+        &self.stats
+    }
+
+    pub(crate) async fn materialize_columns(
+        &mut self,
+        columns: &[ColumnId],
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> table::Result<Option<MaterializedBlock>> {
+        self.materialize_columns_with_cancellation(columns, max_rows, max_bytes, || false)
+            .await
+    }
+
+    pub(crate) async fn materialize_columns_with_cancellation(
+        &mut self,
+        columns: &[ColumnId],
+        max_rows: usize,
+        max_bytes: usize,
+        mut is_cancelled: impl FnMut() -> bool,
+    ) -> table::Result<Option<MaterializedBlock>> {
+        if self.state == ReaderState::Drained {
+            return Ok(None);
+        }
+        if self.state != ReaderState::ReadingDeferredColumns {
+            self.state = ReaderState::Failed;
+            return Err(table::Error::Other(format!(
+                "materialize_columns called in invalid state {:?}",
+                self.state
+            )));
+        }
+        if columns != self.projected_columns || max_rows == 0 || max_bytes == 0 {
+            self.state = ReaderState::Failed;
+            return Err(table::Error::Other(
+                "late-materialization projection changed or output limit is zero".to_owned(),
+            ));
+        }
+        let result = self
+            .materialize_impl(max_rows, max_bytes, &mut is_cancelled)
+            .await;
+        if result.is_err() {
+            self.state = ReaderState::Failed;
+        }
+        result
+    }
+
+    async fn materialize_impl(
+        &mut self,
+        max_rows: usize,
+        max_bytes: usize,
+        is_cancelled: &mut impl FnMut() -> bool,
+    ) -> table::Result<Option<MaterializedBlock>> {
+        let mut output = Block::new(&self.schema);
+        loop {
+            if is_cancelled() {
+                return Err(table::Error::Other(
+                    "late-materialization deferred read cancelled".to_owned(),
+                ));
+            }
+            let assembly_started = Instant::now();
+            while self.pending_row_offset < self.pending_block.length()
+                && output.length() < max_rows
+            {
+                let old_len = output.length();
+                output.append(
+                    &self.pending_block,
+                    self.pending_row_offset,
+                    self.pending_row_offset + 1,
+                );
+                if output.total_byte_size() as usize > max_bytes && old_len > 0 {
+                    output.truncate(old_len);
+                    break;
+                }
+                self.pending_row_offset += 1;
+            }
+            self.stats.assembly_ns = self
+                .stats
+                .assembly_ns
+                .saturating_add(elapsed_ns(assembly_started));
+            if self.pending_row_offset == self.pending_block.length() {
+                self.pending_block.reset();
+                self.pending_row_offset = 0;
+            }
+            if output.length() == max_rows
+                || (output.length() > 0 && output.total_byte_size() as usize >= max_bytes)
+                || (output.length() > 0 && self.pending_block.length() > 0)
+            {
+                return Ok(Some(self.finish_output(output)));
+            }
+
+            if self.run_index >= self.gather_plan.physical_runs.len() {
+                self.state = ReaderState::Drained;
+                return if output.length() == 0 {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.finish_output(output)))
+                };
+            }
+
+            let run = self.gather_plan.physical_runs[self.run_index].clone();
+            if self.run_physical_offset == run.row_count {
+                self.run_index += 1;
+                self.run_physical_offset = 0;
+                continue;
+            }
+            self.prepare_source_reader(run.source_id)?;
+            let remaining = (run.row_count - self.run_physical_offset) as usize;
+            let physical_rows = remaining.min(Self::DEFERRED_READ_BATCH_ROWS);
+            let first_ordinal = usize::try_from(
+                run.first_ordinal + self.run_physical_offset as u64,
+            )
+            .map_err(|_| {
+                table::Error::Other(
+                    "late-materialization source ordinal is not addressable".to_owned(),
+                )
+            })?;
+            let mut decoded = Block::new(&self.schema);
+            let read_started = Instant::now();
+            self.source_reader
+                .as_mut()
+                .unwrap()
+                .1
+                .read_ordinal_range(first_ordinal, physical_rows, &mut decoded)
+                .await?;
+            self.stats.deferred_read_ns = self
+                .stats
+                .deferred_read_ns
+                .saturating_add(elapsed_ns(read_started));
+            self.stats.deferred_physical_rows = self
+                .stats
+                .deferred_physical_rows
+                .saturating_add(physical_rows as u64);
+            self.collect_decoded_bytes(&decoded);
+            let mask_offset = self.run_physical_offset;
+            decoded.retain_rows(|row_index| run.selected_mask.get(mask_offset + row_index as u32));
+            self.run_physical_offset += physical_rows as u32;
+            self.pending_block = decoded;
+            self.pending_row_offset = 0;
+        }
+    }
+
+    fn prepare_source_reader(&mut self, source_id: SourceId) -> table::Result<()> {
+        if self
+            .source_reader
+            .as_ref()
+            .is_some_and(|(current, _)| *current == source_id)
+        {
+            return Ok(());
+        }
+        let source = self.source_catalog.source(source_id).ok_or_else(|| {
+            table::Error::Other("late-materialization gather source disappeared".to_owned())
+        })?;
+        let file = source.columnar_file().ok_or_else(|| {
+            table::Error::Other(
+                "late-materialization deferred read requires columnar sources".to_owned(),
+            )
+        })?;
+        let reader = ColumnarDeferredSourceReader::new(
+            file,
+            self.schema.clone(),
+            self.read_handle,
+            self.read_version,
+            self.encryption_key.clone(),
+        )?;
+        self.source_reader = Some((source_id, reader));
+        Ok(())
+    }
+
+    fn collect_decoded_bytes(&mut self, block: &Block) {
+        if self.read_handle {
+            *self
+                .stats
+                .deferred_decoded_bytes_by_column
+                .entry(self.schema.handle_column.get_column_id())
+                .or_default() += block.handles.total_byte_size();
+        }
+        if self.read_version {
+            *self
+                .stats
+                .deferred_decoded_bytes_by_column
+                .entry(self.schema.version_column.get_column_id())
+                .or_default() += block.versions.total_byte_size();
+        }
+        for column in &block.columns {
+            *self
+                .stats
+                .deferred_decoded_bytes_by_column
+                .entry(column.col_id() as i64)
+                .or_default() += column.total_byte_size();
+        }
+    }
+
+    fn finish_output(&mut self, block: Block) -> MaterializedBlock {
+        self.stats.output_rows = self.stats.output_rows.saturating_add(block.length() as u64);
+        self.stats.output_bytes = self
+            .stats
+            .output_bytes
+            .saturating_add(block.total_byte_size());
+        MaterializedBlock {
+            physical_table_id: self.source_catalog.physical_table_id,
+            block,
+        }
+    }
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// A typed reason for choosing the existing eager path before output.
@@ -985,6 +1639,7 @@ mod tests {
                 ColumnarFileBuilder, ColumnarTableBuildOptions, ColumnarTableBuilder,
                 new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
             },
+            filter::{CompareOperator, FilterType},
             tests::new_schema,
         },
         file::InMemFile,
@@ -1230,8 +1885,52 @@ mod tests {
     }
 
     #[test]
+    fn projection_path_policy_preserves_pack_clean_precedence() {
+        assert_eq!(
+            choose_projection_path(true, true, true),
+            ProjectionPathDecision {
+                selected_path: ColumnarProjectionPath::PackClean,
+                fallback_reason: None,
+            }
+        );
+        assert_eq!(
+            choose_projection_path(false, true, true).selected_path,
+            ColumnarProjectionPath::VisibilityFirst
+        );
+        assert_eq!(
+            choose_projection_path(false, false, true),
+            ProjectionPathDecision {
+                selected_path: ColumnarProjectionPath::Eager,
+                fallback_reason: Some(ProjectionFallbackReason::VisibilityFirstDisabled),
+            }
+        );
+        assert_eq!(
+            choose_projection_path(false, true, false),
+            ProjectionPathDecision {
+                selected_path: ColumnarProjectionPath::Eager,
+                fallback_reason: Some(ProjectionFallbackReason::VisibilityFirstUnsupported),
+            }
+        );
+    }
+
+    #[test]
     fn rowset_builds_physical_runs_without_scatter() {
-        let source = build_columnar_file(10, 42, &[(1, 10, false); 8], 4, 0);
+        let source = build_columnar_file(
+            10,
+            42,
+            &[
+                (1, 10, false),
+                (2, 10, false),
+                (3, 10, false),
+                (4, 10, false),
+                (5, 10, false),
+                (6, 10, false),
+                (7, 10, false),
+                (8, 10, false),
+            ],
+            4,
+            0,
+        );
         let catalog = catalog(42, vec![(0, source)]);
         let mut rowset = RowSet::new(
             snapshot_identity(),
@@ -1243,27 +1942,28 @@ mod tests {
             assert!(rowset.set(RowLocator::new(SourceId::new(0), ordinal)));
         }
         let plan = rowset.build_gather_plan(&catalog).unwrap();
-        assert_eq!(
-            plan.physical_runs(),
-            &[
-                PhysicalRun {
-                    source_id: SourceId::new(0),
-                    first_ordinal: 0,
-                    row_count: 2,
-                },
-                PhysicalRun {
-                    source_id: SourceId::new(0),
-                    first_ordinal: 3,
-                    row_count: 2,
-                },
-                PhysicalRun {
-                    source_id: SourceId::new(0),
-                    first_ordinal: 7,
-                    row_count: 1,
-                },
-            ]
-        );
+        assert_eq!(plan.physical_runs().len(), 2);
+        let first = &plan.physical_runs()[0];
+        assert_eq!(first.source_id, SourceId::new(0));
+        assert_eq!(first.first_ordinal, 0);
+        assert_eq!(first.row_count, 4);
+        assert_eq!(first.pack_index, 0);
+        assert_eq!(first.selected_mask.selected_count(), 3);
+        assert!(first.selected_mask.get(0));
+        assert!(first.selected_mask.get(1));
+        assert!(!first.selected_mask.get(2));
+        assert!(first.selected_mask.get(3));
+
+        let second = &plan.physical_runs()[1];
+        assert_eq!(second.source_id, SourceId::new(0));
+        assert_eq!(second.first_ordinal, 4);
+        assert_eq!(second.row_count, 4);
+        assert_eq!(second.pack_index, 1);
+        assert_eq!(second.selected_mask.selected_count(), 2);
+        assert!(second.selected_mask.get(0));
+        assert!(second.selected_mask.get(3));
         assert_eq!(plan.selected_rows(), 5);
+        assert_eq!(plan.touched_packs(), 2);
         assert_eq!(plan.scatter_positions(), None);
     }
 
@@ -1592,5 +2292,338 @@ mod tests {
             rowset.masks()[0].selected_ordinals().collect::<Vec<_>>(),
             vec![1, 2]
         );
+    }
+
+    #[test]
+    fn deferred_reader_materializes_nullable_variable_projection_in_physical_order() {
+        let table_id = 42;
+        let file = build_payload_columnar_file(
+            10,
+            table_id,
+            &[
+                (1, 110, false, 1110, Some(b"invisible")),
+                (1, 90, false, 190, Some(b"visible")),
+                (2, 80, true, 280, Some(b"deleted")),
+                (3, 70, false, 370, None),
+            ],
+            2,
+            0,
+        );
+        let catalog = catalog(table_id, vec![(0, file)]);
+        let full_schema = new_schema(table_id, false);
+        let schema = Schema::new(
+            full_schema
+                .to_schema_buf()
+                .retain_columns(|column| column.get_column_id() == 2),
+        );
+        let mut reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog,
+                ScanRange::int(1, Some(4)),
+                100,
+                u64::MAX,
+                schema,
+                vec![2],
+                None,
+                None,
+            ))
+            .unwrap(),
+        );
+
+        let first = block_on(reader.materialize_columns(&[2], 1, usize::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.physical_table_id, table_id);
+        assert_eq!(first.block.length(), 1);
+        assert_eq!(
+            first.block.columns[0].get_value(0),
+            Some(b"visible".as_slice())
+        );
+        assert_eq!(first.block.handles.get_int_handle_value(0), 0);
+        assert_eq!(first.block.versions.get_version(0), 0);
+
+        let second = block_on(reader.materialize_columns(&[2], 8, 1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.block.length(), 1);
+        assert!(second.block.columns[0].is_null(0));
+        assert!(
+            block_on(reader.materialize_columns(&[2], 8, usize::MAX))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reader.state(), ReaderState::Drained);
+        assert_eq!(
+            reader.mode(),
+            LateMaterializationMode::VisibilityFirstWithoutFilter
+        );
+        assert_eq!(reader.stats().output_rows, 2);
+        assert_eq!(reader.stats().gather_packs, 2);
+        assert!(
+            reader
+                .stats()
+                .deferred_decoded_bytes_by_column
+                .contains_key(&2)
+        );
+        assert!(
+            !reader
+                .stats()
+                .deferred_decoded_bytes_by_column
+                .contains_key(&(HANDLE_COL_ID as i64))
+        );
+        assert!(
+            !reader
+                .stats()
+                .deferred_decoded_bytes_by_column
+                .contains_key(&(VERSION_COL_ID as i64))
+        );
+    }
+
+    #[test]
+    fn deferred_reader_supports_handle_version_and_zero_payload_projections() {
+        let table_id = 42;
+        let file = build_columnar_file(
+            10,
+            table_id,
+            &[
+                (1, 110, false),
+                (1, 90, false),
+                (2, 80, false),
+                (3, 70, true),
+            ],
+            2,
+            0,
+        );
+        let catalog = catalog(table_id, vec![(0, file)]);
+        let schema = handle_version_schema(table_id);
+        let projected = vec![HANDLE_COL_ID as i64, VERSION_COL_ID as i64];
+        let mut reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog.clone(),
+                ScanRange::int(1, Some(4)),
+                100,
+                u64::MAX,
+                schema.clone(),
+                projected.clone(),
+                None,
+                None,
+            ))
+            .unwrap(),
+        );
+        let output = block_on(reader.materialize_columns(&projected, 8, usize::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.block.length(), 2);
+        assert_eq!(output.block.handles.get_int_handle_value(0), 1);
+        assert_eq!(output.block.versions.get_version(0), 90);
+        assert_eq!(output.block.handles.get_int_handle_value(1), 2);
+        assert_eq!(output.block.versions.get_version(1), 80);
+
+        let mut count_only = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog,
+                ScanRange::int(1, Some(4)),
+                100,
+                u64::MAX,
+                schema,
+                vec![],
+                None,
+                None,
+            ))
+            .unwrap(),
+        );
+        let output = block_on(count_only.materialize_columns(&[], 8, usize::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.block.length(), 2);
+        assert!(
+            count_only
+                .stats()
+                .deferred_decoded_bytes_by_column
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn deferred_reader_uses_missing_column_defaults() {
+        let table_id = 42;
+        let file = build_columnar_file(10, table_id, &[(1, 100, false), (2, 100, false)], 1, 0);
+        let catalog = catalog(table_id, vec![(0, file)]);
+        let schema = new_schema(table_id, false);
+        let mut reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog,
+                ScanRange::int(1, Some(3)),
+                100,
+                u64::MAX,
+                schema,
+                vec![1, 2],
+                None,
+                None,
+            ))
+            .unwrap(),
+        );
+        let output = block_on(reader.materialize_columns(&[1, 2], 8, usize::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.block.length(), 2);
+        assert!(output.block.columns[0].is_null(0));
+        assert!(output.block.columns[1].is_null(0));
+    }
+
+    #[test]
+    fn rough_check_is_post_mvcc_and_can_only_clear_visible_rows() {
+        let table_id = 42;
+        let file = build_payload_columnar_file(
+            10,
+            table_id,
+            &[
+                (1, 110, false, 1110, Some(b"invisible")),
+                (1, 90, false, 190, Some(b"visible")),
+                (2, 80, false, 280, Some(b"visible")),
+            ],
+            2,
+            0,
+        );
+        let catalog = catalog(table_id, vec![(0, file)]);
+        let schema = new_schema(table_id, false);
+        let reject_all = FilterOperator::new(FilterType::Or, vec![]);
+        let reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog.clone(),
+                ScanRange::int(1, Some(3)),
+                100,
+                u64::MAX,
+                schema.clone(),
+                vec![1, 2],
+                None,
+                Some(&reject_all),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(reader.mvcc_rowset().selected_count(), 2);
+        assert_eq!(reader.final_rowset().selected_count(), 0);
+        assert_eq!(reader.stats().rough_check.input_packs, 2);
+        assert_eq!(reader.stats().rough_check.rejected_packs, 2);
+        assert_eq!(reader.stats().rough_check.rejected_rows, 2);
+
+        let accept_all = FilterOperator::new(FilterType::And, vec![]);
+        let reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog,
+                ScanRange::int(1, Some(3)),
+                100,
+                u64::MAX,
+                schema,
+                vec![1, 2],
+                None,
+                Some(&accept_all),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(reader.final_rowset().selected_count(), 2);
+        assert_eq!(reader.stats().rough_check.accepted_packs, 2);
+    }
+
+    #[test]
+    fn rough_check_rejects_only_definitely_non_matching_packs() {
+        let table_id = 42;
+        let file = build_payload_columnar_file(
+            10,
+            table_id,
+            &[
+                (1, 100, false, 10, Some(b"a")),
+                (2, 100, false, 20, Some(b"b")),
+                (3, 100, false, 100, Some(b"c")),
+                (4, 100, false, 110, Some(b"d")),
+            ],
+            2,
+            2,
+        );
+        let catalog = catalog(table_id, vec![(0, file)]);
+        let schema = new_schema(table_id, false);
+        let partial = FilterOperator::new_compare(
+            FilterType::Greater,
+            CompareOperator::new(1, vec![50_i64.to_le_bytes().to_vec()]),
+        );
+        let mut reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog,
+                ScanRange::int(1, Some(5)),
+                100,
+                u64::MAX,
+                schema,
+                vec![1, 2],
+                None,
+                Some(&partial),
+            ))
+            .unwrap(),
+        );
+        assert_eq!(reader.mvcc_rowset().selected_count(), 4);
+        assert_eq!(reader.final_rowset().selected_count(), 2);
+        assert_eq!(reader.stats().rough_check.input_packs, 2);
+        assert_eq!(reader.stats().rough_check.rejected_packs, 1);
+        assert_eq!(reader.stats().rough_check.accepted_packs, 1);
+        let output = block_on(reader.materialize_columns(&[1, 2], 8, usize::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.block.length(), 2);
+        assert_eq!(
+            output.block.columns[0].get_not_null_value(0),
+            100_i64.to_le_bytes().as_slice()
+        );
+        assert_eq!(
+            output.block.columns[0].get_not_null_value(1),
+            110_i64.to_le_bytes().as_slice()
+        );
+    }
+
+    #[test]
+    fn deferred_reader_cancellation_is_fatal_between_runs() {
+        let table_id = 42;
+        let file = build_columnar_file(
+            10,
+            table_id,
+            &[
+                (1, 100, false),
+                (2, 100, false),
+                (3, 100, false),
+                (4, 100, false),
+            ],
+            2,
+            0,
+        );
+        let catalog = catalog(table_id, vec![(0, file)]);
+        let schema = handle_version_schema(table_id);
+        let projected = vec![HANDLE_COL_ID as i64];
+        let mut reader = available(
+            block_on(ColumnarLateMaterializationReader::prepare_projection_only(
+                catalog,
+                ScanRange::int(1, Some(5)),
+                100,
+                u64::MAX,
+                schema,
+                projected.clone(),
+                None,
+                None,
+            ))
+            .unwrap(),
+        );
+        let first = block_on(reader.materialize_columns(&projected, 2, usize::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.block.length(), 2);
+        let result = block_on(reader.materialize_columns_with_cancellation(
+            &projected,
+            2,
+            usize::MAX,
+            || true,
+        ));
+        let error = match result {
+            Ok(_) => panic!("cancellation must fail the deferred reader"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("cancelled"));
+        assert_eq!(reader.state(), ReaderState::Failed);
     }
 }

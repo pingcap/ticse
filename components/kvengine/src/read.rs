@@ -62,7 +62,10 @@ use crate::{
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle,
             filter::TableScanCtx,
-            late_materialization::{SnapshotIdentity, SourceCatalog, SourceDescriptor},
+            late_materialization::{
+                ColumnarProjectionPath, SnapshotIdentity, SourceCatalog, SourceDescriptor,
+                choose_projection_path,
+            },
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -2080,7 +2083,15 @@ impl SnapAccessCore {
                 .find(|columnar_level| columnar_level.level == 2)
                 .map(|columnar_level| columnar_level.files.as_slice())
                 .unwrap_or(&[]);
-            if l2_files_allow_pack_clean_read(l2_files, &schema_to_read, read_ts) {
+            // Stage 2 keeps visibility-first disabled in production. Calling
+            // the shared policy here makes the current pack-clean precedence
+            // explicit without changing the eager fallback.
+            let path = choose_projection_path(
+                l2_files_allow_pack_clean_read(l2_files, &schema_to_read, read_ts),
+                false,
+                false,
+            );
+            if path.selected_path == ColumnarProjectionPath::PackClean {
                 return Ok(Some(Box::new(ColumnarPackCleanReader::new(
                     l2_files,
                     schema_to_read,

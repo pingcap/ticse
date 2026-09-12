@@ -436,7 +436,7 @@ pub struct CompareOperator {
 }
 
 impl CompareOperator {
-    fn new(col_id: i64, values: Vec<Vec<u8>>) -> Self {
+    pub(crate) fn new(col_id: i64, values: Vec<Vec<u8>>) -> Self {
         CompareOperator { col_id, values }
     }
 }
