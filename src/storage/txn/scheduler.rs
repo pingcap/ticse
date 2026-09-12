@@ -41,7 +41,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::{atomic::AtomicCell, utils::CachePadded};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
-use kvengine::ToEncryptionState;
+use kvengine::{ToEncryptionState, metrics::fmt_u32_metric_label};
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -132,6 +132,28 @@ const PER_KEYSPACE_PENDING_WRITE_RATIO_DENOMINATOR: usize = 10;
 // The default limit is set to be very large. Then, requests without
 // `max_exectuion_duration` will not be aborted unexpectedly.
 pub const DEFAULT_EXECUTION_DURATION_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn record_scheduler_write_bytes_by_keyspace(keyspace_id: u32, write_size: usize) {
+    if write_size == 0 {
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let keyspace = fmt_u32_metric_label(keyspace_id, &mut buf);
+    SCHED_WRITE_BYTES_BY_KEYSPACE
+        .with_label_values(&[keyspace])
+        .inc_by(write_size as u64);
+}
+
+fn observe_scheduler_throttle_by_keyspace(keyspace_id: u32, limiter: &'static str, seconds: f64) {
+    if limiter.is_empty() {
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let keyspace = fmt_u32_metric_label(keyspace_id, &mut buf);
+    SCHED_THROTTLE_TIME_BY_KEYSPACE
+        .with_label_values(&[keyspace, limiter])
+        .observe(seconds);
+}
 
 fn per_keyspace_pending_write_threshold(global_threshold: usize) -> usize {
     if global_threshold == 0 {
@@ -1832,6 +1854,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         fail_point!("txn_before_process_write");
         let snap = snapshot.get_kvengine_snap();
         let region_id = snap.as_ref().map(|snap| snap.get_id()).unwrap_or_default();
+        let snap_keyspace_id = snap.as_ref().map(|snap| snap.get_keyspace_id());
         tikv_util::set_current_region(region_id);
         let quota_limiter = self.inner.quota_limiter.clone();
         let mut quota_sample = quota_limiter
@@ -2051,9 +2074,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             _ => (),
         }
 
+        let keyspace_id = snap_keyspace_id.unwrap_or_else(|| ctx.get_keyspace_id());
         let flow_control = FlowControlHelper::new(
             region_id,
             write_size,
+            keyspace_id,
             self.inner.flow_controller.clone(),
             region_limiter,
         );
@@ -2061,6 +2086,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             if flow_control.is_unlimited() {
                 // no need to delay if unthrottled, just call consume to record write flow
                 let _ = flow_control.consume();
+                record_scheduler_write_bytes_by_keyspace(keyspace_id, write_size);
             } else {
                 let start = Instant::now_coarse();
 
@@ -2068,13 +2094,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let consume_delay = flow_control.consume();
 
                 let deadline_delay = deadline.inner().saturating_duration_since(start);
-                let deadline_exceeded = consume_delay >= deadline_delay;
+                let deadline_exceeded = consume_delay.duration >= deadline_delay;
                 if deadline_exceeded {
                     flow_control.unconsume();
                 }
 
                 // Always sleep even if it must exceed deadline.
-                let delay = consume_delay.min(deadline_delay);
+                let delay = consume_delay.duration.min(deadline_delay);
                 let after_delay = if delay > Duration::ZERO {
                     GLOBAL_TIMER_HANDLE
                         .delay(std::time::Instant::now() + delay)
@@ -2082,9 +2108,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         .await
                         .unwrap();
                     let after_delay = Instant::now_coarse();
-                    SCHED_THROTTLE_TIME.observe(duration_to_sec(
-                        after_delay.saturating_duration_since(start),
-                    ));
+                    let slept = duration_to_sec(after_delay.saturating_duration_since(start));
+                    SCHED_THROTTLE_TIME.observe(slept);
+                    observe_scheduler_throttle_by_keyspace(
+                        keyspace_id,
+                        consume_delay.limiter,
+                        slept,
+                    );
                     after_delay
                 } else {
                     start
@@ -2097,6 +2127,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                     return;
                 }
+                record_scheduler_write_bytes_by_keyspace(keyspace_id, write_size);
             }
         }
 

@@ -612,9 +612,22 @@ lazy_static! {
     pub static ref SCHED_THROTTLE_TIME: Histogram =
         register_histogram!(
             "tikv_scheduler_throttle_duration_seconds",
-            "Bucketed histogram of peer commits logs duration.",
+            "Bucketed histogram of scheduler write throttle duration.",
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
+    pub static ref SCHED_THROTTLE_TIME_BY_KEYSPACE: HistogramVec = register_histogram_vec!(
+        "tikv_scheduler_throttle_duration_by_keyspace_seconds",
+        "Scheduler write throttle sleep labeled by keyspace and the limiter that produced the max delay.",
+        &["keyspace_id", "limiter"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    )
+    .unwrap();
+    pub static ref SCHED_WRITE_BYTES_BY_KEYSPACE: IntCounterVec = register_int_counter_vec!(
+        "tikv_scheduler_write_bytes_by_keyspace",
+        "Write bytes charged to scheduler flow control by keyspace, including unlimited writes that proceeded.",
+        &["keyspace_id"]
+    )
+    .unwrap();
     pub static ref SCHED_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_command_duration_seconds",
         "Bucketed histogram of command execution",

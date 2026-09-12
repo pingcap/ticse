@@ -1426,6 +1426,12 @@ Why:
 - Submitted memtable size and estimated live memory usage are separate stats;
   store/region memory limiters and the memtable-memory gauge use live usage.
 - Throttling uses soft and hard limits with a dynamic speed limit.
+- Scheduler `consume` sleeps the write before Raft. The delay is
+  `max(store-memtable, region-memtable, region-l0table)`.
+- Isolation is per RegionLimiter object, not the `region_id` argument.
+  Cross-keyspace interference on a shared store is therefore not charged to
+  the victim keyspace's region limiter; attribute it with keyspace-labeled
+  throttle metrics instead of unlabeled store counters.
 
 Why:
 
@@ -1496,6 +1502,16 @@ Why:
 - Periodic store-usage collection should use the lightweight cached stats path
   (`collect_store_usage_stats`), which reuses summaries refreshed by
   `Shard::refresh_states()` and only reads live memtable state on demand.
+- `kv_engine_limiter_throttle_counter{limiter}` remains store-wide. Do not add
+  labels to it.
+- `kv_engine_limiter_throttle_by_keyspace_counter{limiter,keyspace_id}`
+  increments when a write from that keyspace is delayed by that limiter.
+- `tikv_scheduler_throttle_duration_seconds` remains unlabeled.
+- `tikv_scheduler_throttle_duration_by_keyspace_seconds{keyspace_id,limiter}`
+  observes the actual scheduler sleep, labeled with the limiter that produced
+  the max delay.
+- `tikv_scheduler_write_bytes_by_keyspace{keyspace_id}` counts write bytes that
+  passed scheduler flow control, including unlimited writes.
 
 ### 26.2 Debug Features
 

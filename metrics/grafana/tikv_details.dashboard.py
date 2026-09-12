@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|tikv_scheduler_write_bytes_by_keyspace|tikv_scheduler_throttle_duration_by_keyspace_seconds_count|kv_engine_limiter_throttle_by_keyspace_counter", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -3536,6 +3536,59 @@ def FlowControl() -> RowPanel:
                 title="Throttle duration",
                 metric="tikv_scheduler_throttle_duration_seconds_bucket",
                 yaxis=yaxis(format=UNITS.SECONDS),
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Throttling counter by keyspace",
+                description="Throttle events attributed to the write's keyspace. The unlabeled limiter counter is unchanged.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_limiter_throttle_by_keyspace_counter",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["limiter", "keyspace_id"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Scheduler write bytes by keyspace",
+                description="Write bytes charged to scheduler flow control, including unlimited writes that proceeded.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_write_bytes_by_keyspace",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["keyspace_id"],
+                        ),
+                        legend_format="KS{{keyspace_id}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="Throttle duration by keyspace",
+                description="Scheduler write throttle sleep, labeled by the keyspace that was delayed and the limiter that produced max(store, region) delay.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="tikv_scheduler_throttle_duration_by_keyspace_seconds",
+                label_selectors=['keyspace_id=~"$keyspace_id"'],
+                by_labels=["keyspace_id", "limiter"],
+            ),
+            heatmap_panel(
+                title="Throttle duration by keyspace",
+                metric="tikv_scheduler_throttle_duration_by_keyspace_seconds_bucket",
+                yaxis=yaxis(format=UNITS.SECONDS),
+                label_selectors=['keyspace_id=~"$keyspace_id"'],
             ),
         ]
     )
