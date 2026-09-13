@@ -1096,6 +1096,7 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
+    wal_pressure: kvengine::write_pressure::WorkTracker,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
     trans: Box<dyn Transport>,
@@ -1110,7 +1111,7 @@ pub(crate) struct IoWorker {
 
 impl IoWorker {
     pub(crate) fn new(
-        engine: rfengine::RfEngine,
+        engines: Engines,
         router: RaftRouter,
         trans: Box<dyn Transport>,
         max_batch_size: usize,
@@ -1126,7 +1127,8 @@ impl IoWorker {
         };
         (
             Self {
-                engine,
+                engine: engines.raft,
+                wal_pressure: engines.kv.write_pressure.wal.clone(),
                 receiver,
                 router,
                 trans,
@@ -1273,6 +1275,7 @@ impl IoWorker {
         let handle_time = end_time.saturating_duration_since(timer);
         if self.min_write_duration > handle_time {
             let duration = self.min_write_duration - handle_time;
+            self.wal_pressure.record_batching_pause(duration);
             std::thread::sleep(duration);
             STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }

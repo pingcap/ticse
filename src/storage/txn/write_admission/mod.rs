@@ -379,7 +379,7 @@ impl Sampler {
             // Do not classify a long unsampled interval as fresh utilization.
             Health::Unknown
         } else {
-            controller::wal_health(wal.peak, wal.busy_ratio())
+            controller::wal_health(wal.pressure_peak, wal.busy_ratio())
         };
         observation.pressure.apply.health = health(apply.peak, Duration::from_millis(100));
         if let Some(lsm) = source.lsm() {
@@ -556,6 +556,85 @@ mod tests {
         let second = sampler.sample_at(Some(&source), now + controller::SAMPLE_INTERVAL);
         assert_eq!(second.pressure.wal.health, Health::Pressured);
         assert_eq!(second.wal.unwrap().busy_ratio(), Some(1.0));
+    }
+
+    #[test]
+    fn test_sampler_excludes_wal_batching_but_not_oversleep_or_apply() {
+        let source = kvengine::write_pressure::WritePressure::default();
+        source.attach_raftstore();
+        let mut sampler = Sampler::new();
+        // Advance the observers' monotonic clocks so producer timestamps are
+        // clamped to this deterministic baseline, without real thread sleeps.
+        let base = Instant::now() + Duration::from_secs(3600);
+        sampler.sample_at(Some(&source), base);
+        source.wal.record_batching_pause(Duration::from_millis(50));
+        let _wal = source.wal.start();
+        let _apply = source.apply.start();
+        let first = sampler.sample_at(Some(&source), base + Duration::from_millis(25));
+        let wal = first.wal.unwrap();
+        assert_eq!(wal.peak, Duration::from_millis(25));
+        assert_eq!(wal.pressure_peak, Duration::ZERO);
+        assert_eq!(wal.busy_ratio(), Some(1.0));
+        assert_eq!(first.pressure.wal.health, Health::Healthy);
+        assert_eq!(first.apply.unwrap().peak, Duration::from_millis(25));
+
+        let second = sampler.sample_at(Some(&source), base + Duration::from_millis(150));
+        assert_eq!(second.wal.unwrap().peak, Duration::from_millis(150));
+        assert_eq!(
+            second.wal.unwrap().pressure_peak,
+            Duration::from_millis(100)
+        );
+        assert_eq!(second.pressure.wal.health, Health::Pressured);
+        assert_eq!(second.apply.unwrap().peak, Duration::from_millis(150));
+        assert_eq!(second.pressure.apply.health, Health::Pressured);
+    }
+
+    #[test]
+    fn test_batching_at_full_busy_does_not_cut_but_persist_stall_still_does() {
+        let source = kvengine::write_pressure::WritePressure::default();
+        source.attach_raftstore();
+        let mut sampler = Sampler::new();
+        let base = Instant::now() + Duration::from_secs(3600);
+        sampler.sample_at(Some(&source), base);
+        let mut c = Controller::<()>::new(limits(), base);
+        c.set_mode(Mode::Auto, base);
+        c.state = controller::State::Regulated;
+        c.rate = Some(100_000.0);
+        // One queued batch per 50 ms batching cycle: raw lifetime and busy
+        // alone reproduce the false pressure of the cluster regression.
+        for i in 1..=120 {
+            source.wal.record_batching_pause(Duration::from_millis(50));
+            let ticket = source.wal.start();
+            let at = base + Duration::from_millis(50 * i);
+            let mut observation = sampler.sample_at(Some(&source), at);
+            let wal = observation.wal.unwrap();
+            assert_eq!(wal.peak, Duration::from_millis(50));
+            assert_eq!(wal.pressure_peak, Duration::ZERO);
+            assert_eq!(wal.busy_ratio(), Some(1.0));
+            assert_eq!(observation.pressure.wal.health, Health::Healthy);
+            // Isolate the WAL pipeline with fresh, healthy other domains.
+            observation.pressure.lsm = observation.pressure.apply;
+            c.update_pressure(observation.pressure, at);
+            assert!(c.rate.is_none_or(|rate| rate >= 100_000.0));
+            drop(ticket);
+        }
+
+        let start = base + Duration::from_secs(6);
+        let mut c = Controller::<()>::new(limits(), start);
+        c.set_mode(Mode::Auto, start);
+        c.state = controller::State::Regulated;
+        c.rate = Some(100_000.0);
+        source.wal.record_batching_pause(Duration::from_millis(50));
+        let _stalled = source.wal.start();
+        for i in 1..=60 {
+            let at = start + controller::SAMPLE_INTERVAL * i;
+            let mut observation = sampler.sample_at(Some(&source), at);
+            assert_eq!(observation.pressure.wal.health, Health::Pressured);
+            observation.pressure.lsm = observation.pressure.apply;
+            c.update_pressure(observation.pressure, at);
+        }
+        assert!(c.rate.unwrap() < 10_000.0);
+        assert_eq!(c.reason, "wal");
     }
 
     #[test]

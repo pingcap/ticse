@@ -485,6 +485,11 @@ Why persistence is split.
 
 Adaptive foreground admission observes, but never gates, committed engine work.
 `IoTask` owns a `write_pressure.wal` ticket from enqueue until persistence.
+Immediately before its existing intentional batching sleep, the single IO worker
+records the planned sleep interval in the same tracker. WAL pressure age excludes
+overlap with at most that one interval; older-cycle backlog and oversleep still
+count. Record actual sleeps, not configuration changes, and do not change the
+persist/notification/sleep ordering. Raw ticket lifetimes remain unchanged.
 `MsgApply` owns an apply ticket from the producer until the entire committed batch
 finishes; replication batches are observed too. Splitting clones the ticket,
 and pausing retains/transfers it. Dropping the first completed prefix must not

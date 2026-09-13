@@ -83,7 +83,7 @@ reclaimed by their admission deadline or shutdown.
 
 | Domain | Source and initial guardrail |
 | --- | --- |
-| WAL | Batch lifetime from IO-worker enqueue through persistence. Peak >= 20 ms AND outstanding work during >= 80% of the sampling window means pressure; see the hold/recovery band below. |
+| WAL | Batch lifetime from IO-worker enqueue through persistence, less overlap with the most recent intentional batching pause. This pressure peak >= 20 ms AND outstanding work during >= 80% of the sampling window means pressure; see below. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
 | LSM | Existing 10 s usage collection: maximum of Store memtable usage, per-region memtable usage and L0 bytes relative to their configured soft limits. Ratio >= 1 is pressure. |
 
@@ -97,13 +97,27 @@ These initial latency/feedback constants also need workload validation.
 WAL busy time is the **union** of intervals with at least one unfinished batch,
 not the sum of batch ages, EBS utilization, or CPU utilization. A sampler does
 not infer it from the instantaneous pending count: completed bursts still count
-toward the interval and retain their raw latency peak. This separates recurrent
-latency floors (including intentional batching waits) from persistently busy
-WAL work. It does not identify the cause of a latency floor.
+toward the interval and retain their raw latency peak. Busy time alone cannot
+distinguish intentional batching from a service bottleneck: queued batches can
+keep it at 100% even when the disk is mostly idle.
 
-With WAL peak >= 20 ms, busy time <= 50% allows recovery; (50%, 80%) is `Hold`,
-which permits neither further WAL reductions nor healthy recovery. A peak below
-20 ms is Healthy regardless of activity. All domains must still allow recovery
+Immediately before an actual IO-worker batching sleep, the worker records its
+planned start and deadline. For each live/completed batch, pressure age subtracts
+only the overlap with the **most recent one** of these intervals. It does not
+subtract the configured minimum unconditionally or accumulate all historical
+sleeps. Thus a batch waiting through one 50 ms batching pause and 1 ms of actual
+service has raw age 51 ms but pressure age 1 ms. A batch spanning two such pauses
+still has at least 50 ms of pressure age. Oversleep past the announced deadline
+and persistence/queueing outside that interval continue to count, even without
+completions. A new pause cannot erase a previously completed pressure peak.
+Online configuration changes affect the next actual sleep, not previous samples.
+Raw lifetime and busy time remain unchanged, and Apply receives no pause credit.
+This is bounded batching-delay compensation, not physical IO utilization or a
+promise that every remaining latency source is controllable by admission.
+
+With WAL pressure peak >= 20 ms, busy time <= 50% allows recovery; (50%, 80%) is
+`Hold`, which permits neither further WAL reductions nor healthy recovery. A
+pressure peak below 20 ms is Healthy regardless of activity. All domains must still allow recovery
 for two seconds; token-bound recovery remains gradual and grants no token credit.
 LSM and Apply can independently cut the budget while WAL is in Hold. Zero-length
 or over-500-ms WAL sampling windows are Unknown, not fabricated healthy samples.
@@ -123,8 +137,9 @@ Metrics use the `tikv_storage_write_admission_` prefix: mode/state/reason, effec
 pressure per domain, R/tokens, pending/in-flight usage, active keyspaces, admitted
 and DryRun-observed cost, decisions, and pre-latch wait latency. Pressure gauges
 encode Unknown=-1, Healthy=0, Hold=0.5, Pressured=1. Optional detailed diagnostics
-(default off) expose raw peaks, WAL busy ratio, source epochs, budget transitions,
-and independent B/K/N with bounded keyspace labels for calibration only.
+(default off) expose raw peaks, WAL busy ratio and `pressure_peak_seconds`, source
+epochs, budget transitions, and independent B/K/N with bounded keyspace labels for
+calibration only.
 
 ## Validation and evolution
 
@@ -132,8 +147,10 @@ Deterministic controller tests cover cost fairness, idle rejoin, queue/in-flight
 bounds, deadlines, large-request debt and head reservation, stale/independent
 pressure epochs, reduction without a rate floor, recovery, and mode/refund
 accounting. Scheduler tests check pre-latch waiting and DryRun behavior; producer
-tests check split-batch lifetime. These tests do not establish production latency
-or the accuracy of α/β.
+tests check split-batch lifetime, bounded batching-pause overlap, changing sleep
+durations, retained completed peaks and stalls without completions. Sampler and
+controller regressions distinguish 100%-busy batching from genuine stalls.
+These tests do not establish production latency or the accuracy of α/β.
 
 Before enabling Auto broadly, compare Off/DryRun/Auto with small KV, large values,
 TxnFile and mixed batches, several backlogged tenants, idle/rejoining tenants,

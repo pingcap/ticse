@@ -395,7 +395,7 @@ impl RaftBatchSystem {
         self.apply_pool = Some(apply_pool);
 
         let (mut io_worker, io_sender) = IoWorker::new(
-            ctx.engines.raft.clone(),
+            ctx.engines.clone(),
             self.router.clone(),
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,

@@ -1088,6 +1088,11 @@ Experimental foreground write-admission calibration:
   and original generation/time; diagnostics must never sample the fast tracker
   a second time or refresh old LSM evidence. Unavailable raw values are NaN,
   not healthy zeros; the effective pressure state accounts for staleness.
+- WAL `source{domain="wal",kind="pressure_peak_seconds"}` and the corresponding
+  log field separately expose age after subtracting overlap with the most recent
+  actual IO batching pause. Raw `value`/histograms and busy ratio keep their
+  original semantics. Only one bounded pause is excluded, so multi-cycle backlog
+  and time beyond its deadline remain pressure; Apply gets no such exclusion.
 - Source histograms count each new epoch once. Sample-interval histograms and
   pressure/budget transition logs complement slow monitoring scrapes for
   calibration. The recent cost rate is the actual controller entry baseline,

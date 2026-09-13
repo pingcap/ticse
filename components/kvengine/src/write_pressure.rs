@@ -23,6 +23,8 @@ struct WorkState {
     next_id: u64,
     pending: BTreeMap<u64, Instant>,
     completed_peak: Duration,
+    completed_pressure_peak: Duration,
+    last_batching_pause: Option<(Instant, Instant)>,
     sample_start: Instant,
     last_update: Instant,
     busy: Duration,
@@ -35,6 +37,8 @@ impl Default for WorkState {
             next_id: 0,
             pending: BTreeMap::new(),
             completed_peak: Duration::ZERO,
+            completed_pressure_peak: Duration::ZERO,
+            last_batching_pause: None,
             sample_start: now,
             last_update: now,
             busy: Duration::ZERO,
@@ -49,6 +53,9 @@ impl Default for WorkState {
 pub struct WorkSample {
     pub pending: usize,
     pub peak: Duration,
+    /// Peak age after excluding overlap with at most the most recent batching
+    /// pause. Earlier pauses and time beyond its deadline still count as debt.
+    pub pressure_peak: Duration,
     pub elapsed: Duration,
     pub busy: Duration,
 }
@@ -88,18 +95,39 @@ impl WorkState {
         let now = self.account_until(now);
         if let Some(start) = self.pending.remove(&id) {
             self.completed_peak = self.completed_peak.max(now.duration_since(start));
+            self.completed_pressure_peak = self
+                .completed_pressure_peak
+                .max(self.pressure_age(start, now));
         }
+    }
+
+    fn record_batching_pause(&mut self, now: Instant, duration: Duration) {
+        if !duration.is_zero() {
+            let now = self.account_until(now);
+            self.last_batching_pause = Some((now, now + duration));
+        }
+    }
+
+    fn pressure_age(&self, start: Instant, now: Instant) -> Duration {
+        let overlap = self
+            .last_batching_pause
+            .map_or(Duration::ZERO, |(from, to)| {
+                now.min(to).saturating_duration_since(start.max(from))
+            });
+        now.duration_since(start).saturating_sub(overlap)
     }
 
     fn sample(&mut self, now: Instant) -> WorkSample {
         let now = self.account_until(now);
-        let oldest = self
-            .pending
-            .first_key_value()
-            .map_or(Duration::ZERO, |(_, start)| now.duration_since(*start));
+        // Subtracting overlap with one fixed interval preserves age order, so
+        // the oldest ticket also has the largest pressure age. No queue scan.
+        let oldest = self.pending.first_key_value().map(|(_, start)| *start);
+        let pressure_peak = oldest.map_or(Duration::ZERO, |start| self.pressure_age(start, now));
         let sample = WorkSample {
             pending: self.pending.len(),
-            peak: std::mem::take(&mut self.completed_peak).max(oldest),
+            peak: std::mem::take(&mut self.completed_peak)
+                .max(oldest.map_or(Duration::ZERO, |start| now.duration_since(start))),
+            pressure_peak: std::mem::take(&mut self.completed_pressure_peak).max(pressure_peak),
             elapsed: now.duration_since(self.sample_start),
             busy: std::mem::take(&mut self.busy),
         };
@@ -137,6 +165,16 @@ impl WorkTracker {
     /// work remains visible without completions. Use one sampler per tracker.
     pub fn sample(&self, now: Instant) -> WorkSample {
         self.0.lock().unwrap().sample(now)
+    }
+
+    /// Announces the single consumer's intentional batching sleep, immediately
+    /// before sleeping. Only this bounded interval is excluded from pressure
+    /// age; oversleep and backlog spanning earlier sleeps remain observable.
+    /// Call only for actual, nonoverlapping sleeps, never from the sampler or
+    /// merely on a configuration change. Raw ages and busy time are unchanged.
+    pub fn record_batching_pause(&self, duration: Duration) {
+        let mut state = self.0.lock().unwrap();
+        state.record_batching_pause(Instant::now(), duration);
     }
 }
 
@@ -211,10 +249,12 @@ mod tests {
         let sample = state.sample(at + Duration::from_millis(100));
         assert_eq!(sample.pending, 0);
         assert_eq!(sample.peak, Duration::from_millis(40));
+        assert_eq!(sample.pressure_peak, sample.peak);
         assert_eq!(sample.busy, Duration::from_millis(50));
         assert_eq!(sample.busy_ratio(), Some(0.5));
         let idle = state.sample(at + Duration::from_millis(200));
         assert_eq!(idle.peak, Duration::ZERO);
+        assert_eq!(idle.pressure_peak, Duration::ZERO);
         assert_eq!(idle.busy_ratio(), Some(0.0));
     }
 
@@ -228,6 +268,7 @@ mod tests {
             let sample = state.sample(at + elapsed);
             assert_eq!(sample.pending, 1);
             assert_eq!(sample.peak, elapsed);
+            assert_eq!(sample.pressure_peak, elapsed);
             assert_eq!(sample.busy_ratio(), Some(1.0));
         }
         state.finish(id, at + Duration::from_millis(1050));
@@ -266,6 +307,130 @@ mod tests {
             state.sample(at + Duration::from_millis(100)).busy_ratio(),
             Some(0.0)
         );
+    }
+
+    #[test]
+    fn test_batching_pause_excludes_only_overlap_and_preserves_raw_work() {
+        let mut state = WorkState::default();
+        let base = state.sample_start;
+        let at = |ms| base + Duration::from_millis(ms);
+        let id = state.start(at(0));
+        state.record_batching_pause(at(5), Duration::from_millis(50));
+        for raw in [40, 55] {
+            let sample = state.sample(at(raw));
+            assert_eq!(sample.pending, 1);
+            assert_eq!(sample.peak, Duration::from_millis(raw));
+            assert_eq!(sample.pressure_peak, Duration::from_millis(5));
+            assert_eq!(sample.busy_ratio(), Some(1.0));
+        }
+        state.finish(id, at(65));
+        let completed = state.sample(at(100));
+        assert_eq!(completed.pending, 0);
+        assert_eq!(completed.peak, Duration::from_millis(65));
+        assert_eq!(completed.pressure_peak, Duration::from_millis(15));
+        assert_eq!(completed.busy, Duration::from_millis(10));
+        assert_eq!(state.sample(at(200)).pressure_peak, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_batching_pause_does_not_discount_work_outside_its_interval() {
+        let mut state = WorkState::default();
+        let base = state.sample_start;
+        let at = |ms| base + Duration::from_millis(ms);
+        state.record_batching_pause(at(0), Duration::from_millis(50));
+        let during = state.start(at(20));
+        state.finish(during, at(60));
+        let after = state.start(at(60));
+        state.finish(after, at(90));
+        let sample = state.sample(at(100));
+        // Raw and pressure maxima may come from different completed batches.
+        assert_eq!(sample.peak, Duration::from_millis(40));
+        assert_eq!(sample.pressure_peak, Duration::from_millis(30));
+        assert_eq!(sample.busy, Duration::from_millis(70));
+    }
+
+    #[test]
+    fn test_expired_batching_pause_cannot_hide_stall_without_completions() {
+        let mut state = WorkState::default();
+        let base = state.sample_start;
+        state.start(base);
+        state.record_batching_pause(base, Duration::from_millis(50));
+        for i in 1..=10 {
+            let elapsed = Duration::from_millis(100 * i);
+            let sample = state.sample(base + elapsed);
+            assert_eq!(sample.pending, 1);
+            assert_eq!(sample.peak, elapsed);
+            assert_eq!(sample.pressure_peak, elapsed - Duration::from_millis(50));
+            assert_eq!(sample.busy_ratio(), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn test_backlog_spanning_batch_cycles_receives_only_one_pause_credit() {
+        let mut state = WorkState::default();
+        let base = state.sample_start;
+        state.start(base);
+        let pause = Duration::from_millis(50);
+        for i in 0..10 {
+            state.record_batching_pause(base + pause * i, pause);
+            let sample = state.sample(base + pause * (i + 1));
+            assert_eq!(sample.peak, pause * (i + 1));
+            assert_eq!(sample.pressure_peak, pause * i);
+            assert_eq!(sample.busy_ratio(), Some(1.0));
+        }
+    }
+
+    #[test]
+    fn test_later_batching_pause_cannot_erase_completed_pressure() {
+        let mut state = WorkState::default();
+        let base = state.sample_start;
+        let at = |ms| base + Duration::from_millis(ms);
+        let slow = state.start(at(0));
+        state.finish(slow, at(40));
+        state.record_batching_pause(at(50), Duration::from_millis(50));
+        let queued = state.start(at(50));
+        let sample = state.sample(at(100));
+        assert_eq!(sample.peak, Duration::from_millis(50));
+        assert_eq!(sample.pressure_peak, Duration::from_millis(40));
+        state.finish(queued, at(100));
+        let sample = state.sample(at(150));
+        assert_eq!(sample.peak, Duration::from_millis(50));
+        assert_eq!(sample.pressure_peak, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_changed_batching_duration_does_not_reprice_completed_work() {
+        for (first, second) in [(50, 1), (1, 50)] {
+            let mut state = WorkState::default();
+            let base = state.sample_start;
+            let at = |ms| base + Duration::from_millis(ms);
+            state.record_batching_pause(at(0), Duration::from_millis(first));
+            let a = state.start(at(0));
+            state.finish(a, at(first + 1));
+            state.record_batching_pause(at(first + 1), Duration::from_millis(second));
+            let b = state.start(at(first + 1));
+            state.finish(b, at(first + second + 2));
+            let sample = state.sample(at(first + second + 2));
+            assert_eq!(sample.peak, Duration::from_millis(first.max(second) + 1));
+            assert_eq!(sample.pressure_peak, Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn test_pause_keeps_monotonic_sampling_and_zero_duration_is_noop() {
+        let mut state = WorkState::default();
+        let base = state.sample_start;
+        let at = |ms| base + Duration::from_millis(ms);
+        state.start(at(0));
+        state.record_batching_pause(at(10), Duration::from_millis(50));
+        let delayed = state.sample(at(5));
+        assert_eq!(delayed.elapsed, Duration::from_millis(10));
+        assert_eq!(delayed.pressure_peak, Duration::from_millis(10));
+        assert_eq!(delayed.busy_ratio(), Some(1.0));
+        state.record_batching_pause(at(60), Duration::ZERO);
+        let sample = state.sample(at(65));
+        assert_eq!(sample.pressure_peak, Duration::from_millis(15));
+        assert_eq!(sample.busy, Duration::from_millis(55));
     }
 
     #[test]

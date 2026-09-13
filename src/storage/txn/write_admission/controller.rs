@@ -60,16 +60,17 @@ pub enum Health {
     Unknown,
 }
 
-/// WAL lifetime includes service and intentional batching waits. A peak alone
-/// cannot establish that further admission cuts will help. Require sustained
-/// outstanding work; use a lower recovery threshold to avoid rapid toggling.
-/// These are experimental occupancy guardrails, not measured disk utilization.
-pub fn wal_health(peak: Duration, busy_ratio: Option<f64>) -> Health {
+/// Classifies WAL age after excluding at most one intentional batching pause.
+/// A peak alone cannot establish that further admission cuts will help. Require
+/// sustained outstanding work; use a lower recovery threshold to avoid
+/// toggling. These are experimental occupancy guardrails, not measured disk
+/// utilization.
+pub fn wal_health(pressure_peak: Duration, busy_ratio: Option<f64>) -> Health {
     let Some(busy) = busy_ratio.filter(|ratio| ratio.is_finite() && (0.0..=1.0).contains(ratio))
     else {
         return Health::Unknown;
     };
-    if peak < Duration::from_millis(20) || busy <= 0.5 {
+    if pressure_peak < Duration::from_millis(20) || busy <= 0.5 {
         Health::Healthy
     } else if busy >= 0.8 {
         Health::Pressured

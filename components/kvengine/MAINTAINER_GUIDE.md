@@ -1485,8 +1485,16 @@ Why:
   samples, not a sum across concurrent batches. Completion retains the raw
   peak even if pending count becomes zero. One sampler consumes these windows;
   timestamps are serialized under the tracker lock to prevent double-counting.
-  The WAL admission policy combines this activity with latency; it is not an
-  estimate of physical disk utilization. Apply lifetime semantics are unchanged.
+  The WAL admission policy combines this activity with pressure age; it is not
+  an estimate of physical disk utilization. Apply lifetime semantics are unchanged.
+- The single WAL IO worker records the bounded interval of its actual batching
+  sleep. `pressure_peak` excludes only overlap with the most recent interval,
+  never all historical sleeps or a static configuration allowance. Work spanning
+  multiple cycles and oversleep beyond the deadline therefore remain visible.
+  Completed pressure peaks are retained separately from raw peaks; a later sleep
+  must not erase them. Subtracting one fixed interval preserves age order, so
+  sampling still uses only the oldest live ticket, not a scan of pending work.
+  Raw peak/busy accounting is unchanged. Apply does not record batching pauses.
 - The existing `collect_store_usage_stats` pass publishes a separate LSM epoch:
   max Store/region memtable and region L0 occupancy relative to soft limits.
   A missing usable limit means Unknown, not Healthy. Reading a snapshot must

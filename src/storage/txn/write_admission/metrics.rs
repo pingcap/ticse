@@ -111,7 +111,7 @@ lazy_static! {
     ));
     static ref SOURCE: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_source",
-        "Exact controller input: WAL/apply batch age peak (seconds), pending batches, WAL busy ratio, LSM ratio, generation and source age (seconds); unavailable values are NaN",
+        "Source observations: raw WAL/apply age peaks and batching-adjusted WAL pressure peak (seconds), pending batches, WAL busy ratio, LSM ratio, generation and source age (seconds); unavailable values are NaN",
         &["domain", "kind"]
     ).unwrap();
     static ref SOURCE_VALUES: HistogramVec = register_histogram_vec!(
@@ -279,6 +279,7 @@ impl Diagnostics {
     ) {
         let p = observation.pressure;
         let wal_busy_ratio = observation.wal.and_then(|work| work.busy_ratio());
+        let wal_pressure_peak = observation.wal.map(|work| work.pressure_peak.as_secs_f64());
         let elapsed = now
             .saturating_duration_since(*self.started_at.get_or_insert(now))
             .as_secs_f64();
@@ -341,6 +342,7 @@ impl Diagnostics {
                     "domain" => name, "previous_health" => ?self.health[index],
                     "health" => ?health, "value" => ?value, "pending_batches" => ?pending,
                     "wal_busy_ratio" => ?wal_busy_ratio,
+                    "wal_pressure_peak_seconds" => ?wal_pressure_peak,
                     "generation" => sample.generation, "source_age_seconds" => age.as_secs_f64(),
                     "sampler_elapsed_seconds" => elapsed);
                 self.health[index] = Some(health);
@@ -349,6 +351,9 @@ impl Diagnostics {
         SOURCE
             .with_label_values(&["wal", "busy_ratio"])
             .set(wal_busy_ratio.unwrap_or(f64::NAN));
+        SOURCE
+            .with_label_values(&["wal", "pressure_peak_seconds"])
+            .set(wal_pressure_peak.unwrap_or(f64::NAN));
         if before != (c.state, c.rate) {
             TRANSITIONS.with_label_values(&[c.reason]).inc();
             // At most one record per controller sample, normally <= 2/s while
@@ -360,6 +365,7 @@ impl Diagnostics {
                 "wal" => ?observation.wal.map(|work| (work.pending, work.peak)),
                 "apply" => ?observation.apply.map(|work| (work.pending, work.peak)),
                 "wal_busy_ratio" => ?wal_busy_ratio,
+                "wal_pressure_peak_seconds" => ?wal_pressure_peak,
                 "lsm_ratio" => ?observation.lsm_ratio,
                 "wal_generation" => p.wal.generation,
                 "apply_generation" => p.apply.generation,
