@@ -9,9 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-// Provisional relative costs, not physical IO bytes or calibrated CPU time.
-pub const KEY_COST: u64 = 64;
-pub const REQUEST_COST: u64 = 256;
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const BURST: Duration = Duration::from_millis(100);
 const MAX_LARGE_REQUEST_DEBT: Duration = Duration::from_millis(250);
@@ -92,12 +89,41 @@ pub struct Request {
     pub deadline: Instant,
 }
 
-impl Request {
-    pub fn cost(bytes: usize, keys: usize) -> Option<u64> {
+/// Byte-equivalent relative weights, not physical IO bytes or CPU time.
+/// Online overrides are only for calibration tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CostModel {
+    pub key_cost: u64,
+    pub request_cost: u64,
+}
+
+impl Default for CostModel {
+    fn default() -> Self {
+        // Measured calibration candidates; full Auto validation is still pending.
+        Self {
+            key_cost: 588,
+            request_cost: 26_773,
+        }
+    }
+}
+
+impl CostModel {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self.key_cost == 0 || self.request_cost == 0 || self.cost(0, 1).is_none() {
+            return Err(
+                "storage.write-admission key-cost and request-cost must be positive \
+                 with a sum no greater than 2^53",
+            );
+        }
+        Ok(())
+    }
+
+    /// Estimate one scheduler command, rejecting overflow or inexact budgets.
+    pub fn cost(self, bytes: usize, keys: usize) -> Option<u64> {
         let cost = u64::try_from(bytes)
             .ok()?
-            .checked_add(u64::try_from(keys).ok()?.checked_mul(KEY_COST)?)?
-            .checked_add(REQUEST_COST)?;
+            .checked_add(u64::try_from(keys).ok()?.checked_mul(self.key_cost)?)?
+            .checked_add(self.request_cost)?;
         // The budget uses f64; reject values outside its exact integer range.
         (cost <= (1 << 53)).then_some(cost)
     }
@@ -140,6 +166,7 @@ struct Tenant {
 }
 
 pub struct Controller<T> {
+    pub cost_model: CostModel,
     pub mode: Mode,
     pub state: State,
     pub rate: Option<f64>,
@@ -177,6 +204,7 @@ pub struct Controller<T> {
 impl<T> Controller<T> {
     pub fn new(limits: Limits, now: Instant) -> Self {
         Self {
+            cost_model: CostModel::default(),
             mode: Mode::Off,
             state: State::Bootstrap,
             rate: None,
@@ -210,6 +238,38 @@ impl<T> Controller<T> {
             bootstrap_completed: false,
             closed: false,
         }
+    }
+
+    /// Only for calibration tests. Switch out of Auto in a separate update and
+    /// drain its reservations before changing the cost unit. A no-op is allowed
+    /// in any mode. Failed updates retain the old model and accounting.
+    pub fn set_cost_model(&mut self, model: CostModel, now: Instant) -> Result<(), &'static str> {
+        model.validate()?;
+        if model == self.cost_model {
+            return Ok(());
+        }
+        if self.mode == Mode::Auto || !self.requests.is_empty() || self.inflight_count != 0 {
+            return Err(
+                "calibration cost updates require off/dryrun mode and no pending or in-flight \
+                 Auto requests; change mode and drain first",
+            );
+        }
+        // Even a completed large request can leave token debt. Do not forgive
+        // it, or reinterpret it in a different cost unit, when switching models.
+        self.refill(now);
+        if self.tokens < 0.0 {
+            return Err("wait for write-admission token debt to settle before changing costs");
+        }
+        let mut reset = Self::new(self.limits, now);
+        reset.cost_model = model;
+        reset.set_mode(self.mode, now);
+        reset.reason = "cost_model_change";
+        reset.memory_pressure = self.memory_pressure;
+        reset.closed = self.closed;
+        // No live reservations remain. Forget old cost history, fairness state
+        // and budget together; the new unit starts without positive tokens.
+        *self = reset;
+        Ok(())
     }
 
     pub fn set_mode(&mut self, mode: Mode, now: Instant) {
@@ -950,9 +1010,103 @@ mod tests {
 
     #[test]
     fn test_zero_size_still_costs_and_overflow_is_rejected() {
-        assert_eq!(Request::cost(0, 0), Some(REQUEST_COST));
-        assert_eq!(Request::cost(10, 2), Some(10 + 2 * KEY_COST + REQUEST_COST));
-        assert_eq!(Request::cost(usize::MAX, usize::MAX), None);
+        let model = CostModel::default();
+        assert_eq!(model.cost(0, 0), Some(26_773));
+        assert_eq!(model.cost(10, 2), Some(10 + 2 * 588 + 26_773));
+        assert_eq!(model.cost(usize::MAX, usize::MAX), None);
+        assert_eq!(model.cost((1 << 53) - 26_773, 0), Some(1 << 53));
+        assert_eq!(model.cost((1 << 53) - 26_772, 0), None);
+    }
+
+    #[test]
+    fn test_cost_update_requires_drained_unenforced_controller() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        let old = c.cost_model;
+        let model = CostModel {
+            key_cost: 64,
+            request_cost: 256,
+        };
+        // Even an empty Auto controller must first be switched out of Auto.
+        assert!(c.set_cost_model(model, now).is_err());
+        c.set_cost_model(old, now).unwrap();
+        c.enqueue(request(1, 100, now), 1, now).unwrap();
+        let Some(Action::Run(_, reservation)) = c.poll(now) else {
+            panic!("probe")
+        };
+        c.enqueue(request(1, 100, now), 2, now).unwrap();
+        c.set_mode(Mode::DryRun, now);
+        assert!(c.set_cost_model(model, now).is_err());
+        assert!(matches!(
+            c.poll(now),
+            Some(Action::Reject(2, Rejection::ModeChange))
+        ));
+        assert!(c.set_cost_model(model, now).is_err());
+        assert_eq!(c.cost_model, old);
+        c.complete(reservation, false, now);
+        c.set_cost_model(model, now).unwrap();
+        assert_eq!(c.cost_model, model);
+        assert_eq!(c.pending_count(), 0);
+        assert_eq!(c.inflight_count, 0);
+        assert_eq!(c.active_tenants(), 0);
+    }
+
+    #[test]
+    fn test_cost_update_settles_debt_then_discards_old_budget_and_history() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.set_mode(Mode::DryRun, now);
+        c.rate = Some(1000.0);
+        c.tokens = -100.0;
+        c.recent_rate = Some(900.0);
+        c.observe(200, now);
+        c.floor = 500;
+        c.memory_pressure = true;
+        let model = CostModel {
+            key_cost: 64,
+            request_cost: 256,
+        };
+        assert!(c.set_cost_model(model, now).is_err());
+        assert_eq!(c.tokens, -100.0);
+        assert_eq!(c.observed_cost, 200.0);
+        let later = now + Duration::from_secs(1);
+        c.set_cost_model(model, later).unwrap();
+        assert_eq!(c.mode, Mode::DryRun);
+        assert_eq!(c.state, State::Bootstrap);
+        assert_eq!(c.rate, None);
+        assert_eq!(c.recent_rate(), None);
+        assert_eq!(c.tokens, 0.0);
+        assert_eq!(c.observed_cost, 0.0);
+        assert_eq!(c.observation_start, later);
+        assert_eq!(c.floor, 0);
+        assert!(c.memory_pressure);
+        c.observe(model.cost(100, 2).unwrap(), later);
+        let observed = c.observed_cost;
+        c.set_cost_model(model, later).unwrap();
+        assert_eq!(c.observed_cost, observed); // No-op does not reset a window.
+        c.close();
+        c.set_cost_model(CostModel::default(), later).unwrap();
+        assert!(c.closed);
+    }
+
+    #[test]
+    fn test_invalid_cost_model_does_not_change_controller() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.set_mode(Mode::Off, now);
+        for (key_cost, request_cost) in [(0, 1), (1, 0), (u64::MAX, 1), (1, 1 << 53)] {
+            assert!(
+                c.set_cost_model(
+                    CostModel {
+                        key_cost,
+                        request_cost
+                    },
+                    now
+                )
+                .is_err()
+            );
+            assert_eq!(c.cost_model, CostModel::default());
+        }
     }
 
     #[test]

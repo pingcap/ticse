@@ -67,27 +67,27 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        // Validate the runtime drain guard before mutating other storage fields.
+        if let Some(ConfigValue::Module(mut admission)) = change.remove("write_admission") {
+            let mode: Option<String> = admission.remove("mode").map(Into::into);
+            self.scheduler
+                .lock()
+                .unwrap()
+                .update_write_admission_config(
+                    mode.as_deref(),
+                    admission.remove("key_cost").map(Into::into),
+                    admission.remove("request_cost").map(Into::into),
+                    admission
+                        .remove("enable_detailed_diagnostics")
+                        .map(Into::into),
+                )?;
+        }
         if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;
             }
         } else if let Some(ConfigValue::Module(_flow_control)) = change.remove("flow_control") {
             // TODO: support OnlineConfig for kvengine's flow_control
-        }
-        if let Some(ConfigValue::Module(mut write_admission)) = change.remove("write_admission") {
-            if let Some(mode) = write_admission.remove("mode") {
-                let mode: String = mode.into();
-                self.scheduler
-                    .lock()
-                    .unwrap()
-                    .set_write_admission_mode(&mode)?;
-            }
-            if let Some(enabled) = write_admission.remove("enable_detailed_diagnostics") {
-                self.scheduler
-                    .lock()
-                    .unwrap()
-                    .set_write_admission_detailed_diagnostics(enabled.into());
-            }
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
             if let Some(limit) = io_rate_limit.remove("max_bytes_per_sec") {
@@ -271,6 +271,105 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn test_write_admission_calibration_costs_can_be_updated_online() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.storage.write_admission.mode = "dryrun".to_owned();
+        cfg.storage.write_admission.key_cost = 64;
+        cfg.storage.write_admission.request_cost = 256;
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let scheduler = storage.get_scheduler();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                scheduler.clone(),
+                storage.get_runtime_config(),
+                false,
+            )),
+        );
+        assert_eq!(scheduler.write_admission_cost_model().key_cost, 64);
+        assert_eq!(scheduler.write_admission_cost_model().request_cost, 256);
+        controller
+            .update_config("storage.write-admission.key-cost", "588")
+            .unwrap();
+        assert_eq!(scheduler.write_admission_cost_model().key_cost, 588);
+        assert_eq!(scheduler.write_admission_cost_model().request_cost, 256);
+        controller
+            .update_config("storage.write-admission.request-cost", "26773")
+            .unwrap();
+        assert_eq!(scheduler.write_admission_cost_model().request_cost, 26_773);
+        for name in ["key-cost", "request-cost"] {
+            for invalid in ["0", "18446744073709551615"] {
+                assert!(
+                    controller
+                        .update_config(&format!("storage.write-admission.{name}"), invalid)
+                        .is_err()
+                );
+            }
+        }
+        controller
+            .update_config("storage.write-admission.mode", "auto")
+            .unwrap();
+        let before = controller.get_current().storage.write_admission;
+        // A rejected batch must not leave runtime mode/diagnostics ahead of
+        // ConfigController's persisted configuration.
+        let changes = [
+            ("storage.write-admission.mode", "off"),
+            ("storage.write-admission.key-cost", "64"),
+            (
+                "storage.write-admission.enable-detailed-diagnostics",
+                "true",
+            ),
+        ];
+        assert!(
+            controller
+                .update(
+                    changes
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect()
+                )
+                .is_err()
+        );
+        assert_eq!(controller.get_current().storage.write_admission, before);
+        assert!(!scheduler.write_admission_detailed_diagnostics_enabled());
+        assert_eq!(scheduler.write_admission_cost_model().key_cost, 588);
+        assert!(
+            controller
+                .update_config("storage.write-admission.request-cost", "256")
+                .is_err()
+        );
+
+        controller
+            .update_config("storage.write-admission.mode", "off")
+            .unwrap();
+        let changes = [
+            ("storage.write-admission.key-cost", "64"),
+            ("storage.write-admission.request-cost", "256"),
+        ];
+        controller
+            .update(
+                changes
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .collect(),
+            )
+            .unwrap();
+        assert_eq!(scheduler.write_admission_cost_model().key_cost, 64);
+        assert_eq!(scheduler.write_admission_cost_model().request_cost, 256);
+        let current = controller.get_current().storage.write_admission;
+        assert_eq!(current.key_cost, 64);
+        assert_eq!(current.request_cost, 256);
     }
 
     #[test]

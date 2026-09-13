@@ -1051,6 +1051,17 @@ Cross-component error signals:
   detail rather than complete response totals.
 
 Experimental foreground write-admission calibration:
+- `storage.write-admission.key-cost` and `request-cost` are online configurable
+  **only for calibration tests**, with measured candidate defaults 588 and 26773.
+  One scheduler command costs `bytes + key_cost * keys + request_cost`; these
+  are byte-equivalent weights, not physical IO or throughput limits. Full Auto
+  validation remains pending. Change mode to off/dryrun separately, drain Auto
+  queues/permits, and wait for token debt to settle before updating costs. The
+  drain guard runs under the submission lock before changing any admission
+  setting. A successful change resets old cost history, fairness and budget,
+  with zero tokens; old reservations cannot refund into the new model. Identical
+  values are a no-op. Raw B/K/N and cumulative metrics are not reset: pause test
+  traffic and use new measurement windows rather than rates spanning a change.
 - `storage.write-admission.enable-detailed-diagnostics` is online configurable
   and defaults to `false`, independently of `mode`. It gates per-keyspace B/K/N,
   raw source gauges/histograms, sample counts/intervals, and pressure/budget logs.

@@ -407,15 +407,20 @@ mod tests {
             },
             Mode::DryRun,
             false,
+            super::super::CostModel::default(),
         );
         let mut sampler = super::super::Sampler::new();
         admission.update_pressure(sampler.sample(None));
         assert!(admission.diagnostics.lock().last_sample.is_none());
 
-        admission.set_detailed_diagnostics(true);
+        admission
+            .update_config(None, None, None, Some(true))
+            .unwrap();
         admission.update_pressure(sampler.sample(None));
         assert!(admission.diagnostics.lock().last_sample.is_some());
-        admission.set_detailed_diagnostics(false);
+        admission
+            .update_config(None, None, None, Some(false))
+            .unwrap();
         admission.update_pressure(sampler.sample(None));
         assert!(admission.diagnostics.lock().last_sample.is_none());
         assert_eq!(admission.controller.lock().mode, Mode::DryRun);
@@ -496,12 +501,8 @@ mod tests {
                 assert_eq!(totals[1].get(), work.keys as u64);
                 assert_eq!(totals[2].get(), 1);
                 assert_eq!(
-                    work.cost(),
-                    Some(
-                        totals[0].get()
-                            + super::super::controller::KEY_COST * totals[1].get()
-                            + super::super::controller::REQUEST_COST * totals[2].get()
-                    )
+                    work.cost(super::super::CostModel::default()),
+                    Some(totals[0].get() + 588 * totals[1].get() + 26_773 * totals[2].get())
                 );
             }
         }

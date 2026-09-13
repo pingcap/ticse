@@ -21,7 +21,7 @@ use self::controller::{
     Action as Decision, Controller, Health, Limits, Pressure, Request, Reservation, Sample,
 };
 pub use self::{
-    controller::{Mode, Rejection},
+    controller::{CostModel, Mode, Rejection},
     metrics::outcome,
 };
 
@@ -41,8 +41,8 @@ pub struct Work {
 }
 
 impl Work {
-    pub fn cost(self) -> Option<u64> {
-        Request::cost(self.bytes, self.keys)
+    pub fn cost(self, model: CostModel) -> Option<u64> {
+        model.cost(self.bytes, self.keys)
     }
 }
 
@@ -63,8 +63,16 @@ pub struct Admission<T> {
 }
 
 impl<T> Admission<T> {
-    pub fn new(limits: Limits, mode: Mode, detailed_diagnostics: bool) -> Arc<Self> {
+    pub fn new(
+        limits: Limits,
+        mode: Mode,
+        detailed_diagnostics: bool,
+        cost_model: CostModel,
+    ) -> Arc<Self> {
         let mut controller = Controller::new(limits, Instant::now());
+        controller
+            .set_cost_model(cost_model, Instant::now())
+            .unwrap();
         controller.set_mode(mode, Instant::now());
         Arc::new(Self {
             controller: Mutex::new(controller),
@@ -84,23 +92,41 @@ impl<T> Admission<T> {
         self.detailed_diagnostics.load(Ordering::Relaxed)
     }
 
-    /// Toggle calibration-only measurements without resetting the controller.
-    /// Existing measured requests finish accounting even after disabling it.
-    pub fn set_detailed_diagnostics(&self, enabled: bool) {
-        let _controller = self.controller.lock();
-        if self.detailed_diagnostics.swap(enabled, Ordering::Relaxed) != enabled {
-            self.diagnostics.lock().pause();
-        }
+    #[cfg(test)]
+    pub fn cost_model(&self) -> CostModel {
+        self.controller.lock().cost_model
     }
 
-    pub fn set_mode(&self, mode: Mode) {
+    /// Apply one online update atomically with submission. Cost overrides are
+    /// only for calibration tests and must pass the controller's drain guard
+    /// before either the mode or diagnostics switch is changed.
+    pub fn update_config(
+        &self,
+        mode: Option<Mode>,
+        key_cost: Option<u64>,
+        request_cost: Option<u64>,
+        detailed_diagnostics: Option<bool>,
+    ) -> Result<(), &'static str> {
         let mut controller = self.controller.lock();
-        controller.set_mode(mode, Instant::now());
+        let cost_model = CostModel {
+            key_cost: key_cost.unwrap_or(controller.cost_model.key_cost),
+            request_cost: request_cost.unwrap_or(controller.cost_model.request_cost),
+        };
+        controller.set_cost_model(cost_model, Instant::now())?;
+        if let Some(mode) = mode {
+            controller.set_mode(mode, Instant::now());
+        }
+        if let Some(enabled) = detailed_diagnostics {
+            if self.detailed_diagnostics.swap(enabled, Ordering::Relaxed) != enabled {
+                self.diagnostics.lock().pause();
+            }
+        }
         // Publish the fast-path hint under the same lock. Concurrent updates
         // must not leave Off visible after a newer Auto update has completed.
-        self.mode.store(mode as u8, Ordering::Release);
+        self.mode.store(controller.mode as u8, Ordering::Release);
         drop(controller);
         self.notify.notify_one();
+        Ok(())
     }
 
     /// DryRun never rejects even an invalid estimate. Return false if Auto won
@@ -111,7 +137,7 @@ impl<T> Admission<T> {
             return false;
         }
         if controller.mode == Mode::DryRun {
-            if let Some(cost) = work.cost() {
+            if let Some(cost) = work.cost(controller.cost_model) {
                 controller.observe(cost, Instant::now());
                 metrics::OBSERVED_COST.inc_by(cost);
                 if self.detailed_diagnostics.load(Ordering::Relaxed) {
@@ -144,7 +170,7 @@ impl<T> Admission<T> {
         let action = match controller.mode {
             Mode::Off => Some(Action::Run(payload, None)),
             Mode::DryRun => {
-                if let Some(cost) = work.cost() {
+                if let Some(cost) = work.cost(controller.cost_model) {
                     controller.observe(cost, now);
                     metrics::OBSERVED_COST.inc_by(cost);
                     if let Some(work) = diagnostic_work {
@@ -158,7 +184,7 @@ impl<T> Admission<T> {
                 Some(Action::Run(payload, None))
             }
             Mode::Auto => {
-                let Some(cost) = work.cost() else {
+                let Some(cost) = work.cost(controller.cost_model) else {
                     return Some(Action::Reject(payload, Rejection::Memory));
                 };
                 if let Some(work) = diagnostic_work {
@@ -405,7 +431,7 @@ mod tests {
 
     #[test]
     fn test_permit_holds_inflight_until_true_completion_and_survives_mode_switch() {
-        let admission = Admission::new(limits(), Mode::Auto, false);
+        let admission = Admission::new(limits(), Mode::Auto, false, CostModel::default());
         let Some(Action::Run(1, Some(mut permit))) = submit(&admission, 1) else {
             panic!("first bootstrap probe must run");
         };
@@ -414,7 +440,9 @@ mod tests {
         assert!(submit(&admission, 2).is_none());
         // An early RPC response does not drop the permit owned by TaskContext.
         assert_eq!(admission.usage(), (1, 1, 1));
-        admission.set_mode(Mode::Off);
+        admission
+            .update_config(Some(Mode::Off), None, None, None)
+            .unwrap();
         assert!(matches!(
             admission.poll(),
             Some(Action::Reject(2, Rejection::ModeChange))
@@ -426,7 +454,7 @@ mod tests {
 
     #[test]
     fn test_dryrun_keeps_no_queue_or_tenant_state_and_never_rejects_estimates() {
-        let admission = Admission::<u64>::new(limits(), Mode::DryRun, false);
+        let admission = Admission::<u64>::new(limits(), Mode::DryRun, false, CostModel::default());
         let invalid = Work {
             bytes: usize::MAX,
             ..work()
@@ -441,12 +469,60 @@ mod tests {
             ));
         }
         assert_eq!(admission.usage(), (0, 0, 0));
-        admission.set_mode(Mode::Auto);
+        admission
+            .update_config(Some(Mode::Auto), None, None, None)
+            .unwrap();
         assert!(!admission.observe_if_unenforced(work));
         assert!(matches!(
             admission.submit(invalid, 100, Instant::now(), 0),
             Some(Action::Reject(_, Rejection::Memory))
         ));
+    }
+
+    #[test]
+    fn test_cost_update_reaches_dryrun_and_auto_without_partial_changes() {
+        let admission = Admission::<u64>::new(limits(), Mode::DryRun, false, CostModel::default());
+        let custom = CostModel {
+            key_cost: 64,
+            request_cost: 256,
+        };
+        admission
+            .update_config(None, Some(custom.key_cost), Some(custom.request_cost), None)
+            .unwrap();
+        assert!(admission.observe_if_unenforced(work()));
+        assert_eq!(admission.controller.lock().recent_rate(), None);
+        // DryRun observes a cost window without creating reservations.
+        assert!(matches!(submit(&admission, 0), Some(Action::Run(0, None))));
+        admission
+            .update_config(Some(Mode::Auto), None, None, None)
+            .unwrap();
+        let Some(Action::Run(1, Some(permit))) = submit(&admission, 1) else {
+            panic!("probe")
+        };
+        assert_eq!(
+            permit.reservation.as_ref().unwrap().cost,
+            work().cost(custom).unwrap()
+        );
+        // A rejected combined update must not switch mode or diagnostics.
+        assert!(
+            admission
+                .update_config(Some(Mode::Off), Some(512), None, Some(true))
+                .is_err()
+        );
+        assert!(!admission.is_off());
+        assert_eq!(admission.controller.lock().mode, Mode::Auto);
+        assert_eq!(admission.cost_model(), custom);
+        assert!(!admission.detailed_diagnostics_enabled());
+        drop(permit);
+        admission
+            .update_config(Some(Mode::Off), None, None, None)
+            .unwrap();
+        assert!(admission.is_off());
+        admission
+            .update_config(None, Some(512), None, None)
+            .unwrap();
+        assert_eq!(admission.cost_model().key_cost, 512);
+        assert_eq!(admission.cost_model().request_cost, custom.request_cost);
     }
 
     #[test]
@@ -504,7 +580,7 @@ mod tests {
 
     #[test]
     fn test_grant_retains_exact_work_until_unstarted_cancellation() {
-        let admission = Admission::new(limits(), Mode::Auto, true);
+        let admission = Admission::new(limits(), Mode::Auto, true, CostModel::default());
         let work = Work {
             tenant: 2,
             bytes: 4096,
@@ -518,7 +594,7 @@ mod tests {
         };
         assert_eq!(
             permit.reservation.as_ref().unwrap().cost,
-            work.cost().unwrap()
+            work.cost(CostModel::default()).unwrap()
         );
         let measured = permit.diagnostic_work.unwrap();
         assert_eq!(measured.bytes, work.bytes);
@@ -533,7 +609,7 @@ mod tests {
     fn test_diagnostics_toggle_preserves_controller_and_request_cohorts() {
         let mut limits = limits();
         limits.inflight_count = 1;
-        let admission = Admission::new(limits, Mode::Auto, false);
+        let admission = Admission::new(limits, Mode::Auto, false, CostModel::default());
         admission.controller.lock().state = controller::State::Open;
         let Some(Action::Run(1, Some(permit))) = submit(&admission, 1) else {
             panic!("bootstrap grant");
@@ -544,7 +620,9 @@ mod tests {
             let c = admission.controller.lock();
             (c.mode, c.state, c.rate, c.tokens)
         };
-        admission.set_detailed_diagnostics(true);
+        admission
+            .update_config(None, None, None, Some(true))
+            .unwrap();
         {
             let c = admission.controller.lock();
             assert_eq!((c.mode, c.state, c.rate, c.tokens), state);
@@ -556,7 +634,9 @@ mod tests {
         };
         assert!(permit.diagnostic_work.is_none());
         assert!(submit(&admission, 3).is_none());
-        admission.set_detailed_diagnostics(false);
+        admission
+            .update_config(None, None, None, Some(false))
+            .unwrap();
         drop(permit);
         let Some(Action::Run(3, Some(permit))) = admission.poll() else {
             panic!("queued measured request must keep its cohort");

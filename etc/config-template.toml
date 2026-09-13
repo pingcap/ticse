@@ -439,6 +439,14 @@
 ## Basic metrics and pressure control remain active when disabled. Requests already
 ## observed while enabled finish their detailed admission/cancellation accounting.
 # enable-detailed-diagnostics = false
+## Only for calibration tests. Relative cost = bytes + key-cost * keys + request-cost
+## per scheduler command; these are byte-equivalent weights, not throughput limits.
+## Measured candidates, not final calibrated defaults. Online changes require a separate
+## switch to off/dryrun, drained Auto requests, and settled token debt. Changing costs
+## clears the old budget/history without creating tokens. Pause test traffic and begin
+## a new measurement window after each change; cumulative metrics are not reset.
+# key-cost = 588
+# request-cost = 26773
 ## Maximum admission wait, also bounded by the request deadline. Startup only.
 # max-wait = "3s"
 

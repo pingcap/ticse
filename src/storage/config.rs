@@ -922,6 +922,12 @@ pub struct WriteAdmissionConfig {
     pub mode: String,
     /// Opt-in calibration metrics and transition logs; independent of mode.
     pub enable_detailed_diagnostics: bool,
+    /// Only for calibration tests: byte-equivalent cost per explicit key.
+    /// Online changes require off/dryrun mode and drained Auto reservations.
+    pub key_cost: u64,
+    /// Only for calibration tests: byte-equivalent cost per scheduler command.
+    /// Online changes require off/dryrun mode and drained Auto reservations.
+    pub request_cost: u64,
     /// Maximum time retained before acquiring any scheduler latch.
     #[online_config(skip)]
     pub max_wait: ReadableDuration,
@@ -929,9 +935,12 @@ pub struct WriteAdmissionConfig {
 
 impl Default for WriteAdmissionConfig {
     fn default() -> Self {
+        let cost_model = crate::storage::txn::write_admission::CostModel::default();
         Self {
             mode: "off".to_owned(),
             enable_detailed_diagnostics: false,
+            key_cost: cost_model.key_cost,
+            request_cost: cost_model.request_cost,
             max_wait: ReadableDuration::secs(3),
         }
     }
@@ -940,6 +949,11 @@ impl Default for WriteAdmissionConfig {
 impl WriteAdmissionConfig {
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         crate::storage::txn::write_admission::Mode::try_from(self.mode.as_str())?;
+        crate::storage::txn::write_admission::CostModel {
+            key_cost: self.key_cost,
+            request_cost: self.request_cost,
+        }
+        .validate()?;
         if self.max_wait.0.is_zero() || self.max_wait.0 > std::time::Duration::from_secs(60) {
             return Err("storage.write-admission.max-wait must be in (0s, 60s]".into());
         }
@@ -956,6 +970,8 @@ mod tests {
         let mut config = WriteAdmissionConfig::default();
         assert_eq!(config.mode, "off");
         assert!(!config.enable_detailed_diagnostics);
+        assert_eq!(config.key_cost, 588);
+        assert_eq!(config.request_cost, 26_773);
         for mode in ["off", "dryrun", "auto"] {
             config.mode = mode.to_owned();
             config.validate().unwrap();
@@ -980,6 +996,24 @@ mod tests {
             toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn test_write_admission_calibration_cost_validation_and_roundtrip() {
+        let mut config: WriteAdmissionConfig =
+            toml::from_str("key-cost = 64\nrequest-cost = 256").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.key_cost, 64);
+        assert_eq!(config.request_cost, 256);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        for (key_cost, request_cost) in [(0, 1), (1, 0), (u64::MAX, 1), (1, 1 << 53)] {
+            config.key_cost = key_cost;
+            config.request_cost = request_cost;
+            assert!(config.validate().is_err());
+        }
     }
 
     #[test]

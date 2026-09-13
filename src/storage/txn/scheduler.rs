@@ -114,8 +114,8 @@ use crate::{
             sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
             txn_status_cache::TxnStatusCache,
             write_admission::{
-                self, Action as AdmissionAction, Admission, Mode as AdmissionMode, Permit,
-                Rejection, Sampler, Work as AdmissionWork,
+                self, Action as AdmissionAction, Admission, CostModel, Mode as AdmissionMode,
+                Permit, Rejection, Sampler, Work as AdmissionWork,
                 controller::{Limits as AdmissionLimits, SAMPLE_INTERVAL},
             },
         },
@@ -749,6 +749,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 },
                 AdmissionMode::try_from(config.write_admission.mode.as_str()).unwrap(),
                 config.write_admission.enable_detailed_diagnostics,
+                CostModel {
+                    key_cost: config.write_admission.key_cost,
+                    request_cost: config.write_admission.request_cost,
+                },
             ),
             write_admission_max_wait: config.write_admission.max_wait.0,
             running_write_bytes: AtomicUsize::new(0).into(),
@@ -1013,12 +1017,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     self.schedule_task(task, callback, Some(lock), None);
                     return;
                 }
-                if work.cost().is_none() {
-                    callback.execute(ProcessResult::Failed {
-                        err: StorageErrorInner::SchedTooBusy.into(),
-                    });
-                    return;
-                }
+                // Cost is checked under the admission lock in submit, using
+                // the same configuration snapshot as the queue insertion.
                 let Ok(remaining) = task.cmd.deadline().check() else {
                     callback.execute(ProcessResult::Failed {
                         err: StorageErrorInner::DeadlineExceeded.into(),
@@ -2683,24 +2683,33 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         callback.execute(ProcessResult::Failed { err });
     }
 
-    /// Hot mode changes preserve live permits and reject queued work in bounded
-    /// batches. They never flush the waiting backlog directly into execution.
-    pub fn set_write_admission_mode(&self, mode: &str) -> std::result::Result<(), &'static str> {
-        self.inner
-            .write_admission
-            .set_mode(AdmissionMode::try_from(mode)?);
-        Ok(())
-    }
-
-    /// Changes detailed observability without changing admission mode or
-    /// budget.
-    pub fn set_write_admission_detailed_diagnostics(&self, enabled: bool) {
-        self.inner.write_admission.set_detailed_diagnostics(enabled);
+    /// Update admission settings under the submission lock. Cost overrides are
+    /// only for calibration tests: leave Auto and drain before changing them.
+    /// Mode changes preserve live permits and reject, rather than flush,
+    /// queues.
+    pub fn update_write_admission_config(
+        &self,
+        mode: Option<&str>,
+        key_cost: Option<u64>,
+        request_cost: Option<u64>,
+        detailed_diagnostics: Option<bool>,
+    ) -> std::result::Result<(), &'static str> {
+        self.inner.write_admission.update_config(
+            mode.map(AdmissionMode::try_from).transpose()?,
+            key_cost,
+            request_cost,
+            detailed_diagnostics,
+        )
     }
 
     #[cfg(test)]
     pub fn write_admission_detailed_diagnostics_enabled(&self) -> bool {
         self.inner.write_admission.detailed_diagnostics_enabled()
+    }
+
+    #[cfg(test)]
+    pub fn write_admission_cost_model(&self) -> CostModel {
+        self.inner.write_admission.cost_model()
     }
 
     fn dispatch_admission(&self, action: AdmissionAction<PendingCommand>) {
@@ -2982,7 +2991,9 @@ mod tests {
     fn test_write_admission_timeout_owns_no_latches_or_task_slot() {
         let (scheduler, _engine, _read_pool_owner) =
             new_admission_test_scheduler(100 * 1024 * 1024);
-        scheduler.set_write_admission_mode("auto").unwrap();
+        scheduler
+            .update_write_admission_config(Some("auto"), None, None, None)
+            .unwrap();
         let blocker = Key::from_raw(b"admission-blocker");
         let mut lock = Lock::new(0, [&blocker], None);
         let blocker_id = scheduler.inner.gen_id();
@@ -3023,7 +3034,9 @@ mod tests {
     #[test]
     fn test_write_admission_dryrun_and_shutdown_callback_lifecycle() {
         let (scheduler, _engine, _read_pool_owner) = new_admission_test_scheduler(1024);
-        scheduler.set_write_admission_mode("dryrun").unwrap();
+        scheduler
+            .update_write_admission_config(Some("dryrun"), None, None, None)
+            .unwrap();
         // The admission metadata cap is much smaller than one entry, but
         // dryrun still executes normally and retains no shadow requests.
         let command = commands::Pause::new(vec![Key::from_raw(b"k")], 0, Context::default());
