@@ -1050,6 +1050,26 @@ Cross-component error signals:
   `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
   detail rather than complete response totals.
 
+Experimental foreground write-admission calibration:
+- `tikv_storage_write_admission_work_total` records independent bytes, explicit
+  key/mutation operations, and scheduler commands after TxnFile conversion and
+  before latches. Its dryrun, offered, admitted, and canceled-before-start
+  stages are distinct: a grant is not a completed write. Ordinary and TxnFile
+  commands have separate path labels. Off and existing bypass paths are not
+  measured. Labels retain only the first 128 keyspaces in a process lifetime;
+  later keyspaces accumulate in `overflow`, including under tenant churn.
+- The raw WAL/apply source value is the maximum of the oldest outstanding batch
+  age and the completed-batch peak since the previous observation, in seconds.
+  Pending batch counts are separate. LSM uses the collector's occupancy ratio
+  and original generation/time; diagnostics must never sample the fast tracker
+  a second time or refresh old LSM evidence. Unavailable raw values are NaN,
+  not healthy zeros; the effective pressure state accounts for staleness.
+- Source histograms count each new epoch once. Sample-interval histograms and
+  pressure/budget transition logs complement slow monitoring scrapes for
+  calibration. The recent cost rate is the actual controller entry baseline,
+  not a configured store capacity. Instrumentation does not establish that the
+  provisional cost coefficients or pressure thresholds have been calibrated.
+
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.
 - Columnar and vector pipeline metrics indicate analytics pressure.

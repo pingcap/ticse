@@ -1,14 +1,141 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{collections::BTreeMap, time::Instant};
+
 use lazy_static::lazy_static;
+use parking_lot::RwLock;
 use prometheus::{
     GaugeVec, HistogramVec, IntCounter, IntCounterVec, exponential_buckets, register_gauge_vec,
     register_histogram_vec, register_int_counter, register_int_counter_vec,
 };
 
-use super::controller::{Controller, Health, LSM_MAX_AGE, Mode, Pressure, SAMPLE_INTERVAL, State};
+use super::{
+    Observation, Work,
+    controller::{Controller, Health, LSM_MAX_AGE, Mode, Pressure, SAMPLE_INTERVAL, Sample, State},
+};
+
+// A lifetime bound, not an active-keyspace bound: tenant churn must not grow
+// Prometheus cardinality forever. Overflow remains visible as an aggregate.
+const MAX_METRIC_KEYSPACES: usize = 128;
+
+#[derive(Clone, Copy)]
+pub enum WorkStage {
+    DryRun,
+    Offered,
+    Admitted,
+    Canceled,
+}
+
+type KeyspaceCounters = [[[IntCounter; 3]; 4]; 2];
+
+fn effective_health(sample: Sample, domain: &str, now: Instant) -> Health {
+    let max_age = if domain == "lsm" {
+        LSM_MAX_AGE
+    } else {
+        SAMPLE_INTERVAL * 5
+    };
+    if now.saturating_duration_since(sample.at) > max_age {
+        Health::Unknown
+    } else {
+        sample.health
+    }
+}
+
+struct WorkCounters {
+    family: IntCounterVec,
+    keyspaces: BTreeMap<u32, KeyspaceCounters>,
+    overflow: KeyspaceCounters,
+}
+
+impl WorkCounters {
+    fn new(family: IntCounterVec) -> Self {
+        let overflow = Self::counters(&family, "overflow");
+        Self {
+            family,
+            keyspaces: BTreeMap::new(),
+            overflow,
+        }
+    }
+
+    fn counters(family: &IntCounterVec, tenant: &str) -> KeyspaceCounters {
+        ["normal", "txn_file"].map(|path| {
+            ["dryrun", "offered", "admitted", "canceled_before_start"].map(|stage| {
+                ["bytes", "keys", "commands"]
+                    .map(|quantity| family.with_label_values(&[tenant, path, stage, quantity]))
+            })
+        })
+    }
+
+    fn record(counters: &KeyspaceCounters, work: Work, stage: WorkStage) {
+        let counters = &counters[usize::from(work.txn_file)][stage as usize];
+        counters[0].inc_by(work.bytes as u64);
+        counters[1].inc_by(work.keys as u64);
+        counters[2].inc();
+    }
+
+    fn record_new_keyspace(&mut self, work: Work, stage: WorkStage) {
+        if !self.keyspaces.contains_key(&work.tenant) && self.keyspaces.len() < MAX_METRIC_KEYSPACES
+        {
+            let tenant = Self::counters(&self.family, &work.tenant.to_string());
+            self.keyspaces.insert(work.tenant, tenant);
+        }
+        let tenant = self.keyspaces.get(&work.tenant).unwrap_or(&self.overflow);
+        Self::record(tenant, work, stage);
+    }
+}
+
+/// Independent B/K/N, counted once at the named boundary. The admission
+/// counters are cumulative grants, not completions; unstarted cancellations
+/// are reported separately and never subtracted from monotonic counters.
+pub fn record_work(work: Work, stage: WorkStage) {
+    let counters = WORK.read();
+    if let Some(tenant) = counters.keyspaces.get(&work.tenant) {
+        WorkCounters::record(tenant, work, stage);
+        return;
+    }
+    if counters.keyspaces.len() >= MAX_METRIC_KEYSPACES {
+        WorkCounters::record(&counters.overflow, work, stage);
+        return;
+    }
+    drop(counters);
+    WORK.write().record_new_keyspace(work, stage);
+}
 
 lazy_static! {
+    static ref WORK: RwLock<WorkCounters> = RwLock::new(WorkCounters::new(
+        register_int_counter_vec!(
+            "tikv_storage_write_admission_work_total",
+            "Independent post-TxnFile pre-latch B/K/N; first 128 keyspaces per process plus overflow; off/bypass excluded",
+            &["keyspace", "path", "stage", "quantity"]
+        ).unwrap()
+    ));
+    static ref SOURCE: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_source",
+        "Exact controller input: WAL/apply batch age peak (seconds), pending batches, LSM ratio, generation and source age (seconds); unavailable values are NaN",
+        &["domain", "kind"]
+    ).unwrap();
+    static ref SOURCE_VALUES: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_source_observation",
+        "New source epochs only: WAL/apply batch age peak in seconds, LSM occupancy ratio dimensionless",
+        &["domain"],
+        vec![0.0, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
+    ).unwrap();
+    static ref SAMPLES: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_write_admission_samples_total",
+        "Controller observations including repeated source epochs, by effective health",
+        &["domain", "health"]
+    ).unwrap();
+    static ref TRANSITIONS: IntCounterVec = register_int_counter_vec!(
+        "tikv_storage_write_admission_budget_changes_total",
+        "Controller state or rate changes, labeled by resulting reason",
+        &["reason"]
+    ).unwrap();
+    static ref SAMPLE_INTERVALS: HistogramVec = register_histogram_vec!(
+        "tikv_storage_write_admission_sample_interval_seconds",
+        "Actual monotonic time between pressure observations",
+        &[],
+        vec![0.05, 0.1, 0.11, 0.15, 0.2, 0.3, 0.5, 1.0, 5.0]
+    ).unwrap();
     static ref STATE: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_state",
         "Current admission mode/state (one-hot)",
@@ -52,7 +179,7 @@ lazy_static! {
     .unwrap();
 }
 
-pub fn record<T>(c: &Controller<T>, p: Pressure) {
+pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant) {
     for (name, mode) in [
         ("off", Mode::Off),
         ("dryrun", Mode::DryRun),
@@ -89,6 +216,7 @@ pub fn record<T>(c: &Controller<T>, p: Pressure) {
     }
     for (name, value) in [
         ("rate", c.rate.unwrap_or(0.0)),
+        ("recent_cost_rate", c.recent_rate().unwrap_or(f64::NAN)),
         ("tokens", c.tokens),
         ("memory_pressure", if c.memory_pressure { 1.0 } else { 0.0 }),
         ("pending_bytes", c.pending_bytes as f64),
@@ -100,21 +228,127 @@ pub fn record<T>(c: &Controller<T>, p: Pressure) {
         RESOURCES.with_label_values(&[name]).set(value);
     }
     for (name, sample) in [("wal", p.wal), ("apply", p.apply), ("lsm", p.lsm)] {
-        let max_age = if name == "lsm" {
-            LSM_MAX_AGE
-        } else {
-            SAMPLE_INTERVAL * 5
-        };
-        let health = if sample.at.elapsed() > max_age {
-            Health::Unknown
-        } else {
-            sample.health
-        };
+        let age = now.saturating_duration_since(sample.at).as_secs_f64();
+        SOURCE.with_label_values(&[name, "age_seconds"]).set(age);
+        SOURCE
+            .with_label_values(&[name, "generation"])
+            .set(sample.generation as f64);
+        let health = effective_health(sample, name, now);
         PRESSURE.with_label_values(&[name]).set(match health {
             Health::Unknown => -1.0,
             Health::Healthy => 0.0,
             Health::Pressured => 1.0,
         });
+        SAMPLES
+            .with_label_values(&[
+                name,
+                match health {
+                    Health::Unknown => "unknown",
+                    Health::Healthy => "healthy",
+                    Health::Pressured => "pressured",
+                },
+            ])
+            .inc();
+    }
+}
+
+/// A per-scheduler diagnostic cursor. It never changes controller state or
+/// refreshes producer timestamps. Raw values and transitions share one tick.
+#[derive(Default)]
+pub struct Diagnostics {
+    started_at: Option<Instant>,
+    last_sample: Option<Instant>,
+    generations: [u64; 3],
+    health: [Option<Health>; 3],
+}
+
+impl Diagnostics {
+    fn new_source_value(
+        &mut self,
+        index: usize,
+        generation: u64,
+        value: Option<f64>,
+    ) -> Option<f64> {
+        if generation <= self.generations[index] {
+            return None;
+        }
+        self.generations[index] = generation;
+        value.filter(|value| value.is_finite() && *value >= 0.0)
+    }
+
+    pub fn record<T>(
+        &mut self,
+        c: &Controller<T>,
+        observation: Observation,
+        before: (State, Option<f64>),
+        now: Instant,
+    ) {
+        let p = observation.pressure;
+        let elapsed = now
+            .saturating_duration_since(*self.started_at.get_or_insert(now))
+            .as_secs_f64();
+        record(c, p, now);
+        if let Some(last) = self.last_sample.replace(now) {
+            SAMPLE_INTERVALS
+                .with_label_values(&[])
+                .observe(now.saturating_duration_since(last).as_secs_f64());
+        }
+        for (index, (name, sample, value, pending)) in [
+            (
+                "wal",
+                p.wal,
+                observation.wal.map(|(_, age)| age.as_secs_f64()),
+                observation.wal.map(|(count, _)| count),
+            ),
+            (
+                "apply",
+                p.apply,
+                observation.apply.map(|(_, age)| age.as_secs_f64()),
+                observation.apply.map(|(count, _)| count),
+            ),
+            ("lsm", p.lsm, observation.lsm_ratio, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            SOURCE
+                .with_label_values(&[name, "value"])
+                .set(value.unwrap_or(f64::NAN));
+            if name != "lsm" {
+                SOURCE
+                    .with_label_values(&[name, "pending_batches"])
+                    .set(pending.map_or(f64::NAN, |count| count as f64));
+            }
+            if let Some(value) = self.new_source_value(index, sample.generation, value) {
+                SOURCE_VALUES.with_label_values(&[name]).observe(value);
+            }
+            let age = now.saturating_duration_since(sample.at);
+            let health = effective_health(sample, name, now);
+            if self.health[index] != Some(health) {
+                info!("write admission pressure changed";
+                    "domain" => name, "previous_health" => ?self.health[index],
+                    "health" => ?health, "value" => ?value, "pending_batches" => ?pending,
+                    "generation" => sample.generation, "source_age_seconds" => age.as_secs_f64(),
+                    "sampler_elapsed_seconds" => elapsed);
+                self.health[index] = Some(health);
+            }
+        }
+        if before != (c.state, c.rate) {
+            TRANSITIONS.with_label_values(&[c.reason]).inc();
+            // At most one record per controller sample, normally <= 2/s while
+            // adjusting. No request data or per-tenant labels enter this log.
+            info!("write admission budget changed";
+                "mode" => ?c.mode, "state" => ?c.state, "reason" => c.reason,
+                "previous_rate" => ?before.1, "rate" => ?c.rate,
+                "recent_cost_rate" => ?c.recent_rate(), "tokens" => c.tokens,
+                "wal" => ?observation.wal, "apply" => ?observation.apply,
+                "lsm_ratio" => ?observation.lsm_ratio,
+                "wal_generation" => p.wal.generation,
+                "apply_generation" => p.apply.generation,
+                "lsm_generation" => p.lsm.generation,
+                "sampler_elapsed_seconds" => elapsed,
+                "lsm_age_seconds" => now.saturating_duration_since(p.lsm.at).as_secs_f64());
+        }
     }
 }
 
@@ -122,4 +356,128 @@ pub fn outcome(outcome: &str, waited: std::time::Duration) {
     OUTCOMES.with_label_values(&[outcome]).inc();
     WAIT.with_label_values(&[outcome])
         .observe(waited.as_secs_f64());
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus::{Opts, core::Collector};
+
+    use super::*;
+
+    fn counters() -> WorkCounters {
+        WorkCounters::new(
+            IntCounterVec::new(
+                Opts::new("test_work", "test"),
+                &["keyspace", "path", "stage", "quantity"],
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_diagnostics_count_only_new_valid_source_epochs() {
+        let mut diagnostics = Diagnostics::default();
+        assert_eq!(diagnostics.new_source_value(2, 0, None), None);
+        assert_eq!(diagnostics.new_source_value(2, 1, Some(1.5)), Some(1.5));
+        assert_eq!(diagnostics.new_source_value(2, 1, Some(1.5)), None);
+        assert_eq!(diagnostics.new_source_value(2, 2, Some(f64::NAN)), None);
+        assert_eq!(diagnostics.new_source_value(2, 3, Some(-1.0)), None);
+        assert_eq!(diagnostics.new_source_value(2, 4, Some(0.0)), Some(0.0));
+        assert_eq!(diagnostics.new_source_value(0, 1, Some(0.02)), Some(0.02));
+        assert_eq!(diagnostics.generations, [1, 0, 4]);
+    }
+
+    #[test]
+    fn test_diagnostic_staleness_matches_fast_and_lsm_domains() {
+        let now = Instant::now();
+        let sample = Sample {
+            generation: 1,
+            at: now,
+            health: Health::Healthy,
+        };
+        let later = now + std::time::Duration::from_millis(501);
+        assert_eq!(effective_health(sample, "wal", later), Health::Unknown);
+        assert_eq!(effective_health(sample, "apply", later), Health::Unknown);
+        assert_eq!(effective_health(sample, "lsm", later), Health::Healthy);
+        assert_eq!(
+            effective_health(sample, "lsm", now + LSM_MAX_AGE + SAMPLE_INTERVAL),
+            Health::Unknown
+        );
+        assert_eq!(
+            effective_health(
+                Sample {
+                    health: Health::Unknown,
+                    ..sample
+                },
+                "wal",
+                now
+            ),
+            Health::Unknown
+        );
+    }
+
+    #[test]
+    fn test_work_counters_keep_independent_dimensions_and_cancellation() {
+        let mut counters = counters();
+        let normal = Work {
+            tenant: 7,
+            bytes: 1234,
+            keys: 9,
+            txn_file: false,
+        };
+        let file = Work {
+            tenant: 7,
+            bytes: 65536,
+            keys: 0,
+            txn_file: true,
+        };
+        for work in [normal, file] {
+            for stage in [WorkStage::Offered, WorkStage::Admitted, WorkStage::Canceled] {
+                counters.record_new_keyspace(work, stage);
+            }
+        }
+        let tenant = &counters.keyspaces[&7];
+        for (path, work) in [normal, file].into_iter().enumerate() {
+            assert_eq!(tenant[path][WorkStage::DryRun as usize][2].get(), 0);
+            for stage in [WorkStage::Offered, WorkStage::Admitted, WorkStage::Canceled] {
+                let totals = &tenant[path][stage as usize];
+                assert_eq!(totals[0].get(), work.bytes as u64);
+                assert_eq!(totals[1].get(), work.keys as u64);
+                assert_eq!(totals[2].get(), 1);
+                assert_eq!(
+                    work.cost(),
+                    Some(
+                        totals[0].get()
+                            + super::super::controller::KEY_COST * totals[1].get()
+                            + super::super::controller::REQUEST_COST * totals[2].get()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_keyspace_churn_has_a_lifetime_cardinality_bound() {
+        let mut counters = counters();
+        for tenant in 0..1000 {
+            counters.record_new_keyspace(
+                Work {
+                    tenant,
+                    bytes: 100,
+                    keys: 2,
+                    txn_file: false,
+                },
+                WorkStage::DryRun,
+            );
+        }
+        assert_eq!(counters.keyspaces.len(), MAX_METRIC_KEYSPACES);
+        assert_eq!(
+            counters.overflow[0][0][2].get(),
+            1000 - MAX_METRIC_KEYSPACES as u64
+        );
+        assert_eq!(
+            counters.family.collect()[0].get_metric().len(),
+            (MAX_METRIC_KEYSPACES + 1) * 24
+        );
+    }
 }

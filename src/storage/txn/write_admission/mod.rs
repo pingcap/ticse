@@ -30,9 +30,31 @@ pub enum Action<T> {
     Reject(T, Rejection),
 }
 
+/// The input to the cost formula at the post-TxnFile, pre-latch boundary.
+/// One instance represents one scheduler command, not one SQL transaction.
+#[derive(Clone, Copy, Debug)]
+pub struct Work {
+    pub tenant: u32,
+    pub bytes: usize,
+    pub keys: usize,
+    pub txn_file: bool,
+}
+
+impl Work {
+    pub fn cost(self) -> Option<u64> {
+        Request::cost(self.bytes, self.keys)
+    }
+}
+
+struct Measured<T> {
+    payload: T,
+    work: Work,
+}
+
 /// Shared state of one scheduler. Pending payloads must not own this scheduler.
 pub struct Admission<T> {
-    controller: Mutex<Controller<T>>,
+    controller: Mutex<Controller<Measured<T>>>,
+    diagnostics: Mutex<metrics::Diagnostics>,
     mode: AtomicU8,
     pub notify: Notify,
 }
@@ -43,6 +65,7 @@ impl<T> Admission<T> {
         controller.set_mode(mode, Instant::now());
         Arc::new(Self {
             controller: Mutex::new(controller),
+            diagnostics: Mutex::new(metrics::Diagnostics::default()),
             mode: AtomicU8::new(mode as u8),
             notify: Notify::new(),
         })
@@ -64,15 +87,16 @@ impl<T> Admission<T> {
 
     /// DryRun never rejects even an invalid estimate. Return false if Auto won
     /// the mode-change race, so the caller proceeds with real queue admission.
-    pub fn observe_if_unenforced(&self, cost: Option<u64>) -> bool {
+    pub fn observe_if_unenforced(&self, work: Work) -> bool {
         let mut controller = self.controller.lock();
         if controller.mode == Mode::Auto {
             return false;
         }
         if controller.mode == Mode::DryRun {
-            if let Some(cost) = cost {
+            if let Some(cost) = work.cost() {
                 controller.observe(cost, Instant::now());
                 metrics::OBSERVED_COST.inc_by(cost);
+                metrics::record_work(work, metrics::WorkStage::DryRun);
             } else {
                 metrics::OUTCOMES
                     .with_label_values(&["invalid_estimate"])
@@ -84,22 +108,45 @@ impl<T> Admission<T> {
 
     /// Queues Auto traffic; Off and DryRun return it unchanged. A concurrent
     /// mode switch is resolved under the same lock as queue insertion.
-    pub fn submit(self: &Arc<Self>, request: Request, payload: T) -> Option<Action<T>> {
+    pub fn submit(
+        self: &Arc<Self>,
+        work: Work,
+        memory: usize,
+        deadline: Instant,
+        payload: T,
+    ) -> Option<Action<T>> {
         let now = Instant::now();
         let mut controller = self.controller.lock();
         let action = match controller.mode {
             Mode::Off => Some(Action::Run(payload, None)),
             Mode::DryRun => {
-                controller.observe(request.cost, now);
-                metrics::OBSERVED_COST.inc_by(request.cost);
+                if let Some(cost) = work.cost() {
+                    controller.observe(cost, now);
+                    metrics::OBSERVED_COST.inc_by(cost);
+                    metrics::record_work(work, metrics::WorkStage::DryRun);
+                } else {
+                    metrics::OUTCOMES
+                        .with_label_values(&["invalid_estimate"])
+                        .inc();
+                }
                 Some(Action::Run(payload, None))
             }
             Mode::Auto => {
+                let Some(cost) = work.cost() else {
+                    return Some(Action::Reject(payload, Rejection::Memory));
+                };
+                metrics::record_work(work, metrics::WorkStage::Offered);
+                let request = Request {
+                    tenant: work.tenant,
+                    cost,
+                    memory: memory.saturating_add(std::mem::size_of::<Work>()),
+                    deadline,
+                };
                 controller.memory_pressure =
                     tikv_util::sys::memory_usage_over_throttling_level().is_some();
-                match controller.enqueue(request, payload, now) {
+                match controller.enqueue(request, Measured { payload, work }, now) {
                     Ok(()) => controller.poll(now).map(|decision| self.wrap(decision)),
-                    Err((payload, reason)) => Some(Action::Reject(payload, reason)),
+                    Err((measured, reason)) => Some(Action::Reject(measured.payload, reason)),
                 }
             }
         };
@@ -108,20 +155,22 @@ impl<T> Admission<T> {
         action
     }
 
-    fn wrap(self: &Arc<Self>, decision: Decision<T>) -> Action<T> {
+    fn wrap(self: &Arc<Self>, decision: Decision<Measured<T>>) -> Action<T> {
         match decision {
-            Decision::Run(payload, reservation) => {
+            Decision::Run(measured, reservation) => {
                 metrics::ADMITTED_COST.inc_by(reservation.cost);
+                metrics::record_work(measured.work, metrics::WorkStage::Admitted);
                 Action::Run(
-                    payload,
+                    measured.payload,
                     Some(Permit {
                         admission: self.clone(),
                         reservation: Some(reservation),
+                        work: measured.work,
                         started: false,
                     }),
                 )
             }
-            Decision::Reject(payload, reason) => Action::Reject(payload, reason),
+            Decision::Reject(measured, reason) => Action::Reject(measured.payload, reason),
         }
     }
 
@@ -135,11 +184,15 @@ impl<T> Admission<T> {
         decision.map(|decision| self.wrap(decision))
     }
 
-    pub fn update_pressure(&self, pressure: Pressure) {
+    pub fn update_pressure(&self, observation: Observation) {
         let mut controller = self.controller.lock();
+        let now = Instant::now();
+        let before = (controller.state, controller.rate);
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
-        controller.update_pressure(pressure, Instant::now());
-        metrics::record(&controller, pressure);
+        controller.update_pressure(observation.pressure, now);
+        self.diagnostics
+            .lock()
+            .record(&controller, observation, before, now);
     }
 
     pub fn next_wakeup(&self) -> Instant {
@@ -163,6 +216,7 @@ impl<T> Admission<T> {
 pub struct Permit<T> {
     admission: Arc<Admission<T>>,
     reservation: Option<Reservation>,
+    work: Work,
     started: bool,
 }
 
@@ -174,6 +228,9 @@ impl<T> Permit<T> {
 
 impl<T> Drop for Permit<T> {
     fn drop(&mut self) {
+        if !self.started {
+            metrics::record_work(self.work, metrics::WorkStage::Canceled);
+        }
         self.admission.controller.lock().complete(
             self.reservation.take().unwrap(),
             self.started,
@@ -191,29 +248,52 @@ pub struct Sampler {
     generation: u64,
 }
 
+/// Values read exactly once from the producers on one sampler tick. Fast ages
+/// are max(oldest outstanding age, completed peak since the previous sample),
+/// not completion percentiles. An absent producer is not a healthy zero.
+#[derive(Clone, Copy, Debug)]
+pub struct Observation {
+    pub pressure: Pressure,
+    pub wal: Option<(usize, Duration)>,
+    pub apply: Option<(usize, Duration)>,
+    pub lsm_ratio: Option<f64>,
+}
+
 impl Sampler {
     pub fn new() -> Self {
         Self { generation: 0 }
     }
 
-    pub fn sample(&mut self, engine: Option<&kvengine::Engine>) -> Pressure {
+    pub fn sample(&mut self, engine: Option<&kvengine::Engine>) -> Observation {
+        self.sample_at(engine.map(|engine| &engine.write_pressure), Instant::now())
+    }
+
+    fn sample_at(
+        &mut self,
+        source: Option<&kvengine::write_pressure::WritePressure>,
+        now: Instant,
+    ) -> Observation {
         self.generation += 1;
-        let now = Instant::now();
         let unknown = Sample {
             generation: self.generation,
             at: now,
             health: Health::Unknown,
         };
-        let mut pressure = Pressure {
-            wal: unknown,
-            apply: unknown,
-            lsm: Sample {
-                generation: 0,
-                ..unknown
+        let mut observation = Observation {
+            pressure: Pressure {
+                wal: unknown,
+                apply: unknown,
+                lsm: Sample {
+                    generation: 0,
+                    ..unknown
+                },
             },
+            wal: None,
+            apply: None,
+            lsm_ratio: None,
         };
-        let Some(engine) = engine.filter(|engine| engine.write_pressure.is_supported()) else {
-            return pressure;
+        let Some(source) = source.filter(|source| source.is_supported()) else {
+            return observation;
         };
         let health = |age, threshold| {
             if age >= threshold {
@@ -222,13 +302,16 @@ impl Sampler {
                 Health::Healthy
             }
         };
-        let (_, wal_age) = engine.write_pressure.wal.sample(now);
-        let (_, apply_age) = engine.write_pressure.apply.sample(now);
+        let wal = source.wal.sample(now);
+        let apply = source.apply.sample(now);
+        observation.wal = Some(wal);
+        observation.apply = Some(apply);
         // Initial latency guardrails, independent of instance throughput/SKU.
-        pressure.wal.health = health(wal_age, Duration::from_millis(20));
-        pressure.apply.health = health(apply_age, Duration::from_millis(100));
-        if let Some(lsm) = engine.write_pressure.lsm() {
-            pressure.lsm = Sample {
+        observation.pressure.wal.health = health(wal.1, Duration::from_millis(20));
+        observation.pressure.apply.health = health(apply.1, Duration::from_millis(100));
+        if let Some(lsm) = source.lsm() {
+            observation.lsm_ratio = lsm.ratio;
+            observation.pressure.lsm = Sample {
                 generation: lsm.generation,
                 at: lsm.observed_at,
                 health: match lsm.ratio {
@@ -243,7 +326,7 @@ impl Sampler {
                 },
             };
         }
-        pressure
+        observation
     }
 }
 
@@ -260,24 +343,33 @@ mod tests {
         }
     }
 
-    fn request() -> Request {
-        Request {
+    fn work() -> Work {
+        Work {
             tenant: 1,
-            cost: 100,
-            memory: 100,
-            deadline: Instant::now() + Duration::from_secs(5),
+            bytes: 100,
+            keys: 2,
+            txn_file: false,
         }
+    }
+
+    fn submit(admission: &Arc<Admission<u64>>, payload: u64) -> Option<Action<u64>> {
+        admission.submit(
+            work(),
+            100,
+            Instant::now() + Duration::from_secs(5),
+            payload,
+        )
     }
 
     #[test]
     fn test_permit_holds_inflight_until_true_completion_and_survives_mode_switch() {
         let admission = Admission::new(limits(), Mode::Auto);
-        let Some(Action::Run(1, Some(mut permit))) = admission.submit(request(), 1) else {
+        let Some(Action::Run(1, Some(mut permit))) = submit(&admission, 1) else {
             panic!("first bootstrap probe must run");
         };
         permit.mark_started();
         assert_eq!(admission.usage(), (0, 1, 1));
-        assert!(admission.submit(request(), 2).is_none());
+        assert!(submit(&admission, 2).is_none());
         // An early RPC response does not drop the permit owned by TaskContext.
         assert_eq!(admission.usage(), (1, 1, 1));
         admission.set_mode(Mode::Off);
@@ -293,28 +385,104 @@ mod tests {
     #[test]
     fn test_dryrun_keeps_no_queue_or_tenant_state_and_never_rejects_estimates() {
         let admission = Admission::<u64>::new(limits(), Mode::DryRun);
-        assert!(admission.observe_if_unenforced(None));
-        let mut request = request();
-        request.memory = usize::MAX;
-        request.deadline = Instant::now();
+        let invalid = Work {
+            bytes: usize::MAX,
+            ..work()
+        };
+        assert!(admission.observe_if_unenforced(invalid));
+        let mut work = work();
         for i in 0..1000 {
-            request.tenant = i;
+            work.tenant = i;
             assert!(matches!(
-                admission.submit(request, i as u64),
+                admission.submit(work, usize::MAX, Instant::now(), i as u64),
                 Some(Action::Run(_, None))
             ));
         }
         assert_eq!(admission.usage(), (0, 0, 0));
         admission.set_mode(Mode::Auto);
-        assert!(!admission.observe_if_unenforced(Some(100)));
+        assert!(!admission.observe_if_unenforced(work));
+        assert!(matches!(
+            admission.submit(invalid, 100, Instant::now(), 0),
+            Some(Action::Reject(_, Rejection::Memory))
+        ));
     }
 
     #[test]
     fn test_missing_engine_is_unknown_in_every_domain() {
-        let sample = Sampler::new().sample(None);
+        let observation = Sampler::new().sample(None);
+        assert!(observation.wal.is_none());
+        assert!(observation.apply.is_none());
+        assert!(observation.lsm_ratio.is_none());
+        let sample = observation.pressure;
         assert_eq!(sample.wal.health, Health::Unknown);
         assert_eq!(sample.apply.health, Health::Unknown);
         assert_eq!(sample.lsm.health, Health::Unknown);
         assert_eq!(sample.lsm.generation, 0);
+    }
+
+    #[test]
+    fn test_sampler_preserves_raw_values_and_independent_source_clocks() {
+        let source = kvengine::write_pressure::WritePressure::default();
+        let mut sampler = Sampler::new();
+        assert!(
+            sampler
+                .sample_at(Some(&source), Instant::now())
+                .wal
+                .is_none()
+        );
+        source.attach_raftstore();
+        source.record_lsm(Some(1.5));
+        let lsm = source.lsm().unwrap();
+        let ticket = source.wal.start();
+        let now = Instant::now() + Duration::from_millis(25);
+        let first = sampler.sample_at(Some(&source), now);
+        let (count, age) = first.wal.unwrap();
+        assert_eq!(count, 1);
+        assert!(age >= Duration::from_millis(25));
+        assert_eq!(first.pressure.wal.health, Health::Pressured);
+        assert_eq!(first.apply, Some((0, Duration::ZERO)));
+        assert_eq!(first.lsm_ratio, Some(1.5));
+        let second = sampler.sample_at(Some(&source), now + Duration::from_millis(100));
+        assert_eq!(
+            second.pressure.wal.generation,
+            first.pressure.wal.generation + 1
+        );
+        assert_eq!(second.pressure.lsm.generation, lsm.generation);
+        assert_eq!(second.pressure.lsm.at, lsm.observed_at);
+        drop(ticket);
+        assert_eq!(
+            sampler
+                .sample_at(Some(&source), now + Duration::from_millis(200))
+                .wal
+                .unwrap()
+                .0,
+            0
+        );
+    }
+
+    #[test]
+    fn test_grant_retains_exact_work_until_unstarted_cancellation() {
+        let admission = Admission::new(limits(), Mode::Auto);
+        let work = Work {
+            tenant: 2,
+            bytes: 4096,
+            keys: 0,
+            txn_file: true,
+        };
+        let Some(Action::Run(1, Some(permit))) =
+            admission.submit(work, 100, Instant::now() + Duration::from_secs(1), 1)
+        else {
+            panic!("bootstrap grant");
+        };
+        assert_eq!(
+            permit.reservation.as_ref().unwrap().cost,
+            work.cost().unwrap()
+        );
+        assert_eq!(permit.work.bytes, work.bytes);
+        assert_eq!(permit.work.keys, 0);
+        assert!(permit.work.txn_file);
+        assert!(!permit.started);
+        drop(permit);
+        assert_eq!(admission.usage(), (0, 0, 0));
     }
 }

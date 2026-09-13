@@ -241,6 +241,12 @@ impl<T> Controller<T> {
         self.tenants.len()
     }
 
+    /// Latest nonempty cost observation window used when entering regulation.
+    /// DryRun measures passed-through traffic; Auto measures actual grants.
+    pub fn recent_rate(&self) -> Option<f64> {
+        self.recent_rate
+    }
+
     /// Dry-run records actual traffic only. It owns no shadow pending queue,
     /// virtual tenant state, or permits that could affect real requests.
     pub fn observe(&mut self, cost: u64, now: Instant) {
@@ -712,7 +718,7 @@ mod tests {
     fn run(c: &mut Controller<u64>, now: Instant) -> (u64, Reservation) {
         match c.poll(now).expect("expected admission") {
             Action::Run(payload, permit) => (payload, permit),
-            Action::Reject(_, reason) => panic!("unexpected rejection {:?}", reason),
+            Action::Reject(_, reason) => panic!("unexpected rejection {reason:?}"),
         }
     }
 

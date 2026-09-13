@@ -115,10 +115,8 @@ use crate::{
             txn_status_cache::TxnStatusCache,
             write_admission::{
                 self, Action as AdmissionAction, Admission, Mode as AdmissionMode, Permit,
-                Rejection, Sampler,
-                controller::{
-                    Limits as AdmissionLimits, Request as AdmissionRequest, SAMPLE_INTERVAL,
-                },
+                Rejection, Sampler, Work as AdmissionWork,
+                controller::{Limits as AdmissionLimits, SAMPLE_INTERVAL},
             },
         },
         types::StorageCallback,
@@ -1000,44 +998,49 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         {
             if let Some((keys, memory)) = task.cmd.admission_size() {
                 let now = std::time::Instant::now();
-                let cost = AdmissionRequest::cost(task.cmd.write_bytes(), keys);
-                if self.inner.write_admission.observe_if_unenforced(cost) {
-                    self.schedule_task(task, callback, prepared_latches, None);
+                // Generate hashes only once, without acquiring any latch. This
+                // also gives dryrun the same corrected keyspace ID as Auto.
+                let lock = task.cmd.gen_lock();
+                task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id);
+                let work = AdmissionWork {
+                    tenant: lock.keyspace_id,
+                    bytes: task.cmd.write_bytes(),
+                    keys,
+                    txn_file: matches!(&task.cmd, Command::TxnFile(_)),
+                };
+                if self.inner.write_admission.observe_if_unenforced(work) {
+                    self.schedule_task(task, callback, Some(lock), None);
                     return;
                 }
-                let Some(cost) = cost else {
+                if work.cost().is_none() {
                     callback.execute(ProcessResult::Failed {
                         err: StorageErrorInner::SchedTooBusy.into(),
                     });
                     return;
-                };
+                }
                 let Ok(remaining) = task.cmd.deadline().check() else {
                     callback.execute(ProcessResult::Failed {
                         err: StorageErrorInner::DeadlineExceeded.into(),
                     });
                     return;
                 };
-                // Compute hashes once, but acquire no latch or task slot here.
-                // Lock::new also fixes clients whose context lacks keyspace_id.
-                let lock = task.cmd.gen_lock();
-                task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id);
-                let request = AdmissionRequest {
-                    tenant: lock.keyspace_id,
-                    cost,
-                    memory: memory
-                        .saturating_add(std::mem::size_of::<PendingCommand>())
-                        .saturating_add(
-                            lock.required_hashes
-                                .capacity()
-                                .saturating_mul(std::mem::size_of::<u64>()),
-                        ),
-                    deadline: now + remaining.min(self.inner.write_admission_max_wait),
-                };
+                let memory = memory
+                    .saturating_add(std::mem::size_of::<PendingCommand>())
+                    .saturating_add(
+                        lock.required_hashes
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<u64>()),
+                    );
+                let deadline = now + remaining.min(self.inner.write_admission_max_wait);
                 let payload = PendingCommand {
                     task: Some((task, callback, lock)),
                     queued_at: now,
                 };
-                if let Some(action) = self.inner.write_admission.submit(request, payload) {
+                if let Some(action) = self
+                    .inner
+                    .write_admission
+                    .submit(work, memory, deadline, payload)
+                {
                     self.dispatch_admission(action);
                 }
                 return;
