@@ -80,18 +80,26 @@ fn test_endpoint_multibatch_before_min_ts_clamps_resolved_ts_at_prewrite_lock() 
     // This marker proves the MinTs was handled after the prewrite MultiBatch.
     wait_for_endpoint_tasks(&scheduler, region_id);
 
-    let resolved_ts = (0..10)
-        .find_map(|_| {
-            receive_event(true)
-                .resolved_ts
-                .as_ref()
-                .map(|resolved_ts| resolved_ts.ts)
-        })
-        .expect("endpoint did not emit a resolved timestamp after MinTs");
+    // Every resolved-ts event read after the MinTs barrier must respect the
+    // prewrite lock, so a stale pre-subscription event cannot mask a clamp
+    // regression. The lock is never resolved in this test, so no legitimate
+    // event can exceed start_ts.
+    let mut resolved_ts_events = 0;
+    for _ in 0..10 {
+        let event = receive_event(true);
+        if let Some(resolved_ts) = event.resolved_ts.as_ref() {
+            resolved_ts_events += 1;
+            assert!(
+                resolved_ts.ts <= start_ts.into_inner(),
+                "resolved ts advanced past the prewrite lock: {} > {}",
+                resolved_ts.ts,
+                start_ts.into_inner()
+            );
+        }
+    }
     assert!(
-        resolved_ts <= start_ts.into_inner(),
-        "resolved ts advanced past the prewrite lock: {resolved_ts} > {}",
-        start_ts.into_inner()
+        resolved_ts_events > 0,
+        "endpoint did not emit a resolved timestamp after MinTs"
     );
 
     drop(req_tx);
