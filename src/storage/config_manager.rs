@@ -335,8 +335,8 @@ mod tests {
             controller
                 .update(
                     changes
-                        .into_iter()
-                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .iter()
+                        .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                         .collect()
                 )
                 .is_err()
@@ -360,8 +360,8 @@ mod tests {
         controller
             .update(
                 changes
-                    .into_iter()
-                    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                    .iter()
+                    .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                     .collect(),
             )
             .unwrap();
