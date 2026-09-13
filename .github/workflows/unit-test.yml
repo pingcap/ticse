@@ -59,3 +59,16 @@ jobs:
         with:
           name: unit-test-junit-attempt-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml
+      - name: Run write admission tests
+        id: write_admission
+        env:
+          CARGO_INCREMENTAL: "0"
+        working-directory: ./
+        run: |
+          cargo nextest run -P ci -p tikv --lib --features testexport write_admission
+      - name: Upload write admission JUnit report
+        if: always() && steps.write_admission.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: write-admission-junit-attempt-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
