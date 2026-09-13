@@ -527,6 +527,15 @@ Callback management.
 - `PendingCmdQueue` keeps callbacks ordered by index and term.
 - Conf change callbacks are separated from normal callbacks.
 - Stale callbacks are notified when terms advance or roles change.
+- CDC apply-response fence: before invoking a successful applied callback
+  for a prewrite-class command (`Prewrite`, `OnePc`, locked-state
+  `TxnFileRef`) on a CDC-observed region, the applier cuts the current
+  command batch and synchronously flushes it to the CDC observer. The
+  callback is released only after the CDC task queue accepts the batch,
+  preserving `MultiBatch enqueue -> applied response -> commit ts
+  allocation` so CDC resolved-ts cannot advance past a lock it has not
+  seen. Queue acceptance is fail-closed: the CDC observer reclaims the
+  charged memory quota and panics if the batch is rejected.
 
 ## Preprocess pipeline (metadata and ordering)
 Preprocess is a rfstore specific step performed on the raft thread.

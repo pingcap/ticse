@@ -150,7 +150,7 @@ impl CmdObserver for CdcObserver {
         let trace_meta = MultiBatchTraceMeta::from_batches(&cmd_batches);
         #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
         let trace_task_sequence = trace_meta.record_enqueue_attempt();
-        let schedule_result = self.sched.schedule(Task::MultiBatch {
+        let schedule_result = self.sched.schedule_force(Task::MultiBatch {
             multi: cmd_batches,
             old_value_cb: Box::new(get_old_value),
             txn_file_loader,
@@ -196,7 +196,7 @@ impl RoleObserver for CdcObserver {
                     observe_id,
                     err: CdcError::request(store_err.into()),
                 };
-                if let Err(e) = self.sched.schedule(Task::Deregister(deregister)) {
+                if let Err(e) = self.sched.schedule_force(Task::Deregister(deregister)) {
                     error!("cdc schedule cdc task failed"; "error" => ?e);
                 }
             }
@@ -225,7 +225,7 @@ impl RegionChangeObserver for CdcObserver {
                         observe_id,
                         err: CdcError::request(store_err.into()),
                     };
-                    if let Err(e) = self.sched.schedule(Task::Deregister(deregister)) {
+                    if let Err(e) = self.sched.schedule_force(Task::Deregister(deregister)) {
                         error!("cdc schedule cdc task failed"; "error" => ?e);
                     }
                 }
