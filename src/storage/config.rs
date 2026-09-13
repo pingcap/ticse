@@ -920,6 +920,8 @@ impl MaxTsConfig {
 pub struct WriteAdmissionConfig {
     /// off (default), dryrun (observations only), or auto (enforce admission).
     pub mode: String,
+    /// Opt-in calibration metrics and transition logs; independent of mode.
+    pub enable_detailed_diagnostics: bool,
     /// Maximum time retained before acquiring any scheduler latch.
     #[online_config(skip)]
     pub max_wait: ReadableDuration,
@@ -929,6 +931,7 @@ impl Default for WriteAdmissionConfig {
     fn default() -> Self {
         Self {
             mode: "off".to_owned(),
+            enable_detailed_diagnostics: false,
             max_wait: ReadableDuration::secs(3),
         }
     }
@@ -952,6 +955,7 @@ mod tests {
     fn test_write_admission_config_validation() {
         let mut config = WriteAdmissionConfig::default();
         assert_eq!(config.mode, "off");
+        assert!(!config.enable_detailed_diagnostics);
         for mode in ["off", "dryrun", "auto"] {
             config.mode = mode.to_owned();
             config.validate().unwrap();
@@ -963,6 +967,19 @@ mod tests {
             config.max_wait = ReadableDuration::secs(wait);
             assert!(config.validate().is_err());
         }
+    }
+
+    #[test]
+    fn test_write_admission_diagnostics_default_and_config_roundtrip() {
+        let config: WriteAdmissionConfig = toml::from_str("mode = 'auto'").unwrap();
+        assert!(!config.enable_detailed_diagnostics);
+        let config: WriteAdmissionConfig =
+            toml::from_str("mode = 'dryrun'\nenable-detailed-diagnostics = true").unwrap();
+        assert!(config.enable_detailed_diagnostics);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
     }
 
     #[test]

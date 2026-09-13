@@ -718,7 +718,7 @@ mod tests {
     fn run(c: &mut Controller<u64>, now: Instant) -> (u64, Reservation) {
         match c.poll(now).expect("expected admission") {
             Action::Run(payload, permit) => (payload, permit),
-            Action::Reject(_, reason) => panic!("unexpected rejection {reason:?}"),
+            Action::Reject(_, reason) => panic!("unexpected rejection {:?}", reason),
         }
     }
 

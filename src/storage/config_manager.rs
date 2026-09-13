@@ -82,6 +82,12 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
                     .unwrap()
                     .set_write_admission_mode(&mode)?;
             }
+            if let Some(enabled) = write_admission.remove("enable_detailed_diagnostics") {
+                self.scheduler
+                    .lock()
+                    .unwrap()
+                    .set_write_admission_detailed_diagnostics(enabled.into());
+            }
         }
         if let Some(ConfigValue::Module(mut io_rate_limit)) = change.remove("io_rate_limit") {
             if let Some(limit) = io_rate_limit.remove("max_bytes_per_sec") {
@@ -227,6 +233,44 @@ mod tests {
         mgr.dispatch(change).unwrap();
         assert_eq!(scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
         assert_eq!(other_scheduler.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+    }
+
+    #[test]
+    fn test_write_admission_diagnostics_can_be_updated_online() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.storage.write_admission.mode = "auto".to_owned();
+        cfg.storage.write_admission.enable_detailed_diagnostics = true;
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let scheduler = storage.get_scheduler();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                scheduler.clone(),
+                storage.get_runtime_config(),
+                false,
+            )),
+        );
+        assert!(scheduler.write_admission_detailed_diagnostics_enabled());
+        for enabled in [false, true, false] {
+            controller
+                .update_config(
+                    "storage.write-admission.enable-detailed-diagnostics",
+                    &enabled.to_string(),
+                )
+                .unwrap();
+            assert_eq!(
+                scheduler.write_admission_detailed_diagnostics_enabled(),
+                enabled
+            );
+        }
     }
 
     #[test]

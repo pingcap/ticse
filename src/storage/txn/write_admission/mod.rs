@@ -9,7 +9,7 @@ mod metrics;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -48,24 +48,28 @@ impl Work {
 
 struct Measured<T> {
     payload: T,
-    work: Work,
+    // Snapshot at submission: switching diagnostics must not split a request's
+    // offered/admitted/canceled counters across different measurement cohorts.
+    diagnostic_work: Option<Work>,
 }
 
 /// Shared state of one scheduler. Pending payloads must not own this scheduler.
 pub struct Admission<T> {
     controller: Mutex<Controller<Measured<T>>>,
     diagnostics: Mutex<metrics::Diagnostics>,
+    detailed_diagnostics: AtomicBool,
     mode: AtomicU8,
     pub notify: Notify,
 }
 
 impl<T> Admission<T> {
-    pub fn new(limits: Limits, mode: Mode) -> Arc<Self> {
+    pub fn new(limits: Limits, mode: Mode, detailed_diagnostics: bool) -> Arc<Self> {
         let mut controller = Controller::new(limits, Instant::now());
         controller.set_mode(mode, Instant::now());
         Arc::new(Self {
             controller: Mutex::new(controller),
             diagnostics: Mutex::new(metrics::Diagnostics::default()),
+            detailed_diagnostics: AtomicBool::new(detailed_diagnostics),
             mode: AtomicU8::new(mode as u8),
             notify: Notify::new(),
         })
@@ -73,6 +77,20 @@ impl<T> Admission<T> {
 
     pub fn is_off(&self) -> bool {
         self.mode.load(Ordering::Acquire) == Mode::Off as u8
+    }
+
+    #[cfg(test)]
+    pub fn detailed_diagnostics_enabled(&self) -> bool {
+        self.detailed_diagnostics.load(Ordering::Relaxed)
+    }
+
+    /// Toggle calibration-only measurements without resetting the controller.
+    /// Existing measured requests finish accounting even after disabling it.
+    pub fn set_detailed_diagnostics(&self, enabled: bool) {
+        let _controller = self.controller.lock();
+        if self.detailed_diagnostics.swap(enabled, Ordering::Relaxed) != enabled {
+            self.diagnostics.lock().pause();
+        }
     }
 
     pub fn set_mode(&self, mode: Mode) {
@@ -96,7 +114,9 @@ impl<T> Admission<T> {
             if let Some(cost) = work.cost() {
                 controller.observe(cost, Instant::now());
                 metrics::OBSERVED_COST.inc_by(cost);
-                metrics::record_work(work, metrics::WorkStage::DryRun);
+                if self.detailed_diagnostics.load(Ordering::Relaxed) {
+                    metrics::record_work(work, metrics::WorkStage::DryRun);
+                }
             } else {
                 metrics::OUTCOMES
                     .with_label_values(&["invalid_estimate"])
@@ -117,13 +137,19 @@ impl<T> Admission<T> {
     ) -> Option<Action<T>> {
         let now = Instant::now();
         let mut controller = self.controller.lock();
+        let diagnostic_work = self
+            .detailed_diagnostics
+            .load(Ordering::Relaxed)
+            .then_some(work);
         let action = match controller.mode {
             Mode::Off => Some(Action::Run(payload, None)),
             Mode::DryRun => {
                 if let Some(cost) = work.cost() {
                     controller.observe(cost, now);
                     metrics::OBSERVED_COST.inc_by(cost);
-                    metrics::record_work(work, metrics::WorkStage::DryRun);
+                    if let Some(work) = diagnostic_work {
+                        metrics::record_work(work, metrics::WorkStage::DryRun);
+                    }
                 } else {
                     metrics::OUTCOMES
                         .with_label_values(&["invalid_estimate"])
@@ -135,16 +161,24 @@ impl<T> Admission<T> {
                 let Some(cost) = work.cost() else {
                     return Some(Action::Reject(payload, Rejection::Memory));
                 };
-                metrics::record_work(work, metrics::WorkStage::Offered);
+                if let Some(work) = diagnostic_work {
+                    metrics::record_work(work, metrics::WorkStage::Offered);
+                }
                 let request = Request {
                     tenant: work.tenant,
                     cost,
-                    memory: memory.saturating_add(std::mem::size_of::<Work>()),
+                    memory: memory.saturating_add(
+                        std::mem::size_of::<Measured<T>>() - std::mem::size_of::<T>(),
+                    ),
                     deadline,
                 };
                 controller.memory_pressure =
                     tikv_util::sys::memory_usage_over_throttling_level().is_some();
-                match controller.enqueue(request, Measured { payload, work }, now) {
+                let measured = Measured {
+                    payload,
+                    diagnostic_work,
+                };
+                match controller.enqueue(request, measured, now) {
                     Ok(()) => controller.poll(now).map(|decision| self.wrap(decision)),
                     Err((measured, reason)) => Some(Action::Reject(measured.payload, reason)),
                 }
@@ -159,13 +193,15 @@ impl<T> Admission<T> {
         match decision {
             Decision::Run(measured, reservation) => {
                 metrics::ADMITTED_COST.inc_by(reservation.cost);
-                metrics::record_work(measured.work, metrics::WorkStage::Admitted);
+                if let Some(work) = measured.diagnostic_work {
+                    metrics::record_work(work, metrics::WorkStage::Admitted);
+                }
                 Action::Run(
                     measured.payload,
                     Some(Permit {
                         admission: self.clone(),
                         reservation: Some(reservation),
-                        work: measured.work,
+                        diagnostic_work: measured.diagnostic_work,
                         started: false,
                     }),
                 )
@@ -190,9 +226,13 @@ impl<T> Admission<T> {
         let before = (controller.state, controller.rate);
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
         controller.update_pressure(observation.pressure, now);
-        self.diagnostics
-            .lock()
-            .record(&controller, observation, before, now);
+        let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
+        metrics::record(&controller, observation.pressure, now, detailed);
+        if detailed {
+            self.diagnostics
+                .lock()
+                .record(&controller, observation, before, now);
+        }
     }
 
     pub fn next_wakeup(&self) -> Instant {
@@ -216,7 +256,7 @@ impl<T> Admission<T> {
 pub struct Permit<T> {
     admission: Arc<Admission<T>>,
     reservation: Option<Reservation>,
-    work: Work,
+    diagnostic_work: Option<Work>,
     started: bool,
 }
 
@@ -229,7 +269,9 @@ impl<T> Permit<T> {
 impl<T> Drop for Permit<T> {
     fn drop(&mut self) {
         if !self.started {
-            metrics::record_work(self.work, metrics::WorkStage::Canceled);
+            if let Some(work) = self.diagnostic_work {
+                metrics::record_work(work, metrics::WorkStage::Canceled);
+            }
         }
         self.admission.controller.lock().complete(
             self.reservation.take().unwrap(),
@@ -363,7 +405,7 @@ mod tests {
 
     #[test]
     fn test_permit_holds_inflight_until_true_completion_and_survives_mode_switch() {
-        let admission = Admission::new(limits(), Mode::Auto);
+        let admission = Admission::new(limits(), Mode::Auto, false);
         let Some(Action::Run(1, Some(mut permit))) = submit(&admission, 1) else {
             panic!("first bootstrap probe must run");
         };
@@ -384,7 +426,7 @@ mod tests {
 
     #[test]
     fn test_dryrun_keeps_no_queue_or_tenant_state_and_never_rejects_estimates() {
-        let admission = Admission::<u64>::new(limits(), Mode::DryRun);
+        let admission = Admission::<u64>::new(limits(), Mode::DryRun, false);
         let invalid = Work {
             bytes: usize::MAX,
             ..work()
@@ -462,7 +504,7 @@ mod tests {
 
     #[test]
     fn test_grant_retains_exact_work_until_unstarted_cancellation() {
-        let admission = Admission::new(limits(), Mode::Auto);
+        let admission = Admission::new(limits(), Mode::Auto, true);
         let work = Work {
             tenant: 2,
             bytes: 4096,
@@ -478,10 +520,54 @@ mod tests {
             permit.reservation.as_ref().unwrap().cost,
             work.cost().unwrap()
         );
-        assert_eq!(permit.work.bytes, work.bytes);
-        assert_eq!(permit.work.keys, 0);
-        assert!(permit.work.txn_file);
+        let measured = permit.diagnostic_work.unwrap();
+        assert_eq!(measured.bytes, work.bytes);
+        assert_eq!(measured.keys, 0);
+        assert!(measured.txn_file);
         assert!(!permit.started);
+        drop(permit);
+        assert_eq!(admission.usage(), (0, 0, 0));
+    }
+
+    #[test]
+    fn test_diagnostics_toggle_preserves_controller_and_request_cohorts() {
+        let mut limits = limits();
+        limits.inflight_count = 1;
+        let admission = Admission::new(limits, Mode::Auto, false);
+        admission.controller.lock().state = controller::State::Open;
+        let Some(Action::Run(1, Some(permit))) = submit(&admission, 1) else {
+            panic!("bootstrap grant");
+        };
+        assert!(permit.diagnostic_work.is_none());
+        assert!(submit(&admission, 2).is_none());
+        let state = {
+            let c = admission.controller.lock();
+            (c.mode, c.state, c.rate, c.tokens)
+        };
+        admission.set_detailed_diagnostics(true);
+        {
+            let c = admission.controller.lock();
+            assert_eq!((c.mode, c.state, c.rate, c.tokens), state);
+        }
+        assert_eq!(admission.usage(), (1, 1, 1));
+        drop(permit);
+        let Some(Action::Run(2, Some(permit))) = admission.poll() else {
+            panic!("queued unmeasured request must keep its cohort");
+        };
+        assert!(permit.diagnostic_work.is_none());
+        assert!(submit(&admission, 3).is_none());
+        admission.set_detailed_diagnostics(false);
+        drop(permit);
+        let Some(Action::Run(3, Some(permit))) = admission.poll() else {
+            panic!("queued measured request must keep its cohort");
+        };
+        assert!(permit.diagnostic_work.is_some());
+        assert!(!permit.started);
+        drop(permit);
+        let Some(Action::Run(4, Some(permit))) = submit(&admission, 4) else {
+            panic!("new request after disabling diagnostics");
+        };
+        assert!(permit.diagnostic_work.is_none());
         drop(permit);
         assert_eq!(admission.usage(), (0, 0, 0));
     }

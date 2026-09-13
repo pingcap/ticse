@@ -748,6 +748,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     inflight_count: config.scheduler_worker_pool_size.saturating_mul(64).max(1),
                 },
                 AdmissionMode::try_from(config.write_admission.mode.as_str()).unwrap(),
+                config.write_admission.enable_detailed_diagnostics,
             ),
             write_admission_max_wait: config.write_admission.max_wait.0,
             running_write_bytes: AtomicUsize::new(0).into(),
@@ -2689,6 +2690,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .write_admission
             .set_mode(AdmissionMode::try_from(mode)?);
         Ok(())
+    }
+
+    /// Changes detailed observability without changing admission mode or
+    /// budget.
+    pub fn set_write_admission_detailed_diagnostics(&self, enabled: bool) {
+        self.inner.write_admission.set_detailed_diagnostics(enabled);
+    }
+
+    #[cfg(test)]
+    pub fn write_admission_detailed_diagnostics_enabled(&self) -> bool {
+        self.inner.write_admission.detailed_diagnostics_enabled()
     }
 
     fn dispatch_admission(&self, action: AdmissionAction<PendingCommand>) {

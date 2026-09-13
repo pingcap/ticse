@@ -179,7 +179,7 @@ lazy_static! {
     .unwrap();
 }
 
-pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant) {
+pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
     for (name, mode) in [
         ("off", Mode::Off),
         ("dryrun", Mode::DryRun),
@@ -217,6 +217,7 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant) {
     for (name, value) in [
         ("rate", c.rate.unwrap_or(0.0)),
         ("recent_cost_rate", c.recent_rate().unwrap_or(f64::NAN)),
+        ("detailed_diagnostics", if detailed { 1.0 } else { 0.0 }),
         ("tokens", c.tokens),
         ("memory_pressure", if c.memory_pressure { 1.0 } else { 0.0 }),
         ("pending_bytes", c.pending_bytes as f64),
@@ -228,27 +229,12 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant) {
         RESOURCES.with_label_values(&[name]).set(value);
     }
     for (name, sample) in [("wal", p.wal), ("apply", p.apply), ("lsm", p.lsm)] {
-        let age = now.saturating_duration_since(sample.at).as_secs_f64();
-        SOURCE.with_label_values(&[name, "age_seconds"]).set(age);
-        SOURCE
-            .with_label_values(&[name, "generation"])
-            .set(sample.generation as f64);
         let health = effective_health(sample, name, now);
         PRESSURE.with_label_values(&[name]).set(match health {
             Health::Unknown => -1.0,
             Health::Healthy => 0.0,
             Health::Pressured => 1.0,
         });
-        SAMPLES
-            .with_label_values(&[
-                name,
-                match health {
-                    Health::Unknown => "unknown",
-                    Health::Healthy => "healthy",
-                    Health::Pressured => "pressured",
-                },
-            ])
-            .inc();
     }
 }
 
@@ -263,6 +249,13 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    /// Exclude a disabled interval from sample spacing and health transitions.
+    /// Preserve generations so re-enabling cannot count an old LSM epoch twice.
+    pub fn pause(&mut self) {
+        self.last_sample = None;
+        self.health = [None; 3];
+    }
+
     fn new_source_value(
         &mut self,
         index: usize,
@@ -287,7 +280,6 @@ impl Diagnostics {
         let elapsed = now
             .saturating_duration_since(*self.started_at.get_or_insert(now))
             .as_secs_f64();
-        record(c, p, now);
         if let Some(last) = self.last_sample.replace(now) {
             SAMPLE_INTERVALS
                 .with_label_values(&[])
@@ -308,7 +300,8 @@ impl Diagnostics {
             ),
             ("lsm", p.lsm, observation.lsm_ratio, None),
         ]
-        .into_iter()
+        .iter()
+        .copied()
         .enumerate()
         {
             SOURCE
@@ -323,7 +316,23 @@ impl Diagnostics {
                 SOURCE_VALUES.with_label_values(&[name]).observe(value);
             }
             let age = now.saturating_duration_since(sample.at);
+            SOURCE
+                .with_label_values(&[name, "age_seconds"])
+                .set(age.as_secs_f64());
+            SOURCE
+                .with_label_values(&[name, "generation"])
+                .set(sample.generation as f64);
             let health = effective_health(sample, name, now);
+            SAMPLES
+                .with_label_values(&[
+                    name,
+                    match health {
+                        Health::Unknown => "unknown",
+                        Health::Healthy => "healthy",
+                        Health::Pressured => "pressured",
+                    },
+                ])
+                .inc();
             if self.health[index] != Some(health) {
                 info!("write admission pressure changed";
                     "domain" => name, "previous_health" => ?self.health[index],
@@ -388,6 +397,48 @@ mod tests {
     }
 
     #[test]
+    fn test_diagnostics_switch_gates_sampling_without_changing_mode() {
+        let admission = super::super::Admission::<()>::new(
+            super::super::controller::Limits {
+                pending_bytes: 100_000,
+                tenant_pending_bytes: 30_000,
+                inflight_bytes: 50_000,
+                inflight_count: 8,
+            },
+            Mode::DryRun,
+            false,
+        );
+        let mut sampler = super::super::Sampler::new();
+        admission.update_pressure(sampler.sample(None));
+        assert!(admission.diagnostics.lock().last_sample.is_none());
+
+        admission.set_detailed_diagnostics(true);
+        admission.update_pressure(sampler.sample(None));
+        assert!(admission.diagnostics.lock().last_sample.is_some());
+        admission.set_detailed_diagnostics(false);
+        admission.update_pressure(sampler.sample(None));
+        assert!(admission.diagnostics.lock().last_sample.is_none());
+        assert_eq!(admission.controller.lock().mode, Mode::DryRun);
+    }
+
+    #[test]
+    fn test_diagnostics_pause_excludes_disabled_gap_without_recounting_epochs() {
+        let now = Instant::now();
+        let mut diagnostics = Diagnostics {
+            started_at: Some(now),
+            last_sample: Some(now),
+            generations: [10, 10, 2],
+            health: [Some(Health::Healthy); 3],
+        };
+        diagnostics.pause();
+        assert_eq!(diagnostics.last_sample, None);
+        assert_eq!(diagnostics.health, [None; 3]);
+        assert_eq!(diagnostics.started_at, Some(now));
+        assert_eq!(diagnostics.new_source_value(2, 2, Some(0.5)), None);
+        assert_eq!(diagnostics.new_source_value(2, 3, Some(0.5)), Some(0.5));
+    }
+
+    #[test]
     fn test_diagnostic_staleness_matches_fast_and_lsm_domains() {
         let now = Instant::now();
         let sample = Sample {
@@ -437,7 +488,7 @@ mod tests {
             }
         }
         let tenant = &counters.keyspaces[&7];
-        for (path, work) in [normal, file].into_iter().enumerate() {
+        for (path, work) in [normal, file].iter().copied().enumerate() {
             assert_eq!(tenant[path][WorkStage::DryRun as usize][2].get(), 0);
             for stage in [WorkStage::Offered, WorkStage::Admitted, WorkStage::Canceled] {
                 let totals = &tenant[path][stage as usize];

@@ -435,6 +435,10 @@
 ## Experimental Store-local adaptive write admission before scheduler latches.
 ## Mode is online configurable; dryrun only observes. No configured throughput rate.
 # mode = "off"
+## Opt-in per-keyspace B/K/N, raw pressure samples, and transition logs. Online configurable.
+## Basic metrics and pressure control remain active when disabled. Requests already
+## observed while enabled finish their detailed admission/cancellation accounting.
+# enable-detailed-diagnostics = false
 ## Maximum admission wait, also bounded by the request deadline. Startup only.
 # max-wait = "3s"
 

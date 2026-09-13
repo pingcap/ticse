@@ -1051,6 +1051,19 @@ Cross-component error signals:
   detail rather than complete response totals.
 
 Experimental foreground write-admission calibration:
+- `storage.write-admission.enable-detailed-diagnostics` is online configurable
+  and defaults to `false`, independently of `mode`. It gates per-keyspace B/K/N,
+  raw source gauges/histograms, sample counts/intervals, and pressure/budget logs.
+  Pressure collection and controller behavior are unchanged; basic mode/state,
+  budget, resource, effective-pressure, outcome and wait metrics remain enabled.
+  The `resources{kind="detailed_diagnostics"}` gauge reports the switch. Detailed
+  series retained after disabling are not fresh observations; counters are not
+  reset. Each request snapshots the switch at submission, so measured queued or
+  in-flight requests finish admission/cancellation accounting after disabling.
+  Wait for this cohort to drain when comparing enabled/disabled runs. Disabled
+  gaps do not enter sample-interval histograms, and old LSM epochs are not counted
+  twice after re-enabling. Calibration explicitly enables diagnostics; release
+  acceptance also verifies the default-off setting and instrumentation overhead.
 - `tikv_storage_write_admission_work_total` records independent bytes, explicit
   key/mutation operations, and scheduler commands after TxnFile conversion and
   before latches. Its dryrun, offered, admitted, and canceled-before-start
