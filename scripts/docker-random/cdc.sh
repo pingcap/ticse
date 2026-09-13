@@ -12,7 +12,7 @@ CONCURRENCY=4
 CPU=4
 MEMORY=8g
 MEMORY_PROFILE=0
-MAKE_BIN_ARGS=("--env-logger")
+MAKE_BIN_ARGS=("--env-logger" "--debug-trace-cdc")
 GIT_UPDATE=1
 
 show_help() {
