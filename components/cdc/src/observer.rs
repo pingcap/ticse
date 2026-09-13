@@ -10,7 +10,11 @@ use kvproto::metapb::Region;
 use raft::StateRole;
 use raftstore::{Error as RaftStoreError, coprocessor::*};
 use tikv::storage::Statistics;
-use tikv_util::{error, memory::MemoryQuota, warn, worker::Scheduler};
+use tikv_util::{
+    error,
+    memory::MemoryQuota,
+    worker::{ScheduleError, Scheduler},
+};
 
 use crate::{
     Error as CdcError,
@@ -142,12 +146,31 @@ impl CmdObserver for CdcObserver {
 
         let size = cmd_batches.iter().map(|b| b.size()).sum();
         self.memory_quota.alloc_force(size);
-        if let Err(e) = self.sched.schedule(Task::MultiBatch {
+        match self.sched.schedule(Task::MultiBatch {
             multi: cmd_batches,
             old_value_cb: Box::new(get_old_value),
             txn_file_loader,
         }) {
-            warn!("cdc schedule task failed"; "error" => ?e);
+            Ok(()) => {
+                fail_point!("after_cdc_multibatch_enqueue");
+            }
+            Err(e) => {
+                // Queue acceptance is a hard ordering contract (apply-response fence);
+                // returning normally would silently lose CDC data.
+                let kind = match e {
+                    ScheduleError::Full(_) => "Full",
+                    ScheduleError::Stopped(_) => "Stopped",
+                };
+                let Task::MultiBatch { multi, .. } = e.into_inner() else {
+                    unreachable!("only MultiBatch is scheduled here")
+                };
+                let size = multi.iter().map(|b| b.size()).sum();
+                self.memory_quota.free(size);
+                panic!(
+                    "cdc multibatch schedule failed for region {}: {}",
+                    region_id, kind
+                );
+            }
         }
     }
 
@@ -223,7 +246,10 @@ mod tests {
     use kvengine::test_engine::new_test_engine_api_v2;
     use kvproto::metapb::Region;
     use raftstore::coprocessor::RoleChange;
-    use tikv_util::{store::new_peer, worker::dummy_scheduler};
+    use tikv_util::{
+        store::new_peer,
+        worker::{LazyWorker, dummy_scheduler},
+    };
     use txn_types::{ReqType, TxnExtra, TxnExtraScheduler};
 
     use super::*;
@@ -410,5 +436,71 @@ mod tests {
 
         let err = task_rx.recv_timeout(Duration::from_millis(10)).unwrap_err();
         assert_eq!(err, std::sync::mpsc::RecvTimeoutError::Timeout);
+    }
+
+    fn make_cmd_batch(region_id: u64) -> CmdBatch {
+        let observe_info = CmdObserveInfo::from_handle(
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+            ObserveHandle::new(),
+        );
+        let mut cb = CmdBatch::new(&observe_info, region_id);
+        cb.push(&observe_info, region_id, Cmd::default());
+        cb
+    }
+
+    #[test]
+    fn test_multibatch_schedule_full_panics_and_reclaims_quota() {
+        let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let worker = LazyWorker::<Task>::new_with_pending_capacity("test-full", 1);
+        let scheduler = worker.scheduler();
+        let (engine, _) = new_test_engine_api_v2();
+        let observer = CdcObserver::new(scheduler, memory_quota.clone(), engine.engine.clone());
+
+        // Pre-fill the pending counter so the next schedule returns Full.
+        let first_cb = make_cmd_batch(1);
+        let first_size = first_cb.size();
+        <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
+            &observer,
+            first_cb.level,
+            &mut vec![first_cb],
+        );
+        assert_eq!(memory_quota.in_use(), first_size);
+
+        let cb = make_cmd_batch(1);
+        let before = memory_quota.in_use();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
+                &observer,
+                cb.level,
+                &mut vec![cb],
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(memory_quota.in_use(), before);
+    }
+
+    #[test]
+    fn test_multibatch_schedule_stopped_panics_and_reclaims_quota() {
+        let memory_quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let worker = LazyWorker::<Task>::new_with_pending_capacity("test-stopped", 1);
+        let scheduler = worker.scheduler();
+        // Drop the worker to close the receiver side; subsequent sends fail with
+        // Stopped.
+        drop(worker);
+        let (engine, _) = new_test_engine_api_v2();
+        let observer = CdcObserver::new(scheduler, memory_quota.clone(), engine.engine.clone());
+
+        let cb = make_cmd_batch(1);
+        let before = memory_quota.in_use();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            <CdcObserver as CmdObserver>::on_flush_applied_cmd_batch(
+                &observer,
+                cb.level,
+                &mut vec![cb],
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(memory_quota.in_use(), before);
     }
 }
