@@ -8,6 +8,9 @@ per-tenant throughput or claim physical disk IO isolation. The default is **off*
 [storage.write-admission]
 mode = "off" # off | dryrun | auto; online configurable
 max-wait = "3s" # startup only; must be in (0s, 60s]
+enable-detailed-diagnostics = false # online; only for calibration tests
+key-cost = 588 # online calibration override; requires Off/DryRun and drained accounting
+request-cost = 26773 # same restriction; change mode and drain before changing costs
 ```
 
 The configuration lives beside the scheduler's existing storage controls.
@@ -23,9 +26,10 @@ recovery/cleanup paths bypass it. Resumed pessimistic locks that may already own
 latches also bypass; a newly materialized write phase goes through admission.
 There is no new client-controlled bypass setting.
 
-Cost is `C = B + 64 * K + 256`, where B uses the transformed command's existing
-`write_bytes()` semantics and K counts explicit mutation/key operations. **64 (α)
-and 256 (β) are provisional relative weights**, not physical IO bytes, calibrated
+Cost is `C = B + 588 * K + 26773`, where B uses the transformed command's existing
+`write_bytes()` semantics and K counts explicit mutation/key operations. **588 (α)
+and 26773 (β) are measured candidates, not accepted calibration defaults**. They
+are relative weights, not physical IO bytes, calibrated
 CPU time, or a SKU-to-bandwidth conversion. File-only prewrites have no explicit
 mutations (K = 0); B includes the TxnFile size estimate. Files are not scanned to
 infer row counts. Estimates outside the representable cost range are rejected in
@@ -79,7 +83,7 @@ reclaimed by their admission deadline or shutdown.
 
 | Domain | Source and initial guardrail |
 | --- | --- |
-| WAL | Batch lifetime from IO-worker enqueue through persistence; outstanding age or completed interval peak >= 20 ms. |
+| WAL | Batch lifetime from IO-worker enqueue through persistence. Peak >= 20 ms AND outstanding work during >= 80% of the sampling window means pressure; see the hold/recovery band below. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
 | LSM | Existing 10 s usage collection: maximum of Store memtable usage, per-region memtable usage and L0 bytes relative to their configured soft limits. Ratio >= 1 is pressure. |
 
@@ -90,6 +94,24 @@ after 30 s. Missing observers/thresholds are Unknown, never Healthy. Recovery
 requires all domains healthy; CPU utilization alone is not a pressure signal.
 These initial latency/feedback constants also need workload validation.
 
+WAL busy time is the **union** of intervals with at least one unfinished batch,
+not the sum of batch ages, EBS utilization, or CPU utilization. A sampler does
+not infer it from the instantaneous pending count: completed bursts still count
+toward the interval and retain their raw latency peak. This separates recurrent
+latency floors (including intentional batching waits) from persistently busy
+WAL work. It does not identify the cause of a latency floor.
+
+With WAL peak >= 20 ms, busy time <= 50% allows recovery; (50%, 80%) is `Hold`,
+which permits neither further WAL reductions nor healthy recovery. A peak below
+20 ms is Healthy regardless of activity. All domains must still allow recovery
+for two seconds; token-bound recovery remains gradual and grants no token credit.
+LSM and Apply can independently cut the budget while WAL is in Hold. Zero-length
+or over-500-ms WAL sampling windows are Unknown, not fabricated healthy samples.
+The 80%/50% thresholds are experimental time-occupancy hysteresis, **not calibrated
+device capacity or an instance-specific throughput floor**. Continuous stalls
+remain busy without any completions and can still reduce the rate without a
+positive floor. Resource/deadline caps remain responsible for short bursts.
+
 WAL/apply observers are Store-wide and see followers and background work, although
 admission controls only this scheduler's foreground commands. Heavy restore,
 replication, ingest or compaction traffic can therefore keep foreground admission
@@ -99,8 +121,10 @@ flow control remains in place as downstream protection.
 
 Metrics use the `tikv_storage_write_admission_` prefix: mode/state/reason, effective
 pressure per domain, R/tokens, pending/in-flight usage, active keyspaces, admitted
-and DryRun-observed cost, decisions, and pre-latch wait latency. No per-keyspace
-Prometheus labels are introduced.
+and DryRun-observed cost, decisions, and pre-latch wait latency. Pressure gauges
+encode Unknown=-1, Healthy=0, Hold=0.5, Pressured=1. Optional detailed diagnostics
+(default off) expose raw peaks, WAL busy ratio, source epochs, budget transitions,
+and independent B/K/N with bounded keyspace labels for calibration only.
 
 ## Validation and evolution
 

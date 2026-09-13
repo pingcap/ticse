@@ -322,8 +322,8 @@ pub struct Sampler {
 #[derive(Clone, Copy, Debug)]
 pub struct Observation {
     pub pressure: Pressure,
-    pub wal: Option<(usize, Duration)>,
-    pub apply: Option<(usize, Duration)>,
+    pub wal: Option<kvengine::write_pressure::WorkSample>,
+    pub apply: Option<kvengine::write_pressure::WorkSample>,
     pub lsm_ratio: Option<f64>,
 }
 
@@ -375,8 +375,13 @@ impl Sampler {
         observation.wal = Some(wal);
         observation.apply = Some(apply);
         // Initial latency guardrails, independent of instance throughput/SKU.
-        observation.pressure.wal.health = health(wal.1, Duration::from_millis(20));
-        observation.pressure.apply.health = health(apply.1, Duration::from_millis(100));
+        observation.pressure.wal.health = if wal.elapsed > controller::SAMPLE_INTERVAL * 5 {
+            // Do not classify a long unsampled interval as fresh utilization.
+            Health::Unknown
+        } else {
+            controller::wal_health(wal.peak, wal.busy_ratio())
+        };
+        observation.pressure.apply.health = health(apply.peak, Duration::from_millis(100));
         if let Some(lsm) = source.lsm() {
             observation.lsm_ratio = lsm.ratio;
             observation.pressure.lsm = Sample {
@@ -539,6 +544,21 @@ mod tests {
     }
 
     #[test]
+    fn test_sampler_rejects_long_wal_window_without_losing_stalled_work() {
+        let source = kvengine::write_pressure::WritePressure::default();
+        source.attach_raftstore();
+        let _ticket = source.wal.start();
+        let mut sampler = Sampler::new();
+        let now = Instant::now() + Duration::from_secs(1);
+        let first = sampler.sample_at(Some(&source), now);
+        assert_eq!(first.pressure.wal.health, Health::Unknown);
+        assert!(first.wal.unwrap().peak >= Duration::from_secs(1));
+        let second = sampler.sample_at(Some(&source), now + controller::SAMPLE_INTERVAL);
+        assert_eq!(second.pressure.wal.health, Health::Pressured);
+        assert_eq!(second.wal.unwrap().busy_ratio(), Some(1.0));
+    }
+
+    #[test]
     fn test_sampler_preserves_raw_values_and_independent_source_clocks() {
         let source = kvengine::write_pressure::WritePressure::default();
         let mut sampler = Sampler::new();
@@ -554,11 +574,12 @@ mod tests {
         let ticket = source.wal.start();
         let now = Instant::now() + Duration::from_millis(25);
         let first = sampler.sample_at(Some(&source), now);
-        let (count, age) = first.wal.unwrap();
-        assert_eq!(count, 1);
-        assert!(age >= Duration::from_millis(25));
+        let wal = first.wal.unwrap();
+        assert_eq!(wal.pending, 1);
+        assert!(wal.peak >= Duration::from_millis(25));
         assert_eq!(first.pressure.wal.health, Health::Pressured);
-        assert_eq!(first.apply, Some((0, Duration::ZERO)));
+        assert_eq!(first.apply.unwrap().pending, 0);
+        assert_eq!(first.apply.unwrap().peak, Duration::ZERO);
         assert_eq!(first.lsm_ratio, Some(1.5));
         let second = sampler.sample_at(Some(&source), now + Duration::from_millis(100));
         assert_eq!(
@@ -573,7 +594,7 @@ mod tests {
                 .sample_at(Some(&source), now + Duration::from_millis(200))
                 .wal
                 .unwrap()
-                .0,
+                .pending,
             0
         );
     }

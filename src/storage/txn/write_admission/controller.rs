@@ -53,8 +53,29 @@ pub enum State {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
     Healthy,
+    /// Latency is elevated, but sustained backlog is not established. Neither
+    /// decrease the rate nor accumulate healthy recovery time in this band.
+    Hold,
     Pressured,
     Unknown,
+}
+
+/// WAL lifetime includes service and intentional batching waits. A peak alone
+/// cannot establish that further admission cuts will help. Require sustained
+/// outstanding work; use a lower recovery threshold to avoid rapid toggling.
+/// These are experimental occupancy guardrails, not measured disk utilization.
+pub fn wal_health(peak: Duration, busy_ratio: Option<f64>) -> Health {
+    let Some(busy) = busy_ratio.filter(|ratio| ratio.is_finite() && (0.0..=1.0).contains(ratio))
+    else {
+        return Health::Unknown;
+    };
+    if peak < Duration::from_millis(20) || busy <= 0.5 {
+        Health::Healthy
+    } else if busy >= 0.8 {
+        Health::Pressured
+    } else {
+        Health::Hold
+    }
 }
 
 /// One source epoch. Re-reading a snapshot must keep its epoch and timestamp.
@@ -751,6 +772,137 @@ impl<T> Controller<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_wal_latency_requires_activity_and_has_a_hold_band() {
+        let peak = Duration::from_millis(50);
+        for ratio in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-0.1),
+            Some(1.1),
+        ] {
+            assert_eq!(wal_health(peak, ratio), Health::Unknown);
+        }
+        assert_eq!(wal_health(peak, Some(0.0)), Health::Healthy);
+        assert_eq!(wal_health(peak, Some(0.5)), Health::Healthy);
+        assert_eq!(wal_health(peak, Some(0.6)), Health::Hold);
+        assert_eq!(wal_health(peak, Some(0.8)), Health::Pressured);
+        assert_eq!(wal_health(peak, Some(1.0)), Health::Pressured);
+        assert_eq!(
+            wal_health(Duration::from_millis(19), Some(1.0)),
+            Health::Healthy
+        );
+        assert_eq!(
+            wal_health(Duration::from_millis(20), Some(0.8)),
+            Health::Pressured
+        );
+    }
+
+    #[test]
+    fn test_wal_hold_neither_cuts_nor_recovers_and_lsm_still_votes() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        c.enqueue(request(1, 100, now), 1, now).unwrap();
+        for i in 1..=50 {
+            let at = now + SAMPLE_INTERVAL * i;
+            let mut p = pressure(at, i as u64, Health::Healthy);
+            p.wal.health = Health::Hold;
+            c.token_bound = true;
+            c.update_pressure(p, at);
+        }
+        assert_eq!(c.rate, Some(1000.0));
+        assert_eq!(c.healthy_since, None);
+        let at = now + Duration::from_secs(6);
+        let mut p = pressure(at, 51, Health::Pressured);
+        p.wal.health = Health::Hold;
+        c.update_pressure(p, at);
+        assert_eq!(c.rate, Some(800.0));
+        assert_eq!(c.reason, "lsm");
+    }
+
+    #[test]
+    fn test_wal_hold_cancels_unspent_fast_pressure_evidence() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        for i in 0..=3 {
+            let at = now + SAMPLE_INTERVAL * i;
+            let mut p = pressure(at, i as u64 + 1, Health::Healthy);
+            p.wal.health = Health::Pressured;
+            c.update_pressure(p, at);
+        }
+        assert!(c.decrease_pending[0]);
+        // The backlog drops before the 500 ms adjustment opportunity. Do not
+        // spend the preceding pressure samples once fresh evidence says Hold.
+        let at = now + ADJUST_INTERVAL;
+        let mut p = pressure(at, 5, Health::Healthy);
+        p.wal.health = Health::Hold;
+        c.update_pressure(p, at);
+        assert_eq!(c.rate, Some(1000.0));
+        assert!(!c.decrease_pending[0]);
+    }
+
+    #[test]
+    fn test_wal_fixed_service_floor_does_not_collapse_rate() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(100_000.0);
+        // Simplified feedback plant: 1,000 cost per request, 50 ms occupied per
+        // request. Offered demand stays token-bound. This is a control-law
+        // regression, not a disk model or a substitute for cluster validation.
+        for i in 1..=600 {
+            let at = now + SAMPLE_INTERVAL * i;
+            let busy = (c.rate.unwrap() / 1000.0 * 0.05).min(1.0);
+            let mut p = pressure(at, i as u64, Health::Healthy);
+            p.wal.health = wal_health(Duration::from_millis(50), Some(busy));
+            c.token_bound = true;
+            c.update_pressure(p, at);
+        }
+        assert_eq!(c.state, State::Regulated);
+        assert!((10_000.0..16_000.0).contains(&c.rate.unwrap()));
+    }
+
+    #[test]
+    fn test_wal_drain_allows_gradual_recovery_without_token_windfall() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        c.tokens = -10_000.0;
+        c.enqueue(request(1, 100, now), 1, now).unwrap();
+        for i in 0..=20 {
+            let at = now + SAMPLE_INTERVAL * i;
+            let mut p = pressure(at, i as u64 + 1, Health::Healthy);
+            // Fresh completed peaks persist, but half the window has no WAL.
+            p.wal.health = wal_health(Duration::from_millis(50), Some(0.5));
+            c.token_bound = true;
+            c.update_pressure(p, at);
+        }
+        assert_eq!(c.rate, Some(1050.0));
+        assert_eq!(c.tokens, -8000.0); // Only old-rate time refill, no refund.
+    }
+
+    #[test]
+    fn test_wal_continuous_stall_keeps_reducing_without_positive_floor() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1000.0);
+        for i in 1..=100 {
+            let at = now + SAMPLE_INTERVAL * i;
+            let mut p = pressure(at, i as u64, Health::Healthy);
+            p.wal.health = wal_health(SAMPLE_INTERVAL * i, Some(1.0));
+            c.update_pressure(p, at);
+        }
+        assert!(c.rate.unwrap() < 20.0);
+        assert_eq!(c.reason, "wal");
+    }
 
     fn controller(now: Instant) -> Controller<u64> {
         let mut c = Controller::new(

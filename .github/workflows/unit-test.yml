@@ -65,7 +65,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         working-directory: ./
         run: |
-          cargo nextest run -P ci -p tikv --lib --features testexport write_admission
+          cargo nextest run -P ci -p tikv -p kvengine --lib --features testexport -E 'test(write_admission) | test(write_pressure)'
       - name: Upload write admission JUnit report
         if: always() && steps.write_admission.outcome != 'skipped'
         uses: actions/upload-artifact@v4

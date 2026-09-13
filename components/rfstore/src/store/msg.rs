@@ -857,15 +857,15 @@ mod tests {
         let prefix = message.split_off(2).unwrap();
         drop(prefix);
         let now = std::time::Instant::now();
-        let (pending, age) = pressure.sample(now + std::time::Duration::from_secs(1));
-        assert_eq!(pending, 1);
-        assert!(age >= std::time::Duration::from_secs(1));
+        let sample = pressure.sample(now + std::time::Duration::from_secs(1));
+        assert_eq!(sample.pending, 1);
+        assert!(sample.peak >= std::time::Duration::from_secs(1));
         // Pausing the suffix must not create a new timestamp or lose the ticket.
         let paused = message.pressure_ticket.take();
         drop(message);
-        assert_eq!(pressure.sample(now).0, 1);
+        assert_eq!(pressure.sample(now).pending, 1);
         drop(paused);
-        assert_eq!(pressure.sample(now).0, 0);
+        assert_eq!(pressure.sample(now).pending, 0);
     }
 
     #[test]

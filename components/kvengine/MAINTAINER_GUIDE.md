@@ -1481,6 +1481,12 @@ Why:
 
 - `EngineCore::write_pressure` shares Store-wide WAL/apply batch lifetime
   observations with the foreground scheduler. It never blocks engine work.
+- Each tracker also measures the union of outstanding-work intervals between
+  samples, not a sum across concurrent batches. Completion retains the raw
+  peak even if pending count becomes zero. One sampler consumes these windows;
+  timestamps are serialized under the tracker lock to prevent double-counting.
+  The WAL admission policy combines this activity with latency; it is not an
+  estimate of physical disk utilization. Apply lifetime semantics are unchanged.
 - The existing `collect_store_usage_stats` pass publishes a separate LSM epoch:
   max Store/region memtable and region L0 occupancy relative to soft limits.
   A missing usable limit means Unknown, not Healthy. Reading a snapshot must

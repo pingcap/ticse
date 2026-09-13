@@ -18,11 +18,94 @@ use std::{
 #[derive(Clone, Default, Debug)]
 pub struct WorkTracker(Arc<Mutex<WorkState>>);
 
-#[derive(Default, Debug)]
+#[derive(Debug)]
 struct WorkState {
     next_id: u64,
     pending: BTreeMap<u64, Instant>,
     completed_peak: Duration,
+    sample_start: Instant,
+    last_update: Instant,
+    busy: Duration,
+}
+
+impl Default for WorkState {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            next_id: 0,
+            pending: BTreeMap::new(),
+            completed_peak: Duration::ZERO,
+            sample_start: now,
+            last_update: now,
+            busy: Duration::ZERO,
+        }
+    }
+}
+
+/// One sampling window. Busy time is the union of batch lifetimes, not their
+/// sum and not disk utilization. Completed peaks remain visible even when the
+/// queue happens to be empty at the sampling instant.
+#[derive(Clone, Copy, Debug)]
+pub struct WorkSample {
+    pub pending: usize,
+    pub peak: Duration,
+    pub elapsed: Duration,
+    pub busy: Duration,
+}
+
+impl WorkSample {
+    /// Fraction of this window with at least one outstanding batch. An empty
+    /// time window has no usable observation, rather than zero activity.
+    pub fn busy_ratio(self) -> Option<f64> {
+        (!self.elapsed.is_zero())
+            .then(|| self.busy.as_nanos() as f64 / self.elapsed.as_nanos() as f64)
+    }
+}
+
+impl WorkState {
+    fn start(&mut self, now: Instant) -> u64 {
+        let now = self.account_until(now);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .expect("write pressure id exhausted");
+        self.pending.insert(self.next_id, now);
+        self.next_id
+    }
+
+    // Producers take their timestamp under the lock. A sampler may have taken
+    // its timestamp before waiting for that lock; never count an interval twice.
+    fn account_until(&mut self, now: Instant) -> Instant {
+        let now = now.max(self.last_update);
+        if !self.pending.is_empty() {
+            self.busy += now.duration_since(self.last_update);
+        }
+        self.last_update = now;
+        now
+    }
+
+    fn finish(&mut self, id: u64, now: Instant) {
+        let now = self.account_until(now);
+        if let Some(start) = self.pending.remove(&id) {
+            self.completed_peak = self.completed_peak.max(now.duration_since(start));
+        }
+    }
+
+    fn sample(&mut self, now: Instant) -> WorkSample {
+        let now = self.account_until(now);
+        let oldest = self
+            .pending
+            .first_key_value()
+            .map_or(Duration::ZERO, |(_, start)| now.duration_since(*start));
+        let sample = WorkSample {
+            pending: self.pending.len(),
+            peak: std::mem::take(&mut self.completed_peak).max(oldest),
+            elapsed: now.duration_since(self.sample_start),
+            busy: std::mem::take(&mut self.busy),
+        };
+        self.sample_start = now;
+        sample
+    }
 }
 
 /// Lifetime of one observed batch. Its last owner records completion.
@@ -41,12 +124,7 @@ impl WorkTracker {
     /// Starts observing a batch before it is submitted to another queue.
     pub fn start(&self) -> WorkTicket {
         let mut state = self.0.lock().unwrap();
-        state.next_id = state
-            .next_id
-            .checked_add(1)
-            .expect("write pressure id exhausted");
-        let id = state.next_id;
-        state.pending.insert(id, Instant::now());
+        let id = state.start(Instant::now());
         WorkTicket {
             _inner: Arc::new(TicketInner {
                 tracker: self.clone(),
@@ -55,27 +133,17 @@ impl WorkTracker {
         }
     }
 
-    /// Returns the outstanding batch count and the largest age observed since
-    /// the last sample. Live stalled work remains visible without completions.
-    pub fn sample(&self, now: Instant) -> (usize, Duration) {
-        let mut state = self.0.lock().unwrap();
-        let oldest = state
-            .pending
-            .first_key_value()
-            .map_or(Duration::ZERO, |(_, start)| {
-                now.saturating_duration_since(*start)
-            });
-        let peak = std::mem::take(&mut state.completed_peak).max(oldest);
-        (state.pending.len(), peak)
+    /// Takes one window, including completed peaks and busy time. Live stalled
+    /// work remains visible without completions. Use one sampler per tracker.
+    pub fn sample(&self, now: Instant) -> WorkSample {
+        self.0.lock().unwrap().sample(now)
     }
 }
 
 impl Drop for TicketInner {
     fn drop(&mut self) {
         let mut state = self.tracker.0.lock().unwrap();
-        if let Some(start) = state.pending.remove(&self.id) {
-            state.completed_peak = state.completed_peak.max(start.elapsed());
-        }
+        state.finish(self.id, Instant::now());
     }
 }
 
@@ -133,16 +201,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_busy_time_counts_union_and_preserves_completed_peak() {
+        let mut state = WorkState::default();
+        let at = state.sample_start;
+        let a = state.start(at + Duration::from_millis(10));
+        let b = state.start(at + Duration::from_millis(20));
+        state.finish(a, at + Duration::from_millis(40));
+        state.finish(b, at + Duration::from_millis(60));
+        let sample = state.sample(at + Duration::from_millis(100));
+        assert_eq!(sample.pending, 0);
+        assert_eq!(sample.peak, Duration::from_millis(40));
+        assert_eq!(sample.busy, Duration::from_millis(50));
+        assert_eq!(sample.busy_ratio(), Some(0.5));
+        let idle = state.sample(at + Duration::from_millis(200));
+        assert_eq!(idle.peak, Duration::ZERO);
+        assert_eq!(idle.busy_ratio(), Some(0.0));
+    }
+
+    #[test]
+    fn test_stalled_work_is_busy_across_windows_without_completions() {
+        let mut state = WorkState::default();
+        let at = state.sample_start;
+        let id = state.start(at);
+        for i in 1..=10 {
+            let elapsed = Duration::from_millis(100 * i);
+            let sample = state.sample(at + elapsed);
+            assert_eq!(sample.pending, 1);
+            assert_eq!(sample.peak, elapsed);
+            assert_eq!(sample.busy_ratio(), Some(1.0));
+        }
+        state.finish(id, at + Duration::from_millis(1050));
+        let sample = state.sample(at + Duration::from_millis(1100));
+        assert_eq!(sample.pending, 0);
+        assert_eq!(sample.peak, Duration::from_millis(1050));
+        assert_eq!(sample.busy_ratio(), Some(0.5));
+    }
+
+    #[test]
+    fn test_multiple_completed_bursts_remain_visible_with_empty_sample_queue() {
+        let mut state = WorkState::default();
+        let at = state.sample_start;
+        for i in 0..4 {
+            let start = at + Duration::from_millis(25 * i);
+            let id = state.start(start);
+            state.finish(id, start + Duration::from_millis(20));
+        }
+        let sample = state.sample(at + Duration::from_millis(100));
+        assert_eq!(sample.pending, 0);
+        assert_eq!(sample.peak, Duration::from_millis(20));
+        assert_eq!(sample.busy_ratio(), Some(0.8));
+    }
+
+    #[test]
+    fn test_delayed_sampler_timestamp_cannot_double_count_busy_time() {
+        let mut state = WorkState::default();
+        let at = state.sample_start;
+        assert_eq!(state.sample(at).busy_ratio(), None);
+        let id = state.start(at);
+        state.finish(id, at + Duration::from_millis(80));
+        let sample = state.sample(at + Duration::from_millis(50));
+        assert_eq!(sample.elapsed, Duration::from_millis(80));
+        assert_eq!(sample.busy_ratio(), Some(1.0));
+        assert_eq!(
+            state.sample(at + Duration::from_millis(100)).busy_ratio(),
+            Some(0.0)
+        );
+    }
+
+    #[test]
     fn test_split_batch_remains_pending_until_all_parts_finish() {
         let tracker = WorkTracker::default();
         let ticket = tracker.start();
         let suffix = ticket.clone();
         drop(ticket);
-        let (pending, age) = tracker.sample(Instant::now() + Duration::from_secs(1));
-        assert_eq!(pending, 1);
-        assert!(age >= Duration::from_secs(1));
+        let sample = tracker.sample(Instant::now() + Duration::from_secs(1));
+        assert_eq!(sample.pending, 1);
+        assert!(sample.peak >= Duration::from_secs(1));
         drop(suffix);
-        assert_eq!(tracker.sample(Instant::now()).0, 0);
+        assert_eq!(tracker.sample(Instant::now()).pending, 0);
     }
 
     #[test]
