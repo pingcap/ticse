@@ -1,0 +1,124 @@
+// Copyright 2026 PingCAP, Inc.
+
+mod util;
+
+use std::time::Duration;
+
+use criterion::Criterion;
+use test_cloud_server::alloc_node_id;
+
+use crate::util::{BenchmarkFixture, Case, SectionMeasurement};
+
+const DATA_COUNT: usize = 1 << 16;
+
+fn main() {
+    test_util::init_log_for_test();
+
+    let smoke = smoke_mode();
+    let data_count = if smoke { 64 } else { DATA_COUNT };
+    let mut criterion = Criterion::default()
+        .warm_up_time(if smoke {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_secs(3)
+        })
+        .measurement_time(if smoke {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(10)
+        })
+        .configure_from_args();
+
+    for case in [
+        Case::CdcDisabledTransaction,
+        Case::CdcEnabledTransaction,
+        Case::CdcEnabledCommitOnly,
+    ] {
+        let mut fixture = BenchmarkFixture::new(alloc_node_id(), case, data_count);
+        benchmark_case(&mut criterion, &mut fixture, case);
+    }
+    criterion.final_summary();
+}
+
+fn smoke_mode() -> bool {
+    std::env::var_os("CDC_FENCE_BENCH_SMOKE").is_some()
+        || std::env::args().any(|arg| arg == "--test")
+}
+
+fn benchmark_case(criterion: &mut Criterion, fixture: &mut BenchmarkFixture, case: Case) {
+    let mut measurements = Vec::new();
+    let mut group = criterion.benchmark_group("cdc_apply_fence");
+    group.throughput(criterion::Throughput::Elements(1));
+    group.bench_function(case.name(), |bencher| {
+        bencher.iter_custom(|iterations| {
+            let measurement = fixture.run_section(case, iterations);
+            let elapsed = measurement.elapsed;
+            measurements.push(measurement);
+            elapsed
+        });
+    });
+    group.finish();
+
+    print_report(case, &measurements);
+}
+
+fn print_report(case: Case, measurements: &[SectionMeasurement]) {
+    let operation_count = measurements
+        .iter()
+        .map(|measurement| measurement.operations)
+        .sum::<u64>();
+    let elapsed = measurements
+        .iter()
+        .map(|measurement| measurement.elapsed)
+        .sum::<Duration>();
+    let mut prewrite_samples = measurements
+        .iter()
+        .flat_map(|measurement| measurement.prewrite_latencies.iter().copied())
+        .collect::<Vec<_>>();
+    let mut commit_samples = measurements
+        .iter()
+        .flat_map(|measurement| measurement.commit_latencies.iter().copied())
+        .collect::<Vec<_>>();
+
+    prewrite_samples.sort_unstable();
+    commit_samples.sort_unstable();
+    let throughput = operation_count as f64 / elapsed.as_secs_f64();
+    println!(
+        "cdc_apply_fence case={} \
+         prewrite_response_p50_us={} prewrite_response_p95_us={} prewrite_response_p99_us={} \
+         commit_response_p50_us={} commit_response_p95_us={} commit_response_p99_us={} \
+         throughput_ops_per_sec={throughput:.2} throughput_unit={} \
+         prewrite_samples={} commit_samples={}",
+        case.name(),
+        percentile_us(&prewrite_samples, 50),
+        percentile_us(&prewrite_samples, 95),
+        percentile_us(&prewrite_samples, 99),
+        percentile_us(&commit_samples, 50),
+        percentile_us(&commit_samples, 95),
+        percentile_us(&commit_samples, 99),
+        case.throughput_unit(),
+        prewrite_samples.len(),
+        commit_samples.len(),
+    );
+}
+
+// A case that does not measure a phase (e.g. prewrite in the commit-only
+// case) reports "na" instead of synthesizing zero-valued samples.
+fn percentile_us(samples: &[Duration], percentile: usize) -> String {
+    if samples.is_empty() {
+        return "na".to_owned();
+    }
+    format!(
+        "{:.3}",
+        nearest_rank(samples, percentile).as_secs_f64() * 1_000_000.0
+    )
+}
+
+fn nearest_rank(samples: &[Duration], percentile: usize) -> Duration {
+    assert!(
+        !samples.is_empty(),
+        "benchmark did not collect latency samples"
+    );
+    let rank = (samples.len() * percentile).div_ceil(100);
+    samples[rank.saturating_sub(1)]
+}
