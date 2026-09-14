@@ -90,6 +90,28 @@ fn test_encode_column_rejects_projected_value_count_drift() {
 }
 
 #[test]
+fn test_encode_dictionary_values_enforces_representable_count() {
+    const MAX_DICTIONARY_COUNT: usize = u16::MAX as usize;
+
+    let owned_values = (0..=u16::MAX)
+        .map(|value| value.to_le_bytes())
+        .collect::<Vec<_>>();
+    let values = owned_values
+        .iter()
+        .map(|value| value.as_slice())
+        .collect::<Vec<_>>();
+
+    let max_encoded_len = 4 + MAX_DICTIONARY_COUNT * 8;
+    let encoded = encode_dictionary_values(&values[..MAX_DICTIONARY_COUNT], max_encoded_len)
+        .expect("u16::MAX dictionary entries must remain encodable");
+    assert_eq!(encoded.len(), max_encoded_len);
+    assert_eq!(LittleEndian::read_u16(&encoded), u16::MAX);
+
+    let overflow_encoded_len = 4 + values.len() * 8;
+    assert!(encode_dictionary_values(&values, overflow_encoded_len).is_none());
+}
+
+#[test]
 fn test_row_v2_workspace_does_not_grow_with_block_cell_count() {
     const ROW_COUNT: usize = 4096;
 

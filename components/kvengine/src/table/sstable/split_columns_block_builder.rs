@@ -937,6 +937,7 @@ fn encode_dictionary_values(values: &[&[u8]], values_len: usize) -> Option<Vec<u
             dictionary.insert(*value, 0);
         }
     }
+    let dictionary_count = u16::try_from(dictionary.len()).ok()?;
     for (index, dictionary_index) in dictionary.values_mut().enumerate() {
         *dictionary_index = u16::try_from(index).ok()?;
     }
@@ -951,7 +952,7 @@ fn encode_dictionary_values(values: &[&[u8]], values_len: usize) -> Option<Vec<u
     };
     let index_width = if dictionary_values.len() <= 256 { 1 } else { 2 };
     let mut result = Vec::with_capacity(values_len);
-    result.extend_from_slice(&(dictionary_values.len() as u16).to_le_bytes());
+    result.extend_from_slice(&dictionary_count.to_le_bytes());
     result.push(offset_width as u8);
     result.push(index_width as u8);
     let mut end = 0u32;
