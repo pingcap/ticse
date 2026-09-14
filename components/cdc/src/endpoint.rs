@@ -97,6 +97,13 @@ fn scan_priority_from_request(request: &ChangeDataRequest) -> ScanPriority {
     }
 }
 
+async fn get_min_tso_from_pd(pd_client: &dyn PdClient) -> pd_client::Result<TimeStamp> {
+    fail::fail_point!("cdc_get_min_tso_error", |_| Err(
+        pd_client::Error::TsoServerNotFound
+    ));
+    pd_client.get_min_tso().await
+}
+
 pub enum Deregister {
     Conn(ConnId),
     Request {
@@ -1266,20 +1273,12 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = pd_client.get_min_tso().await;
-            // Test-only injection point: when the `cdc_get_min_tso_error`
-            // failpoint is configured, force the same `Err` branch as a real
-            // PD `get_min_tso` failure. Everything below (the warning, the
-            // zero fallback, the concurrency-manager update, and the retry
-            // scheduling) is deliberately shared with a real PD failure.
-            let min_ts_pd = fail::eval("cdc_get_min_tso_error", |_| {
-                Err(pd_client::Error::TsoServerNotFound)
-            })
-            .unwrap_or(min_ts_pd)
-            .unwrap_or_else(|err| {
-                warn!("cdc get min tso failed"; "error" => ?err);
-                TimeStamp::zero()
-            });
+            let min_ts_pd = get_min_tso_from_pd(pd_client.as_ref())
+                .await
+                .unwrap_or_else(|err| {
+                    warn!("cdc get min tso failed"; "error" => ?err);
+                    TimeStamp::zero()
+                });
             let mut min_ts = min_ts_pd;
 
             // Sync with concurrency manager so that it can work correctly when

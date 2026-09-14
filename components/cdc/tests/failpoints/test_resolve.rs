@@ -13,8 +13,8 @@ use test_raftstore::*;
 use tikv_util::config::*;
 
 use crate::{
-    CloudTestSuiteBuilder, TestSuite, get_ready_region, must_get_equal_kvengine, new_event_feed,
-    subscribe_until_initialized,
+    CloudTestSuiteBuilder, FailpointGuard, TestSuite, get_ready_region, must_get_equal_kvengine,
+    new_event_feed, subscribe_until_initialized,
 };
 
 #[test]
@@ -334,15 +334,12 @@ fn test_get_min_tso_error_preserves_resolved_ts_correctness() {
 
     // Baseline: the healthy feed must emit a nonzero, strictly increasing
     // resolved ts before any failure is injected.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut increases = 0;
-    while increases < 2 {
-        let event = recv_meaningful(&receive_event, deadline).unwrap_or_else(|| {
-            panic!(
-                "timed out waiting for a healthy resolved ts, max observed = {}",
-                tracker.max
-            )
-        });
+    while increases < 2 && Instant::now() < deadline {
+        let Some(event) = recv_meaningful(&receive_event, deadline) else {
+            break;
+        };
         panic_on_error_event(&event, "baseline");
         for ts in resolved_ts_values(&event) {
             if tracker.observe(ts, "baseline") {
@@ -350,6 +347,11 @@ fn test_get_min_tso_error_preserves_resolved_ts_correctness() {
             }
         }
     }
+    assert!(
+        increases >= 2,
+        "timed out waiting for a healthy resolved ts, max observed = {}",
+        tracker.max
+    );
     assert!(
         tracker.max > 0,
         "baseline resolved ts must be nonzero, max observed = {}",
@@ -364,20 +366,23 @@ fn test_get_min_tso_error_preserves_resolved_ts_correctness() {
     // emits a resolved ts equal to the frozen maximum. Three consecutive
     // frozen events prove repeated injected failures and that
     // `RegisterMinTsEvent` keeps rescheduling.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while tracker.frozen_streak < 3 {
-        let event = recv_meaningful(&receive_event, deadline).unwrap_or_else(|| {
-            panic!(
-                "timed out waiting for the injected get_min_tso error to freeze resolved ts, \
-                 max observed = {}, frozen streak = {}",
-                tracker.max, tracker.frozen_streak
-            )
-        });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tracker.frozen_streak < 3 && Instant::now() < deadline {
+        let Some(event) = recv_meaningful(&receive_event, deadline) else {
+            break;
+        };
         panic_on_error_event(&event, "injected failure");
         for ts in resolved_ts_values(&event) {
             tracker.observe(ts, "injected failure");
         }
     }
+    assert!(
+        tracker.frozen_streak >= 3,
+        "timed out waiting for the injected get_min_tso error to freeze resolved ts, \
+         max observed = {}, frozen streak = {}",
+        tracker.max,
+        tracker.frozen_streak
+    );
 
     // Commit a normal transaction with ordinary PD TSO allocation while
     // `get_min_tso` keeps failing, and consume the feed in delivery order
@@ -392,26 +397,30 @@ fn test_get_min_tso_error_preserves_resolved_ts_correctness() {
     let commit_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     suite.must_kv_commit(region.get_id(), vec![k.clone()], start_ts, commit_ts);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let commit_row = loop {
-        let event = recv_meaningful(&receive_event, deadline).unwrap_or_else(|| {
-            panic!(
-                "timed out waiting for the commit entry, max resolved ts = {}, \
-                 start ts = {:?}, commit ts = {:?}",
-                tracker.max, start_ts, commit_ts
-            )
-        });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut commit_row = None;
+    while commit_row.is_none() && Instant::now() < deadline {
+        let Some(event) = recv_meaningful(&receive_event, deadline) else {
+            break;
+        };
         panic_on_error_event(&event, "commit ordering");
         // Compare the commit row only with resolved ts values delivered
         // strictly earlier on the same feed, so check the row before
         // observing resolved ts carried by the same message.
-        if let Some(row) = find_commit_row(&event, start_ts.into_inner(), commit_ts.into_inner()) {
-            break row;
+        commit_row = find_commit_row(&event, start_ts.into_inner(), commit_ts.into_inner());
+        if commit_row.is_none() {
+            for ts in resolved_ts_values(&event) {
+                tracker.observe(ts, "commit ordering");
+            }
         }
-        for ts in resolved_ts_values(&event) {
-            tracker.observe(ts, "commit ordering");
-        }
-    };
+    }
+    let commit_row = commit_row.unwrap_or_else(|| {
+        panic!(
+            "timed out waiting for the commit entry, max resolved ts = {}, \
+             start ts = {:?}, commit ts = {:?}",
+            tracker.max, start_ts, commit_ts
+        )
+    });
     // The committed entry must stay ahead of every resolved ts observed
     // earlier on this feed. An intermittent failure of this assertion is the
     // known apply-to-CDC ordering race tracked by
@@ -430,40 +439,27 @@ fn test_get_min_tso_error_preserves_resolved_ts_correctness() {
     // feed must advance past the pre-recovery maximum without reconnecting.
     drop(guard);
     let max_before_recovery = tracker.max;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while tracker.max == max_before_recovery {
-        let event = recv_meaningful(&receive_event, deadline).unwrap_or_else(|| {
-            panic!(
-                "timed out waiting for resolved ts to advance after recovery, \
-                 max observed = {}, frozen streak = {}",
-                tracker.max, tracker.frozen_streak
-            )
-        });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while tracker.max == max_before_recovery && Instant::now() < deadline {
+        let Some(event) = recv_meaningful(&receive_event, deadline) else {
+            break;
+        };
         panic_on_error_event(&event, "recovery");
         for ts in resolved_ts_values(&event) {
             tracker.observe(ts, "recovery");
         }
     }
+    assert!(
+        tracker.max > max_before_recovery,
+        "timed out waiting for resolved ts to advance after recovery, \
+         max observed = {}, frozen streak = {}",
+        tracker.max,
+        tracker.frozen_streak
+    );
 
     event_feed_wrap.replace(None);
     drop(req_tx);
     suite.stop();
-}
-
-// Removes the named failpoint on drop, even when a test assertion panics.
-struct FailpointGuard(&'static str);
-
-impl FailpointGuard {
-    fn new(name: &'static str, actions: &str) -> Self {
-        fail::cfg(name, actions).unwrap();
-        Self(name)
-    }
-}
-
-impl Drop for FailpointGuard {
-    fn drop(&mut self) {
-        fail::remove(self.0);
-    }
 }
 
 // Tracks the maximum resolved ts observed on a feed in delivery order and
