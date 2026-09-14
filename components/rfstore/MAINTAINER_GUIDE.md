@@ -527,15 +527,25 @@ Callback management.
 - `PendingCmdQueue` keeps callbacks ordered by index and term.
 - Conf change callbacks are separated from normal callbacks.
 - Stale callbacks are notified when terms advance or roles change.
-- CDC apply-response fence: before invoking a successful applied callback
-  for a prewrite-class command (`Prewrite`, `OnePc`, locked-state
-  `TxnFileRef`) on a CDC-observed region, the applier cuts the current
-  command batch and synchronously flushes it to the CDC observer. The
-  callback is released only after the CDC task queue accepts the batch,
-  preserving `MultiBatch enqueue -> applied response -> commit ts
-  allocation` so CDC resolved-ts cannot advance past a lock it has not
-  seen. Queue acceptance is fail-closed: the CDC observer reclaims the
-  charged memory quota and panics if the batch is rejected.
+- CDC apply-response fence: each committed-entry pass snapshots the CDC
+  observing bit once at pass entry. When the snapshot is active, matched
+  applied callbacks are retained in applied-entry order, the accumulated
+  observer batches are flushed once at the common tail of the pass, the
+  retained callbacks are invoked immediately after the flush returns, and
+  `finish_for` runs after all callback invocations. This preserves
+  `MultiBatch enqueue -> applied response -> commit ts allocation` so CDC
+  resolved-ts cannot advance past a lock it has not seen. When the
+  snapshot is inactive, matched callbacks are invoked immediately inside
+  the entry handler. The tradeoff is deliberate: every matched callback
+  variant in an active pass, not only prewrite-class successes, waits for
+  the terminal flush, while inactive-pass callbacks, stale callbacks, and
+  callbacks outside the committed-entry loop keep their immediate paths.
+  The snapshot must not be replaced by per-entry checks: individual
+  observe-handle changes and whole-applier registration replacements are
+  serialized with apply messages and cannot occur mid-pass, but the
+  installed handle's shared atomic observing bit can stop concurrently,
+  and a single snapshot prevents mixed callback policy and matched
+  callback reordering within one pass.
 
 ## Preprocess pipeline (metadata and ordering)
 Preprocess is a rfstore specific step performed on the raft thread.

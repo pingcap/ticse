@@ -87,9 +87,9 @@ use crate::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
         metrics::{
-            APPLY_CDC_FENCE_FLUSH_TOTAL, APPLY_HANDLE_BATCH_COUNT_HISTOGRAM,
-            APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN,
-            RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
+            LOCK_CACHE_LEN, RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR,
+            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
         worker::SchemaTask,
     },
@@ -472,27 +472,6 @@ fn should_skip_duplicated_keyspace_prefix_for_rollback(tag: PeerTag, key: &[u8])
         "key" => %Value::key(key),
     );
     true
-}
-
-/// Result of executing a custom raft log against the engine.
-///
-/// Besides the response and observer payloads, it carries apply-internal
-/// decision metadata that is derived inside the execution branch (the only
-/// place that decodes the log payload) so callers never decode it twice.
-pub struct ExecCustomLogResult {
-    pub resp: RaftCmdResponse,
-    pub apply_result: ApplyResult,
-    pub requests: Vec<Request>,
-    pub cdc_extra: CdcExtra,
-    /// Whether a successful response of this command may expose transaction
-    /// progress before CDC has represented the command. It is true for
-    /// prewrite-class commands: `Prewrite` (covering optimistic and
-    /// pessimistic 2PC, shared-lock, and async-commit prewrites), `OnePc`,
-    /// and locked-state `TxnFileRef` (empty final-status `user_meta`). This
-    /// is deliberately conservative: lock-status updates encoded as
-    /// `Prewrite` and locked-state `TxnFileRef` heartbeat/min-commit-ts
-    /// records are included.
-    pub requires_cdc_fence: bool,
 }
 
 impl Applier {
@@ -1164,7 +1143,7 @@ impl Applier {
         trace_ctx: TraceContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> Result<ExecCustomLogResult> {
+    ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra)> {
         match self.exec_custom_log_may_pause(ctx, trace_ctx, cl, cs) {
             Ok(res) => Ok(res),
             Err(ApplyLogError::Error(err)) => Err(err),
@@ -1182,7 +1161,8 @@ impl Applier {
         trace_ctx: TraceContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
-    ) -> std::result::Result<ExecCustomLogResult, ApplyLogError> {
+    ) -> std::result::Result<(RaftCmdResponse, ApplyResult, Vec<Request>, CdcExtra), ApplyLogError>
+    {
         let mut observer = ctx.observer.take();
         let mut wb_ref = ctx.get_engine_wb(self.region.get_id());
         let wb = &mut wb_ref;
@@ -1208,16 +1188,12 @@ impl Applier {
         let timer = Instant::now();
         let mut sync_encryption_meta = false;
         let mut encryption_pause = None;
-        let mut requires_cdc_fence = false;
         match log_type {
-            CustomRaftLogType::Prewrite => {
-                requires_cdc_fence = true;
-                cl.iterate_lock(|k, v| {
-                    wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
-                    self.record_write_stat(k, v);
-                    self.lock_cache.insert(k.to_vec(), v.to_vec());
-                })
-            }
+            CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
+                wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
+                self.record_write_stat(k, v);
+                self.lock_cache.insert(k.to_vec(), v.to_vec());
+            }),
             CustomRaftLogType::PessimisticLock => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
             }),
@@ -1234,7 +1210,6 @@ impl Applier {
                 }
             }),
             CustomRaftLogType::OnePc => {
-                requires_cdc_fence = true;
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
                     self.record_write_stat(k, v);
                     let user_meta = mvcc::UserMeta::new(start_ts, commit_ts).to_array();
@@ -1328,8 +1303,6 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                // Empty final-status `user_meta` means the locked state.
-                requires_cdc_fence = txn_file_ref.user_meta.is_empty();
                 let prepared_txn_file = self.take_prepared_txn_file(log_index);
                 encryption_pause = self
                     .exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file, log_index)
@@ -1413,13 +1386,7 @@ impl Applier {
         } else {
             ApplyResult::None
         };
-        Ok(ExecCustomLogResult {
-            resp,
-            apply_result,
-            requests: kv_requests,
-            cdc_extra,
-            requires_cdc_fence,
-        })
+        Ok((resp, apply_result, kv_requests, cdc_extra))
     }
 
     /// Applies raft command.
@@ -1439,7 +1406,7 @@ impl Applier {
         mut req: RaftCmdRequest,
         index: u64,
         term: u64,
-    ) -> std::result::Result<(Cmd, ApplyResult, bool), EncryptionApplyPause> {
+    ) -> std::result::Result<(Cmd, ApplyResult), EncryptionApplyPause> {
         if let Err(err) = check_region_epoch(&req, &self.region, true) {
             let mut check_in_region_worker = false;
             if let Some(custom) = rlog::get_custom_log(&req) {
@@ -1451,12 +1418,10 @@ impl Applier {
                 return Ok((
                     Cmd::new(index, term, req, err_resp(err, ctx.exec_log_term)),
                     ApplyResult::None,
-                    false,
                 ));
             }
         }
         let mut cdc_extra = CdcExtra::default();
-        let mut requires_cdc_fence = false;
         let (resp, result) = if req.has_admin_request() {
             match self.exec_admin_cmd(ctx, &req) {
                 Ok((resp, result)) => (resp, result),
@@ -1465,11 +1430,10 @@ impl Applier {
         } else {
             let custom = rlog::get_custom_log(&req).unwrap();
             match self.exec_custom_log_may_pause(ctx, trace_ctx, &custom, None) {
-                Ok(exec_res) => {
-                    req.set_requests(exec_res.requests.into());
-                    cdc_extra = exec_res.cdc_extra;
-                    requires_cdc_fence = exec_res.requires_cdc_fence;
-                    (exec_res.resp, exec_res.apply_result)
+                Ok((resp, res, requests, cdc_extra_out)) => {
+                    req.set_requests(requests.into());
+                    cdc_extra = cdc_extra_out;
+                    (resp, res)
                 }
                 Err(ApplyLogError::Error(e)) => (err_resp(e, ctx.exec_log_term), ApplyResult::None),
                 Err(ApplyLogError::EncryptionPause(pause)) => return Err(pause),
@@ -1478,18 +1442,21 @@ impl Applier {
         Ok((
             Cmd::new_with_extra(index, term, req, resp, cdc_extra),
             result,
-            requires_cdc_fence,
         ))
     }
 
+    /// Handles the result of one applied command. When the pass-entry CDC
+    /// observation snapshot sets `defer_callbacks_for_cdc`, a matched
+    /// callback is handed back to the caller so the outer loop can release it
+    /// after the terminal observer flush; otherwise it is invoked here.
     fn handle_apply_result(
         &mut self,
         ctx: &mut ApplyContext,
         mut cmd: Cmd,
         result: &ApplyResult,
         is_conf_change: bool,
-        requires_cdc_fence: bool,
-    ) {
+        defer_callbacks_for_cdc: bool,
+    ) -> Option<(Callback, RaftCmdResponse)> {
         self.apply_state.applied_index = ctx.exec_log_index;
         self.apply_state.applied_index_term = ctx.exec_log_term;
         if let ApplyResult::Res(exec_result) = result {
@@ -1542,31 +1509,12 @@ impl Applier {
             for tracker in cmd_cb.write_trackers() {
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
-            // Selective CDC apply-response fence. A successful response of a
-            // prewrite-class command lets the client make further transaction
-            // progress (e.g. allocate a commit ts), so the command must be
-            // accepted by the CDC task queue before the callback is released.
-            // Cut the current batch and flush it synchronously; the
-            // replacement batch collects subsequent commands independently of
-            // the detached prefix. The live `is_observing` check is safe: an
-            // observe handle only transitions from observing to stopped, and a
-            // re-subscription installs a new observer id through a separate
-            // registration apply message, never in the middle of a pass.
-            if requires_cdc_fence
-                && !cmd_cb.is_none()
-                && !response.get_header().has_error()
-                && self.observe_info.cdc_id.is_observing()
-            {
-                if let Some(host) = &ctx.coprocessor_host {
-                    APPLY_CDC_FENCE_FLUSH_TOTAL.inc();
-                    let batches = std::mem::take(&mut ctx.cmd_batch);
-                    ctx.cmd_batch
-                        .push(CmdBatch::new(&self.observe_info, self.region_id()));
-                    host.on_flush_applied_cmd_batch(batches[0].level, batches);
-                }
+            if defer_callbacks_for_cdc {
+                return Some((cmd_cb, response));
             }
             cmd_cb.invoke_with_response(response);
         }
+        None
     }
 
     fn find_callback(&mut self, index: u64, term: u64, is_conf_change: bool) -> Option<Callback> {
@@ -1618,7 +1566,9 @@ impl Applier {
         ctx: &mut ApplyContext,
         trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
-    ) -> std::result::Result<ApplyResult, EncryptionApplyPause> {
+        defer_callbacks_for_cdc: bool,
+    ) -> std::result::Result<(ApplyResult, Option<(Callback, RaftCmdResponse)>), EncryptionApplyPause>
+    {
         // fail_point!(
         // "yield_apply_first_region",
         // self.region.get_start_key().is_empty() &&
@@ -1638,10 +1588,10 @@ impl Applier {
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
-            let (resp, result, requires_cdc_fence) =
-                self.apply_raft_log(ctx, trace_ctx, cmd, index, term)?;
-            self.handle_apply_result(ctx, resp, &result, false, requires_cdc_fence);
-            return Ok(result);
+            let (resp, result) = self.apply_raft_log(ctx, trace_ctx, cmd, index, term)?;
+            let cmd_cb =
+                self.handle_apply_result(ctx, resp, &result, false, defer_callbacks_for_cdc);
+            return Ok((result, cmd_cb));
         }
         self.apply_state.applied_index = index;
         self.apply_state.applied_index_term = term;
@@ -1652,7 +1602,7 @@ impl Applier {
             cmd.cb
                 .invoke_with_response(err_resp(Error::StaleCommand, term));
         }
-        Ok(ApplyResult::None)
+        Ok((ApplyResult::None, None))
     }
 
     pub(crate) fn exec_change_peer(
@@ -1767,7 +1717,8 @@ impl Applier {
         ctx: &mut ApplyContext,
         trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
-    ) -> ApplyResult {
+        defer_callbacks_for_cdc: bool,
+    ) -> (ApplyResult, Option<(Callback, RaftCmdResponse)>) {
         // Although conf change can't yield in normal case, it is convenient to
         // simulate yield before applying a conf change log.
         // fail_point!("yield_apply_conf_change_3", self.id() == 3, |_| {
@@ -1776,7 +1727,7 @@ impl Applier {
         let index = entry.get_index();
         let term = entry.get_term();
         let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
-        let (resp, result, requires_cdc_fence) = self
+        let (resp, result) = self
             .apply_raft_log(ctx, trace_ctx, cmd, index, term)
             .unwrap_or_else(|pause| {
                 panic!(
@@ -1786,8 +1737,8 @@ impl Applier {
                     pause
                 )
             });
-        self.handle_apply_result(ctx, resp, &result, true, requires_cdc_fence);
-        match result {
+        let cmd_cb = self.handle_apply_result(ctx, resp, &result, true, defer_callbacks_for_cdc);
+        let result = match result {
             ApplyResult::None => {
                 // If failed, tell Raft that the `ConfChange` was aborted.
                 ApplyResult::Res(ExecResult::ChangePeer(Default::default()))
@@ -1806,7 +1757,8 @@ impl Applier {
                 }
                 ApplyResult::Res(res)
             }
-        }
+        };
+        (result, cmd_cb)
     }
 
     fn exec_split(
@@ -2014,6 +1966,13 @@ impl Applier {
         if apply.entries.is_empty() {
             return;
         }
+        // Use one callback policy for the whole apply pass. This handle may only
+        // transition from observing to stopped concurrently; a new observing handle
+        // is installed by a serialized ApplyMsg::Change, while ApplyMsg::Registration
+        // replaces the whole applier through the same serialized queue. A false
+        // snapshot therefore cannot miss CDC becoming active in this pass. Keeping a
+        // true snapshot after a stop only defers matched callbacks conservatively.
+        let defer_callbacks_for_cdc = self.observe_info.cdc_id.is_observing();
         if ctx.coprocessor_host.is_some() {
             ctx.cmd_batch
                 .push(CmdBatch::new(&self.observe_info, self.region_id()));
@@ -2025,6 +1984,7 @@ impl Applier {
         // correctly, others will be saved as a normal entry with no data, so we
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
+        let mut deferred_cbs: Vec<(Callback, RaftCmdResponse)> = Vec::new();
         let mut applied_count = 0usize;
         let mut encryption_pause = None;
         for (pos, entry) in apply.entries.iter().enumerate() {
@@ -2058,9 +2018,14 @@ impl Applier {
             }
             ctx.exec_log_index = entry.index;
             ctx.exec_log_term = entry.term;
-            let result = match entry.get_entry_type() {
+            let (result, cmd_cb) = match entry.get_entry_type() {
                 eraftpb::EntryType::EntryNormal => {
-                    match self.handle_raft_entry_normal(ctx, trace_ctx, entry) {
+                    match self.handle_raft_entry_normal(
+                        ctx,
+                        trace_ctx,
+                        entry,
+                        defer_callbacks_for_cdc,
+                    ) {
                         Ok(res) => res,
                         Err(pause) => {
                             encryption_pause = Some(pause);
@@ -2068,10 +2033,12 @@ impl Applier {
                         }
                     }
                 }
-                eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
-                    self.handle_raft_entry_conf_change(ctx, trace_ctx, entry)
-                }
+                eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => self
+                    .handle_raft_entry_conf_change(ctx, trace_ctx, entry, defer_callbacks_for_cdc),
             };
+            if let Some((cb, response)) = cmd_cb {
+                deferred_cbs.push((cb, response));
+            }
             match result {
                 ApplyResult::None => {}
                 ApplyResult::Res(res) => {
@@ -2118,6 +2085,12 @@ impl Applier {
             if !batches.is_empty() {
                 host.on_flush_applied_cmd_batch(batches[0].level, batches);
             }
+        }
+        // Matched callbacks of an active-CDC pass are released only after the
+        // observer flush above; the pass-entry snapshot keeps this ordering
+        // even if the shared observing bit stops mid-pass.
+        for (cb, response) in deferred_cbs {
+            cb.invoke_with_response(response);
         }
         ctx.finish_for(self, results);
     }
@@ -5082,110 +5055,142 @@ mod tests {
         );
     }
 
-    // Executes a custom log through the production exec path and returns its
-    // `requires_cdc_fence` decision.
-    fn exec_requires_cdc_fence(
-        engine: &kvengine::Engine,
-        applier: &mut Applier,
-        cl: &crate::store::rlog::CustomRaftLog<'_>,
-    ) -> bool {
-        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
-        ctx.exec_log_index = 7;
-        ctx.exec_log_term = 1;
-        applier
-            .exec_custom_log(&mut ctx, TraceContext::default(), cl, None)
-            .unwrap()
-            .requires_cdc_fence
-    }
-
     #[test]
-    fn test_requires_cdc_fence_for_prewrite_class_commands() {
+    fn test_cdc_callback_policy_uses_pass_snapshot() {
+        use std::sync::{Arc, Mutex};
+
+        // Records the order of observer `on_apply` calls and matched callback
+        // invocations across one apply pass.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Apply(u64),
+            Callback(u64),
+        }
+
+        // Stops the shared CDC observing bit while the first entry of a pass
+        // is being applied, i.e. after the pass snapshotted the bit and
+        // before any matched callback of the pass is returned.
+        struct StopCdcOnFirstApply {
+            cdc_id: raftstore::coprocessor::ObserveHandle,
+            events: Arc<Mutex<Vec<Event>>>,
+            stopped: bool,
+        }
+
+        impl ApplyObserver for StopCdcOnFirstApply {
+            fn on_apply(
+                &mut self,
+                _region_id: u64,
+                _region_version: u64,
+                log_index: u64,
+                _wb: &WriteBatch,
+            ) {
+                self.events.lock().unwrap().push(Event::Apply(log_index));
+                if !self.stopped {
+                    self.stopped = true;
+                    self.cdc_id.stop_observing();
+                }
+            }
+
+            fn on_apply_admin(
+                &mut self,
+                _region_id: u64,
+                _region_version: u64,
+                _log_index: u64,
+                _admin: &AdminRequest,
+            ) {
+            }
+
+            fn flush(&mut self) {}
+
+            fn flush_region(&mut self, _region_id: u64) {}
+        }
+
+        fn prewrite_pass(
+            term: u64,
+            indexes: &[u64],
+            events: &Arc<Mutex<Vec<Event>>>,
+            epoch: &metapb::RegionEpoch,
+        ) -> MsgApply {
+            let mut entries = Vec::new();
+            let mut cbs = Vec::new();
+            for &index in indexes {
+                let key = format!("k-callback-policy-{index}").into_bytes();
+                let mut builder = crate::store::rlog::CustomBuilder::new();
+                builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
+                builder.append_lock(&key, b"lock");
+                let mut req = RaftCmdRequest::default();
+                req.mut_header().set_region_id(1);
+                req.mut_header().set_region_epoch(epoch.clone());
+                req.set_custom_request(builder.build());
+                entries.push(Entry {
+                    index,
+                    term,
+                    data: req.write_to_bytes().unwrap().into(),
+                    ..Default::default()
+                });
+                let events = Arc::clone(events);
+                cbs.push(Proposal {
+                    is_conf_change: false,
+                    index,
+                    term,
+                    cb: Callback::write(Box::new(move |_| {
+                        events.lock().unwrap().push(Event::Callback(index));
+                    })),
+                    trace_ctx: TraceContext::default(),
+                    propose_time: None,
+                    must_pass_epoch_check: false,
+                });
+            }
+            MsgApply {
+                term,
+                entries,
+                new_role: None,
+                cbs,
+                bucket_meta: None,
+            }
+        }
+
         let (engines, _tmp_dir) = new_test_engines();
         let engine = engines.kv.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cdc_id = raftstore::coprocessor::ObserveHandle::new();
+
         let mut applier = Applier::new_for_test();
         applier.region.mut_region_epoch().set_version(1);
+        applier.observe_info.cdc_id = cdc_id.clone();
+        let epoch = applier.region.get_region_epoch().clone();
 
-        // Prewrite exposes transaction progress once its response succeeds.
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
-        builder.append_lock(b"k-prewrite", b"lock");
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(exec_requires_cdc_fence(&engine, &mut applier, &cl));
+        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
+        ctx.set_apply_observer(Box::new(StopCdcOnFirstApply {
+            cdc_id,
+            events: Arc::clone(&events),
+            stopped: false,
+        }));
 
-        // A 1PC command commits with its applied response, so the response
-        // must not be released before CDC represents the command.
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_type(crate::store::rlog::CustomRaftLogType::OnePc);
-        builder.append_one_pc(b"k-one-pc", b"value", false, false, 10, 11);
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(exec_requires_cdc_fence(&engine, &mut applier, &cl));
+        // The pass starts observing, so both matched callbacks stay deferred
+        // until the common tail even though the handle stops mid-pass.
+        applier.handle_apply(&mut ctx, prewrite_pass(1, &[6, 7], &events, &epoch));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Apply(6),
+                Event::Apply(7),
+                Event::Callback(6),
+                Event::Callback(7)
+            ],
+        );
 
-        // A locked-state txn file ref (empty final-status user_meta) exposes
-        // progress like a prewrite.
-        build_pessimistic_txn_chunk(&engine, 1, &[b"k-txn-file"]);
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_txn_file(&make_txn_file_ref(100, vec![1], vec![], vec![]));
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(exec_requires_cdc_fence(&engine, &mut applier, &cl));
-
-        // A final commit/rollback txn file ref carries a final-status
-        // user_meta and must not trigger the fence.
-        build_pessimistic_txn_chunk(&engine, 2, &[b"k-txn-file-final"]);
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_txn_file(&make_txn_file_ref(
-            200,
-            vec![2],
-            vec![],
-            UserMeta::new(200, 0).to_array().to_vec(),
-        ));
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(!exec_requires_cdc_fence(&engine, &mut applier, &cl));
-
-        // Ordinary commit, rollback, and pessimistic-lock-only commands do not
-        // expose new transaction progress. The commit needs a real lock to
-        // apply, so prewrite the key first.
-        let commit_key = b"k-commit".to_vec();
-        let lock = txn_types::Lock::new(
-            LockType::Put,
-            commit_key.clone(),
-            15.into(),
-            3000,
-            Some(b"value".to_vec()),
-            txn_types::TimeStamp::zero(),
-            1,
-            txn_types::TimeStamp::zero(),
-        )
-        .to_bytes();
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
-        builder.append_lock(&commit_key, &lock);
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(exec_requires_cdc_fence(&engine, &mut applier, &cl));
-
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_type(crate::store::rlog::CustomRaftLogType::Commit);
-        builder.append_commit(&commit_key, 20);
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(!exec_requires_cdc_fence(&engine, &mut applier, &cl));
-
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_type(crate::store::rlog::CustomRaftLogType::Rollback);
-        builder.append_rollback(b"k-rollback", 30, true);
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(!exec_requires_cdc_fence(&engine, &mut applier, &cl));
-
-        let mut builder = crate::store::rlog::CustomBuilder::new();
-        builder.set_type(crate::store::rlog::CustomRaftLogType::PessimisticLock);
-        builder.append_lock(b"k-pessimistic", b"lock");
-        let req = builder.build();
-        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
-        assert!(!exec_requires_cdc_fence(&engine, &mut applier, &cl));
+        // The next pass snapshots the stopped state and invokes immediately.
+        events.lock().unwrap().clear();
+        applier.handle_apply(&mut ctx, prewrite_pass(1, &[8, 9], &events, &epoch));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Apply(8),
+                Event::Callback(8),
+                Event::Apply(9),
+                Event::Callback(9)
+            ],
+        );
     }
 }

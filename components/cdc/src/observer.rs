@@ -161,6 +161,7 @@ impl CmdObserver for CdcObserver {
             Ok(()) => {
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
                 trace_meta.record_task(trace_task_sequence, MultiBatchStage::Enqueued);
+                fail_point!("after_cdc_multibatch_enqueue");
             }
             Err(e) => {
                 #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]

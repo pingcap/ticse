@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 mod util;
 
@@ -30,9 +30,9 @@ fn main() {
         .configure_from_args();
 
     for case in [
-        Case::CdcDisabled,
-        Case::CdcEnabledNoQualifying,
-        Case::CdcEnabledPrewriteHeavy,
+        Case::CdcDisabledTransaction,
+        Case::CdcEnabledTransaction,
+        Case::CdcEnabledCommitOnly,
     ] {
         let mut fixture = BenchmarkFixture::new(alloc_node_id(), case, data_count);
         benchmark_case(&mut criterion, &mut fixture, case);
@@ -71,29 +71,47 @@ fn print_report(case: Case, measurements: &[SectionMeasurement]) {
         .iter()
         .map(|measurement| measurement.elapsed)
         .sum::<Duration>();
-    let fence_cuts = measurements
+    let mut prewrite_samples = measurements
         .iter()
-        .map(|measurement| measurement.fence_cuts)
-        .sum::<u64>();
-    let mut latency_samples = measurements
+        .flat_map(|measurement| measurement.prewrite_latencies.iter().copied())
+        .collect::<Vec<_>>();
+    let mut commit_samples = measurements
         .iter()
-        .flat_map(|measurement| measurement.latencies.iter().copied())
+        .flat_map(|measurement| measurement.commit_latencies.iter().copied())
         .collect::<Vec<_>>();
 
-    latency_samples.sort_unstable();
-    let p50 = nearest_rank(&latency_samples, 50);
-    let p95 = nearest_rank(&latency_samples, 95);
-    let p99 = nearest_rank(&latency_samples, 99);
+    prewrite_samples.sort_unstable();
+    commit_samples.sort_unstable();
     let throughput = operation_count as f64 / elapsed.as_secs_f64();
     println!(
-        "cdc_apply_fence case={} throughput_ops_per_sec={throughput:.2} p50_us={:.3} p95_us={:.3} p99_us={:.3} fence_cut_delta={} expected_fence_cuts~={}",
+        "cdc_apply_fence case={} \
+         prewrite_response_p50_us={} prewrite_response_p95_us={} prewrite_response_p99_us={} \
+         commit_response_p50_us={} commit_response_p95_us={} commit_response_p99_us={} \
+         throughput_ops_per_sec={throughput:.2} throughput_unit={} \
+         prewrite_samples={} commit_samples={}",
         case.name(),
-        p50.as_secs_f64() * 1_000_000.0,
-        p95.as_secs_f64() * 1_000_000.0,
-        p99.as_secs_f64() * 1_000_000.0,
-        fence_cuts,
-        case.expected_fence_cuts(operation_count),
+        percentile_us(&prewrite_samples, 50),
+        percentile_us(&prewrite_samples, 95),
+        percentile_us(&prewrite_samples, 99),
+        percentile_us(&commit_samples, 50),
+        percentile_us(&commit_samples, 95),
+        percentile_us(&commit_samples, 99),
+        case.throughput_unit(),
+        prewrite_samples.len(),
+        commit_samples.len(),
     );
+}
+
+// A case that does not measure a phase (e.g. prewrite in the commit-only
+// case) reports "na" instead of synthesizing zero-valued samples.
+fn percentile_us(samples: &[Duration], percentile: usize) -> String {
+    if samples.is_empty() {
+        return "na".to_owned();
+    }
+    format!(
+        "{:.3}",
+        nearest_rank(samples, percentile).as_secs_f64() * 1_000_000.0
+    )
 }
 
 fn nearest_rank(samples: &[Duration], percentile: usize) -> Duration {

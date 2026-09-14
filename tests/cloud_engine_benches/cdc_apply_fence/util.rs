@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     sync::Arc,
@@ -15,7 +15,6 @@ use kvproto::{
     kvrpcpb::Op,
 };
 use pd_client::PdClient;
-use rfstore::store::metrics::APPLY_CDC_FENCE_FLUSH_TOTAL;
 use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, TxnMutations},
@@ -28,39 +27,40 @@ const VALUE: &[u8] = b"cdc-apply-fence";
 
 #[derive(Clone, Copy)]
 pub enum Case {
-    CdcDisabled,
-    CdcEnabledNoQualifying,
-    CdcEnabledPrewriteHeavy,
+    CdcDisabledTransaction,
+    CdcEnabledTransaction,
+    CdcEnabledCommitOnly,
 }
 
 impl Case {
     pub fn name(self) -> &'static str {
         match self {
-            Self::CdcDisabled => "cdc_disabled",
-            Self::CdcEnabledNoQualifying => "cdc_enabled_no_qualifying",
-            Self::CdcEnabledPrewriteHeavy => "cdc_enabled_prewrite_heavy",
+            Self::CdcDisabledTransaction => "cdc_disabled_transaction",
+            Self::CdcEnabledTransaction => "cdc_enabled_transaction",
+            Self::CdcEnabledCommitOnly => "cdc_enabled_commit_only",
         }
     }
 
     fn cdc_enabled(self) -> bool {
-        match self {
-            Self::CdcDisabled => false,
-            Self::CdcEnabledNoQualifying | Self::CdcEnabledPrewriteHeavy => true,
-        }
+        !matches!(self, Self::CdcDisabledTransaction)
     }
 
-    pub fn expected_fence_cuts(self, operation_count: u64) -> u64 {
+    // One operation is one completed transaction for the full-transaction
+    // cases and one completed commit for the commit-only case.
+    pub fn throughput_unit(self) -> &'static str {
         match self {
-            Self::CdcDisabled | Self::CdcEnabledNoQualifying => 0,
-            Self::CdcEnabledPrewriteHeavy => operation_count,
+            Self::CdcDisabledTransaction | Self::CdcEnabledTransaction => "transactions",
+            Self::CdcEnabledCommitOnly => "commits",
         }
     }
 }
 
+// All latency vectors hold client-observed response latencies of synchronous
+// transaction RPCs, not direct internal callback durations.
 pub struct SectionMeasurement {
     pub elapsed: Duration,
-    pub fence_cuts: u64,
-    pub latencies: Vec<Duration>,
+    pub prewrite_latencies: Vec<Duration>,
+    pub commit_latencies: Vec<Duration>,
     pub operations: u64,
 }
 
@@ -80,7 +80,6 @@ struct PendingCommit {
     mutations: TxnMutations,
     start_ts: TimeStamp,
     commit_ts: TimeStamp,
-    prewrite_latency: Duration,
 }
 
 impl BenchmarkFixture {
@@ -110,60 +109,53 @@ impl BenchmarkFixture {
 
     pub fn run_section(&mut self, case: Case, operations: u64) -> SectionMeasurement {
         match case {
-            Case::CdcDisabled | Case::CdcEnabledPrewriteHeavy => {
-                let fence_before = APPLY_CDC_FENCE_FLUSH_TOTAL.get();
+            Case::CdcDisabledTransaction | Case::CdcEnabledTransaction => {
                 let started = Instant::now();
-                let mut latencies = Vec::new();
+                let mut prewrite_latencies = Vec::with_capacity(operations as usize);
+                let mut commit_latencies = Vec::with_capacity(operations as usize);
                 for _ in 0..operations {
-                    latencies.push(self.write_prewrite_and_commit());
+                    let (commit, prewrite_latency) = self.prewrite();
+                    prewrite_latencies.push(prewrite_latency);
+                    commit_latencies.push(self.commit(commit));
                 }
                 SectionMeasurement {
                     elapsed: started.elapsed(),
-                    fence_cuts: APPLY_CDC_FENCE_FLUSH_TOTAL.get() - fence_before,
-                    latencies,
+                    prewrite_latencies,
+                    commit_latencies,
                     operations,
                 }
             }
-            Case::CdcEnabledNoQualifying => {
+            Case::CdcEnabledCommitOnly => {
+                // The prewrite setup is excluded from the measured elapsed
+                // time and from the operation count.
                 let commits = (0..operations)
-                    .map(|_| self.prewrite_for_commit())
+                    .map(|_| self.prewrite().0)
                     .collect::<Vec<_>>();
-                let fence_before = APPLY_CDC_FENCE_FLUSH_TOTAL.get();
                 let started = Instant::now();
-                let mut latencies = Vec::new();
-                for commit in commits {
-                    latencies.push(self.commit(commit));
-                }
+                let commit_latencies = commits
+                    .into_iter()
+                    .map(|commit| self.commit(commit))
+                    .collect();
                 SectionMeasurement {
                     elapsed: started.elapsed(),
-                    fence_cuts: APPLY_CDC_FENCE_FLUSH_TOTAL.get() - fence_before,
-                    latencies,
+                    prewrite_latencies: Vec::new(),
+                    commit_latencies,
                     operations,
                 }
             }
         }
     }
 
-    fn write_prewrite_and_commit(&mut self) -> Duration {
-        let commit = self.prewrite();
-        let latency = commit.prewrite_latency;
+    fn write_prewrite_and_commit(&mut self) {
+        let (commit, _) = self.prewrite();
         self.commit(commit);
-        latency
     }
 
-    fn prewrite_for_commit(&mut self) -> PendingCommit {
-        self.prewrite_inner(false)
-    }
-
-    fn prewrite(&mut self) -> PendingCommit {
-        self.prewrite_inner(true)
-    }
-
-    fn prewrite_inner(&mut self, measure_latency: bool) -> PendingCommit {
+    fn prewrite(&mut self) -> (PendingCommit, Duration) {
         let key = self.next_key();
         let start_ts = self.client.get_ts();
         let mutations = TxnMutations::from_normal(vec![mutation(key)]);
-        let started = measure_latency.then(Instant::now);
+        let started = Instant::now();
         let response = self
             .client
             .kv_prewrite_single_region_without_retry(
@@ -176,12 +168,14 @@ impl BenchmarkFixture {
         assert!(!response.has_region_error(), "{:?}", response);
         assert!(response.get_errors().is_empty(), "{:?}", response);
 
-        PendingCommit {
-            mutations,
-            start_ts,
-            commit_ts: self.client.get_ts(),
-            prewrite_latency: started.map_or(Duration::ZERO, |started| started.elapsed()),
-        }
+        (
+            PendingCommit {
+                mutations,
+                start_ts,
+                commit_ts: self.client.get_ts(),
+            },
+            started.elapsed(),
+        )
     }
 
     fn commit(&mut self, commit: PendingCommit) -> Duration {
