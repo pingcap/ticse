@@ -631,13 +631,13 @@ The DFS worker is available when:
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
 
-Runtime enable carries no WAL generation or epoch. The DFS worker reads the
-current epoch from the service worker's shared progress, runs the same
-unhealthy-to-healthy initialization as static startup, and the service worker
-then sends the ordinary `Sync(epoch, offset)` message for the latest async WAL.
-Initialization reuses an existing snapshot and continuous WAL chain. It asks
-the compact worker for a snapshot only under the normal recovery conditions:
-initialization failure or excessive snapshot lag.
+Runtime enable captures the async writer's `(epoch, offset)` tuple once. The
+service worker carries that epoch into DFS initialization and reuses the same
+tuple for the catch-up `Sync`, so both begin from one WAL position. Initial
+process startup still seeds the DFS worker from shared service-worker epoch
+progress. Initialization reuses an existing snapshot and continuous WAL chain.
+It asks the compact worker for a snapshot only under the normal recovery
+conditions: initialization failure or excessive snapshot lag.
 
 Initialization deliberately does not inspect the open epoch, because async WAL
 may still be catching up during process startup. Runtime enable keeps the same
