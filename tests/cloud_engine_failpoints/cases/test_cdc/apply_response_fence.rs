@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     sync::{Arc, Condvar, Mutex, mpsc},
@@ -336,10 +336,13 @@ fn test_cdc_apply_response_fence_no_subscription() {
             .unwrap();
     });
 
-    let result = result_rx.recv_timeout(HOOK_TIMEOUT);
     before_entered
         .recv_timeout(HOOK_TIMEOUT)
         .expect("terminal apply flush did not reach the observer");
+    // Without a subscription the pass must not defer the callback merely
+    // because a coprocessor host exists: the callback completes while the
+    // terminal flush is still paused.
+    let result = result_rx.recv_timeout(HOOK_TIMEOUT);
     before.release();
     worker.join().unwrap();
     drop(before);
@@ -396,6 +399,8 @@ fn test_cdc_apply_response_fence_failed_prewrite() {
         );
         failed_tx.send(result).unwrap();
     });
+    // A lock conflict is rejected by the storage layer before raft propose,
+    // so the error never participates in an apply pass or its flush.
     let failed_result = failed_rx
         .recv_timeout(HOOK_TIMEOUT)
         .expect("failed prewrite waited for the CDC fence");
@@ -415,4 +420,49 @@ fn test_cdc_apply_response_fence_failed_prewrite() {
         }
         error => panic!("expected KeyIsLocked, got {:?}", error),
     }
+}
+
+#[test]
+fn test_cdc_apply_response_fence_commit() {
+    let mut env = TestEnv::new();
+    let _feed = env.subscribe();
+    let key = i_to_key(40);
+    let start_ts = env.client.get_ts();
+    let commit_ts = env.client.get_ts();
+
+    let mutations = put_mutations(key, i_to_val(40));
+    env.client
+        .kv_prewrite(mutations.primary(), None, mutations.clone(), start_ts)
+        .expect("setup prewrite failed");
+
+    // Commit is not a prewrite-class command: the selective fence released
+    // its callback immediately, while the pass-level policy holds it until
+    // the terminal observer flush.
+    let (before_entered, before) = cfg_notify_all("before_cdc_flush_apply");
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    let mut client = env.client.clone();
+    let worker = thread::spawn(move || {
+        result_tx
+            .send(client.kv_commit(mutations, start_ts, commit_ts, false))
+            .unwrap();
+    });
+
+    before_entered
+        .recv_timeout(HOOK_TIMEOUT)
+        .expect("commit did not reach the terminal CDC flush");
+    assert!(
+        matches!(
+            result_rx.recv_timeout(CALLBACK_PENDING_WINDOW),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ),
+        "commit callback completed before the terminal CDC flush"
+    );
+    before.release();
+    result_rx
+        .recv_timeout(HOOK_TIMEOUT)
+        .expect("commit did not complete after the terminal CDC flush")
+        .expect("commit failed");
+    worker.join().unwrap();
+    drop(before);
+    env.cluster.stop();
 }
