@@ -148,6 +148,8 @@ impl CmdObserver for CdcObserver {
             txn_file_loader,
         }) {
             warn!("cdc schedule task failed"; "error" => ?e);
+        } else {
+            fail_point!("after_cdc_multibatch_enqueue");
         }
     }
 
