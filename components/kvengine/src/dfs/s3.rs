@@ -3878,10 +3878,14 @@ mod tests {
         // it fail rather than pass vacuously if the copy never goes out.
         let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = copies.clone();
+        // Content-Length has to match the body exactly: the reader truncates the
+        // body to it, so a short value hides the CopyObjectResult the copy path
+        // looks for, and the size check that runs after a copy reads the same
+        // header and treats a missing or zero length as a failed copy.
+        let body = "<CopyObjectResult></CopyObjectResult>";
         let dispatcher = MockRequestDispatcher::with_status(200)
-            // No Content-Length: it would truncate the body the copy checks for,
-            // and the HEADs here only need the metadata headers.
-            .with_body("<CopyObjectResult></CopyObjectResult>")
+            .with_body(body)
+            .with_header("Content-Length", &body.len().to_string())
             .with_header(GCS_DELETED_METADATA_HEADER, "true")
             .with_header(GCS_GENERATION_HEADER, "1789353629659704")
             .with_request_checker(move |request| {
@@ -3929,8 +3933,9 @@ mod tests {
         // Without a generation the copy would silently degrade into an in-place
         // metadata update that leaves Custom-Time behind, so refuse rather than
         // report a retain that did not happen.
+        // No body and no generation header: the retain path must give up at the
+        // HEAD, so nothing here should ever reach a copy.
         let dispatcher = MockRequestDispatcher::with_status(200)
-            .with_body("<CopyObjectResult></CopyObjectResult>")
             .with_header(GCS_DELETED_METADATA_HEADER, "true")
             .with_request_checker(|request| {
                 assert_ne!(
