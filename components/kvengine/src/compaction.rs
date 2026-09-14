@@ -6200,16 +6200,70 @@ enum FilePersistResult {
     BlobTableCreate(pb::BlobCreate),
 }
 
+#[derive(Clone, Copy)]
+struct PendingFile {
+    id: u64,
+    opts: dfs::Options,
+}
+
+struct PendingFilePersist {
+    file: PendingFile,
+    handle: tokio::task::JoinHandle<dfs::Result<FilePersistResult>>,
+}
+
+async fn cleanup_pending_files(fs: &dyn dfs::Dfs, files: &[PendingFile]) {
+    let cleanup_fs = (fs as &dyn std::any::Any)
+        .downcast_ref::<dfs::OverlaidFs>()
+        .map_or(fs, |overlay| overlay.overlay_fs().as_ref());
+    for file in files {
+        cleanup_fs.remove(file.id, None, file.opts).await;
+    }
+}
+
+async fn wait_pending_files(
+    fs: &dyn dfs::Dfs,
+    pending: Vec<PendingFilePersist>,
+    build_result: Result<()>,
+) -> Result<(Vec<TableCreate>, Vec<BlobCreate>)> {
+    let pending_files: Vec<PendingFile> = pending.iter().map(|task| task.file).collect();
+    let mut errors = vec![];
+    let mut sst_creates = vec![];
+    let mut blob_table_creates = vec![];
+    for task in pending {
+        match task.handle.await {
+            Ok(Err(err)) => errors.push(err),
+            Ok(Ok(FilePersistResult::TableCreate(tbl_create))) => {
+                sst_creates.push(tbl_create);
+            }
+            Ok(Ok(FilePersistResult::BlobTableCreate(blob_table_create))) => {
+                blob_table_creates.push(blob_table_create);
+            }
+            Err(err) => errors.push(dfs::Error::Other(format!(
+                "persist file task {} failed to join: {err}",
+                task.file.id
+            ))),
+        }
+    }
+    if let Err(err) = build_result {
+        cleanup_pending_files(fs, &pending_files).await;
+        return Err(err);
+    }
+    if let Some(err) = errors.pop() {
+        cleanup_pending_files(fs, &pending_files).await;
+        return Err(err.into());
+    }
+    Ok((sst_creates, blob_table_creates))
+}
+
 fn persist_sst(
     id: u64,
     cf: usize,
     target_lvl: u32,
     builder: &mut FormatBuilder,
-    tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
     output_compressed_bytes: &mut u64,
-) -> Result<()> {
+) -> Result<PendingFilePersist> {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = builder.finish(0, &mut buf).map_err(|err| {
         table::Error::Other(format!(
@@ -6227,44 +6281,40 @@ fn persist_sst(
     );
 
     let fs_clone = fs.clone();
-    fs.get_runtime().spawn(async move {
-        let _ = tx
-            .send(
-                fs_clone
-                    .create(id, buf.into(), opts)
-                    .await
-                    .map(|_| FilePersistResult::TableCreate(tbl_create)),
-            )
+    let handle = fs.get_runtime().spawn(async move {
+        fs_clone
+            .create(id, buf.into(), opts)
             .await
-            .map_err(|e| warn!("{} persist_sst: {:?}", id, e));
+            .map(|_| FilePersistResult::TableCreate(tbl_create))
     });
-    Ok(())
+    Ok(PendingFilePersist {
+        file: PendingFile { id, opts },
+        handle,
+    })
 }
 
 fn persist_blob_table(
     id: u64,
     builder: &mut BlobTableBuilder,
-    tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     mut opts: dfs::Options,
-) {
+) -> PendingFilePersist {
     let buf = builder.finish();
     let (smallest, biggest) = builder.smallest_biggest_key();
     let meta_off = builder.meta_offset() as u32;
     let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), meta_off);
     let fs_clone = fs.clone();
     opts.file_type = FileType::Blob;
-    fs.get_runtime().spawn(async move {
-        let _ = tx
-            .send(
-                fs_clone
-                    .create(id, buf, opts)
-                    .await
-                    .map(|_| FilePersistResult::BlobTableCreate(blob_table_create)),
-            )
+    let handle = fs.get_runtime().spawn(async move {
+        fs_clone
+            .create(id, buf, opts)
             .await
-            .map_err(|e| warn!("{} persist_blob_table: {:?}", id, e));
+            .map(|_| FilePersistResult::BlobTableCreate(blob_table_create))
     });
+    PendingFilePersist {
+        file: PendingFile { id, opts },
+        handle,
+    }
 }
 
 const COMPACTION_TYPE_L0: &str = "l0";
@@ -6503,7 +6553,6 @@ async fn compact_for_cf(
     let fs = &ctx.dfs;
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
-    let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut cur_sst_id = id_allocator.alloc_id().await?;
 
     let mut sst_builder = FormatBuilder::new(
@@ -6540,7 +6589,7 @@ async fn compact_for_cf(
     } else {
         None
     };
-    let mut cnt = 0;
+    let mut pending = Vec::new();
     let mut output_compressed_bytes: u64 = 0;
     let mut output_rows: u64 = 0;
     let mut last_key = BytesMut::new();
@@ -6550,108 +6599,169 @@ async fn compact_for_cf(
     //     point.
     //   * Or this function is iterating the LOCK CF.
     let mut skip_same_key = false;
-    iter.seek(start);
-    while iter.valid() && iter.key() < end {
-        let mut val = iter.value();
-        let key = iter.key();
-        // See if we need to skip this key.
-        if key.deref() == last_key {
-            if skip_same_key {
-                iter.next_all_version();
-                continue;
-            }
-        } else {
-            // A new key is met.
-            if !last_key.is_empty() {
-                // Check if we need to rotate to a new SST or blob table.
-                if sst_builder.estimated_size() > sst_config.max_table_size {
-                    // Rotation happens only here, in the new-key branch, so the
-                    // persisted SST's biggest key (`last_key`) never equals the
-                    // next SST's smallest (`key`): a key's versions stay in one
-                    // file.
-                    debug_assert!(
-                        key.deref() != last_key,
-                        "compaction split a user key's versions across two output SSTs"
-                    );
-                    cnt += 1;
-                    persist_sst(
-                        cur_sst_id,
-                        cf,
-                        target_lvl,
-                        &mut sst_builder,
-                        tx.clone(),
-                        fs.clone(),
-                        opts,
-                        &mut output_compressed_bytes,
-                    )?;
-                    cur_sst_id = id_allocator.alloc_id().await?;
-                    sst_builder.reset(cur_sst_id);
-                }
-                if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
-                    if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
-                        cnt += 1;
-                        persist_blob_table(
-                            cur_blob_table_id,
-                            bt_builder,
-                            tx.clone(),
-                            fs.clone(),
-                            opts.with_type(FileType::Blob),
-                        );
-                        cur_blob_table_id = id_allocator.alloc_id().await?;
-                        bt_builder.reset(cur_blob_table_id);
-                    }
-                }
-            }
-            last_key.clear();
-            last_key.extend_from_slice(key.deref());
-            skip_same_key = false;
-        }
-
-        // Only consider the versions which are below the minReadTs, otherwise, we might
-        // end up discarding the only valid version for a running transaction.
-        if cf == LOCK_CF || val.version <= gc_safe_point {
-            // key is the latest readable version of this key, so we simply discard all the
-            // rest of the versions.
-
-            skip_same_key = true;
-
-            if val.is_deleted() {
-                if !keep_latest_obsolete_tombstone {
+    let build_result: Result<()> = async {
+        iter.seek(start);
+        while iter.valid() && iter.key() < end {
+            let mut val = iter.value();
+            let key = iter.key();
+            // See if we need to skip this key.
+            if key.deref() == last_key {
+                if skip_same_key {
                     iter.next_all_version();
                     continue;
                 }
             } else {
-                let user_meta = val.user_meta();
-                if user_meta.len() == USER_META_SIZE {
-                    let um = UserMeta::from_slice(user_meta);
-                    if cf == WRITE_CF && um.commit_ts < gc_safe_point && val.is_value_empty() {
-                        if keep_latest_obsolete_tombstone {
-                            sst_builder.add(
-                                key,
-                                &table::Value::new_tombstone(val.version),
-                                None,
-                            )?;
-                            output_rows += 1;
+                // A new key is met.
+                if !last_key.is_empty() {
+                    // Check if we need to rotate to a new SST or blob table.
+                    if sst_builder.estimated_size() > sst_config.max_table_size {
+                        // Rotation happens only here, in the new-key branch, so the
+                        // persisted SST's biggest key (`last_key`) never equals the
+                        // next SST's smallest (`key`): a key's versions stay in one
+                        // file.
+                        debug_assert!(
+                            key.deref() != last_key,
+                            "compaction split a user key's versions across two output SSTs"
+                        );
+                        pending.push(persist_sst(
+                            cur_sst_id,
+                            cf,
+                            target_lvl,
+                            &mut sst_builder,
+                            fs.clone(),
+                            opts,
+                            &mut output_compressed_bytes,
+                        )?);
+                        cur_sst_id = id_allocator.alloc_id().await?;
+                        sst_builder.reset(cur_sst_id);
+                    }
+                    if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
+                        if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
+                            pending.push(persist_blob_table(
+                                cur_blob_table_id,
+                                bt_builder,
+                                fs.clone(),
+                                opts.with_type(FileType::Blob),
+                            ));
+                            cur_blob_table_id = id_allocator.alloc_id().await?;
+                            bt_builder.reset(cur_blob_table_id);
                         }
+                    }
+                }
+                last_key.clear();
+                last_key.extend_from_slice(key.deref());
+                skip_same_key = false;
+            }
+
+            // Only consider the versions which are below the minReadTs, otherwise, we might
+            // end up discarding the only valid version for a running transaction.
+            if cf == LOCK_CF || val.version <= gc_safe_point {
+                // key is the latest readable version of this key, so we simply discard all the
+                // rest of the versions.
+
+                skip_same_key = true;
+
+                if val.is_deleted() {
+                    if !keep_latest_obsolete_tombstone {
                         iter.next_all_version();
                         continue;
                     }
-                    if cf == EXTRA_CF && um.start_ts < gc_safe_point {
-                        iter.next_all_version();
-                        continue;
+                } else {
+                    let user_meta = val.user_meta();
+                    if user_meta.len() == USER_META_SIZE {
+                        let um = UserMeta::from_slice(user_meta);
+                        if cf == WRITE_CF && um.commit_ts < gc_safe_point && val.is_value_empty() {
+                            if keep_latest_obsolete_tombstone {
+                                sst_builder.add(
+                                    key,
+                                    &table::Value::new_tombstone(val.version),
+                                    None,
+                                )?;
+                                output_rows += 1;
+                            }
+                            iter.next_all_version();
+                            continue;
+                        }
+                        if cf == EXTRA_CF && um.start_ts < gc_safe_point {
+                            iter.next_all_version();
+                            continue;
+                        }
                     }
                 }
             }
-        }
-        if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
-            let mut need_recompress_blob = false;
-            if val.is_blob_ref() {
-                if blob_tables.is_empty() {
-                    sst_builder.add(key, &val, None)?;
+            if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
+                let mut need_recompress_blob = false;
+                if val.is_blob_ref() {
+                    if blob_tables.is_empty() {
+                        sst_builder.add(key, &val, None)?;
+                        output_rows += 1;
+                    } else {
+                        // If it is a blob link, we need to deref it and may need to decompress it
+                        // as well.
+                        let blob_ref = val.get_blob_ref();
+                        let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
+                            panic!(
+                                "[{}] blob table {} not found for key {:?}",
+                                shard_id, blob_ref.fid, key,
+                            )
+                        });
+                        if blob_table.compression_tp() != bt_config.compression_type
+                            || blob_table.min_blob_size() != bt_config.min_blob_size
+                        {
+                            need_recompress_blob = true;
+                        }
+                        // The blob value is either the original blob value or the compressed blob
+                        // depending on whether need_recompress_blob is true.
+                        let blob_or_compressed_blob = blob_table
+                            .get_from_preloaded(
+                                &blob_ref,
+                                need_recompress_blob,
+                                &mut decompressed_blob_buf,
+                                &mut decryption_buf,
+                                ctx.encryption_key.clone(),
+                            )
+                            .unwrap();
+                        // The value needs to be added to the blob table, if:
+                        //   1. need_recompress_blob is false, which means the val was already in
+                        //      the blob table, and it is guaranteed that the blob size is larger
+                        //      than min_blob_size.
+                        //   2. need_recompress_blob is true, but the blob size is larger than
+                        //      min_blob_size.
+                        if !need_recompress_blob
+                            || blob_or_compressed_blob.len() >= bt_config.min_blob_size as usize
+                        {
+                            let already_compressed = if need_recompress_blob {
+                                None
+                            } else {
+                                Some(blob_ref.original_len)
+                            };
+                            let new_blob_ref = bt_builder.add_blob(
+                                key,
+                                blob_or_compressed_blob,
+                                already_compressed,
+                            )?;
+                            sst_builder.add(key, &val, Some(new_blob_ref))?;
+                            output_rows += 1;
+                        } else {
+                            val.fill_in_blob(blob_or_compressed_blob);
+                            sst_builder.add(key, &val, None)?;
+                            output_rows += 1;
+                        }
+                    }
+                } else if val.value_len() >= bt_config.min_blob_size as usize {
+                    let blob_ref = bt_builder.add(key, &val)?;
+                    val.set_blob_ref();
+                    sst_builder.add(key, &val, Some(blob_ref))?;
                     output_rows += 1;
                 } else {
-                    // If it is a blob link, we need to deref it and may need to decompress it as
-                    // well.
+                    sst_builder.add(key, &val, None)?;
+                    output_rows += 1;
+                }
+            } else {
+                // If we are not building blob tables, we can still convert blob refs to inline
+                // values when the caller provides the referenced blob tables (e.g.
+                // blob enabled -> disabled).
+                if val.is_blob_ref() && !blob_tables.is_empty() {
                     let blob_ref = val.get_blob_ref();
                     let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
                         panic!(
@@ -6659,128 +6769,49 @@ async fn compact_for_cf(
                             shard_id, blob_ref.fid, key,
                         )
                     });
-                    if blob_table.compression_tp() != bt_config.compression_type
-                        || blob_table.min_blob_size() != bt_config.min_blob_size
-                    {
-                        need_recompress_blob = true;
-                    }
-                    // The blob value is either the original blob value or the compressed blob
-                    // depending on whether need_recompress_blob is true.
-                    let blob_or_compressed_blob = blob_table
+                    let blob = blob_table
                         .get_from_preloaded(
                             &blob_ref,
-                            need_recompress_blob,
+                            true,
                             &mut decompressed_blob_buf,
                             &mut decryption_buf,
                             ctx.encryption_key.clone(),
                         )
                         .unwrap();
-                    // The value needs to be added to the blob table, if:
-                    //   1. need_recompress_blob is false, which means the val was already in the
-                    //      blob table, and it is guaranteed that the blob size is larger than
-                    //      min_blob_size.
-                    //   2. need_recompress_blob is true, but the blob size is larger than
-                    //      min_blob_size.
-                    if !need_recompress_blob
-                        || blob_or_compressed_blob.len() >= bt_config.min_blob_size as usize
-                    {
-                        let already_compressed = if need_recompress_blob {
-                            None
-                        } else {
-                            Some(blob_ref.original_len)
-                        };
-                        let new_blob_ref = bt_builder.add_blob(
-                            key,
-                            blob_or_compressed_blob,
-                            already_compressed,
-                        )?;
-                        sst_builder.add(key, &val, Some(new_blob_ref))?;
-                        output_rows += 1;
-                    } else {
-                        val.fill_in_blob(blob_or_compressed_blob);
-                        sst_builder.add(key, &val, None)?;
-                        output_rows += 1;
-                    }
+                    val.fill_in_blob(blob);
                 }
-            } else if val.value_len() >= bt_config.min_blob_size as usize {
-                let blob_ref = bt_builder.add(key, &val)?;
-                val.set_blob_ref();
-                sst_builder.add(key, &val, Some(blob_ref))?;
-                output_rows += 1;
-            } else {
                 sst_builder.add(key, &val, None)?;
                 output_rows += 1;
             }
-        } else {
-            // If we are not building blob tables, we can still convert blob refs to inline
-            // values when the caller provides the referenced blob tables (e.g.
-            // blob enabled -> disabled).
-            if val.is_blob_ref() && !blob_tables.is_empty() {
-                let blob_ref = val.get_blob_ref();
-                let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
-                    panic!(
-                        "[{}] blob table {} not found for key {:?}",
-                        shard_id, blob_ref.fid, key,
-                    )
-                });
-                let blob = blob_table
-                    .get_from_preloaded(
-                        &blob_ref,
-                        true,
-                        &mut decompressed_blob_buf,
-                        &mut decryption_buf,
-                        ctx.encryption_key.clone(),
-                    )
-                    .unwrap();
-                val.fill_in_blob(blob);
-            }
-            sst_builder.add(key, &val, None)?;
-            output_rows += 1;
+            iter.next_all_version();
         }
-        iter.next_all_version();
-    }
-    if !sst_builder.is_empty() {
-        cnt += 1;
-        persist_sst(
-            cur_sst_id,
-            cf,
-            target_lvl,
-            &mut sst_builder,
-            tx.clone(),
-            fs.clone(),
-            opts,
-            &mut output_compressed_bytes,
-        )?;
-    }
-    if let Some((_, bt_builder)) = &mut blob_table_builder {
-        if !bt_builder.is_empty() {
-            cnt += 1;
-            persist_blob_table(
-                cur_blob_table_id,
-                bt_builder,
-                tx,
+        if !sst_builder.is_empty() {
+            pending.push(persist_sst(
+                cur_sst_id,
+                cf,
+                target_lvl,
+                &mut sst_builder,
                 fs.clone(),
-                opts.with_type(FileType::Blob),
-            );
+                opts,
+                &mut output_compressed_bytes,
+            )?);
         }
-    }
-    let mut errors = vec![];
-    let mut sst_creates = vec![];
-    let mut blob_table_creates = vec![];
-    for _ in 0..cnt {
-        match rx.recv().await.unwrap() {
-            Err(err) => errors.push(err),
-            Ok(FilePersistResult::TableCreate(tbl_create)) => {
-                sst_creates.push(tbl_create);
-            }
-            Ok(FilePersistResult::BlobTableCreate(blob_table_create)) => {
-                blob_table_creates.push(blob_table_create);
+        if let Some((_, bt_builder)) = &mut blob_table_builder {
+            if !bt_builder.is_empty() {
+                pending.push(persist_blob_table(
+                    cur_blob_table_id,
+                    bt_builder,
+                    fs.clone(),
+                    opts.with_type(FileType::Blob),
+                ));
             }
         }
+        Ok(())
     }
-    if !errors.is_empty() {
-        return Err(errors.pop().unwrap().into());
-    }
+    .await;
+
+    let (sst_creates, blob_table_creates) =
+        wait_pending_files(fs.as_ref(), pending, build_result).await?;
     stats.output_compressed_from_sst += output_compressed_bytes;
     stats.output_rows_from_sst += output_rows;
     Ok((sst_creates, blob_table_creates))
@@ -9125,6 +9156,7 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
+    use bytes::Bytes;
     use kvenginepb::fts::{
         FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
     };
@@ -9336,6 +9368,93 @@ mod tests {
             "unexpected error: {}",
             err_msg
         );
+    }
+
+    #[test]
+    fn test_cleanup_pending_files_removes_output() {
+        use crate::dfs::{Dfs, InMemFs, Options};
+
+        let fs = Arc::new(InMemFs::new());
+        let opts = Options::default().with_shard(7, 11);
+        fs.get_runtime().block_on(async {
+            fs.create(42, Bytes::from_static(b"pending"), opts)
+                .await
+                .unwrap();
+            assert!(fs.exists(42, opts).await.unwrap());
+
+            cleanup_pending_files(fs.as_ref(), &[PendingFile { id: 42, opts }]).await;
+
+            assert!(!fs.exists(42, opts).await.unwrap());
+        });
+    }
+
+    #[test]
+    fn test_persist_sst_task_is_joined_and_cleaned() {
+        use crate::dfs::{Dfs, InMemFs, Options};
+
+        let fs = Arc::new(InMemFs::new());
+        let opts = Options::default().with_shard(7, 11);
+        let mut builder = FormatBuilder::new(
+            sstable::BlockFormat::BlockV1,
+            42,
+            4096,
+            0,
+            0,
+            ChecksumType::Crc32,
+            None,
+        );
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &table::Value::new_with_version(b"value", 1),
+                None,
+            )
+            .unwrap();
+        let mut output_compressed_bytes = 0;
+        let pending = persist_sst(
+            42,
+            WRITE_CF,
+            1,
+            &mut builder,
+            fs.clone(),
+            opts,
+            &mut output_compressed_bytes,
+        )
+        .unwrap();
+        let file = pending.file;
+
+        fs.get_runtime().block_on(async {
+            let result = wait_pending_files(
+                fs.as_ref(),
+                vec![pending],
+                Err(table::Error::Other("simulated build failure".to_string()).into()),
+            )
+            .await;
+            result.unwrap_err();
+            assert!(!fs.exists(file.id, file.opts).await.unwrap());
+        });
+        assert!(output_compressed_bytes > 0);
+    }
+
+    #[test]
+    fn test_cleanup_pending_files_uses_overlay_layer() {
+        use crate::dfs::{Dfs, InMemFs, Options, OverlaidFs};
+
+        let base = Arc::new(InMemFs::new());
+        let overlay = Arc::new(InMemFs::new());
+        let fs = Arc::new(OverlaidFs::new(base, overlay.clone()));
+        let opts = Options::default().with_shard(7, 11);
+
+        fs.get_runtime().block_on(async {
+            fs.create(42, Bytes::from_static(b"pending"), opts)
+                .await
+                .unwrap();
+            assert!(overlay.exists(42, opts).await.unwrap());
+
+            cleanup_pending_files(fs.as_ref(), &[PendingFile { id: 42, opts }]).await;
+
+            assert!(!overlay.exists(42, opts).await.unwrap());
+        });
     }
 
     #[test]
