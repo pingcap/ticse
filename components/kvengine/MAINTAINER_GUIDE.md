@@ -1490,17 +1490,14 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
-- S3-backed DFS also supports the GCS XML API through the
-  `storage.googleapis.com` endpoint and GCS HMAC credentials. It uses path-style
-  requests and defaults an empty signing region to `auto`.
-- With no static S3 key, setting `gcs-project-id` and
-  `gcs-service-account-email` uses the existing GCP token provider (service
-  account JSON, gcloud authorized-user credentials, or GCP metadata) to
-  impersonate the service account, create one GCS HMAC key, and cache its
-  credential for the process lifetime. AWS and OSS credential selection is
-  unchanged when these fields are empty.
-- GCS token preparation retries with capped backoff; HMAC creation is attempted
-  once because a lost response can hide a successfully created persistent key.
+- S3-backed DFS also speaks the GCS XML API through the
+  `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
+  empty signing region to `auto`.
+- `DFS_GCS_AUTH_MODE=oauth` sends the process's own Google access token as a
+  bearer token and signs nothing; a static `DFS_S3_KEY_ID` still takes
+  precedence and is signed with SigV4. OAuth over an `http://` endpoint is
+  refused, because the token is a credential in plain text. AWS and OSS
+  credential selection is unchanged.
 - GCS logical deletion carries two markers: the `deleted` metadata the engine
   reads, and an `x-goog-custom-time` stamp, because a lifecycle rule cannot match
   metadata. `cse-ctl dfs-gc` only marks, as on every other provider; the bucket

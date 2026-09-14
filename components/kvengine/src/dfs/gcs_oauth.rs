@@ -8,11 +8,6 @@
 //! be kept as is: the client is built with `Client::new_not_signing`, which
 //! still completes the request (Host, Content-Length) but never signs it, and
 //! this dispatcher adds the header on the way out.
-//!
-//! The alternative is to mint a GCS HMAC key and keep signing. That works, but
-//! GCS allows ten HMAC keys per service account and every process, replica and
-//! restart mints one more, so a fleet that scales exhausts the quota during
-//! normal operation.
 
 use std::{sync::Arc, time::Duration};
 

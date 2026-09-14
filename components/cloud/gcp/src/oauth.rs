@@ -3,14 +3,9 @@
 //! GCP OAuth access tokens for talking to the GCS XML API.
 //!
 //! GCS accepts `Authorization: Bearer <access token>` on its S3-compatible XML
-//! API, so a caller that already has a Google access token does not need an
-//! HMAC key and does not need to sign anything. This module hands out that
-//! token; `dfs::gcs_oauth` is what puts it on the request.
-//!
-//! The alternative was to mint a GCS HMAC key per process and keep signing with
-//! SigV4. That was removed: every process, replica and restart minted another
-//! key and never removed it, and GCS allows only ten per service account, which
-//! a serverless TiKV fleet exhausts by scaling normally.
+//! API, so a caller that already has a Google access token signs nothing. This
+//! module hands out that token; `dfs::gcs_oauth` is what puts it on the
+//! request.
 
 use std::{
     sync::Arc,

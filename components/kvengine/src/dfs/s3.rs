@@ -1661,22 +1661,16 @@ impl S3FsCore {
                 )
                 .await;
         }
-        // On GCS the delete marker is two things - the `deleted` metadata the
-        // engine reads, and the Custom-Time the bucket lifecycle rule matches -
-        // and both have to go. A plain self-copy only clears the first: GCS
-        // treats a copy whose source and destination name the same object as an
-        // in-place metadata update, and Custom-Time survives one.
+        // The marker on GCS is two things - the `deleted` metadata and the
+        // Custom-Time the lifecycle rule matches - and clearing both takes a
+        // rewrite. A self-copy is an in-place metadata update, which Custom-Time
+        // survives; pinning the source generation makes the same request a
+        // rewrite, which clears it, and fails instead of clobbering the object
+        // if it changed since the HEAD below.
         //
-        // Leaving Custom-Time behind is not merely untidy. It keeps lifecycle
-        // armed on a file that was just un-deleted, and it makes the file
-        // impossible to ever mark again, because the next `remove` would have
-        // to set Custom-Time to an earlier instant and GCS rejects the whole
-        // request ("Custom time cannot be decreased") - silently, since the
-        // caller discards that result.
-        //
-        // Pinning the source generation turns the same request into a real
-        // rewrite, which does clear Custom-Time, and makes it fail rather than
-        // clobber anything if the object changed since the HEAD below.
+        // A leftover Custom-Time would keep the lifecycle rule armed on a file
+        // that is in use, and would block the next `remove`: it would have to
+        // move Custom-Time backwards, which GCS rejects outright.
         let generation = self
             .head_object(file_key.to_string(), file_key.to_string())
             .await?
