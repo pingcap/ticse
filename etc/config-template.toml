@@ -1594,9 +1594,8 @@
 
 [import]
 ## Number of threads to handle RPC requests.
-## When omitted, the default restores the CPU core reserved for sidecars, then selects one
-## thread per nominal two-core tier, limited to [1, 8]. An explicitly configured value overrides
-## this default.
+## When omitted, the default is one thread per two process-visible CPU cores, using floor
+## division and limited to [1, 8]. An explicitly configured value overrides this default.
 # num-threads = 8
 
 ## Stream channel window size, stream will be blocked on channel full.
