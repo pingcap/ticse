@@ -134,7 +134,7 @@ queues, rejection reasons, operation throughput and operation p50/p99 upper
 bounds from fixed-size logarithmic histograms. The histograms do not grow with
 run length. Those latencies include the synthetic operation's copying and
 tracking, exclude its deliberate delay, and are **not SQL latency**. Compare rejection rates and
-completed work alongside throughput. This experiment does not yet provide an
+completed work alongside throughput. The mixed workload does not provide an
 untracked baseline or production performance benchmark.
 
 Mixed-workload growth is optional: a rejected growth can retain the original,
@@ -162,11 +162,13 @@ then a fixed plan offers 20 requests/s with eight-second reader lifetimes and
 reader lifetimes overlap. Arrival times are independent of request completion,
 and the log records actual arrival lateness.
 
-In baseline mode, the controller is used **only as an ownership observer**. Its
-O/L cover every possible allocation in the complete plan, G is zero, and no
-pressure restriction is injected. It must never reject. The separate old
-segment ledger preserves the cache-entry ownership bug deliberately. This
-baseline is excluded from `--scenario all` and does not enable new protection.
+Baseline mode allocates ordinary `Vec`/`Bytes`. It constructs no prototype
+controller, context, observer, trace or backing reservation, and has no unified
+payload budget. Both modes retain the old segment limit using a semaphore,
+whose permit belongs to the cache entry and is refunded on eviction. At event
+boundaries, the same read-only sampling code sums distinct buffers held by
+caches and readers in both modes, independently of admission. This baseline is
+excluded from `--scenario all`.
 
 Build the executable, generate a reusable plan, then run one isolated attempt:
 
@@ -191,7 +193,7 @@ Read `summary.json`, `child.jsonl` and `samples.jsonl` together:
 | `confirmed_oom` | Private parent cgroup `oom_kill` increased, target termination matches OOM/SIGKILL, and the separate anchor survived without OOM. |
 | `no_oom` | The child exited cleanly without a matching OOM event; this does **not** reproduce the case. |
 | `failure` | Setup, timeout, model assertion, other process failure or cleanup failed; inspect the error before another run. |
-| `case_snapshot` | Cache/permit bytes stay within old limits, while unique real `live_bytes` and `pinned_outside_cache_bytes` show reader retention. Snapshots assert the owner graph, live records and shadow ledger agree. |
+| `case_snapshot` | Cache/permit bytes stay within old limits; unique cache/reader buffers determine `live_bytes` and `pinned_outside_cache_bytes`. Controlled snapshots additionally cross-check prototype allocation records and reservations. Baseline budget/trace/reservation fields are `null`. |
 | `case_event` | Request arrivals/admissions/completions, file allocations, cache hits and evictions, with request/file/allocation identities. |
 
 A valid reproduction needs both confirmed OOM and the case mechanism: successful
@@ -207,7 +209,7 @@ After establishing the baseline, enable the prototype on the **same plan**:
 sudo python3 components/tikv_util/examples/memory_control_lab/run_case_5402.py --binary "$PWD/target/debug/examples/memory_control_lab" --plan /tmp/case-5402-plan.json --output-dir /tmp/case-5402-controlled-1 --control-mib 384
 ```
 
-`--control-mib` enables effective O/L limits instead of the shadow upper bound.
+`--control-mib` selects prototype allocation with effective O/L limits.
 The plan bytes, cache limits, reader lifetimes, arrival schedule and 512 MiB
 cgroup limit stay unchanged. The plan's legacy `mode:baseline` field is retained
 so the same artifact and hash can be reused; `case_start`, `case_complete` and
@@ -215,10 +217,16 @@ the runner's `effective_mode` identify the actual run. Direct binary invocation
 uses `--case-control-mib 384`; the runner additionally checks that this payload
 budget is below its external process limit.
 
-Every new backing must pass byte admission before allocation, and its charge
-survives cache eviction until the final reader releases it. The 384 MiB payload
-limit leaves 128 MiB for allocator/runtime overhead in this experiment; this is
-an explicit test setting, not an automatically derived whole-process budget.
+`prototype_enabled` records the selected path in the start record and snapshots;
+each `file_allocated` event labels its `allocation_path` as `legacy` or
+`prototype`. `peak_live_bytes` is the peak recorded at event boundaries in both
+modes; it excludes an interrupted allocation and is not the process-memory peak.
+
+In controlled mode, every new backing must pass byte admission before
+allocation, and its charge survives cache eviction until the final reader
+releases it. The 384 MiB payload limit leaves 128 MiB for allocator/runtime
+overhead in this experiment; this is an explicit test setting, not an
+automatically derived whole-process budget.
 The old segment permit remains enabled in both arms.
 
 Exhausted byte admission rejects the request immediately. If meta loaded but
