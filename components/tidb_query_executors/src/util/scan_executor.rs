@@ -232,7 +232,9 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
         let (logical_columns, is_drained) =
             if let Some(columnar_scanner) = self.columnar_scanner.as_mut() {
                 // TODO: columnar scans are not rate-limited yet.
-                columnar_scanner.scan(scan_rows).await
+                columnar_scanner
+                    .scan(scan_rows, self.imp.mut_context())
+                    .await
             } else {
                 let mut logical_columns = self.imp.build_column_vec(scan_rows);
                 let is_drained = self.fill_column_vec(scan_rows, &mut logical_columns).await;
