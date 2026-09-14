@@ -395,6 +395,10 @@ pub struct Config {
     pub ttl_check_poll_interval: ReadableDuration,
     #[online_config(skip)]
     pub txn_status_cache_capacity: usize,
+    /// Startup-only allowlist for detailed write-path diagnostics (at most 16
+    /// keyspaces).
+    #[online_config(skip)]
+    pub write_path_metrics_keyspaces: Vec<u32>,
     // TODO: next-gen's flow-control parameters (for kvengine) does not
     // support online config currently.
     #[online_config(submodule)]
@@ -446,6 +450,7 @@ impl Default for Config {
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
             write_admission: WriteAdmissionConfig::default(),
+            write_path_metrics_keyspaces: Vec::new(),
             block_cache: BlockCacheConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
@@ -527,6 +532,11 @@ impl Config {
         }
         self.flow_control.validate()?;
         self.write_admission.validate()?;
+        if self.write_path_metrics_keyspaces.len() > tracker::write_path::MAX_KEYSPACES {
+            return Err(
+                "storage.write-path-metrics-keyspaces supports at most 16 keyspaces".into(),
+            );
+        }
         self.io_rate_limit.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
@@ -964,6 +974,19 @@ impl WriteAdmissionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_write_path_metrics_allowlist_is_bounded_and_roundtrips() {
+        let mut config = Config::default();
+        assert!(config.write_path_metrics_keyspaces.is_empty());
+        config.write_path_metrics_keyspaces = vec![1, 2];
+        config.validate().unwrap();
+        let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(decoded.write_path_metrics_keyspaces, vec![1, 2]);
+        config.write_path_metrics_keyspaces =
+            (0..=tracker::write_path::MAX_KEYSPACES as u32).collect();
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn test_write_admission_config_validation() {

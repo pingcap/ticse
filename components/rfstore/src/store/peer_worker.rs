@@ -795,6 +795,13 @@ impl RaftWorker {
     }
 
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
+        if let PeerMsg::RaftCommand(cmd) = msg.as_ref() {
+            for tracker in cmd.callback.write_trackers() {
+                if let Some(attempt) = &tracker.write_path {
+                    attempt.mark(tracker::write_path::WriteEvent::Dequeued, StdInstant::now());
+                }
+            }
+        }
         if let PeerMsg::WakeUp(idle_peer) = *msg {
             self.ctx.idle_regions.remove(&region_id);
             let cold = idle_peer.peer.peer_fsm.lock().unwrap().peer.is_cold();
@@ -1011,6 +1018,14 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     ctx.global.engines.raft.apply(&raft_wb);
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
+    for tracker in raft_wb_entry_trackers.iter().flatten() {
+        if let Some(attempt) = &tracker.write_path {
+            attempt.mark(
+                tracker::write_path::WriteEvent::IoEnqueued,
+                StdInstant::now(),
+            );
+        }
+    }
     let io_task = IoTask {
         pressure_ticket: ctx.global.engines.kv.write_pressure.wal.start(),
         raft_wb,
@@ -1142,6 +1157,12 @@ impl IoWorker {
     }
 
     fn handle_io_task(&self, io_task: IoTask, tasks: &mut Vec<IoTask>) -> usize {
+        let now = StdInstant::now();
+        for tracker in io_task.raft_wb_entry_trackers.iter().flatten() {
+            if let Some(attempt) = &tracker.write_path {
+                attempt.mark(tracker::write_path::WriteEvent::IoDequeued, now);
+            }
+        }
         self.metrics
             .task_wait
             .observe(duration_to_sec(io_task.send_time.saturating_elapsed()));
@@ -1220,7 +1241,8 @@ impl IoWorker {
 
         let timer = StdInstant::now();
         let mut after_write = timer;
-        if !self.wb.is_empty() {
+        let persisted = !self.wb.is_empty();
+        if persisted {
             let wb = mem::take(&mut self.wb);
             fail_point!(
                 "rfstore_before_save_on_store_1",
@@ -1243,6 +1265,15 @@ impl IoWorker {
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
+            for tracker in task.raft_wb_entry_trackers.iter().flatten() {
+                if let Some(attempt) = &tracker.write_path {
+                    if !persisted {
+                        continue;
+                    }
+                    attempt.mark(tracker::write_path::WriteEvent::PersistStarted, timer);
+                    attempt.mark(tracker::write_path::WriteEvent::Persisted, after_write);
+                }
+            }
             drop(task.pressure_ticket);
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 

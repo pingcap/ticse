@@ -3,6 +3,7 @@
 mod metrics;
 mod slab;
 mod tls;
+pub mod write_path;
 
 use std::time::Instant;
 
@@ -17,6 +18,9 @@ pub use self::{
 pub struct Tracker {
     pub req_info: RequestInfo,
     pub metrics: RequestMetrics,
+    /// Optional, bounded tenant write diagnostics, independent of RPC tracker
+    /// lifetime.
+    pub write_path: Option<std::sync::Arc<write_path::WritePathMetrics>>,
     // TODO: Add request stage info
     // pub current_stage: RequestStage,
 }
@@ -26,6 +30,7 @@ impl Tracker {
         Self {
             req_info,
             metrics: Default::default(),
+            write_path: None,
         }
     }
 

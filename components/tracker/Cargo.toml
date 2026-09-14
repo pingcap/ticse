@@ -6,7 +6,9 @@ publish = false
 
 [dependencies]
 collections = { workspace = true }
+cpu-time = { workspace = true }
 crossbeam-utils = { workspace = true }
+futures-util = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 parking_lot = { workspace = true }

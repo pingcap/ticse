@@ -1236,6 +1236,16 @@ Why some defaults differ from upstream raftstore.
 ## Metrics and slow log signals
 rfstore uses metrics to capture performance and health.
 
+Opt-in foreground write diagnostics retain an independent physical-write
+observer in `TimeTracker`, including after pipelined RPC completion. Preserve the
+observer when cloning IO trackers; collect it before committed entries move
+callbacks from the proposal queue. Collect diagnostic trackers even when legacy
+waterfall metrics are disabled. Main-channel dequeue, peer handling, IO
+queue/persist and apply events are one-shot, so idle forwarding and split apply
+batches do not reset timestamps or duplicate samples. Shared persist latency is
+recorded as each request's experienced delay, not attributed physical IO work.
+See [the metric contract](../../doc/features/write-path-metrics.md).
+
 Key rfstore specific metrics.
 - `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
   the shared `tikv_util` response-construction metric.

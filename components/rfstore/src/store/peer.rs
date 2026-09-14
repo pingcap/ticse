@@ -2359,27 +2359,34 @@ impl Peer {
             self.send_raft_messages(ctx, raft_msgs);
         }
 
+        // Retain IO observers before committed entries move their callbacks to
+        // apply. A single-node Ready can contain both new and committed entries.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics || tracker::write_path::enabled() {
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            if ctx.raft_metrics.waterfall_metrics || tracker.write_path.is_some() {
+                                trackers.push(tracker.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.apply_reads(ctx, &ready);
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
 
-        // Waterfall metrics: record the timestamp when raft entries are sent to
-        // IoWorker's queue.
-        let mut trackers = vec![];
+        // Preserve the existing waterfall observation boundary.
         if ctx.raft_metrics.waterfall_metrics {
             let now = StdInstant::now();
-            for entry in ready.entries() {
-                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
-                    if entry.term == term {
-                        for tracker in times {
-                            trackers.push(*tracker);
-                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
-                                &mut t.metrics.wf_send_to_queue_nanos
-                            });
-                        }
-                    }
-                }
+            for tracker in &trackers {
+                tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                    &mut t.metrics.wf_send_to_queue_nanos
+                });
             }
         }
         let last_preprocessed_index = self.last_applying_idx;

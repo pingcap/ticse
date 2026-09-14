@@ -162,6 +162,15 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     }
 }
 
+fn write_path_for_rpc(label: GrpcTypeKind) -> Option<Arc<tracker::write_path::WritePathMetrics>> {
+    match label {
+        GrpcTypeKind::kv_prewrite | GrpcTypeKind::kv_pessimistic_lock | GrpcTypeKind::kv_commit => {
+            tracker::write_path::from_tracker(tracker::get_tls_tracker_token())
+        }
+        _ => None,
+    }
+}
+
 macro_rules! handle_request {
     ($fn_name: ident, $future_name: ident, $req_ty: ident, $resp_ty: ident) => {
         handle_request!($fn_name, $future_name, $req_ty, $resp_ty, no_time_detail);
@@ -173,9 +182,14 @@ macro_rules! handle_request {
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
             let resp = $future_name(&self.storage, req);
+            let write_path = write_path_for_rpc(GrpcTypeKind::$fn_name);
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
+                if let Some(metrics) = &write_path {
+                    metrics.observe(tracker::write_path::Stage::Rpc, elapsed);
+                    metrics.event(tracker::write_path::Event::RpcResponse);
+                }
                 set_total_time!(resp, elapsed, $time_detail);
                 sink.success(resp).await?;
                 GRPC_MSG_HISTOGRAM_STATIC
@@ -1296,9 +1310,15 @@ fn response_batch_commands_request<F, T>(
     MemoryTraceGuard<batch_commands_response::Response>: From<T>,
     F: Future<Output = Result<T, ()>> + Send + 'static,
 {
+    let write_path = write_path_for_rpc(label);
     let task = async move {
         if let Ok(resp) = resp.await {
-            let measure = GrpcRequestDuration::new(begin, label, String::default());
+            if let Some(metrics) = &write_path {
+                metrics.observe(tracker::write_path::Stage::Rpc, begin.saturating_elapsed());
+                metrics.event(tracker::write_path::Event::RpcResponse);
+            }
+            let mut measure = GrpcRequestDuration::new(begin, label, String::default());
+            measure.write_path = write_path;
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
                 error!("KvService response batch commands fail"; "err" => ?e);
@@ -1810,9 +1830,13 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
             begin,
             source,
             sent,
+            write_path,
         } = measure;
         let elapsed = begin.saturating_elapsed();
         let wait = sent.saturating_elapsed();
+        if let Some(metrics) = write_path {
+            metrics.observe(tracker::write_path::Stage::ResponseQueue, wait);
+        }
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());

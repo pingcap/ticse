@@ -184,6 +184,7 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     engine: E,
 
     sched: TxnScheduler<E, L>,
+    write_path_metrics: Arc<tracker::write_path::WritePathRegistry>,
 
     /// The thread pool used to run most read operations. Its workers must
     /// install an engine of type `E` in TLS before polling storage tasks.
@@ -227,6 +228,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
         Self {
             engine: self.engine.clone(),
             sched: self.sched.clone(),
+            write_path_metrics: self.write_path_metrics.clone(),
             read_pool: self.read_pool.clone(),
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
@@ -343,6 +345,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         Ok(Storage {
             engine,
             sched,
+            write_path_metrics: Arc::new(tracker::write_path::WritePathRegistry::new(
+                &config.write_path_metrics_keyspaces,
+            )),
             read_pool,
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
@@ -1841,6 +1846,42 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         };
 
         let mut cmd: Command = cmd.into();
+        if !self.write_path_metrics.is_empty() {
+            // Match latch attribution without generating or hashing the whole key batch.
+            let (first_key, key_count) = match &cmd {
+                Command::Prewrite(req) => {
+                    (req.mutations.first().map(|m| m.key()), req.mutations.len())
+                }
+                Command::PrewritePessimistic(req) => (
+                    req.mutations.first().map(|(m, _)| m.key()),
+                    req.mutations.len(),
+                ),
+                Command::AcquirePessimisticLock(req) => {
+                    (req.keys.first().map(|(key, ..)| key), req.keys.len())
+                }
+                Command::Commit(req) => (req.keys.first(), req.keys.len()),
+                _ => (None, 0),
+            };
+            let keyspace_id = first_key
+                .and_then(|key| api_version::ApiV2::get_u32_keyspace_id_by_key(key.as_encoded()))
+                .unwrap_or_else(|| cmd.ctx().get_keyspace_id());
+            let metrics = self.write_path_metrics.get(keyspace_id, cmd.request_type());
+            with_tls_tracker(|tracker| {
+                tracker.write_path.clone_from(&metrics);
+                if let Some(metrics) = &tracker.write_path {
+                    metrics.event(tracker::write_path::Event::RpcStarted);
+                    metrics.observe_size(
+                        tracker::write_path::SizeUnit::RpcBytes,
+                        tracker.metrics.grpc_req_size as usize,
+                    );
+                    // TxnFile-only prewrites have no inline keys; do not pretend
+                    // their referenced file's key count was observed here.
+                    if key_count > 0 {
+                        metrics.observe_size(tracker::write_path::SizeUnit::Keys, key_count);
+                    }
+                }
+            });
+        }
         if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());

@@ -1451,6 +1451,9 @@ impl Applier {
         if let Some(cmd_cb) = cmd_cb {
             let now = std::time::Instant::now();
             for tracker in cmd_cb.write_trackers() {
+                if let Some(attempt) = &tracker.write_path {
+                    attempt.mark(tracker::write_path::WriteEvent::Applied, now);
+                }
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
             cmd_cb.invoke_with_response(response);
@@ -2694,6 +2697,12 @@ impl Applier {
             ApplyMsg::Apply { start, apply } => {
                 let apply_wait = start.saturating_elapsed();
                 ctx.apply_wait.observe(apply_wait.as_secs_f64());
+                let now = std::time::Instant::now();
+                for tracker in apply.cbs.iter().flat_map(|p| p.cb.write_trackers()) {
+                    if let Some(attempt) = &tracker.write_path {
+                        attempt.mark(tracker::write_path::WriteEvent::ApplyStarted, now);
+                    }
+                }
                 for tracker in apply
                     .cbs
                     .iter()

@@ -241,6 +241,9 @@ impl ApplyMsg {
         if let ApplyMsg::Apply { apply: m, .. } = self {
             for cb in &mut m.cbs {
                 for tracker in cb.cb.write_trackers_mut() {
+                    if let Some(attempt) = &tracker.write_path {
+                        attempt.mark(tracker::write_path::WriteEvent::ApplyEnqueued, now);
+                    }
                     tracker.observe(now, &metrics.store_time, |t| {
                         t.metrics.write_instant = Some(now);
                         &mut t.metrics.store_time_nanos
@@ -393,6 +396,17 @@ impl RaftCommand {
     pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
         let send_time = Instant::now();
         let request_size = request.compute_size() as usize;
+        for tracker in callback.write_trackers() {
+            if let Some(attempt) = &tracker.write_path {
+                attempt
+                    .metrics
+                    .observe_size(tracker::write_path::SizeUnit::RaftBytes, request_size);
+                attempt.mark(
+                    tracker::write_path::WriteEvent::Enqueued,
+                    std::time::Instant::now(),
+                );
+            }
+        }
         Self {
             request,
             callback,

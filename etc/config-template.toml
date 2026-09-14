@@ -405,6 +405,11 @@
 ## Set to 0 to disable this feature if you want to panic immediately when encountering such an error.
 # background-error-recovery-window = "1h"
 
+## Detailed stage/CPU metrics for selected write tenants (at most 16 keyspaces).
+## Empty disables instrumentation. Requires restart; independent of admission mode
+## and raftstore.waterfall-metrics. Start with [1, 2] for a two-tenant reproduction.
+# write-path-metrics-keyspaces = []
+
 [storage.block-cache]
 ## Whether to create a shared block cache for all RocksDB column families.
 ##

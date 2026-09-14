@@ -665,6 +665,7 @@ fn test_serde_custom_tikv_config() {
         titan: titan_db_config,
     };
     value.storage = StorageConfig {
+        write_path_metrics_keyspaces: Vec::new(),
         write_admission: Default::default(),
         data_dir: "/var".to_owned(),
         gc_ratio_threshold: 1.2,

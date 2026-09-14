@@ -1262,6 +1262,13 @@ Key metric groups.
 - Memory usage and load statistics.
 - Shared memory profile auto-dump counter with `component` + `action` labels.
 
+Opt-in write-path metrics use `storage.write-path-metrics-keyspaces` and cover
+lock/prewrite/commit. Capture the diagnostic handle synchronously after the
+storage future is created; TLS must not be queried later from a response task.
+Unary and BatchCommands RPC spans end at response readiness. Batch responses
+carry their own handle through the response queue. RaftKV records synchronous
+modification-to-request encoding. See [the metric contract](../../doc/features/write-path-metrics.md).
+
 Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
 - raftkv.rs records async write and snapshot metrics.

@@ -1050,6 +1050,15 @@ Cross-component error signals:
   `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
   detail rather than complete response totals.
 
+Opt-in foreground write-path diagnostics:
+- `storage.write-path-metrics-keyspaces` enables a startup allowlist (maximum 16)
+  independently of write admission and legacy waterfall metrics. The tracker
+  module owns per-keyspace/type stage histograms and physical-write lifetimes;
+  scheduler polls record runnable wait and synchronous CPU time separately.
+- cloud_server/rfstore retain diagnostic handles after pipelined RPC completion.
+  Stage visits overlap and have different sample populations; P99s are not
+  additive. See [the metric contract](doc/features/write-path-metrics.md).
+
 Experimental foreground write-admission calibration:
 - `storage.write-admission.key-cost` and `request-cost` are online configurable
   **only for calibration tests**, with measured candidate defaults 588 and 26773.

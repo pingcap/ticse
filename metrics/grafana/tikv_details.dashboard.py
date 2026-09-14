@@ -253,7 +253,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|tikv_scheduler_write_bytes_by_keyspace|tikv_scheduler_throttle_duration_by_keyspace_seconds_count|kv_engine_limiter_throttle_by_keyspace_counter", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_write_path_duration_seconds_count|tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|tikv_scheduler_write_bytes_by_keyspace|tikv_scheduler_throttle_duration_by_keyspace_seconds_count|kv_engine_limiter_throttle_by_keyspace_counter", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -9995,6 +9995,143 @@ def PressureStall() -> RowPanel:
     return layout.row_panel
 
 
+def WritePath() -> RowPanel:
+    layout = Layout(title="Write Path by Keyspace (opt-in)")
+    labels = ['keyspace_id=~"$keyspace_id"']
+    groups = ["instance", "keyspace_id", "type", "stage"]
+    legend = "{{ instance }} KS{{ keyspace_id }} {{ type }} {{ stage }}"
+    contract = (
+        "Requires storage.write-path-metrics-keyspaces at startup. "
+        "Each sample is a stage visit or scheduler poll, not an additive request breakdown. "
+        "Do not sum or subtract percentiles. An absent stage is unobserved, not zero. "
+    )
+
+    def duration(title: str, stages: str, description: str) -> Panel:
+        return graph_panel(
+            title=title,
+            description=contract + description,
+            yaxes=yaxes(left_format=UNITS.SECONDS),
+            stack=False,
+            targets=[
+                target(
+                    expr=expr_histogram_quantile(
+                        0.99,
+                        "tikv_write_path_duration_seconds",
+                        label_selectors=labels + [f'stage=~"{stages}"'],
+                        by_labels=groups,
+                    ),
+                    legend_format=legend,
+                )
+            ],
+        )
+
+    layout.row(
+        [
+            duration(
+                "Write RPC and response queue P99",
+                "rpc|response_queue",
+                "RPC ends when the response is ready; batch response queue ends before transport send. Neither measures network transit.",
+            ),
+            duration(
+                "Scheduler waiting P99",
+                "scheduler_first_poll|scheduler_wake|latch|snapshot",
+                "First poll starts at submission; wake wait starts when runnable, excluding pending IO. Snapshot includes asynchronous waits.",
+            ),
+            duration(
+                "Scheduler execution P99",
+                "scheduler_poll_wall|scheduler_poll_cpu|prepare|encode_wall|encode_cpu",
+                "CPU is measured within each synchronous poll or encode span. Prepare wall time can include asynchronous work.",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            duration(
+                "Raft dispatch and propose P99",
+                "raft_channel|raft_dispatch|raft_queue|propose_wall|propose_cpu|raft_to_io",
+                "Raft queue includes channel and dispatch. Raft-to-IO includes propose/Ready work. Propose CPU excludes later shared Ready work.",
+            ),
+            duration(
+                "IO and apply P99",
+                "io_queue|io_batch|persist|apply_queue|apply_finish",
+                "IO queue is per request, even within mixed batches. Persist is shared batch latency experienced by each write, not attributable IO work. Apply finish can include pauses.",
+            ),
+            graph_panel(
+                title="Write stage samples/s",
+                description=contract
+                + "Check sample coverage before comparing latency; stages have different populations.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_path_duration_seconds_count",
+                            label_selectors=labels,
+                            by_labels=groups,
+                        ),
+                        legend_format=legend,
+                    )
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Observed write CPU (cores)",
+                description=contract
+                + "Scheduler polls include encoding. Display components separately; do not add them. Shared Ready/apply CPU is outside this measurement.",
+                yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
+                stack=False,
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_path_duration_seconds_sum",
+                            label_selectors=labels
+                            + ['stage=~"scheduler_poll_cpu|encode_cpu|propose_cpu"'],
+                            by_labels=groups,
+                        ),
+                        legend_format=legend,
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Write lifecycle events/s",
+                description=contract
+                + "RPC responses include application errors. Physical attempts can finish after an early response; started/applied gaps include in-flight work, errors and cancellation.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_write_path_events_total",
+                            label_selectors=labels,
+                            by_labels=["instance", "keyspace_id", "type", "event"],
+                        ),
+                        legend_format="{{ instance }} KS{{ keyspace_id }} {{ type }} {{ event }}",
+                    )
+                ],
+            ),
+            graph_panel(
+                title="Write payload P99 (bytes)",
+                description=contract
+                + "RPC bytes are measured at ingress; raft bytes measure the encoded command. These are different payload boundaries.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_write_path_size",
+                            label_selectors=labels + ['unit=~"rpc_bytes|raft_bytes"'],
+                            by_labels=["instance", "keyspace_id", "type", "unit"],
+                        ),
+                        legend_format="{{ instance }} KS{{ keyspace_id }} {{ type }} {{ unit }}",
+                    )
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 #### Metrics Definition End ####
 
 
@@ -10066,6 +10203,7 @@ dashboard = Dashboard(
         StatusServer(),
         Encryption(),
         TTL(),
+        WritePath(),
     ],
     # Set 14 or larger to support shared crosshair or shared tooltip.
     # See https://github.com/grafana/grafana/blob/v10.2.2/public/app/features/dashboard/state/DashboardMigrator.ts#L443-L445

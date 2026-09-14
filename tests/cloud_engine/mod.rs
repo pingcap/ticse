@@ -47,6 +47,7 @@ mod split;
 mod storage_class;
 mod transaction;
 mod unsafe_recover;
+mod write_path_metrics;
 mod write_sst;
 
 mod storage;

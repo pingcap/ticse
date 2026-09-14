@@ -207,6 +207,7 @@ impl SchedulerPool {
 pub(super) struct Task {
     pub(super) cid: u64,
     pub(super) tracker: TrackerToken,
+    pub(super) write_path: Option<Arc<tracker::write_path::WritePathMetrics>>,
     pub(super) trace_ctx: TraceContext,
     pub(super) cmd: Command,
     pub(super) extra_op: ExtraOp,
@@ -223,6 +224,7 @@ impl Task {
         Task {
             cid,
             tracker,
+            write_path: tracker::write_path::from_tracker(tracker),
             trace_ctx,
             cmd,
             extra_op: ExtraOp::Noop,
@@ -320,6 +322,12 @@ impl TaskContext {
     }
 
     fn on_schedule(&mut self) {
+        if let Some(metrics) = self.task.as_ref().and_then(|task| task.write_path.as_ref()) {
+            metrics.observe(
+                tracker::write_path::Stage::Latch,
+                self.latch_timer.saturating_elapsed(),
+            );
+        }
         SCHED_LATCH_HISTOGRAM_VEC
             .get(self.tag)
             .observe(self.latch_timer.saturating_elapsed_secs());
@@ -1261,68 +1269,75 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let cid = task.cid;
         let tag = task.cmd.tag();
-        self.try_spawn(TrackedFuture::new(
-            async move {
-                fail_point!("scheduler_start_execute");
-                if sched.check_task_deadline_exceeded(&task) {
-                    return;
-                }
+        let write_path = task.write_path.clone();
+        let future = TrackedFuture::new(async move {
+            fail_point!("scheduler_start_execute");
+            if sched.check_task_deadline_exceeded(&task) {
+                return;
+            }
 
-                SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
+            SCHED_STAGE_COUNTER_VEC.get(tag).snapshot.inc();
 
-                if !task.cmd.readonly() {
-                    // TiDB may incorrectly set `replica_read` to true when retrying even for
-                    // write commands. So we fix the flags here.
-                    // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
-                    let ctx = task.cmd.ctx_mut();
-                    ctx.set_replica_read(false);
-                    ctx.set_stale_read(false);
-                }
+            if !task.cmd.readonly() {
+                // TiDB may incorrectly set `replica_read` to true when retrying even for
+                // write commands. So we fix the flags here.
+                // See https://github.com/tidbcloud/cloud-storage-engine/issues/1211.
+                let ctx = task.cmd.ctx_mut();
+                ctx.set_replica_read(false);
+                ctx.set_stale_read(false);
+            }
 
-                let snap_ctx = SnapContext {
-                    pb_ctx: task.cmd.ctx(),
-                    ..Default::default()
-                };
-                // The program is currently in scheduler worker threads.
-                // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
-                match unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }
-                    .await
-                {
-                    Ok(snapshot) => {
-                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
-                        let term = snapshot.ext().get_term();
-                        let extra_op = snapshot.ext().get_txn_extra_op();
-                        if !sched
-                            .inner
-                            .get_task_slot(task.cid)
-                            .get(&task.cid)
-                            .unwrap()
-                            .try_own()
-                        {
-                            sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
-                            return;
-                        }
-
-                        if let Some(term) = term {
-                            task.cmd.ctx_mut().set_term(term.get());
-                        }
-                        task.extra_op = extra_op;
-
-                        txn_debug!(
-                            trace_event::types::Category::WriteDetails,
-                            "process cmd with snapshot";
-                            "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
-                        );
-                        sched.process(snapshot, task).await;
+            let snap_ctx = SnapContext {
+                pb_ctx: task.cmd.ctx(),
+                ..Default::default()
+            };
+            // The program is currently in scheduler worker threads.
+            // Safety: `self.inner.worker_pool` should ensure that a TLS engine exists.
+            let snapshot_timer = tracker::write_path::WritePathMetrics::timer(
+                task.write_path.as_ref(),
+                tracker::write_path::Stage::Snapshot,
+            );
+            let snapshot_result =
+                unsafe { with_tls_engine(|engine: &mut E| kv::snapshot(engine, snap_ctx)) }.await;
+            drop(snapshot_timer);
+            match snapshot_result {
+                Ok(snapshot) => {
+                    SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
+                    let term = snapshot.ext().get_term();
+                    let extra_op = snapshot.ext().get_txn_extra_op();
+                    if !sched
+                        .inner
+                        .get_task_slot(task.cid)
+                        .get(&task.cid)
+                        .unwrap()
+                        .try_own()
+                    {
+                        sched.finish_with_err(task.cid, StorageErrorInner::DeadlineExceeded);
+                        return;
                     }
-                    Err(err) => {
-                        SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
 
-                        txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
-                        sched.finish_with_err(task.cid, Error::from(err));
+                    if let Some(term) = term {
+                        task.cmd.ctx_mut().set_term(term.get());
                     }
+                    task.extra_op = extra_op;
+
+                    txn_debug!(
+                        trace_event::types::Category::WriteDetails,
+                        "process cmd with snapshot";
+                        "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
+                    );
+                    sched.process(snapshot, task).await;
                 }
-            }),
+                Err(err) => {
+                    SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
+
+                    txn_debug!(trace_event::types::Category::WriteDetails, "get snapshot failed"; "cid" => task.cid, "err" => ?err);
+                    sched.finish_with_err(task.cid, Error::from(err));
+                }
+            }
+        });
+        self.try_spawn(
+            tracker::write_path::ObserveWriteFuture::new(future, write_path),
             pri,
             keyspace_id,
             cid,
@@ -1896,8 +1911,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 txn_status_cache: &self.inner.txn_status_cache,
             };
             let begin_instant = Instant::now();
+            let prepare_timer = tracker::write_path::WritePathMetrics::timer(
+                task.write_path.as_ref(),
+                tracker::write_path::Stage::Prepare,
+            );
             let res = command_process_write!(task.cmd, snapshot, context, quota_sample)
                 .map_err(StorageError::from);
+            drop(prepare_timer);
             SCHED_PROCESSING_READ_HISTOGRAM_STATIC
                 .get(tag)
                 .observe(begin_instant.saturating_elapsed_secs());
