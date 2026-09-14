@@ -681,12 +681,32 @@ impl SchemaManager {
                 || shard_end <= covered_end
                 || shard_end > keyspace_end.as_slice()
             {
+                warn!(
+                    "schema manager: invalid shard range while checking keyspace coverage";
+                    "keyspace_id" => keyspace_id,
+                    "shard_id" => shard_stats.id,
+                    "shard_epoch" => shard_stats.ver,
+                    "expected_start" => ?log_wrappers::Value::key(covered_end),
+                    "shard_stats" => ?shard_stats,
+                    "keyspace_end" => ?log_wrappers::Value::key(&keyspace_end),
+                );
                 return false;
             }
             covered_end = shard_end;
         }
 
-        covered_end == keyspace_end.as_slice()
+        if covered_end != keyspace_end.as_slice() {
+            warn!(
+                "schema manager: keyspace shard stats do not cover full range";
+                "keyspace_id" => keyspace_id,
+                "shard_count" => keyspace_shard_stats.len(),
+                "covered_end" => ?log_wrappers::Value::key(covered_end),
+                "keyspace_end" => ?log_wrappers::Value::key(&keyspace_end),
+            );
+            return false;
+        }
+
+        true
     }
 
     /// Validates if a keyspace should be processed for schema refresh
