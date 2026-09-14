@@ -1,7 +1,7 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{io, sync::Arc};
+use std::{fmt::Display, io, sync::Arc};
 
 use async_trait::async_trait;
 use cloud::{
@@ -13,15 +13,12 @@ use http::{HeaderValue, Version};
 use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
 use hyper_tls::HttpsConnector;
 pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
-use serde::{Deserialize, Serialize};
 use tame_gcs::{
     common::{PredefinedAcl, StorageClass},
     objects::{InsertObjectOptional, Metadata, Object},
     types::{BucketName, ObjectId},
 };
-use tame_oauth::gcp::{
-    ServiceAccountInfo, ServiceAccountProvider, TokenOrRequest, TokenProvider, TokenProviderWrapper,
-};
+use tame_oauth::gcp::{ServiceAccountInfo, ServiceAccountProvider, TokenOrRequest, TokenProvider};
 use tikv_util::{
     stream::{AsyncReadAsSyncStreamOfBytes, RetryError, error_stream},
     time::Instant,
@@ -137,6 +134,21 @@ pub struct GcsStorage {
     config: Config,
     svc_access: Option<Arc<ServiceAccountProvider>>,
     client: Client<HttpsConnector<HttpConnector>, Body>,
+}
+
+trait ResultExt {
+    type Ok;
+
+    // Maps the error of this result as an `std::io::Error` with `InvalidInput`
+    // error kind.
+    fn or_invalid_input<D: Display>(self, msg: D) -> io::Result<Self::Ok>;
+}
+
+impl<T, E: Display> ResultExt for Result<T, E> {
+    type Ok = T;
+    fn or_invalid_input<D: Display>(self, msg: D) -> io::Result<T> {
+        self.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{}: {}", msg, e)))
+    }
 }
 
 #[derive(Debug)]

@@ -78,7 +78,6 @@ pub const COS_STORAGE_CLASS_INTELLIGENT_TIERING: &str = "MAZ_INTELLIGENT_TIERING
 const AWS_DOMAIN_STRING: &str = "amazonaws.com";
 const GCS_DOMAIN_STRING: &str = "storage.googleapis.com";
 const GCS_DELETED_METADATA_HEADER: &str = "x-goog-meta-deleted";
-const S3_DELETED_METADATA_HEADER: &str = "x-amz-meta-deleted";
 const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
 const S3_CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
 const S3_CHECKSUM_CRC32_HEADER: &str = "x-amz-checksum-crc32";
@@ -242,25 +241,6 @@ pub struct GcsCopyOpts<'a> {
     /// It also makes the request fail (404) if the object changed in between,
     /// so a concurrent write cannot be silently overwritten.
     source_generation: Option<&'a str>,
-}
-
-impl<'a> GcsCopyOpts<'a> {
-    /// Stamps the lifecycle clock. Used when marking a file deleted.
-    fn with_custom_time(custom_time: &'a str) -> Self {
-        Self {
-            custom_time: Some(custom_time),
-            ..Self::default()
-        }
-    }
-
-    /// Rewrites the object in place, clearing Custom-Time. Used when undoing a
-    /// delete marker.
-    fn rewriting_generation(generation: &'a str) -> Self {
-        Self {
-            source_generation: Some(generation),
-            ..Self::default()
-        }
-    }
 }
 
 /// Formats an instant the way GCS wants `x-goog-custom-time`: RFC 3339, UTC,
@@ -888,7 +868,6 @@ impl S3FsCore {
                 .await?;
             return Ok(headers
                 .get(GCS_DELETED_METADATA_HEADER)
-                .or_else(|| headers.get(S3_DELETED_METADATA_HEADER))
                 .map(|value| value.trim().eq_ignore_ascii_case("true"))
                 == Some(true));
         }
@@ -1713,7 +1692,10 @@ impl S3FsCore {
             file_key,
             Some(&empty_tagging),
             default_storage_class,
-            GcsCopyOpts::rewriting_generation(&generation),
+            GcsCopyOpts {
+                source_generation: Some(&generation),
+                ..GcsCopyOpts::default()
+            },
         )
         .await
     }
@@ -2307,9 +2289,9 @@ impl Dfs for S3Fs {
         // On GCS this stamp is what actually gets the object deleted later: the
         // `deleted` marker is custom metadata, which lifecycle cannot match on.
         let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
-        let gcs = match custom_time.as_deref() {
-            Some(custom_time) => GcsCopyOpts::with_custom_time(custom_time),
-            None => GcsCopyOpts::default(),
+        let gcs = GcsCopyOpts {
+            custom_time: custom_time.as_deref(),
+            ..GcsCopyOpts::default()
         };
         let _ = self
             .copy_object(
