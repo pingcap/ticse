@@ -67,6 +67,19 @@ struct DecryptResponse {
 /// Decrypts a master key with Cloud KMS.
 ///
 /// `key_id` is the full CryptoKey resource name,
+/// Rejects a KMS endpoint that is not https.
+fn require_https(endpoint: &str) -> Result<(), GcpKmsError> {
+    let uri: http::Uri = endpoint.parse().map_err(|e| {
+        GcpKmsError::InvalidRequest(format!("invalid kms endpoint {endpoint}: {e}"))
+    })?;
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        _ => Err(GcpKmsError::InvalidRequest(format!(
+            "kms endpoint must be https, got {endpoint}"
+        ))),
+    }
+}
+
 /// `projects/*/locations/*/keyRings/*/cryptoKeys/*`. Unlike AWS there is no
 /// alias indirection - the resource path is the identity - and unlike the
 /// other vendors here there is no separate region argument, because the
@@ -87,6 +100,11 @@ pub async fn decrypt_master_key(
     } else {
         endpoint.trim_end_matches('/')
     };
+    // Before a token is fetched, not after: HttpsConnector serves plain HTTP
+    // too, so an http:// override would put the bearer token on the wire in
+    // clear text. This covers the KMS API host only - the GCE metadata server
+    // the token itself comes from is http by design.
+    require_https(endpoint)?;
     let uri = format!("{}/v1/{}:decrypt", endpoint, key_id);
 
     let client = Client::builder().build(HttpsConnector::new());
@@ -284,5 +302,22 @@ mod tests {
         assert_eq!(resp.plaintext.as_deref(), Some("Zm9v"));
         let resp: DecryptResponse = serde_json::from_str(r#"{"usedPrimary":true}"#).unwrap();
         assert!(resp.plaintext.is_none());
+    }
+
+    #[test]
+    fn test_kms_endpoint_must_be_https() {
+        // HttpsConnector serves plain http too, so nothing below this check
+        // would stop a bearer token going out in clear text.
+        require_https("https://us-east4-cloudkms.googleapis.com").unwrap();
+        require_https(DEFAULT_KMS_ENDPOINT).unwrap();
+
+        for rejected in [
+            "http://cloudkms.googleapis.com",
+            "cloudkms.googleapis.com",
+            "",
+        ] {
+            let err = require_https(rejected).unwrap_err().to_string();
+            assert!(err.contains("kms endpoint"), "unexpected error: {err}");
+        }
     }
 }

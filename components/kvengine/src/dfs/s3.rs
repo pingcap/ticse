@@ -866,10 +866,7 @@ impl S3FsCore {
             let headers = self
                 .head_object(file_key.to_string(), file_key.to_string())
                 .await?;
-            return Ok(headers
-                .get(GCS_DELETED_METADATA_HEADER)
-                .map(|value| value.trim().eq_ignore_ascii_case("true"))
-                == Some(true));
+            return Ok(Self::has_gcs_delete_marker(&headers));
         }
 
         let mut retry_cnt = 0;
@@ -1645,12 +1642,12 @@ impl S3FsCore {
     }
 
     pub async fn retain_file(&self, file_key: &str) -> Result<(), dfs::Error> {
-        if !self.is_removed(file_key).await? {
-            return Ok(());
-        }
         let empty_tagging = Tagging::default();
         let default_storage_class = Some(self.storage_class_str(StorageClass::Default));
         if !self.is_on_gcs() {
+            if !self.is_removed(file_key).await? {
+                return Ok(());
+            }
             return self
                 .copy_object(
                     file_key,
@@ -1666,32 +1663,61 @@ impl S3FsCore {
         // rewrite. A self-copy is an in-place metadata update, which Custom-Time
         // survives; pinning the source generation makes the same request a
         // rewrite, which clears it, and fails instead of clobbering the object
-        // if it changed since the HEAD below.
+        // if it changed since the generation was read.
         //
         // A leftover Custom-Time would keep the lifecycle rule armed on a file
         // that is in use, and would block the next `remove`: it would have to
         // move Custom-Time backwards, which GCS rejects outright.
-        let generation = self
-            .head_object(file_key.to_string(), file_key.to_string())
-            .await?
-            .get(GCS_GENERATION_HEADER)
-            .map(|generation| generation.trim().to_string())
-            .ok_or_else(|| {
-                Error::Other(format!(
-                    "GCS HEAD of {file_key} has no {GCS_GENERATION_HEADER}"
-                ))
-            })?;
-        self.copy_object(
-            file_key,
-            file_key,
-            Some(&empty_tagging),
-            default_storage_class,
-            GcsCopyOpts {
-                source_generation: Some(&generation),
-                ..GcsCopyOpts::default()
-            },
-        )
-        .await
+        //
+        // The head at the top of the loop also reconciles a failed attempt. A
+        // rewrite whose response was lost has already retired the generation it
+        // pinned, so repeating it can only fail; reading the object says whether
+        // it landed, which a failure on its own does not.
+        for attempt in 0..2 {
+            let headers = self
+                .head_object(file_key.to_string(), file_key.to_string())
+                .await?;
+            if !Self::has_gcs_delete_marker(&headers) {
+                return Ok(());
+            }
+            let generation = headers
+                .get(GCS_GENERATION_HEADER)
+                .map(|generation| generation.trim().to_string())
+                .ok_or_else(|| {
+                    Error::Other(format!(
+                        "GCS HEAD of {file_key} has no {GCS_GENERATION_HEADER}"
+                    ))
+                })?;
+            match self
+                .copy_object(
+                    file_key,
+                    file_key,
+                    Some(&empty_tagging),
+                    default_storage_class,
+                    GcsCopyOpts {
+                        source_generation: Some(&generation),
+                        ..GcsCopyOpts::default()
+                    },
+                )
+                .await
+            {
+                Ok(()) => return Ok(()),
+                // One more pass, so the head above can tell a lost response from
+                // a rewrite that never happened. Beyond that the object is being
+                // written by someone else and this is not the place to wait it
+                // out: the next GC round starts over.
+                Err(err) if attempt == 1 => return Err(err),
+                Err(err) => warn!("retry retain {}: {:?}", file_key, err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether these response headers carry the GCS delete marker.
+    fn has_gcs_delete_marker(headers: &http::HeaderMap<String>) -> bool {
+        headers
+            .get(GCS_DELETED_METADATA_HEADER)
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
     }
 
     /// Choose proper storage class for removed files.
@@ -3743,6 +3769,98 @@ mod tests {
             1,
             "retain should have issued exactly one copy"
         );
+    }
+
+    #[test]
+    fn test_gcs_retain_accepts_a_rewrite_whose_response_was_lost() {
+        // A rewrite that commits but loses its response has already retired the
+        // generation it pinned, so repeating it can only 404. Reading the object
+        // is what tells the two apart, and here the marker is gone: the retain
+        // happened.
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        let body = "<CopyObjectResult></CopyObjectResult>";
+        let marked = MockRequestDispatcher::with_status(200)
+            .with_header(GCS_DELETED_METADATA_HEADER, "true")
+            .with_header(GCS_GENERATION_HEADER, "100");
+        let lost = MockRequestDispatcher::with_status(404)
+            .with_body(body)
+            .with_header("Content-Length", &body.len().to_string())
+            .with_request_checker(move |request| {
+                if request.method == "PUT" {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        // The rewrite landed, so the object now has neither marker and carries
+        // the generation the lost response would have reported.
+        let cleared =
+            MockRequestDispatcher::with_status(200).with_header(GCS_GENERATION_HEADER, "101");
+        let dispatcher =
+            rusoto_mock::MultipleMockRequestDispatcher::new(vec![marked, lost, cleared]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .expect("a committed rewrite must not be reported as a failure");
+        assert_eq!(
+            copies.load(Ordering::Relaxed),
+            1,
+            "the second head settles it, so there is nothing to send again"
+        );
+    }
+
+    #[test]
+    fn test_gcs_retain_gives_up_after_a_second_failure() {
+        // When the object is still marked after a failed attempt the rewrite did
+        // not land. One more pass with a fresh generation, and then the error is
+        // the caller's: the next GC round starts over.
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        let failing =
+            MockRequestDispatcher::with_status(404).with_request_checker(move |request| {
+                if request.method == "PUT" {
+                    seen.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        let marked = || {
+            MockRequestDispatcher::with_status(200)
+                .with_header(GCS_DELETED_METADATA_HEADER, "true")
+                .with_header(GCS_GENERATION_HEADER, "100")
+        };
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+            marked(),
+            failing,
+            marked(),
+            MockRequestDispatcher::with_status(404),
+        ]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .unwrap_err();
+        assert_eq!(copies.load(Ordering::Relaxed), 1);
     }
 
     #[test]
