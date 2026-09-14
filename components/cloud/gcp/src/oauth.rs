@@ -7,11 +7,10 @@
 //! HMAC key and does not need to sign anything. This module hands out that
 //! token; `dfs::gcs_oauth` is what puts it on the request.
 //!
-//! The alternative in `gcs::GcsS3CredentialsProvider` mints an HMAC key so the
-//! request can be signed with SigV4. That works, but every process, replica and
-//! restart mints another key and never removes it, and GCS allows only ten keys
-//! per service account - which a serverless TiKV fleet exhausts by scaling
-//! normally.
+//! The alternative was to mint a GCS HMAC key per process and keep signing with
+//! SigV4. That was removed: every process, replica and restart minted another
+//! key and never removed it, and GCS allows only ten per service account, which
+//! a serverless TiKV fleet exhausts by scaling normally.
 
 use std::{
     sync::Arc,

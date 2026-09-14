@@ -9,7 +9,7 @@ extern crate slog_global;
 mod gcs;
 mod kms;
 mod oauth;
-pub use gcs::{Config, GcsS3CredentialsProvider, GcsStorage};
+pub use gcs::{Config, GcsStorage};
 pub use kms::{GcpKmsError, decrypt_master_key};
 pub use oauth::{DefaultAccessTokenProvider, ProvideGcpAccessToken};
 
