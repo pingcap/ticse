@@ -1266,7 +1266,17 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd = pd_client.get_min_tso().await.unwrap_or_else(|err| {
+            let min_ts_pd = pd_client.get_min_tso().await;
+            // Test-only injection point: when the `cdc_get_min_tso_error`
+            // failpoint is configured, force the same `Err` branch as a real
+            // PD `get_min_tso` failure. Everything below (the warning, the
+            // zero fallback, the concurrency-manager update, and the retry
+            // scheduling) is deliberately shared with a real PD failure.
+            let min_ts_pd = fail::eval("cdc_get_min_tso_error", |_| {
+                Err(pd_client::Error::TsoServerNotFound)
+            })
+            .unwrap_or(min_ts_pd)
+            .unwrap_or_else(|err| {
                 warn!("cdc get min tso failed"; "error" => ?err);
                 TimeStamp::zero()
             });
