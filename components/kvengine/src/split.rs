@@ -275,15 +275,15 @@ impl Engine {
                 shard.clone()
             };
             self.refresh_shard_states(&current_shard);
-            let all_files = shard.get_all_files();
-            let all_col_files = shard.get_all_col_files();
-            let all_vec_files = shard.get_all_vec_idx_files();
-            let all_fts_files = shard.get_all_fts_files();
+            let all_files = current_shard.get_all_files();
+            let all_col_files = current_shard.get_all_col_files();
+            let all_vec_files = current_shard.get_all_vec_idx_files();
+            let all_fts_files = current_shard.get_all_fts_files();
             info!(
                 "split new shard {}, start {:x}, end {:x}, all files {:?} (columnar {:?}, vector {:?}, fts {:?})",
-                shard.tag(),
-                shard.outer_start,
-                shard.outer_end,
+                current_shard.tag(),
+                current_shard.outer_start,
+                current_shard.outer_end,
                 all_files,
                 all_col_files,
                 all_vec_files,

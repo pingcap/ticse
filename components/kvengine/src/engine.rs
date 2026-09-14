@@ -500,7 +500,8 @@ pub struct EngineCore {
         DashMap<u32 /* keyspace id */, Arc<DashSet<u64 /* shard_id */>>>,
     // Shard lifecycle updates must publish the canonical shard and both
     // secondary registries as one transition. This lock is intentionally
-    // absent from KV read/write paths.
+    // absent from KV reads and ordinary writes. Publishing ENCRYPTION_META_KEY
+    // takes the same lock.
     pub(crate) shard_lifecycle_lock: Mutex<()>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
