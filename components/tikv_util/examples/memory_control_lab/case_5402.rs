@@ -1,16 +1,22 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Baseline abstraction of CSE #5402: cache eviction refunds the old segment
-//! permit while readers retain the backing. This is not the production cache
-//! implementation or a replay of the original SQL workload.
+//! CSE #5402 ownership baseline and controlled comparison: cache eviction
+//! refunds the old segment permit while readers retain the backing. Optional
+//! admission limits that backing until its last owner releases it. This is not
+//! the production cache implementation or a replay of the original SQL
+//! workload.
 
 use std::{collections::BTreeSet, fs::OpenOptions};
 
 use serde::{Deserialize, Serialize};
 use tikv_util::memory_budget::{MemoryBudget, MemoryReservation};
 
-use super::{budget::MemoryContext, *};
+use super::{
+    budget::{AdmissionError, MemoryContext},
+    objects::BufferError,
+    *,
+};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +158,11 @@ struct Entry {
     _legacy_permit: Option<MemoryReservation>,
 }
 
+struct LoadedFile {
+    backing: Backing,
+    new_cache_entry: bool,
+}
+
 struct Cache {
     kind: &'static str,
     object_bytes: usize,
@@ -186,21 +197,28 @@ impl Cache {
         observer: &Observer,
         permit_budget: Option<&MemoryBudget>,
         report: &mut Report,
-    ) -> LabResult<Backing> {
+    ) -> LabResult<Option<LoadedFile>> {
         if let Some(entry) = self.entries.iter().find(|e| e.backing.file_id == file_id) {
             self.hits += 1;
             report.emit(json!({
                 "event": "case_event", "action": "cache_hit", "kind": self.kind,
                 "file_id": file_id, "allocation_id": entry.backing.id,
             }))?;
-            return Ok(entry.backing.clone());
+            return Ok(Some(LoadedFile {
+                backing: entry.backing.clone(),
+                new_cache_entry: false,
+            }));
         }
         // Acquire before loading. Headroom permits loading an object before
         // insertion evicts an old entry, as in the case's IA cache flow.
         let permit = permit_budget
             .map(|budget| budget.try_reserve(None, self.object_bytes))
             .transpose()?;
-        let buffer = TrackedBuffer::new(context, self.object_bytes, observer)?;
+        let buffer = match TrackedBuffer::new(context, self.object_bytes, observer) {
+            Ok(buffer) => buffer,
+            Err(BufferError::Admission(AdmissionError::Exhausted(_))) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
         let backing = Backing {
             id: buffer.allocation_id(),
             file_id,
@@ -228,8 +246,42 @@ impl Cache {
                 "file_id": old_file, "allocation_id": id,
             }))?;
         }
-        Ok(backing)
+        Ok(Some(LoadedFile {
+            backing,
+            new_cache_entry: true,
+        }))
     }
+
+    /// Remove only a failed request's new entry. A pre-existing cache hit
+    /// remains cached; dropping this request's reference never refunds it
+    /// early.
+    fn release_partial_load(&mut self, file: LoadedFile) -> usize {
+        let mut removed = 0;
+        if file.new_cache_entry {
+            let index = self
+                .entries
+                .iter()
+                .position(|e| e.backing.id == file.backing.id)
+                .unwrap();
+            let entry = self.entries.remove(index).unwrap();
+            removed = entry.backing.data.len();
+            drop(entry);
+        }
+        drop(file);
+        removed
+    }
+}
+
+enum ReaderLoad {
+    Ready {
+        meta: Backing,
+        segment: Backing,
+    },
+    Rejected {
+        stage: &'static str,
+        held_before_rejection: usize,
+        partial_cache_bytes_removed: usize,
+    },
 }
 
 struct Reader {
@@ -248,6 +300,7 @@ struct Workload {
     admitted: usize,
     completed: usize,
     rejected: usize,
+    byte_rejections: usize,
 }
 
 impl Workload {
@@ -265,7 +318,44 @@ impl Workload {
             admitted: 0,
             completed: 0,
             rejected: 0,
+            byte_rejections: 0,
         }
+    }
+
+    fn load_reader(
+        &mut self,
+        file_id: usize,
+        context: &MemoryContext,
+        observer: &Observer,
+        report: &mut Report,
+    ) -> LabResult<ReaderLoad> {
+        let Some(meta) = self.meta.read(file_id, context, observer, None, report)? else {
+            return Ok(ReaderLoad::Rejected {
+                stage: "meta",
+                held_before_rejection: 0,
+                partial_cache_bytes_removed: 0,
+            });
+        };
+        let Some(segment) = self.segment.read(
+            file_id,
+            context,
+            observer,
+            Some(&self.legacy_budget),
+            report,
+        )?
+        else {
+            let held_before_rejection = meta.backing.data.len();
+            let partial_cache_bytes_removed = self.meta.release_partial_load(meta);
+            return Ok(ReaderLoad::Rejected {
+                stage: "segment",
+                held_before_rejection,
+                partial_cache_bytes_removed,
+            });
+        };
+        Ok(ReaderLoad::Ready {
+            meta: meta.backing,
+            segment: segment.backing,
+        })
     }
 
     /// Inspect only at event boundaries, with no allocation in progress.
@@ -275,6 +365,7 @@ impl Workload {
         controller: &MemoryController,
         observer: &Observer,
         report: &mut Report,
+        mode: &str,
     ) -> LabResult {
         check_accounting(controller, observer)?;
         let objects = observer.snapshot();
@@ -315,15 +406,18 @@ impl Workload {
             .sum();
         let meta_live: usize = live.values().filter(|v| v.0 == "meta").map(|v| v.1).sum();
         report.emit(json!({
-            "event": "case_snapshot", "case": "CSE-5402", "mode": "baseline",
+            "event": "case_snapshot", "case": "CSE-5402", "mode": mode,
             "meta_cache_bytes": self.meta.bytes(), "segment_cache_bytes": self.segment.bytes(),
             "segment_permit_used_bytes": self.legacy_budget.in_use(),
             "live_bytes": objects.live_bytes, "trace_bytes": objects.trace_bytes,
+            "reserved_bytes": controller.snapshot().backing_reserved,
+            "budget_bytes": controller.snapshot().total_budget,
             "peak_live_bytes": objects.peak_live_bytes,
             "live_meta_bytes": meta_live, "live_segment_bytes": objects.live_bytes - meta_live,
             "pinned_outside_cache_bytes": pinned, "rss_bytes": rss_bytes(),
             "offered": self.offered, "admitted": self.admitted, "completed": self.completed,
             "rejected": self.rejected, "active": self.readers.len(),
+            "byte_rejections": self.byte_rejections,
             "meta_loads": self.meta.loads, "segment_loads": self.segment.loads,
             "cache_hits": self.meta.hits + self.segment.hits,
             "cache_evictions": self.meta.evictions + self.segment.evictions,
@@ -332,23 +426,39 @@ impl Workload {
     }
 }
 
-/// Runs only the ownership-bug baseline; external isolation supplies the limit.
-pub fn run(path: &str, report: &mut Report) -> LabResult {
+/// Runs the same immutable workload with shadow accounting or effective
+/// admission. The external cgroup limit remains independent of this budget.
+pub fn run(path: &str, control_bytes: Option<usize>, report: &mut Report) -> LabResult {
     let plan: Plan = serde_json::from_reader(File::open(path)?)?;
     plan.validate()?;
-    let controller = MemoryController::new(plan.shadow_config())?;
+    let mut config = plan.shadow_config();
+    if let Some(bytes) = control_bytes {
+        require(
+            bytes >= plan.meta_bytes + plan.segment_bytes,
+            "control budget must fit one file pair",
+        )?;
+        config.ordinary = bytes;
+        config.tenant_limit = bytes;
+    }
+    let mode = if control_bytes.is_some() {
+        "controlled"
+    } else {
+        "baseline"
+    };
+    let controller = MemoryController::new(config)?;
     let observer = Observer::new();
     let context = controller.context(Account::Keyspace(1), "file");
     let lease = context.activate()?;
     let mut workload = Workload::new(&plan);
     report.emit(json!({
-        "event": "case_start", "plan": plan,
-        "unified_admission": false, "shadow_budget_bytes": controller.snapshot().total_budget,
-        "note": "Synthetic scaled cache/reader ownership baseline, not SQL or production IA. Run under an external cgroup memory limit. Shadow quota covers every planned miss and must never reject."
+        "event": "case_start", "plan": plan, "mode": mode,
+        "unified_admission": control_bytes.is_some(), "budget_bytes": controller.snapshot().total_budget,
+        "control_budget_bytes": control_bytes,
+        "note": "Same synthetic scaled workload, not SQL or production IA. Plan mode describes the original baseline; runtime mode selects effective admission. Without control, shadow quota covers every planned miss and must never reject."
     }))?;
     let started = Instant::now();
     let mut next = 0;
-    workload.sample(&plan, &controller, &observer, report)?;
+    workload.sample(&plan, &controller, &observer, report, mode)?;
     while next < plan.requests.len() || !workload.readers.is_empty() {
         let arrival = plan.requests.get(next).map(|r| r.at_ms).unwrap_or(u64::MAX);
         let completion = workload
@@ -384,37 +494,51 @@ pub fn run(path: &str, report: &mut Report) -> LabResult {
                 workload.rejected += 1;
                 report.emit(json!({"event": "case_event", "action": "request_rejected", "request_id": request.id, "reason": "legacy_request_count"}))?;
             } else {
-                let meta =
-                    workload
-                        .meta
-                        .read(request.file_id, &context, &observer, None, report)?;
-                let segment = workload.segment.read(
-                    request.file_id,
-                    &context,
-                    &observer,
-                    Some(&workload.legacy_budget),
-                    report,
-                )?;
-                workload.readers.push(Reader {
-                    request_id: request.id,
-                    release_at_ms: actual_ms + request.hold_ms,
-                    meta,
-                    segment,
-                });
-                workload.admitted += 1;
-                report.emit(json!({"event": "case_event", "action": "request_admitted", "request_id": request.id, "release_at_ms": actual_ms + request.hold_ms}))?;
+                match workload.load_reader(request.file_id, &context, &observer, report)? {
+                    ReaderLoad::Ready { meta, segment } => {
+                        workload.readers.push(Reader {
+                            request_id: request.id,
+                            release_at_ms: actual_ms + request.hold_ms,
+                            meta,
+                            segment,
+                        });
+                        workload.admitted += 1;
+                        report.emit(json!({"event": "case_event", "action": "request_admitted", "request_id": request.id, "release_at_ms": actual_ms + request.hold_ms}))?;
+                    }
+                    ReaderLoad::Rejected {
+                        stage,
+                        held_before_rejection,
+                        partial_cache_bytes_removed,
+                    } => {
+                        require(
+                            control_bytes.is_some(),
+                            "baseline shadow admission unexpectedly rejected",
+                        )?;
+                        workload.rejected += 1;
+                        workload.byte_rejections += 1;
+                        report.emit(json!({
+                            "event": "case_event", "action": "request_rejected", "request_id": request.id,
+                            "reason": "ordinary_bytes", "stage": stage,
+                            "held_before_rejection": held_before_rejection,
+                            "partial_cache_bytes_removed": partial_cache_bytes_removed,
+                            "live_after_cleanup": observer.snapshot().live_bytes,
+                        }))?;
+                    }
+                }
             }
         }
-        workload.sample(&plan, &controller, &observer, report)?;
+        workload.sample(&plan, &controller, &observer, report, mode)?;
     }
     workload.meta.entries.clear();
     workload.segment.entries.clear();
     drop(lease);
     check_empty(&controller, &observer)?;
-    workload.sample(&plan, &controller, &observer, report)?;
+    workload.sample(&plan, &controller, &observer, report, mode)?;
     report.emit(json!({
-        "event": "case_complete", "case": "CSE-5402", "mode": "baseline",
-        "note": "Plan drained without OOM; this alone does not reproduce the case."
+        "event": "case_complete", "case": "CSE-5402", "mode": mode,
+        "offered": workload.offered, "completed": workload.completed,
+        "rejected": workload.rejected, "byte_rejections": workload.byte_rejections,
+        "note": "Plan drained. Interpret this together with external cgroup evidence and completed/rejected work."
     }))
 }
 
@@ -436,14 +560,17 @@ mod tests {
         };
         let first = cache
             .read(1, &context, &observer, Some(&permit), &mut report)
+            .unwrap()
             .unwrap();
         let hit = cache
             .read(1, &context, &observer, Some(&permit), &mut report)
+            .unwrap()
             .unwrap();
-        assert_eq!(first.id, hit.id);
+        assert_eq!(first.backing.id, hit.backing.id);
         assert_eq!(observer.snapshot().live_bytes, KIB);
         let second = cache
             .read(2, &context, &observer, Some(&permit), &mut report)
+            .unwrap()
             .unwrap();
         assert_eq!(cache.bytes(), KIB);
         assert_eq!(permit.in_use(), KIB);
@@ -456,6 +583,90 @@ mod tests {
         cache.entries.clear();
         drop(lease);
         assert_eq!(permit.in_use(), 0);
+        check_empty(&controller, &observer).unwrap();
+    }
+
+    #[test]
+    fn test_segment_rejection_cleans_new_meta_preserves_cache_hit_and_recovers() {
+        let plan = Plan {
+            schema_version: 1,
+            case: "CSE-5402".into(),
+            mode: "baseline".into(),
+            meta_bytes: 12 * KIB,
+            segment_bytes: 4 * KIB,
+            meta_cache_bytes: 24 * KIB,
+            segment_cache_bytes: 8 * KIB,
+            segment_permit_bytes: 16 * KIB,
+            max_active_requests: 4,
+            metadata: Metadata {
+                max_live_allocations: 4,
+            },
+            requests: (0..2)
+                .map(|id| Request {
+                    id,
+                    at_ms: 0,
+                    hold_ms: 1,
+                    file_id: id,
+                })
+                .collect(),
+        };
+        let mut config = plan.shadow_config();
+        config.ordinary = 31 * KIB;
+        config.tenant_limit = 31 * KIB;
+        let controller = MemoryController::new(config).unwrap();
+        let observer = Observer::new();
+        let context = controller.context(Account::Keyspace(1), "file");
+        let lease = context.activate().unwrap();
+        let mut workload = Workload::new(&plan);
+        let mut report = Report {
+            writer: Box::new(io::sink()),
+            started: Instant::now(),
+        };
+        let ReaderLoad::Ready { meta, segment } = workload
+            .load_reader(1, &context, &observer, &mut report)
+            .unwrap()
+        else {
+            panic!("first file pair should fit");
+        };
+
+        // 16 KiB already lives. A new 12 KiB meta fits, but its 4 KiB segment
+        // cannot. Both the new meta and the temporary old permit must unwind.
+        let rejected = workload
+            .load_reader(2, &context, &observer, &mut report)
+            .unwrap();
+        assert!(matches!(rejected, ReaderLoad::Rejected {
+            stage: "segment", held_before_rejection, partial_cache_bytes_removed,
+        } if held_before_rejection == 12 * KIB && partial_cache_bytes_removed == 12 * KIB));
+        assert_eq!(workload.meta.bytes(), 12 * KIB);
+        assert_eq!(workload.legacy_budget.in_use(), 4 * KIB);
+        assert_eq!(observer.snapshot().live_bytes, 16 * KIB);
+
+        // Evict only the old segment cache reference while its reader remains.
+        // At a full budget, a rejected reload must preserve the meta cache hit.
+        workload.segment.entries.clear();
+        let filler = TrackedBuffer::new(&context, 15 * KIB, &observer).unwrap();
+        let rejected = workload
+            .load_reader(1, &context, &observer, &mut report)
+            .unwrap();
+        assert!(matches!(rejected, ReaderLoad::Rejected {
+            stage: "segment", held_before_rejection, partial_cache_bytes_removed: 0,
+        } if held_before_rejection == 12 * KIB));
+        assert_eq!(workload.meta.entries.front().unwrap().backing.id, meta.id);
+        assert_eq!(workload.legacy_budget.in_use(), 0);
+        assert_eq!(observer.snapshot().live_bytes, 31 * KIB);
+
+        // Releasing the final filler owner reopens admission for the same load.
+        drop(filler);
+        let retry = workload
+            .load_reader(1, &context, &observer, &mut report)
+            .unwrap();
+        assert!(matches!(retry, ReaderLoad::Ready { .. }));
+        assert_eq!(observer.snapshot().live_bytes, 20 * KIB);
+        drop((retry, meta, segment));
+        workload.meta.entries.clear();
+        workload.segment.entries.clear();
+        drop(lease);
+        assert_eq!(workload.legacy_budget.in_use(), 0);
         check_empty(&controller, &observer).unwrap();
     }
 }

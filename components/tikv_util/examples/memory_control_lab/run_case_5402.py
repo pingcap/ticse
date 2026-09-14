@@ -10,6 +10,7 @@ default limit applies only to the tested child service.
 
 This runner classifies process termination, not whether the replay faithfully
 reproduced CSE-5402. Inspect child.jsonl separately for that conclusion.
+--control-mib enables the prototype budget while retaining the original plan.
 """
 
 import argparse
@@ -292,6 +293,9 @@ class Runner:
         self.output.mkdir(parents=True, exist_ok=False)
         summary = {"outcome": "failure", "model_reproduction": "not_evaluated_by_runner",
                    "slice": self.slice, "child_unit": self.child, "anchor_unit": self.anchor,
+                   "effective_mode": "controlled" if self.options.control_mib is not None else "baseline",
+                   "control_budget_bytes": (self.options.control_mib * 1024 * 1024
+                                            if self.options.control_mib is not None else None),
                    "child_memory_limit_bytes": self.options.memory_mib * 1024 * 1024,
                    "parent_measurement_note": "Parent includes the separate anchor service; "
                                               "it is not the child memory limit or child RSS."}
@@ -323,7 +327,11 @@ class Runner:
                 raise RunFailure("host MemAvailable is below twice the child limit; not starting replay")
             target_argv = [str(binary), "--scenario", "case-5402", "--case-plan", str(copied_plan),
                            "--output", str(self.output / "child.jsonl")]
+            if self.options.control_mib is not None:
+                target_argv += ["--case-control-mib", str(self.options.control_mib)]
             manifest = {"target_argv": target_argv, "runner_argv": sys.argv,
+                        "effective_mode": summary["effective_mode"],
+                        "control_budget_bytes": summary["control_budget_bytes"],
                         "binary_sha256": sha256_file(binary), "binary_path": str(binary),
                         "binary_size_bytes": binary.stat().st_size,
                         "original_plan_path": str(self.options.plan),
@@ -486,12 +494,16 @@ def main():
     parser.add_argument("--output-dir", required=True, type=absolute_path)
     parser.add_argument("--timeout-seconds", type=int, default=30)
     parser.add_argument("--memory-mib", type=int, default=512)
+    parser.add_argument("--control-mib", type=int,
+                        help="enable the prototype budget in MiB without changing the workload plan")
     parser.add_argument("--sample-ms", type=int, default=20)
     options = parser.parse_args()
     if not 1 <= options.timeout_seconds <= 30:
         parser.error("timeout-seconds must be between 1 and 30")
     if not 1 <= options.memory_mib <= 512:
         parser.error("memory-mib must be between 1 and 512")
+    if options.control_mib is not None and not 1 <= options.control_mib < options.memory_mib:
+        parser.error("control-mib must be positive and below memory-mib to leave process headroom")
     if not 10 <= options.sample_ms <= 1000:
         parser.error("sample-ms must be between 10 and 1000")
     if options.output_dir.exists() or options.output_dir.is_symlink():

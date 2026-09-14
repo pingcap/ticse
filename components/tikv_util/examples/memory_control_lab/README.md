@@ -143,7 +143,7 @@ waits indefinitely for ordinary capacity while retaining a large working set.
 Report failures cancel the workload, join its threads and release owned buffers
 before returning an error.
 
-## CSE #5402: isolated OOM baseline
+## CSE #5402: isolated baseline and controlled comparison
 
 This optional scenario abstracts the cache/reader ownership gap documented in
 [CSE #5402](https://github.com/tidbcloud/cloud-storage-engine/issues/5402).
@@ -162,7 +162,7 @@ then a fixed plan offers 20 requests/s with eight-second reader lifetimes and
 reader lifetimes overlap. Arrival times are independent of request completion,
 and the log records actual arrival lateness.
 
-The existing controller is used **only as an ownership observer** here. Its
+In baseline mode, the controller is used **only as an ownership observer**. Its
 O/L cover every possible allocation in the complete plan, G is zero, and no
 pressure restriction is injected. It must never reject. The separate old
 segment ledger preserves the cache-entry ownership bug deliberately. This
@@ -200,8 +200,43 @@ outside the cache. A timeout, all requests rejected, or ledger-only growth is
 not a successful reproduction. OOM can interrupt an allocation before its next
 snapshot, so the last logged payload size can be below the measured cgroup
 peak. Parent cgroup memory includes the anchor; it must not be called child RSS.
-The controlled comparison is intentionally a subsequent step after establishing
-this baseline; no result here establishes OOM prevention.
+
+After establishing the baseline, enable the prototype on the **same plan**:
+
+```bash
+sudo python3 components/tikv_util/examples/memory_control_lab/run_case_5402.py --binary "$PWD/target/debug/examples/memory_control_lab" --plan /tmp/case-5402-plan.json --output-dir /tmp/case-5402-controlled-1 --control-mib 384
+```
+
+`--control-mib` enables effective O/L limits instead of the shadow upper bound.
+The plan bytes, cache limits, reader lifetimes, arrival schedule and 512 MiB
+cgroup limit stay unchanged. The plan's legacy `mode:baseline` field is retained
+so the same artifact and hash can be reused; `case_start`, `case_complete` and
+the runner's `effective_mode` identify the actual run. Direct binary invocation
+uses `--case-control-mib 384`; the runner additionally checks that this payload
+budget is below its external process limit.
+
+Every new backing must pass byte admission before allocation, and its charge
+survives cache eviction until the final reader releases it. The 384 MiB payload
+limit leaves 128 MiB for allocator/runtime overhead in this experiment; this is
+an explicit test setting, not an automatically derived whole-process budget.
+The old segment permit remains enabled in both arms.
+
+Exhausted byte admission rejects the request immediately. If meta loaded but
+segment admission fails, the request removes its newly inserted meta cache
+entry and drops its references; a pre-existing cache hit remains cached. It
+never waits while retaining a partial load. Allocation, observation and output
+errors remain experiment failures. Rejection events record the failed stage,
+partial cache cleanup and remaining live bytes. A small unit test exercises
+second-stage failure and admission reopening after final-owner release.
+
+Do not accept `no_oom` alone. Check the same plan hash and cgroup settings,
+zero OOM events, successful `case_complete`, all planned arrivals processed,
+completed burst requests, explicit byte rejections, bounded peak live payload,
+and final live/trace/reservations/legacy permits all zero. The default plan ends
+its arrivals before the first burst readers release; it validates drain and
+limited growth, but the small test supplies the recovery check. This comparison
+exercises ordinary admission and object lifetime, not multi-keyspace fairness,
+commit reserves or an automatic RSS pressure governor.
 
 ## Boundaries
 

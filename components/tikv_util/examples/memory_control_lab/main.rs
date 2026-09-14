@@ -49,6 +49,7 @@ struct Options {
     tenant_limit_mib: usize,
     output: Option<String>,
     case_plan: Option<String>,
+    case_control_mib: Option<usize>,
 }
 
 impl Default for Options {
@@ -64,6 +65,7 @@ impl Default for Options {
             tenant_limit_mib: 6,
             output: None,
             case_plan: None,
+            case_control_mib: None,
         }
     }
 }
@@ -79,7 +81,8 @@ impl Options {
                      [--workers 4] [--iterations 1000] [--seed 42] [--delay-ms 1]\n\
                      [--ordinary-mib 8] [--guarantee-mib 1] [--tenant-limit-mib 6]\n\
                      [--output report.jsonl]\n\
-                     [--scenario case-5402-plan|case-5402 --case-plan plan.json]\n\n\
+                     [--scenario case-5402-plan|case-5402 --case-plan plan.json]\n\
+                     [--case-control-mib 384]\n\n\
                      Size and workload options apply to mixed; other scenarios use fixed budgets.\n\
                      Output is JSON Lines. See the adjacent README for scope and interpretation."
                 );
@@ -99,6 +102,7 @@ impl Options {
                 "--tenant-limit-mib" => options.tenant_limit_mib = value.parse()?,
                 "--output" => options.output = Some(value),
                 "--case-plan" => options.case_plan = Some(value),
+                "--case-control-mib" => options.case_control_mib = Some(value.parse()?),
                 _ => return Err(io::Error::other(format!("unknown option {arg}")).into()),
             }
         }
@@ -120,6 +124,12 @@ impl Options {
             !options.scenario.starts_with("case-5402") || options.case_plan.is_some(),
             "case-5402 scenarios require --case-plan",
         )?;
+        if let Some(mib) = options.case_control_mib {
+            require(
+                options.scenario == "case-5402" && (1..=512).contains(&mib),
+                "case-control-mib requires case-5402 and must be 1..=512",
+            )?;
+        }
         require(
             (1..=32).contains(&options.workers),
             "workers must be 1..=32",
@@ -871,7 +881,11 @@ fn run(options: &Options, report: &mut Report) -> LabResult {
         "scope": "Independent prototype: managed buffers and simulated stages; no production RPC, SST, IA or Raft gate is changed.",
     }))?;
     if options.scenario == "case-5402" {
-        return case_5402::run(options.case_plan.as_deref().unwrap(), report);
+        return case_5402::run(
+            options.case_plan.as_deref().unwrap(),
+            options.case_control_mib.map(|mib| mib * MIB),
+            report,
+        );
     }
     for (name, scenario) in [
         ("lifecycle", lifecycle as fn(&mut Report) -> LabResult),
