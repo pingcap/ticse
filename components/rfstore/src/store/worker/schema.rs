@@ -491,14 +491,37 @@ impl SchemaRunner {
     }
 
     fn handle_storage_class_transition_applied(&mut self, region_id: u64) {
-        let Some(result) = self.check_storage_class_transiting_region(region_id) else {
+        if self
+            .storage_class_transiting_regions
+            .contains_key(&region_id)
+        {
+            let Some(result) = self.check_storage_class_transiting_region(region_id) else {
+                debug!(
+                    "ignore storage class transition applied notification before target is observed";
+                    "region_id" => region_id,
+                );
+                return;
+            };
+            self.finish_storage_class_transiting_region(region_id, result);
+        } else if let Some(pending_region) = self.remove_storage_class_pending_region(region_id) {
+            // A transition proposed by another leader can apply locally while
+            // this worker still has the region queued behind its own cap.
+            // Reconcile this entry before checking capacity so an already
+            // satisfied or obsolete task does not remain pending.
+            let StorageClassPendingRegion {
+                region,
+                schema_meta,
+                shard,
+            } = pending_region;
+            self.handle_storage_class_inner(region, schema_meta);
+            self.clear_storage_class_transition_if_idle(&shard);
+        } else {
             debug!(
                 "ignore storage class transition applied notification";
                 "region_id" => region_id,
             );
             return;
-        };
-        self.finish_storage_class_transiting_region(region_id, result);
+        }
         self.handle_storage_class_pending_regions();
     }
 
@@ -861,5 +884,95 @@ mod tests {
         drop(runner);
         assert_eq!(status(first.id, StorageClass::Ia), 1);
         assert_eq!(status(replacement.id, StorageClass::Ia), 1);
+    }
+
+    #[test]
+    fn test_applied_notification_reconciles_pending_storage_class_transition() {
+        let (engine, apply_sender) = new_test_engine_api_v2();
+        engine.transition_limiter().update_max_regions(1);
+        let initial = engine.get_shard(1).unwrap();
+        let mut split_key = initial
+            .to_outer_key(encode_table_prefix_key(42).as_ref())
+            .to_vec();
+        split_key.extend_from_slice(b"_r");
+        Splitter::new(
+            Vec::new(),
+            IdVer::new(initial.id, initial.ver),
+            2,
+            apply_sender,
+        )
+        .split(split_key, vec![1, 2]);
+        let first = engine.get_shard(1).unwrap();
+        let second = engine.get_shard(2).unwrap();
+        let ia_spec = StorageClassSpec::from(StorageClass::Ia).marshal();
+        first.set_property(STORAGE_CLASS_KEY, &ia_spec);
+        second.set_property(STORAGE_CLASS_KEY, &ia_spec);
+
+        let (peer_sender, _peer_receiver) = raft_router_peer_channel(0);
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+        let (scheduler, _receiver) = dummy_scheduler();
+        let mut runner = SchemaRunner::new(
+            1,
+            engine.engine.clone(),
+            RaftRouter::new(peer_sender, store_sender),
+            scheduler,
+        );
+        let status = || {
+            engine.collect_storage_class_status(
+                KEYSPACE_ID,
+                42,
+                StorageClass::Standard,
+                vec![second.id],
+            )
+        };
+
+        // Keep the only transition slot occupied and queue the second region.
+        runner.run(storage_class_task(&first));
+        let StoreMsg::GenerateEngineChangeSet(_, first_cb) = store_receiver.try_recv().unwrap()
+        else {
+            panic!("expected a storage-class change set");
+        };
+        first_cb.invoke_with_response(RaftCmdResponse::default());
+        runner.run(storage_class_task(&second));
+        assert_eq!(runner.storage_class_transiting_regions.len(), 1);
+        assert!(
+            runner
+                .storage_class_pending_regions
+                .contains_key(&second.id)
+        );
+        assert_eq!(status().ready, 0);
+
+        // An early or unrelated apply notification must not bypass the cap.
+        runner.run(SchemaTask::StorageClassTransitionApplied {
+            region_id: second.id,
+        });
+        assert!(
+            runner
+                .storage_class_pending_regions
+                .contains_key(&second.id)
+        );
+        assert_eq!(status().ready, 0);
+        store_receiver.try_recv().unwrap_err();
+
+        // Simulate another leader's transition applying on this store. The
+        // notification reconciles the pending entry even while the cap is full.
+        second.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
+        runner.run(SchemaTask::StorageClassTransitionApplied {
+            region_id: second.id,
+        });
+        assert_eq!(runner.storage_class_transiting_regions.len(), 1);
+        assert!(
+            runner
+                .storage_class_transiting_regions
+                .contains_key(&first.id)
+        );
+        assert!(
+            !runner
+                .storage_class_pending_regions
+                .contains_key(&second.id)
+        );
+        assert_eq!(status().total, 1);
+        assert_eq!(status().ready, 1);
+        store_receiver.try_recv().unwrap_err();
     }
 }
