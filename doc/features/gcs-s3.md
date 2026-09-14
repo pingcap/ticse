@@ -25,25 +25,28 @@ cse-ctl dfs-gc --config /path/to/cse.toml \
 `100d` is an example matching the archive lifecycle example, not a default.
 Choose a period that covers the deployment's complete backup/restore retention
 window. Both the lifetime and start-time safety interval must be at least
-30 minutes. Existing GCS GC jobs must add `--gc-lifetime` when upgrading; the
-command rejects an omitted lifetime instead of silently leaving garbage forever.
-AWS/OSS and other provider lifecycle behavior is unchanged.
+GC behaves the way it does on every other provider: it gathers live file
+references from the stores, marks the unused files, and never deletes anything
+itself. `permanently_remove` stays forbidden on GCS, and `--gc-lifetime` is not
+set in production, exactly as on AWS and OSS.
 
-GC first gathers live file references from stores. It marks unused files and,
-on later sweeps, considers marked objects older than the lifetime plus the
-start-time safety margin. Before deletion it reads fresh metadata and checks the
-marker and Last-Modified again. DELETE includes both
-`x-goog-if-generation-match` and `x-goog-if-metageneration-match`. A concurrent
-retain or rewrite makes the request fail with 412, which GC treats as a skip.
-Missing metadata fails closed. Read-only mode rejects deletion, and the existing
-unconditional `permanently_remove` API remains forbidden on GCS.
+Reclamation is the bucket's job. A GCS lifecycle rule cannot match custom
+metadata - the conditions are age, creation and custom time, prefix and suffix,
+storage class, size and version count, and nothing else - so the marker has to
+carry a timestamp as well as the `deleted` metadata the engine reads. Marking
+stamps `x-goog-custom-time`, and a `daysSinceCustomTime` rule deletes the object
+once the retention window has passed. An object that was never marked has no
+custom time, and that condition never matches it at any age, which is what keeps
+a live SST safe.
 
-The GC identity needs object list/get/create/delete permissions. Bucket soft
-delete, versioning, holds, and retention policies still control how long deleted
-versions remain stored. Configure any required noncurrent/soft-deleted version
-cleanup separately. Do not replace this protocol with an age-only rule covering
-live SSTs.
+Undoing a marker has to clear both halves, and clearing the timestamp is the
+awkward one: a self-copy is an in-place metadata update on GCS and custom time
+survives it, while a metadata update can neither remove nor decrease it. Pinning
+`x-goog-copy-source-generation` turns the same request into a rewrite, which
+does clear it, and fails rather than clobbering anything if the object changed
+in between. Leaving the timestamp behind would not merely keep the rule armed:
+the next mark would have to move custom time backwards, which GCS rejects
+outright, so the file could never be marked again.
 
 References: [GCS lifecycle conditions](https://docs.cloud.google.com/storage/docs/lifecycle#conditions),
-[conditional object deletion](https://docs.cloud.google.com/storage/docs/xml-api/delete-object),
-[HMAC keys](https://docs.cloud.google.com/storage/docs/authentication/hmackeys).
+[object metadata](https://docs.cloud.google.com/storage/docs/metadata).

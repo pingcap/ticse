@@ -1501,11 +1501,12 @@ Why:
   unchanged when these fields are empty.
 - GCS token preparation retries with capped backoff; HMAC creation is attempted
   once because a lost response can hide a successfully created persistent key.
-- GCS logical deletion uses metadata. `cse-ctl dfs-gc` requires an explicit
-  retention lifetime and rechecks the marker/age before deleting with both
-  generation and metageneration preconditions, so a concurrent retain cancels
-  deletion. Unconditional permanent deletion remains disabled. See
-  [GCS operation](../../doc/features/gcs-s3.md) for deployment requirements.
+- GCS logical deletion carries two markers: the `deleted` metadata the engine
+  reads, and an `x-goog-custom-time` stamp, because a lifecycle rule cannot match
+  metadata. `cse-ctl dfs-gc` only marks, as on every other provider; the bucket
+  rule reclaims. Undoing a marker pins `x-goog-copy-source-generation` so the
+  self-copy becomes a rewrite and clears custom time, which a plain metadata
+  update cannot do. See [GCS operation](../../doc/features/gcs-s3.md).
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
