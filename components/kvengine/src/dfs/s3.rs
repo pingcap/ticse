@@ -34,7 +34,7 @@ use rusoto_s3::{
 };
 use tikv_util::{
     box_join_err,
-    config::{ReadableDuration, ReadableSize},
+    config::ReadableSize,
     errors::BoxError,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
@@ -3119,6 +3119,7 @@ mod tests {
 
     use bytes::Buf;
     use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
+    use tikv_util::config::ReadableDuration;
 
     use super::*;
     use crate::{
