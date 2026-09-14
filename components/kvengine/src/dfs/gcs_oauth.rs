@@ -12,6 +12,7 @@
 use std::{sync::Arc, time::Duration};
 
 use gcp::ProvideGcpAccessToken;
+use http::StatusCode;
 use rusoto_core::{
     HttpClient,
     request::{DispatchSignedRequest, DispatchSignedRequestFuture, HttpDispatchError},
@@ -48,12 +49,27 @@ impl DispatchSignedRequest for GcsOAuthDispatcher {
         let token_provider = self.token_provider.clone();
         let inner = self.inner.clone();
         Box::pin(async move {
-            let token = token_provider
-                .access_token()
-                .await
-                .map_err(|e| HttpDispatchError::new(format!("get GCP access token: {e}")))?;
-            request.add_header(AUTHORIZATION, &format!("Bearer {}", token));
-            inner.dispatch(request, timeout).await
+            // Acquiring the token is part of the caller's deadline. Without
+            // this the timeout only starts once a token is in hand, so a stalled
+            // token service is not bounded by it at all.
+            let issued = match timeout {
+                Some(timeout) => tokio::time::timeout(timeout, token_provider.access_token())
+                    .await
+                    .map_err(|_| {
+                        HttpDispatchError::new("GCP access token timed out".to_string())
+                    })?,
+                None => token_provider.access_token().await,
+            }
+            .map_err(|e| HttpDispatchError::new(format!("get GCP access token: {e}")))?;
+            request.add_header(AUTHORIZATION, &format!("Bearer {}", issued.token));
+            let response = inner.dispatch(request, timeout).await?;
+            if response.status == StatusCode::UNAUTHORIZED {
+                // The server is the only authority on whether a token still
+                // works. Drop it so the next caller fetches a new one; the retry
+                // itself belongs to the layer above, which already has one.
+                token_provider.reject(issued.id).await;
+            }
+            Ok(response)
         })
     }
 }

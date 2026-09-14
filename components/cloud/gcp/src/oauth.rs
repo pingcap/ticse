@@ -15,6 +15,7 @@ use std::{
 use hyper::{Body, Client, client::HttpConnector};
 use hyper_tls::HttpsConnector;
 use tame_oauth::gcp::{TokenOrRequest, TokenProvider, TokenProviderWrapper};
+use tokio::sync::broadcast;
 
 use crate::gcs::{
     CLOUD_PLATFORM_SCOPE, RequestError, send_request, to_hyper_request, to_oauth_response,
@@ -35,26 +36,127 @@ const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// chain does not cover every deployment: running outside GCP with Workload
 /// Identity Federation needs an external-account STS exchange, which
 /// `tame-oauth` 0.10 does not fully implement.
+/// An access token together with the identity of the cached entry it came from.
+///
+/// The caller hands the id back when the server rejects the token, so that a
+/// rejection can only drop the entry it was actually issued from: a refresh may
+/// have replaced it in the meantime, and that newer token is still good.
+#[derive(Clone, Debug)]
+pub struct IssuedToken {
+    pub token: String,
+    pub id: u64,
+}
+
 #[async_trait::async_trait]
 pub trait ProvideGcpAccessToken: Send + Sync + std::fmt::Debug {
-    async fn access_token(&self) -> Result<String, String>;
+    async fn access_token(&self) -> Result<IssuedToken, String>;
+
+    /// Drops the cached token the server rejected, if it is still the cached
+    /// one. A 401 is the only authority on whether a token still works; a
+    /// stated expiry is not.
+    async fn reject(&self, id: u64);
 }
 
 #[derive(Clone)]
 struct CachedToken {
     token: String,
-    /// When to stop handing this token out - already includes `REFRESH_SKEW`.
+    /// Identifies this entry, so a 401 for an older token cannot drop a newer
+    /// one. Monotonic per provider; the value itself carries no meaning.
+    id: u64,
+    /// When this token should be renewed. It stays usable past this point: only
+    /// the server can say whether it still works, so a renewal that has not
+    /// happened yet does not stop it being handed out.
     refresh_after: SystemTime,
+}
+
+/// How long to wait before trying again after a failed refresh, so that a token
+/// service outage costs one request per interval rather than one per caller.
+const REFRESH_BACKOFF: Duration = Duration::from_secs(5);
+
+/// What a caller should do, decided without touching the network so the
+/// decision can be tested on its own.
+enum Next {
+    /// Start a refresh under this id and publish the result on this sender.
+    Start(u64, broadcast::Sender<Result<CachedToken, String>>),
+    /// A refresh is already running; wait on its result.
+    Join(broadcast::Receiver<Result<CachedToken, String>>),
+    /// A recent refresh failed and the backoff has not elapsed.
+    BackOff,
+}
+
+#[derive(Default)]
+struct TokenState {
+    cached: Option<CachedToken>,
+    /// Set while a refresh is in flight. Callers subscribe to it instead of
+    /// starting a second fetch; it is cleared by the refresh task on every
+    /// path, including failure.
+    refreshing: Option<broadcast::Sender<Result<CachedToken, String>>>,
+    /// When the next refresh may be attempted after a failure.
+    retry_after: Option<SystemTime>,
+    next_id: u64,
+}
+
+impl TokenState {
+    fn begin_refresh(&mut self, now: SystemTime) -> Next {
+        if let Some(tx) = &self.refreshing {
+            return Next::Join(tx.subscribe());
+        }
+        if self
+            .retry_after
+            .is_some_and(|retry_after| now < retry_after)
+        {
+            return Next::BackOff;
+        }
+        let (tx, _) = broadcast::channel(1);
+        self.refreshing = Some(tx.clone());
+        let id = self.next_id;
+        self.next_id += 1;
+        Next::Start(id, tx)
+    }
+
+    /// Applies a refresh outcome and returns the sender to publish it on, taken
+    /// out so the slot is free even when every receiver has gone away.
+    fn finish_refresh(
+        &mut self,
+        now: SystemTime,
+        result: &Result<CachedToken, String>,
+    ) -> Option<broadcast::Sender<Result<CachedToken, String>>> {
+        let tx = self.refreshing.take();
+        match result {
+            Ok(token) => {
+                self.cached = Some(token.clone());
+                self.retry_after = None;
+            }
+            // A failure is shared rather than repeated: without the backoff every
+            // caller pays for its own failing fetch during an outage.
+            Err(_) => self.retry_after = Some(now + REFRESH_BACKOFF),
+        }
+        tx
+    }
+
+    /// Drops the cached token only when it is still the one that was rejected.
+    /// A refresh may have replaced it while the rejected request was in flight.
+    fn reject(&mut self, id: u64) {
+        if self.cached.as_ref().is_some_and(|token| token.id == id) {
+            self.cached = None;
+        }
+    }
 }
 
 /// Serves tokens from the Google default credential chain, which on GKE with
 /// Workload Identity resolves to the node metadata server.
+///
+/// A cached token is served immediately and renewed in the background, so a
+/// slow or failing token service never sits on the request path. Only a caller
+/// with no token at all - at startup, or after a 401 dropped the cached one -
+/// waits, and those callers share one fetch rather than queueing behind each
+/// other.
 pub struct DefaultAccessTokenProvider {
     client: Client<HttpsConnector<HttpConnector>, Body>,
-    /// The mutex is what makes refreshes single-flight: a concurrent caller
-    /// waits for the in-progress fetch instead of starting another one. Token
-    /// fetches are rare and short, so serialising them costs nothing.
-    cached: tokio::sync::Mutex<Option<CachedToken>>,
+    /// Guards the state transitions only. Nothing is awaited while it is held:
+    /// holding it across a fetch is what would put the refresh back on the
+    /// request path.
+    state: std::sync::Mutex<TokenState>,
 }
 
 impl std::fmt::Debug for DefaultAccessTokenProvider {
@@ -67,7 +169,7 @@ impl DefaultAccessTokenProvider {
     pub fn new() -> Self {
         Self {
             client: Client::builder().build(HttpsConnector::new()),
-            cached: tokio::sync::Mutex::new(None),
+            state: std::sync::Mutex::new(TokenState::default()),
         }
     }
 
@@ -75,51 +177,79 @@ impl DefaultAccessTokenProvider {
         Arc::new(Self::new())
     }
 
-    async fn fetch(&self) -> Result<CachedToken, String> {
-        let provider = TokenProviderWrapper::get_default_provider()
-            .map_err(|e| format!("load GCP default credentials: {e}"))?
-            .ok_or_else(|| "GCP default credentials not found".to_string())?;
-        let token = match provider
-            .get_token(&[CLOUD_PLATFORM_SCOPE])
-            .map_err(|e| format!("get GCP access token: {e}"))?
-        {
-            TokenOrRequest::Token(token) => token,
-            TokenOrRequest::Request {
-                request,
-                scope_hash,
-                ..
-            } => {
-                let request = to_hyper_request(request)
-                    .map_err(|e| format!("build GCP token request: {}", std::io::Error::from(e)))?;
-                let (parts, body) =
-                    send_request(&self.client, request, TOKEN_REQUEST_TIMEOUT).await?;
-                let response = to_oauth_response(parts, body).map_err(|e: RequestError| {
-                    format!("build GCP token response: {}", std::io::Error::from(e))
-                })?;
-                provider
-                    .parse_token_response(scope_hash, response)
-                    .map_err(|e| format!("parse GCP token response: {e}"))?
-            }
+    /// Starts a refresh unless one is already running or a recent one failed.
+    ///
+    /// Returns a receiver for the result when this call is the one that started
+    /// it or when it joined a refresh already in flight, and `None` when the
+    /// backoff from a previous failure has not elapsed. Callers that still hold
+    /// a usable token ignore the receiver.
+    fn start_refresh(&self) -> Option<broadcast::Receiver<Result<CachedToken, String>>> {
+        let (id, tx) = match self.state.lock().unwrap().begin_refresh(SystemTime::now()) {
+            Next::Start(id, tx) => (id, tx),
+            Next::Join(rx) => return Some(rx),
+            Next::BackOff => return None,
         };
-        // A token with no expiry is treated as short lived rather than eternal:
-        // handing out a stale token fails requests, refreshing early only costs
-        // a metadata call.
-        let refresh_after = token
-            .expires_in_timestamp
-            .and_then(|at| at.checked_sub(REFRESH_SKEW))
-            .unwrap_or_else(|| SystemTime::now() + REFRESH_SKEW);
-        Ok(CachedToken {
-            token: token.access_token,
-            refresh_after,
-        })
+        let rx = tx.subscribe();
+        let client = self.client.clone();
+        let shared = self.state.clone();
+        tokio::spawn(async move {
+            let result = fetch(&client, id).await;
+            let tx = shared
+                .lock()
+                .unwrap()
+                .finish_refresh(SystemTime::now(), &result);
+            if let Some(tx) = tx {
+                let _ = tx.send(result);
+            }
+        });
+        Some(rx)
     }
+}
 
-    /// Drops the cached token so the next call fetches a fresh one. Used after
-    /// a 401, where the token we hold has been rejected whatever its stated
-    /// expiry says.
-    pub async fn invalidate(&self) {
-        *self.cached.lock().await = None;
-    }
+/// Fetches one token from the default credential chain.
+///
+/// Free-standing so the refresh task can own the client and the shared state
+/// without holding the provider itself alive.
+async fn fetch(
+    client: &Client<HttpsConnector<HttpConnector>, Body>,
+    id: u64,
+) -> Result<CachedToken, String> {
+    let provider = TokenProviderWrapper::get_default_provider()
+        .map_err(|e| format!("load GCP default credentials: {e}"))?
+        .ok_or_else(|| "GCP default credentials not found".to_string())?;
+    let token = match provider
+        .get_token(&[CLOUD_PLATFORM_SCOPE])
+        .map_err(|e| format!("get GCP access token: {e}"))?
+    {
+        TokenOrRequest::Token(token) => token,
+        TokenOrRequest::Request {
+            request,
+            scope_hash,
+            ..
+        } => {
+            let request = to_hyper_request(request)
+                .map_err(|e| format!("build GCP token request: {}", std::io::Error::from(e)))?;
+            let (parts, body) = send_request(client, request, TOKEN_REQUEST_TIMEOUT).await?;
+            let response = to_oauth_response(parts, body).map_err(|e: RequestError| {
+                format!("build GCP token response: {}", std::io::Error::from(e))
+            })?;
+            provider
+                .parse_token_response(scope_hash, response)
+                .map_err(|e| format!("parse GCP token response: {e}"))?
+        }
+    };
+    // A token with no expiry is treated as short lived rather than eternal:
+    // handing out a stale token fails requests, refreshing early only costs
+    // a metadata call.
+    let refresh_after = token
+        .expires_in_timestamp
+        .and_then(|at| at.checked_sub(REFRESH_SKEW))
+        .unwrap_or_else(|| SystemTime::now() + REFRESH_SKEW);
+    Ok(CachedToken {
+        token: token.access_token,
+        id,
+        refresh_after,
+    })
 }
 
 impl Default for DefaultAccessTokenProvider {
@@ -130,16 +260,116 @@ impl Default for DefaultAccessTokenProvider {
 
 #[async_trait::async_trait]
 impl ProvideGcpAccessToken for DefaultAccessTokenProvider {
-    async fn access_token(&self) -> Result<String, String> {
-        let mut cached = self.cached.lock().await;
-        if let Some(current) = cached.as_ref() {
-            if SystemTime::now() < current.refresh_after {
-                return Ok(current.token.clone());
+    async fn access_token(&self) -> Result<IssuedToken, String> {
+        let cached = {
+            let state = self.state.lock().unwrap();
+            state.cached.clone()
+        };
+        if let Some(current) = cached {
+            if SystemTime::now() >= current.refresh_after {
+                // Renew in the background; this request goes out on the token
+                // already in hand.
+                let _ = self.start_refresh();
             }
+            return Ok(IssuedToken {
+                token: current.token,
+                id: current.id,
+            });
         }
-        let fresh = self.fetch().await?;
-        let token = fresh.token.clone();
-        *cached = Some(fresh);
-        Ok(token)
+        // Nothing to serve, so this caller has to wait - but on the one refresh
+        // every waiter shares, not on one of its own.
+        let Some(mut rx) = self.start_refresh() else {
+            return Err("GCP token refresh is backing off after a failure".to_string());
+        };
+        match rx.recv().await {
+            Ok(Ok(token)) => Ok(IssuedToken {
+                token: token.token,
+                id: token.id,
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(err) => Err(format!("GCP token refresh produced no result: {err}")),
+        }
+    }
+
+    async fn reject(&self, id: u64) {
+        self.state.lock().unwrap().reject(id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(id: u64, refresh_after: SystemTime) -> CachedToken {
+        CachedToken {
+            token: format!("token-{id}"),
+            id,
+            refresh_after,
+        }
+    }
+
+    #[test]
+    fn test_one_refresh_is_started_for_concurrent_callers() {
+        let mut state = TokenState::default();
+        let now = SystemTime::now();
+        let Next::Start(id, _tx) = state.begin_refresh(now) else {
+            panic!("first caller should start the refresh");
+        };
+        for _ in 0..3 {
+            assert!(
+                matches!(state.begin_refresh(now), Next::Join(_)),
+                "a refresh is already running, so no other caller starts one"
+            );
+        }
+        assert_eq!(id, 0);
+    }
+
+    #[test]
+    fn test_failed_refresh_backs_off_then_allows_another() {
+        let mut state = TokenState::default();
+        let now = SystemTime::now();
+        let Next::Start(..) = state.begin_refresh(now) else {
+            panic!("should start");
+        };
+        state.finish_refresh(now, &Err("token service is down".to_string()));
+        assert!(state.cached.is_none());
+
+        assert!(
+            matches!(state.begin_refresh(now), Next::BackOff),
+            "within the backoff the failure is shared rather than repeated"
+        );
+        assert!(matches!(
+            state.begin_refresh(now + REFRESH_BACKOFF),
+            Next::Start(..)
+        ));
+    }
+
+    #[test]
+    fn test_failed_refresh_keeps_the_cached_token() {
+        let mut state = TokenState::default();
+        let now = SystemTime::now();
+        state.cached = Some(token(7, now));
+        let Next::Start(..) = state.begin_refresh(now) else {
+            panic!("should start");
+        };
+        state.finish_refresh(now, &Err("token service is down".to_string()));
+        // Only the server can retire a token, so a refresh that never happened
+        // does not take the one already in hand.
+        assert_eq!(state.cached.as_ref().map(|t| t.id), Some(7));
+    }
+
+    #[test]
+    fn test_rejection_drops_only_the_token_it_names() {
+        let mut state = TokenState::default();
+        let now = SystemTime::now();
+        state.cached = Some(token(2, now));
+
+        // A 401 for a token a refresh has already replaced must leave the
+        // replacement alone.
+        state.reject(1);
+        assert_eq!(state.cached.as_ref().map(|t| t.id), Some(2));
+
+        state.reject(2);
+        assert!(state.cached.is_none());
     }
 }
