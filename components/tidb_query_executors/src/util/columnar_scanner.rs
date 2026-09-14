@@ -1,7 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
-    borrow::Cow,
     convert::{TryFrom, TryInto},
     sync::Arc,
 };
@@ -531,11 +530,13 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
         let val = lock_iter.val();
         let lock = txn_types::parse_lock(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        txn_types::check_ts_conflict(
-            Cow::Owned(lock),
+        txn_types::check_lock_for_read(
+            lock,
             &key,
             read_ts.into(),
             &TsSet::default(),
+            &TsSet::default(),
+            false,
             IsolationLevel::Si,
         )
         .map_err(|e| match *e.0 {

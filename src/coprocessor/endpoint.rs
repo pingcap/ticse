@@ -82,7 +82,7 @@ use tikv_util::{
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use txn_types::Lock;
+use txn_types::{Lock, TsSet};
 
 use crate::{
     coprocessor::{
@@ -1127,12 +1127,13 @@ impl<E: Engine> Endpoint<E> {
                             snap,
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
+                            local_req_ctx.access_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
                             // Only cache-enabled DAG requests need CloudStore to
                             // track hidden newer MVCC data for can_be_cached.
                             local_is_cache_enabled,
-                        )
-                        .with_read_reschedule_options(read_reschedule_options);
+                            read_reschedule_options,
+                        );
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -2388,12 +2389,18 @@ impl<E: Engine> Endpoint<E> {
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
+                        // This legacy path is no longer used in production. Keep access
+                        // locks empty to preserve its previous behavior and avoid expanding
+                        // committed-lock support into this path as part of this change.
+                        TsSet::Empty,
                         !req_ctx.context.get_not_fill_cache(),
                         false,
+                        Default::default(),
                     );
                     cloud_store.check_locks_in_range(
                         &req_ctx.lower_bound,
                         &req_ctx.upper_bound,
+                        false,
                         false,
                     )?;
                     let mut resp = coppb::DelegateResponse::default();
@@ -2654,8 +2661,10 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
+                req_ctx.access_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
                 check_has_newer_ts_data,
+                Default::default(),
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -3309,6 +3318,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             snapshot,
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
+            self.req_ctx.access_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
             // If `check_has_newer_ts_data` is enabled, the internal scanner will check if there is
             // newer data in the region to tell the TiDB whether to cache the cop response or not.
@@ -3316,8 +3326,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // So here we force to set it to `false` to avoid caching the cop response when
             // any other region snapshot is accessed in a request.
             false,
-        )
-        .with_read_reschedule_options(self.read_reschedule_options))
+            self.read_reschedule_options,
+        ))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {

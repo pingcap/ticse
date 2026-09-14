@@ -13,12 +13,13 @@ use tikv_util::{
         bytes::{self, BytesEncoder},
         number::{self, MAX_VAR_I64_LEN, MAX_VAR_U64_LEN, NumberEncoder},
     },
+    error,
 };
 
 use crate::{
     Error, ErrorInner, Result,
     timestamp::{TimeStamp, TsSet},
-    types::{Key, Mutation, SHORT_VALUE_PREFIX, Value},
+    types::{Key, Mutation, SHORT_VALUE_PREFIX, Value, ValueEntry},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -649,18 +650,89 @@ pub fn parse_non_shared_lock(b: &[u8]) -> Result<Lock> {
     }
 }
 
-pub fn check_ts_conflict(
-    lock_or_shared_locks: Cow<'_, LockOrSharedLocks>,
+/// Describes how a read should handle a lock that does not block the request.
+#[derive(Debug)]
+pub enum ReadLockAction {
+    /// The lock does not block this read and its value should not be observed.
+    Bypass,
+    /// The lock is known to be committed and its value should be read through.
+    /// An empty value represents a committed Delete.
+    ReadThrough(ValueEntry),
+}
+
+/// Checks how a read should handle an ordinary or shared lock.
+///
+/// Existing conflict rules and `bypass_locks` take precedence over
+/// `access_locks`. Only an SI lock conflict can become `ReadThrough`.
+/// When `read_through_require_commit_ts` is true, a matching Put or Delete lock
+/// still returns its original conflict because the hint cannot provide
+/// commit_ts.
+pub fn check_lock_for_read(
+    lock_or_shared_locks: LockOrSharedLocks,
     key: &Key,
     ts: TimeStamp,
     bypass_locks: &TsSet,
+    access_locks: &TsSet,
+    read_through_require_commit_ts: bool,
     iso_level: IsolationLevel,
-) -> Result<()> {
-    match lock_or_shared_locks.as_ref() {
-        Either::Left(lock) => {
-            Lock::check_ts_conflict(Cow::Borrowed(lock), key, ts, bypass_locks, iso_level)
+) -> Result<ReadLockAction> {
+    let Either::Left(mut lock) = lock_or_shared_locks else {
+        return Ok(ReadLockAction::Bypass);
+    };
+
+    // `LockInfo` does not contain the lock value. Keep it outside the lock so
+    // constructing a conflict error does not clone a potentially large CSE
+    // prewrite value.
+    let lock_value = lock.short_value.take();
+    match Lock::check_ts_conflict(Cow::Borrowed(&lock), key, ts, bypass_locks, iso_level) {
+        Ok(()) => Ok(ReadLockAction::Bypass),
+        Err(conflict_error)
+            if iso_level == IsolationLevel::Si
+                && access_locks.contains(lock.ts)
+                && matches!(conflict_error.0.as_ref(), ErrorInner::KeyIsLocked(_)) =>
+        {
+            if read_through_require_commit_ts {
+                return Err(conflict_error);
+            }
+            // CSE stores the full prewrite value in the lock, including values
+            // larger than the classic TiKV short-value limit.
+            let entry = match lock.lock_type {
+                LockType::Put => {
+                    let Some(lock_value) = lock_value else {
+                        // A normal CSE Put lock always embeds its full value. Missing
+                        // it is an invariant violation, so preserve the original
+                        // conflict as if `access_locks` had not been supplied.
+                        error!(
+                            "cannot read through a committed Put lock without its value";
+                            "key" => log_wrappers::Value::key(key.as_encoded()),
+                            "read_ts" => ts,
+                            "lock_ts" => lock.ts,
+                            "lock_type" => ?lock.lock_type,
+                            "is_txn_file" => lock.is_txn_file,
+                        );
+                        return Err(conflict_error);
+                    };
+                    ValueEntry::from_value(lock_value)
+                }
+                LockType::Delete => ValueEntry::from_value(Vec::new()),
+                lock_type => {
+                    // Only Put and Delete locks normally conflict with an SI read.
+                    // Preserve the original conflict for this abnormal type so
+                    // `access_locks` does not change the client-visible behavior.
+                    error!(
+                        "cannot read through a committed lock with an unexpected type";
+                        "key" => log_wrappers::Value::key(key.as_encoded()),
+                        "read_ts" => ts,
+                        "lock_ts" => lock.ts,
+                        "lock_type" => ?lock_type,
+                        "is_txn_file" => lock.is_txn_file,
+                    );
+                    return Err(conflict_error);
+                }
+            };
+            Ok(ReadLockAction::ReadThrough(entry))
         }
-        Either::Right(_) => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1605,6 +1677,137 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap_err();
+    }
+
+    fn lock_for_read_test(lock_type: LockType, value: Option<Vec<u8>>) -> Lock {
+        Lock::new(
+            lock_type,
+            b"primary".to_vec(),
+            10.into(),
+            3,
+            value,
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+        )
+    }
+
+    fn assert_read_lock_conflict(result: Result<ReadLockAction>) {
+        let err = result.unwrap_err();
+        match err.0.as_ref() {
+            ErrorInner::KeyIsLocked(info) => {
+                assert_eq!(info.get_key(), b"key");
+                assert_eq!(info.get_lock_version(), 10);
+            }
+            other => panic!("expected KeyIsLocked, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_check_lock_for_read_reads_through_put_and_delete() {
+        let key = Key::from_raw(b"key");
+        let access_locks = TsSet::from_u64s(vec![10]);
+        let large_value = vec![b'v'; crate::SHORT_VALUE_MAX_LEN + 1];
+        let cases = [
+            (LockType::Put, Some(large_value.clone()), large_value),
+            (LockType::Delete, None, Vec::new()),
+        ];
+
+        for (lock_type, lock_value, expected_value) in cases {
+            let action = check_lock_for_read(
+                Either::Left(lock_for_read_test(lock_type, lock_value)),
+                &key,
+                20.into(),
+                &TsSet::Empty,
+                &access_locks,
+                false,
+                IsolationLevel::Si,
+            )
+            .unwrap();
+            match action {
+                ReadLockAction::ReadThrough(entry) => {
+                    assert_eq!(entry.value, expected_value);
+                    assert_eq!(entry.commit_ts, None);
+                }
+                ReadLockAction::Bypass => panic!("expected read-through for {:?}", lock_type),
+            }
+        }
+    }
+
+    #[test]
+    fn test_check_lock_for_read_keeps_conflict_without_usable_value_or_commit_ts() {
+        let key = Key::from_raw(b"key");
+        let access_locks = TsSet::from_u64s(vec![10]);
+        for lock_type in [LockType::Put, LockType::Delete] {
+            let value = (lock_type == LockType::Put).then(|| b"value".to_vec());
+            assert_read_lock_conflict(check_lock_for_read(
+                Either::Left(lock_for_read_test(lock_type, value)),
+                &key,
+                20.into(),
+                &TsSet::Empty,
+                &access_locks,
+                true,
+                IsolationLevel::Si,
+            ));
+        }
+
+        assert_read_lock_conflict(check_lock_for_read(
+            Either::Left(lock_for_read_test(LockType::Put, None)),
+            &key,
+            20.into(),
+            &TsSet::Empty,
+            &access_locks,
+            false,
+            IsolationLevel::Si,
+        ));
+        assert_read_lock_conflict(check_lock_for_read(
+            Either::Left(lock_for_read_test(LockType::Put, Some(b"value".to_vec()))),
+            &key,
+            20.into(),
+            &TsSet::Empty,
+            &TsSet::from_u64s(vec![11]),
+            false,
+            IsolationLevel::Si,
+        ));
+    }
+
+    #[test]
+    fn test_check_lock_for_read_does_not_read_through_rc_conflicts() {
+        let key = Key::from_raw(b"key");
+        let access_locks = TsSet::from_u64s(vec![10]);
+        let lock = lock_for_read_test(LockType::Put, Some(b"value".to_vec()));
+        let err = check_lock_for_read(
+            Either::Left(lock),
+            &key,
+            20.into(),
+            &TsSet::Empty,
+            &access_locks,
+            false,
+            IsolationLevel::RcCheckTs,
+        )
+        .unwrap_err();
+        assert!(matches!(err.0.as_ref(), ErrorInner::WriteConflict { .. }));
+    }
+
+    #[test]
+    fn test_check_lock_for_read_bypasses_shared_locks() {
+        let key = Key::from_raw(b"key");
+        let mut shared_locks = SharedLocks::new();
+        shared_locks
+            .insert_lock(lock_for_read_test(LockType::Lock, None))
+            .unwrap();
+        assert!(matches!(
+            check_lock_for_read(
+                Either::Right(shared_locks),
+                &key,
+                20.into(),
+                &TsSet::Empty,
+                &TsSet::from_u64s(vec![10]),
+                false,
+                IsolationLevel::Si,
+            ),
+            Ok(ReadLockAction::Bypass)
+        ));
     }
 
     #[test]

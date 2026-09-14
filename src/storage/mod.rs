@@ -726,6 +726,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 // The bypass_locks and access_locks set will be checked at most once.
                 // `TsSet::vec` is more efficient here.
                 let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+                let access_locks = TsSet::vec_from_u64s(ctx.take_committed_locks());
 
                 let snap_ctx = prepare_snap_ctx(
                     &ctx,
@@ -743,10 +744,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         Self::snapshot(engine, snap_ctx).await?
                     }
                 };
-                Ok::<_, Error>((snapshot, bypass_locks, command_duration))
+                Ok::<_, Error>((snapshot, bypass_locks, access_locks, command_duration))
             }
             .await;
-            let (snapshot, bypass_locks, command_duration) = match snapshot_result {
+            let (snapshot, bypass_locks, access_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
                     if defer_read_query {
@@ -786,8 +787,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         snapshot,
                         start_ts.into_inner(),
                         bypass_locks,
+                        access_locks,
                         !ctx.get_not_fill_cache(),
                         false,
+                        Default::default(),
                     );
                     let res = if snap_store.is_snapshot_sync() {
                         if let Some(sample) = quota_sample.as_mut() {
@@ -1115,7 +1118,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         _isolation_level,
                         fill_cache,
                         bypass_locks,
-                        _access_locks,
+                        access_locks,
                         region_id,
                         query_guard,
                         id,
@@ -1132,8 +1135,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     snapshot,
                                     start_ts.into_inner(),
                                     bypass_locks,
+                                    access_locks,
                                     fill_cache,
                                     false,
+                                    Default::default(),
                                 );
                                 let mut stat = Statistics::default();
                                 let v = if cloud_store.is_snapshot_sync() {
@@ -1283,6 +1288,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let command_duration = Instant::now();
 
                 let bypass_locks = TsSet::from_u64s(ctx.take_resolved_locks());
+                let access_locks = TsSet::from_u64s(ctx.take_committed_locks());
 
                 let snap_ctx = prepare_snap_ctx(
                     &ctx,
@@ -1305,10 +1311,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snapshot,
                             start_ts.into_inner(),
                             bypass_locks,
+                            access_locks,
                             !ctx.get_not_fill_cache(),
                             false,
-                        )
-                        .with_read_reschedule_options(read_reschedule_options);
+                            read_reschedule_options,
+                        );
                         let mut stats = Statistics::default();
                         let res = if let Some(sample) = quota_sample.as_mut() {
                             let (cpu_time, result) = sample
@@ -1539,6 +1546,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let command_duration = Instant::now();
 
                 let bypass_locks = TsSet::from_u64s(ctx.take_resolved_locks());
+                let access_locks = TsSet::from_u64s(ctx.take_committed_locks());
 
                 // Update max_ts and check the in-memory lock table before getting the snapshot
                 if !ctx.get_stale_read() {
@@ -1597,10 +1605,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         snapshot,
                         start_ts.into_inner(),
                         bypass_locks,
+                        access_locks,
                         !ctx.get_not_fill_cache(),
                         false,
-                    )
-                    .with_read_reschedule_options(read_reschedule_options);
+                        read_reschedule_options,
+                    );
                     let mut scanner = if snap_store.is_snapshot_sync() {
                         snap_store.scanner(
                             reverse_scan,

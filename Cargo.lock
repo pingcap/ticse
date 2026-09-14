@@ -12022,6 +12022,7 @@ dependencies = [
  "panic_hook",
  "rand 0.8.5",
  "slog",
+ "slog-global",
  "thiserror 1.0.69",
  "tikv_alloc",
  "tikv_util",

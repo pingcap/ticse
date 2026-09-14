@@ -320,8 +320,10 @@ impl BackupRange {
             snapshot,
             backup_ts.into_inner(),
             Default::default(),
+            Default::default(),
             false,
             false,
+            Default::default(),
         );
         let start_key = self.start_key.clone();
         let end_key = self.end_key.clone();

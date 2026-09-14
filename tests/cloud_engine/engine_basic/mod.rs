@@ -27,7 +27,12 @@ use test_cloud_server::{
     must_wait, try_wait,
     util::Mutation,
 };
-use tikv::storage::{Scanner, config::ExtraCfScanMode, mvcc::CloudReader, txn::CloudStoreScanner};
+use tikv::storage::{
+    Scanner,
+    config::{DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES, ExtraCfScanMode},
+    mvcc::CloudReader,
+    txn::CloudStoreScanner,
+};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 use txn_types::{Key, TsSet};
 
@@ -655,12 +660,14 @@ fn test_cloud_store_reverse_scan() {
             rev,
             true,
             TsSet::Empty,
+            TsSet::Empty,
             u64::MAX,
             lower_bound,
             upper_bound,
             false,
             false,
             false,
+            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
         )
         .unwrap();
         let mut indices = vec![2, 3, 4];
@@ -699,12 +706,14 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             false,
             true,
             TsSet::Empty,
+            TsSet::Empty,
             u64::MAX,
             None,
             Some(Key::from_raw(&i_to_key(2))),
             false,
             false,
             false,
+            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
         )
         .unwrap();
         let mut keys = Vec::new();
@@ -730,12 +739,14 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
             false,
             true,
             TsSet::Empty,
+            TsSet::Empty,
             u64::MAX,
             None,
             None,
             false,
             false,
             false,
+            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
         )
         .unwrap();
 
@@ -973,12 +984,14 @@ fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner
         desc,
         true,
         TsSet::Empty,
+        TsSet::Empty,
         read_ts,
         None,
         None,
         false,
         false,
         false,
+        DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
     )
     .unwrap()
 }
