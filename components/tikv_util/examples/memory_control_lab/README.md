@@ -246,6 +246,53 @@ limited growth, but the small test supplies the recovery check. This comparison
 exercises ordinary admission and object lifetime, not multi-keyspace fairness,
 commit reserves or an automatic RSS pressure governor.
 
+## CSE #5235: byte admission with correct request lifetimes
+
+This scenario isolates the source-buffer risk remaining **after**
+[the streaming fix #5584](https://github.com/tidbcloud/cloud-storage-engine/pull/5584)
+and **before** [byte admission #5648](https://github.com/tidbcloud/cloud-storage-engine/pull/5648).
+That historical `/dfs` path retained each complete file/range until its response
+finished and held the request slot correctly, but limited requests to 64 without
+bounding their aggregate bytes. The issue is already fixed in current code.
+This model does not recreate the original Hyper full-response copy, HTTP/S3,
+IMPORT workload, or the production fixes themselves.
+
+Both paths own one real, page-touched buffer per request and drop it on response
+completion. There is no cache, shared clone, slice, or detached work. Baseline
+allocates plain `Vec` with no prototype state. Controlled allocation uses the
+same public prototype `TrackedBuffer::new` as the other scenarios, keeping it
+uniquely owned; its only additional admission condition is the byte budget.
+Request ownership is already correct in both paths.
+
+The default plan offers 64 requests 30 ms apart, alternating 1 MiB and 32 MiB,
+each held for five seconds. The request limit stays 64. One further 32 MiB
+request arrives at eight seconds to check admission after release. Run the
+baseline first, then the same plan with the 384 MiB prototype budget:
+
+```bash
+target/debug/examples/memory_control_lab --scenario case-5235-plan --case-plan /tmp/case-5235-plan.json
+sudo python3 components/tikv_util/examples/memory_control_lab/run_case_5402.py --scenario case-5235 --binary "$PWD/target/debug/examples/memory_control_lab" --plan /tmp/case-5235-plan.json --output-dir /tmp/case-5235-baseline
+sudo python3 components/tikv_util/examples/memory_control_lab/run_case_5402.py --scenario case-5235 --binary "$PWD/target/debug/examples/memory_control_lab" --plan /tmp/case-5235-plan.json --output-dir /tmp/case-5235-controlled --control-mib 384
+```
+
+The existing runner keeps the same 512 MiB cgroup, disabled swap, external OOM
+evidence and cleanup. An additional baseline run with every request changed to
+1 MiB, while preserving IDs, arrivals, durations and count limit, distinguishes
+request-count pressure from payload-size pressure. Save this as a separate plan.
+
+`analyze_case_5235.py --baseline /tmp/case-5235-baseline --controlled
+/tmp/case-5235-controlled --small-baseline /tmp/case-5235-small-baseline
+--output-dir /tmp/case-5235-analysis` produces a readable report and JSON evidence.
+It reconstructs active bytes independently from request events, checks matching
+plans/binaries and kernel OOM evidence, and verifies byte rejection, subsequent
+smaller-request admission, release and recovery. Rejected requests must have no
+`allocation_completed` event; source inspection confirms reservation precedes
+allocation. Baseline accounting fields must be null. Clean runs must finish all
+offered requests through completion or rejection and end with zero live payload.
+Snapshot peaks exclude interrupted allocations and are distinct from cgroup
+memory peaks. This validates byte admission for admitted source buffers, not
+arbitrary process allocations or the real HTTP transport.
+
 ## Boundaries
 
 Activation fails immediately; there is no activation wait queue, waiter-priority

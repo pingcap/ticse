@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 # Modifications Copyright 2026 PingCAP, Inc.
-"""Run one CSE-5402 replay in an isolated, memory-limited systemd service.
+"""Run one memory-control case replay in a memory-limited systemd service.
 
 The monitor remains outside the tested cgroup. A small anchor service keeps a
 dedicated parent slice alive, preserving hierarchical OOM counters after the
@@ -9,7 +9,7 @@ tested service exits. Parent measurements include the anchor; the 512 MiB
 default limit applies only to the tested child service.
 
 This runner classifies process termination, not whether the replay faithfully
-reproduced CSE-5402. Inspect child.jsonl separately for that conclusion.
+reproduced the selected case. Inspect child.jsonl separately for that conclusion.
 --control-mib enables the prototype budget while retaining the original plan.
 """
 
@@ -123,23 +123,37 @@ def classify(properties, parent_before, parent_after, anchor_before, anchor_afte
     return "failure"
 
 
-def validate_plan(raw):
+def validate_plan(raw, scenario="case-5402"):
+    cases = {"case-5402": "CSE-5402", "case-5235": "CSE-5235-source-buffer"}
+    if scenario not in cases:
+        raise RunFailure(f"unsupported scenario: {scenario}")
     plan = json.loads(raw)
     if (not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or
             plan.get("schema_version") != 1):
         raise RunFailure("plan must use schema_version 1")
-    if plan.get("case") != "CSE-5402" or plan.get("mode") != "baseline":
-        raise RunFailure("this runner accepts only a CSE-5402 baseline plan")
+    if plan.get("case") != cases[scenario] or plan.get("mode") != "baseline":
+        raise RunFailure(f"this runner accepts only a {cases[scenario]} baseline plan")
     requests = plan.get("requests")
     if not isinstance(requests, list) or not requests:
         raise RunFailure("plan.requests must be a nonempty list")
     metadata = plan.get("metadata")
     bound = metadata.get("max_live_allocations") if isinstance(metadata, dict) else None
-    if (type(bound) is not int or not 2 * len(requests) <= bound <= MAX_OBSERVED_ALLOCATIONS):
+    allocations_per_request = 2 if scenario == "case-5402" else 1
+    if (type(bound) is not int or
+            not allocations_per_request * len(requests) <= bound <= MAX_OBSERVED_ALLOCATIONS):
+        allocation_count = "two allocations" if allocations_per_request == 2 else "one allocation"
         raise RunFailure(
-            "metadata.max_live_allocations must cover two allocations per request "
+            f"metadata.max_live_allocations must cover {allocation_count} per request "
             "and must not exceed 4096"
         )
+    if scenario == "case-5235":
+        for request in requests:
+            if not isinstance(request, dict):
+                raise RunFailure("each request must be an object")
+            for field, minimum in (("id", 0), ("at_ms", 0), ("hold_ms", 1), ("bytes", 1)):
+                value = request.get(field)
+                if type(value) is not int or value < minimum:
+                    raise RunFailure(f"request.{field} must be an integer >= {minimum}")
     return plan
 
 
@@ -172,7 +186,7 @@ class Runner:
         self.slice = self.prefix + ".slice"
         self.anchor = self.prefix + "anchor.service"
         self.child = self.prefix + "target.service"
-        self.description = "CSE-5402 isolated replay " + self.prefix
+        self.description = "Memory-control isolated replay " + self.prefix
         self.owned_services = []
         self.owns_slice = False
         self.scope_verified = False
@@ -292,6 +306,7 @@ class Runner:
     def run(self):
         self.output.mkdir(parents=True, exist_ok=False)
         summary = {"outcome": "failure", "model_reproduction": "not_evaluated_by_runner",
+                   "scenario": self.options.scenario,
                    "slice": self.slice, "child_unit": self.child, "anchor_unit": self.anchor,
                    "effective_mode": "controlled" if self.options.control_mib is not None else "baseline",
                    "control_budget_bytes": (self.options.control_mib * 1024 * 1024
@@ -312,7 +327,7 @@ class Runner:
                 if shutil.which(executable) is None:
                     raise RunFailure(f"required executable is missing: {executable}")
             raw = self.options.plan.read_bytes()
-            plan = validate_plan(raw)
+            plan = validate_plan(raw, self.options.scenario)
             copied_plan = self.output / "plan.json"
             copied_plan.write_bytes(raw)
             binary = self.options.binary.resolve(strict=True)
@@ -325,11 +340,13 @@ class Runner:
             limit = summary["child_memory_limit_bytes"]
             if available < 2 * limit:
                 raise RunFailure("host MemAvailable is below twice the child limit; not starting replay")
-            target_argv = [str(binary), "--scenario", "case-5402", "--case-plan", str(copied_plan),
+            target_argv = [str(binary), "--scenario", self.options.scenario,
+                           "--case-plan", str(copied_plan),
                            "--output", str(self.output / "child.jsonl")]
             if self.options.control_mib is not None:
                 target_argv += ["--case-control-mib", str(self.options.control_mib)]
             manifest = {"target_argv": target_argv, "runner_argv": sys.argv,
+                        "scenario": self.options.scenario,
                         "effective_mode": summary["effective_mode"],
                         "control_budget_bytes": summary["control_budget_bytes"],
                         "binary_sha256": sha256_file(binary), "binary_path": str(binary),
@@ -492,6 +509,7 @@ def main():
     parser.add_argument("--binary", required=True, type=absolute_path)
     parser.add_argument("--plan", required=True, type=absolute_path)
     parser.add_argument("--output-dir", required=True, type=absolute_path)
+    parser.add_argument("--scenario", choices=("case-5402", "case-5235"), default="case-5402")
     parser.add_argument("--timeout-seconds", type=int, default=30)
     parser.add_argument("--memory-mib", type=int, default=512)
     parser.add_argument("--control-mib", type=int,

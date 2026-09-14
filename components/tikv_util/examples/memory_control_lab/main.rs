@@ -5,6 +5,7 @@
 //! paths.
 
 mod budget;
+mod case_5235;
 mod case_5402;
 mod objects;
 
@@ -82,6 +83,7 @@ impl Options {
                      [--ordinary-mib 8] [--guarantee-mib 1] [--tenant-limit-mib 6]\n\
                      [--output report.jsonl]\n\
                      [--scenario case-5402-plan|case-5402 --case-plan plan.json]\n\
+                     [--scenario case-5235-plan|case-5235 --case-plan plan.json]\n\
                      [--case-control-mib 384]\n\n\
                      Size and workload options apply to mixed; other scenarios use fixed budgets.\n\
                      Output is JSON Lines. See the adjacent README for scope and interpretation."
@@ -117,17 +119,20 @@ impl Options {
                     | "mixed"
                     | "case-5402-plan"
                     | "case-5402"
+                    | "case-5235-plan"
+                    | "case-5235"
             ),
             "unknown scenario",
         )?;
         require(
-            !options.scenario.starts_with("case-5402") || options.case_plan.is_some(),
-            "case-5402 scenarios require --case-plan",
+            !options.scenario.starts_with("case-") || options.case_plan.is_some(),
+            "case scenarios require --case-plan",
         )?;
         if let Some(mib) = options.case_control_mib {
             require(
-                options.scenario == "case-5402" && (1..=512).contains(&mib),
-                "case-control-mib requires case-5402 and must be 1..=512",
+                matches!(options.scenario.as_str(), "case-5402" | "case-5235")
+                    && (1..=512).contains(&mib),
+                "case-control-mib requires case-5402 or case-5235 and must be 1..=512",
             )?;
         }
         require(
@@ -887,6 +892,13 @@ fn run(options: &Options, report: &mut Report) -> LabResult {
             report,
         );
     }
+    if options.scenario == "case-5235" {
+        return case_5235::run(
+            options.case_plan.as_deref().unwrap(),
+            options.case_control_mib.map(|mib| mib * MIB),
+            report,
+        );
+    }
     for (name, scenario) in [
         ("lifecycle", lifecycle as fn(&mut Report) -> LabResult),
         ("guarantees", guarantees),
@@ -911,6 +923,9 @@ fn main() -> LabResult {
     };
     if options.scenario == "case-5402-plan" {
         return case_5402::write_default_plan(options.case_plan.as_deref().unwrap());
+    }
+    if options.scenario == "case-5235-plan" {
+        return case_5235::write_default_plan(options.case_plan.as_deref().unwrap());
     }
     let mut report = Report::new(options.output.as_deref())?;
     match run(&options, &mut report) {
