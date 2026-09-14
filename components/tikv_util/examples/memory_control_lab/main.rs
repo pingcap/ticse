@@ -5,6 +5,7 @@
 //! paths.
 
 mod budget;
+mod case_5402;
 mod objects;
 
 #[cfg(test)]
@@ -47,6 +48,7 @@ struct Options {
     guarantee_mib: usize,
     tenant_limit_mib: usize,
     output: Option<String>,
+    case_plan: Option<String>,
 }
 
 impl Default for Options {
@@ -61,6 +63,7 @@ impl Default for Options {
             guarantee_mib: 1,
             tenant_limit_mib: 6,
             output: None,
+            case_plan: None,
         }
     }
 }
@@ -75,7 +78,8 @@ impl Options {
                     "memory_control_lab [--scenario all|lifecycle|guarantees|pressure|reserves|mixed]\n\
                      [--workers 4] [--iterations 1000] [--seed 42] [--delay-ms 1]\n\
                      [--ordinary-mib 8] [--guarantee-mib 1] [--tenant-limit-mib 6]\n\
-                     [--output report.jsonl]\n\n\
+                     [--output report.jsonl]\n\
+                     [--scenario case-5402-plan|case-5402 --case-plan plan.json]\n\n\
                      Size and workload options apply to mixed; other scenarios use fixed budgets.\n\
                      Output is JSON Lines. See the adjacent README for scope and interpretation."
                 );
@@ -94,15 +98,27 @@ impl Options {
                 "--guarantee-mib" => options.guarantee_mib = value.parse()?,
                 "--tenant-limit-mib" => options.tenant_limit_mib = value.parse()?,
                 "--output" => options.output = Some(value),
+                "--case-plan" => options.case_plan = Some(value),
                 _ => return Err(io::Error::other(format!("unknown option {arg}")).into()),
             }
         }
         require(
             matches!(
                 options.scenario.as_str(),
-                "all" | "lifecycle" | "guarantees" | "pressure" | "reserves" | "mixed"
+                "all"
+                    | "lifecycle"
+                    | "guarantees"
+                    | "pressure"
+                    | "reserves"
+                    | "mixed"
+                    | "case-5402-plan"
+                    | "case-5402"
             ),
             "unknown scenario",
+        )?;
+        require(
+            !options.scenario.starts_with("case-5402") || options.case_plan.is_some(),
+            "case-5402 scenarios require --case-plan",
         )?;
         require(
             (1..=32).contains(&options.workers),
@@ -854,6 +870,9 @@ fn run(options: &Options, report: &mut Report) -> LabResult {
         "event": "start", "base_pr": 6261, "scenario": options.scenario,
         "scope": "Independent prototype: managed buffers and simulated stages; no production RPC, SST, IA or Raft gate is changed.",
     }))?;
+    if options.scenario == "case-5402" {
+        return case_5402::run(options.case_plan.as_deref().unwrap(), report);
+    }
     for (name, scenario) in [
         ("lifecycle", lifecycle as fn(&mut Report) -> LabResult),
         ("guarantees", guarantees),
@@ -876,6 +895,9 @@ fn main() -> LabResult {
     let Some(options) = Options::parse()? else {
         return Ok(());
     };
+    if options.scenario == "case-5402-plan" {
+        return case_5402::write_default_plan(options.case_plan.as_deref().unwrap());
+    }
     let mut report = Report::new(options.output.as_deref())?;
     match run(&options, &mut report) {
         Ok(()) => Ok(()),

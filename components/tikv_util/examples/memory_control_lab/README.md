@@ -143,6 +143,66 @@ waits indefinitely for ordinary capacity while retaining a large working set.
 Report failures cancel the workload, join its threads and release owned buffers
 before returning an error.
 
+## CSE #5402: isolated OOM baseline
+
+This optional scenario abstracts the cache/reader ownership gap documented in
+[CSE #5402](https://github.com/tidbcloud/cloud-storage-engine/issues/5402).
+Meta cache weight covers cached objects only. The old segment permit belongs to
+the cache entry: eviction refunds it while readers can retain the shared Bytes.
+Both kinds of backing are actually allocated and written. Cache hits share
+backing without copying it. A finite reader count bounds concurrency but can
+still permit more live bytes than the process memory limit.
+
+The plan is synthetic and scaled, not a replay of the original TPCC/full-scan
+SQL, file distribution or production cache policy. It uses FIFO cache churn,
+12 MiB meta / 4 MiB segment payloads, 96 / 32 MiB caches, a 64 MiB old segment
+permit budget, and at most 64 active readers. Eight warm requests complete first;
+then a fixed plan offers 20 requests/s with eight-second reader lifetimes and
+25% cache-hit opportunities. File loads run sequentially in an event loop;
+reader lifetimes overlap. Arrival times are independent of request completion,
+and the log records actual arrival lateness.
+
+The existing controller is used **only as an ownership observer** here. Its
+O/L cover every possible allocation in the complete plan, G is zero, and no
+pressure restriction is injected. It must never reject. The separate old
+segment ledger preserves the cache-entry ownership bug deliberately. This
+baseline is excluded from `--scenario all` and does not enable new protection.
+
+Build the executable, generate a reusable plan, then run one isolated attempt:
+
+```bash
+cargo build -p tikv_util --example memory_control_lab --features tikv_alloc/jemalloc
+target/debug/examples/memory_control_lab --scenario case-5402-plan --case-plan /tmp/case-5402-plan.json
+sudo python3 components/tikv_util/examples/memory_control_lab/run_case_5402.py --binary "$PWD/target/debug/examples/memory_control_lab" --plan /tmp/case-5402-plan.json --output-dir /tmp/case-5402-run-1
+```
+
+The runner requires Linux cgroup v2 and systemd. Before starting the workload it
+verifies the child has `memory.max=512 MiB`, swap disabled, and a 30-second
+runtime limit. It never changes limits of existing services or slices. An
+external monitor and a separate small anchor preserve OOM evidence after the
+child exits; the anchor is outside the child's 512 MiB budget. Each run uses a
+new output directory, copies and hashes the plan, and records the executable
+hash. Temporary services are cleaned up after evidence is saved.
+
+Read `summary.json`, `child.jsonl` and `samples.jsonl` together:
+
+| Evidence | Meaning |
+| --- | --- |
+| `confirmed_oom` | Private parent cgroup `oom_kill` increased, target termination matches OOM/SIGKILL, and the separate anchor survived without OOM. |
+| `no_oom` | The child exited cleanly without a matching OOM event; this does **not** reproduce the case. |
+| `failure` | Setup, timeout, model assertion, other process failure or cleanup failed; inspect the error before another run. |
+| `case_snapshot` | Cache/permit bytes stay within old limits, while unique real `live_bytes` and `pinned_outside_cache_bytes` show reader retention. Snapshots assert the owner graph, live records and shadow ledger agree. |
+| `case_event` | Request arrivals/admissions/completions, file allocations, cache hits and evictions, with request/file/allocation identities. |
+
+A valid reproduction needs both confirmed OOM and the case mechanism: successful
+warm work, cache/permit/count limits respected, and increasing backing held
+outside the cache. A timeout, all requests rejected, or ledger-only growth is
+not a successful reproduction. OOM can interrupt an allocation before its next
+snapshot, so the last logged payload size can be below the measured cgroup
+peak. Parent cgroup memory includes the anchor; it must not be called child RSS.
+The controlled comparison is intentionally a subsequent step after establishing
+this baseline; no result here establishes OOM prevention.
+
 ## Boundaries
 
 Activation fails immediately; there is no activation wait queue, waiter-priority
