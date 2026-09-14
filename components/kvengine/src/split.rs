@@ -255,7 +255,7 @@ impl Engine {
         }
         for shard in new_shards.drain(..) {
             let id = shard.id;
-            if id != old_shard.id {
+            let current_shard = if id != old_shard.id {
                 let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
                 let shards = self.shards.pin();
                 // If the shard already exists, it must be created by ingest, and it maybe
@@ -267,12 +267,14 @@ impl Engine {
                     };
                 drop(shards);
                 self.update_keyspace_shard_registry_locked(&current_shard, previous_keyspace_id);
+                current_shard
             } else {
                 // The original Region ID may move to another keyspace at a boundary split, so
                 // use the registry-aware replacement path for this child as well.
                 self.insert_shard(shard.clone());
-            }
-            self.refresh_shard_states(&shard);
+                shard.clone()
+            };
+            self.refresh_shard_states(&current_shard);
             let all_files = shard.get_all_files();
             let all_col_files = shard.get_all_col_files();
             let all_vec_files = shard.get_all_vec_idx_files();

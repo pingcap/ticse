@@ -209,7 +209,9 @@ Why:
   operation updates the canonical shard map, keyspace membership, and
   encryption registry while holding this lock. `Shard::new` only builds local
   `EncryptionState`; registration happens when the shard is accepted into the
-  canonical map. KV reads and writes do not take the lock.
+  canonical map. KV reads and ordinary writes do not take the lock; publishing
+  `ENCRYPTION_META_KEY` and updating the encryption registry follows the same
+  lifecycle lock and canonical-shard rules.
 - Runs background workers: flush, compaction, free-mem.
 
 ### 5.2 Shard Structure

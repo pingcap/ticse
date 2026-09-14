@@ -1820,8 +1820,6 @@ impl EncryptionKeyManager {
             .iter()
             .map(|entry| *entry.key())
             .collect();
-        let mut failed_keyspaces = 0;
-
         for keyspace_id in active_keyspace_ids {
             let Some(entry) = keyspace_to_encryption_entry
                 .get(&keyspace_id)
@@ -1839,7 +1837,6 @@ impl EncryptionKeyManager {
                     }
                 }
                 CheckCmekHealthResult::Failed { newly_failed, err } => {
-                    failed_keyspaces += 1;
                     log::warn!(
                         "CMEK encryption metadata health check failed for keyspace {}: {:?} (newly_failed={})",
                         keyspace_id,
@@ -1850,7 +1847,7 @@ impl EncryptionKeyManager {
             }
         }
 
-        ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.set(failed_keyspaces as i64);
+        Self::refresh_cmek_health_metrics(active_keyspace_counts, keyspace_to_encryption_entry);
     }
 }
 

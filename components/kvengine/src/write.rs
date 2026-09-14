@@ -322,9 +322,11 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
+                        shard.set_encryption_state(EncryptionState::Disabled);
                         let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
                         self.encryption_key_manager
                             .deregister_current_key_for_shard(shard.id);
+                        shard.del_property(k.as_str());
                         continue;
                     } else {
                         let key_state = encryption_state_from_meta_bytes(
