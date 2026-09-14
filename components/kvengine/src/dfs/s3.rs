@@ -217,7 +217,7 @@ const GCS_GENERATION_HEADER: &str = "x-goog-generation";
 /// GCS-only knobs on a copy. Both are ignored on every other provider, so a
 /// caller that does not care about GCS passes `GcsCopyOpts::default()`.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct GcsCopyOpts<'a> {
+pub struct GcsCopyOpts<'a> {
     /// Value for `x-goog-custom-time`.
     ///
     /// Setting it is what makes a delete marker visible to the bucket lifecycle
@@ -1475,7 +1475,7 @@ impl S3FsCore {
         // Both conditions are needed: metageneration can repeat after a rewrite.
         // A retain between HEAD and DELETE must invalidate this request.
         for (header, condition) in [
-            ("x-goog-generation", "x-goog-if-generation-match"),
+            (GCS_GENERATION_HEADER, "x-goog-if-generation-match"),
             ("x-goog-metageneration", "x-goog-if-metageneration-match"),
         ] {
             let version = headers
