@@ -142,14 +142,17 @@ impl CmdObserver for CdcObserver {
 
         let size = cmd_batches.iter().map(|b| b.size()).sum();
         self.memory_quota.alloc_force(size);
-        if let Err(e) = self.sched.schedule_force(Task::MultiBatch {
+        match self.sched.schedule_force(Task::MultiBatch {
             multi: cmd_batches,
             old_value_cb: Box::new(get_old_value),
             txn_file_loader,
         }) {
-            warn!("cdc schedule task failed"; "error" => ?e);
-        } else {
-            fail_point!("after_cdc_multibatch_enqueue");
+            Ok(()) => {
+                fail_point!("after_cdc_multibatch_enqueue");
+            }
+            Err(e) => {
+                warn!("cdc schedule task failed"; "error" => ?e);
+            }
         }
     }
 
