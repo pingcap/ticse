@@ -118,6 +118,37 @@ pub(super) trait SstBlockIterator: BlockIterator + Sized {
     fn attach(block: DataBlockHandle) -> table::Result<Self>;
 }
 
+#[inline]
+fn has_next_index(index: i32, num_entries: usize) -> bool {
+    index
+        .checked_add(1)
+        .is_some_and(|next| next >= 0 && (next as usize) < num_entries)
+}
+
+#[inline]
+fn advance_index(index: i32) -> i32 {
+    index.saturating_add(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advance_index, has_next_index};
+
+    #[test]
+    fn test_cursor_index_boundaries() {
+        assert!(has_next_index(-1, 100));
+        assert!(has_next_index(98, 100));
+        assert!(!has_next_index(99, 100));
+        assert!(!has_next_index(100, 100));
+
+        let max_entries = i32::MAX as usize;
+        assert!(has_next_index(i32::MAX - 2, max_entries));
+        assert!(!has_next_index(i32::MAX - 1, max_entries));
+        assert!(!has_next_index(i32::MAX, max_entries));
+        assert_eq!(advance_index(i32::MAX), i32::MAX);
+    }
+}
+
 /// Iterator over one Block V1 payload.
 #[derive(Default)]
 pub(super) struct BlockV1Iterator {
@@ -436,7 +467,7 @@ impl BlockIterator for BlockV1Iterator {
     }
 
     fn next(&mut self) {
-        self.set_idx(self.idx + 1);
+        self.set_idx(advance_index(self.idx));
     }
 
     fn prev(&mut self) {
@@ -444,7 +475,7 @@ impl BlockIterator for BlockV1Iterator {
     }
 
     fn has_next(&self) -> bool {
-        !self.is_empty() && self.idx + 1 < self.num_entries() as i32
+        !self.is_empty() && has_next_index(self.idx, self.num_entries())
     }
 
     fn has_prev(&self) -> bool {
@@ -665,7 +696,7 @@ impl BlockIterator for SplitColumnsBlockIterator {
     }
 
     fn next(&mut self) {
-        let index = self.idx + 1;
+        let index = advance_index(self.idx);
         let Some(current) = self.current else {
             if matches!(self.err.as_ref(), Some(table::Error::Eof)) {
                 self.set_idx(index);
@@ -697,7 +728,7 @@ impl BlockIterator for SplitColumnsBlockIterator {
     }
 
     fn has_next(&self) -> bool {
-        self.idx + 1 < self.num_entries() as i32
+        has_next_index(self.idx, self.num_entries())
     }
 
     fn has_prev(&self) -> bool {
