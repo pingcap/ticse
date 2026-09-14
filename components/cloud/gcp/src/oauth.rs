@@ -156,7 +156,7 @@ pub struct DefaultAccessTokenProvider {
     /// Guards the state transitions only. Nothing is awaited while it is held:
     /// holding it across a fetch is what would put the refresh back on the
     /// request path.
-    state: std::sync::Mutex<TokenState>,
+    state: Arc<std::sync::Mutex<TokenState>>,
 }
 
 impl std::fmt::Debug for DefaultAccessTokenProvider {
@@ -169,7 +169,7 @@ impl DefaultAccessTokenProvider {
     pub fn new() -> Self {
         Self {
             client: Client::builder().build(HttpsConnector::new()),
-            state: std::sync::Mutex::new(TokenState::default()),
+            state: Arc::new(std::sync::Mutex::new(TokenState::default())),
         }
     }
 
