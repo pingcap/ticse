@@ -181,7 +181,7 @@ fn test_raw_fallback_preserves_original_row_v2_bytes() {
     let first = view.row_entry(0).unwrap();
     assert_eq!(first.kind, RecordKind::RowV2Columns);
     let mut materialization = RowV2MaterializationBuffer::default();
-    view.materialize_row_for_entry(first, first.value_len, &mut materialization)
+    view.materialize_row_for_entry(first, &mut materialization)
         .unwrap();
     assert_eq!(materialization.value(), row_with_value_bytes);
 

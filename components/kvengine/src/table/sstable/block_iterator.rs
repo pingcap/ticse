@@ -767,6 +767,25 @@ impl BlockIterator for SplitColumnsBlockIterator {
 
     fn encode_value_into(&mut self, dst: &mut Vec<u8>) {
         let entry = *self.current();
+        if entry.kind == RecordKind::RowV2Columns {
+            let user_meta = self
+                .view
+                .user_meta_for_entry(entry)
+                .unwrap_or_else(|error| {
+                    panic!("failed to read SplitColumnsBlock metadata: {:?}", error)
+                });
+            self.view
+                .encode_value_for_point_get(
+                    entry,
+                    user_meta,
+                    dst,
+                    self.row_v2_materialization.get_mut(),
+                )
+                .unwrap_or_else(|error| {
+                    panic!("failed to encode SplitColumnsBlock RowV2: {:?}", error)
+                });
+            return;
+        }
         let user_meta = self.user_meta();
         // Resolve direct arenas before sizing the caller's buffer. A corrupt
         // logical length must fail bounds validation instead of requesting an
@@ -790,18 +809,7 @@ impl BlockIterator for SplitColumnsBlockIterator {
             Value::prepare_encoded_value(dst, entry.meta, entry.version, user_meta, value_len);
         if let Some(stored_value) = stored_value {
             value.copy_from_slice(stored_value);
-            return;
         }
-        self.view
-            .encode_row_for_point_get(
-                entry,
-                entry.value_len,
-                value,
-                self.row_v2_materialization.get_mut(),
-            )
-            .unwrap_or_else(|error| {
-                panic!("failed to encode SplitColumnsBlock RowV2: {:?}", error)
-            });
     }
 
     fn value(&self) -> Value {
@@ -830,7 +838,6 @@ impl BlockIterator for SplitColumnsBlockIterator {
                     self.view
                         .materialize_row_for_entry(
                             *entry,
-                            entry.value_len,
                             &mut self.row_v2_materialization.borrow_mut(),
                         )
                         .unwrap_or_else(|error| {

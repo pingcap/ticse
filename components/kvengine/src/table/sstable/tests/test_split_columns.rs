@@ -961,6 +961,41 @@ fn split_sstable_point_get_fails_stop_on_corrupt_row_value() {
 }
 
 #[test]
+fn split_sstable_point_get_uses_reconstructed_row_length() {
+    let key = encode_row_key(204, 2);
+    let row = encode_row(vec![Column::new(
+        1,
+        ScalarValue::Bytes(Some(b"reconstructed-row".to_vec())),
+    )]);
+    let rows = vec![(key.clone(), encoded_value(0, b"meta", 9, &row))];
+    let mut bytes = build_split_sst_bytes(108, 64 * 1024, ChecksumType::None, &rows);
+
+    let body_start = 4;
+    let row_area = LittleEndian::read_u32(&bytes[body_start + HEADER_ROW_AREA_OFFSET..]) as usize;
+    let key_width = usize::from(bytes[body_start + HEADER_KEY_END_WIDTH_OFFSET]);
+    let version_width = usize::from(bytes[body_start + HEADER_VERSION_WIDTH_OFFSET]);
+    assert_eq!(
+        bytes[body_start + HEADER_VALUE_LEN_WIDTH_OFFSET],
+        1,
+        "fixture must use a one-byte logical value length"
+    );
+    let value_len_offset = body_start + row_area + key_width + version_width;
+    assert!(row.len() < u8::MAX as usize);
+    bytes[value_len_offset] = (row.len() + 1) as u8;
+
+    let table = open_in_memory_sst(108, bytes);
+    let mut owner = Vec::new();
+    let value = table.get(
+        InnerKey::from_inner_buf(&key),
+        u64::MAX,
+        farmhash::fingerprint64(&key),
+        &mut owner,
+        1,
+    );
+    assert_eq!(value.get_value(), row);
+}
+
+#[test]
 fn split_sstable_point_get_rejects_oversized_row_v2_before_allocation() {
     let key = encode_row_key(204, 2);
     let row = encode_row(vec![Column::new(

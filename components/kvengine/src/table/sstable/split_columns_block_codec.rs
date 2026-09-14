@@ -18,6 +18,7 @@ use tidb_query_datatype::codec::row::v2::CODEC_VERSION as ROW_V2_VERSION;
 
 use crate::table::{
     BIT_BLOB_REF, BIT_DELETE, BIT_HAS_OLD_VERSION, Error, InnerKey, Result, VALUE_VERSION_LEN,
+    Value,
 };
 
 pub(super) const SPLIT_COLUMNS_BLOCK_MAGIC: &[u8; 4] = b"SPLT";
@@ -499,7 +500,7 @@ impl RowV2LayoutBuilder {
         Ok(())
     }
 
-    fn finish(self, expected_len: usize) -> Result<RowV2Layout> {
+    fn finish(self) -> Result<RowV2Layout> {
         if self.non_null_count > u16::MAX as usize || self.null_count > u16::MAX as usize {
             return Err(invalid("materialized RowV2 column count exceeds u16"));
         }
@@ -522,10 +523,8 @@ impl RowV2LayoutBuilder {
             .and_then(|len| len.checked_add(offset_bytes))
             .and_then(|len| len.checked_add(self.value_bytes))
             .ok_or(Error::InvalidFileSize)?;
-        if encoded_len != expected_len {
-            return Err(invalid(
-                "materialized RowV2 length differs from row metadata",
-            ));
+        if encoded_len > MAX_COLUMNIZED_INPUT_BYTES {
+            return Err(invalid("materialized RowV2 exceeds the per-row limit"));
         }
         Ok(RowV2Layout {
             non_null_count: self.non_null_count,
@@ -2116,12 +2115,11 @@ impl SplitColumnsBlockView {
     pub(super) fn materialize_row_for_entry(
         &self,
         entry: RowEntry,
-        expected_len: usize,
         buffer: &mut RowV2MaterializationBuffer,
     ) -> Result<()> {
         buffer.value_len = 0;
         let result = (|| {
-            let (layout, table) = self.collect_row_v2_for_entry(entry, expected_len, buffer)?;
+            let (layout, table) = self.collect_row_v2_for_entry(entry, buffer)?;
             if buffer.value.len() < layout.encoded_len {
                 buffer.value.resize(layout.encoded_len, 0);
             }
@@ -2141,69 +2139,28 @@ impl SplitColumnsBlockView {
         result
     }
 
-    pub(super) fn encode_row_for_point_get(
+    pub(super) fn encode_value_for_point_get(
         &self,
         entry: RowEntry,
-        expected_len: usize,
-        output: &mut [u8],
+        user_meta: &[u8],
+        output: &mut Vec<u8>,
         buffer: &mut RowV2MaterializationBuffer,
     ) -> Result<()> {
         buffer.invalidate_column_cache();
-        buffer.cells.clear();
         let result = (|| {
-            if entry.kind != RecordKind::RowV2Columns {
-                return Err(invalid("column access requires a columnized RowV2 row"));
-            }
-            let table = self.table_for_row(entry.row)?;
-            let local_row = entry.row - table.first_row;
-            // Every selected cell consumes at least one column-ID byte in the
-            // encoded row. A table run can contain a much larger sparse union
-            // of columns, so reserving its full column count would turn a
-            // small point get into a multi-megabyte temporary allocation.
-            buffer.cells.reserve(
-                table
-                    .column_count
-                    .min(expected_len.saturating_sub(ROW_V2_HEADER_LEN)),
+            let (layout, table) = self.collect_row_v2_for_entry(entry, buffer)?;
+            let payload = Value::prepare_encoded_value(
+                output,
+                entry.meta,
+                entry.version,
+                user_meta,
+                layout.encoded_len,
             );
-            let mut directory_cursor = table.directory_start;
-            let mut area_cursor = table.area_start;
-            let mut previous_id = 0u32;
-            let mut layout = RowV2LayoutBuilder::default();
-            for _ in 0..table.column_count {
-                let column = self.column_directory_entry(
-                    table,
-                    &mut directory_cursor,
-                    previous_id,
-                    &mut area_cursor,
-                )?;
-                self.validate_column_state_extents(table, column)?;
-                previous_id = column.id;
-                let (state, rank) = self.state_and_rank(table, column, local_row)?;
-                if state == RowV2CellState::Absent {
-                    continue;
-                }
-                let value = if state == RowV2CellState::Value {
-                    self.column_value(column, rank, self.variable_end_before(column, rank)?)?
-                        .0
-                } else {
-                    MaterializedValue::None
-                };
-                let cell = MaterializedCell {
-                    id: column.id,
-                    state,
-                    value,
-                };
-                layout.add(cell)?;
-                buffer.cells.push(cell);
-            }
-            if directory_cursor != table.directory_end || area_cursor != table.area_end {
-                return Err(invalid("column entries do not consume their table ranges"));
-            }
-            let layout = layout.finish(expected_len)?;
-            Self::encode_collected_row(&layout, output, &buffer.cells, self.body())
+            Self::encode_collected_row(&layout, payload, &buffer.cells, self.body())?;
+            buffer.commit_column_cache(table, entry.row)
         })();
         if result.is_err() {
-            buffer.cells.clear();
+            buffer.invalidate_column_cache();
         }
         result
     }
@@ -2211,7 +2168,6 @@ impl SplitColumnsBlockView {
     fn collect_row_v2_for_entry(
         &self,
         entry: RowEntry,
-        expected_len: usize,
         buffer: &mut RowV2MaterializationBuffer,
     ) -> Result<(RowV2Layout, TableEntry)> {
         if entry.kind != RecordKind::RowV2Columns {
@@ -2235,6 +2191,12 @@ impl SplitColumnsBlockView {
         buffer
             .pending_column_cursors
             .reserve(buffer.cached_columns.len());
+        buffer.cells.reserve(
+            buffer
+                .cached_columns
+                .len()
+                .min(entry.value_len.saturating_sub(ROW_V2_HEADER_LEN)),
+        );
         let mut layout = RowV2LayoutBuilder::default();
         for (index, &column) in buffer.cached_columns.iter().enumerate() {
             let (state, rank, mut next_cursor) = if use_forward_cursors {
@@ -2278,7 +2240,7 @@ impl SplitColumnsBlockView {
             layout.add(cell)?;
             buffer.cells.push(cell);
         }
-        Ok((layout.finish(expected_len)?, table))
+        Ok((layout.finish()?, table))
     }
 
     fn encode_collected_row(
