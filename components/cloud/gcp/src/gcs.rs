@@ -11,7 +11,7 @@ use cloud::{
 use futures_util::{
     future::TryFutureExt,
     io::{self as async_io, AsyncRead, Cursor},
-    stream::TryStreamExt,
+    stream::{StreamExt, TryStreamExt},
 };
 use http::{HeaderValue, Version};
 use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
