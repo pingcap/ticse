@@ -110,6 +110,13 @@ fn scan_priority_from_request(request: &ChangeDataRequest) -> ScanPriority {
     }
 }
 
+async fn get_min_tso_from_pd(pd_client: &dyn PdClient) -> pd_client::Result<TimeStamp> {
+    fail::fail_point!("cdc_get_min_tso_error", |_| Err(
+        pd_client::Error::TsoServerNotFound
+    ));
+    pd_client.get_min_tso().await
+}
+
 pub enum Deregister {
     Conn(ConnId),
     Request {
@@ -1600,7 +1607,7 @@ impl<T: 'static + CdcHandle, S: StoreRegionMeta> Endpoint<T, S> {
         let fut = async move {
             let _ = timeout.compat().await;
             // Ignore get tso errors since we will retry every `min_ts_interval`.
-            let min_ts_pd_result = pd_client.get_min_tso().await;
+            let min_ts_pd_result = get_min_tso_from_pd(pd_client.as_ref()).await;
             #[cfg(all(debug_assertions, feature = "debug-trace-cdc"))]
             let trace_pd_result = if min_ts_pd_result.is_ok() {
                 MinTsPdResult::Success
