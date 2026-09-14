@@ -1736,6 +1736,37 @@ impl PdClient for RpcClient {
         Ok(KeyspaceEncryptionConfig::default())
     }
 
+    fn select_keyspace_encryption_meta_file(
+        &self,
+        keyspace_id: u32,
+        generation: u64,
+        restore_version: u64,
+        candidate_file_id: u64,
+    ) -> Result<u64> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["select_keyspace_encryption_meta_file"])
+            .start_coarse_timer();
+        let mut req = keyspacepb::SelectKeyspaceEncryptionMetaFileRequest::default();
+        req.set_header(self.header());
+        req.set_keyspace_id(keyspace_id);
+        req.set_generation(generation);
+        req.set_restore_version(restore_version);
+        req.set_candidate_file_id(candidate_file_id);
+        let resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+            let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+            keyspace_client.select_keyspace_encryption_meta_file_opt(&req, option)
+        })?;
+        check_resp_header(resp.get_header())?;
+        let selected = resp.get_selected_file_id();
+        if selected == 0 {
+            return Err(Error::Other(
+                format!("PD selected an invalid zero encryption metadata file for keyspace {keyspace_id}")
+                    .into(),
+            ));
+        }
+        Ok(selected)
+    }
+
     fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["load_keyspace"])

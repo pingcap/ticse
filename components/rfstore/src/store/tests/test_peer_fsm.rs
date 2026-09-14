@@ -3083,6 +3083,38 @@ fn test_on_restore_shard(
 }
 
 #[test]
+fn test_on_keyspace_reset_rejects_stale_generation() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.state = Leader;
+    let mut region = fsm.peer.region().clone();
+    region.set_start_key(encode_bytes(b"k00000"));
+    region.set_end_key(encode_bytes(b"k99999"));
+    fsm.peer.mut_store().set_region(region.clone());
+    let mut cs = kvengine::new_change_set(region.get_id(), region.get_region_epoch().get_version());
+    let reset = cs.mut_restore_shard();
+    reset.set_outer_start(raw_start_key(&region));
+    reset.set_outer_end(raw_end_key(&region));
+    reset.set_keyspace_reset(true);
+    reset.set_expected_keyspace_generation(1);
+    reset.set_keyspace_generation(2);
+    reset.set_advance_keyspace_generation(true);
+    reset.set_expected_restore_version(0);
+    reset.mut_schema_meta().set_restore_version(1);
+
+    let old_propose_count = raft_ctx.raft_metrics.propose.all.get();
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    handler.on_restore_shard(
+        cs,
+        Some(region.get_region_epoch().get_conf_ver()),
+        callback_expect_err_msg("stale keyspace reset"),
+    );
+    assert_eq!(raft_ctx.raft_metrics.propose.all.get(), old_propose_count);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_preprocess_restore_shard_respects_scene() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));

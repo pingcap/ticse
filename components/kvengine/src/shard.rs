@@ -235,6 +235,8 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
+/// The durable incarnation of the keyspace ID that owns this shard.
+pub const KEYSPACE_GENERATION_KEY: &str = "_keyspace_generation";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
@@ -267,7 +269,8 @@ pub fn is_property_must_persist(key: &str) -> bool {
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] =
+    &[DEL_PREFIXES_KEY, TXN_FILE_REF, KEYSPACE_GENERATION_KEY];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -1221,6 +1224,35 @@ impl Shard {
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
+    }
+
+    /// Returns the installed keyspace generation, treating pre-feature shards
+    /// as generation zero.
+    pub fn keyspace_generation(&self) -> Result<u64> {
+        let Some(value) = self.get_property(KEYSPACE_GENERATION_KEY) else {
+            return Ok(0);
+        };
+        if value.len() != 8 {
+            return Err(Error::Other(box_err!(
+                "{} has invalid keyspace generation property length {}",
+                self.tag(),
+                value.len()
+            )));
+        }
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&value);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Returns the durable restore version currently installed in the shard.
+    pub fn restore_version(&self) -> u64 {
+        self.get_data().restore_version
+    }
+
+    /// Returns whether an unencrypted shard needs no key, or an encrypted
+    /// shard can currently resolve its key through KMS.
+    pub fn encryption_key_ready(&self) -> bool {
+        self.try_get_encryption_key().is_ok()
     }
 
     pub fn set_property(&self, key: &str, val: &[u8]) {

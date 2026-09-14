@@ -48,6 +48,84 @@ const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
+fn keyspace_reset_change_set(
+    shard_ver: u64,
+    sequence: u64,
+    expected_generation: u64,
+    generation: u64,
+    expected_restore_version: u64,
+) -> kvenginepb::ChangeSet {
+    let mut cs = new_change_set(1, shard_ver);
+    cs.set_sequence(sequence);
+    let snap = cs.mut_restore_shard();
+    let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+    snap.set_outer_start(start);
+    snap.set_outer_end(end);
+    snap.set_inner_key_off(api_version::api_v2::KEYSPACE_PREFIX_LEN as u32);
+    snap.set_keyspace_reset(true);
+    snap.set_expected_keyspace_generation(expected_generation);
+    snap.set_keyspace_generation(generation);
+    snap.set_expected_restore_version(expected_restore_version);
+    snap.set_advance_keyspace_generation(generation != expected_generation);
+    snap.mut_properties().set_shard_id(1);
+    snap.mut_properties()
+        .mut_keys()
+        .push(KEYSPACE_GENERATION_KEY.to_owned());
+    snap.mut_properties()
+        .mut_values()
+        .push(generation.to_le_bytes().to_vec());
+    snap.mut_schema_meta().set_keyspace_id(KEYSPACE_ID);
+    snap.mut_schema_meta()
+        .set_restore_version(expected_restore_version + 1);
+    cs
+}
+
+#[maybe_async::test]
+async fn test_keyspace_reset_rejects_stale_generation_replay() {
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let reclaim = keyspace_reset_change_set(1, 2, 0, 1, 0);
+    let prepared = engine
+        .prepare_change_set(reclaim.clone(), PrepareOpts::default())
+        .unwrap();
+    engine.meta_committed(&reclaim, false);
+    engine.apply_change_set(&prepared).unwrap();
+
+    let create = keyspace_reset_change_set(2, 3, 1, 1, 1);
+    let prepared = engine
+        .prepare_change_set(create.clone(), PrepareOpts::default())
+        .unwrap();
+    engine.meta_committed(&create, false);
+    engine.apply_change_set(&prepared).unwrap();
+
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(shard.keyspace_generation().unwrap(), 1);
+    assert_eq!(shard.restore_version(), 2);
+
+    let key = engine.key_builder.i_to_outer_key(42);
+    let mut batch = WriteBatch::new(1);
+    batch.put(WRITE_CF, &key, b"new-generation-data", 0, &[], 4);
+    write_data(batch, &apply_tx);
+
+    // Even if old reclaim and create commands are rebased onto the current
+    // Region version and assigned new Raft sequences, their lineage
+    // preconditions cannot clear writes from the new incarnation.
+    for replay in [
+        keyspace_reset_change_set(3, 5, 0, 1, 0),
+        keyspace_reset_change_set(3, 6, 1, 1, 1),
+    ] {
+        let prepared_replay = engine
+            .prepare_change_set(replay, PrepareOpts::default())
+            .unwrap();
+        assert!(engine.apply_change_set(&prepared_replay).is_err());
+    }
+    let shard = engine.get_shard(1).unwrap();
+    assert_eq!(shard.keyspace_generation().unwrap(), 1);
+    assert_eq!(shard.restore_version(), 2);
+    let snap = shard.new_snap_access();
+    let value = snap.get(WRITE_CF, &key, u64::MAX).await;
+    assert_eq!(value.get_value(), b"new-generation-data");
+}
+
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
 // TODO: generate sstables with `IaFile`.

@@ -1860,9 +1860,13 @@ impl ShardMeta {
         // property.
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
-        if !belongs_to_same_keyspace {
+        if !belongs_to_same_keyspace
+            || self.get_property(KEYSPACE_GENERATION_KEY)
+                != source.get_property(KEYSPACE_GENERATION_KEY)
+        {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
+            self.del_property(KEYSPACE_GENERATION_KEY);
         }
 
         let (clear_source, clear_target) =

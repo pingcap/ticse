@@ -1180,11 +1180,40 @@ impl EngineCore {
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
         debug_assert!(cs.has_restore_shard());
         debug_assert!(cs.get_restore_version() > 0);
-        // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
         assert_eq!(old_shard.outer_start, snap.outer_start);
         assert_eq!(old_shard.outer_end, snap.outer_end);
+
+        if snap.get_keyspace_reset() {
+            let current_generation = old_shard.keyspace_generation()?;
+            let expected_generation = snap.get_expected_keyspace_generation();
+            let installed_generation = snap.get_keyspace_generation();
+            let valid_generation = if snap.get_advance_keyspace_generation() {
+                installed_generation == expected_generation.saturating_add(1)
+            } else {
+                installed_generation == expected_generation
+            };
+            if current_generation != expected_generation
+                || !valid_generation
+                || old_shard.restore_version() != snap.get_expected_restore_version()
+                || cs.get_restore_version() != snap.get_expected_restore_version().saturating_add(1)
+            {
+                return Err(Error::Other(
+                    format!(
+                        "{} reject stale keyspace reset: current generation/restore {}/{}, expected {}/{}, installed {}/{}",
+                        old_shard.tag(),
+                        current_generation,
+                        old_shard.restore_version(),
+                        expected_generation,
+                        snap.get_expected_restore_version(),
+                        installed_generation,
+                        cs.get_restore_version(),
+                    )
+                    .into(),
+                ));
+            }
+        }
 
         self.send_flush_msg(FlushMsg::Clear(old_shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(old_shard.id, old_shard.ver)));

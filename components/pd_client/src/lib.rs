@@ -797,6 +797,18 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Selects exactly one immutable CMEK metadata file for a pending reused
+    /// keyspace create. Repeated calls return the original winner.
+    fn select_keyspace_encryption_meta_file(
+        &self,
+        _keyspace_id: u32,
+        _generation: u64,
+        _restore_version: u64,
+        _candidate_file_id: u64,
+    ) -> Result<u64> {
+        unimplemented!();
+    }
+
     /// Load exactly one keyspace by name from PD.
     ///
     /// The returned keyspace meta must have the requested name. Mismatched

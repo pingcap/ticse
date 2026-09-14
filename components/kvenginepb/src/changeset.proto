@@ -137,6 +137,14 @@ message Snapshot {
   repeated FtsPackedFileInfo fts_l0_files = 45;
   repeated FtsPackedFileInfo fts_l1_files = 46;
   repeated FtsDedFileInfo fts_l2_files = 47;
+
+  // Keyspace reset fencing. These fields are set only for heartbeat-driven
+  // empty restores used by keyspace reclamation and reused creation.
+  bool keyspace_reset = 50;
+  uint64 expected_keyspace_generation = 51;
+  uint64 keyspace_generation = 52;
+  uint64 expected_restore_version = 53;
+  bool advance_keyspace_generation = 54;
 }
 
 message L0Create {

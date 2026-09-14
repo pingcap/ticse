@@ -45,6 +45,9 @@ pub struct CheckMergeResult {
     // source and target shards belong to same keyspace but with different encryption properties
     // (`ENCRYPTION_META_KEY` bytes and/or encryption key).
     pub inconsistent_encryption_key: bool,
+    /// Source and target shards belong to the same keyspace ID but carry
+    /// different reuse generations.
+    pub inconsistent_keyspace_generation: bool,
     // source and target shards belong to same keyspace but with different storage class spec.
     pub inconsistent_storage_class_spec: bool,
 }
@@ -366,6 +369,9 @@ impl Engine {
         } else {
             false
         };
+        let inconsistent_keyspace_generation = belongs_to_same_keyspace
+            && source_shard.get_property(KEYSPACE_GENERATION_KEY)
+                != target_shard.get_property(KEYSPACE_GENERATION_KEY);
 
         let inconsistent_sc_spec = if belongs_to_same_keyspace {
             if !source_sc_spec.is_specified() && !target_sc_spec.is_specified() {
@@ -398,6 +404,7 @@ impl Engine {
             source_require_empty,
             target_require_empty,
             inconsistent_encryption_key,
+            inconsistent_keyspace_generation,
             inconsistent_storage_class_spec: inconsistent_sc_spec,
         })
     }
@@ -466,9 +473,15 @@ impl Engine {
 
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
-        if !belongs_to_same_keyspace {
+        let source_generation =
+            get_shard_property(KEYSPACE_GENERATION_KEY, source_snap.get_properties());
+        if !belongs_to_same_keyspace
+            || old_shard.get_property(KEYSPACE_GENERATION_KEY).as_deref()
+                != source_generation.as_deref()
+        {
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
+            old_shard.del_property(KEYSPACE_GENERATION_KEY);
             // Cross-keyspace commit-merge keeps the merge *target* shard id but removes its
             // encryption properties, so deregister the current encryption key for the merge
             // target shard to avoid leaving a stale `shard_id -> key` mapping in memory.

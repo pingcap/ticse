@@ -4053,6 +4053,11 @@ pub struct Snapshot {
     pub fts_l0_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
     pub fts_l1_files: ::protobuf::RepeatedField<FtsPackedFileInfo>,
     pub fts_l2_files: ::protobuf::RepeatedField<FtsDedFileInfo>,
+    pub keyspace_reset: bool,
+    pub expected_keyspace_generation: u64,
+    pub keyspace_generation: u64,
+    pub expected_restore_version: u64,
+    pub advance_keyspace_generation: bool,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -4601,6 +4606,81 @@ impl Snapshot {
     pub fn take_fts_l2_files(&mut self) -> ::protobuf::RepeatedField<FtsDedFileInfo> {
         ::std::mem::replace(&mut self.fts_l2_files, ::protobuf::RepeatedField::new())
     }
+
+    // bool keyspace_reset = 50;
+
+
+    pub fn get_keyspace_reset(&self) -> bool {
+        self.keyspace_reset
+    }
+    pub fn clear_keyspace_reset(&mut self) {
+        self.keyspace_reset = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_keyspace_reset(&mut self, v: bool) {
+        self.keyspace_reset = v;
+    }
+
+    // uint64 expected_keyspace_generation = 51;
+
+
+    pub fn get_expected_keyspace_generation(&self) -> u64 {
+        self.expected_keyspace_generation
+    }
+    pub fn clear_expected_keyspace_generation(&mut self) {
+        self.expected_keyspace_generation = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_expected_keyspace_generation(&mut self, v: u64) {
+        self.expected_keyspace_generation = v;
+    }
+
+    // uint64 keyspace_generation = 52;
+
+
+    pub fn get_keyspace_generation(&self) -> u64 {
+        self.keyspace_generation
+    }
+    pub fn clear_keyspace_generation(&mut self) {
+        self.keyspace_generation = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_keyspace_generation(&mut self, v: u64) {
+        self.keyspace_generation = v;
+    }
+
+    // uint64 expected_restore_version = 53;
+
+
+    pub fn get_expected_restore_version(&self) -> u64 {
+        self.expected_restore_version
+    }
+    pub fn clear_expected_restore_version(&mut self) {
+        self.expected_restore_version = 0;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_expected_restore_version(&mut self, v: u64) {
+        self.expected_restore_version = v;
+    }
+
+    // bool advance_keyspace_generation = 54;
+
+
+    pub fn get_advance_keyspace_generation(&self) -> bool {
+        self.advance_keyspace_generation
+    }
+    pub fn clear_advance_keyspace_generation(&mut self) {
+        self.advance_keyspace_generation = false;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_advance_keyspace_generation(&mut self, v: bool) {
+        self.advance_keyspace_generation = v;
+    }
 }
 
 impl ::protobuf::Message for Snapshot {
@@ -4765,6 +4845,41 @@ impl ::protobuf::Message for Snapshot {
                 47 => {
                     ::protobuf::rt::read_repeated_message_into(wire_type, is, &mut self.fts_l2_files)?;
                 },
+                50 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.keyspace_reset = tmp;
+                },
+                51 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.expected_keyspace_generation = tmp;
+                },
+                52 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.keyspace_generation = tmp;
+                },
+                53 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_uint64()?;
+                    self.expected_restore_version = tmp;
+                },
+                54 => {
+                    if wire_type != ::protobuf::wire_format::WireTypeVarint {
+                        return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
+                    }
+                    let tmp = is.read_bool()?;
+                    self.advance_keyspace_generation = tmp;
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -4858,6 +4973,21 @@ impl ::protobuf::Message for Snapshot {
             let len = value.compute_size();
             my_size += 2 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         };
+        if self.keyspace_reset != false {
+            my_size += 3;
+        }
+        if self.expected_keyspace_generation != 0 {
+            my_size += ::protobuf::rt::value_size(51, self.expected_keyspace_generation, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.keyspace_generation != 0 {
+            my_size += ::protobuf::rt::value_size(52, self.keyspace_generation, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.expected_restore_version != 0 {
+            my_size += ::protobuf::rt::value_size(53, self.expected_restore_version, ::protobuf::wire_format::WireTypeVarint);
+        }
+        if self.advance_keyspace_generation != false {
+            my_size += 3;
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -4957,6 +5087,21 @@ impl ::protobuf::Message for Snapshot {
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
         };
+        if self.keyspace_reset != false {
+            os.write_bool(50, self.keyspace_reset)?;
+        }
+        if self.expected_keyspace_generation != 0 {
+            os.write_uint64(51, self.expected_keyspace_generation)?;
+        }
+        if self.keyspace_generation != 0 {
+            os.write_uint64(52, self.keyspace_generation)?;
+        }
+        if self.expected_restore_version != 0 {
+            os.write_uint64(53, self.expected_restore_version)?;
+        }
+        if self.advance_keyspace_generation != false {
+            os.write_bool(54, self.advance_keyspace_generation)?;
+        }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -5114,6 +5259,31 @@ impl ::protobuf::Message for Snapshot {
                     |m: &Snapshot| { &m.fts_l2_files },
                     |m: &mut Snapshot| { &mut m.fts_l2_files },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "keyspace_reset",
+                    |m: &Snapshot| { &m.keyspace_reset },
+                    |m: &mut Snapshot| { &mut m.keyspace_reset },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "expected_keyspace_generation",
+                    |m: &Snapshot| { &m.expected_keyspace_generation },
+                    |m: &mut Snapshot| { &mut m.expected_keyspace_generation },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "keyspace_generation",
+                    |m: &Snapshot| { &m.keyspace_generation },
+                    |m: &mut Snapshot| { &mut m.keyspace_generation },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
+                    "expected_restore_version",
+                    |m: &Snapshot| { &m.expected_restore_version },
+                    |m: &mut Snapshot| { &mut m.expected_restore_version },
+                ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBool>(
+                    "advance_keyspace_generation",
+                    |m: &Snapshot| { &m.advance_keyspace_generation },
+                    |m: &mut Snapshot| { &mut m.advance_keyspace_generation },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<Snapshot>(
                     "Snapshot",
                     fields,
@@ -5159,6 +5329,11 @@ impl ::protobuf::Clear for Snapshot {
         self.fts_l0_files.clear();
         self.fts_l1_files.clear();
         self.fts_l2_files.clear();
+        self.keyspace_reset = false;
+        self.expected_keyspace_generation = 0;
+        self.keyspace_generation = 0;
+        self.expected_restore_version = 0;
+        self.advance_keyspace_generation = false;
         self.unknown_fields.clear();
     }
 }
@@ -5191,6 +5366,11 @@ impl ::protobuf::PbPrint for Snapshot {
         ::protobuf::PbPrint::fmt(&self.fts_l0_files, "fts_l0_files", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l1_files, "fts_l1_files", buf);
         ::protobuf::PbPrint::fmt(&self.fts_l2_files, "fts_l2_files", buf);
+        ::protobuf::PbPrint::fmt(&self.keyspace_reset, "keyspace_reset", buf);
+        ::protobuf::PbPrint::fmt(&self.expected_keyspace_generation, "expected_keyspace_generation", buf);
+        ::protobuf::PbPrint::fmt(&self.keyspace_generation, "keyspace_generation", buf);
+        ::protobuf::PbPrint::fmt(&self.expected_restore_version, "expected_restore_version", buf);
+        ::protobuf::PbPrint::fmt(&self.advance_keyspace_generation, "advance_keyspace_generation", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -5224,6 +5404,11 @@ impl ::std::fmt::Debug for Snapshot {
         ::protobuf::PbPrint::fmt(&self.fts_l0_files, "fts_l0_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l1_files, "fts_l1_files", &mut s);
         ::protobuf::PbPrint::fmt(&self.fts_l2_files, "fts_l2_files", &mut s);
+        ::protobuf::PbPrint::fmt(&self.keyspace_reset, "keyspace_reset", &mut s);
+        ::protobuf::PbPrint::fmt(&self.expected_keyspace_generation, "expected_keyspace_generation", &mut s);
+        ::protobuf::PbPrint::fmt(&self.keyspace_generation, "keyspace_generation", &mut s);
+        ::protobuf::PbPrint::fmt(&self.expected_restore_version, "expected_restore_version", &mut s);
+        ::protobuf::PbPrint::fmt(&self.advance_keyspace_generation, "advance_keyspace_generation", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -14746,7 +14931,7 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     enginepb.L0CreateB\0\x12*\n\nproperties\x18\x02\x20\x01(\x0b2\x14.engine\
     pb.PropertiesB\0\x12\x11\n\x07version\x18\x03\x20\x01(\x04B\0\x12\x10\n\
     \x06max_ts\x18\x05\x20\x01(\x04B\0\x12'\n\tl0Creates\x18\x06\x20\x03(\
-    \x0b2\x12.enginepb.L0CreateB\0:\0\"\xf6\x06\n\x08Snapshot\x12\x15\n\x0bo\
+    \x0b2\x12.enginepb.L0CreateB\0:\0\"\xa2\x08\n\x08Snapshot\x12\x15\n\x0bo\
     uter_start\x18\x01\x20\x01(\x0cB\0\x12\x13\n\touter_end\x18\x02\x20\x01(\
     \x0cB\0\x12*\n\nproperties\x18\x03\x20\x01(\x0b2\x14.enginepb.Properties\
     B\0\x12'\n\tl0Creates\x18\x05\x20\x03(\x0b2\x12.enginepb.L0CreateB\0\x12\
@@ -14766,10 +14951,14 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x18+\x20\x03(\x0b2\x1d.enginepb.FtsTrackedIndexMetaB\0\x123\n\x0cfts_l0\
     _files\x18-\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x123\n\x0cft\
     s_l1_files\x18.\x20\x03(\x0b2\x1b.enginepb.FtsPackedFileInfoB\0\x120\n\
-    \x0cfts_l2_files\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0:\0\"Q\
-    \n\x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smal\
-    lest\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\
-    \0\x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\
+    \x0cfts_l2_files\x18/\x20\x03(\x0b2\x18.enginepb.FtsDedFileInfoB\0\x12\
+    \x18\n\x0ekeyspace_reset\x182\x20\x01(\x08B\0\x12&\n\x1cexpected_keyspac\
+    e_generation\x183\x20\x01(\x04B\0\x12\x1d\n\x13keyspace_generation\x184\
+    \x20\x01(\x04B\0\x12\"\n\x18expected_restore_version\x185\x20\x01(\x04B\
+    \0\x12%\n\x1badvance_keyspace_generation\x186\x20\x01(\x08B\0:\0\"Q\n\
+    \x08L0Create\x12\x0c\n\x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smalle\
+    st\x18\x02\x20\x01(\x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\
+    \x12\x0e\n\x04size\x18\x04\x20\x01(\rB\0:\0\"Z\n\nBlobCreate\x12\x0c\n\
     \x02ID\x18\x01\x20\x01(\x04B\0\x12\x12\n\x08smallest\x18\x02\x20\x01(\
     \x0cB\0\x12\x11\n\x07biggest\x18\x03\x20\x01(\x0cB\0\x12\x15\n\x0bmeta_o\
     ffset\x18\x04\x20\x01(\rB\0:\0\"z\n\x0bTableCreate\x12\x0c\n\x02ID\x18\
