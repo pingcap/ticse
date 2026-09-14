@@ -1,14 +1,18 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{fmt::Display, io, sync::Arc};
+use std::{fmt::Display, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use cloud::{
     blob::{BlobConfig, BlobStorage, BucketConf, PutResource, StringNonEmpty, none_to_empty},
     metrics,
 };
-use futures_util::io::{self as async_io, AsyncRead, Cursor};
+use futures_util::{
+    future::TryFutureExt,
+    io::{self as async_io, AsyncRead, Cursor},
+    stream::TryStreamExt,
+};
 use http::{HeaderValue, Version};
 use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
 use hyper_tls::HttpsConnector;
@@ -134,6 +138,29 @@ pub struct GcsStorage {
     config: Config,
     svc_access: Option<Arc<ServiceAccountProvider>>,
     client: Client<HttpsConnector<HttpConnector>, Body>,
+}
+
+/// Sends one request and reads the whole body, under a timeout.
+///
+/// Shared with `crate::oauth` so both credential paths time out the same way.
+pub(crate) async fn send_request(
+    client: &Client<HttpsConnector<HttpConnector>, Body>,
+    request: Request<Body>,
+    timeout: Duration,
+) -> Result<(http::response::Parts, hyper::body::Bytes), String> {
+    tokio::time::timeout(timeout, async {
+        let response = client
+            .request(request)
+            .await
+            .map_err(|e| format!("send GCP request: {e}"))?;
+        let (parts, body) = response.into_parts();
+        let body = hyper::body::to_bytes(body)
+            .await
+            .map_err(|e| format!("read GCP response: {e}"))?;
+        Ok((parts, body))
+    })
+    .await
+    .map_err(|_| "GCP request timed out".to_string())?
 }
 
 trait ResultExt {
