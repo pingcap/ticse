@@ -4,11 +4,11 @@
 //! Wire codec and lazy, allocation-free view of a SplitColumnsBlock body.
 //!
 //! The wire separates row metadata by access frequency. Key ends, version
-//! deltas, logical value lengths, and record tags are fixed-width streams and
-//! remain directly addressable. Old-version links, user metadata, and payload
-//! ordinals are derived from sparse streams only when a selected row needs
-//! them. Table-local variable column directories keep unrelated physical
-//! tables from paying for each other's absent cells.
+//! deltas and record tags are fixed-width streams and remain directly
+//! addressable. RawValue cumulative ends, old-version links, user metadata,
+//! and payload ordinals are derived from sparse streams only when a selected
+//! row needs them. Table-local variable column directories keep unrelated
+//! physical tables from paying for each other's absent cells.
 
 use std::convert::TryFrom;
 
@@ -27,8 +27,9 @@ pub(super) const HEADER_LEN: usize = 70;
 pub(super) const RANK_CHECKPOINT_STRIDE: usize = 64;
 const KEY_END_CHECKPOINT_STRIDE: usize = 64;
 const VALUE_END_CHECKPOINT_STRIDE: usize = 64;
-// Rank entries contain only locator payload. Integrity follows the outer SST
-// block-checksum contract, matching Block V1.
+// Rank entries contain cumulative RawValue ordinals, BlobRef ordinals, and
+// old-version counts. Integrity follows the outer SST block-checksum contract,
+// matching Block V1.
 pub(super) const ROW_RANK_ENTRY_LEN: usize = 3 * std::mem::size_of::<u32>();
 pub(super) const COLUMN_RANK_ENTRY_LEN: usize = std::mem::size_of::<u32>();
 pub(super) const BLOB_REF_WIRE_LEN: usize = 20;
@@ -51,7 +52,7 @@ pub(super) const HEADER_TABLE_COUNT_OFFSET: usize = 10;
 pub(super) const HEADER_COMMON_PREFIX_LEN_OFFSET: usize = 14;
 pub(super) const HEADER_KEY_END_WIDTH_OFFSET: usize = 18;
 pub(super) const HEADER_VERSION_WIDTH_OFFSET: usize = 19;
-pub(super) const HEADER_VALUE_LEN_WIDTH_OFFSET: usize = 20;
+pub(super) const HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET: usize = 20;
 pub(super) const HEADER_USER_META_MODE_OFFSET: usize = 21;
 pub(super) const HEADER_VERSION_BASE_OFFSET: usize = 22;
 pub(super) const HEADER_ROW_AREA_OFFSET: usize = 30;
@@ -363,7 +364,6 @@ pub(super) struct RowEntry {
     pub(super) row: usize,
     pub(super) key_start: usize,
     pub(super) key_end: usize,
-    pub(super) value_len: usize,
     pub(super) version: u64,
     pub(super) meta: u8,
     pub(super) kind: RecordKind,
@@ -725,13 +725,14 @@ pub(super) struct SplitColumnsBlockView {
     flags: u16,
     key_end_width: usize,
     version_width: usize,
-    value_len_width: usize,
+    raw_value_offset_width: usize,
+    raw_value_count: usize,
     user_meta_mode: u8,
     version_base: u64,
     common_prefix: Section,
     key_ends: Section,
     version_deltas: Section,
-    value_lens: Section,
+    raw_value_offsets: Section,
     row_tags: Section,
     rank_checkpoints: Section,
     table_directory: Section,
@@ -780,11 +781,14 @@ impl SplitColumnsBlockView {
         let common_prefix_len = checked_u32(data, HEADER_COMMON_PREFIX_LEN_OFFSET)?;
         let key_end_width = usize::from(data[HEADER_KEY_END_WIDTH_OFFSET]);
         let version_width = usize::from(data[HEADER_VERSION_WIDTH_OFFSET]);
-        let value_len_width = usize::from(data[HEADER_VALUE_LEN_WIDTH_OFFSET]);
+        // The width in this header field applies only to the sparse
+        // RawValue cumulative-end stream. Columnized RowV2 rows have no
+        // persisted logical length.
+        let raw_value_offset_width = usize::from(data[HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET]);
         let user_meta_mode = data[HEADER_USER_META_MODE_OFFSET];
         if !valid_width(key_end_width, &[2, 4])
             || !valid_width(version_width, &[1, 2, 4, 8])
-            || !valid_width(value_len_width, &[1, 2, 4])
+            || !valid_width(raw_value_offset_width, &[2, 4])
             || !matches!(
                 user_meta_mode,
                 USER_META_NONE | USER_META_FIXED | USER_META_OFFSETS16 | USER_META_OFFSETS32
@@ -826,17 +830,33 @@ impl SplitColumnsBlockView {
         let versions_len = row_count
             .checked_mul(version_width)
             .ok_or(Error::InvalidFileSize)?;
-        let value_lens_len = row_count
-            .checked_mul(value_len_width)
-            .ok_or(Error::InvalidFileSize)?;
         let tags_len = row_count;
+        // Tags precede the sparse raw-length stream so its extent can be
+        // determined without another header field.
+        let tags_start = offsets[0]
+            .checked_add(key_ends_len)
+            .and_then(|offset| offset.checked_add(versions_len))
+            .ok_or(Error::InvalidFileSize)?;
+        let tags_end = tags_start
+            .checked_add(tags_len)
+            .ok_or(Error::InvalidFileSize)?;
+        let tags = data
+            .get(tags_start..tags_end)
+            .ok_or(Error::InvalidFileSize)?;
+        let raw_value_count = tags
+            .iter()
+            .filter(|tag| **tag & ROW_TAG_KIND_MASK == RecordKind::RawValue as u8)
+            .count();
+        let raw_value_offsets_len = raw_value_count
+            .checked_mul(raw_value_offset_width)
+            .ok_or(Error::InvalidFileSize)?;
         let ranks_len = rank_count
             .checked_mul(ROW_RANK_ENTRY_LEN)
             .ok_or(Error::InvalidFileSize)?;
         let row_area_len = key_ends_len
             .checked_add(versions_len)
-            .and_then(|len| len.checked_add(value_lens_len))
             .and_then(|len| len.checked_add(tags_len))
+            .and_then(|len| len.checked_add(raw_value_offsets_len))
             .and_then(|len| len.checked_add(ranks_len))
             .ok_or(Error::InvalidFileSize)?;
         if offsets[1]
@@ -942,21 +962,21 @@ impl SplitColumnsBlockView {
                 .checked_add(versions_len)
                 .ok_or(Error::InvalidFileSize)?,
         );
-        let value_lens = Section::new(
+        let row_tags = Section::new(
             version_deltas.end,
             version_deltas
-                .end
-                .checked_add(value_lens_len)
-                .ok_or(Error::InvalidFileSize)?,
-        );
-        let row_tags = Section::new(
-            value_lens.end,
-            value_lens
                 .end
                 .checked_add(tags_len)
                 .ok_or(Error::InvalidFileSize)?,
         );
-        let rank_checkpoints = Section::new(row_tags.end, offsets[1]);
+        let raw_value_offsets = Section::new(
+            row_tags.end,
+            row_tags
+                .end
+                .checked_add(raw_value_offsets_len)
+                .ok_or(Error::InvalidFileSize)?,
+        );
+        let rank_checkpoints = Section::new(raw_value_offsets.end, offsets[1]);
         let view = Self {
             body,
             row_count,
@@ -964,13 +984,14 @@ impl SplitColumnsBlockView {
             flags,
             key_end_width,
             version_width,
-            value_len_width,
+            raw_value_offset_width,
+            raw_value_count,
             user_meta_mode,
             version_base,
             common_prefix: Section::new(HEADER_LEN, expected_row_area),
             key_ends,
             version_deltas,
-            value_lens,
+            raw_value_offsets,
             row_tags,
             rank_checkpoints,
             table_directory: Section::new(offsets[1], offsets[2]),
@@ -983,6 +1004,7 @@ impl SplitColumnsBlockView {
             blob_refs: Section::new(offsets[8], offsets[9]),
         };
         view.validate_rank_checkpoint_extents()?;
+        view.validate_raw_value_extents()?;
         view.validate_table_extents()?;
         Ok(view)
     }
@@ -1029,14 +1051,14 @@ impl SplitColumnsBlockView {
         .map_err(|_| Error::InvalidFileSize)
     }
 
-    fn value_len_at(&self, row: usize) -> Result<usize> {
-        usize::try_from(read_byte_plane_packed_at(
-            self.value_lens.get(self.body()),
-            row,
-            self.row_count,
-            self.value_len_width,
-        )?)
-        .map_err(|_| Error::InvalidFileSize)
+    fn raw_value_range_at(&self, ordinal: usize) -> Result<(usize, usize)> {
+        read_end_range(
+            self.raw_value_offsets.get(self.body()),
+            ordinal,
+            self.raw_value_count,
+            self.raw_value_offset_width,
+            VALUE_END_CHECKPOINT_STRIDE,
+        )
     }
 
     fn row_tag_at(&self, row: usize) -> Result<u8> {
@@ -1096,10 +1118,7 @@ impl SplitColumnsBlockView {
         let kind = RecordKind::from_wire(tag & ROW_TAG_KIND_MASK)
             .ok_or_else(|| invalid("unknown row kind"))?;
         if kind == RecordKind::RawValue {
-            ranks.0 = ranks
-                .0
-                .checked_add(self.value_len_at(row)?)
-                .ok_or(Error::InvalidFileSize)?;
+            ranks.0 = ranks.0.checked_add(1).ok_or(Error::InvalidFileSize)?;
         }
         ranks.1 = ranks
             .1
@@ -1130,6 +1149,22 @@ impl SplitColumnsBlockView {
         }
         if self.row_rank_checkpoint(0)? != (0, 0, 0) {
             return Err(invalid("first rank checkpoint is not zero"));
+        }
+        Ok(())
+    }
+
+    fn validate_raw_value_extents(&self) -> Result<()> {
+        let raw_values_len = self.raw_values.len();
+        if self.raw_value_count == 0 {
+            return if raw_values_len == 0 {
+                Ok(())
+            } else {
+                Err(invalid("raw-value arena has unowned bytes"))
+            };
+        }
+        let (_, end) = self.raw_value_range_at(self.raw_value_count - 1)?;
+        if end != raw_values_len {
+            return Err(invalid("raw-value arena has unowned bytes"));
         }
         Ok(())
     }
@@ -1196,7 +1231,6 @@ impl SplitColumnsBlockView {
         }
         let kind = RecordKind::from_wire(tag & ROW_TAG_KIND_MASK)
             .ok_or_else(|| invalid("unknown row kind"))?;
-        let value_len = self.value_len_at(row)?;
         let version_delta = read_byte_plane_packed_at(
             self.version_deltas.get(self.body()),
             row,
@@ -1214,28 +1248,20 @@ impl SplitColumnsBlockView {
         match kind {
             RecordKind::Tombstone => {
                 meta |= BIT_DELETE;
-                if value_len != 0 {
-                    return Err(invalid("tombstone has a non-zero value length"));
-                }
             }
             RecordKind::BlobRef => {
                 meta |= BIT_BLOB_REF;
-                if value_len != BLOB_REF_WIRE_LEN || self.flags & HAS_BLOB_REFS_FLAG == 0 {
-                    return Err(invalid("BlobRef row has an invalid value length"));
+                if self.flags & HAS_BLOB_REFS_FLAG == 0 {
+                    return Err(invalid("BlobRef row has no BlobRef arena"));
                 }
             }
             RecordKind::RawValue => {}
-            RecordKind::RowV2Columns => {
-                if value_len == 0 || value_len > MAX_COLUMNIZED_INPUT_BYTES {
-                    return Err(invalid("RowV2 row has an invalid value length"));
-                }
-            }
+            RecordKind::RowV2Columns => {}
         }
         Ok(RowEntry {
             row,
             key_start,
             key_end,
-            value_len,
             version,
             meta,
             kind,
@@ -1487,10 +1513,8 @@ impl SplitColumnsBlockView {
         if entry.kind != RecordKind::RawValue {
             return Err(invalid("raw value access requires a raw-value row"));
         }
-        let start = self.ranks_before(entry.row)?.0;
-        let end = start
-            .checked_add(entry.value_len)
-            .ok_or(Error::InvalidFileSize)?;
+        let ordinal = self.ranks_before(entry.row)?.0;
+        let (start, end) = self.raw_value_range_at(ordinal)?;
         self.raw_values
             .get(self.body())
             .get(start..end)
@@ -2190,13 +2214,12 @@ impl SplitColumnsBlockView {
         buffer.pending_column_cursors.clear();
         buffer
             .pending_column_cursors
-            .reserve(buffer.cached_columns.len());
-        buffer.cells.reserve(
-            buffer
-                .cached_columns
-                .len()
-                .min(entry.value_len.saturating_sub(ROW_V2_HEADER_LEN)),
-        );
+            .reserve(buffer.cached_columns.len().min(64));
+        // The original RowV2 payload length is intentionally not persisted.
+        // Cell descriptors are bounded by the selected table's column count;
+        // cap the reserve so a wide table cannot cause a large point-get
+        // allocation before the selected row has been decoded.
+        buffer.cells.reserve(buffer.cached_columns.len().min(64));
         let mut layout = RowV2LayoutBuilder::default();
         for (index, &column) in buffer.cached_columns.iter().enumerate() {
             let (state, rank, mut next_cursor) = if use_forward_cursors {

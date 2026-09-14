@@ -26,10 +26,10 @@ use super::{
         HAS_USER_METAS_FLAG, HEADER_BLOB_REFS_OFFSET, HEADER_BODY_LEN_OFFSET,
         HEADER_COLUMN_AREA_OFFSET, HEADER_COLUMN_DIRECTORY_OFFSET, HEADER_COMMON_PREFIX_LEN_OFFSET,
         HEADER_FLAGS_OFFSET, HEADER_KEY_END_WIDTH_OFFSET, HEADER_KEY_SUFFIXES_OFFSET, HEADER_LEN,
-        HEADER_MAGIC_OFFSET, HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUES_OFFSET,
-        HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET, HEADER_TABLE_COUNT_OFFSET,
-        HEADER_TABLE_DIRECTORY_OFFSET, HEADER_USER_META_MODE_OFFSET, HEADER_USER_METAS_OFFSET,
-        HEADER_VALUE_LEN_WIDTH_OFFSET, HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
+        HEADER_MAGIC_OFFSET, HEADER_OLD_VERSIONS_OFFSET, HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET,
+        HEADER_RAW_VALUES_OFFSET, HEADER_ROW_AREA_OFFSET, HEADER_ROW_COUNT_OFFSET,
+        HEADER_TABLE_COUNT_OFFSET, HEADER_TABLE_DIRECTORY_OFFSET, HEADER_USER_META_MODE_OFFSET,
+        HEADER_USER_METAS_OFFSET, HEADER_VERSION_BASE_OFFSET, HEADER_VERSION_WIDTH_OFFSET,
         KNOWN_META_BITS, MAX_COLUMN_STATE_CELLS, MAX_COLUMNIZED_INPUT_BYTES,
         RANK_CHECKPOINT_STRIDE, ROW_RANK_ENTRY_LEN, ROW_TAG_HAS_OLD_VERSION, RecordKind,
         RowV2CellState as CellState, RowV2ColumnStateEncoding as StateEncoding,
@@ -71,7 +71,6 @@ struct PreparedSplitEntry<'a> {
     row_v2_cells: Option<&'a [CellSpan]>,
     value: &'a [u8],
     input_value_len: usize,
-    logical_value_len: usize,
     version: u64,
     user_meta_len: usize,
 }
@@ -1055,6 +1054,8 @@ struct RunSizeModel {
     table: TableRun,
     row_v2_input_bytes: usize,
     row_v2_cell_count: usize,
+    raw_value_count: usize,
+    non_row_v2_raw_value_count: usize,
     columns: BTreeMap<u32, ColumnSizeStats>,
     raw_fallback: bool,
     layout_directory_size: usize,
@@ -1077,6 +1078,7 @@ struct ProjectedCellStats {
 struct ProjectedRunSize {
     serialized: RunSerializedSizes,
     raw_fallback: bool,
+    columnized: bool,
 }
 
 impl RunSerializedSizes {
@@ -1102,6 +1104,8 @@ impl RunSizeModel {
             },
             row_v2_input_bytes: 0,
             row_v2_cell_count: 0,
+            raw_value_count: 0,
+            non_row_v2_raw_value_count: 0,
             columns: BTreeMap::new(),
             raw_fallback: false,
             layout_directory_size: 0,
@@ -1130,6 +1134,18 @@ impl RunSizeModel {
             .checked_add(1)
             .ok_or(Error::InvalidFileSize)?;
         let cells = entry.row_v2_cells.unwrap_or(&[]);
+        if entry.kind == RecordKind::RawValue {
+            self.raw_value_count = self
+                .raw_value_count
+                .checked_add(1)
+                .ok_or(Error::InvalidFileSize)?;
+            if entry.row_v2_cells.is_none() {
+                self.non_row_v2_raw_value_count = self
+                    .non_row_v2_raw_value_count
+                    .checked_add(1)
+                    .ok_or(Error::InvalidFileSize)?;
+            }
+        }
         if entry.row_v2_cells.is_some() {
             self.row_v2_input_bytes = self
                 .row_v2_input_bytes
@@ -1239,6 +1255,7 @@ impl RunSizeProjection<'_, '_> {
             return Ok(ProjectedRunSize {
                 serialized: sizes,
                 raw_fallback: context.resource_fallback,
+                columnized: false,
             });
         }
         projected_cells.reserve(self.pending_cells().len());
@@ -1251,6 +1268,7 @@ impl RunSizeProjection<'_, '_> {
         Ok(ProjectedRunSize {
             serialized: sizes,
             raw_fallback: false,
+            columnized: true,
         })
     }
 
@@ -1447,7 +1465,6 @@ pub(super) struct SplitColumnsBlockBuilder {
     user_meta_lengths_equal: bool,
     min_version: u64,
     max_version: u64,
-    max_logical_value_len: usize,
     raw_value_size: usize,
     blob_count: usize,
     old_version_count: usize,
@@ -1487,7 +1504,6 @@ impl SplitColumnsBlockBuilder {
             row_v2_cells: is_row_v2.then_some(row_v2_scratch.as_slice()),
             value: value.get_value(),
             input_value_len: value.get_value().len(),
-            logical_value_len: logical_value_len(kind, value.get_value().len()),
             version: value.version,
             user_meta_len: value.user_meta().len(),
         })
@@ -1606,6 +1622,7 @@ impl SplitColumnsBlockBuilder {
                 active_run: ProjectedRunSize {
                     serialized: RunSerializedSizes::default(),
                     raw_fallback: false,
+                    columnized: false,
                 },
             });
         }
@@ -1641,13 +1658,6 @@ impl SplitColumnsBlockBuilder {
             None => (self.min_version, self.max_version),
         };
         let version_width = packed_width(max_version - min_version, &[1, 2, 4, 8]);
-        let max_logical_value_len = self
-            .max_logical_value_len
-            .max(pending.map_or(0, |(_, entry)| entry.logical_value_len));
-        let max_logical_value_len =
-            u32::try_from(max_logical_value_len).map_err(|_| Error::InvalidFileSize)?;
-        let value_len_width = packed_width(u64::from(max_logical_value_len), &[1, 2, 4]);
-
         let total_user_meta_size = self
             .total_user_meta_size
             .checked_add(pending.map_or(0, |(_, entry)| entry.user_meta_len))
@@ -1698,6 +1708,7 @@ impl SplitColumnsBlockBuilder {
         let mut active_run = ProjectedRunSize {
             serialized: RunSerializedSizes::default(),
             raw_fallback: false,
+            columnized: false,
         };
         if let Some(run) = self.size_runs.last() {
             let entry = pending_in_last_run.then(|| pending.expect("pending entry").1);
@@ -1711,6 +1722,7 @@ impl SplitColumnsBlockBuilder {
                 ProjectedRunSize {
                     serialized: run.serialized_sizes(),
                     raw_fallback: run.raw_fallback,
+                    columnized: !run.raw_fallback && !run.columns.is_empty(),
                 }
             };
             active_run.serialized.add_to(
@@ -1744,6 +1756,34 @@ impl SplitColumnsBlockBuilder {
             .checked_add(pending_raw_value_size)
             .and_then(|size| size.checked_add(raw_row_v2_size))
             .ok_or(Error::InvalidFileSize)?;
+        let mut raw_value_count = 0usize;
+        for (index, run) in self.size_runs.iter().enumerate() {
+            let columnized = if index + 1 == self.size_runs.len() && pending_in_last_run {
+                active_run.columnized
+            } else {
+                !run.raw_fallback && !run.columns.is_empty()
+            };
+            raw_value_count = raw_value_count
+                .checked_add(if columnized {
+                    run.non_row_v2_raw_value_count
+                } else {
+                    run.raw_value_count
+                })
+                .ok_or(Error::InvalidFileSize)?;
+        }
+        if let Some((_, entry)) = pending {
+            let pending_is_raw = entry.kind == RecordKind::RawValue
+                && (!active_run.columnized || entry.row_v2_cells.is_none());
+            raw_value_count = raw_value_count
+                .checked_add(usize::from(pending_is_raw))
+                .ok_or(Error::InvalidFileSize)?;
+        }
+        let raw_value_size_u32 =
+            u32::try_from(raw_value_size).map_err(|_| Error::InvalidFileSize)?;
+        let raw_value_offset_width = packed_width(u64::from(raw_value_size_u32), &[2, 4]);
+        let raw_value_offsets_size = raw_value_count
+            .checked_mul(raw_value_offset_width)
+            .ok_or(Error::InvalidFileSize)?;
         let blob_count = self
             .blob_count
             .checked_add(pending.map_or(0, |(_, entry)| {
@@ -1771,9 +1811,7 @@ impl SplitColumnsBlockBuilder {
             row_count
                 .checked_mul(version_width)
                 .ok_or(Error::InvalidFileSize)?,
-            row_count
-                .checked_mul(value_len_width)
-                .ok_or(Error::InvalidFileSize)?,
+            raw_value_offsets_size,
             row_count,
             rank_checkpoint_size,
             table_count
@@ -1848,7 +1886,6 @@ impl SplitColumnsBlockBuilder {
             self.min_version = self.min_version.min(entry.version);
             self.max_version = self.max_version.max(entry.version);
         }
-        self.max_logical_value_len = self.max_logical_value_len.max(entry.logical_value_len);
         if entry.kind == RecordKind::RawValue && entry.row_v2_cells.is_none() {
             self.raw_value_size = self
                 .raw_value_size
@@ -2029,14 +2066,12 @@ impl SplitColumnsBlockBuilder {
             .max()
             .unwrap_or(0);
         let version_width = packed_width(max_delta, &[1, 2, 4, 8]);
-        let max_value_len = row_kinds
+        let raw_value_count = row_kinds
             .iter()
-            .copied()
-            .enumerate()
-            .map(|(row, kind)| logical_value_len(kind, self.values.get_entry(row).len()))
-            .max()
-            .unwrap_or(0);
-        let value_len_width = packed_width(max_value_len as u64, &[1, 2, 4]);
+            .filter(|kind| **kind == RecordKind::RawValue)
+            .count();
+        let raw_values_len = u32::try_from(raw_values.len()).map_err(|_| Error::InvalidFileSize)?;
+        let raw_value_offset_width = packed_width(u64::from(raw_values_len), &[2, 4]);
         let first_user_meta_len = self.user_metas.get_entry(0).len();
         let user_meta_mode = if self.total_user_meta_size == 0 {
             USER_META_NONE
@@ -2065,9 +2100,9 @@ impl SplitColumnsBlockBuilder {
                 .checked_mul(version_width)
                 .ok_or(Error::InvalidFileSize)?,
         );
-        let mut value_lens = Vec::with_capacity(
-            row_count
-                .checked_mul(value_len_width)
+        let mut raw_value_offsets = Vec::with_capacity(
+            raw_value_count
+                .checked_mul(raw_value_offset_width)
                 .ok_or(Error::InvalidFileSize)?,
         );
         let mut tags = Vec::with_capacity(row_count);
@@ -2081,7 +2116,6 @@ impl SplitColumnsBlockBuilder {
                 ranks.encode(&mut rank_entries)?;
             }
             let kind = row_kinds[row];
-            let value_len = logical_value_len(kind, self.values.get_entry(row).len());
             let mut tag = kind as u8;
             if self.old_versions[row] != 0 {
                 tag |= ROW_TAG_HAS_OLD_VERSION;
@@ -2089,7 +2123,7 @@ impl SplitColumnsBlockBuilder {
             }
             let user_meta = self.user_metas.get_entry(row);
             tags.push(tag);
-            ranks.add(kind, value_len, self.old_versions[row] != 0)?;
+            ranks.add(kind, self.old_versions[row] != 0)?;
             match user_meta_mode {
                 USER_META_NONE => {}
                 USER_META_FIXED => user_values.extend_from_slice(user_meta),
@@ -2113,11 +2147,18 @@ impl SplitColumnsBlockBuilder {
                 .checked_sub(min_version)
                 .ok_or(Error::InvalidFileSize)
         })?;
-        encode_byte_planes(&mut value_lens, row_count, value_len_width, |row| {
-            let kind = *row_kinds.get(row).ok_or(Error::InvalidFileSize)?;
-            let value = self.values.get_entry(row);
-            u64::try_from(logical_value_len(kind, value.len())).map_err(|_| Error::InvalidFileSize)
-        })?;
+        let raw_value_slices = row_kinds
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, kind)| *kind == RecordKind::RawValue)
+            .map(|(row, _)| self.values.get_entry(row))
+            .collect::<Vec<_>>();
+        encode_value_ends_byte_planes(
+            &mut raw_value_offsets,
+            &raw_value_slices,
+            raw_value_offset_width,
+        )?;
         let mut user_arena = user_offsets;
         user_arena.extend_from_slice(&user_values);
 
@@ -2126,8 +2167,8 @@ impl SplitColumnsBlockBuilder {
             row_area_offset,
             key_ends.len(),
             version_deltas.len(),
-            value_lens.len(),
             tags.len(),
+            raw_value_offsets.len(),
             rank_entries.len(),
         ])?;
         let column_offset = table_offset
@@ -2216,7 +2257,7 @@ impl SplitColumnsBlockBuilder {
         );
         header[HEADER_KEY_END_WIDTH_OFFSET] = key_end_width as u8;
         header[HEADER_VERSION_WIDTH_OFFSET] = version_width as u8;
-        header[HEADER_VALUE_LEN_WIDTH_OFFSET] = value_len_width as u8;
+        header[HEADER_RAW_VALUE_OFFSET_WIDTH_OFFSET] = raw_value_offset_width as u8;
         header[HEADER_USER_META_MODE_OFFSET] = user_meta_mode;
         LittleEndian::write_u64(&mut header[HEADER_VERSION_BASE_OFFSET..], min_version);
         for (offset, value) in [
@@ -2236,8 +2277,8 @@ impl SplitColumnsBlockBuilder {
         body.extend_from_slice(common_prefix);
         body.extend_from_slice(&key_ends);
         body.extend_from_slice(&version_deltas);
-        body.extend_from_slice(&value_lens);
         body.extend_from_slice(&tags);
+        body.extend_from_slice(&raw_value_offsets);
         body.extend_from_slice(&rank_entries);
         for table in &table_entries {
             let mut entry = [0u8; TABLE_ENTRY_LEN];
@@ -2286,14 +2327,6 @@ impl SplitColumnsBlockBuilder {
     }
 }
 
-fn logical_value_len(kind: RecordKind, input_value_len: usize) -> usize {
-    match kind {
-        RecordKind::RowV2Columns | RecordKind::RawValue => input_value_len,
-        RecordKind::BlobRef => BLOB_REF_WIRE_LEN,
-        RecordKind::Tombstone => 0,
-    }
-}
-
 fn checked_sum(values: &[usize]) -> Result<usize> {
     values.iter().try_fold(0usize, |sum, value| {
         sum.checked_add(*value).ok_or(Error::InvalidFileSize)
@@ -2302,19 +2335,16 @@ fn checked_sum(values: &[usize]) -> Result<usize> {
 
 #[derive(Default)]
 struct RowRanks {
-    raw_bytes: usize,
+    raw_rows: usize,
     blob_rows: usize,
     old_versions: usize,
 }
 
 impl RowRanks {
-    fn add(&mut self, kind: RecordKind, value_len: usize, has_old_version: bool) -> Result<()> {
+    fn add(&mut self, kind: RecordKind, has_old_version: bool) -> Result<()> {
         match kind {
             RecordKind::RawValue => {
-                self.raw_bytes = self
-                    .raw_bytes
-                    .checked_add(value_len)
-                    .ok_or(Error::InvalidFileSize)?;
+                self.raw_rows = self.raw_rows.checked_add(1).ok_or(Error::InvalidFileSize)?;
             }
             RecordKind::RowV2Columns => {}
             RecordKind::BlobRef => {
@@ -2334,7 +2364,7 @@ impl RowRanks {
 
     fn encode(&self, output: &mut Vec<u8>) -> Result<()> {
         let ranks = [
-            u32::try_from(self.raw_bytes).map_err(|_| Error::InvalidFileSize)?,
+            u32::try_from(self.raw_rows).map_err(|_| Error::InvalidFileSize)?,
             u32::try_from(self.blob_rows).map_err(|_| Error::InvalidFileSize)?,
             u32::try_from(self.old_versions).map_err(|_| Error::InvalidFileSize)?,
         ];
@@ -2485,7 +2515,6 @@ impl BlockBuilder for SplitColumnsBlockBuilder {
         self.user_meta_lengths_equal = false;
         self.min_version = 0;
         self.max_version = 0;
-        self.max_logical_value_len = 0;
         self.raw_value_size = 0;
         self.blob_count = 0;
         self.old_version_count = 0;

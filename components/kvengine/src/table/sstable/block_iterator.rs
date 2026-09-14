@@ -788,8 +788,8 @@ impl BlockIterator for SplitColumnsBlockIterator {
         }
         let user_meta = self.user_meta();
         // Resolve direct arenas before sizing the caller's buffer. A corrupt
-        // logical length must fail bounds validation instead of requesting an
-        // allocation based only on untrusted metadata.
+        // raw-value extent must fail bounds validation before the output is
+        // resized.
         let stored_value: Option<&[u8]> = match entry.kind {
             RecordKind::RawValue => Some(
                 self.view
@@ -804,7 +804,7 @@ impl BlockIterator for SplitColumnsBlockIterator {
             RecordKind::Tombstone => Some(&[]),
             RecordKind::RowV2Columns => None,
         };
-        let value_len = stored_value.map_or(entry.value_len, <[u8]>::len);
+        let value_len = stored_value.map_or(0, <[u8]>::len);
         let value =
             Value::prepare_encoded_value(dst, entry.meta, entry.version, user_meta, value_len);
         if let Some(stored_value) = stored_value {

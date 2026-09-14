@@ -691,9 +691,12 @@ a standalone SST metadata file.
   rank checkpoints, and value counts from one state traversal and rejects any
   layout or count drift before serialization. Table runs own contiguous column
   areas whose directory entries store segment lengths.
-- The per-row logical value length is used for raw-arena addressing, output
-  sizing, and record-kind bounds. Columnized RowV2 readers derive the output
-  length from the selected cells; this field is not a per-row content digest.
+- RawValue rows use a sparse cumulative-end stream to locate their payloads in
+  the shared raw arena. Columnized RowV2 rows do not persist the original
+  logical value length: readers derive the exact output length once from the
+  selected column states and value bytes. BlobRefs use their fixed wire width,
+  and tombstones have no payload; neither requires a generic per-row length or
+  digest field.
 - RowV2 validation and encoded-cell traversal remain owned by `RowSlice`.
   Eligible valid rows are transposed into schema-blind columns when their table
   run has at least one column. Malformed, non-RowV2, and over-per-row-limit rows
