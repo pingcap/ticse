@@ -173,6 +173,7 @@ fn put_mutations(key: Vec<u8>, value: Vec<u8>) -> TxnMutations {
 
 #[test]
 fn test_cdc_apply_response_fence_prewrite() {
+    // Start a subscribed single-node cluster and prepare two prewrites.
     let mut env = TestEnv::new();
     let _feed = env.subscribe();
     let first_key = i_to_key(1);
@@ -181,6 +182,7 @@ fn test_cdc_apply_response_fence_prewrite() {
     let second_ts = env.client.get_ts();
     let completion_order = Arc::new(Mutex::new(Vec::new()));
 
+    // Pause the first prewrite before the CDC flush and submit it.
     let (before_entered, before) = cfg_notify_all("before_cdc_flush_apply");
     let (first_tx, first_rx) = mpsc::sync_channel(1);
     let mut first_client = env.client.clone();
@@ -192,12 +194,14 @@ fn test_cdc_apply_response_fence_prewrite() {
         first_tx.send(result).unwrap();
     });
 
+    // Confirm its callback remains pending at the flush entry.
     before_entered
         .recv_timeout(HOOK_TIMEOUT)
         .expect("prewrite did not reach before_cdc_flush_apply");
     let first_before_result = first_rx.recv_timeout(CALLBACK_PENDING_WINDOW);
     let first_blocked_before = matches!(first_before_result, Err(mpsc::RecvTimeoutError::Timeout));
 
+    // Advance the first prewrite and pause after its CDC batch is accepted.
     let (after_entered, after) = cfg_notify_all("after_cdc_multibatch_enqueue");
     before.release();
     after_entered
@@ -210,6 +214,7 @@ fn test_cdc_apply_response_fence_prewrite() {
     };
     let first_blocked_after = matches!(first_after_result, Err(mpsc::RecvTimeoutError::Timeout));
 
+    // Submit a second prewrite while the first fence is held.
     let (second_started_tx, second_started_rx) = mpsc::sync_channel(1);
     let (second_tx, second_rx) = mpsc::sync_channel(1);
     let mut second_client = env.client.clone();
@@ -222,11 +227,14 @@ fn test_cdc_apply_response_fence_prewrite() {
         second_tx.send(result).unwrap();
     });
     second_started_rx.recv_timeout(HOOK_TIMEOUT).unwrap();
+
+    // Confirm the second callback queues behind the fence.
     let second_blocked = matches!(
         second_rx.recv_timeout(CALLBACK_PENDING_WINDOW),
         Err(mpsc::RecvTimeoutError::Timeout)
     );
 
+    // Release the fence and collect both prewrite results.
     after.release();
     let first_result = match first_after_result {
         Ok(result) => result,
@@ -242,6 +250,7 @@ fn test_cdc_apply_response_fence_prewrite() {
     drop(after);
     env.cluster.stop();
 
+    // Verify both prewrites succeed and complete in submission order.
     first_result.expect("first prewrite failed");
     second_result.expect("second prewrite failed");
     assert!(
@@ -261,6 +270,7 @@ fn test_cdc_apply_response_fence_prewrite() {
 
 #[test]
 fn test_cdc_apply_response_fence_one_pc() {
+    // Start a subscribed cluster and build a 1PC prewrite request.
     let mut env = TestEnv::new();
     let _feed = env.subscribe();
     let key = i_to_key(10);
@@ -283,22 +293,30 @@ fn test_cdc_apply_response_fence_one_pc() {
     request.set_lock_ttl(3000);
     request.set_try_one_pc(true);
 
+    // Pause the request before the CDC flush and submit it.
     let (before_entered, before) = cfg_notify_all("before_cdc_flush_apply");
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let worker = thread::spawn(move || result_tx.send(tikv.kv_prewrite(&request)).unwrap());
     before_entered.recv_timeout(HOOK_TIMEOUT).unwrap();
+
+    // Confirm the 1PC callback remains pending at the flush entry.
     let blocked_before = matches!(
         result_rx.recv_timeout(CALLBACK_PENDING_WINDOW),
         Err(mpsc::RecvTimeoutError::Timeout)
     );
 
+    // Advance the request and pause after its CDC batch is accepted.
     let (after_entered, after) = cfg_notify_all("after_cdc_multibatch_enqueue");
     before.release();
     after_entered.recv_timeout(HOOK_TIMEOUT).unwrap();
+
+    // Confirm the callback remains pending until the accepted batch is flushed.
     let blocked_after = matches!(
         result_rx.recv_timeout(CALLBACK_PENDING_WINDOW),
         Err(mpsc::RecvTimeoutError::Timeout)
     );
+
+    // Release the fence and collect the 1PC response.
     after.release();
     let response = result_rx.recv_timeout(HOOK_TIMEOUT).unwrap().unwrap();
     worker.join().unwrap();
@@ -306,6 +324,7 @@ fn test_cdc_apply_response_fence_one_pc() {
     drop(after);
     env.cluster.stop();
 
+    // Verify the request succeeds through 1PC without falling back to 2PC.
     assert!(blocked_before, "1PC callback passed the CDC flush entry");
     assert!(blocked_after, "1PC callback preceded MultiBatch acceptance");
     assert!(
@@ -323,12 +342,15 @@ fn test_cdc_apply_response_fence_one_pc() {
 
 #[test]
 fn test_cdc_apply_response_fence_no_subscription() {
+    // Start an unsubscribed cluster and pause the terminal CDC flush.
     let mut env = TestEnv::new();
     let key = i_to_key(20);
     let start_ts = env.client.get_ts();
     let (before_entered, before) = cfg_notify_all("before_cdc_flush_apply");
     let (result_tx, result_rx) = mpsc::sync_channel(1);
     let mut client = env.client.clone();
+
+    // Submit a prewrite without registering a CDC event feed.
     let worker = thread::spawn(move || {
         let mutations = put_mutations(key, i_to_val(20));
         result_tx
@@ -343,11 +365,14 @@ fn test_cdc_apply_response_fence_no_subscription() {
     // because a coprocessor host exists: the callback completes while the
     // terminal flush is still paused.
     let result = result_rx.recv_timeout(HOOK_TIMEOUT);
+
+    // Release the paused flush and stop the cluster.
     before.release();
     worker.join().unwrap();
     drop(before);
     env.cluster.stop();
 
+    // Verify the unfenced prewrite completes successfully.
     result
         .expect("unsubscribed prewrite callback waited for the terminal flush")
         .expect("unsubscribed prewrite failed");
@@ -355,12 +380,14 @@ fn test_cdc_apply_response_fence_no_subscription() {
 
 #[test]
 fn test_cdc_apply_response_fence_failed_prewrite() {
+    // Start a subscribed cluster and prepare two prewrites for the same key.
     let mut env = TestEnv::new();
     let _feed = env.subscribe();
     let key = i_to_key(30);
     let first_ts = env.client.get_ts();
     let second_ts = env.client.get_ts();
 
+    // Fence and submit the first successful prewrite.
     let (before_entered, before) = cfg_notify_all("before_cdc_flush_apply");
     let (first_tx, first_rx) = mpsc::sync_channel(1);
     let mut first_client = env.client.clone();
@@ -372,6 +399,8 @@ fn test_cdc_apply_response_fence_failed_prewrite() {
             .unwrap();
     });
     before_entered.recv_timeout(HOOK_TIMEOUT).unwrap();
+
+    // Confirm the successful prewrite waits for the CDC flush.
     assert!(
         matches!(
             first_rx.recv_timeout(CALLBACK_PENDING_WINDOW),
@@ -379,11 +408,14 @@ fn test_cdc_apply_response_fence_failed_prewrite() {
         ),
         "successful prewrite was not fenced"
     );
+
+    // Release the fence and leave the first lock in place.
     before.release();
     first_rx.recv_timeout(HOOK_TIMEOUT).unwrap().unwrap();
     first.join().unwrap();
     drop(before);
 
+    // Submit a conflicting prewrite while observing the flush failpoint.
     let (_failed_hook_entered, failed_hook) = cfg_notify_all("before_cdc_flush_apply");
     let (failed_tx, failed_rx) = mpsc::sync_channel(1);
     let mut failed_client = env.client.clone();
@@ -404,11 +436,14 @@ fn test_cdc_apply_response_fence_failed_prewrite() {
     let failed_result = failed_rx
         .recv_timeout(HOOK_TIMEOUT)
         .expect("failed prewrite waited for the CDC fence");
+
+    // Release the unused hook and stop the cluster.
     failed_hook.release();
     failed.join().unwrap();
     drop(failed_hook);
     env.cluster.stop();
 
+    // Verify the conflicting prewrite returns the expected lock error.
     match failed_result.expect_err("conflicting prewrite unexpectedly succeeded") {
         ClientError::KeyErrors(errors) => {
             assert_eq!(errors.len(), 1);
@@ -424,6 +459,7 @@ fn test_cdc_apply_response_fence_failed_prewrite() {
 
 #[test]
 fn test_cdc_apply_response_fence_commit() {
+    // Start a subscribed cluster and prewrite the transaction to commit.
     let mut env = TestEnv::new();
     let _feed = env.subscribe();
     let key = i_to_key(40);
@@ -435,6 +471,7 @@ fn test_cdc_apply_response_fence_commit() {
         .kv_prewrite(mutations.primary(), None, mutations.clone(), start_ts)
         .expect("setup prewrite failed");
 
+    // Pause the terminal CDC flush and submit the commit.
     // Commit is not a prewrite-class command: the selective fence released
     // its callback immediately, while the pass-level policy holds it until
     // the terminal observer flush.
@@ -447,6 +484,7 @@ fn test_cdc_apply_response_fence_commit() {
             .unwrap();
     });
 
+    // Confirm the commit callback waits for the terminal flush.
     before_entered
         .recv_timeout(HOOK_TIMEOUT)
         .expect("commit did not reach the terminal CDC flush");
@@ -457,6 +495,8 @@ fn test_cdc_apply_response_fence_commit() {
         ),
         "commit callback completed before the terminal CDC flush"
     );
+
+    // Release the flush and verify the commit completes successfully.
     before.release();
     result_rx
         .recv_timeout(HOOK_TIMEOUT)
