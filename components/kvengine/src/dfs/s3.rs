@@ -3860,21 +3860,27 @@ mod tests {
         // rewrite does that. The request must therefore pin the source
         // generation, and must not carry a Custom-Time of its own: sending one
         // would re-arm the very lifecycle rule being undone.
-        let head = MockRequestDispatcher::with_status(200)
-            .with_header("Content-Length", "1")
-            .with_header("x-goog-meta-deleted", "true")
-            .with_header(GCS_GENERATION_HEADER, "1789353629659704");
-        let copy = MockRequestDispatcher::with_status(200)
+        //
+        // One dispatcher answers every request so the test does not depend on
+        // how many HEADs the retain path happens to make, and the counter makes
+        // it fail rather than pass vacuously if the copy never goes out.
+        let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = copies.clone();
+        let dispatcher = MockRequestDispatcher::with_status(200)
             .with_body("<CopyObjectResult></CopyObjectResult>")
-            .with_request_checker(|request| {
+            .with_header("Content-Length", "1")
+            .with_header(GCS_DELETED_METADATA_HEADER, "true")
+            .with_header(GCS_GENERATION_HEADER, "1789353629659704")
+            .with_request_checker(move |request| {
                 if request.method != "PUT" {
                     return;
                 }
+                seen.fetch_add(1, Ordering::Relaxed);
                 assert_eq!(
                     request
                         .headers()
                         .get(GCS_COPY_SOURCE_GENERATION_HEADER)
-                        .unwrap()[0],
+                        .expect("retain must pin the source generation")[0],
                     b"1789353629659704"
                 );
                 assert!(
@@ -3882,14 +3888,6 @@ mod tests {
                     "retain must not stamp custom-time"
                 );
             });
-        // is_removed HEADs, then retain HEADs again for the generation, then copies.
-        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
-            MockRequestDispatcher::with_status(200)
-                .with_header("Content-Length", "1")
-                .with_header("x-goog-meta-deleted", "true"),
-            head,
-            copy,
-        ]);
         let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
         let core = S3FsCore::new_with_s3_client(
             s3c,
@@ -3906,21 +3904,28 @@ mod tests {
             .unwrap()
             .block_on(core.retain_file("prefix/key"))
             .unwrap();
+        assert_eq!(
+            copies.load(Ordering::Relaxed),
+            1,
+            "retain should have issued exactly one copy"
+        );
     }
 
     #[test]
     fn test_gcs_retain_fails_when_head_has_no_generation() {
-        // Without a generation the copy would silently degrade into an
-        // in-place metadata update that leaves Custom-Time behind, so refuse
-        // rather than report a retain that did not happen.
-        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
-            MockRequestDispatcher::with_status(200)
-                .with_header("Content-Length", "1")
-                .with_header("x-goog-meta-deleted", "true"),
-            MockRequestDispatcher::with_status(200)
-                .with_header("Content-Length", "1")
-                .with_header("x-goog-meta-deleted", "true"),
-        ]);
+        // Without a generation the copy would silently degrade into an in-place
+        // metadata update that leaves Custom-Time behind, so refuse rather than
+        // report a retain that did not happen.
+        let dispatcher = MockRequestDispatcher::with_status(200)
+            .with_body("<CopyObjectResult></CopyObjectResult>")
+            .with_header("Content-Length", "1")
+            .with_header(GCS_DELETED_METADATA_HEADER, "true")
+            .with_request_checker(|request| {
+                assert_ne!(
+                    request.method, "PUT",
+                    "retain must not copy without a generation"
+                );
+            });
         let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
         let core = S3FsCore::new_with_s3_client(
             s3c,
@@ -3939,7 +3944,7 @@ mod tests {
             .block_on(core.retain_file("prefix/key"))
             .unwrap_err();
         assert!(
-            format!("{err:?}").contains(GCS_GENERATION_HEADER),
+            format!("{:?}", err).contains(GCS_GENERATION_HEADER),
             "unexpected error: {:?}",
             err
         );
