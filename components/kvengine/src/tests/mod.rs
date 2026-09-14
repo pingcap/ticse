@@ -2451,6 +2451,61 @@ fn test_approx_split_finds_smaller_sst_within_index_budget() {
 }
 
 #[test]
+fn test_approx_split_region_fallback_prefers_hot_block_over_cold_sst_start() {
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let Some(ApproxSplitKey::Block(key)) = shard
+        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
+        .unwrap()
+    else {
+        panic!("hot-span block must take priority over the Region SST start");
+    };
+    let raw = key.to_raw().unwrap();
+    assert!(raw > outer_key(100) && raw < outer_key(200));
+}
+
+#[test]
+fn test_approx_split_region_fallback_reuses_loaded_indexes() {
+    let _guard = crate::shard::HalfSplitIndexTestGuard::track();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[20, 450]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let Some(ApproxSplitKey::Block(key)) = shard
+        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
+        .unwrap()
+    else {
+        panic!("a block outside the hot span should keep the Region splitable");
+    };
+    assert_eq!(key.to_raw().unwrap(), outer_key(400));
+    assert_eq!(
+        crate::shard::HalfSplitIndexTestGuard::loaded_tables(),
+        vec![51, 52]
+    );
+}
+
+#[test]
+fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
+    let _guard = crate::shard::HalfSplitIndexTestGuard::track();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 50], &[300, 400]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let Some(ApproxSplitKey::Sst(key)) = shard
+        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
+        .unwrap()
+    else {
+        panic!("Region SST metadata should provide the last-resort key");
+    };
+    assert_eq!(key.to_raw().unwrap(), outer_key(300));
+    assert!(crate::shard::HalfSplitIndexTestGuard::loaded_tables().is_empty());
+
+    // An obsolete request outside the current Region must not trigger fallback.
+    assert!(
+        shard
+            .approx_split_with_region_fallback(&outer_key(700), &outer_key(800))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn test_approx_split_does_not_read_index_beyond_file_budget() {
     ::test_util::init_log_for_test();
     let _guard = crate::shard::HalfSplitIndexTestGuard::track();

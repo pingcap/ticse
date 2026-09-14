@@ -1178,6 +1178,25 @@ impl Shard {
             end_key,
             HALF_SPLIT_MAX_INDEX_FILES,
             HALF_SPLIT_MAX_INDEX_BYTES as u64,
+            false,
+        )
+    }
+
+    /// Prefers a key inside the requested span, then a key inside the whole
+    /// shard. Both searches share one metadata pass and one index-load budget.
+    /// This liveness fallback is intended for load split without usable
+    /// buckets.
+    pub fn approx_split_with_region_fallback(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<Option<ApproxSplitKey>> {
+        self.approx_split_with_index_budget(
+            start_key,
+            end_key,
+            HALF_SPLIT_MAX_INDEX_FILES,
+            HALF_SPLIT_MAX_INDEX_BYTES as u64,
+            true,
         )
     }
 
@@ -1189,7 +1208,13 @@ impl Shard {
         max_index_files: usize,
         max_index_bytes: u64,
     ) -> Result<Option<ApproxSplitKey>> {
-        self.approx_split_with_index_budget(start_key, end_key, max_index_files, max_index_bytes)
+        self.approx_split_with_index_budget(
+            start_key,
+            end_key,
+            max_index_files,
+            max_index_bytes,
+            false,
+        )
     }
 
     fn approx_split_with_index_budget(
@@ -1198,6 +1223,7 @@ impl Shard {
         end_key: &[u8],
         max_index_files: usize,
         max_index_bytes: u64,
+        allow_region_fallback: bool,
     ) -> Result<Option<ApproxSplitKey>> {
         // `keyspace_id` is cached when the range is created, but range bounds
         // can be replaced by merge/recovery code. Re-derive the ID before
@@ -1237,9 +1263,26 @@ impl Shard {
             return Ok(None);
         }
 
+        let region_range = data.data_bound();
+        let mut region_metadata_complete = true;
+        for table in data
+            .unloaded_tbls
+            .values()
+            .filter(|table| table.is_sst_file() && (table.level == 0 || table.cf == WRITE_CF as i8))
+        {
+            if table.overlap_bound(range) {
+                return Ok(None);
+            }
+            if table.overlap_bound(region_range) {
+                region_metadata_complete = false;
+            }
+        }
+        let fallback_range =
+            (allow_region_fallback && region_metadata_complete).then_some(region_range);
+        let search_range = fallback_range.unwrap_or(range);
         let mut tables = Vec::new();
         let mut add_table = |table: &SsTable| {
-            if table.entries > 0 && table.overlap_bound(range) {
+            if table.entries > 0 && table.overlap_bound(search_range) {
                 tables.push(table.clone());
             }
         };
@@ -1255,30 +1298,33 @@ impl Shard {
         }
         HALF_SPLIT_TABLES_HISTOGRAM.observe(tables.len() as f64);
 
-        if data.unloaded_tbls.values().any(|table| {
-            table.is_sst_file()
-                && (table.level == 0 || table.cf == WRITE_CF as i8)
-                && table.overlap_bound(range)
-        }) {
-            return Ok(None);
-        }
-
         let mut sst_start_keys: Vec<_> = tables
             .iter()
-            .filter(|table| range.exclusive_overlap_key(table.smallest()))
+            .filter(|table| search_range.exclusive_overlap_key(table.smallest()))
             .map(|table| OwnedInnerKey::new(table.clone_smallest()))
             .collect();
         sst_start_keys.sort_unstable_by(|a, b| a.as_ref().cmp(&b.as_ref()));
         sst_start_keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
-        if !sst_start_keys.is_empty() {
-            let split_key = sst_start_keys[sst_start_keys.len() / 2].as_ref();
-            if range.exclusive_overlap_key(split_key) {
-                let outer_key = self.to_outer_key(split_key);
-                return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
-            }
+        let first = sst_start_keys.partition_point(|key| key.as_ref() <= range.lower_bound);
+        let last = sst_start_keys.partition_point(|key| key.as_ref() < range.upper_bound);
+        if first < last {
+            let outer_key = self.to_outer_key(sst_start_keys[first + (last - first) / 2].as_ref());
+            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
         }
 
-        tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size).then_with(|| a.id().cmp(&b.id())));
+        let mut fallback = fallback_range.and_then(|_| {
+            sst_start_keys
+                .get(sst_start_keys.len() / 2)
+                .map(|key| ApproxSplitKey::Sst(Key::from_raw(&self.to_outer_key(key.as_ref()))))
+        });
+        // Spend the shared budget on hot-span tables first. Remember a Region
+        // candidate, but return it only after the in-span search is exhausted.
+        tables.sort_unstable_by(|a, b| {
+            b.overlap_bound(range)
+                .cmp(&a.overlap_bound(range))
+                .then_with(|| b.kv_size.cmp(&a.kv_size))
+                .then_with(|| a.id().cmp(&b.id()))
+        });
         let mut index_errors = 0u64;
         let mut last_index_err = None;
         // Permit multiple overlapping L0s as well as the stable levels, while
@@ -1286,19 +1332,42 @@ impl Shard {
         // indexes and failed loads too, so cache state cannot bypass the cap.
         let mut remaining_index_bytes = max_index_bytes;
         for (attempt, table) in tables.iter().enumerate() {
+            if !table.overlap_bound(range) && fallback.is_some() {
+                break;
+            }
             let index_bytes = table.current_index_size();
-            if attempt >= max_index_files || index_bytes > remaining_index_bytes {
+            if attempt >= max_index_files {
                 HALF_SPLIT_INDEX_BUDGET_EXHAUSTED.inc();
                 break;
             }
+            if index_bytes > remaining_index_bytes {
+                // A large SST must not hide later, smaller overlapping SSTs
+                // whose indexes may still fit the remaining budget.
+                HALF_SPLIT_INDEX_BUDGET_EXHAUSTED.inc();
+                continue;
+            }
             remaining_index_bytes -= index_bytes;
-            match Self::in_span_block_key(table, range) {
-                Ok(Some(inner)) => {
-                    Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
-                    let outer_key = self.to_outer_key(inner.as_ref());
-                    return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+            match Self::in_span_block_keys(
+                table,
+                range,
+                fallback_range.filter(|_| fallback.is_none()),
+            ) {
+                Ok((hot_key, region_key)) => {
+                    if let Some(inner) = hot_key {
+                        Self::report_half_split_index_errors(
+                            self.id,
+                            index_errors,
+                            &last_index_err,
+                        );
+                        let outer_key = self.to_outer_key(inner.as_ref());
+                        return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+                    }
+                    if let Some(inner) = region_key {
+                        fallback = Some(ApproxSplitKey::Block(Key::from_raw(
+                            &self.to_outer_key(inner.as_ref()),
+                        )));
+                    }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     // Keep looking at other overlapping SSTs so a later table or
                     // the last-resort bucket fallback can still run.
@@ -1308,7 +1377,7 @@ impl Shard {
             }
         }
         Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
-        Ok(None)
+        Ok(fallback)
     }
 
     fn report_half_split_index_errors(
@@ -1329,10 +1398,14 @@ impl Shard {
         );
     }
 
-    /// Picks a block start strictly inside `range`. `seek_block` can return a
-    /// bound key when the seek key equals the index common prefix; those keys
-    /// are skipped instead of changing global seek semantics.
-    fn in_span_block_key(table: &SsTable, range: DataBound<'_>) -> Result<Option<OwnedInnerKey>> {
+    /// Reads one index for the preferred span and, on a miss, the optional
+    /// Region fallback. Candidates are strictly internal; bound keys returned
+    /// by `seek_block` at the common prefix are skipped locally.
+    fn in_span_block_keys(
+        table: &SsTable,
+        range: DataBound<'_>,
+        fallback_range: Option<DataBound<'_>>,
+    ) -> Result<(Option<OwnedInnerKey>, Option<OwnedInnerKey>)> {
         #[cfg(test)]
         {
             HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().push(table.id()));
@@ -1344,32 +1417,41 @@ impl Shard {
             }
         }
         let index = table.try_load_index(false)?;
-        let mut first = index.seek_block(range.lower_bound);
-        let last = index.seek_block_bigger_or_equal(range.upper_bound);
-        while first < last {
-            let key = index.clone_block_key(first);
-            if range.exclusive_overlap_key(key.as_ref()) {
-                break;
+        let key_in_range = |range: DataBound<'_>| {
+            let mut first = index.seek_block(range.lower_bound);
+            let last = index.seek_block_bigger_or_equal(range.upper_bound);
+            while first < last {
+                let key = index.clone_block_key(first);
+                if range.exclusive_overlap_key(key.as_ref()) {
+                    break;
+                }
+                first += 1;
             }
-            first += 1;
-        }
-        let mut end = last;
-        while end > first {
-            let key = index.clone_block_key(end - 1);
-            if range.exclusive_overlap_key(key.as_ref()) {
-                break;
+            let mut end = last;
+            while end > first {
+                let key = index.clone_block_key(end - 1);
+                if range.exclusive_overlap_key(key.as_ref()) {
+                    break;
+                }
+                end -= 1;
             }
-            end -= 1;
-        }
-        if first >= end {
-            return Ok(None);
-        }
-        let mid = index.clone_block_key(first + (end - first) / 2);
-        if range.exclusive_overlap_key(mid.as_ref()) {
-            Ok(Some(mid))
+            if first >= end {
+                return None;
+            }
+            let mid = index.clone_block_key(first + (end - first) / 2);
+            if range.exclusive_overlap_key(mid.as_ref()) {
+                Some(mid)
+            } else {
+                None
+            }
+        };
+        let hot_key = key_in_range(range);
+        let region_key = if hot_key.is_none() {
+            fallback_range.and_then(key_in_range)
         } else {
-            Ok(None)
-        }
+            None
+        };
+        Ok((hot_key, region_key))
     }
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
@@ -5283,21 +5365,43 @@ mod tests {
         // must not bypass either the file cap or the cumulative byte cap.
         assert!(
             shard
-                .approx_split_with_index_budget(b"b", b"y", 1, bytes)
+                .approx_split_with_index_budget(b"b", b"y", 1, bytes, false)
                 .unwrap()
                 .is_none()
         );
         assert!(
             shard
-                .approx_split_with_index_budget(b"b", b"y", 2, bytes - 1)
+                .approx_split_with_index_budget(b"b", b"y", 2, bytes - 1, false)
                 .unwrap()
                 .is_none()
         );
         let Some(ApproxSplitKey::Block(key)) = shard
-            .approx_split_with_index_budget(b"b", b"y", 2, bytes)
+            .approx_split_with_index_budget(b"b", b"y", 2, bytes, false)
             .unwrap()
         else {
             panic!("the second index should be usable within both budgets");
+        };
+        assert_eq!(key.to_raw().unwrap(), b"m");
+
+        // The Region fallback shares the failed hot-span load's budget. Neither
+        // SST starts inside this Region, and only the second index has a usable
+        // block outside the hot span.
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_range(ShardRange::new(b"a", b"z"));
+        shard.set_data_opt(data.build(), false);
+        for (files, byte_limit) in [(1, bytes), (2, bytes - 1)] {
+            assert!(
+                shard
+                    .approx_split_with_index_budget(b"b", b"c", files, byte_limit, true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let Some(ApproxSplitKey::Block(key)) = shard
+            .approx_split_with_index_budget(b"b", b"c", 2, bytes, true)
+            .unwrap()
+        else {
+            panic!("Region fallback should use the remaining index budget");
         };
         assert_eq!(key.to_raw().unwrap(), b"m");
     }

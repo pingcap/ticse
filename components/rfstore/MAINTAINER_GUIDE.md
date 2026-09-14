@@ -1161,7 +1161,12 @@ Flow stats reporting.
   last-resort liveness, the middle internal bucket of the current Region. The
   last step is used only when SST metadata has no in-span candidate and valid
   buckets exist. It may sit outside the hot span so a still-hot Region can keep
-  shrinking. Missing, stale, or unordered buckets skip that last step. The
+  shrinking. When no usable internal bucket exists (including missing, stale,
+  unordered, or disabled buckets), a Region-wide WRITE SST/block key is the
+  last resort after the hot-span search. It shares the same metadata pass and
+  index budget, never scans rows or reloads an index, and can cut cold data
+  to let the hot Region keep shrinking. If no candidate fits the budget or
+  metadata is incomplete, the check can still return no key. The
   worker resolves the current active Shard by Region ID and version, and its
   store-wide single-flight scheduler drops new attempts while one is pending or
   running. The result returns through the current peer FSM for leader, epoch,

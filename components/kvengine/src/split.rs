@@ -476,8 +476,10 @@ impl Engine {
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
+            let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
+            old_shard.set_encryption_state(EncryptionState::Disabled);
             // Cross-keyspace commit-merge keeps the merge *target* shard id but removes its
             // encryption properties, so deregister the current encryption key for the merge
             // target shard to avoid leaving a stale `shard_id -> key` mapping in memory.

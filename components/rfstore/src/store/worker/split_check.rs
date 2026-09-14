@@ -142,15 +142,30 @@ impl Runnable for Runner {
                     CHECK_SPLIT_COUNTER.ignore.inc();
                     return;
                 };
-                let split_key = match shard.approx_split(&start_key, &end_key) {
+                // With no usable bucket fallback, retain a Region-wide SST key
+                // from the same search instead of running a second index pass.
+                let (candidate, valid_start, valid_end) = if fallback_key.is_none() {
+                    (
+                        shard.approx_split_with_region_fallback(&start_key, &end_key),
+                        shard.outer_start.as_ref(),
+                        shard.outer_end.as_ref(),
+                    )
+                } else {
+                    (
+                        shard.approx_split(&start_key, &end_key),
+                        start_key.as_slice(),
+                        end_key.as_slice(),
+                    )
+                };
+                let split_key = match candidate {
                     Ok(Some(ApproxSplitKey::Sst(key)))
-                        if outer_key_strictly_inside(&key, &start_key, &end_key) =>
+                        if outer_key_strictly_inside(&key, valid_start, valid_end) =>
                     {
                         LOAD_BASE_SPLIT_EVENT.fallback_sst.inc();
                         key
                     }
                     Ok(Some(ApproxSplitKey::Block(key)))
-                        if outer_key_strictly_inside(&key, &start_key, &end_key) =>
+                        if outer_key_strictly_inside(&key, valid_start, valid_end) =>
                     {
                         LOAD_BASE_SPLIT_EVENT.fallback_block.inc();
                         key

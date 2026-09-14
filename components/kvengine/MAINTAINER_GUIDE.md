@@ -650,6 +650,12 @@ ID against both outer range bounds before converting an inner candidate back to
 an outer key; ranges spanning multiple keyspaces are skipped because inner keys
 do not retain their source keyspace. Related unloaded WRITE/L0 SSTs make the
 result incomplete, so this returns no key. Row data is never scanned.
+When load split has no usable bucket fallback, it can request a Region-wide
+SST/block key as a last resort. Hot-span keys retain priority. Both ranges use
+one metadata pass and a shared index budget; a loaded index is searched for
+both ranges without reading it twice. A remembered Region SST start avoids
+index reads outside the hot span. Unloaded WRITE/L0 metadata outside the span
+disables only the Region-wide fallback, not the hot-span search.
 
 ### 10.4 File Types
 
