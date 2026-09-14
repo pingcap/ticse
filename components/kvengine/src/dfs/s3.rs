@@ -3940,7 +3940,8 @@ mod tests {
             .unwrap_err();
         assert!(
             format!("{err:?}").contains(GCS_GENERATION_HEADER),
-            "unexpected error: {err:?}"
+            "unexpected error: {:?}",
+            err
         );
     }
 
