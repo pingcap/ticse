@@ -34,7 +34,7 @@ use rusoto_s3::{
 };
 use tikv_util::{
     box_join_err,
-    config::ReadableSize,
+    config::{ReadableDuration, ReadableSize},
     errors::BoxError,
     sys::thread::ThreadBuildWrapper,
     time::{Instant, Limiter},
@@ -3854,6 +3854,17 @@ mod tests {
         );
     }
 
+    /// Retry-free options for the mocked retain tests: a mock that does not
+    /// answer the way the code expects should fail the test immediately rather
+    /// than spin in the retry loop until the harness times it out.
+    fn no_retry_conn_options() -> ConnOptions {
+        ConnOptions {
+            max_retry_count: 0,
+            retry_sleep_interval: ReadableDuration::millis(1),
+            ..ConnOptions::default()
+        }
+    }
+
     #[test]
     fn test_gcs_retain_rewrites_with_source_generation_and_no_custom_time() {
         // Undoing a delete marker on GCS has to clear Custom-Time, and only a
@@ -3867,8 +3878,9 @@ mod tests {
         let copies = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = copies.clone();
         let dispatcher = MockRequestDispatcher::with_status(200)
+            // No Content-Length: it would truncate the body the copy checks for,
+            // and the HEADs here only need the metadata headers.
             .with_body("<CopyObjectResult></CopyObjectResult>")
-            .with_header("Content-Length", "1")
             .with_header(GCS_DELETED_METADATA_HEADER, "true")
             .with_header(GCS_GENERATION_HEADER, "1789353629659704")
             .with_request_checker(move |request| {
@@ -3895,7 +3907,7 @@ mod tests {
             "auto".to_string(),
             "bucket".to_string(),
             "prefix".to_string(),
-            ConnOptions::default(),
+            no_retry_conn_options(),
             false,
         );
 
@@ -3918,7 +3930,6 @@ mod tests {
         // report a retain that did not happen.
         let dispatcher = MockRequestDispatcher::with_status(200)
             .with_body("<CopyObjectResult></CopyObjectResult>")
-            .with_header("Content-Length", "1")
             .with_header(GCS_DELETED_METADATA_HEADER, "true")
             .with_request_checker(|request| {
                 assert_ne!(
@@ -3933,7 +3944,7 @@ mod tests {
             "auto".to_string(),
             "bucket".to_string(),
             "prefix".to_string(),
-            ConnOptions::default(),
+            no_retry_conn_options(),
             false,
         );
 
