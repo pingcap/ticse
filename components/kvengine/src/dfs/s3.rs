@@ -211,11 +211,57 @@ impl CloudProvider {
 
 const GCS_AUTH_MODE_OAUTH: &str = "oauth";
 const GCS_CUSTOM_TIME_HEADER: &str = "x-goog-custom-time";
-/// How far ahead to push custom-time when a file is retained.
-///
-/// Far enough that `daysSinceCustomTime` never fires, near enough that GCS
-/// accepts it: year 9999 is rejected outright (as a 503, not a 400).
-const GCS_RETAINED_CUSTOM_TIME_YEARS: i64 = 100;
+const GCS_COPY_SOURCE_GENERATION_HEADER: &str = "x-goog-copy-source-generation";
+const GCS_GENERATION_HEADER: &str = "x-goog-generation";
+
+/// GCS-only knobs on a copy. Both are ignored on every other provider, so a
+/// caller that does not care about GCS passes `GcsCopyOpts::default()`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GcsCopyOpts<'a> {
+    /// Value for `x-goog-custom-time`.
+    ///
+    /// Setting it is what makes a delete marker visible to the bucket lifecycle
+    /// rule: lifecycle can select on `daysSinceCustomTime` but cannot match
+    /// tags or custom metadata, so the marker has to carry a timestamp as well
+    /// as the `deleted` metadata the engine itself reads.
+    ///
+    /// It is an explicit argument rather than something inferred from the
+    /// tagging, because an unrelated copy that happens to carry tags must not
+    /// have its lifecycle clock rewritten.
+    custom_time: Option<&'a str>,
+    /// Value for `x-goog-copy-source-generation`.
+    ///
+    /// Pinning the source generation is what turns a copy whose source and
+    /// destination are the same object into a real rewrite. Without it GCS
+    /// treats that copy as an in-place metadata update: custom metadata is
+    /// replaced but Custom-Time survives, and Custom-Time can neither be
+    /// removed nor moved backwards through a metadata update. With it, the
+    /// object is rewritten and Custom-Time is gone - which is the only way to
+    /// undo a delete marker.
+    ///
+    /// It also makes the request fail (404) if the object changed in between,
+    /// so a concurrent write cannot be silently overwritten.
+    source_generation: Option<&'a str>,
+}
+
+impl<'a> GcsCopyOpts<'a> {
+    /// Stamps the lifecycle clock. Used when marking a file deleted.
+    fn with_custom_time(custom_time: &'a str) -> Self {
+        Self {
+            custom_time: Some(custom_time),
+            ..Self::default()
+        }
+    }
+
+    /// Rewrites the object in place, clearing Custom-Time. Used when undoing a
+    /// delete marker.
+    fn rewriting_generation(generation: &'a str) -> Self {
+        Self {
+            source_generation: Some(generation),
+            ..Self::default()
+        }
+    }
+}
 
 /// Formats an instant the way GCS wants `x-goog-custom-time`: RFC 3339, UTC,
 /// second precision.
@@ -235,13 +281,6 @@ fn gcs_custom_time(at: std::time::SystemTime) -> String {
 
 fn gcs_custom_time_now() -> String {
     gcs_custom_time(std::time::SystemTime::now())
-}
-
-fn gcs_custom_time_retained() -> String {
-    let ahead = std::time::Duration::from_secs(
-        (GCS_RETAINED_CUSTOM_TIME_YEARS * 365 * 24 * 60 * 60) as u64,
-    );
-    gcs_custom_time(std::time::SystemTime::now() + ahead)
 }
 
 /// Whether to authenticate to GCS with a bearer token instead of SigV4.
@@ -1559,7 +1598,7 @@ impl S3FsCore {
         target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
-        gcs_custom_time: Option<&str>,
+        gcs: GcsCopyOpts<'_>,
     ) -> Result<(), dfs::Error> {
         let full_source_key = format!("/{}/{}", self.bucket, source_key);
         self.raw_copy_object(
@@ -1567,7 +1606,7 @@ impl S3FsCore {
             target_key,
             target_tagging,
             target_storage_class,
-            gcs_custom_time,
+            gcs,
         )
         .await
     }
@@ -1585,31 +1624,26 @@ impl S3FsCore {
         target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
-        gcs_custom_time: Option<&str>,
+        gcs: GcsCopyOpts<'_>,
     ) -> Result<(), dfs::Error> {
         self.raw_copy_object_impl(
             source_key,
             target_key,
             target_tagging,
             target_storage_class,
-            gcs_custom_time,
+            gcs,
         )
         .await
     }
 
-    /// `gcs_custom_time` stamps `x-goog-custom-time` on the target. It is the
-    /// only thing GCS lifecycle can select on - it cannot match tags or custom
-    /// metadata - so the logical-delete marker has to carry it. It is an
-    /// explicit argument rather than something inferred from `target_tagging`
-    /// because an unrelated copy that happens to carry tags must not have its
-    /// lifecycle clock rewritten.
+    /// `gcs` carries the GCS-only headers; see [`GcsCopyOpts`].
     async fn raw_copy_object_impl(
         &self,
         source_key: &str,
         target_key: &str,
         target_tagging: Option<&Tagging>,
         target_storage_class: Option<&str>,
-        gcs_custom_time: Option<&str>,
+        gcs: GcsCopyOpts<'_>,
     ) -> Result<(), dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1634,9 +1668,12 @@ impl S3FsCore {
                     req.add_header("x-amz-tagging-directive", "REPLACE");
                 }
             }
-            if let Some(custom_time) = gcs_custom_time {
-                if self.is_on_gcs() {
+            if self.is_on_gcs() {
+                if let Some(custom_time) = gcs.custom_time {
                     req.add_header(GCS_CUSTOM_TIME_HEADER, custom_time);
+                }
+                if let Some(generation) = gcs.source_generation {
+                    req.add_header(GCS_COPY_SOURCE_GENERATION_HEADER, generation);
                 }
             }
             if let Some(target_storage_class) = target_storage_class.as_ref() {
@@ -1754,28 +1791,56 @@ impl S3FsCore {
     }
 
     pub async fn retain_file(&self, file_key: &str) -> Result<(), dfs::Error> {
-        if self.is_removed(file_key).await? {
-            let empty_tagging = Tagging::default();
-            // Clearing the marker is not enough on GCS: custom-time survives a
-            // metadata REPLACE and cannot be cleared or moved back, so the only
-            // way to stop lifecycle from deleting a file we just un-deleted is
-            // to push the stamp far enough out that the condition never fires.
-            //
-            // The cost is that this object can never be lifecycle-deleted
-            // again; if it is removed later it leaks rather than expiring.
-            // Retain is a restore-path operation, so that trade is a leak
-            // instead of data loss.
-            let custom_time = self.is_on_gcs().then(gcs_custom_time_retained);
-            self.copy_object(
-                file_key,
-                file_key,
-                Some(&empty_tagging),
-                Some(self.storage_class_str(StorageClass::Default)),
-                custom_time.as_deref(),
-            )
-            .await?;
+        if !self.is_removed(file_key).await? {
+            return Ok(());
         }
-        Ok(())
+        let empty_tagging = Tagging::default();
+        let default_storage_class = Some(self.storage_class_str(StorageClass::Default));
+        if !self.is_on_gcs() {
+            return self
+                .copy_object(
+                    file_key,
+                    file_key,
+                    Some(&empty_tagging),
+                    default_storage_class,
+                    GcsCopyOpts::default(),
+                )
+                .await;
+        }
+        // On GCS the delete marker is two things - the `deleted` metadata the
+        // engine reads, and the Custom-Time the bucket lifecycle rule matches -
+        // and both have to go. A plain self-copy only clears the first: GCS
+        // treats a copy whose source and destination name the same object as an
+        // in-place metadata update, and Custom-Time survives one.
+        //
+        // Leaving Custom-Time behind is not merely untidy. It keeps lifecycle
+        // armed on a file that was just un-deleted, and it makes the file
+        // impossible to ever mark again, because the next `remove` would have
+        // to set Custom-Time to an earlier instant and GCS rejects the whole
+        // request ("Custom time cannot be decreased") - silently, since the
+        // caller discards that result.
+        //
+        // Pinning the source generation turns the same request into a real
+        // rewrite, which does clear Custom-Time, and makes it fail rather than
+        // clobber anything if the object changed since the HEAD below.
+        let generation = self
+            .head_object(file_key.to_string(), file_key.to_string())
+            .await?
+            .get(GCS_GENERATION_HEADER)
+            .map(|generation| generation.trim().to_string())
+            .ok_or_else(|| {
+                Error::Other(format!(
+                    "GCS HEAD of {file_key} has no {GCS_GENERATION_HEADER}"
+                ))
+            })?;
+        self.copy_object(
+            file_key,
+            file_key,
+            Some(&empty_tagging),
+            default_storage_class,
+            GcsCopyOpts::rewriting_generation(&generation),
+        )
+        .await
     }
 
     /// Choose proper storage class for removed files.
@@ -2367,13 +2432,17 @@ impl Dfs for S3Fs {
         // On GCS this stamp is what actually gets the object deleted later: the
         // `deleted` marker is custom metadata, which lifecycle cannot match on.
         let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
+        let gcs = match custom_time.as_deref() {
+            Some(custom_time) => GcsCopyOpts::with_custom_time(custom_time),
+            None => GcsCopyOpts::default(),
+        };
         let _ = self
             .copy_object(
                 &file_key,
                 &file_key,
                 Some(&target_tagging),
                 target_storage_class,
-                custom_time.as_deref(),
+                gcs,
             )
             .await;
     }
@@ -2578,7 +2647,7 @@ impl Dfs for S3Fs {
             target_key,
             target_tagging,
             target_storage_class,
-            None,
+            GcsCopyOpts::default(),
         )
         .await
     }
@@ -3786,19 +3855,93 @@ mod tests {
     }
 
     #[test]
-    fn test_gcs_retained_custom_time_is_far_future() {
-        // Retaining has to push the stamp beyond any lifecycle window, because
-        // custom-time cannot be cleared or moved back. Year 9999 is rejected by
-        // GCS, so the value has to stay within a sane range as well.
-        let retained = gcs_custom_time_retained();
-        let year: i32 = retained[..4].parse().unwrap();
-        assert!(year > 2100, "retained custom time too near: {}", retained);
-        assert!(
-            year < 9999,
-            "retained custom time out of range: {}",
-            retained
+    fn test_gcs_retain_rewrites_with_source_generation_and_no_custom_time() {
+        // Undoing a delete marker on GCS has to clear Custom-Time, and only a
+        // rewrite does that. The request must therefore pin the source
+        // generation, and must not carry a Custom-Time of its own: sending one
+        // would re-arm the very lifecycle rule being undone.
+        let head = MockRequestDispatcher::with_status(200)
+            .with_header("Content-Length", "1")
+            .with_header("x-goog-meta-deleted", "true")
+            .with_header(GCS_GENERATION_HEADER, "1789353629659704");
+        let copy = MockRequestDispatcher::with_status(200)
+            .with_body("<CopyObjectResult></CopyObjectResult>")
+            .with_request_checker(|request| {
+                if request.method != "PUT" {
+                    return;
+                }
+                assert_eq!(
+                    request
+                        .headers()
+                        .get(GCS_COPY_SOURCE_GENERATION_HEADER)
+                        .unwrap()[0],
+                    b"1789353629659704"
+                );
+                assert!(
+                    !request.headers().contains_key(GCS_CUSTOM_TIME_HEADER),
+                    "retain must not stamp custom-time"
+                );
+            });
+        // is_removed HEADs, then retain HEADs again for the generation, then copies.
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+            MockRequestDispatcher::with_status(200)
+                .with_header("Content-Length", "1")
+                .with_header("x-goog-meta-deleted", "true"),
+            head,
+            copy,
+        ]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
         );
-        assert!(retained.ends_with('Z'));
+
+        core.runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_gcs_retain_fails_when_head_has_no_generation() {
+        // Without a generation the copy would silently degrade into an
+        // in-place metadata update that leaves Custom-Time behind, so refuse
+        // rather than report a retain that did not happen.
+        let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+            MockRequestDispatcher::with_status(200)
+                .with_header("Content-Length", "1")
+                .with_header("x-goog-meta-deleted", "true"),
+            MockRequestDispatcher::with_status(200)
+                .with_header("Content-Length", "1")
+                .with_header("x-goog-meta-deleted", "true"),
+        ]);
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        );
+
+        let err = core
+            .runtime
+            .as_ref()
+            .unwrap()
+            .block_on(core.retain_file("prefix/key"))
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains(GCS_GENERATION_HEADER),
+            "unexpected error: {err:?}"
+        );
     }
 
     /// Multipart upload against a real GCS bucket, over the OAuth dispatcher.
@@ -3919,7 +4062,7 @@ mod tests {
                 "prefix/key",
                 Some(&Tagging::new_single_deleted()),
                 None,
-                None,
+                GcsCopyOpts::default(),
             ))
             .unwrap();
     }
