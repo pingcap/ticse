@@ -689,6 +689,7 @@ pub struct KeyspaceConfigEncryption {
 /// Mirrors pd-cse `pkg/storage/endpoint/tso_keyspace_group.go`
 /// `KeyspaceGroup`; the JSON field names are kebab-case. `split-state` and
 /// `merge-state` from GET responses are ignored.
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct KeyspaceGroupParams {
@@ -700,6 +701,7 @@ pub struct KeyspaceGroupParams {
 
 /// Mirrors pd-cse `pkg/storage/endpoint/tso_keyspace_group.go`
 /// `KeyspaceGroupMember`.
+#[cfg(any(test, feature = "testexport"))]
 #[derive(Default, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct KeyspaceGroupMemberParams {
