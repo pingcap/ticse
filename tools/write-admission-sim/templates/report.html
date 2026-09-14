@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Write admission simulation</title>
+  <style>
+    body {
+      font: 15px system-ui, sans-serif;
+      color: #192e40;
+      background: #f5f7fa;
+      margin: 32px auto;
+      max-width: 1280px;
+      padding: 0 20px;
+    }
+    h1 { margin-bottom: 8px; }
+    p { line-height: 1.7; }
+    .warning { padding: 16px; background: #fff3d4; border-left: 4px solid #bf8c16; }
+    section {
+      background: white;
+      padding: 20px;
+      margin: 20px 0;
+      border: 1px solid #dce4eb;
+      border-radius: 8px;
+      overflow-x: auto;
+    }
+    table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+    td, th { padding: 8px; text-align: right; border-bottom: 1px solid #e8edf1; }
+    td:first-child, th:first-child { text-align: left; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    svg { width: 100%; height: 220px; }
+    label { margin-right: 24px; }
+    select { padding: 6px; }
+    small { color: #536475; }
+  </style>
+</head>
+<body>
+  <h1>Write admission · 本机模拟</h1>
+  <p class="warning">
+    生产 admission 状态机 + 虚拟时间 + 合成写路径。这里的延迟与吞吐不是 TiKV 实测值，
+    不能用于 SKU 容量标定或 latency SLO 验收。压力直接注入仅验证状态机反应。
+  </p>
+  <p id="identity"></p>
+  <label>模式 <select id="mode"></select></label>
+  <label>租户 <select id="tenant"></select></label>
+  <main id="content"></main>
+  <details>
+    <summary>有效配置、完整结果和来源 SHA-256</summary>
+    <pre id="raw"></pre>
+  </details>
+  <script type="application/json" id="data">__REPORT_JSON__</script>
+  <script>
+    const report = JSON.parse(document.getElementById('data').textContent);
+    const mode = document.getElementById('mode');
+    const tenant = document.getElementById('tenant');
+    const fmt = value => value == null ? 'N/A' : Number(value).toFixed(3);
+
+    function option(select, value, label) {
+      const element = document.createElement('option');
+      element.value = value;
+      element.textContent = label;
+      select.append(element);
+    }
+
+    report.runs.forEach((run, index) => option(mode, index, run.mode));
+    report.config.tenants.forEach((item, index) => option(tenant, index, item.name));
+    document.getElementById('identity').textContent =
+      'Controller SHA-256: ' + report.controller_sha256;
+    document.getElementById('raw').textContent = JSON.stringify(report, null, 2);
+
+    function section(title) {
+      const element = document.createElement('section');
+      const heading = document.createElement('h2');
+      heading.textContent = title;
+      element.append(heading);
+      document.getElementById('content').append(element);
+      return element;
+    }
+
+    function table(parent, headers, rows) {
+      const element = document.createElement('table');
+      const heading = document.createElement('tr');
+      headers.forEach(value => {
+        const cell = document.createElement('th');
+        cell.textContent = value;
+        heading.append(cell);
+      });
+      element.append(heading);
+      rows.forEach(values => {
+        const row = document.createElement('tr');
+        values.forEach(value => {
+          const cell = document.createElement('td');
+          cell.textContent = value;
+          row.append(cell);
+        });
+        element.append(row);
+      });
+      parent.append(element);
+    }
+
+    function chart(title, series) {
+      const parent = section(title);
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('viewBox', '0 0 1100 220');
+      svg.setAttribute('role', 'img');
+      svg.setAttribute('aria-label', title);
+      const all = series.flatMap(line => line.values).filter(point => point[1] != null);
+      if (!all.length) {
+        parent.append('N/A');
+        return;
+      }
+      const xmax = all.reduce((max, point) => Math.max(max, point[0]), 1);
+      const ymax = all.reduce((max, point) => Math.max(max, point[1]), 0.001);
+      const colors = ['#176bba', '#de6829', '#279562'];
+      series.forEach((line, index) => {
+        const label = document.createElement('small');
+        label.textContent = line.name + '　';
+        label.style.color = colors[index];
+        parent.append(label);
+        const segments = [];
+        let current = [];
+        line.values.forEach(([x, y]) => {
+          if (y == null) {
+            segments.push(current);
+            current = [];
+          } else {
+            current.push((60 + 1000 * x / xmax) + ',' + (190 - 160 * y / ymax));
+          }
+        });
+        segments.push(current);
+        segments.forEach(points => {
+          const polyline = document.createElementNS(svg.namespaceURI, 'polyline');
+          polyline.setAttribute('points', points.join(' '));
+          polyline.setAttribute('fill', 'none');
+          polyline.setAttribute('stroke', colors[index]);
+          polyline.setAttribute('stroke-width', '2');
+          svg.append(polyline);
+        });
+      });
+      const annotation = document.createElementNS(svg.namespaceURI, 'text');
+      annotation.setAttribute('x', '5');
+      annotation.setAttribute('y', '15');
+      annotation.textContent = 'max=' + fmt(ymax) + ' · x: 0–' + fmt(xmax) + ' s';
+      svg.append(annotation);
+      parent.append(svg);
+    }
+
+    function render() {
+      document.getElementById('content').replaceChildren();
+      const run = report.runs[Number(mode.value)];
+      const selected = Number(tenant.value);
+      const counts = section('完成与拒绝计数');
+      table(
+        counts,
+        ['租户', 'offered', 'submitted', 'suppressed', 'admitted', 'completed', 'rejected', 'unfinished'],
+        run.counts.map(([name, value]) => [
+          name, value.offered, value.submitted, value.suppressed, value.admitted,
+          value.completed, value.rejected, value.unfinished
+        ])
+      );
+      const note = document.createElement('p');
+      note.textContent =
+        '请求全部 drain: ' + run.fully_drained +
+        '；cooldown 完成: ' + run.cooldown_completed +
+        '；最终 memtable=' + fmt(run.final_memtable_bytes) +
+        ' B，L0=' + fmt(run.final_l0_bytes) +
+        ' B。P99 仅统计完成请求，必须同时看未完成/拒绝数。';
+      counts.append(note);
+
+      const phases = section(
+        '阶段汇总（按完成时间分窗；前 ' + report.config.warmup_ms / 1000 + ' 秒含 Bootstrap）'
+      );
+      table(
+        phases,
+        ['时间 s', '完成 QPS', '延迟 P99 ms', '准入等待均值 ms', 'Flow 等待均值 ms'],
+        run.phases.map(window => {
+          const value = window.tenants[selected];
+          return [
+            window.start_ms / 1000 + '–' + window.end_ms / 1000,
+            fmt(value.completed_qps), fmt(value.latency.p99_ms),
+            fmt(value.admission_wait.mean_ms), fmt(value.flow_wait.mean_ms)
+          ];
+        })
+      );
+      chart(
+        '同配置 Off / Auto 完成请求 P99 · ms',
+        report.runs.map(item => ({
+          name: item.mode,
+          values: item.windows.map(window => [
+            window.end_ms / 1000, window.tenants[selected].latency.p99_ms
+          ])
+        }))
+      );
+      chart(
+        '等待分布 P99 · ms',
+        [
+          ['准入', 'admission_wait'],
+          ['WAL 排队+执行', 'wal_wait_and_service'],
+          ['Apply 排队+执行', 'apply_wait_and_service']
+        ].map(([name, key]) => ({
+          name,
+          values: run.windows.map(window => [
+            window.end_ms / 1000, window.tenants[selected][key].p99_ms
+          ])
+        }))
+      );
+      chart('预算 · byte-equivalent / s', [{
+        name: 'rate（Open / 无预算为 N/A）',
+        values: run.pressure.map(point => [point.time_ms / 1000, point.rate])
+      }]);
+      chart('LSM live / sampled ratio', [
+        { name: 'live', values: run.pressure.map(point => [point.time_ms / 1000, point.lsm_live_ratio]) },
+        { name: 'sampled', values: run.pressure.map(point => [point.time_ms / 1000, point.lsm_sample_ratio]) }
+      ]);
+      chart('WAL raw / adjusted age · ms', [
+        { name: 'raw', values: run.pressure.map(point => [point.time_ms / 1000, point.wal_age_ms]) },
+        { name: 'adjusted', values: run.pressure.map(point => [point.time_ms / 1000, point.wal_pressure_age_ms]) }
+      ]);
+
+      const transitions = section('完整状态／预算切换');
+      table(
+        transitions,
+        ['时间 s', '状态', '原因', '旧预算', '新预算', '近期成功准入成本率', 'tokens'],
+        run.transitions.map(item => [
+          item.time_ms / 1000, item.state, item.reason, fmt(item.previous_rate),
+          fmt(item.rate), fmt(item.recent_admitted_cost_rate), fmt(item.tokens)
+        ])
+      );
+    }
+
+    mode.onchange = render;
+    tenant.onchange = render;
+    render();
+  </script>
+</body>
+</html>

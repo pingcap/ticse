@@ -1,0 +1,7 @@
+{
+  "pipeline": { "wal_batch_pause_us": 50000 },
+  "tenants": [
+    { "name": "small", "id": 2, "start_ms": 0, "end_ms": 25000,
+      "qps": 300, "concurrency": 32, "bytes": 128, "keys": 1 }
+  ]
+}
