@@ -20,6 +20,7 @@ use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
+    retry::sleep_async,
     sys::disk,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
@@ -893,6 +894,10 @@ impl IaManagerCore {
         }
     }
 
+    /// Prefetches one segment into the IA cache.
+    ///
+    /// When `dfs` is provided, the caller must poll this future on a runtime
+    /// supported by that DFS implementation.
     pub async fn prefetch_segment(
         &self,
         ident: FileSegmentIdent,
@@ -916,6 +921,10 @@ impl IaManagerCore {
         .await
     }
 
+    /// Returns a handle for one cached or remotely loaded segment.
+    ///
+    /// When `dfs` is provided, the caller must poll this future on a runtime
+    /// supported by that DFS implementation.
     pub async fn get_segment_handle(
         &self,
         ident: FileSegmentIdent,
@@ -1369,7 +1378,7 @@ impl IaManager {
             if pending_tasks == 0 {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep_async(Duration::from_millis(100)).await;
         }
         Err(Error::IaMgr("wait for pending tasks timeout".to_string()))
     }
@@ -1825,6 +1834,76 @@ pub mod tests {
             .unwrap();
 
         assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 0);
+    }
+
+    #[test]
+    fn test_remote_read_with_finite_throttle_without_tokio_context() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from(vec![1; 110]),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 220,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 220,
+                },
+            })
+            .segment_size(110)
+            .dfs_concurrency(1, 1)
+            .remote_read_max_throughput(ReadableSize::kb(1))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        let ident = FileSegmentIdent::new(1, 0, 110);
+
+        let start = std::time::Instant::now();
+        let mut buf = [0; 110];
+        let mut read_at = ReadAt::new(&mut buf, 0, false);
+        tikv_util::future::block_on_timeout(
+            mgr.read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true),
+            Duration::from_secs(5),
+        )
+        .expect("remote IA read timed out")
+        .unwrap();
+
+        assert_eq!(buf, [1; 110]);
+        assert!(start.elapsed() >= Duration::from_millis(50));
+        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 110);
+
+        let mut cached_buf = [0; 110];
+        let mut cached_read_at = ReadAt::new(&mut cached_buf, 0, false);
+        tikv_util::future::block_on_timeout(
+            mgr.read_segment(
+                ident,
+                FileType::Sst,
+                None,
+                None,
+                &mut cached_read_at,
+                None,
+                true,
+            ),
+            Duration::from_secs(5),
+        )
+        .expect("cached IA read timed out")
+        .unwrap();
+
+        assert_eq!(cached_buf, buf);
+        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 110);
     }
 
     #[test]
