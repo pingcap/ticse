@@ -77,6 +77,21 @@ use crate::storage::{
     },
 };
 
+/// Safe point between fully processed mutations. `maybe_async` generates the
+/// async call by appending `_async`; the synchronous command path stays inert.
+#[inline]
+fn check_write_batch_reschedule(_completed_keys: usize) {}
+
+#[inline]
+async fn check_write_batch_reschedule_async(completed_keys: usize) {
+    // Check time once per small batch, avoiding clock reads for every key.
+    // Scheduler latches and owned MVCC guards already survive async storage
+    // waits; no engine TLS borrow or short-lived lock guard may reach this point.
+    if completed_keys % 32 == 0 {
+        tikv_util::cooperative_checkpoint().await;
+    }
+}
+
 /// Store Transaction scheduler commands.
 ///
 /// Learn more about our transaction system at
@@ -878,7 +893,9 @@ pub trait WriteCommand<S: Snapshot, L: LockManager>: CommandExt {
 #[macro_export]
 macro_rules! command_process_write {
     ($cmd:expr, $snapshot:expr, $context:expr, $sample:expr) => {{
-        if $snapshot.is_sync() {
+        // The synchronous command variant cannot reach cooperative checkpoints,
+        // even when all snapshot reads are local and immediately ready.
+        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
             if let Some(sample) = $sample.as_mut() {
                 let _guard = sample.observe_cpu();
                 $cmd.process_write($snapshot, $context)
@@ -897,13 +914,84 @@ macro_rules! command_process_write {
         }
     }};
     ($cmd:expr, $snapshot:expr, $context:expr) => {{
-        if $snapshot.is_sync() {
+        if $snapshot.is_sync() && !tikv_util::cooperative_safe_points_active() {
             $cmd.process_write($snapshot, $context)
         } else {
             let task = async { $cmd.process_write_async($snapshot, $context).await };
             task.await
         }
     }};
+}
+
+#[cfg(test)]
+mod fairness_tests {
+    use std::{
+        future::Future,
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
+
+    use futures::task::noop_waker;
+    use tikv_util::task_reschedule::PollRescheduleContextGuard;
+
+    struct LocalSnapshot;
+
+    impl LocalSnapshot {
+        fn is_sync(&self) -> bool {
+            true
+        }
+    }
+
+    struct CommandWithCheckpoint;
+
+    impl CommandWithCheckpoint {
+        fn process_write(self, _snapshot: LocalSnapshot, _context: ()) -> bool {
+            false
+        }
+
+        async fn process_write_async(self, _snapshot: LocalSnapshot, _context: ()) -> bool {
+            super::check_write_batch_reschedule_async(32).await;
+            true
+        }
+    }
+
+    struct Sample;
+
+    impl Sample {
+        fn observe_cpu(&self) -> Instant {
+            Instant::now()
+        }
+        async fn observe_cpu_async<F: Future>(&self, future: F) -> (Duration, F::Output) {
+            (Duration::ZERO, future.await)
+        }
+        fn add_cpu_time(&self, _duration: Duration) {}
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_local_writes_reach_checkpoints_with_or_without_quota() {
+        // Both macro forms must take the async branch for local snapshots when
+        // cooperative scheduling is active. The legacy path stays synchronous.
+        for active in [false, true] {
+            for sampled in [false, true] {
+                let mut future = Box::pin(async move {
+                    if sampled {
+                        let mut sample = Some(Sample);
+                        command_process_write!(CommandWithCheckpoint, LocalSnapshot, (), sample)
+                    } else {
+                        command_process_write!(CommandWithCheckpoint, LocalSnapshot, ())
+                    }
+                });
+                let _guard =
+                    active.then(|| PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO));
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                if active {
+                    assert!(future.as_mut().poll(&mut cx).is_pending());
+                }
+                assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(active));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -643,7 +643,7 @@ impl<K: PrewriteKind> Prewriter<K> {
         // If there are other errors, return other error prior to `AssertionFailed`.
         let mut assertion_failure = None;
 
-        for m in mem::take(&mut self.mutations) {
+        for (index, m) in mem::take(&mut self.mutations).into_iter().enumerate() {
             let pessimistic_action = m.pessimistic_action();
             let m = m.into_mutation();
             let key = m.key().clone();
@@ -725,6 +725,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 }
                 Err(e) => return Err(Error::from(e)),
             }
+            super::check_write_batch_reschedule(index + 1).await;
         }
 
         if let Some(e) = assertion_failure {

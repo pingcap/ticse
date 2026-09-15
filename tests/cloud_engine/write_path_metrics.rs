@@ -23,11 +23,16 @@ fn has_stage(metrics: &str, keyspace: u32, kind: &str, stage: &str) -> bool {
 
 #[test]
 fn test_write_path_metrics_preserve_keyspaces_without_waterfall() {
-    // Separate Tokio, separate YATP, and the scheduler sharing the read pool.
-    for (index, (separated, tokio)) in [(true, true), (true, false), (false, false)]
-        .iter()
-        .copied()
-        .enumerate()
+    // Separate Tokio, regular/fair YATP, and the shared read-pool scheduler.
+    for (index, (separated, tokio, fair)) in [
+        (true, true, false),
+        (true, false, false),
+        (false, false, false),
+        (true, false, true),
+    ]
+    .iter()
+    .copied()
+    .enumerate()
     {
         let keyspaces = [8_100_000 + index as u32 * 3, 8_100_001 + index as u32 * 3];
         let excluded = keyspaces[1] + 1;
@@ -35,6 +40,7 @@ fn test_write_path_metrics_preserve_keyspaces_without_waterfall() {
             cfg.storage.write_path_metrics_keyspaces = keyspaces.to_vec();
             cfg.storage.use_separated_scheduler_pool = separated;
             cfg.storage.scheduler_use_tokio = tokio;
+            cfg.storage.scheduler_keyspace_fairness.enabled = fair;
             cfg.raft_store.waterfall_metrics = false;
             cfg.pessimistic_txn.pipelined = true;
             cfg.pessimistic_txn.in_memory = false;
