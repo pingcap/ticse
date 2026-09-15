@@ -2424,7 +2424,7 @@ impl StatusServer {
                     .iter()
                     .map(|r| *r)
                     .filter_map(|shard_id| ctx.kvengine.get_shard(shard_id))
-                    .filter(|shard| shard.keyspace_id == keyspace_id && shard.is_active())
+                    .filter(|shard| shard.keyspace_id == keyspace_id)
                     .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
                     .map(|shard| shard.id)
                     .collect::<Vec<_>>()
@@ -2432,7 +2432,7 @@ impl StatusServer {
                 keyspace_shards
                     .iter()
                     .filter_map(|shard_id| ctx.kvengine.get_shard(*shard_id))
-                    .filter(|shard| shard.keyspace_id == keyspace_id && shard.is_active())
+                    .filter(|shard| shard.keyspace_id == keyspace_id)
                     .map(|shard| shard.id)
                     .collect::<Vec<_>>()
             }
