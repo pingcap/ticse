@@ -63,10 +63,32 @@ struct CachedToken {
     /// Identifies this entry, so a 401 for an older token cannot drop a newer
     /// one. Monotonic per provider; the value itself carries no meaning.
     id: u64,
-    /// When this token should be renewed. It stays usable past this point: only
-    /// the server can say whether it still works, so a renewal that has not
-    /// happened yet does not stop it being handed out.
-    refresh_after: SystemTime,
+    /// When the provider says this token stops working.
+    expires_at: SystemTime,
+}
+
+impl CachedToken {
+    /// Whether a renewal is due. It stays usable past this point: a renewal
+    /// that has not happened yet does not stop the token being handed out.
+    fn needs_refresh(&self, now: SystemTime) -> bool {
+        // checked: subtracting from an expiry close to the epoch would panic,
+        // and a token handed out by this path should never take the process
+        // down. No representable margin means the renewal is already due.
+        self.expires_at
+            .checked_sub(REFRESH_SKEW)
+            .is_none_or(|renew_at| now >= renew_at)
+    }
+
+    /// Whether the token is past its stated life.
+    ///
+    /// Only the server can say whether a token still works, and a 401 is what
+    /// retires it. But a 401 is not retried by the layer above, so a request
+    /// sent on an expired token fails outright rather than being renewed and
+    /// repeated. Waiting for a refresh costs one token fetch; sending it costs
+    /// the operation.
+    fn expired(&self, now: SystemTime) -> bool {
+        now >= self.expires_at
+    }
 }
 
 /// How long to wait before trying again after a failed refresh, so that a token
@@ -238,17 +260,16 @@ async fn fetch(
                 .map_err(|e| format!("parse GCP token response: {e}"))?
         }
     };
-    // A token with no expiry is treated as short lived rather than eternal:
-    // handing out a stale token fails requests, refreshing early only costs
-    // a metadata call.
-    let refresh_after = token
+    // A token with no stated expiry is treated as short lived rather than
+    // eternal: assuming it lasts only as long as the refresh margin means the
+    // next call renews it, which costs one metadata call.
+    let expires_at = token
         .expires_in_timestamp
-        .and_then(|at| at.checked_sub(REFRESH_SKEW))
         .unwrap_or_else(|| SystemTime::now() + REFRESH_SKEW);
     Ok(CachedToken {
         token: token.access_token,
         id,
-        refresh_after,
+        expires_at,
     })
 }
 
@@ -261,12 +282,13 @@ impl Default for DefaultAccessTokenProvider {
 #[async_trait::async_trait]
 impl ProvideGcpAccessToken for DefaultAccessTokenProvider {
     async fn access_token(&self) -> Result<IssuedToken, String> {
+        let now = SystemTime::now();
         let cached = {
             let state = self.state.lock().unwrap();
             state.cached.clone()
         };
-        if let Some(current) = cached {
-            if SystemTime::now() >= current.refresh_after {
+        if let Some(current) = cached.filter(|current| !current.expired(now)) {
+            if current.needs_refresh(now) {
                 // Renew in the background; this request goes out on the token
                 // already in hand.
                 let _ = self.start_refresh();
@@ -276,7 +298,8 @@ impl ProvideGcpAccessToken for DefaultAccessTokenProvider {
                 id: current.id,
             });
         }
-        // Nothing to serve, so this caller has to wait - but on the one refresh
+        // Nothing left to serve - no token at all, or one that is past its
+        // stated life - so this caller has to wait. It waits on the one refresh
         // every waiter shares, not on one of its own.
         let Some(mut rx) = self.start_refresh() else {
             return Err("GCP token refresh is backing off after a failure".to_string());
@@ -300,11 +323,11 @@ impl ProvideGcpAccessToken for DefaultAccessTokenProvider {
 mod tests {
     use super::*;
 
-    fn token(id: u64, refresh_after: SystemTime) -> CachedToken {
+    fn token(id: u64, expires_at: SystemTime) -> CachedToken {
         CachedToken {
             token: format!("token-{id}"),
             id,
-            refresh_after,
+            expires_at,
         }
     }
 
@@ -348,7 +371,7 @@ mod tests {
     fn test_failed_refresh_keeps_the_cached_token() {
         let mut state = TokenState::default();
         let now = SystemTime::now();
-        state.cached = Some(token(7, now));
+        state.cached = Some(token(7, now + REFRESH_SKEW * 2));
         let Next::Start(..) = state.begin_refresh(now) else {
             panic!("should start");
         };
@@ -359,10 +382,30 @@ mod tests {
     }
 
     #[test]
+    fn test_a_token_is_served_until_it_expires_then_waited_for() {
+        // The three cases the cache has to tell apart. The last one is what an
+        // idle period spanning expiry lands on: serving that token would draw a
+        // 401, and the layer above does not retry a 401, so the operation would
+        // fail even though a refresh right after it succeeds.
+        let now = SystemTime::now();
+        let live = token(1, now + REFRESH_SKEW * 2);
+        assert!(!live.needs_refresh(now));
+        assert!(!live.expired(now));
+
+        let due = token(2, now + REFRESH_SKEW / 2);
+        assert!(due.needs_refresh(now), "inside the margin a renewal is due");
+        assert!(!due.expired(now), "but the token is still worth sending");
+
+        let gone = token(3, now - Duration::from_secs(1));
+        assert!(gone.needs_refresh(now));
+        assert!(gone.expired(now));
+    }
+
+    #[test]
     fn test_rejection_drops_only_the_token_it_names() {
         let mut state = TokenState::default();
         let now = SystemTime::now();
-        state.cached = Some(token(2, now));
+        state.cached = Some(token(2, now + REFRESH_SKEW * 2));
 
         // A 401 for a token a refresh has already replaced must leave the
         // replacement alone.
