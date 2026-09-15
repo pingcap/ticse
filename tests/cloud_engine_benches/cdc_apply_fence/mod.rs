@@ -10,6 +10,7 @@ use test_cloud_server::alloc_node_id;
 use crate::util::{BenchmarkFixture, Case, SectionMeasurement, Workload};
 
 const DATA_COUNT: usize = 1 << 16;
+const DEFERRED_CALLBACK_METRIC: &str = "tikv_rfstore_apply_cdc_deferred_callback_duration_seconds";
 
 fn main() {
     test_util::init_log_for_test();
@@ -50,6 +51,7 @@ fn benchmark_case(
     workload: Workload,
 ) {
     let name = format!("{}_{}", case.name(), workload.name());
+    print_deferred_callback_metric_snapshot(&name, "before");
     let mut measurements = Vec::new();
     let mut group = criterion.benchmark_group("cdc_apply_fence");
     group.throughput(criterion::Throughput::Elements(1));
@@ -64,6 +66,22 @@ fn benchmark_case(
     group.finish();
 
     print_report(&name, &measurements);
+    print_deferred_callback_metric_snapshot(&name, "after");
+}
+
+fn print_deferred_callback_metric_snapshot(case: &str, phase: &str) {
+    let metrics = tikv_util::metrics::dump(false);
+    let mut found = false;
+    for sample in metrics
+        .lines()
+        .filter(|line| line.starts_with(DEFERRED_CALLBACK_METRIC))
+    {
+        found = true;
+        println!("cdc_apply_fence_metric case={case} phase={phase} sample={sample}");
+    }
+    if !found {
+        println!("cdc_apply_fence_metric case={case} phase={phase} status=absent");
+    }
 }
 
 fn print_report(name: &str, measurements: &[SectionMeasurement]) {
