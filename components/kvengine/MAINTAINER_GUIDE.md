@@ -1621,6 +1621,11 @@ Why:
   `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the
+  common `is_err_retryable` predicate, using only bounded `error_class` labels.
+  It does not count multipart `NoSuchUpload` errors: multipart operations reject
+  those deterministic service errors through their stricter retry predicate,
+  while the common predicate classifies all service errors as retryable.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in
