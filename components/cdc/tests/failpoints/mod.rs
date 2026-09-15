@@ -13,3 +13,20 @@ mod test_resolve;
 #[path = "../mod.rs"]
 mod testsuite;
 pub use testsuite::*;
+
+/// Enables a failpoint until the guard is dropped, including during unwinding.
+pub struct FailpointGuard(&'static str);
+
+impl FailpointGuard {
+    /// Configures a failpoint and returns a guard that removes it on drop.
+    pub fn new(name: &'static str, actions: &str) -> Self {
+        fail::cfg(name, actions).unwrap();
+        Self(name)
+    }
+}
+
+impl Drop for FailpointGuard {
+    fn drop(&mut self) {
+        fail::remove(self.0);
+    }
+}

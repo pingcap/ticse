@@ -1189,6 +1189,20 @@ pub fn bootstrap_with_first_region(pd_client: Arc<TestPdClient>) -> Result<()> {
     Ok(())
 }
 
+/// Test-only simulation of pd-cse keyspace-group TSO domains.
+/// Each group is an independent monotonic TSO domain; allocation is a pure
+/// counter (no wall clock) so tests are fully deterministic.
+struct KeyspaceGroupTso {
+    /// keyspace_id -> group_id (unmapped keyspaces use group 0).
+    keyspace_to_group: HashMap<u32, u32>,
+    /// group_id -> last allocated ts (monotonic per group).
+    groups: HashMap<u32, AtomicU64>,
+    /// Max value ever returned by `get_min_tso`. A new group must be
+    /// initialized above this floor so its future allocations stay above
+    /// every min-ts already handed out.
+    min_tso_floor: AtomicU64,
+}
+
 pub struct TestPdClient {
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
@@ -1201,6 +1215,7 @@ pub struct TestPdClient {
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
     scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
+    keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
 }
 
 struct SchedulingDenyRule {
@@ -1234,6 +1249,7 @@ impl TestPdClient {
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
             scheduling_deny_rules: Default::default(),
+            keyspace_group_tso: Default::default(),
         }
     }
 
@@ -1791,6 +1807,94 @@ impl TestPdClient {
                 old, ts
             );
         }
+    }
+
+    /// Maps a keyspace to a TSO group, enabling keyspace-group TSO mode.
+    ///
+    /// Test-only: simulates pd-cse per-keyspace-group TSO domains, where each
+    /// group is an independent monotonic TSO oracle.
+    pub fn set_keyspace_tso_group(&self, keyspace_id: u32, group_id: u32) {
+        let mut guard = self.keyspace_group_tso_config();
+        guard
+            .as_mut()
+            .unwrap()
+            .keyspace_to_group
+            .insert(keyspace_id, group_id);
+    }
+
+    /// Sets the last-allocated ts of a TSO group (deterministic skew/base),
+    /// enabling keyspace-group TSO mode.
+    ///
+    /// Test-only. Group TSOs never go backwards, so setting an existing group
+    /// to a smaller ts panics. Inserting a new group requires `ts` to exceed
+    /// every ts already returned by `get_min_tso`, so the new group's future
+    /// allocations stay above all handed-out min timestamps; otherwise it
+    /// panics.
+    pub fn set_group_tso(&self, group_id: u32, ts: u64) {
+        let mut guard = self.keyspace_group_tso_config();
+        let group_tso = guard.as_mut().unwrap();
+        match group_tso.groups.entry(group_id) {
+            HashMapEntry::Occupied(entry) => {
+                let prev = entry.get().fetch_max(ts, Ordering::SeqCst);
+                if ts < prev {
+                    panic!(
+                        "cannot rewind TSO of keyspace group {}: current {}, trying to set {}",
+                        group_id, prev, ts
+                    );
+                }
+            }
+            HashMapEntry::Vacant(entry) => {
+                let floor = group_tso.min_tso_floor.load(Ordering::SeqCst);
+                if ts <= floor {
+                    panic!(
+                        "cannot initialize keyspace group {} at ts {}: not exceeding min_tso_floor {}",
+                        group_id, ts, floor
+                    );
+                }
+                entry.insert(AtomicU64::new(ts));
+            }
+        }
+    }
+
+    /// Allocates the next ts from the TSO group of the given keyspace
+    /// (unmapped keyspaces use the default group 0).
+    ///
+    /// Test-only: for test scripts driving txn timestamps in keyspace-group
+    /// TSO mode. Panics if keyspace-group TSO mode is not enabled or the
+    /// mapped group was never initialized via `set_group_tso`.
+    pub fn get_tso_for_keyspace(&self, keyspace_id: u32) -> TimeStamp {
+        let guard = self.keyspace_group_tso.read().unwrap();
+        let group_tso = guard
+            .as_ref()
+            .expect("keyspace-group TSO mode is not enabled");
+        let group_id = group_tso
+            .keyspace_to_group
+            .get(&keyspace_id)
+            .copied()
+            .unwrap_or(0);
+        let counter = group_tso.groups.get(&group_id).unwrap_or_else(|| {
+            panic!(
+                "keyspace group {} is not initialized; call set_group_tso first",
+                group_id
+            )
+        });
+        (counter.fetch_add(1, Ordering::SeqCst) + 1).into()
+    }
+
+    /// Enables keyspace-group TSO mode on first use and returns a write guard
+    /// for configuration. The default group 0 is pre-seeded.
+    fn keyspace_group_tso_config(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, Option<KeyspaceGroupTso>> {
+        let mut guard = self.keyspace_group_tso.write().unwrap();
+        if guard.is_none() {
+            *guard = Some(KeyspaceGroupTso {
+                keyspace_to_group: HashMap::default(),
+                groups: HashMap::from_iter([(0, AtomicU64::new(0))]),
+                min_tso_floor: AtomicU64::new(0),
+            });
+        }
+        guard
     }
 
     pub fn reset_version(&self, version: &str) {
@@ -2385,6 +2489,20 @@ impl PdClient for TestPdClient {
         assert!(count > 0);
         assert!(count < (1 << TSO_PHYSICAL_SHIFT_BITS));
 
+        let group_mode_ts = {
+            let guard = self.keyspace_group_tso.read().unwrap();
+            guard.as_ref().map(|group_tso| {
+                // Keyspace-agnostic TSO requests are served by the default
+                // group 0 (matching pd-cse API-service mode), as a pure
+                // counter without wall clock.
+                let counter = group_tso.groups.get(&0).unwrap();
+                counter.fetch_add(count as u64, Ordering::SeqCst) + count as u64
+            })
+        };
+        if let Some(ts) = group_mode_ts {
+            return Box::pin(ok(ts.into()));
+        }
+
         let current_physical = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -2426,7 +2544,29 @@ impl PdClient for TestPdClient {
     }
 
     fn get_min_tso(&self) -> PdFuture<TimeStamp> {
-        self.get_tso()
+        let group_mode_min = {
+            let guard = self.keyspace_group_tso.read().unwrap();
+            guard.as_ref().map(|group_tso| {
+                // The min of the last allocated ts over all groups, matching
+                // pd-cse GetMinTS semantics. No group allocates here: any
+                // future allocation from an existing group is strictly
+                // greater, so the result is a safe resolved-ts candidate.
+                let min = group_tso
+                    .groups
+                    .values()
+                    .map(|counter| counter.load(Ordering::SeqCst))
+                    .min()
+                    .unwrap_or(0);
+                group_tso
+                    .min_tso_floor
+                    .fetch_max(min, Ordering::SeqCst)
+                    .max(min)
+            })
+        };
+        match group_mode_min {
+            Some(min) => Box::pin(ok(min.into())),
+            None => self.get_tso(),
+        }
     }
 
     fn update_service_safe_point(
@@ -3116,5 +3256,69 @@ mod tests {
                 .gc_safe_point,
             30.into()
         );
+    }
+
+    #[test]
+    fn test_keyspace_group_tso() {
+        let pd_client = TestPdClient::new(1, false);
+
+        // Default mode: `get_min_tso` delegates to `get_tso`, so both are
+        // wall-clock based and non-decreasing.
+        let t = block_on(pd_client.get_tso()).unwrap();
+        let m = block_on(pd_client.get_min_tso()).unwrap();
+        assert!(t <= m);
+        let m_next = block_on(pd_client.get_min_tso()).unwrap();
+        assert!(m < m_next);
+
+        // Group mode: keyspace 100 uses group 1; keyspace-agnostic `get_tso`
+        // and unmapped keyspaces use the default group 0. Initialize any new
+        // group before raising an existing one, so a `get_min_tso` call
+        // interleaved with the setup can never raise `min_tso_floor` past a
+        // not-yet-inserted group's base (which would panic the insertion).
+        pd_client.set_group_tso(1, 500);
+        pd_client.set_group_tso(0, 1000);
+        pd_client.set_keyspace_tso_group(100, 1);
+
+        assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1001);
+        assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1002);
+
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 501);
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 502);
+        assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1003);
+        assert_eq!(pd_client.get_tso_for_keyspace(999).into_inner(), 1004);
+
+        // `get_min_tso` returns the cross-group min without allocating.
+        let m = block_on(pd_client.get_min_tso()).unwrap();
+        assert_eq!(m.into_inner(), 502);
+        let m_next = block_on(pd_client.get_min_tso()).unwrap();
+        assert_eq!(m_next.into_inner(), 502);
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 503);
+        let m_next = block_on(pd_client.get_min_tso()).unwrap();
+        assert_eq!(m_next.into_inner(), 503);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot rewind TSO of keyspace group 0")]
+    fn test_keyspace_group_tso_rewind_panics() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_group_tso(0, 1000);
+        // pd-cse group TSOs never go backwards: a rewind would invalidate
+        // previously returned `get_min_tso` results.
+        pd_client.set_group_tso(0, 999);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot initialize keyspace group 1")]
+    fn test_keyspace_group_tso_new_group_below_min_tso_floor_panics() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_group_tso(0, 1000);
+        // Publishes a min-ts floor of 1000.
+        assert_eq!(
+            block_on(pd_client.get_min_tso()).unwrap().into_inner(),
+            1000
+        );
+        // A new group's future allocations must exceed every min-ts already
+        // handed out.
+        pd_client.set_group_tso(1, 500);
     }
 }
