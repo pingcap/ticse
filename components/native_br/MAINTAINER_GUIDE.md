@@ -404,8 +404,9 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   requires explicit approval from a non-agent developer.
 - Backup and export controls share `src/range_request.rs`. Operations log and
   classify transport and per-Region failures, returning successful Regions or
-  a terminal error. Stores return a result or failure reason for every requested
-  Region. Stopped export fails backup without retrying the business operation.
+  a terminal error. Store preparation stops at its first failing Region and
+  returns that error. After publication, Stores return a state or failure reason
+  for every requested Region.
   The executor retains completed range coverage and propagates routing or
   operation errors immediately. When an operation returns partial successes,
   it rescans PD and exports only current Regions overlapping the remaining
@@ -464,9 +465,11 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   initialization path. They provide static Region metadata for lock resolution
   instead of reconstructing rfengine state. Online snapshot then installs its
   captured memtables, while committed-log restore applies streamed entries.
-- Logically replayed engine metadata changes are merged into `MetaApplier`'s
-  shard metadata before flush, so the temporary KVEngine and the restore
-  snapshots are generated from the same file inventory.
+- Replay owns its shard metadata and synchronously flushes at complete entry
+  boundaries after 256 MiB of applied KV writes per Region, plus the final
+  tail. Flush does not advance source log or metadata sequences. Completed
+  metadata is handed to `MetaApplier` before lock resolution. This limits
+  replay memtable growth, not total restore memory, and publishes no checkpoint.
 - The committed-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.

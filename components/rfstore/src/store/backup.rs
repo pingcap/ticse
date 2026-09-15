@@ -9,7 +9,7 @@ use crate::{
     store::{
         StoreMsg,
         peer_storage::{load_last_peer_state, load_peer_raft_state},
-        worker::{ExportAdvance, raft_log_export::export_state_is_ready},
+        worker::ExportAdvance,
     },
 };
 
@@ -122,55 +122,6 @@ pub(crate) fn committed_log_export_advances(
     (advances, errors)
 }
 
-/// Checks the publish result against the commit indexes captured for backup.
-/// Missing Regions and states that do not cover those indexes are not ready.
-pub(crate) fn check_committed_log_backup_results(
-    advances: &[ExportAdvance],
-    results: CommittedLogBackupResults,
-) -> CommittedLogBackupResults {
-    let mut pending: std::collections::HashMap<_, _> = advances
-        .iter()
-        .map(|advance| (advance.region_id, advance))
-        .collect();
-    let mut checked = Vec::with_capacity(pending.len());
-    for (region_id, result) in results {
-        let Some(advance) = pending.remove(&region_id) else {
-            continue;
-        };
-        let result = result.and_then(|export| {
-            let state = export.get_state();
-            if !export_state_is_ready(state, advance.commit_index) {
-                return Err(export_not_ready(
-                    region_id,
-                    advance.peer_id,
-                    format!(
-                        "export state not ready: exported index {}, captured commit index {}, baseline index {:?}",
-                        state.exported_index,
-                        advance.commit_index,
-                        state.baseline.as_ref().map(|baseline| baseline.index),
-                    ),
-                ));
-            }
-            Ok(export)
-        });
-        checked.push((region_id, result));
-    }
-    checked.extend(pending.into_iter().map(|(region_id, advance)| {
-        (
-            region_id,
-            Err(export_not_ready(
-                region_id,
-                advance.peer_id,
-                format!(
-                    "publish result missing for captured commit index {}",
-                    advance.commit_index
-                ),
-            )),
-        )
-    }));
-    checked
-}
-
 fn export_not_ready(region_id: u64, peer_id: u64, message: String) -> Error {
     Error::ExportNotReady {
         region_id,
@@ -179,9 +130,9 @@ fn export_not_ready(region_id: u64, peer_id: u64, message: String) -> Error {
     }
 }
 
-/// Exports the requested Regions and checks that the publish result covers
-/// their captured commit indexes, returning a state or an error for each
-/// Region.
+/// Exports the requested Regions through their captured commit indexes.
+/// Preparation failures return immediately with the failing Region. Otherwise,
+/// publication returns a checked state or an error for each requested Region.
 pub async fn collect_committed_log_export_states(
     router: RaftRouter,
     requested_regions: Vec<CommittedLogBackupRegion>,

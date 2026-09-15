@@ -3161,11 +3161,15 @@ impl BackupCluster {
         self.shards_need_flush.extend(shard_ids);
     }
 
-    pub(crate) fn apply_replayed_change_sets(&self, change_sets: Vec<pb::ChangeSet>) {
-        self.meta_applier
-            .as_ref()
-            .unwrap()
-            .apply_replayed_change_sets(change_sets);
+    /// Hands complete replay metadata back to the existing restore pipeline.
+    pub(crate) fn set_replayed_shard_metas(&self, metas: Vec<ShardMeta>) {
+        let applier = self.meta_applier.as_ref().unwrap();
+        let mut shards = applier.shards.wl();
+        let shards = shards.as_mut().unwrap();
+        for meta in metas {
+            let id = meta.id;
+            shards.get_mut(&id).unwrap().meta = meta;
+        }
     }
 
     pub fn flush_shards(
@@ -4517,22 +4521,6 @@ impl MetaApplier {
     pub fn take_errors(&self) -> Vec<Error> {
         let mut errors = self.errors.lock().unwrap();
         mem::take(&mut *errors)
-    }
-
-    fn apply_replayed_change_sets(&self, change_sets: Vec<pb::ChangeSet>) {
-        let mut shards = self.shards.wl();
-        let shards = shards.as_mut().unwrap();
-        for mut change_set in change_sets {
-            let shard = shards.get_mut(&change_set.shard_id).unwrap();
-            if shard.meta.is_duplicated_change_set(&mut change_set) {
-                continue;
-            }
-            debug!(
-                "Keyspace {} shard {} merge replayed change set into restore metadata: {:?}",
-                self.keyspace_id, change_set.shard_id, change_set
-            );
-            shard.meta.apply_change_set(&change_set);
-        }
     }
 
     fn run(&self) {

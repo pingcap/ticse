@@ -515,14 +515,17 @@ Per-Region committed-log export.
   per-Region errors if any Peer or commit index cannot be resolved. Otherwise,
   it captures one Raft commit index after the coordinator obtained `backup_ts`
   and prepares export through that captured index before publishing the partial
-  segment. A callback receives only the flushed states from the publish it
-  waits for, including any other Regions in that segment. If another buffer is
-  staged behind an active publish, its callbacks wait for the next publish and
-  do not inherit the active publish's states. Empty buffers return empty results.
-  The exporter never reloads progress after completion or validates backup
-  readiness. The StoreFsm backup callback checks the returned states against
-  the captured commit indexes and reports missing or unready Regions without
-  reloading progress. Backup metadata stores the Region
+  segment. Preparation stops at the first failure and returns that Region's
+  error without publishing the request. The publish callback carries its requested
+  Regions. Snapshot construction uses this publication's frozen state for its
+  participants and previously installed RfEngine export state for other requested
+  Regions. Region identity comes from the same state's baseline, not live shard
+  metadata. RfEngine contains joined installed progress, not buffered entries;
+  ordinary state installation uses in-memory `apply`, not a WAL write.
+  Publish failures return errors for the request's Regions. Advances and target
+  indexes belong to preparation; publish takes only Region/peer identities.
+  The request callback checks its captured indexes against that snapshot without
+  reading RfEngine again. Backup metadata stores the Region
   ID, range version, range, and export state together. Region identity is not
   part of `RegionExportState`. It must not read a newer commit index after export
   or require the Region log to become idle.
@@ -536,10 +539,10 @@ Per-Region committed-log export.
   After the immutable PUT succeeds, the worker sends each completed
   `RegionExportState` to the exact Peer and waits for its reply. The Peer owns
   lifecycle and monotonicity checks, then stores the state as opaque rfengine
-  bytes. Rfengine does not parse or interpret export state. Raft-log GC reads
-  stored export progress only to derive an index fence; it does not carry or
-  rewrite `RegionExportState` in the truncation path. Reading older progress can
-  only postpone GC.
+  bytes. Rfengine does not parse or interpret export state. Raft-log GC derives
+  its index fence from installed export progress and saves those opaque bytes
+  in the truncation batch, preserving pending updates or removal. This prevents
+  restart from recovering export progress older than the persisted truncation.
 - A baseline is eligible only after initial flush produced a self-contained
   `ShardMeta`. A state without a baseline is valid CvRDT state, but it is not a
   usable backup position or Raft-log GC fence. Restoring a snapshot joins a
@@ -1097,9 +1100,10 @@ Recover handler overview.
 - `CommittedLogReplayer` is a separate fail-closed path for native BR. It
   accepts streamed entries after baseline shards are loaded directly into
   KVEngine, enforces gap-free per-Region index order, replays only logical
-  changes, and exposes applied engine metadata change sets so native BR can
-  keep its independently owned snapshot metadata in sync with the recovered
-  KVEngine.
+  changes, and owns the replay-side shard metadata. At entry boundaries it
+  flushes each 256 MiB of applied KV writes and each completed Region's tail,
+  releasing cached snapshots and locks first. Flush preserves source sequences;
+  final in-memory metadata is returned to native BR without a checkpoint.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

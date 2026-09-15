@@ -180,7 +180,7 @@ pub(super) struct SegmentReplay {
 
 enum ReplayEvent {
     CompletedRegions(u64),
-    Finished(Result<Vec<kvenginepb::ChangeSet>>),
+    Finished(Result<Vec<ShardMeta>>),
 }
 
 /// Owns routing and bounded queues, so dropping the loader closes every replay
@@ -220,7 +220,7 @@ fn replay_worker(
     entries: &mut mpsc::Receiver<Vec<RaftEntryRecord>>,
     cancelled: &watch::Receiver<()>,
     events: &mpsc::UnboundedSender<ReplayEvent>,
-) -> Result<Vec<kvenginepb::ChangeSet>> {
+) -> Result<Vec<ShardMeta>> {
     let mut completed = replayer.region_progress().0;
     loop {
         if cancelled.has_changed().is_err() {
@@ -254,7 +254,7 @@ impl SegmentReplay {
         io_runtime: &Runtime,
         batches: impl Stream<Item = Result<Vec<RaftEntryRecord>>> + Send + 'static,
         mut report_progress: impl FnMut(u64, u64),
-    ) -> Result<Vec<kvenginepb::ChangeSet>> {
+    ) -> Result<Vec<ShardMeta>> {
         let (completed, total) = self.region_progress();
         report_progress(completed, total);
         if completed == total {
@@ -284,12 +284,12 @@ impl SegmentReplay {
         (completed, total)
     }
 
-    fn finish(self) -> Result<Vec<kvenginepb::ChangeSet>> {
-        let mut changes = Vec::new();
+    fn finish(self) -> Result<Vec<ShardMeta>> {
+        let mut metas = Vec::new();
         for replay in self.replayers {
-            changes.extend(replay.finish()?);
+            metas.extend(replay.finish()?);
         }
-        Ok(changes)
+        Ok(metas)
     }
 }
 
@@ -398,9 +398,9 @@ impl ReplayWorkerPool {
         mut completed: u64,
         total: u64,
         mut report_progress: impl FnMut(u64, u64),
-    ) -> Result<Vec<kvenginepb::ChangeSet>> {
+    ) -> Result<Vec<ShardMeta>> {
         let mut error = None;
-        let mut changes = Vec::new();
+        let mut metas = Vec::new();
         while let Some(event) = self.next_event(&mut results).await {
             match event {
                 ReplayEvent::CompletedRegions(count) => {
@@ -409,7 +409,7 @@ impl ReplayWorkerPool {
                         report_progress(completed, total);
                     }
                 }
-                ReplayEvent::Finished(Ok(replayed)) => changes.extend(replayed),
+                ReplayEvent::Finished(Ok(replayed)) => metas.extend(replayed),
                 ReplayEvent::Finished(Err(err)) => {
                     if error.is_none() {
                         error = Some(err);
@@ -421,7 +421,7 @@ impl ReplayWorkerPool {
         if let Some(err) = error {
             return Err(err);
         }
-        Ok(changes)
+        Ok(metas)
     }
 
     /// Drains worker events and joins every task, including panicked tasks.
@@ -600,7 +600,7 @@ mod tests {
             let (engine, replay) = parallel_replay_fixture(&[3, 2, 0], concurrency);
             assert_eq!(replay.replayers.len(), concurrency.clamp(1, 3));
             let mut progress = Vec::new();
-            let changes = replay
+            let metas = replay
                 .run(
                     engine.fs.get_runtime(),
                     stream::iter([
@@ -624,7 +624,7 @@ mod tests {
             assert_eq!(progress.first(), Some(&(1, 3)));
             assert_eq!(progress.last(), Some(&(3, 3)));
             assert!(progress.windows(2).all(|pair| pair[0].0 < pair[1].0));
-            assert!(changes.is_empty());
+            assert_eq!(metas.len(), 3);
             for (id, count) in [(10, 3), (11, 2)] {
                 let shard = engine.get_shard(id).unwrap();
                 assert_eq!(shard.get_write_sequence(), count);
@@ -725,7 +725,7 @@ mod tests {
     fn test_parallel_replay_skips_loader_for_baseline_only_regions() {
         let (engine, replay) = parallel_replay_fixture(&[0, 0], 2);
         let mut progress = Vec::new();
-        assert!(
+        assert_eq!(
             replay
                 .run(
                     engine.fs.get_runtime(),
@@ -733,7 +733,8 @@ mod tests {
                     |done, total| progress.push((done, total))
                 )
                 .unwrap()
-                .is_empty()
+                .len(),
+            2
         );
         assert_eq!(progress, [(2, 2)]);
     }
@@ -800,7 +801,7 @@ mod tests {
 
     #[test]
     fn test_parallel_replay_keeps_metadata_after_region_completion() {
-        let (engine, replay) = parallel_replay_fixture(&[1, 1], 1);
+        let (engine, replay) = parallel_replay_fixture(&[2, 2], 1);
         let records = [10, 11].map(|id| {
             let mut cs = kvengine::new_change_set(id, 1);
             cs.set_property_key("replay-test".to_owned());
@@ -810,23 +811,29 @@ mod tests {
             let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
             request.mut_header().mut_region_epoch().set_version(1);
             request.set_custom_request(builder.build());
-            let mut record = write_record(id, 1);
+            let mut record = write_record(id, 2);
             record.data = request.write_to_bytes().unwrap();
             record
         });
-        let mut changes = replay
+        let mut metas = replay
             .run(
                 engine.fs.get_runtime(),
-                stream::iter([Ok(records.into())]),
+                stream::iter([
+                    Ok(vec![write_record(10, 1), write_record(11, 1)]),
+                    Ok(records.into()),
+                ]),
                 |_, _| {},
             )
             .unwrap();
-        changes.sort_by_key(|cs| cs.shard_id);
-        assert_eq!(changes.len(), 2);
-        for (id, cs) in [10_u64, 11].into_iter().zip(changes) {
-            assert_eq!(cs.shard_id, id);
-            assert_eq!(cs.sequence, 1);
-            assert_eq!(cs.get_property_value(), &id.to_le_bytes());
+        metas.sort_by_key(|meta| meta.id);
+        assert_eq!(metas.len(), 2);
+        for (id, meta) in [10_u64, 11].into_iter().zip(metas) {
+            assert_eq!(meta.id, id);
+            assert_eq!(meta.seq, 2);
+            assert_eq!(
+                meta.get_property("replay-test").unwrap().as_ref(),
+                &id.to_le_bytes()
+            );
             assert_eq!(
                 engine
                     .get_shard(id)

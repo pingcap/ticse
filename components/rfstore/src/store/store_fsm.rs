@@ -1808,10 +1808,34 @@ impl<'a> StoreMsgHandler<'a> {
                     callback(Ok(errors));
                     return None;
                 }
-                let completion_advances = advances.clone();
+                // The request owns its captured indexes; publish only supplies a snapshot.
+                let targets: std::collections::HashMap<_, _> = advances
+                    .iter()
+                    .map(|a| (a.region_id, (a.peer_id, a.commit_index)))
+                    .collect();
                 let callback = Box::new(move |result: crate::Result<CommittedLogBackupResults>| {
-                    callback(result.map(|results| {
-                        check_committed_log_backup_results(&completion_advances, results)
+                    callback(result.map(|states| {
+                        states
+                            .into_iter()
+                            .map(|(region_id, result)| {
+                                let result = result.and_then(|state| {
+                                    let (peer_id, index) = targets[&region_id];
+                                    if super::worker::raft_log_export::export_state_is_ready(
+                                        state.get_state(), index,
+                                    ) {
+                                        return Ok(state);
+                                    }
+                                    Err(crate::Error::ExportNotReady {
+                                        region_id,
+                                        peer_id,
+                                        message: format!(
+                                            "publish snapshot does not cover captured commit index {index}"
+                                        ),
+                                    })
+                                });
+                                (region_id, result)
+                            })
+                            .collect()
                     }));
                 });
                 let task = RaftLogExportTask::ExportCommittedLogs(advances, callback);

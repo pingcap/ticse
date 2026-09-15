@@ -600,7 +600,7 @@ pub fn restore_keyspace_from_committed_log(
 
     cluster.add_shards_need_flush(&shards_need_flush);
     let replay = replay_plan.start(cluster.get_kvengine(), recovery_concurrency())?;
-    let replayed_change_sets = replay.run(
+    let replayed_metas = replay.run(
         context.dfs.get_runtime(),
         read_entries(
             context.dfs.clone(),
@@ -614,7 +614,7 @@ pub fn restore_keyspace_from_committed_log(
             );
         },
     )?;
-    cluster.apply_replayed_change_sets(replayed_change_sets);
+    cluster.set_replayed_shard_metas(replayed_metas);
     reporter.report_step(RestoreStep::ExtractBackupShards);
 
     resolve_flush_and_restore_cluster(

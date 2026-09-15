@@ -6,7 +6,15 @@
 
 同一份 checkpoint 应能由任意 worker 加载, 从所记录 index 的下一条 log 继续 replay. 本地与远端由此共用一套执行流程, apply committed log 的阶段和职责也应直接体现在 type 与 method 的组织中.
 
-下文为设计草案, 现有实现另行标明; 具体阈值和依赖编码尚待确定.
+当前第一版只在 replay 途中 flush, 不持久化 checkpoint. 每个 region 累计
+256 MiB 的 apply KV 写入量后, 在完整 entry 边界同步 flush; region 完成时也
+flush 尾部. Replay Applier 自己维护 metadata, 释放缓存的 snapshot 和 lock cache
+后复用 KVEngine 的 L0 flush, 保留源 Raft index 和 metadata sequence. 完成后把
+完整的内存 metadata 交回恢复流程. 失败仍从原始 baseline 重做.
+
+这个阈值不包含预取, 解码, txn 文件和所有 region 的总内存, 单条 entry 也可能
+超过阈值, 因此它缓解 memtable 增长, 不提供进程级内存上限. 下文的 checkpoint
+持久化, compaction 和跨 worker 调度仍是设计草案.
 
 ## 执行边界
 

@@ -24,6 +24,15 @@ use super::{
     rlog,
 };
 
+const REPLAY_FLUSH_BYTES: u64 = 256 * 1024 * 1024;
+
+fn replay_flush_bytes() -> u64 {
+    fail::fail_point!("committed_log_replay_flush_bytes", |value| {
+        value.unwrap().parse().unwrap()
+    });
+    REPLAY_FLUSH_BYTES
+}
+
 /// One Region to replay from a committed-log baseline.
 pub struct CommittedLogReplayTarget {
     region: metapb::Region,
@@ -57,9 +66,9 @@ impl CommittedLogReplayTarget {
 /// mutation.
 pub struct CommittedLogReplayer {
     ctx: ApplyContext,
-    regions: HashMap<u64, CommittedLogReplayRegion>,
+    regions: HashMap<u64, CommittedLogReplayApplier>,
     remaining: usize,
-    replayed_change_sets: Vec<ChangeSet>,
+    flush_bytes: u64,
 }
 
 impl CommittedLogReplayer {
@@ -104,7 +113,7 @@ impl CommittedLogReplayer {
                 sequence.next_index,
                 target.exported_index,
             );
-            let replay = CommittedLogReplayRegion {
+            let replay = CommittedLogReplayApplier {
                 shard: target.shard,
                 meta: target.meta,
                 region: Some(target.region),
@@ -112,7 +121,7 @@ impl CommittedLogReplayer {
                 applier: None,
                 sequence,
                 final_term: baseline_term,
-                replayed_change_sets: Vec::new(),
+                bytes_at_last_flush: 0,
                 stats: None,
             };
             if regions.insert(region_id, replay).is_some() {
@@ -126,7 +135,7 @@ impl CommittedLogReplayer {
             ctx: ApplyContext::new(engine, None, None, None),
             regions,
             remaining,
-            replayed_change_sets: Vec::new(),
+            flush_bytes: replay_flush_bytes(),
         })
     }
 
@@ -138,35 +147,48 @@ impl CommittedLogReplayer {
 
     /// Applies one entry if it is the next selected index for its Region.
     pub fn replay_entry(&mut self, region_id: u64, entry: &eraftpb::Entry) -> kvengine::Result<()> {
+        let flush_bytes = self.flush_bytes;
         let Some(region) = self.regions.get_mut(&region_id) else {
             return Ok(());
         };
         let was_complete = region.sequence.is_complete();
         region.replay_entry(&mut self.ctx, entry)?;
         if !was_complete && region.sequence.is_complete() {
-            self.replayed_change_sets
-                .extend(region.finalize(&mut self.ctx)?);
+            region.finalize(&mut self.ctx)?;
             self.remaining -= 1;
+        } else if region.applier.as_ref().is_some_and(|applier| {
+            applier
+                .metrics
+                .written_bytes
+                .saturating_sub(region.bytes_at_last_flush)
+                >= flush_bytes
+        }) {
+            info!("committed-log replay flush threshold reached";
+                "region_id" => region_id, "flush_bytes" => flush_bytes);
+            region.flush(&mut self.ctx)?;
         }
         Ok(())
     }
 
-    /// Verifies all selected indexes, records their final sequence, and returns
-    /// metadata changes that the restore snapshot owner must merge.
-    pub fn finish(mut self) -> kvengine::Result<Vec<ChangeSet>> {
+    /// Verifies all selected indexes and returns the complete in-memory shard
+    /// metadata, including files produced by replay flushes.
+    pub fn finish(mut self) -> kvengine::Result<Vec<ShardMeta>> {
         for region in self.regions.values() {
             region.sequence.ensure_complete(region.shard.id)?;
         }
 
+        let mut metas = Vec::with_capacity(self.regions.len());
         for mut region in self.regions.into_values() {
-            self.replayed_change_sets
-                .extend(region.finalize(&mut self.ctx)?);
+            region.finalize(&mut self.ctx)?;
+            metas.push(region.meta);
         }
-        Ok(self.replayed_change_sets)
+        Ok(metas)
     }
 }
 
-struct CommittedLogReplayRegion {
+/// Owns one Region's logical metadata and synchronous physical flushes while
+/// replay is paused at an entry boundary. Source log sequences stay unchanged.
+struct CommittedLogReplayApplier {
     shard: Arc<Shard>,
     meta: ShardMeta,
     region: Option<metapb::Region>,
@@ -174,11 +196,11 @@ struct CommittedLogReplayRegion {
     applier: Option<Applier>,
     sequence: CommittedLogReplaySequence,
     final_term: u64,
-    replayed_change_sets: Vec<ChangeSet>,
+    bytes_at_last_flush: u64,
     stats: Option<CommittedLogReplayStats>,
 }
 
-impl CommittedLogReplayRegion {
+impl CommittedLogReplayApplier {
     fn replay_entry(
         &mut self,
         ctx: &mut ApplyContext,
@@ -289,33 +311,55 @@ impl CommittedLogReplayRegion {
                     .set_property(&change_set.property_key, &change_set.property_value);
             }
             change_set.set_sequence(ctx.exec_log_index);
-            self.replayed_change_sets.push(change_set);
+            if !self.meta.is_duplicated_change_set(&mut change_set) {
+                self.meta.apply_change_set(&change_set);
+            }
         }
+        fail::fail_point!("committed_log_replay_command_applied");
         Ok(())
     }
 
-    fn finalize(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<Vec<ChangeSet>> {
+    fn flush(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
+        let Some(applier) = self.applier.as_mut() else {
+            return Ok(());
+        };
+        let index = if self.sequence.is_complete() {
+            self.sequence.exported_index
+        } else {
+            self.sequence.next_index - 1
+        };
+        let mut write_batch = ctx.get_engine_wb(self.shard.id);
+        write_batch.set_sequence(index);
+        write_batch.set_property(TERM_KEY, &self.final_term.to_le_bytes());
+        ctx.engine.write_checked(&mut write_batch, &[])?;
+        drop(write_batch);
+        self.shard.update_write_sequence_on_recover(index);
+
+        // Cached read state must not pin the memtables we are about to flush.
+        applier.snap.take();
+        applier.lock_cache.clear();
+        ctx.engine
+            .flush_shard_for_replay(&self.shard, &mut self.meta)?;
+        self.meta
+            .set_property(TERM_KEY, &self.final_term.to_le_bytes());
+        self.bytes_at_last_flush = applier.metrics.written_bytes;
+        Ok(())
+    }
+
+    fn finalize(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
         let Some(stats) = self.stats.take() else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let (written_bytes, written_keys) = self
             .applier
             .as_ref()
             .map(|applier| (applier.metrics.written_bytes, applier.metrics.written_keys))
             .unwrap_or_default();
-        if self.applier.is_some() {
-            let final_index = self.sequence.exported_index;
-            let mut write_batch = ctx.get_engine_wb(self.shard.id);
-            write_batch.set_sequence(final_index);
-            write_batch.set_property(TERM_KEY, &self.final_term.to_le_bytes());
-            ctx.engine.write_checked(&mut write_batch, &[])?;
-            drop(write_batch);
-            self.shard.update_write_sequence_on_recover(final_index);
-        }
+        self.flush(ctx)?;
         self.applier.take();
         self.region.take();
         stats.observe(written_bytes, written_keys);
-        Ok(std::mem::take(&mut self.replayed_change_sets))
+        Ok(())
     }
 }
 
@@ -443,11 +487,13 @@ mod tests {
         entry
     }
 
-    #[test]
-    fn test_replayer_consumes_empty_entries_and_skips_duplicate_index() {
+    fn replay_fixture(
+        exported_index: u64,
+    ) -> (test_engine::TestEngine, CommittedLogReplayer, Arc<Shard>) {
         let (test_engine, _) = test_engine::new_test_engine();
         let engine = test_engine.engine.clone();
         let shard = engine.get_shard(1).unwrap();
+        engine.set_shard_active(shard.id, false);
         shard.set_property(TERM_KEY, &1_u64.to_le_bytes());
 
         let mut region = metapb::Region::default();
@@ -459,17 +505,154 @@ mod tests {
         region.set_peers(vec![peer].into());
         let mut meta = ShardMeta::new(engine.get_engine_id(), &test_engine::new_initial_cs(false));
         meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-        let target = CommittedLogReplayTarget::new(region, shard.clone(), meta, 2);
-        let mut replayer = CommittedLogReplayer::new(engine, [target]).unwrap();
+        let target = CommittedLogReplayTarget::new(region, shard.clone(), meta, exported_index);
+        let replayer = CommittedLogReplayer::new(engine, [target]).unwrap();
+        (test_engine, replayer, shard)
+    }
+
+    fn custom_entry(index: u64, mut builder: rlog::CustomBuilder) -> eraftpb::Entry {
+        let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
+        request.mut_header().mut_region_epoch().set_version(1);
+        request.set_custom_request(builder.build());
+        let mut entry = empty_entry(index, 3);
+        entry.set_data(request.write_to_bytes().unwrap().into());
+        entry
+    }
+
+    fn write_entry(index: u64) -> eraftpb::Entry {
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_type(rlog::CustomRaftLogType::OnePc);
+        builder.append_one_pc(b"k", &[b'x'; 256], false, false, index, index + 10);
+        custom_entry(index, builder)
+    }
+
+    #[test]
+    fn test_replayer_consumes_empty_entries_and_skips_duplicate_index() {
+        let (_engine, mut replayer, shard) = replay_fixture(2);
 
         replayer.replay_entry(1, &empty_entry(1, 3)).unwrap();
         replayer.replay_entry(1, &empty_entry(1, 9)).unwrap();
         replayer.replay_entry(1, &empty_entry(2, 4)).unwrap();
         assert_eq!(replayer.region_progress(), (1, 1));
-        assert!(replayer.finish().unwrap().is_empty());
+        assert_eq!(replayer.finish().unwrap().len(), 1);
         assert_eq!(shard.get_write_sequence(), 2);
         let mut term = shard.get_property(TERM_KEY).unwrap();
         assert_eq!(term.get_u64_le(), 4);
+    }
+
+    #[test]
+    fn test_replay_flush_preserves_sequences_and_releases_memtables() {
+        let (_engine, mut replayer, shard) = replay_fixture(4);
+        replayer.flush_bytes = 1;
+        let old_memtable = Arc::downgrade(&shard.get_writable_mem_table().core);
+
+        // Flush a complete entry without taking the next source log sequence.
+        replayer.replay_entry(1, &write_entry(1)).unwrap();
+        assert_eq!(shard.get_write_sequence(), 1);
+        assert_eq!(shard.get_meta_sequence(), 1);
+        assert_eq!(shard.get_writable_mem_table_state().0, 0);
+        assert_eq!(replayer.regions[&1].meta.data_sequence, 1);
+        assert!(
+            replayer.regions[&1]
+                .applier
+                .as_ref()
+                .unwrap()
+                .snap
+                .is_none()
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while old_memtable.strong_count() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(old_memtable.strong_count(), 0);
+
+        // A property at the immediately following index must still take effect.
+        let mut change_set = kvengine::new_change_set(1, 1);
+        change_set.set_property_key(kvengine::DEL_PREFIXES_KEY.to_owned());
+        change_set.set_property_value(b"z".to_vec());
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_change_set(&change_set);
+        replayer.replay_entry(1, &custom_entry(2, builder)).unwrap();
+        assert!(shard.get_property(kvengine::DEL_PREFIXES_KEY).is_some());
+        assert_eq!(replayer.regions[&1].meta.seq, 2);
+
+        // Flush again, then consume an empty tail while retaining both versions.
+        replayer.replay_entry(1, &write_entry(3)).unwrap();
+        replayer.replay_entry(1, &empty_entry(4, 5)).unwrap();
+        let metas = replayer.finish().unwrap();
+        assert_eq!(metas[0].seq, 2);
+        assert_eq!(metas[0].data_sequence, 3);
+        assert_eq!(
+            metas[0]
+                .to_change_set()
+                .get_snapshot()
+                .get_l0_creates()
+                .len(),
+            2
+        );
+        assert_eq!(shard.get_write_sequence(), 4);
+        assert_eq!(shard.get_meta_sequence(), 1);
+        assert_eq!(shard.get_property(TERM_KEY).unwrap().get_u64_le(), 5);
+        let snap = shard.try_new_snap_access().unwrap();
+        for ts in [11, 13] {
+            assert_eq!(
+                snap.get(kvengine::WRITE_CF, b"k", ts).get_value(),
+                &[b'x'; 256]
+            );
+        }
+    }
+
+    #[test]
+    fn test_replay_commits_lock_after_flush() {
+        let (_engine, mut replayer, shard) = replay_fixture(2);
+        replayer.flush_bytes = 1;
+        let lock = txn_types::Lock::new(
+            txn_types::LockType::Put,
+            b"k".to_vec(),
+            5.into(),
+            3000,
+            Some(b"value".to_vec()),
+            txn_types::TimeStamp::zero(),
+            1,
+            txn_types::TimeStamp::zero(),
+        );
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_type(rlog::CustomRaftLogType::Prewrite);
+        builder.append_lock(b"k", &lock.to_bytes());
+        replayer.replay_entry(1, &custom_entry(1, builder)).unwrap();
+        assert_eq!(shard.get_writable_mem_table_state().0, 0);
+        assert!(
+            replayer.regions[&1]
+                .applier
+                .as_ref()
+                .unwrap()
+                .lock_cache
+                .is_empty()
+        );
+
+        // Commit must reload the flushed lock after the cached snapshot is released.
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_type(rlog::CustomRaftLogType::Commit);
+        builder.append_commit(b"k", 10);
+        replayer.replay_entry(1, &custom_entry(2, builder)).unwrap();
+        let metas = replayer.finish().unwrap();
+        assert_eq!(metas[0].data_sequence, 2);
+        let snap = shard.try_new_snap_access().unwrap();
+        assert_eq!(snap.get(kvengine::WRITE_CF, b"k", 10).get_value(), b"value");
+        assert!(snap.get(kvengine::LOCK_CF, b"k", 0).is_value_empty());
+    }
+
+    #[test]
+    fn test_replay_flushes_below_threshold_tail() {
+        let (_engine, mut replayer, shard) = replay_fixture(2);
+        replayer.replay_entry(1, &write_entry(1)).unwrap();
+        assert!(shard.get_writable_mem_table_state().0 > 0);
+        assert_eq!(replayer.regions[&1].meta.data_sequence, 0);
+        replayer.replay_entry(1, &empty_entry(2, 4)).unwrap();
+        assert_eq!(shard.get_writable_mem_table_state().0, 0);
+        let metas = replayer.finish().unwrap();
+        assert_eq!(metas[0].data_sequence, 2);
+        assert_eq!(metas[0].seq, 1);
     }
 
     #[test]

@@ -13,7 +13,7 @@ use bytes::Buf;
 use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
-use tikv_util::defer;
+use tikv_util::{box_err, defer};
 
 use crate::{
     context::PrepareType,
@@ -480,6 +480,55 @@ pub(crate) fn estimate_tables_size_from_snapshot(
             .sum::<usize>();
     }
     tables_size
+}
+
+impl Engine {
+    /// Flushes an inactive, initial-flushed replay shard without consuming a
+    /// source log sequence. The caller must pause writes and release snapshots
+    /// that retain its memtables. Files are persisted synchronously; metadata
+    /// remains owned by the caller and no background change set is submitted.
+    pub fn flush_shard_for_replay(&self, shard: &Shard, meta: &mut ShardMeta) -> Result<()> {
+        if shard.is_active() || !shard.get_initial_flushed() {
+            return Err(Error::Other(box_err!(
+                "{} replay flush requires an inactive, initial-flushed shard",
+                shard.tag()
+            )));
+        }
+        if shard.id != meta.id || shard.ver != meta.ver {
+            return Err(Error::ShardNotMatch);
+        }
+        shard.ensure_encryption_key_ready()?;
+        let write_sequence = shard.get_write_sequence();
+        self.switch_mem_table(
+            shard,
+            SnapVersion::new(shard.get_base_version(), write_sequence),
+            false,
+            write_sequence,
+        );
+        let memtables = shard.get_data().mem_tbls[1..].to_vec();
+        for memtable in memtables.into_iter().rev() {
+            let task = crate::flush::FlushTask::new_normal(shard, memtable);
+            let mut cs = self
+                .get_dfs()
+                .get_runtime()
+                .block_on(self.flush_normal(task))?;
+            // A physical flush updates the file inventory at the existing
+            // metadata sequence, independently of source Raft progress.
+            cs.set_sequence(meta.seq);
+            let prepared = self.prepare_change_set(
+                cs,
+                PrepareOpts {
+                    encryption_state: shard.get_encryption_state(),
+                    ..Default::default()
+                },
+            )?;
+            self.apply_flush(shard, &prepared);
+            meta.apply_change_set(&prepared);
+            fail::fail_point!("committed_log_replay_memtable_flushed");
+        }
+        self.refresh_shard_states(shard);
+        Ok(())
+    }
 }
 
 impl EngineCore {

@@ -892,29 +892,86 @@ pub(crate) enum PublishOutcome {
     },
 }
 
-type ExportCallback = Callback<Result<CommittedLogBackupResults>>;
+/// Requests snapshots of (Region ID, peer ID) at the publication boundary.
+struct PublishRequest {
+    regions: Vec<(u64, u64)>,
+    callback: Callback<Result<CommittedLogBackupResults>>,
+}
 
 struct PublishLifecycle {
-    callbacks: Vec<ExportCallback>,
-    // These callbacks belong to the next buffer and receive only its publish
-    // result. The caller decides whether that result satisfies its request.
-    next_export_callbacks: Vec<ExportCallback>,
+    callbacks: Vec<PublishRequest>,
+    // These requests must wait for the next buffer to be published.
+    next_export_callbacks: Vec<PublishRequest>,
     retry: Option<StagedSegmentState>,
 }
 
-fn finish_export_callbacks(
-    callbacks: impl IntoIterator<Item = ExportCallback>,
+/// Returns only the requested Regions from this publication's snapshot.
+fn finish_publish(
+    raft: &rfengine::RfEngine,
+    callbacks: impl IntoIterator<Item = PublishRequest>,
     result: std::result::Result<&[CompletedRegionExport], &str>,
 ) {
-    for callback in callbacks {
-        callback(match result {
-            Ok(states) => Ok(states
-                .iter()
-                .map(|state| (state.region.id, Ok(state.backup_state())))
-                .collect()),
-            Err(error) => Err(box_err!("{}", error)),
-        });
+    let mut callbacks = callbacks.into_iter().peekable();
+    if callbacks.peek().is_none() {
+        return;
     }
+    let mut snapshot = result.map(|states| {
+        states
+            .iter()
+            .map(|state| (state.region.id, state.backup_state()))
+            .collect::<HashMap<_, _>>()
+    });
+    for PublishRequest { regions, callback } in callbacks {
+        let states = regions
+            .into_iter()
+            .map(|(region_id, peer_id)| {
+                let result = match &mut snapshot {
+                    Err(error) => Err(crate::Error::ExportNotReady {
+                        region_id,
+                        peer_id,
+                        message: format!("publish failed: {error}"),
+                    }),
+                    Ok(snapshot) => match snapshot.entry(region_id) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            Ok(entry.get().clone())
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            load_previous_export(raft, region_id, peer_id)
+                                .map(|state| entry.insert(state).clone())
+                        }
+                    },
+                };
+                (region_id, result)
+            })
+            .collect();
+        callback(Ok(states));
+    }
+}
+
+/// RfEngine holds installed, joined export progress, never the entries staged
+/// for the next publication. Its baseline also supplies the matching identity.
+fn load_previous_export(
+    raft: &rfengine::RfEngine,
+    region_id: u64,
+    peer_id: u64,
+) -> Result<rfenginepb::RegionExport> {
+    let state = load_export_state(raft, peer_id)?
+        .filter(|state| export_state_is_ready(state, 0))
+        .ok_or_else(|| crate::Error::ExportNotReady {
+            region_id,
+            peer_id,
+            message: "no previously published baseline".to_owned(),
+        })?;
+    let (region, _) = decode_snap_data(&state.get_baseline().snapshot_data)?;
+    if region.id != region_id {
+        return Err(crate::Error::RegionNotFound(region_id, None));
+    }
+    Ok(CompletedRegionExport {
+        region: ExportRegion::new(&region),
+        peer_id,
+        state,
+    }
+    .backup_state())
 }
 
 pub(crate) struct RaftLogExportRunner {
@@ -1022,7 +1079,9 @@ impl RaftLogExportRunner {
         })
     }
 
-    fn prepare_export(&mut self, advance: ExportAdvance) {
+    /// Prepares one advance, retaining staged work but returning preparation
+    /// errors.
+    fn prepare_export(&mut self, advance: ExportAdvance) -> Result<()> {
         #[allow(clippy::result_large_err)]
         let result: Result<()> = (|| {
             let truncated_index = self
@@ -1030,16 +1089,18 @@ impl RaftLogExportRunner {
                 .raft
                 .get_truncated_index(advance.peer_id)
                 .unwrap_or_default();
-            let Some(shard_meta) =
-                load_export_shard_meta(&self.resources.raft, advance, truncated_index)
-            else {
-                return Ok(());
-            };
+            let shard_meta = load_export_shard_meta(&self.resources.raft, advance)?;
             let region = region_from_shard_meta(&shard_meta);
             let control = ExportControl::from_meta(&shard_meta);
             if !control.is_running() || control.modified_index > advance.commit_index {
                 self.progress_buffer.remove_region(advance.region_id);
-                return Ok(());
+                return Err(crate::Error::ExportNotReady {
+                    region_id: advance.region_id,
+                    peer_id: advance.peer_id,
+                    message:
+                        "export is stopped or its lifecycle is ahead of the captured commit index"
+                            .to_owned(),
+                });
             }
             self.progress_buffer.load(
                 &self.resources.raft,
@@ -1069,9 +1130,8 @@ impl RaftLogExportRunner {
                 .unwrap();
             let already_exported =
                 has_baseline && buffered.progress.exported_index >= advance.commit_index;
-            let has_staged_entries = buffered.estimated_size != 0;
             if already_exported {
-                if !has_staged_entries {
+                if buffered.estimated_size == 0 {
                     self.progress_buffer.remove_region(advance.region_id);
                 }
                 return Ok(());
@@ -1084,7 +1144,7 @@ impl RaftLogExportRunner {
         })();
 
         let Err(err) = result else {
-            return;
+            return Ok(());
         };
         if self
             .progress_buffer
@@ -1099,9 +1159,10 @@ impl RaftLogExportRunner {
             "peer_id" => advance.peer_id,
             "target_index" => advance.commit_index,
             "err" => ?err);
+        Err(err)
     }
 
-    fn start_publish(&mut self, callbacks: Vec<ExportCallback>) {
+    fn start_publish(&mut self, callbacks: Vec<PublishRequest>) {
         let staged_segment = self.progress_buffer.freeze();
         self.publish = Some(PublishLifecycle {
             callbacks,
@@ -1147,11 +1208,14 @@ impl RaftLogExportRunner {
                 let callbacks = std::mem::take(&mut publish.callbacks);
                 publish.retry = Some(staged_segment);
                 self.publish = Some(publish);
-                finish_export_callbacks(callbacks, Err(&error_message));
+                finish_publish(&self.resources.raft, callbacks, Err(&error_message));
                 return;
             }
         };
-        finish_export_callbacks(publish.callbacks, Ok(&states));
+        if self.progress_buffer.is_empty() {
+            publish.callbacks.append(&mut publish.next_export_callbacks);
+        }
+        finish_publish(&self.resources.raft, publish.callbacks, Ok(&states));
 
         let next_export_callbacks = publish.next_export_callbacks;
         if next_export_callbacks.is_empty() {
@@ -1160,15 +1224,11 @@ impl RaftLogExportRunner {
             }
             return;
         }
-        if self.progress_buffer.is_empty() {
-            finish_export_callbacks(next_export_callbacks, Ok(&[]));
-            return;
-        }
         self.start_publish(next_export_callbacks);
     }
 
     fn advance_export(&mut self, advance: ExportAdvance) {
-        self.prepare_export(advance);
+        let _ = self.prepare_export(advance);
         if self.publish.is_none() && self.progress_buffer.is_full(self.segment_target_size) {
             self.start_publish(Vec::new());
         }
@@ -1179,9 +1239,19 @@ impl RaftLogExportRunner {
         advances: Vec<ExportAdvance>,
         callback: Callback<Result<CommittedLogBackupResults>>,
     ) {
-        for advance in advances {
-            self.advance_export(advance);
+        for &advance in &advances {
+            if let Err(err) = self.prepare_export(advance) {
+                callback(Ok(vec![(advance.region_id, Err(err))]));
+                return;
+            }
         }
+        let callback = PublishRequest {
+            regions: advances
+                .into_iter()
+                .map(|a| (a.region_id, a.peer_id))
+                .collect(),
+            callback,
+        };
         if let Some(publish) = &mut self.publish {
             if self.progress_buffer.is_empty() {
                 publish.callbacks.push(callback);
@@ -1189,7 +1259,7 @@ impl RaftLogExportRunner {
                 publish.next_export_callbacks.push(callback);
             }
         } else if self.progress_buffer.is_empty() {
-            callback(Ok(Vec::new()));
+            finish_publish(&self.resources.raft, [callback], Ok(&[]));
         } else {
             self.start_publish(vec![callback]);
         }
@@ -1211,13 +1281,14 @@ impl Runnable for RaftLogExportRunner {
 
     fn shutdown(&mut self) {
         if let Some(publish) = self.publish.take() {
-            for callback in publish
-                .callbacks
-                .into_iter()
-                .chain(publish.next_export_callbacks)
-            {
-                callback(Err(box_err!("raft log export worker stopped")));
-            }
+            finish_publish(
+                &self.resources.raft,
+                publish
+                    .callbacks
+                    .into_iter()
+                    .chain(publish.next_export_callbacks),
+                Err("raft log export worker stopped"),
+            );
         }
         info!("raft log export worker stopped";
             "staged_regions" => self.progress_buffer.regions.len());
@@ -1257,20 +1328,13 @@ fn invalid_state(truncated_index: u64) -> RegionExportState {
     state
 }
 
-fn load_export_shard_meta(
-    raft: &rfengine::RfEngine,
-    advance: ExportAdvance,
-    truncated_index: u64,
-) -> Option<ShardMeta> {
+fn load_export_shard_meta(raft: &rfengine::RfEngine, advance: ExportAdvance) -> Result<ShardMeta> {
     let Some(shard_meta) = load_engine_meta(raft, raft.get_engine_id(), advance.peer_id) else {
-        error!("raft log export prepare failed";
-            "region_id" => advance.region_id,
-            "peer_id" => advance.peer_id,
-            "target_index" => advance.commit_index,
-            "truncated_index" => truncated_index,
-            "reason" => "engine_meta_missing",
-            "err" => "raft log export shard metadata is not ready");
-        return None;
+        return Err(crate::Error::ExportNotReady {
+            region_id: advance.region_id,
+            peer_id: advance.peer_id,
+            message: "raft log export shard metadata is missing".to_owned(),
+        });
     };
 
     // RfEngine exposes a write batch in memory before its I/O worker persists
@@ -1286,20 +1350,16 @@ fn load_export_shard_meta(
         None
     };
     if let Some(reason) = reason {
-        error!("raft log export prepare failed";
-            "region_id" => advance.region_id,
-            "peer_id" => advance.peer_id,
-            "target_index" => advance.commit_index,
-            "truncated_index" => truncated_index,
-            "shard_region_id" => shard_meta.id,
-            "shard_meta_seq" => shard_meta.seq,
-            "data_sequence" => shard_meta.data_sequence,
-            "initial_flushed" => initial_flushed,
-            "reason" => reason,
-            "err" => "raft log export shard metadata is not ready");
-        return None;
+        return Err(crate::Error::ExportNotReady {
+            region_id: advance.region_id,
+            peer_id: advance.peer_id,
+            message: format!(
+                "raft log export shard metadata is not ready: {reason}, meta seq {}, data sequence {}, captured commit index {}",
+                shard_meta.seq, shard_meta.data_sequence, advance.commit_index
+            ),
+        });
     }
-    Some(shard_meta)
+    Ok(shard_meta)
 }
 
 async fn install_published_states(
@@ -1324,8 +1384,8 @@ async fn install_published_states(
 
     let mut states = Vec::with_capacity(pending.len());
     for (progress, result) in pending {
-        // The reply reports whether the incoming state won the join, not whether
-        // the flushed prefix is usable. Return the published state itself.
+        // State installation may lose a join with newer peer state. The objects
+        // in this publication still describe this captured, restorable snapshot.
         let _ = result.await;
         states.push(progress);
     }
@@ -1972,6 +2032,141 @@ mod tests {
     }
 
     #[test]
+    fn test_export_returns_ready_and_new_regions_in_one_request() {
+        let (engines, _dir) = new_test_engines();
+        let template = load_engine_meta(&engines.raft, 1, 1).unwrap();
+        let index = RAFT_INIT_LOG_INDEX + 1;
+        let mut wb = rfengine::WriteBatch::new();
+        for id in [1, 2, 3] {
+            let mut meta = template.clone();
+            meta.id = id;
+            write_engine_meta(&mut wb, id, &meta);
+            let region = region_from_shard_meta(&meta);
+            crate::store::peer_storage::write_peer_state(
+                &mut wb,
+                id,
+                &region,
+                kvproto::raft_serverpb::PeerState::Normal,
+                None,
+            );
+            let mut entry = Entry::default();
+            entry.index = index;
+            entry.term = 1;
+            entry.data = vec![7; 32].into();
+            wb.append_raft_log(id, id, 0, &entry);
+        }
+        engines.raft.write(wb).unwrap();
+
+        let mut worker = tikv_util::worker::LazyWorker::new("test-export-complete-results");
+        let scheduler = worker.scheduler();
+        let runner = RaftLogExportRunner::new(
+            engines.raft.clone(),
+            engines.kv.clone(),
+            Arc::new(InMemFs::new()),
+            Arc::new(TestPdClient::new(1, false)),
+            1,
+            1, // Each Region exceeds the automatic publish threshold.
+            rfengine::CompressionType::Lz4Compression,
+            None,
+            scheduler.clone(),
+            test_router(engines.raft.clone()),
+        );
+        assert!(worker.start_with_timer(runner));
+
+        // Missing metadata must fail immediately, before preparing later Regions.
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler
+            .schedule_force(RaftLogExportTask::ExportCommittedLogs(
+                [4, 2]
+                    .map(|id| ExportAdvance {
+                        region_id: id,
+                        peer_id: id,
+                        commit_index: index,
+                    })
+                    .to_vec(),
+                Box::new(move |result| tx.send(result).unwrap()),
+            ))
+            .unwrap();
+        let results = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 4);
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("metadata is missing")
+        );
+        assert!(load_export_state(&engines.raft, 2).unwrap().is_none());
+
+        // First publish one Region, then mix its skipped advance with new ones.
+        // Repeating the full request must also return every already-ready state.
+        for ids in [&[1][..], &[1, 2, 3][..], &[1, 2, 3][..]] {
+            let advances: Vec<_> = ids
+                .iter()
+                .map(|&id| ExportAdvance {
+                    region_id: id,
+                    peer_id: id,
+                    commit_index: index,
+                })
+                .collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            scheduler
+                .schedule_force(RaftLogExportTask::ExportCommittedLogs(
+                    advances.clone(),
+                    Box::new(move |result| tx.send(result).unwrap()),
+                ))
+                .unwrap();
+            let results = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(results.len(), ids.len());
+            for (id, result) in results {
+                let export = result.unwrap();
+                assert_eq!(export.region_id, id);
+                assert_eq!(export.get_state().exported_index, index);
+            }
+        }
+
+        // Do not reuse a published state after export stops or metadata disappears.
+        let mut meta = template;
+        meta.id = 3;
+        meta.set_property(
+            crate::store::export_control::EXPORT_CONTROL_KEY,
+            &ExportControl::default().encode(),
+        );
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta(&mut wb, 3, &meta);
+        engines.raft.write(wb).unwrap();
+        let advances = [1, 3, 4].map(|id| ExportAdvance {
+            region_id: id,
+            peer_id: id,
+            commit_index: index,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler
+            .schedule_force(RaftLogExportTask::ExportCommittedLogs(
+                advances.to_vec(),
+                Box::new(move |result| tx.send(result).unwrap()),
+            ))
+            .unwrap();
+        let results = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(results.len(), 1);
+        let (id, result) = results.into_iter().next().unwrap();
+        assert_eq!(id, 3);
+        let crate::Error::ExportNotReady {
+            region_id,
+            peer_id,
+            message,
+        } = result.unwrap_err()
+        else {
+            panic!("expected a structured preparation error");
+        };
+        assert_eq!((region_id, peer_id), (3, 3));
+        assert!(message.contains("export is stopped"));
+        worker.stop();
+    }
+
+    #[test]
     fn test_export_waits_for_staged_advances_behind_active_publish() {
         let (engines, _dir) = new_test_engines();
         let pd = Arc::new(TestPdClient::new(1, false));
@@ -2014,7 +2209,7 @@ mod tests {
         let (initial_export_tx, initial_export_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| {
                     initial_export_tx.send(result).unwrap();
                 }),
@@ -2040,7 +2235,7 @@ mod tests {
             .unwrap();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| {
                     event_tx.send(PublishEvent::ExportFinished(result)).unwrap();
                 }),
@@ -2086,7 +2281,13 @@ mod tests {
         put_permits.send(true).unwrap();
         match event_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             PublishEvent::ExportFinished(result) => {
-                result.unwrap();
+                let states = result.unwrap();
+                assert_eq!(states.len(), 1);
+                assert_eq!(states[0].0, advance.region_id);
+                assert_eq!(
+                    states[0].1.as_ref().unwrap().get_state().exported_index,
+                    next_index
+                );
             }
             PublishEvent::PutStarted => panic!("unexpected additional publication"),
         }
@@ -2139,7 +2340,7 @@ mod tests {
         let (initial_export_tx, initial_export_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| {
                     initial_export_tx.send(result).unwrap();
                 }),
@@ -2165,7 +2366,7 @@ mod tests {
         let (next_export_tx, next_export_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| {
                     next_export_tx.send(result).unwrap();
                 }),
@@ -2173,10 +2374,20 @@ mod tests {
             .unwrap();
 
         put_permits.send(false).unwrap();
-        initial_export_rx
+        let failures = initial_export_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, advance.region_id);
+        assert!(
+            failures[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("publish failed")
+        );
         assert!(matches!(
             next_export_rx.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
@@ -2232,6 +2443,76 @@ mod tests {
     }
 
     #[test]
+    fn test_export_returns_publish_snapshot_when_control_changes() {
+        let (engines, _dir) = new_test_engines();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let (dfs, put_permits) = ControlledPutDfs::new(event_tx);
+        let mut worker = tikv_util::worker::LazyWorker::new("test-export-invalidated");
+        let scheduler = worker.scheduler();
+        let runner = RaftLogExportRunner::new(
+            engines.raft.clone(),
+            engines.kv.clone(),
+            Arc::new(dfs),
+            Arc::new(TestPdClient::new(1, false)),
+            1,
+            256 * 1024 * 1024,
+            rfengine::CompressionType::Lz4Compression,
+            None,
+            scheduler.clone(),
+            test_router(engines.raft.clone()),
+        );
+        assert!(worker.start_with_timer(runner));
+        let advance = ExportAdvance {
+            region_id: 1,
+            peer_id: 1,
+            commit_index: RAFT_INIT_LOG_INDEX + 1,
+        };
+        let mut entry = Entry::default();
+        entry.index = advance.commit_index;
+        entry.term = 1;
+        entry.data = b"publication interrupted by export control".to_vec().into();
+        let mut wb = rfengine::WriteBatch::new();
+        wb.append_raft_log(1, 1, 0, &entry);
+        engines.raft.write(wb).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        scheduler
+            .schedule_force(RaftLogExportTask::ExportCommittedLogs(
+                vec![advance],
+                Box::new(move |result| tx.send(result).unwrap()),
+            ))
+            .unwrap();
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PublishEvent::PutStarted
+        ));
+
+        // Stop export while the data object is still being written. The callback
+        // must return the captured publish snapshot, not reload the newer control.
+        let mut meta = load_engine_meta(&engines.raft, engines.raft.get_engine_id(), 1).unwrap();
+        meta.set_property(
+            crate::store::export_control::EXPORT_CONTROL_KEY,
+            &ExportControl::default().encode(),
+        );
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta(&mut wb, 1, &meta);
+        engines.raft.write(wb).unwrap();
+        put_permits.send(true).unwrap();
+        assert!(matches!(
+            event_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            PublishEvent::PutStarted
+        ));
+        put_permits.send(true).unwrap();
+        let results = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 1);
+        let export = results[0].1.as_ref().unwrap();
+        assert_eq!(export.region_id, 1);
+        assert_eq!(export.get_state().exported_index, advance.commit_index);
+        assert!(export.get_state().has_baseline());
+        worker.stop();
+    }
+
+    #[test]
     fn test_advance_rotates_oversized_baseline_on_region_flush() {
         let (engines, _dir) = new_test_engines();
         let pd = Arc::new(TestPdClient::new(1, false));
@@ -2263,7 +2544,7 @@ mod tests {
         let (initial_tx, initial_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| initial_tx.send(result).unwrap()),
             ))
             .unwrap();
@@ -2320,7 +2601,7 @@ mod tests {
         let (publish_tx, publish_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| publish_tx.send(result).unwrap()),
             ))
             .unwrap();
@@ -2401,16 +2682,26 @@ mod tests {
         let (first_tx, first_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| {
                     first_tx.send(result).unwrap();
                 }),
             ))
             .unwrap();
-        first_rx
+        let failures = first_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()
-            .unwrap_err();
+            .unwrap();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, advance.region_id);
+        assert!(
+            failures[0]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("tso error")
+        );
         let baseline_state = wait_export_state(&engines.raft, advance.peer_id, |state| {
             state.exported_index == RAFT_INIT_LOG_INDEX
         });
@@ -2421,7 +2712,7 @@ mod tests {
         let (retry_tx, retry_rx) = std::sync::mpsc::channel();
         scheduler
             .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                Vec::new(),
+                vec![advance],
                 Box::new(move |result| {
                     retry_tx.send(result).unwrap();
                 }),
