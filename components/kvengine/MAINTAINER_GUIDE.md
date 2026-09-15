@@ -1476,6 +1476,8 @@ Why:
 - Compaction trigger and result counters track scheduler behavior.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- S3 dispatch error metrics count errors rejected by the common retry predicate,
+  across all operations, using only bounded `error_class` labels.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in
