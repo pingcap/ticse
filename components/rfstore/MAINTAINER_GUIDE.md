@@ -1050,9 +1050,19 @@ Storage class update flow.
   storage-class change, the apply side schedules
   `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
   target spec, removes the transiting entry, and immediately drains pending
-  regions. The worker keeps a local transiting-region map, so duplicate tasks
-  for the same region are skipped. A low-frequency timer remains only as a
-  stuck-slot guard and removes entries when the configured wait timeout expires.
+  regions. An apply notification also reconciles a matching pending entry
+  before capacity gating, because a new leader may have completed that Region's
+  transition while this Store still had it queued. The worker keeps a local
+  transiting-region map, so duplicate tasks for the same region are skipped. A
+  low-frequency timer remains only as a stuck-slot guard and removes entries
+  when the configured wait timeout expires.
+- The schema worker mirrors pending/transiting membership into a per-shard
+  status flag and clears it when the entry finishes, fails, times out, or is
+  discarded. The flag remains set during pending-to-transiting handoff. Status
+  does not use `checked_schema_ver`, which remains an internal optimization.
+  Completion observes the applied tier and worker state; queued schema tasks,
+  follower apply, leadership changes and restart can race with it. Timeout
+  clears worker tracking without cancelling a proposal.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.
@@ -1247,9 +1257,9 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
-- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
-  core reserved for sidecar components before applying their original
-  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+- CPU-derived apply, auxiliary, and schema worker defaults use the shared
+  default-config CPU tier policy, which restores the core reserved for sidecars
+  before floor division. This preserves the intended 8/16/32-core sizing tiers
   without promoting arbitrary fractional CPU quotas to the next tier.
 - The flattened `apply-*` and `store-*` sections merge explicit values into
   rfstore's outer defaults. Omitting one of these keys must not fall back to the
