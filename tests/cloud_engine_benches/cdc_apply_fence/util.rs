@@ -295,6 +295,7 @@ fn measured_prewrite(
         .expect("prewrite RPC failed");
     assert!(!response.has_region_error(), "{:?}", response);
     assert!(response.get_errors().is_empty(), "{:?}", response);
+    let prewrite_latency = started.elapsed();
 
     (
         PendingCommit {
@@ -302,7 +303,7 @@ fn measured_prewrite(
             start_ts,
             commit_ts: client.get_ts(),
         },
-        started.elapsed(),
+        prewrite_latency,
     )
 }
 
