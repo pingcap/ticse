@@ -3513,8 +3513,20 @@ pub fn persist_config(config: &TikvConfig) -> Result<(), String> {
     let last_cfg_path = store_path.join(LAST_CONFIG_FILE);
     let tmp_cfg_path = store_path.join(TMP_CONFIG_FILE);
 
+    // `last_tikv.toml` must remain readable by the previous binary during a
+    // rollback. Resolve the new percentage representation only in this
+    // compatibility snapshot; keep the live and deployment configs unchanged.
+    let mut persisted_config = config.clone();
+    if matches!(
+        persisted_config.storage.block_cache.capacity,
+        Some(config::AbsoluteOrPercentSize::Percent(_))
+    ) {
+        persisted_config.storage.block_cache.capacity =
+            Some(ReadableSize(config.storage.block_cache.capacity_in_bytes()).into());
+    }
+
     let same_as_last_cfg = fs::read_to_string(&last_cfg_path)
-        .is_ok_and(|last_cfg| toml::to_string(&config).unwrap() == last_cfg);
+        .is_ok_and(|last_cfg| toml::to_string(&persisted_config).unwrap() == last_cfg);
     if same_as_last_cfg {
         return Ok(());
     }
@@ -3529,7 +3541,7 @@ pub fn persist_config(config: &TikvConfig) -> Result<(), String> {
     }
 
     // Persist current configurations to temporary file.
-    if let Err(e) = config.write_to_file(&tmp_cfg_path) {
+    if let Err(e) = persisted_config.write_to_file(&tmp_cfg_path) {
         return Err(format!(
             "persist config to '{}' failed: {}",
             tmp_cfg_path.to_str().unwrap(),
@@ -4068,7 +4080,7 @@ mod tests {
         let store_path = Path::new(&cfg.storage.data_dir);
         let last_cfg_path = store_path.join(LAST_CONFIG_FILE);
 
-        cfg.write_to_file(&last_cfg_path).unwrap();
+        persist_config(&cfg).unwrap();
 
         let mut last_cfg_metadata = last_cfg_path.metadata().unwrap();
         let first_modified = last_cfg_metadata.modified().unwrap();
@@ -4083,6 +4095,63 @@ mod tests {
         persist_config(&cfg).unwrap();
         last_cfg_metadata = last_cfg_path.metadata().unwrap();
         assert_ne!(last_cfg_metadata.modified().unwrap(), first_modified);
+    }
+
+    #[test]
+    fn test_persist_config_resolves_percentage_for_rollback() {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct LegacyTikvConfig {
+            storage: LegacyStorageConfig,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct LegacyStorageConfig {
+            block_cache: LegacyBlockCacheConfig,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        struct LegacyBlockCacheConfig {
+            capacity: Option<ReadableSize>,
+        }
+
+        let dir = Builder::new()
+            .prefix("test_persist_config_rollback")
+            .tempdir()
+            .unwrap();
+        let config_path = dir.path().join("tikv.toml");
+        fs::write(
+            &config_path,
+            format!("[storage]\ndata-dir = {:?}\n", dir.path()),
+        )
+        .unwrap();
+
+        let mut config = TikvConfig::from_file(&config_path, None).unwrap();
+        assert_eq!(
+            config.storage.block_cache.capacity,
+            Some(config::AbsoluteOrPercentSize::Percent(
+                BLOCK_CACHE_RATE * 100.0
+            ))
+        );
+        config.validate().unwrap();
+        let expected_capacity = config.storage.block_cache.capacity_in_bytes();
+
+        persist_config(&config).unwrap();
+
+        // Model the previous binary's `Option<ReadableSize>` field and verify
+        // that the generated rollback snapshot remains deserializable by it.
+        let persisted = fs::read_to_string(dir.path().join(LAST_CONFIG_FILE)).unwrap();
+        let legacy_config: LegacyTikvConfig = toml::from_str(&persisted).unwrap();
+        assert_eq!(
+            legacy_config.storage.block_cache.capacity,
+            Some(ReadableSize(expected_capacity))
+        );
+        assert!(matches!(
+            config.storage.block_cache.capacity,
+            Some(config::AbsoluteOrPercentSize::Percent(_))
+        ));
     }
 
     #[test]
