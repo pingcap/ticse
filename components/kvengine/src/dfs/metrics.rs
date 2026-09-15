@@ -39,6 +39,12 @@ make_auto_flush_static_metric! {
         unknown,
     }
 
+    pub label_enum S3ErrorClass {
+        access_denied,
+        credentials,
+        other,
+    }
+
     pub struct KvEngineDfsThroughput: LocalIntCounter {
         "dfs_type" => DfsType,
         "type" => S3ApiType,
@@ -126,6 +132,13 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref KVENGINE_DFS_S3_ERROR_COUNTER_VEC: IntCounterVec =
+        register_int_counter_vec!(
+            "kv_engine_dfs_s3_error_total",
+            "Count of non-retryable S3 dispatch errors by bounded class",
+            &["error_class"]
+        )
+        .unwrap();
     pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_cachefs_req_count",
         "Count of kvengine cachefs requests hit/miss",

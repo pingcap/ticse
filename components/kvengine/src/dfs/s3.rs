@@ -42,8 +42,9 @@ use tokio::runtime::Runtime;
 
 use crate::dfs::{
     self, Dfs, Error, FileType, KVENGINE_DFS_LATENCY, KVENGINE_DFS_LATENCY_WITH_RETRY,
-    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_THROTTLED,
-    KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options, ReservableWriter,
+    KVENGINE_DFS_REQUEST_COUNTER, KVENGINE_DFS_RETRY_COUNTER, KVENGINE_DFS_S3_ERROR_COUNTER_VEC,
+    KVENGINE_DFS_THROTTLED, KVENGINE_DFS_THROUGHPUT, MetricsFileType, MultipartUploadPart, Options,
+    ReservableWriter, S3ErrorClass,
     config::{Config, ConnOptions},
     fingerprint64, get_file_type_from_key,
 };
@@ -586,6 +587,21 @@ impl S3FsCore {
         }
     }
 
+    fn s3_error_class<E>(err: &RusotoError<E>) -> S3ErrorClass {
+        match err {
+            RusotoError::Credentials(_) => S3ErrorClass::credentials,
+            RusotoError::Unknown(resp)
+                if matches!(
+                    resp.status,
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                S3ErrorClass::access_denied
+            }
+            _ => S3ErrorClass::other,
+        }
+    }
+
     async fn sleep_for_retry(&self, retry_cnt: &mut u32, file_name: &str) -> bool {
         if *retry_cnt < self.opts.max_retry_count {
             *retry_cnt += 1;
@@ -940,12 +956,23 @@ impl S3FsCore {
         from_response: fn(BufferedHttpResponse) -> RusotoError<E>,
     ) -> Result<Response, RusotoError<E>> {
         req.set_hostname(Some(self.hostname.clone()));
-        let mut resp = self.s3c.sign_and_dispatch_timeout(req, timeout).await?;
-        if !resp.status.is_success() {
-            let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
-            return Err(from_response(buffered));
+        let result = async {
+            let mut resp = self.s3c.sign_and_dispatch_timeout(req, timeout).await?;
+            if !resp.status.is_success() {
+                let buffered = resp.buffer().await.map_err(RusotoError::HttpDispatch)?;
+                return Err(from_response(buffered));
+            }
+            Ok(Response { resp })
         }
-        Ok(Response { resp })
+        .await;
+        if let Err(err) = &result {
+            if !self.is_err_retryable(err) {
+                KVENGINE_DFS_S3_ERROR_COUNTER_VEC
+                    .with_label_values(&[Self::s3_error_class(err).get_str()])
+                    .inc();
+            }
+        }
+        result
     }
 
     async fn read_body(
@@ -3099,12 +3126,16 @@ mod tests {
         );
     }
 
-    fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
+    fn make_unknown_error_with_body<T>(status: StatusCode, body: &str) -> RusotoError<T> {
         RusotoError::Unknown(BufferedHttpResponse {
             status,
-            body: bytes::Bytes::new(),
+            body: bytes::Bytes::copy_from_slice(body.as_bytes()),
             headers: Default::default(),
         })
+    }
+
+    fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
+        make_unknown_error_with_body(status, "")
     }
 
     #[test]
@@ -3131,6 +3162,37 @@ mod tests {
         // HTTP 400 (Bad Request) should NOT be retryable.
         let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
         assert!(!s3fs.is_err_retryable(&err));
+    }
+
+    #[test]
+    fn test_s3_error_classification_is_bounded() {
+        let access_denied = make_unknown_error_with_body::<GetObjectError>(
+            StatusCode::FORBIDDEN,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <Error><Code>AccessDenied</Code><Message>access denied</Message></Error>",
+        );
+        assert_eq!(
+            S3FsCore::s3_error_class(&access_denied),
+            S3ErrorClass::access_denied
+        );
+
+        let unauthorized = make_unknown_error::<GetObjectError>(StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            S3FsCore::s3_error_class(&unauthorized),
+            S3ErrorClass::access_denied
+        );
+
+        let credentials = RusotoError::<GetObjectError>::Credentials(
+            rusoto_core::credential::CredentialsError::new("credential provider failed"),
+        );
+        assert_eq!(
+            S3FsCore::s3_error_class(&credentials),
+            S3ErrorClass::credentials
+        );
+
+        let service =
+            RusotoError::Service(GetObjectError::InvalidObjectState("archived".to_string()));
+        assert_eq!(S3FsCore::s3_error_class(&service), S3ErrorClass::other);
     }
 
     #[test]

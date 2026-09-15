@@ -22,6 +22,7 @@ use hyper::Client;
 use hyper_tls::HttpsConnector;
 use rusoto_credential::{AutoRefreshingProvider, AwsCredentials, ProvideAwsCredentials};
 use tikv_util::{
+    info,
     stream::{RetryError, RetryExt, block_on_external_io, retry_ext},
     warn,
 };
@@ -330,11 +331,19 @@ impl ProvideAwsCredentials for ActiveRefreshingProvider {
         let mut state = self.state.lock().await;
         if state.is_expired() {
             let creds = self.inner.credentials().await?;
+            info!(
+                "credentials expired and refreshed successfully, expires_at={:?}",
+                creds.expires_at()
+            );
             state.set_credentials(creds.clone());
         } else if state.need_refresh() {
             let creds_res = self.inner.credentials().await;
             match creds_res {
                 Ok(creds) => {
+                    info!(
+                        "credentials refreshed successfully, expires_at={:?}",
+                        creds.expires_at()
+                    );
                     state.set_credentials(creds.clone());
                 }
                 Err(err) => {
