@@ -4,6 +4,7 @@
 mod context;
 mod future_pool;
 mod metrics;
+mod poll_fairness;
 mod tokio_pool;
 
 use std::{
@@ -24,6 +25,7 @@ use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
 use parking_lot::{Mutex, RwLock};
+pub use poll_fairness::KeyspaceFairnessRecorder;
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};

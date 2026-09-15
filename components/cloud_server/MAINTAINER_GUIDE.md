@@ -196,6 +196,13 @@ Read pool selection.
   the keyspace fair queue; gRPC request decoding and response encoding remain
   on the gRPC side.
 
+Write scheduler selection.
+- `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
+  It is startup-only and default off. The server passes the write fairness
+  policy into `SchedPool::new_yatp`; read CPU gates and read-pool task limits
+  are not attached to this pool. See the
+  [write scheduler contract](../../doc/features/scheduler-keyspace-fairness.md).
+
 Design rationale.
 - Keep admin and debug work off the data plane.
 - Avoid blocking gRPC threads with heavy IO.

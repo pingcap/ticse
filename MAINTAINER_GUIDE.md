@@ -426,6 +426,20 @@ Why this design exists:
 - It keeps raft log structure stable across versions of dependencies.
 - It provides a predictable mapping between log entries and rfengine batches.
 
+### 7.5 Foreground scheduler fairness
+
+- `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
+  and requires the separated YATP scheduler. It reuses the read pool's generic
+  fair queue and poll recorder with an independent ledger and no read CPU gate.
+- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. High-priority
+  internal work must remain accepted; its priority applies within a keyspace.
+- Lock/prewrite/commit batch checkpoints require asynchronous execution even
+  for local snapshots. They run between completed keys, outside short-lived
+  lock guards. A zero write-pool time slice disables the cooperative context
+  for queue-only comparisons; it does not change read-pool slice semantics.
+- See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.

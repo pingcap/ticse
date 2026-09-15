@@ -34,9 +34,9 @@ use tikv_util::{
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
     yatp_pool::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
-        FairQueueAdmissionResult, FuturePool, KeyspaceInnerMetrics, KeyspaceInnerMetricsHandle,
-        KeyspaceMetrics, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime,
-        YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        FairQueueAdmissionResult, FuturePool, KeyspaceFairnessRecorder, KeyspaceInnerMetrics,
+        KeyspaceInnerMetricsHandle, KeyspaceMetrics, PoolTicker, ScalableTokioHandle,
+        ScalableTokioRuntime, YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -431,46 +431,6 @@ impl FairQueueAdmissionController for FairGlobalCpuAdmissionController {
             manager: self.manager.clone(),
             read_limiter: self.read_limiter.clone(),
         }))
-    }
-}
-
-struct KeyspaceFairnessRecorder {
-    keyspace_id: u32,
-    recorder: Arc<dyn FairnessRecorder<u32>>,
-    use_wall_time: bool,
-    slice_precharge_us: u64,
-    /// Wall-time slice each poll of this task may run before it cooperatively
-    /// reschedules. Like the other fields, it is snapshotted when the task is
-    /// spawned, so an online change applies to later tasks.
-    max_time_slice: Duration,
-}
-
-impl KeyspaceFairnessRecorder {
-    #[inline]
-    pub fn precharge(&self) {
-        if self.slice_precharge_us > 0 {
-            self.recorder
-                .increase_vt(self.keyspace_id, self.slice_precharge_us);
-        }
-    }
-
-    #[inline]
-    pub fn observe_poll_profile(&self, profile: &TaskPollProfile) {
-        let used_us = if self.use_wall_time {
-            profile.wall_time.as_micros()
-        } else {
-            profile.cpu_time.as_micros()
-        } as u64;
-
-        if used_us >= self.slice_precharge_us {
-            let extra_used_us = used_us - self.slice_precharge_us;
-            if extra_used_us > 0 {
-                self.recorder.increase_vt(self.keyspace_id, extra_used_us);
-            }
-        } else {
-            self.recorder
-                .decrease_vt(self.keyspace_id, self.slice_precharge_us - used_us);
-        }
     }
 }
 
@@ -948,12 +908,14 @@ impl<F> ObserveReadPoolTaskFuture<F> {
         slice_precharge_us: u64,
         max_time_slice_us: u64,
     ) {
-        self.fairness_recorder = fairness_recorder.map(|recorder| KeyspaceFairnessRecorder {
-            keyspace_id: self.keyspace_id,
-            recorder,
-            use_wall_time,
-            slice_precharge_us,
-            max_time_slice: Duration::from_micros(max_time_slice_us),
+        self.fairness_recorder = fairness_recorder.map(|recorder| {
+            KeyspaceFairnessRecorder::new(
+                self.keyspace_id,
+                recorder,
+                use_wall_time,
+                slice_precharge_us,
+                Duration::from_micros(max_time_slice_us),
+            )
         });
     }
 
@@ -1052,7 +1014,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         // Keep the compatibility policy at the read-pool boundary: the new
         // wall-time reschedule behavior is enabled only with keyspace
         // fairness. Read-path helpers only inspect whether the context exists.
-        let max_time_slice = fairness_recorder.map(|recorder| recorder.max_time_slice);
+        let max_time_slice = fairness_recorder.map(KeyspaceFairnessRecorder::max_time_slice);
 
         // Accumulate actual poll CPU time for CPU-token reconciliation and
         // keyspace resource-usage publishing when the task finishes.
@@ -1081,7 +1043,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
                 }
             },
             move |req_tracker_observer, finished, profile| {
-                fairness_recorder.inspect(|r| r.observe_poll_profile(&profile));
+                fairness_recorder.inspect(|r| r.observe_poll(profile.cpu_time, profile.wall_time));
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
                 keyspace_inner_metrics.inspect(|h| {
                     h.observe_task_slice_cpu_duration(profile.cpu_time);
