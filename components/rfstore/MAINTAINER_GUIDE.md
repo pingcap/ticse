@@ -1247,9 +1247,9 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
-- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
-  core reserved for sidecar components before applying their original
-  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+- CPU-derived apply, auxiliary, and schema worker defaults use the shared
+  default-config CPU tier policy, which restores the core reserved for sidecars
+  before floor division. This preserves the intended 8/16/32-core sizing tiers
   without promoting arbitrary fractional CPU quotas to the next tier.
 - The flattened `apply-*` and `store-*` sections merge explicit values into
   rfstore's outer defaults. Omitting one of these keys must not fall back to the
@@ -1350,10 +1350,13 @@ Key rfstore specific metrics.
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
 - The storage-stats task runs once before the first store heartbeat and then
-  periodically. Its IA size report is the sole runtime path that reconciles
-  the desired IA cache configuration into live queue caps. Dynamic-capacity
-  mode uses the reported IA size and configured ratio; fixed-capacity mode
-  ignores both and reconciles to the configured memory and disk capacities.
+  periodically. It samples IA paths and passes their physical disk total to
+  the manager before reporting IA size, rather than the global capacity limited
+  by store configuration. A failed refresh retains the last valid capacity and
+  still reports IA size. This report is the sole runtime path that reconciles
+  desired IA cache settings into live queue caps. Dynamic-capacity mode uses
+  the reported IA size and configured ratio; fixed-capacity mode targets the
+  configured memory and disk capacities.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.

@@ -3364,6 +3364,7 @@ impl ClusterTxnClient {
             | tikv_client::Error::GrpcAPI(_)
             | tikv_client::Error::Channel(_) => true,
             tikv_client::Error::RegionError(_) => true,
+            tikv_client::Error::LeaderNotFound { .. } => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
                 Self::is_kv_error_retryable(tag, inner, retry_undetermined_error)
             }

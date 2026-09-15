@@ -1408,6 +1408,20 @@ Why:
   periodic data-size reporter loads one complete snapshot and is the sole
   runtime writer that performs those effects. Multiple updates before a report
   coalesce into the latest snapshot without a capacity-state mutex.
+- Manager options retain the original `IaCapacity`; creating the manager
+  resolves initial queue capacities and samples percentage disk limits after
+  creating the IA directories. The runtime snapshot retains only the raw disk
+  limit and last accepted physical capacity of the IA segment paths. Each cap
+  calculation resolves the limit from that snapshot, without a stored byte
+  limit to keep in sync. The existing rfstore storage-stats task samples the
+  IA paths and passes their physical total to the manager before reporting IA
+  data size. Online percentage updates use the cached total without filesystem
+  I/O and fail if no sample exists. Refresh and config publication retry against
+  the latest snapshot. Failed validation publishes nothing, and a completed
+  sample cannot restore
+  a replaced percentage setting. Absolute limits stay fixed; refresh still
+  caches their disk total for a later percentage update. Manual and memory-only
+  initialization does not opt into sampling.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
@@ -1462,10 +1476,23 @@ Why:
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
 - Stores a local "meta file" for quick access to table metadata.
+- IA futures polled directly by TiKV read or scheduler pools must remain
+  executor-neutral because those pools can use either Tokio or Yatp. Use the
+  global async timer helpers for sleeps and deadlines instead of ambient Tokio
+  timers.
+- Tokio-specific IA and DFS work must cross an explicit runtime boundary. A
+  scoped `enter_runtime()` may select the IA runtime for `tokio::spawn`, but it
+  does not move the surrounding future off its caller's executor; any work
+  awaited outside the spawned task must therefore stay executor-neutral.
+- Paths that accept a caller-provided DFS may poll it directly. Their caller
+  must already run them on the DFS or IA-owned runtime.
 
 Why:
 
 - Segment-level caching enables consistent performance without keeping full files locally.
+- Explicit runtime ownership avoids hidden ambient-runtime requirements while
+  keeping caller-side work and existing child-task lifecycle semantics on their
+  intended executors.
 
 ### 23.5 Storage Class Updates
 
@@ -1602,6 +1629,11 @@ Why:
   `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the
+  common `is_err_retryable` predicate, using only bounded `error_class` labels.
+  It does not count multipart `NoSuchUpload` errors: multipart operations reject
+  those deterministic service errors through their stricter retry predicate,
+  while the common predicate classifies all service errors as retryable.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

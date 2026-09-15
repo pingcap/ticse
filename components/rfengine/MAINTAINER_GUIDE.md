@@ -631,13 +631,13 @@ The DFS worker is available when:
 When enabled, the DFS worker uploads WAL chunks and periodic snapshots.
 It exposes a health flag used by backup endpoints.
 
-Runtime enable carries no WAL generation or epoch. The DFS worker reads the
-current epoch from the service worker's shared progress, runs the same
-unhealthy-to-healthy initialization as static startup, and the service worker
-then sends the ordinary `Sync(epoch, offset)` message for the latest async WAL.
-Initialization reuses an existing snapshot and continuous WAL chain. It asks
-the compact worker for a snapshot only under the normal recovery conditions:
-initialization failure or excessive snapshot lag.
+Runtime enable captures the async writer's `(epoch, offset)` tuple once. The
+service worker carries that epoch into DFS initialization and reuses the same
+tuple for the catch-up `Sync`, so both begin from one WAL position. Initial
+process startup still seeds the DFS worker from shared service-worker epoch
+progress. Initialization reuses an existing snapshot and continuous WAL chain.
+It asks the compact worker for a snapshot only under the normal recovery
+conditions: initialization failure or excessive snapshot lag.
 
 Initialization deliberately does not inspect the open epoch, because async WAL
 may still be catching up during process startup. Runtime enable keeps the same
@@ -917,11 +917,25 @@ Rule of thumb:
 - Too small: more files and higher metadata overhead.
 - Too large: slower snapshot assembly and higher object sizes.
 
+### `rlog_soft_memory_limit`
+
+- Controls the best-effort amount of raft log entries retained in memory before
+  older WAL epochs are offloaded.
+- When omitted, the startup default is one sixteenth of the process-visible
+  memory quota, clamped to `[2 GiB, 4 GiB]`. Memory quotas of 16, 32, 64, and
+  128 GiB therefore produce defaults of 2, 2, 4, and 4 GiB.
+- The 4 GiB ceiling preserves the previous default on larger nodes. The 2 GiB
+  floor retains the recommended four default-sized WAL epochs and avoids
+  overly aggressive offloading on small nodes.
+- An explicit value takes precedence over this calculation.
+
 ### `compaction_concurrency` and `compaction_batch_size`
 
 - `compaction_concurrency` limits how many sub-compaction workers can generate
   rlog files for one epoch at the same time.
 - `compaction_batch_size` caps the peer count of each sub-compaction task.
+- The default `compaction_concurrency` is 2. An explicit value takes
+  precedence.
 - Both settings must be at least `1`; rfengine now rejects `0` during config
   validation and engine open instead of silently coercing it to `1`.
 - Planning is still size-aware: heavier peer batches are spread across tasks to
@@ -977,7 +991,7 @@ durability and retention implications.
 
 - Only used when lightweight backup and snapshot rlog multipart upload are
   enabled.
-- The default is 4.
+- The default is 4. An explicit value takes precedence.
 - Bounds the number of snapshot rlog parts uploading concurrently, limiting
   memory used by part buffers during large snapshot backup.
 
