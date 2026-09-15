@@ -100,7 +100,7 @@ const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
 struct DeferredCallback {
     callback: Callback,
     response: RaftCmdResponse,
-    deferred_at: Instant,
+    deferred_at: std::time::Instant,
 }
 
 pub(crate) struct PendingCmd {
@@ -1519,7 +1519,7 @@ impl Applier {
                 return Some(DeferredCallback {
                     callback: cmd_cb,
                     response,
-                    deferred_at: Instant::now(),
+                    deferred_at: now,
                 });
             }
             cmd_cb.invoke_with_response(response);
@@ -2098,9 +2098,12 @@ impl Applier {
         // Matched callbacks of an active-CDC pass are released only after the
         // observer flush above; the pass-entry snapshot keeps this ordering
         // even if the shared observing bit stops mid-pass.
+        let cb_time = std::time::Instant::now();
         for deferred_cb in deferred_cbs {
-            ctx.cdc_deferred_callback_duration
-                .observe(deferred_cb.deferred_at.saturating_elapsed_secs());
+            let dur = cb_time
+                .saturating_duration_since(deferred_cb.deferred_at)
+                .as_secs_f64();
+            ctx.cdc_deferred_callback_duration.observe(dur);
             deferred_cb
                 .callback
                 .invoke_with_response(deferred_cb.response);
