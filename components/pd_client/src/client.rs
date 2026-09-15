@@ -381,6 +381,31 @@ impl RpcClient {
         take_exact_keyspace(keyspace_id, metas)
     }
 
+    fn load_keyspace_with_task_response(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<keyspacepb::LoadKeyspaceResponse> {
+        let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
+        req.set_header(self.header());
+        req.set_id(keyspace_id);
+        let resp = sync_request_with_error_mapper(
+            &self.pd_client,
+            LEADER_CHANGE_RETRY,
+            |client, option| {
+                let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+                keyspace_client.load_keyspace_by_id_opt(&req, option)
+            },
+            map_load_keyspace_by_id_error,
+        )?;
+        if resp.get_header().has_error()
+            && resp.get_header().get_error().get_type() == ErrorType::EntryNotFound
+        {
+            return Err(keyspace_not_found(keyspace_id));
+        }
+        check_resp_header(resp.get_header())?;
+        Ok(resp)
+    }
+
     /// Gets the leader of PD.
     pub fn get_leader(&self) -> Member {
         self.pd_client.get_leader()
@@ -1765,6 +1790,19 @@ impl PdClient for RpcClient {
             ));
         }
         Ok(selected)
+    }
+
+    fn load_keyspace_with_task_by_id(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<(keyspacepb::KeyspaceMeta, Option<keyspacepb::KeyspaceTask>)> {
+        let _timer = PD_REQUEST_HISTOGRAM_VEC
+            .with_label_values(&["load_keyspace_with_task_by_id"])
+            .start_coarse_timer();
+        let mut resp = self.load_keyspace_with_task_response(keyspace_id)?;
+        let task = resp.has_task().then(|| resp.take_task());
+        let meta = ensure_exact_keyspace(keyspace_id, resp.take_keyspace())?;
+        Ok((meta, task))
     }
 
     fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {

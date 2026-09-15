@@ -2792,6 +2792,24 @@ impl PreprocessRef<'_> {
                 "region" => tag,
                 "seq" => cs.get_sequence(),
             );
+        } else if cs.has_restore_shard() && cs.get_restore_shard().get_keyspace_reset() {
+            if let Some(kv) = ctx.kv() {
+                if let Err(err) = kv.validate_keyspace_reset(&cs) {
+                    warn!(
+                        "reject invalid keyspace reset before meta persistence";
+                        "region" => tag,
+                        "seq" => cs.get_sequence(),
+                        "err" => ?err,
+                    );
+                    rejected = Some(PreprocessResult::Rejected {
+                        reason: RejectedReason::PreprocessError,
+                        report_err: Some(Error::Other(box_err!(
+                            "invalid keyspace reset before meta persistence: {}",
+                            err
+                        ))),
+                    });
+                }
+            }
         } else if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             // Level selection happens before proposal, so a compaction can

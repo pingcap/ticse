@@ -1182,22 +1182,27 @@ impl EngineCore {
         debug_assert!(cs.get_restore_version() > 0);
 
         let snap = cs.get_restore_shard();
-        assert_eq!(old_shard.outer_start, snap.outer_start);
-        assert_eq!(old_shard.outer_end, snap.outer_end);
 
         if snap.get_keyspace_reset() {
+            self.validate_keyspace_reset(cs)?;
             let current_generation = old_shard.keyspace_generation()?;
             let expected_generation = snap.get_expected_keyspace_generation();
             let installed_generation = snap.get_keyspace_generation();
             let valid_generation = if snap.get_advance_keyspace_generation() {
-                installed_generation == expected_generation.saturating_add(1)
+                expected_generation
+                    .checked_add(1)
+                    .is_some_and(|generation| installed_generation == generation)
             } else {
                 installed_generation == expected_generation
             };
+            let valid_restore_version = snap
+                .get_expected_restore_version()
+                .checked_add(1)
+                .is_some_and(|restore_version| cs.get_restore_version() == restore_version);
             if current_generation != expected_generation
                 || !valid_generation
                 || old_shard.restore_version() != snap.get_expected_restore_version()
-                || cs.get_restore_version() != snap.get_expected_restore_version().saturating_add(1)
+                || !valid_restore_version
             {
                 return Err(Error::Other(
                     format!(
@@ -1213,6 +1218,9 @@ impl EngineCore {
                     .into(),
                 ));
             }
+        } else {
+            assert_eq!(old_shard.outer_start, snap.outer_start);
+            assert_eq!(old_shard.outer_end, snap.outer_end);
         }
 
         self.send_flush_msg(FlushMsg::Clear(old_shard.id));

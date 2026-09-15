@@ -23,8 +23,11 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
+use cloud_encryption::{
+    EncryptionKey, EncryptionState, MasterKey, MasterKeyConfig, generate_data_key_id,
+};
 use dashmap::DashMap;
+use protobuf::Message;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{config::ReadableDuration, mpsc, time::Instant};
@@ -74,15 +77,77 @@ fn keyspace_reset_change_set(
     snap.mut_properties()
         .mut_values()
         .push(generation.to_le_bytes().to_vec());
+    if generation == expected_generation {
+        snap.mut_properties()
+            .mut_keys()
+            .push(ENCRYPTION_META_KEY.to_owned());
+        snap.mut_properties()
+            .mut_values()
+            .push(test_keyspace_encryption_meta());
+    }
     snap.mut_schema_meta().set_keyspace_id(KEYSPACE_ID);
     snap.mut_schema_meta()
         .set_restore_version(expected_restore_version + 1);
     cs
 }
 
+fn test_keyspace_encryption_meta() -> Vec<u8> {
+    thread::spawn(|| {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let (master_key, encrypted_master_key) =
+            runtime.block_on(config.generate_new_master_key()).unwrap();
+        let data_key_id = generate_data_key_id();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(data_key_id)
+            .unwrap();
+
+        let mut encryption_meta = kvenginepb::EncryptionMeta::default();
+        encryption_meta.set_keyspace_id(KEYSPACE_ID);
+        encryption_meta.mut_current().set_file_id(123);
+        encryption_meta.mut_current().set_data_key_id(data_key_id);
+        let mut master_key_meta = kvenginepb::MasterKey::default();
+        master_key_meta.set_vendor(config.vendor);
+        master_key_meta.set_ciphertext(encrypted_master_key.to_vec());
+        encryption_meta.set_master_key(master_key_meta);
+        let mut data_key_meta = kvenginepb::DataKey::default();
+        data_key_meta.set_ciphertext(data_key.export());
+        encryption_meta
+            .mut_data_keys()
+            .insert(data_key_id, data_key_meta);
+        encryption_meta.write_to_bytes().unwrap()
+    })
+    .join()
+    .unwrap()
+}
+
 #[maybe_async::test]
 async fn test_keyspace_reset_rejects_stale_generation_replay() {
     let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let mut malformed = keyspace_reset_change_set(1, 2, 0, 1, 0);
+    malformed
+        .mut_restore_shard()
+        .mut_properties()
+        .mut_values()
+        .push(1_u64.to_le_bytes().to_vec());
+    engine
+        .prepare_change_set(malformed, PrepareOpts::default())
+        .unwrap_err();
+    let mut nonempty = keyspace_reset_change_set(1, 2, 0, 1, 0);
+    nonempty.mut_restore_shard().set_base_version(1);
+    engine
+        .prepare_change_set(nonempty, PrepareOpts::default())
+        .unwrap_err();
+    let mut wrong_inner_key_offset = keyspace_reset_change_set(1, 2, 0, 1, 0);
+    wrong_inner_key_offset
+        .mut_restore_shard()
+        .set_inner_key_off(0);
+    engine
+        .prepare_change_set(wrong_inner_key_offset, PrepareOpts::default())
+        .unwrap_err();
+
     let reclaim = keyspace_reset_change_set(1, 2, 0, 1, 0);
     let prepared = engine
         .prepare_change_set(reclaim.clone(), PrepareOpts::default())
@@ -113,10 +178,9 @@ async fn test_keyspace_reset_rejects_stale_generation_replay() {
         keyspace_reset_change_set(3, 5, 0, 1, 0),
         keyspace_reset_change_set(3, 6, 1, 1, 1),
     ] {
-        let prepared_replay = engine
+        engine
             .prepare_change_set(replay, PrepareOpts::default())
-            .unwrap();
-        assert!(engine.apply_change_set(&prepared_replay).is_err());
+            .unwrap_err();
     }
     let shard = engine.get_shard(1).unwrap();
     assert_eq!(shard.keyspace_generation().unwrap(), 1);

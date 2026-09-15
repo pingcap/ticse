@@ -25,7 +25,7 @@ use file_system::WithIoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
-use tikv_util::{memory::MemoryLimiterGuard, mpsc::Receiver, time::Instant};
+use tikv_util::{box_err, memory::MemoryLimiterGuard, mpsc::Receiver, time::Instant};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -83,6 +83,174 @@ impl Default for PrepareOpts<'_> {
 }
 
 impl EngineCore {
+    /// Validates a keyspace reset against the currently installed shard.
+    ///
+    /// Callers must run this before persisting or preparing a committed reset.
+    /// Apply repeats the lineage checks to reject races and stale replays.
+    pub fn validate_keyspace_reset(&self, cs: &kvenginepb::ChangeSet) -> Result<()> {
+        if !cs.has_restore_shard() || !cs.get_restore_shard().get_keyspace_reset() {
+            return Ok(());
+        }
+
+        let snap = cs.get_restore_shard();
+        let shard = self.get_shard(cs.get_shard_id()).ok_or_else(|| {
+            Error::Other(box_err!(
+                "keyspace reset shard {} is not installed",
+                cs.get_shard_id()
+            ))
+        })?;
+        let current_generation = shard.keyspace_generation()?;
+        let expected_generation = snap.get_expected_keyspace_generation();
+        let installed_generation = snap.get_keyspace_generation();
+        let expected_restore_version = snap.get_expected_restore_version();
+        let installed_restore_version = snap.get_schema_meta().get_restore_version();
+        let expected_installed_generation = if snap.get_advance_keyspace_generation() {
+            expected_generation.checked_add(1).ok_or_else(|| {
+                Error::Other(box_err!(
+                    "{} keyspace reset generation would overflow",
+                    shard.tag()
+                ))
+            })?
+        } else {
+            expected_generation
+        };
+        let expected_installed_restore_version =
+            expected_restore_version.checked_add(1).ok_or_else(|| {
+                Error::Other(box_err!(
+                    "{} keyspace reset restore version would overflow",
+                    shard.tag()
+                ))
+            })?;
+        if shard.ver != cs.get_shard_ver()
+            || shard.outer_start != snap.get_outer_start()
+            || shard.outer_end != snap.get_outer_end()
+            || shard.get_data().inner_key_off != snap.get_inner_key_off() as usize
+            || current_generation != expected_generation
+            || installed_generation != expected_installed_generation
+            || shard.restore_version() != expected_restore_version
+            || installed_restore_version != expected_installed_restore_version
+            || snap.get_schema_meta().get_keyspace_id() != shard.range.keyspace_id
+        {
+            return Err(Error::Other(box_err!(
+                "{} reject stale keyspace reset before prepare: current version/generation/restore {}/{}/{}, requested version/expected/installed/restore {}/{}/{}/{}",
+                shard.tag(),
+                shard.ver,
+                current_generation,
+                shard.restore_version(),
+                cs.get_shard_ver(),
+                expected_generation,
+                installed_generation,
+                installed_restore_version
+            )));
+        }
+        if snap.get_base_version() != 0
+            || snap.get_data_sequence() != 0
+            || snap.get_max_ts() != 0
+            || snap.get_columnar_l2_snap_version() != 0
+            || snap.get_fts_l0_snap_version() != 0
+            || !snap.get_l0_creates().is_empty()
+            || !snap.get_table_creates().is_empty()
+            || !snap.get_blob_creates().is_empty()
+            || !snap.get_columnar_creates().is_empty()
+            || !snap.get_unconverted_l0s().is_empty()
+            || !snap.get_vector_indexes().is_empty()
+            || !snap.get_columnar_table_ids().is_empty()
+            || !snap.get_fts_indexes().is_empty()
+            || !snap.get_fts_pending_l0_ids().is_empty()
+            || !snap.get_fts_index_metas().is_empty()
+            || !snap.get_fts_l0_files().is_empty()
+            || !snap.get_fts_l1_files().is_empty()
+            || !snap.get_fts_l2_files().is_empty()
+            || snap.get_schema_meta().get_file_id() != 0
+            || snap.get_schema_meta().get_version() != 0
+        {
+            return Err(Error::Other(box_err!(
+                "{} keyspace reset must contain no user or schema data",
+                shard.tag()
+            )));
+        }
+
+        let properties = snap.get_properties();
+        if properties.get_shard_id() != cs.get_shard_id() {
+            return Err(Error::Other(box_err!(
+                "{} keyspace reset property shard ID does not match its target",
+                shard.tag()
+            )));
+        }
+        if properties.get_keys().len() != properties.get_values().len() {
+            return Err(Error::Other(box_err!(
+                "{} keyspace reset has mismatched property keys and values",
+                shard.tag()
+            )));
+        }
+        let mut generation_values = Vec::new();
+        let mut encryption_values = Vec::new();
+        let mut term_values = Vec::new();
+        for (key, value) in properties.get_keys().iter().zip(properties.get_values()) {
+            match key.as_str() {
+                KEYSPACE_GENERATION_KEY => generation_values.push(value),
+                ENCRYPTION_META_KEY => encryption_values.push(value),
+                TERM_KEY => term_values.push(value),
+                _ => {
+                    return Err(Error::Other(box_err!(
+                        "{} keyspace reset contains unauthorized property {}",
+                        shard.tag(),
+                        key
+                    )));
+                }
+            }
+        }
+        if generation_values.len() != 1
+            || generation_values[0].as_slice() != installed_generation.to_le_bytes().as_slice()
+        {
+            return Err(Error::Other(box_err!(
+                "{} keyspace reset must contain exactly one matching generation property",
+                shard.tag()
+            )));
+        }
+        if term_values.len() > 1 || term_values.first().is_some_and(|value| value.len() != 8) {
+            return Err(Error::Other(box_err!(
+                "{} keyspace reset contains an invalid Raft term property",
+                shard.tag()
+            )));
+        }
+        if snap.get_advance_keyspace_generation() {
+            if !encryption_values.is_empty() {
+                return Err(Error::Other(box_err!(
+                    "{} reclaim reset must not install encryption metadata",
+                    shard.tag()
+                )));
+            }
+        } else {
+            if encryption_values.len() != 1 {
+                return Err(Error::Other(box_err!(
+                    "{} reused-Create reset must contain exactly one encryption metadata property",
+                    shard.tag()
+                )));
+            }
+            let encryption_meta =
+                protobuf::parse_from_bytes::<kvenginepb::EncryptionMeta>(encryption_values[0])
+                    .map_err(|err| {
+                        Error::Other(box_err!(
+                            "{} reused-Create reset has invalid encryption metadata: {}",
+                            shard.tag(),
+                            err
+                        ))
+                    })?;
+            if encryption_meta.get_keyspace_id() != shard.range.keyspace_id
+                || !encryption_meta.has_current()
+                || encryption_meta.get_current().get_file_id() == 0
+            {
+                return Err(Error::Other(box_err!(
+                    "{} reused-Create reset encryption metadata does not match keyspace {}",
+                    shard.tag(),
+                    shard.range.keyspace_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     #[allow(unused)]
     #[allow(deprecated)]
@@ -219,6 +387,7 @@ impl EngineCore {
         cs: kvenginepb::ChangeSet,
         opts: PrepareOpts<'_>,
     ) -> Result<ChangeSet> {
+        self.validate_keyspace_reset(&cs)?;
         let PrepareOpts {
             use_direct_io,
             io_type,
