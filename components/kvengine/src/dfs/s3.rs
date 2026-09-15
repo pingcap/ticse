@@ -3742,7 +3742,8 @@ mod tests {
                     .unwrap()
                     .block_on(core.is_removed("prefix/key"))
                     .unwrap(),
-                "{marker} should mark the object deleted"
+                "{} should mark the object deleted",
+                marker
             );
         }
 

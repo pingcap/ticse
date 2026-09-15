@@ -317,7 +317,7 @@ mod tests {
             "",
         ] {
             let err = require_https(rejected).unwrap_err().to_string();
-            assert!(err.contains("kms endpoint"), "unexpected error: {err}");
+            assert!(err.contains("kms endpoint"), "unexpected error: {}", err);
         }
     }
 }
