@@ -237,7 +237,8 @@ Why:
 - Shard pending operations track delayed actions such as delete prefixes,
   truncate_ts, trim_over_bound, manual major compaction, storage class changes,
   and GC of lock or extra CF files.
-- Pending ops are derived from shard properties and updated on apply.
+- Pending ops are derived from shard properties and updated on apply, except
+  the process-local schema-worker conversion flag used by status.
 - They drive compaction priority selection and background tasks.
 
 Why:
@@ -1032,6 +1033,12 @@ Why:
 - Schema updates arrive as UpdateSchemaMeta ChangeSets.
 - ShardData keeps `schema_version` and `restore_version`
   even if the schema file is temporarily unavailable.
+- Storage-class status reads the applied immediate tier and schema-worker
+  conversion flag under the same lock. Only the schema worker maintains this
+  flag from its pending/transiting entries; queued tasks and independent follower
+  apply work are not tracked. Future lifecycle rules do not block readiness.
+  Replicas retained during delayed destruction can postpone completion until
+  their dependent regions no longer need them for recovery.
 - `columnar_table_ids` tracks tables that have completed columnar major
   compaction, and influences conversion, vector index, and FTS scheduling.
 
