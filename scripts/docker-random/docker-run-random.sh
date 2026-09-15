@@ -52,6 +52,7 @@ show_help() {
 	print_help_option "--enable-columnar-multi-column-fulltext-workload" "Force multi-column FTS workload"
 	print_help_option "--disable-columnar-multi-column-fulltext-workload" "Force legacy single-column FTS workload"
 	print_help_option "--disable-cmek" "Disable CMEK in random tests"
+	print_help_option "--disable-keyspace-group" "Do not assign user keyspaces to a dedicated TSO keyspace group"
 }
 
 PWD=$(pwd)
@@ -227,6 +228,9 @@ while [[ $# -gt 0 ]]; do
 	--cdc-keyspace-count)
 		RUN_ARGS+=("--cdc-keyspace-count" "$2")
 		shift
+		;;
+	--disable-keyspace-group)
+		RUN_ARGS+=("--disable-keyspace-group")
 		;;
 	--help)
 		show_help
