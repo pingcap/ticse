@@ -269,7 +269,7 @@ pub struct IaManagerOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CacheCapacityConfig {
-    small_queue_max_cap: i64,
+    mem_cap: i64,
     // Resolve the original limit from this snapshot's sample when applying caps.
     disk_cap: AbsoluteOrPercentSize,
     last_disk_total_capacity: Option<u64>,
@@ -358,7 +358,7 @@ impl IaManager {
         };
         Ok((
             CacheCapacityConfig {
-                small_queue_max_cap,
+                mem_cap: small_queue_max_cap,
                 disk_cap,
                 last_disk_total_capacity,
                 cache_cap_to_total_data_size_ratio: opts.cache_cap_to_total_data_size_ratio,
@@ -377,7 +377,7 @@ impl IaManager {
         validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio)?;
         validate_cache_capacity_shrink_step(opts.cache_capacity_shrink_step)?;
         let (cache_capacity_config, main_store_paths) = Self::initial_capacity(&opts)?;
-        let small_queue_max_cap = cache_capacity_config.small_queue_max_cap;
+        let small_queue_max_cap = cache_capacity_config.mem_cap;
         let main_queue_max_cap = cache_capacity_config.main_queue_max_cap()?;
 
         info!("create IA manager"; "opts" => ?opts);
@@ -1081,7 +1081,7 @@ impl IaManagerCore {
                 config.disk_cap = cap;
                 config.validate_disk_cap_update()?;
             }
-            config.small_queue_max_cap = small_queue_max_cap.unwrap_or(config.small_queue_max_cap);
+            config.mem_cap = small_queue_max_cap.unwrap_or(config.mem_cap);
             config.cache_cap_to_total_data_size_ratio = cache_cap_to_total_data_size_ratio
                 .unwrap_or(config.cache_cap_to_total_data_size_ratio);
             config.shrink_step = shrink_step.unwrap_or(config.shrink_step);
@@ -1161,12 +1161,9 @@ impl IaManagerCore {
         // Grow admission before exposing a larger live small-queue cap. The
         // admission high-water mark is intentionally not reduced on shrink.
         let main_queue_max_cap = config.main_queue_max_cap()?;
-        self.grow_local_segment_memory_cap(config.small_queue_max_cap)?;
-        let (target_small_cap, target_main_cap) = self.calc_queue_caps(
-            desired_main_queue_cap,
-            config.small_queue_max_cap,
-            main_queue_max_cap,
-        );
+        self.grow_local_segment_memory_cap(config.mem_cap)?;
+        let (target_small_cap, target_main_cap) =
+            self.calc_queue_caps(desired_main_queue_cap, config.mem_cap, main_queue_max_cap);
         let current_small_cap = self.small_queue_cap.load(Ordering::Relaxed);
         let current_main_cap = self.main_queue_cap.load(Ordering::Relaxed);
         let main_shrink_step = Self::shrink_step_as_i64(config.shrink_step);
@@ -1190,11 +1187,11 @@ impl IaManagerCore {
         main_queue_max_cap: i64,
     ) -> i64 {
         let main_shrink_step = Self::shrink_step_as_i64(config.shrink_step);
-        if config.small_queue_max_cap <= 0 || main_queue_max_cap <= 0 {
+        if config.mem_cap <= 0 || main_queue_max_cap <= 0 {
             return main_shrink_step;
         }
 
-        let numerator = u128::from(config.shrink_step.0) * config.small_queue_max_cap as u128;
+        let numerator = u128::from(config.shrink_step.0) * config.mem_cap as u128;
         let denominator = main_queue_max_cap as u128;
         let proportional_step = numerator.saturating_add(denominator - 1) / denominator;
         let proportional_step = proportional_step.min(i64::MAX as u128) as i64;
@@ -1214,7 +1211,7 @@ impl IaManagerCore {
         let config = self.cache_capacity_config.load();
         let (small_cap, main_cap) = self.calc_queue_caps(
             desired_main_queue_cap,
-            config.small_queue_max_cap,
+            config.mem_cap,
             config.main_queue_max_cap()?,
         );
         self.set_queue_caps(small_cap, main_cap);
@@ -2209,7 +2206,7 @@ pub mod tests {
             .unwrap_err();
         assert!(format!("{err:?}").contains("admission capacity is out of range"));
         let config = mgr.core.cache_capacity_config.load();
-        assert_eq!(config.small_queue_max_cap, 100);
+        assert_eq!(config.mem_cap, 100);
         assert_eq!(config.main_queue_max_cap().unwrap(), 1000);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
@@ -2772,7 +2769,7 @@ pub mod tests {
         assert_eq!(
             **mgr.cache_capacity_config.load(),
             CacheCapacityConfig {
-                small_queue_max_cap: 300,
+                mem_cap: 300,
                 ..before
             }
         );
@@ -2940,7 +2937,7 @@ pub mod tests {
             thread.join().unwrap();
         }
         let config = mgr.cache_capacity_config.load();
-        assert_eq!(config.small_queue_max_cap, 200);
+        assert_eq!(config.mem_cap, 200);
         assert_eq!(config.cache_cap_to_total_data_size_ratio, 0.5);
         assert_eq!(config.shrink_step, ReadableSize(500));
         assert_eq!(config.disk_cap, AbsoluteOrPercentSize::Percent(100.0));
@@ -3383,7 +3380,7 @@ pub mod tests {
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
 
         let config = mgr.core.cache_capacity_config.load();
-        assert_eq!(config.small_queue_max_cap, 63);
+        assert_eq!(config.mem_cap, 63);
         assert_eq!(config.main_queue_max_cap().unwrap(), 1000);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 63);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
