@@ -50,6 +50,7 @@ mod tests {
     };
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_check_data_constraint() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(42.into());

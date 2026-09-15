@@ -742,6 +742,7 @@ impl Shard {
                             shard_ver,
                             &lock_txn_file_refs,
                             encryption_state,
+                            IoType::ForegroundRead,
                         )
                     })
                     .await
@@ -1567,6 +1568,19 @@ impl Shard {
     pub fn get_all_fts_files(&self) -> Vec<u64> {
         let data = self.get_data();
         data.get_all_fts_files()
+    }
+
+    pub fn get_tracked_fts_field_layout(
+        &self,
+        table_id: i64,
+        index_id: i64,
+    ) -> Option<kvenginepb::fts::FtsFieldLayout> {
+        self.get_data()
+            .fts_levels
+            .tracked_indexes_ref()
+            .get(&table_id)
+            .and_then(|indexes| indexes.get(&index_id))
+            .map(|meta| meta.get_field_layout())
     }
 
     pub fn get_unapplied_pending_files(&self) -> HashSet<u64> {

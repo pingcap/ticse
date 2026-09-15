@@ -16,7 +16,6 @@ async-trait = { workspace = true }
 bstr = { workspace = true }
 builtin_dfs = { workspace = true }
 bytes = { workspace = true }
-causal_ts = { workspace = true }
 chrono = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 cloud_worker = { workspace = true, features = ["testexport"] }

@@ -46,7 +46,9 @@ use std::{ops::Deref, sync::Arc};
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
+    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
     make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
+    remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
@@ -91,11 +93,56 @@ pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
+/// A coprocessor response with its response-data memory trace.
+pub(crate) type TracedResponse = MemoryTraceGuard<coppb::Response>;
+
+/// The output of handling a unary request. It always owns the response and
+/// records separately whether its data is ready or still mergeable.
+pub struct HandlerOutput {
+    response: TracedResponse,
+    state: HandlerOutputState,
+}
+
+/// Whether the response data is ready or still mergeable and unserialized.
+enum HandlerOutputState {
+    Ready,
+}
+
+impl HandlerOutput {
+    /// A finished response whose data is not charged to any memory trace.
+    pub(crate) fn ready(response: coppb::Response) -> Self {
+        Self {
+            response: response.into(),
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response whose data capacity is charged to `trace` until
+    /// the output is dropped.
+    pub(crate) fn ready_with_trace(response: coppb::Response, trace: &Arc<MemoryTrace>) -> Self {
+        let data_capacity = response.data.capacity();
+        Self {
+            response: trace.trace_guard(response, data_capacity),
+            state: HandlerOutputState::Ready,
+        }
+    }
+
+    /// A finished response that already carries its memory-trace guard; the
+    /// guard is passed through unchanged.
+    pub(crate) fn ready_traced(response: TracedResponse) -> Self {
+        Self {
+            response,
+            state: HandlerOutputState::Ready,
+        }
+    }
+}
+
 /// An interface for all kind of Coprocessor request handlers.
 #[async_trait]
 pub trait RequestHandler: Send {
-    /// Processes current request and produces a response.
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+    /// Processes current request and produces either a ready response or a
+    /// result kept unserialized for merging.
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         panic!("unary request is not supported for this handler");
     }
 
