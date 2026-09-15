@@ -219,14 +219,13 @@ const GCS_GENERATION_HEADER: &str = "x-goog-generation";
 pub struct GcsCopyOpts<'a> {
     /// Value for `x-goog-custom-time`.
     ///
-    /// Setting it is what makes a delete marker visible to the bucket lifecycle
-    /// rule: lifecycle can select on `daysSinceCustomTime` but cannot match
-    /// tags or custom metadata, so the marker has to carry a timestamp as well
-    /// as the `deleted` metadata the engine itself reads.
+    /// Setting it is what marks the object deleted: lifecycle can select on
+    /// `daysSinceCustomTime` but cannot match tags or custom metadata, so the
+    /// marker is a timestamp, and the engine reads the same stamp back.
     ///
     /// It is an explicit argument rather than something inferred from the
-    /// tagging, because an unrelated copy that happens to carry tags must not
-    /// have its lifecycle clock rewritten.
+    /// tagging, because an unrelated copy must not have its lifecycle clock
+    /// rewritten.
     custom_time: Option<&'a str>,
     /// Value for `x-goog-copy-source-generation`.
     ///
@@ -647,12 +646,12 @@ impl S3FsCore {
         self.provider.storage_class_str(storage_class)
     }
 
+    /// GCS carries no tags of its own. Logical deletion there is the
+    /// Custom-Time stamp, which the bucket lifecycle rule matches and which
+    /// this engine also reads back, so the tags have nothing left to say
+    /// and are dropped.
     fn add_tagging_headers(&self, req: &mut SignedRequest, tagging: &Tagging) {
-        if self.is_on_gcs() {
-            for tag in &tagging.tag_set.tag {
-                req.add_header(format!("x-goog-meta-{}", tag.key), &tag.value);
-            }
-        } else {
+        if !self.is_on_gcs() {
             req.add_header("x-amz-tagging", &tagging.to_url_encoded());
         }
     }
@@ -1658,8 +1657,7 @@ impl S3FsCore {
                 )
                 .await;
         }
-        // The marker on GCS is two things - the `deleted` metadata and the
-        // Custom-Time the lifecycle rule matches - and clearing both takes a
+        // Clearing the Custom-Time that marks a GCS object deleted takes a
         // rewrite. A self-copy is an in-place metadata update, which Custom-Time
         // survives; pinning the source generation makes the same request a
         // rewrite, which clears it, and fails instead of clobbering the object
@@ -1714,10 +1712,16 @@ impl S3FsCore {
     }
 
     /// Whether these response headers carry the GCS delete marker.
+    ///
+    /// The marker is the Custom-Time stamp. The `deleted` metadata is read as
+    /// well because objects marked by an earlier version still carry it and
+    /// nothing rewrites them until they are retained or reclaimed; reading both
+    /// is what lets writers stop setting it without a flag day.
     fn has_gcs_delete_marker(headers: &http::HeaderMap<String>) -> bool {
-        headers
-            .get(GCS_DELETED_METADATA_HEADER)
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
+        headers.contains_key(GCS_CUSTOM_TIME_HEADER)
+            || headers
+                .get(GCS_DELETED_METADATA_HEADER)
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
     }
 
     /// Choose proper storage class for removed files.
@@ -2306,8 +2310,9 @@ impl Dfs for S3Fs {
         };
         let target_tagging = Tagging::new_single_deleted();
         let file_key = self.file_key(file_id, opts.file_type);
-        // On GCS this stamp is what actually gets the object deleted later: the
-        // `deleted` marker is custom metadata, which lifecycle cannot match on.
+        // On GCS this stamp is the whole marker: it is what the lifecycle rule
+        // matches, and what is read back to tell a deleted object from a live
+        // one.
         let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
         let gcs = GcsCopyOpts {
             custom_time: custom_time.as_deref(),
@@ -3639,7 +3644,9 @@ mod tests {
     }
 
     #[test]
-    fn test_gcs_s3_maps_object_tags_to_metadata_without_changing_aws() {
+    fn test_gcs_s3_sends_no_tags_while_aws_still_does() {
+        // Deletion on GCS is the Custom-Time stamp, so the tags carry nothing
+        // there. Every other provider keeps them.
         let tagging = Tagging::new_single_deleted();
         let s3c = rusoto_core::Client::new_with(
             MockCredentialsProvider,
@@ -3656,12 +3663,8 @@ mod tests {
         );
         let mut gcs_req = gcs.new_request("PUT", "key");
         gcs.add_tagging_headers(&mut gcs_req, &tagging);
-        assert_eq!(
-            gcs_req.headers().get("x-goog-meta-deleted").unwrap()[0],
-            b"true"
-        );
+        assert!(!gcs_req.headers().contains_key("x-goog-meta-deleted"));
         assert!(!gcs_req.headers().contains_key("x-amz-tagging"));
-        assert!(!gcs_req.headers().contains_key("x-amz-meta-deleted"));
 
         let s3c = rusoto_core::Client::new_with(
             MockCredentialsProvider,
@@ -3682,7 +3685,7 @@ mod tests {
             aws_req.headers().get("x-amz-tagging").unwrap()[0],
             b"deleted=true"
         );
-        assert!(!aws_req.headers().contains_key("x-amz-meta-deleted"));
+        assert!(!aws_req.headers().contains_key("x-goog-meta-deleted"));
     }
 
     #[test]
@@ -3710,6 +3713,64 @@ mod tests {
     }
 
     #[test]
+    fn test_gcs_reads_both_the_stamp_and_the_metadata_of_an_older_writer() {
+        // Custom-Time is the marker. The `deleted` metadata is still recognised
+        // so that objects an earlier version marked are not skipped: nothing
+        // rewrites them until they are retained or reclaimed.
+        for marker in [GCS_CUSTOM_TIME_HEADER, GCS_DELETED_METADATA_HEADER] {
+            let value = if marker == GCS_CUSTOM_TIME_HEADER {
+                "2026-09-14T03:50:18Z"
+            } else {
+                "true"
+            };
+            let s3c = rusoto_core::Client::new_with(
+                MockCredentialsProvider,
+                MockRequestDispatcher::with_status(200).with_header(marker, value),
+            );
+            let core = S3FsCore::new_with_s3_client(
+                s3c,
+                "https://storage.googleapis.com".to_string(),
+                "auto".to_string(),
+                "bucket".to_string(),
+                "prefix".to_string(),
+                no_retry_conn_options(),
+                false,
+            );
+            assert!(
+                core.runtime
+                    .as_ref()
+                    .unwrap()
+                    .block_on(core.is_removed("prefix/key"))
+                    .unwrap(),
+                "{marker} should mark the object deleted"
+            );
+        }
+
+        // Neither marker means the object is live.
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "https://storage.googleapis.com".to_string(),
+            "auto".to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            no_retry_conn_options(),
+            false,
+        );
+        assert!(
+            !core
+                .runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.is_removed("prefix/key"))
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn test_gcs_retain_rewrites_with_source_generation_and_no_custom_time() {
         // Undoing a delete marker on GCS has to clear Custom-Time, and only a
         // rewrite does that. The request must therefore pin the source
@@ -3729,7 +3790,7 @@ mod tests {
         let dispatcher = MockRequestDispatcher::with_status(200)
             .with_body(body)
             .with_header("Content-Length", &body.len().to_string())
-            .with_header(GCS_DELETED_METADATA_HEADER, "true")
+            .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
             .with_header(GCS_GENERATION_HEADER, "1789353629659704")
             .with_request_checker(move |request| {
                 if request.method != "PUT" {
@@ -3781,7 +3842,7 @@ mod tests {
         let seen = copies.clone();
         let body = "<CopyObjectResult></CopyObjectResult>";
         let marked = MockRequestDispatcher::with_status(200)
-            .with_header(GCS_DELETED_METADATA_HEADER, "true")
+            .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
             .with_header(GCS_GENERATION_HEADER, "100");
         let lost = MockRequestDispatcher::with_status(404)
             .with_body(body)
@@ -3835,7 +3896,7 @@ mod tests {
             });
         let marked = || {
             MockRequestDispatcher::with_status(200)
-                .with_header(GCS_DELETED_METADATA_HEADER, "true")
+                .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
                 .with_header(GCS_GENERATION_HEADER, "100")
         };
         let dispatcher = rusoto_mock::MultipleMockRequestDispatcher::new(vec![
@@ -3871,7 +3932,7 @@ mod tests {
         // No body and no generation header: the retain path must give up at the
         // HEAD, so nothing here should ever reach a copy.
         let dispatcher = MockRequestDispatcher::with_status(200)
-            .with_header(GCS_DELETED_METADATA_HEADER, "true")
+            .with_header(GCS_CUSTOM_TIME_HEADER, "2026-09-14T03:50:18Z")
             .with_request_checker(|request| {
                 assert_ne!(
                     request.method, "PUT",
@@ -4023,31 +4084,6 @@ mod tests {
                 GcsCopyOpts::default(),
             ))
             .unwrap();
-    }
-
-    #[test]
-    fn test_gcs_s3_reads_deleted_marker_from_metadata() {
-        let s3c = rusoto_core::Client::new_with(
-            MockCredentialsProvider,
-            MockRequestDispatcher::with_status(200).with_header("x-goog-meta-deleted", " TrUe "),
-        );
-        let core = S3FsCore::new_with_s3_client(
-            s3c,
-            "https://storage.googleapis.com".to_string(),
-            "auto".to_string(),
-            "bucket".to_string(),
-            "prefix".to_string(),
-            ConnOptions::default(),
-            false,
-        );
-
-        assert!(
-            core.runtime
-                .as_ref()
-                .unwrap()
-                .block_on(core.is_removed("prefix/key"))
-                .unwrap()
-        );
     }
 
     #[test]

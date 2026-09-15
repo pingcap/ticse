@@ -1498,12 +1498,14 @@ Why:
   precedence and is signed with SigV4. OAuth over an `http://` endpoint is
   refused, because the token is a credential in plain text. AWS and OSS
   credential selection is unchanged.
-- GCS logical deletion carries two markers: the `deleted` metadata the engine
-  reads, and an `x-goog-custom-time` stamp, because a lifecycle rule cannot match
-  metadata. `cse-ctl dfs-gc` only marks, as on every other provider; the bucket
-  rule reclaims. Undoing a marker pins `x-goog-copy-source-generation` so the
-  self-copy becomes a rewrite and clears custom time, which a plain metadata
-  update cannot do. See [GCS operation](../../doc/features/gcs-s3.md).
+- GCS logical deletion is the `x-goog-custom-time` stamp, read back by the
+  engine and matched by the bucket lifecycle rule; a rule cannot select on
+  metadata, which is why it is a timestamp and not a tag. `cse-ctl dfs-gc` only
+  marks, as on every other provider; the bucket rule reclaims. Undoing a marker
+  pins `x-goog-copy-source-generation` so the self-copy becomes a rewrite and
+  clears the stamp, which a plain metadata update cannot do; that read also
+  settles an attempt whose response was lost. `deleted` metadata from an earlier
+  version is still recognised. See [GCS operation](../../doc/features/gcs-s3.md).
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only

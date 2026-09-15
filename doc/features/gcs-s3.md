@@ -18,13 +18,17 @@ OAuth is refused rather than sent.
 
 ## Logical deletion
 
-A deleted file carries two markers, because a GCS lifecycle rule cannot select
-on custom metadata. Its conditions are age, creation time, custom time, prefix
-and suffix, storage class, size and version count, and nothing else.
+Deleting a file stamps `x-goog-custom-time` with the moment of deletion. That is
+the whole marker: a `daysSinceCustomTime` rule on the bucket matches it, and the
+engine reads the same stamp back to tell a deleted object from a live one.
 
-- `x-goog-meta-deleted: true` is what the engine reads.
-- `x-goog-custom-time`, stamped with the moment of deletion, is what a
-  `daysSinceCustomTime` rule on the bucket matches.
+It has to be a timestamp rather than a tag because a GCS lifecycle rule cannot
+select on custom metadata. Its conditions are age, creation time, custom time,
+prefix and suffix, storage class, size and version count, and nothing else.
+
+Objects marked by a version that also wrote `x-goog-meta-deleted: true` are
+still recognised by that metadata, so writers could stop setting it without a
+flag day.
 
 `cse-ctl dfs-gc` only marks, as on every other provider; `permanently_remove` is
 forbidden on GCS and `--gc-lifetime` is not set in production. The bucket rule
@@ -35,10 +39,9 @@ Set the rule's window to cover the deployment's backup and restore retention.
 
 ## Undoing a deletion
 
-Clearing the metadata is a plain self-copy. Clearing the custom time is not: on
-GCS a copy whose source and destination name the same object is an in-place
-metadata update, which custom time survives, and a metadata update can neither
-remove it nor move it backwards.
+Clearing the stamp takes a rewrite. On GCS a copy whose source and destination
+name the same object is an in-place metadata update, which custom time survives,
+and a metadata update can neither remove it nor move it backwards.
 
 `retain_file` therefore pins `x-goog-copy-source-generation`, which makes the
 same request a rewrite. That clears the timestamp, and fails with 404 instead of
