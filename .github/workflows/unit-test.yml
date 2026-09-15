@@ -59,3 +59,16 @@ jobs:
         with:
           name: unit-test-junit-attempt-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml
+      - name: Run scheduler fairness unit tests
+        id: scheduler_fairness
+        env:
+          CARGO_INCREMENTAL: "0"
+        working-directory: ./
+        run: |
+          cargo nextest run -P ci -p tikv --lib --features testexport -E 'test(scheduler_keyspace_fairness) | test(read_pool_task_fairness_recorder)'
+      - name: Upload scheduler fairness JUnit report
+        if: always() && steps.scheduler_fairness.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-fairness-junit-attempt-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
