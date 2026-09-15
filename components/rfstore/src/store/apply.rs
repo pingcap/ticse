@@ -1967,7 +1967,6 @@ impl Applier {
         apply: &mut MsgApply,
         trace_ctxs: Vec<(u64, TraceContext)>,
     ) {
-        assert!(ctx.deferred_cbs.is_empty());
         if apply.entries.is_empty() {
             return;
         }
@@ -1978,6 +1977,7 @@ impl Applier {
         // snapshot therefore cannot miss CDC becoming active in this pass. Keeping a
         // true snapshot after a stop only defers matched callbacks conservatively.
         ctx.defer_callbacks_for_cdc = self.observe_info.cdc_id.is_observing();
+        debug_assert!(ctx.deferred_cbs.is_empty());
         if ctx.coprocessor_host.is_some() {
             ctx.cmd_batch
                 .push(CmdBatch::new(&self.observe_info, self.region_id()));
@@ -2091,7 +2091,7 @@ impl Applier {
             let dur = cb_time
                 .saturating_duration_since(deferred_cb.deferred_at)
                 .as_secs_f64();
-            ctx.cdc_deferred_callback_duration.observe(dur);
+            ctx.deferred_cbs_duration.observe(dur);
             deferred_cb
                 .callback
                 .invoke_with_response(deferred_cb.response);
@@ -3480,7 +3480,6 @@ pub struct ApplyContext {
     pub(crate) apply_time: LocalHistogram,
     pub(crate) fut_handle_batch_count: LocalHistogram,
     pub(crate) future_exec_dur: LocalHistogram,
-    cdc_deferred_callback_duration: LocalHistogram,
     // a counter used for flushing local metrics.
     pub(crate) handle_counter: u64,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
@@ -3490,6 +3489,7 @@ pub struct ApplyContext {
     // before this worker context can be reused by another region.
     defer_callbacks_for_cdc: bool,
     deferred_cbs: Vec<DeferredCallback>,
+    deferred_cbs_duration: LocalHistogram,
 }
 
 impl ApplyContext {
@@ -3510,13 +3510,13 @@ impl ApplyContext {
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             fut_handle_batch_count: APPLY_HANDLE_BATCH_COUNT_HISTOGRAM.local(),
             future_exec_dur: APPLY_POLL_DURATION_HISTOGRAM.local(),
-            cdc_deferred_callback_duration: APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM.local(),
             handle_counter: 0,
             observer: None,
             coprocessor_host,
             cmd_batch: vec![],
             defer_callbacks_for_cdc: false,
             deferred_cbs: vec![],
+            deferred_cbs_duration: APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM.local(),
         }
     }
 
@@ -3573,7 +3573,7 @@ impl ApplyContext {
             self.apply_time.flush();
             self.fut_handle_batch_count.flush();
             self.future_exec_dur.flush();
-            self.cdc_deferred_callback_duration.flush();
+            self.deferred_cbs_duration.flush();
         }
     }
 }
