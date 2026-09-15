@@ -62,11 +62,11 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 }
 
 #[rstest]
-#[case(IaCapacity::MemoryAndDiskCap(300.into(), vec![PathBuf::from("ia")], 3000.into()))]
-#[case::memory(IaCapacity::MemoryCap(3000.into()))]
-#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()))]
-#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()))]
-fn test_read(#[case] mut ia_cap: IaCapacity) {
+#[case(IaCapacity::MemoryAndDiskCap(300.into(), vec![PathBuf::from("ia")], 3000.into()), 300, 3000)]
+#[case::memory(IaCapacity::MemoryCap(3000.into()), 300, 2700)]
+#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()), 1000, 10000)]
+#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()), 256, 1024)]
+fn test_read(#[case] mut ia_cap: IaCapacity, #[case] small_cap: i64, #[case] main_cap: i64) {
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -86,7 +86,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .freq_update_interval(Duration::ZERO)
         .build()
         .unwrap();
-    let (small_cap, main_cap) = (options.small_queue.cap, options.main_queue.cap);
 
     let rt = runtime.handle().clone();
     let (mgr, user_data, ia_file) = runtime.block_on(async move {

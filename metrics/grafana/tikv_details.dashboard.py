@@ -2641,6 +2641,25 @@ def RaftProcess() -> RowPanel:
             ),
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Apply CDC Deferred Callback Duration",
+                description="The time matched apply callbacks remain deferred during an active CDC committed-entry pass",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_rfstore_apply_cdc_deferred_callback_duration_seconds",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}-P99",
+                    )
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 

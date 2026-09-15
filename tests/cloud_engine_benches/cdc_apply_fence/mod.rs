@@ -7,7 +7,7 @@ use std::time::Duration;
 use criterion::Criterion;
 use test_cloud_server::alloc_node_id;
 
-use crate::util::{BenchmarkFixture, Case, SectionMeasurement};
+use crate::util::{BenchmarkFixture, Case, SectionMeasurement, Workload};
 
 const DATA_COUNT: usize = 1 << 16;
 
@@ -29,13 +29,11 @@ fn main() {
         })
         .configure_from_args();
 
-    for case in [
-        Case::CdcDisabledTransaction,
-        Case::CdcEnabledTransaction,
-        Case::CdcEnabledCommitOnly,
-    ] {
-        let mut fixture = BenchmarkFixture::new(alloc_node_id(), case, data_count);
-        benchmark_case(&mut criterion, &mut fixture, case);
+    for case in Case::ALL {
+        for workload in Workload::ALL {
+            let mut fixture = BenchmarkFixture::new(alloc_node_id(), case, data_count);
+            benchmark_case(&mut criterion, &mut fixture, case, workload);
+        }
     }
     criterion.final_summary();
 }
@@ -45,13 +43,19 @@ fn smoke_mode() -> bool {
         || std::env::args().any(|arg| arg == "--test")
 }
 
-fn benchmark_case(criterion: &mut Criterion, fixture: &mut BenchmarkFixture, case: Case) {
+fn benchmark_case(
+    criterion: &mut Criterion,
+    fixture: &mut BenchmarkFixture,
+    case: Case,
+    workload: Workload,
+) {
+    let name = format!("{}_{}", case.name(), workload.name());
     let mut measurements = Vec::new();
     let mut group = criterion.benchmark_group("cdc_apply_fence");
     group.throughput(criterion::Throughput::Elements(1));
-    group.bench_function(case.name(), |bencher| {
+    group.bench_function(name.clone(), |bencher| {
         bencher.iter_custom(|iterations| {
-            let measurement = fixture.run_section(case, iterations);
+            let measurement = fixture.run_section(workload, iterations);
             let elapsed = measurement.elapsed;
             measurements.push(measurement);
             elapsed
@@ -59,10 +63,10 @@ fn benchmark_case(criterion: &mut Criterion, fixture: &mut BenchmarkFixture, cas
     });
     group.finish();
 
-    print_report(case, &measurements);
+    print_report(&name, &measurements);
 }
 
-fn print_report(case: Case, measurements: &[SectionMeasurement]) {
+fn print_report(name: &str, measurements: &[SectionMeasurement]) {
     let operation_count = measurements
         .iter()
         .map(|measurement| measurement.operations)
@@ -87,23 +91,20 @@ fn print_report(case: Case, measurements: &[SectionMeasurement]) {
         "cdc_apply_fence case={} \
          prewrite_response_p50_us={} prewrite_response_p95_us={} prewrite_response_p99_us={} \
          commit_response_p50_us={} commit_response_p95_us={} commit_response_p99_us={} \
-         throughput_ops_per_sec={throughput:.2} throughput_unit={} \
+         throughput_ops_per_sec={throughput:.2} throughput_unit=transactions \
          prewrite_samples={} commit_samples={}",
-        case.name(),
+        name,
         percentile_us(&prewrite_samples, 50),
         percentile_us(&prewrite_samples, 95),
         percentile_us(&prewrite_samples, 99),
         percentile_us(&commit_samples, 50),
         percentile_us(&commit_samples, 95),
         percentile_us(&commit_samples, 99),
-        case.throughput_unit(),
         prewrite_samples.len(),
         commit_samples.len(),
     );
 }
 
-// A case that does not measure a phase (e.g. prewrite in the commit-only
-// case) reports "na" instead of synthesizing zero-valued samples.
 fn percentile_us(samples: &[Duration], percentile: usize) -> String {
     if samples.is_empty() {
         return "na".to_owned();

@@ -332,12 +332,11 @@ const TRANSITION_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(100);
 const TRANSITION_MAX_REGIONS_DEF: usize = 4;
 const TRANSITION_WAIT_TIMEOUT_DEF: Duration = Duration::from_secs(10 * 60);
 
-const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
-
 const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 const AUTO_IA_CHECK_INTERVAL_DEF: Duration = Duration::from_secs(60 * 60); // 1 hour
 
+#[derive(Clone, Debug)]
 pub enum IaCapacity {
     Manual {
         small_queue: QueueOptions,
@@ -359,43 +358,6 @@ impl Default for IaCapacity {
 }
 
 impl IaCapacity {
-    fn build_options(self, options: &mut IaManagerOptions) -> Result<()> {
-        match self {
-            IaCapacity::Manual {
-                small_queue,
-                main_queue,
-            } => {
-                options.small_queue = small_queue;
-                options.main_queue = main_queue;
-            }
-            IaCapacity::MemoryCap(cap) => {
-                let mem_cap = cap.as_memory_size() as i64;
-                options.small_queue.paths = vec![];
-                options.small_queue.cap = mem_cap / MAIN_QUEUE_CAPACITY_FACTOR;
-                options.main_queue.paths = vec![];
-                options.main_queue.cap = mem_cap - options.small_queue.cap;
-            }
-            IaCapacity::MemoryAndDiskCap(mem_cap, local_dirs, disk_cap) => {
-                let mem_cap = mem_cap.as_memory_size();
-                options.small_queue.paths = vec![];
-                options.small_queue.cap = mem_cap as i64;
-                for local_dir in &local_dirs {
-                    if !local_dir.exists() {
-                        fs::create_dir_all(local_dir).map_err(|err| {
-                            Error::Io(format!("create dir {:?} failed: {err:?}", local_dir))
-                        })?;
-                    }
-                }
-                let disk_cap = disk_cap
-                    .as_disks_size(&local_dirs)
-                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?;
-                options.main_queue.paths = local_dirs;
-                options.main_queue.cap = disk_cap as i64;
-            }
-        }
-        Ok(())
-    }
-
     #[cfg(any(test, feature = "testexport"))]
     pub fn set_parent_dir(&mut self, parent: PathBuf) {
         match self {
@@ -579,9 +541,8 @@ impl IaManagerOptionsBuilder {
             ));
         }
 
-        let mut options = IaManagerOptions {
-            small_queue: QueueOptions::default(),
-            main_queue: QueueOptions::default(),
+        let options = IaManagerOptions {
+            capacity: self.capacity.take().unwrap_or_default(),
             segment_size,
             freq_update_interval,
             dfs_concurrency,
@@ -609,8 +570,6 @@ impl IaManagerOptionsBuilder {
             transition_max_regions,
             transition_wait_timeout,
         };
-        let cap = self.capacity.take().unwrap_or_default();
-        cap.build_options(&mut options)?;
         Ok(options)
     }
 }
@@ -857,21 +816,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ia_capacity() {
-        let mut options = IaManagerOptions::default();
-
-        let ia_cap = IaCapacity::MemoryCap(AbsoluteOrPercentSize::Percent(20.0));
-        ia_cap.build_options(&mut options).unwrap();
-        println!("options for MemoryCap(20%): {:?}", options);
+    fn test_capacity_builder_preserves_raw_limits_without_creating_paths() {
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(AbsoluteOrPercentSize::Percent(20.0)))
+            .build()
+            .unwrap();
+        let IaCapacity::MemoryCap(mem_cap) = options.capacity else {
+            panic!("memory-only capacity changed during build");
+        };
+        assert_eq!(mem_cap, AbsoluteOrPercentSize::Percent(20.0));
 
         let temp_dir = TempDir::new().unwrap();
-        let ia_cap = IaCapacity::MemoryAndDiskCap(
-            AbsoluteOrPercentSize::Percent(10.0),
-            vec![temp_dir.path().to_path_buf()],
-            AbsoluteOrPercentSize::Percent(10.0),
-        );
-        ia_cap.build_options(&mut options).unwrap();
-        println!("options for MemoryAndDiskCap(10%+10%): {:?}", options);
+        let segment_path = temp_dir.path().join("missing/segments");
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryAndDiskCap(
+                AbsoluteOrPercentSize::Percent(10.0),
+                vec![segment_path.clone()],
+                AbsoluteOrPercentSize::Percent(50.0),
+            ))
+            .build()
+            .unwrap();
+        let IaCapacity::MemoryAndDiskCap(mem_cap, paths, disk_cap) = options.capacity else {
+            panic!("disk capacity changed during build");
+        };
+        assert_eq!(mem_cap, AbsoluteOrPercentSize::Percent(10.0));
+        assert_eq!(disk_cap, AbsoluteOrPercentSize::Percent(50.0));
+        assert_eq!(paths, vec![segment_path.clone()]);
+        assert!(!segment_path.exists());
     }
 
     #[test]

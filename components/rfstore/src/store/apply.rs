@@ -87,15 +87,21 @@ use crate::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
         metrics::{
-            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
-            LOCK_CACHE_LEN, RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR,
-            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM, APPLY_HANDLE_BATCH_COUNT_HISTOGRAM,
+            APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN,
+            RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
         worker::SchemaTask,
     },
 };
 
 const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
+
+struct DeferredCallback {
+    callback: Callback,
+    response: RaftCmdResponse,
+    deferred_at: std::time::Instant,
+}
 
 pub(crate) struct PendingCmd {
     pub(crate) index: u64,
@@ -1456,7 +1462,7 @@ impl Applier {
         result: &ApplyResult,
         is_conf_change: bool,
         defer_callbacks_for_cdc: bool,
-    ) -> Option<(Callback, RaftCmdResponse)> {
+    ) -> Option<DeferredCallback> {
         self.apply_state.applied_index = ctx.exec_log_index;
         self.apply_state.applied_index_term = ctx.exec_log_term;
         if let ApplyResult::Res(exec_result) = result {
@@ -1510,7 +1516,11 @@ impl Applier {
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
             if defer_callbacks_for_cdc {
-                return Some((cmd_cb, response));
+                return Some(DeferredCallback {
+                    callback: cmd_cb,
+                    response,
+                    deferred_at: now,
+                });
             }
             cmd_cb.invoke_with_response(response);
         }
@@ -1567,8 +1577,7 @@ impl Applier {
         trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
         defer_callbacks_for_cdc: bool,
-    ) -> std::result::Result<(ApplyResult, Option<(Callback, RaftCmdResponse)>), EncryptionApplyPause>
-    {
+    ) -> std::result::Result<(ApplyResult, Option<DeferredCallback>), EncryptionApplyPause> {
         // fail_point!(
         // "yield_apply_first_region",
         // self.region.get_start_key().is_empty() &&
@@ -1718,7 +1727,7 @@ impl Applier {
         trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
         defer_callbacks_for_cdc: bool,
-    ) -> (ApplyResult, Option<(Callback, RaftCmdResponse)>) {
+    ) -> (ApplyResult, Option<DeferredCallback>) {
         // Although conf change can't yield in normal case, it is convenient to
         // simulate yield before applying a conf change log.
         // fail_point!("yield_apply_conf_change_3", self.id() == 3, |_| {
@@ -1984,7 +1993,7 @@ impl Applier {
         // correctly, others will be saved as a normal entry with no data, so we
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
-        let mut deferred_cbs: Vec<(Callback, RaftCmdResponse)> = Vec::new();
+        let mut deferred_cbs = Vec::<DeferredCallback>::new();
         let mut applied_count = 0usize;
         let mut encryption_pause = None;
         for (pos, entry) in apply.entries.iter().enumerate() {
@@ -2036,8 +2045,8 @@ impl Applier {
                 eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => self
                     .handle_raft_entry_conf_change(ctx, trace_ctx, entry, defer_callbacks_for_cdc),
             };
-            if let Some((cb, response)) = cmd_cb {
-                deferred_cbs.push((cb, response));
+            if let Some(deferred_cb) = cmd_cb {
+                deferred_cbs.push(deferred_cb);
             }
             match result {
                 ApplyResult::None => {}
@@ -2089,8 +2098,15 @@ impl Applier {
         // Matched callbacks of an active-CDC pass are released only after the
         // observer flush above; the pass-entry snapshot keeps this ordering
         // even if the shared observing bit stops mid-pass.
-        for (cb, response) in deferred_cbs {
-            cb.invoke_with_response(response);
+        let cb_time = std::time::Instant::now();
+        for deferred_cb in deferred_cbs {
+            let dur = cb_time
+                .saturating_duration_since(deferred_cb.deferred_at)
+                .as_secs_f64();
+            ctx.cdc_deferred_callback_duration.observe(dur);
+            deferred_cb
+                .callback
+                .invoke_with_response(deferred_cb.response);
         }
         ctx.finish_for(self, results);
     }
@@ -3475,6 +3491,7 @@ pub struct ApplyContext {
     pub(crate) apply_time: LocalHistogram,
     pub(crate) fut_handle_batch_count: LocalHistogram,
     pub(crate) future_exec_dur: LocalHistogram,
+    cdc_deferred_callback_duration: LocalHistogram,
     // a counter used for flushing local metrics.
     pub(crate) handle_counter: u64,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
@@ -3500,6 +3517,7 @@ impl ApplyContext {
             apply_time: APPLY_TIME_HISTOGRAM.local(),
             fut_handle_batch_count: APPLY_HANDLE_BATCH_COUNT_HISTOGRAM.local(),
             future_exec_dur: APPLY_POLL_DURATION_HISTOGRAM.local(),
+            cdc_deferred_callback_duration: APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM.local(),
             handle_counter: 0,
             observer: None,
             coprocessor_host,
@@ -3560,6 +3578,7 @@ impl ApplyContext {
             self.apply_time.flush();
             self.fut_handle_batch_count.flush();
             self.future_exec_dur.flush();
+            self.cdc_deferred_callback_duration.flush();
         }
     }
 }

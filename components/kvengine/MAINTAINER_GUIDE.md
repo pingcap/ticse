@@ -1400,6 +1400,20 @@ Why:
   periodic data-size reporter loads one complete snapshot and is the sole
   runtime writer that performs those effects. Multiple updates before a report
   coalesce into the latest snapshot without a capacity-state mutex.
+- Manager options retain the original `IaCapacity`; creating the manager
+  resolves initial queue capacities and samples percentage disk limits after
+  creating the IA directories. The runtime snapshot retains only the raw disk
+  limit and last accepted physical capacity of the IA segment paths. Each cap
+  calculation resolves the limit from that snapshot, without a stored byte
+  limit to keep in sync. The existing rfstore storage-stats task samples the
+  IA paths and passes their physical total to the manager before reporting IA
+  data size. Online percentage updates use the cached total without filesystem
+  I/O and fail if no sample exists. Refresh and config publication retry against
+  the latest snapshot. Failed validation publishes nothing, and a completed
+  sample cannot restore
+  a replaced percentage setting. Absolute limits stay fixed; refresh still
+  caches their disk total for a later percentage update. Manual and memory-only
+  initialization does not opt into sampling.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small

@@ -5862,36 +5862,12 @@ async fn compact_trim_over_bound_for_columnar(
         if columnar_table_ids.is_empty() {
             continue;
         }
-        let bound_start =
-            if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&req.outer_start) {
-                &req.outer_start[keyspace_prefix.len()..]
-            } else {
-                &req.outer_start
-            };
-        let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&req.outer_end) {
-            if req.outer_end.len() == keyspace_prefix.len() {
-                GLOBAL_SHARD_END_KEY
-            } else {
-                &req.outer_end[keyspace_prefix.len()..]
-            }
-        } else {
-            &req.outer_end
-        };
         let mut file_builder = ColumnarFileBuilder::new(
             id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
         for &table_id in &columnar_table_ids {
-            let row_key_prefix = encode_row_key_prefix(table_id);
-            let mut row_key_prefix_next = row_key_prefix.clone();
-            convert_to_prefix_next(&mut row_key_prefix_next);
-            if bound_start >= row_key_prefix_next.as_slice()
-                || bound_end <= row_key_prefix.as_slice()
-            {
-                // The whole table is over bound.
-                continue;
-            }
             if !columnar_file.has_table(table_id) {
                 continue;
             }
@@ -5904,34 +5880,8 @@ async fn compact_trim_over_bound_for_columnar(
             )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
-            if schema.is_common_handle() {
-                let start_handle = if bound_start > row_key_prefix.as_slice() {
-                    decode_common_handle(bound_start).unwrap()
-                } else {
-                    &[]
-                };
-                let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    decode_common_handle(bound_end).unwrap()
-                } else {
-                    GLOBAL_COMMON_HANDLE_END
-                };
-                compact_reader
-                    .set_handle_range(start_handle, end_handle)
-                    .await?;
-            } else {
-                let start_handle = if bound_start > row_key_prefix.as_slice() {
-                    decode_int_handle(bound_start).unwrap()
-                } else {
-                    i64::MIN
-                };
-                let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    decode_exclusive_end_int_handle(bound_end)
-                } else {
-                    None
-                };
-                compact_reader
-                    .set_int_handle_range(start_handle, end_handle)
-                    .await?;
+            if !set_columnar_reader_handle_range(&mut compact_reader, req, table_id).await? {
+                continue;
             }
             compact_table_for_columnar(
                 ctx,
@@ -6931,6 +6881,89 @@ async fn compact_table_for_columnar(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TableHandleRange {
+    Common { start: Vec<u8>, end: Vec<u8> },
+    Int { start: i64, end: Option<i64> },
+}
+
+/// Returns the handle range owned by this shard for one table, if the table
+/// overlaps the shard at all. SSTs can be shared by adjacent shards after a
+/// split, so row-to-columnar conversion must not scan the whole table in them.
+fn shard_table_handle_range(
+    table_id: i64,
+    outer_start: &[u8],
+    outer_end: &[u8],
+    is_common_handle: bool,
+) -> Option<TableHandleRange> {
+    let bound_start = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(outer_start) {
+        &outer_start[keyspace_prefix.len()..]
+    } else {
+        outer_start
+    };
+    let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(outer_end) {
+        if outer_end.len() == keyspace_prefix.len() {
+            GLOBAL_SHARD_END_KEY
+        } else {
+            &outer_end[keyspace_prefix.len()..]
+        }
+    } else {
+        outer_end
+    };
+    let row_key_prefix = encode_row_key_prefix(table_id);
+    let mut row_key_prefix_next = row_key_prefix.clone();
+    convert_to_prefix_next(&mut row_key_prefix_next);
+    if bound_start >= row_key_prefix_next.as_slice() || bound_end <= row_key_prefix.as_slice() {
+        return None;
+    }
+
+    if is_common_handle {
+        let start = if bound_start > row_key_prefix.as_slice() {
+            decode_common_handle(bound_start).unwrap().to_vec()
+        } else {
+            vec![]
+        };
+        let end = if bound_end < row_key_prefix_next.as_slice() {
+            decode_common_handle(bound_end).unwrap().to_vec()
+        } else {
+            GLOBAL_COMMON_HANDLE_END.to_vec()
+        };
+        Some(TableHandleRange::Common { start, end })
+    } else {
+        let start = if bound_start > row_key_prefix.as_slice() {
+            decode_int_handle(bound_start).unwrap()
+        } else {
+            i64::MIN
+        };
+        let end = if bound_end < row_key_prefix_next.as_slice() {
+            decode_exclusive_end_int_handle(bound_end)
+        } else {
+            None
+        };
+        Some(TableHandleRange::Int { start, end })
+    }
+}
+
+async fn set_columnar_reader_handle_range(
+    reader: &mut dyn ColumnarFilterReader,
+    req: &CompactionRequest,
+    table_id: i64,
+) -> Result<bool> {
+    let Some(handle_range) = shard_table_handle_range(
+        table_id,
+        &req.outer_start,
+        &req.outer_end,
+        reader.get_schema().is_common_handle(),
+    ) else {
+        return Ok(false);
+    };
+    match handle_range {
+        TableHandleRange::Common { start, end } => reader.set_handle_range(&start, &end).await?,
+        TableHandleRange::Int { start, end } => reader.set_int_handle_range(start, end).await?,
+    }
+    Ok(true)
+}
+
 async fn transform_for_columnar(
     ctx: &CompactionCtx,
     tbls: &Vec<SsTable>,
@@ -6976,7 +7009,9 @@ async fn transform_for_columnar(
             ctx.req.gc_safe_point,
             target_lvl,
         )?;
-        compact_reader.set_unbounded_handle_range().await?;
+        if !set_columnar_reader_handle_range(&mut compact_reader, &ctx.req, table_id).await? {
+            continue;
+        }
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -7430,7 +7465,9 @@ async fn convert_row_file_to_columnar_file(
             ctx.req.gc_safe_point,
             0,
         )?;
-        compact_reader.set_unbounded_handle_range().await?;
+        if !set_columnar_reader_handle_range(&mut compact_reader, &ctx.req, table_id).await? {
+            continue;
+        }
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -8931,6 +8968,21 @@ mod tests {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
         index_def.mut_index_fields().push(field);
+    }
+
+    #[test]
+    fn test_shard_table_handle_range_limits_table_at_shard_end() {
+        let table_id = 20892;
+        let outer_start = encode_row_key(20677, 4_473_260);
+        let outer_end = encode_row_key(table_id, 1_890_042);
+
+        assert_eq!(
+            shard_table_handle_range(table_id, &outer_start, &outer_end, false),
+            Some(TableHandleRange::Int {
+                start: i64::MIN,
+                end: Some(1_890_042),
+            })
+        );
     }
 
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
