@@ -4053,10 +4053,9 @@ mod tests {
                     request.headers().get("x-goog-metadata-directive").unwrap()[0],
                     b"REPLACE"
                 );
-                assert_eq!(
-                    request.headers().get("x-goog-meta-deleted").unwrap()[0],
-                    b"true"
-                );
+                // Deletion on GCS is the Custom-Time stamp, so a copy carries no
+                // tags of its own, under either prefix.
+                assert!(!request.headers().contains_key("x-goog-meta-deleted"));
                 assert!(!request.headers().contains_key("x-amz-copy-source"));
                 assert!(!request.headers().contains_key("x-amz-metadata-directive"));
                 assert!(!request.headers().contains_key("x-amz-meta-deleted"));
