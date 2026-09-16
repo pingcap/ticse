@@ -501,33 +501,11 @@ impl CloudReader {
         Ok(result)
     }
 
-    // Backward-compatible point-get for EXTRA_CF.
-    //
-    // EXTRA_CF encoding changed in PR #3484 (reverse-bits -> TiKV-style desc).
-    // To avoid missing historical records, try the alternative encoding when
-    // the primary lookup misses.
     fn lookup_extra_user_meta(&self, raw_key: &[u8], start_ts: TimeStamp) -> Option<UserMeta> {
-        let start_ts_u64 = start_ts.into_inner();
-        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
+        let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts.into_inner());
         let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
-        if item.exists() {
-            return Some(UserMeta::from_slice(item.user_meta()));
-        }
-
-        let candidates = [
-            kvengine::encode_extra_txn_status_key_revbits(raw_key, start_ts_u64),
-            kvengine::encode_extra_txn_status_key_desc(raw_key, start_ts_u64),
-        ];
-        for candidate in candidates {
-            if candidate.as_ref() == extra_key.as_ref() {
-                continue;
-            }
-            let item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
-            if item.exists() {
-                return Some(UserMeta::from_slice(item.user_meta()));
-            }
-        }
-        None
+        item.exists()
+            .then(|| UserMeta::from_slice(item.user_meta()))
     }
 
     /// Check for self-rollback using point lookup optimization.

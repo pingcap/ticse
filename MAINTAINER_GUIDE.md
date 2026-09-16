@@ -720,6 +720,8 @@ Key design choices:
 
 Row store and columnar store:
 - Row store is the default MVCC path.
+- Extra CF transaction-status keys use `raw_key + BigEndian(!start_ts)` for
+  reads and writes; point reads have no legacy-encoding fallback.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
 
