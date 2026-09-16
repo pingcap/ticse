@@ -81,11 +81,25 @@ const GCS_DELETED_METADATA_HEADER: &str = "x-goog-meta-deleted";
 const S3_CHECKSUM_ALGORITHM_CRC32: &str = "CRC32";
 const S3_CHECKSUM_ALGORITHM_HEADER: &str = "x-amz-checksum-algorithm";
 const S3_CHECKSUM_CRC32_HEADER: &str = "x-amz-checksum-crc32";
+const GCS_HASH_HEADER: &str = "x-goog-hash";
 
 const SMALL_FILE_THRESHOLD_BYTES: u64 = 1024 * 1024; // 1MB
 
 fn encode_checksum_crc32(checksum: u32) -> String {
     base64::encode(checksum.to_be_bytes())
+}
+
+/// Integrity check sent with an object write, rejected by the store if it does
+/// not match what it received.
+///
+/// AWS verifies CRC-32 (ISO-HDLC) and GCS verifies CRC-32C (Castagnoli). Those
+/// are different polynomials over the same bytes, so the variant records which
+/// one the value was computed with and decides the header it goes out under;
+/// sending one under the other's name fails every write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutChecksum {
+    Crc32(u32),
+    Crc32c(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,6 +652,32 @@ impl S3FsCore {
     }
 
     /// Returns whether this filesystem uses the GCS XML API.
+    /// The integrity check to send with a write, or `None` where the store
+    /// does not verify one.
+    fn put_checksum(&self, data: &[u8]) -> Option<PutChecksum> {
+        if self.is_on_aws() {
+            Some(PutChecksum::Crc32(crc32fast::hash(data)))
+        } else if self.is_on_gcs() {
+            Some(PutChecksum::Crc32c(crc32c::crc32c(data)))
+        } else {
+            None
+        }
+    }
+
+    fn add_checksum_header(&self, req: &mut SignedRequest, checksum: PutChecksum) {
+        match checksum {
+            PutChecksum::Crc32(value) => {
+                req.add_header(S3_CHECKSUM_CRC32_HEADER, &encode_checksum_crc32(value));
+            }
+            PutChecksum::Crc32c(value) => {
+                req.add_header(
+                    GCS_HASH_HEADER,
+                    &format!("crc32c={}", encode_checksum_crc32(value)),
+                );
+            }
+        }
+    }
+
     fn is_on_gcs(&self) -> bool {
         self.provider == CloudProvider::Gcs
     }
@@ -1249,7 +1289,7 @@ impl S3FsCore {
         file_name: String,
         tagging: Option<&Tagging>,
         storage_class: Option<&str>,
-        checksum: Option<u32>, // checksum saved in big-endian order
+        checksum: Option<PutChecksum>,
     ) -> crate::dfs::Result<()> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1293,16 +1333,7 @@ impl S3FsCore {
                 }
             }
             if let Some(checksum) = checksum {
-                if self.is_on_aws() {
-                    // `x-amz-checksum-crc32` value is base64 encoded in big-endian order.
-                    let checksum = encode_checksum_crc32(checksum);
-                    req.add_header(S3_CHECKSUM_CRC32_HEADER, &checksum);
-                } else {
-                    debug!(
-                        "{} ignore x-amz-checksum-crc32 which is not supported by {}",
-                        key, self.hostname
-                    );
-                }
+                self.add_checksum_header(&mut req, checksum);
             }
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
@@ -1486,6 +1517,55 @@ impl S3FsCore {
         .await
     }
 
+    /// Provider-specific headers for a copy request. Split out of the retry
+    /// loop so the header set can be checked directly, without a dispatcher.
+    fn add_copy_object_headers(
+        &self,
+        req: &mut SignedRequest,
+        source_key: &str,
+        target_key: &str,
+        target_tagging: Option<&Tagging>,
+        target_storage_class: Option<&str>,
+        gcs: GcsCopyOpts<'_>,
+    ) {
+        if self.is_on_gcs() {
+            req.add_header("x-goog-copy-source", source_key);
+            req.add_header("x-goog-metadata-directive", "REPLACE");
+            // GCS carries no tags: deletion there is the Custom-Time stamp.
+            if let Some(custom_time) = gcs.custom_time {
+                req.add_header(GCS_CUSTOM_TIME_HEADER, custom_time);
+            }
+            // Pinning the source generation turns a self-copy into a rewrite,
+            // which is what clears Custom-Time; see `retain_file_on_gcs`.
+            if let Some(generation) = gcs.source_generation {
+                req.add_header(GCS_COPY_SOURCE_GENERATION_HEADER, generation);
+            }
+        } else {
+            req.add_header("x-amz-copy-source", source_key);
+            req.add_header("x-amz-metadata-directive", "REPLACE");
+            if let Some(target_tagging) = target_tagging {
+                self.add_tagging_headers(req, target_tagging);
+                req.add_header("x-amz-tagging-directive", "REPLACE");
+            }
+        }
+        let Some(target_storage_class) = target_storage_class else {
+            return;
+        };
+        if self.is_on_aws()
+            || self.is_on_aliyun()
+            || self.is_on_tencentcloud()
+            || self.is_on_volcengine()
+        {
+            self.provider
+                .add_provider_header(req, "x-amz-storage-class", target_storage_class);
+        } else {
+            debug!(
+                "{} ignore target_storage_class {} which is not supported by {}",
+                target_key, target_storage_class, self.hostname
+            );
+        }
+    }
+
     /// `gcs` carries the GCS-only headers; see [`GcsCopyOpts`].
     async fn raw_copy_object_impl(
         &self,
@@ -1505,45 +1585,14 @@ impl S3FsCore {
         loop {
             let start_time = Instant::now_coarse();
             let mut req = self.new_request("PUT", target_key);
-            if self.is_on_gcs() {
-                req.add_header("x-goog-copy-source", source_key);
-                req.add_header("x-goog-metadata-directive", "REPLACE");
-            } else {
-                req.add_header("x-amz-copy-source", source_key);
-                req.add_header("x-amz-metadata-directive", "REPLACE");
-            }
-            if let Some(target_tagging) = target_tagging {
-                self.add_tagging_headers(&mut req, target_tagging);
-                if !self.is_on_gcs() {
-                    req.add_header("x-amz-tagging-directive", "REPLACE");
-                }
-            }
-            if self.is_on_gcs() {
-                if let Some(custom_time) = gcs.custom_time {
-                    req.add_header(GCS_CUSTOM_TIME_HEADER, custom_time);
-                }
-                if let Some(generation) = gcs.source_generation {
-                    req.add_header(GCS_COPY_SOURCE_GENERATION_HEADER, generation);
-                }
-            }
-            if let Some(target_storage_class) = target_storage_class.as_ref() {
-                if self.is_on_aws()
-                    || self.is_on_aliyun()
-                    || self.is_on_tencentcloud()
-                    || self.is_on_volcengine()
-                {
-                    self.provider.add_provider_header(
-                        &mut req,
-                        "x-amz-storage-class",
-                        target_storage_class,
-                    );
-                } else {
-                    debug!(
-                        "{} ignore target_storage_class {} which is not supported by {}",
-                        target_key, target_storage_class, self.hostname
-                    );
-                }
-            }
+            self.add_copy_object_headers(
+                &mut req,
+                source_key,
+                target_key,
+                target_tagging,
+                target_storage_class,
+                gcs,
+            );
             // Dispatch the request; on failure decide whether to retry.
             // S3 CopyObject can return HTTP 200 with an error in the XML body
             // (InternalError or SlowDown). We verify the body contains the
@@ -1640,33 +1689,37 @@ impl S3FsCore {
         }
     }
 
+    /// Undoes a logical delete, so a file the GC marked but still needs stays
+    /// reachable.
     pub async fn retain_file(&self, file_key: &str) -> Result<(), dfs::Error> {
+        if self.is_on_gcs() {
+            return self.retain_file_on_gcs(file_key).await;
+        }
+        if !self.is_removed(file_key).await? {
+            return Ok(());
+        }
+        self.copy_object(
+            file_key,
+            file_key,
+            Some(&Tagging::default()),
+            Some(self.storage_class_str(StorageClass::Default)),
+            GcsCopyOpts::default(),
+        )
+        .await
+    }
+
+    /// Clearing the Custom-Time that marks a GCS object deleted takes a
+    /// rewrite. A self-copy is an in-place metadata update, which Custom-Time
+    /// survives; pinning the source generation makes the same request a
+    /// rewrite, which clears it, and fails instead of clobbering the object if
+    /// it changed since the generation was read.
+    ///
+    /// A leftover Custom-Time would keep the lifecycle rule armed on a file
+    /// that is in use, and would block the next `remove`: it would have to move
+    /// Custom-Time backwards, which GCS rejects outright.
+    async fn retain_file_on_gcs(&self, file_key: &str) -> Result<(), dfs::Error> {
         let empty_tagging = Tagging::default();
         let default_storage_class = Some(self.storage_class_str(StorageClass::Default));
-        if !self.is_on_gcs() {
-            if !self.is_removed(file_key).await? {
-                return Ok(());
-            }
-            return self
-                .copy_object(
-                    file_key,
-                    file_key,
-                    Some(&empty_tagging),
-                    default_storage_class,
-                    GcsCopyOpts::default(),
-                )
-                .await;
-        }
-        // Clearing the Custom-Time that marks a GCS object deleted takes a
-        // rewrite. A self-copy is an in-place metadata update, which Custom-Time
-        // survives; pinning the source generation makes the same request a
-        // rewrite, which clears it, and fails instead of clobbering the object
-        // if it changed since the generation was read.
-        //
-        // A leftover Custom-Time would keep the lifecycle rule armed on a file
-        // that is in use, and would block the next `remove`: it would have to
-        // move Custom-Time backwards, which GCS rejects outright.
-        //
         // The head at the top of the loop also reconciles a failed attempt. A
         // rewrite whose response was lost has already retired the generation it
         // pinned, so repeating it can only fail; reading the object says whether
@@ -1850,7 +1903,7 @@ impl S3FsCore {
         upload_id: &str,
         part_number: u64,
         data: Bytes,
-        checksum: Option<u32>,
+        checksum: Option<PutChecksum>,
     ) -> Result<String, dfs::Error> {
         if self.read_only {
             return Err(Error::ReadOnly);
@@ -1867,15 +1920,7 @@ impl S3FsCore {
             req.add_param("partNumber", &part_number.to_string());
             req.add_header("Content-Length", &format!("{}", data.len()));
             if let Some(checksum) = checksum {
-                if self.is_on_aws() {
-                    let checksum = encode_checksum_crc32(checksum);
-                    req.add_header(S3_CHECKSUM_CRC32_HEADER, &checksum);
-                } else {
-                    debug!(
-                        "{} ignore x-amz-checksum-crc32 for part {} which is not supported by {}",
-                        key, part_number, self.hostname
-                    );
-                }
+                self.add_checksum_header(&mut req, checksum);
             }
             let data = data.clone();
             let stream = futures::stream::once(async move { Ok(data) });
@@ -2145,11 +2190,7 @@ impl ObjectStorage for S3Fs {
         let put_object = |key: String, data: Bytes| {
             let full_key = format!("{}/{}", self.prefix, key);
             let fs = self.clone();
-            let checksum = if self.is_on_aws() {
-                Some(crc32fast::hash(&data))
-            } else {
-                None
-            };
+            let checksum = self.put_checksum(&data);
             let storage_class_default = self.storage_class_str(StorageClass::Default);
             async move {
                 fs.put_object_with_options(
@@ -2276,11 +2317,7 @@ impl Dfs for S3Fs {
         // Calculate checksum for the file. This can be used to ensure the data
         // integrity when saving to dfs (s3 only) and verify the data integrity when
         // getting objects from dfs.
-        let checksum = if self.is_on_aws() {
-            Some(crc32fast::hash(&data))
-        } else {
-            None
-        };
+        let checksum = self.put_checksum(&data);
         self.put_object_with_options(
             self.file_key(file_id, opts.file_type),
             data,
@@ -2292,9 +2329,9 @@ impl Dfs for S3Fs {
         .await
     }
 
-    /// Logically remove the file on S3 by tagging with "deleted=true".
-    /// And the file would be permanently removed after `gc_lifetime`. See
-    /// `DfsGc`.
+    /// Marks the file unused so the store can reclaim it later: a
+    /// `deleted=true` tag everywhere except GCS, which has no tags and takes
+    /// the custom-time stamp instead. See `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
         // Only AWS / OSS / COS / TOS supports storage class.
         let target_storage_class = if self.is_on_aws()
@@ -2472,14 +2509,10 @@ impl Dfs for S3Fs {
         part_number: u64,
         data: Bytes,
     ) -> std::result::Result<MultipartUploadPart, String> {
-        let checksum_crc32 = if self.is_on_aws() {
-            Some(crc32fast::hash(&data))
-        } else {
-            None
-        };
+        let checksum = self.put_checksum(&data);
         let e_tag = self
             .core
-            .upload_part(key, upload_id, part_number, data, checksum_crc32)
+            .upload_part(key, upload_id, part_number, data, checksum)
             .await
             .map_err(|err| {
                 format!(
@@ -2490,7 +2523,12 @@ impl Dfs for S3Fs {
         Ok(MultipartUploadPart {
             part_number,
             e_tag,
-            checksum_crc32,
+            // Only AWS repeats the checksum in the completion XML. GCS verified
+            // each part as it was uploaded and its XML API has no such element.
+            checksum_crc32: match checksum {
+                Some(PutChecksum::Crc32(value)) => Some(value),
+                _ => None,
+            },
         })
     }
 
@@ -3641,6 +3679,139 @@ mod tests {
             core.region,
             Region::Custom { ref name, .. } if name == "auto"
         ));
+    }
+
+    fn core_for(endpoint: &str, region: &str) -> S3FsCore {
+        let s3c = rusoto_core::Client::new_with(
+            MockCredentialsProvider,
+            MockRequestDispatcher::with_status(200),
+        );
+        S3FsCore::new_with_s3_client(
+            s3c,
+            endpoint.to_string(),
+            region.to_string(),
+            "bucket".to_string(),
+            "prefix".to_string(),
+            ConnOptions::default(),
+            false,
+        )
+    }
+
+    const GCS_ENDPOINT: &str = "https://storage.googleapis.com";
+    const AWS_ENDPOINT: &str = "https://s3.us-west-2.amazonaws.com";
+
+    #[test]
+    fn test_copy_object_headers_differ_by_provider() {
+        let tagging = Tagging::new_single_deleted();
+
+        let gcs = core_for(GCS_ENDPOINT, "auto");
+        let mut req = gcs.new_request("PUT", "target");
+        gcs.add_copy_object_headers(
+            &mut req,
+            "source",
+            "target",
+            Some(&tagging),
+            Some("STANDARD"),
+            GcsCopyOpts {
+                custom_time: Some("2026-01-01T00:00:00Z"),
+                source_generation: Some("17"),
+            },
+        );
+        let headers = req.headers();
+        assert_eq!(headers.get("x-goog-copy-source").unwrap()[0], b"source");
+        assert_eq!(
+            headers.get("x-goog-metadata-directive").unwrap()[0],
+            b"REPLACE"
+        );
+        assert_eq!(
+            headers.get(GCS_CUSTOM_TIME_HEADER).unwrap()[0],
+            b"2026-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            headers.get(GCS_COPY_SOURCE_GENERATION_HEADER).unwrap()[0],
+            b"17"
+        );
+        // GCS carries no tags and no storage class.
+        for absent in [
+            "x-amz-copy-source",
+            "x-amz-metadata-directive",
+            "x-amz-tagging",
+            "x-amz-tagging-directive",
+            "x-amz-storage-class",
+        ] {
+            assert!(!headers.contains_key(absent), "{} should be absent", absent);
+        }
+
+        let aws = core_for(AWS_ENDPOINT, "us-west-2");
+        let mut req = aws.new_request("PUT", "target");
+        aws.add_copy_object_headers(
+            &mut req,
+            "source",
+            "target",
+            Some(&tagging),
+            Some("STANDARD"),
+            // The GCS-only knobs are ignored off GCS.
+            GcsCopyOpts {
+                custom_time: Some("2026-01-01T00:00:00Z"),
+                source_generation: Some("17"),
+            },
+        );
+        let headers = req.headers();
+        assert_eq!(headers.get("x-amz-copy-source").unwrap()[0], b"source");
+        assert_eq!(
+            headers.get("x-amz-metadata-directive").unwrap()[0],
+            b"REPLACE"
+        );
+        assert_eq!(
+            headers.get("x-amz-tagging-directive").unwrap()[0],
+            b"REPLACE"
+        );
+        assert!(headers.contains_key("x-amz-tagging"));
+        assert!(headers.contains_key("x-amz-storage-class"));
+        for absent in [
+            "x-goog-copy-source",
+            "x-goog-metadata-directive",
+            GCS_CUSTOM_TIME_HEADER,
+            GCS_COPY_SOURCE_GENERATION_HEADER,
+        ] {
+            assert!(!headers.contains_key(absent), "{} should be absent", absent);
+        }
+    }
+
+    #[test]
+    fn test_put_checksum_uses_the_polynomial_each_store_verifies() {
+        // CRC-32 and CRC-32C over the same bytes are different numbers, so the
+        // standard vector pins which one each provider gets.
+        let data = b"123456789";
+
+        let aws = core_for(AWS_ENDPOINT, "us-west-2");
+        let checksum = aws.put_checksum(data).unwrap();
+        assert_eq!(checksum, PutChecksum::Crc32(0xCBF4_3926));
+        let mut req = aws.new_request("PUT", "key");
+        aws.add_checksum_header(&mut req, checksum);
+        assert_eq!(
+            req.headers().get(S3_CHECKSUM_CRC32_HEADER).unwrap()[0],
+            b"y/Q5Jg=="
+        );
+        assert!(!req.headers().contains_key(GCS_HASH_HEADER));
+
+        let gcs = core_for(GCS_ENDPOINT, "auto");
+        let checksum = gcs.put_checksum(data).unwrap();
+        assert_eq!(checksum, PutChecksum::Crc32c(0xE306_9283));
+        let mut req = gcs.new_request("PUT", "key");
+        gcs.add_checksum_header(&mut req, checksum);
+        assert_eq!(
+            req.headers().get(GCS_HASH_HEADER).unwrap()[0],
+            b"crc32c=4waSgw=="
+        );
+        assert!(!req.headers().contains_key(S3_CHECKSUM_CRC32_HEADER));
+
+        // A store that verifies neither gets no checksum at all.
+        assert!(
+            core_for("https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou")
+                .put_checksum(data)
+                .is_none()
+        );
     }
 
     #[test]
