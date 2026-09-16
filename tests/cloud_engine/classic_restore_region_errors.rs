@@ -5,109 +5,19 @@
 //! endpoint replaces only Worker construction; Region routing and Apply are
 //! real.
 
-use std::{
-    convert::Infallible,
-    net::TcpListener,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::net::TcpListener;
 
 use futures::executor::block_on;
-use grpcio::{CallOption, ClientUnaryReceiver, RpcStatusCode};
-use hyper::{
-    Body, Response, Server, StatusCode,
-    service::{make_service_fn, service_fn},
-};
+use grpcio::{CallOption, RpcStatusCode};
+use hyper::{Body, Response, StatusCode};
 use kvproto::{
     import_sstpb::{ImportSstClient, IngestResponse, RestoreRegionRequest, RestoreRegionSource},
     kvrpcpb::{ApiVersion, Context},
 };
 use test_cloud_server::{ServerCluster, ServerClusterBuilder, alloc_node_id_vec, must_wait};
 use tikv::config::TikvConfig;
-use tokio::{
-    runtime::Runtime,
-    sync::{mpsc, oneshot},
-};
 
-const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-
-struct ControlledWorker {
-    _runtime: Runtime,
-    address: String,
-    requests: mpsc::UnboundedReceiver<oneshot::Sender<Response<Body>>>,
-    request_count: Arc<AtomicUsize>,
-}
-
-impl ControlledWorker {
-    fn new() -> Self {
-        let runtime = Runtime::new().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = format!("http://{}/compact", listener.local_addr().unwrap());
-        let (requests_tx, requests) = mpsc::unbounded_channel();
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let count = request_count.clone();
-        let service = make_service_fn(move |_| {
-            let requests_tx = requests_tx.clone();
-            let count = count.clone();
-            async move {
-                Ok::<_, Infallible>(service_fn(move |request| {
-                    let requests_tx = requests_tx.clone();
-                    let count = count.clone();
-                    async move {
-                        assert_eq!(request.method(), hyper::Method::POST);
-                        assert_eq!(request.uri().path(), "/classic-restore/v1/prepare");
-                        hyper::body::to_bytes(request.into_body()).await.unwrap();
-                        count.fetch_add(1, Ordering::SeqCst);
-                        let (reply_tx, reply_rx) = oneshot::channel();
-                        requests_tx.send(reply_tx).unwrap();
-                        let response = tokio::time::timeout(WAIT_TIMEOUT, reply_rx)
-                            .await
-                            .expect("test did not release the Worker request")
-                            .expect("test dropped the Worker response sender");
-                        Ok::<_, Infallible>(response)
-                    }
-                }))
-            }
-        });
-        {
-            let _guard = runtime.enter();
-            let server = Server::from_tcp(listener).unwrap().serve(service);
-            runtime.spawn(async move { server.await.unwrap() });
-        }
-        Self {
-            _runtime: runtime,
-            address,
-            requests,
-            request_count,
-        }
-    }
-
-    fn next_request(
-        &mut self,
-        rpc: &mut ClientUnaryReceiver<IngestResponse>,
-    ) -> oneshot::Sender<Response<Body>> {
-        let requests = &mut self.requests;
-        self._runtime.block_on(async {
-            tokio::select! {
-                result = rpc => panic!("RestoreRegion finished before calling Worker: {:?}", result),
-                request = requests.recv() => request.expect("controlled Worker stopped"),
-                _ = tokio::time::sleep(WAIT_TIMEOUT) => panic!("TiKV did not send the expected Worker request"),
-            }
-        })
-    }
-
-    fn assert_request_count(&mut self, expected: usize) {
-        assert_eq!(self.request_count.load(Ordering::SeqCst), expected);
-        assert!(matches!(
-            self.requests.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-    }
-}
+use super::classic_restore_retry_util::{ControlledWorker, WAIT_TIMEOUT};
 
 fn request(context: Context) -> RestoreRegionRequest {
     let mut request = RestoreRegionRequest::default();
@@ -274,7 +184,7 @@ fn test_restore_region_rejects_busy_and_releases_permit_after_worker_failure() {
     assert_rpc_error(block_on(first), RpcStatusCode::INTERNAL);
     worker.assert_request_count(1);
 
-    // The next request obtains the released slot and completes real empty Apply.
+    // The next request obtains the released slot and succeeds with no output.
     let mut next = client
         .restore_region_async_opt(&request, rpc_options())
         .unwrap();
@@ -341,9 +251,11 @@ fn test_restore_region_rejects_epoch_changed_while_worker_is_pending() {
     );
 
     // Returning a valid result must not replace the original request version
-    // with the newer Region version before proposal. Even empty output is fenced.
+    // with the newer Region version before proposing nonempty output.
     reply
-        .send(Response::new(Body::from(r#"{"outputs":[],"max_ts":0}"#)))
+        .send(Response::new(Body::from(
+            r#"{"outputs":[{"file_id":1,"smallest":"YQ==","biggest":"Yg==","meta_offset":4096}],"max_ts":20}"#,
+        )))
         .unwrap();
     let response = block_on(restore).unwrap();
     assert!(response.get_error().has_epoch_not_match(), "{:?}", response);

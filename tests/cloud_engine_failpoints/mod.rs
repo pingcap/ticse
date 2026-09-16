@@ -10,3 +10,7 @@
 
 mod cases;
 mod test_txn_file;
+
+mod classic_restore_retry;
+#[path = "../cloud_engine/classic_restore_retry_util.rs"]
+mod classic_restore_retry_util;

@@ -771,6 +771,12 @@ impl ShardMeta {
         }
         if cs.has_ingest_files() {
             let ingest_files = cs.mut_ingest_files();
+            let restore_task_id = ingest_files.get_restore_task_id();
+            if !restore_task_id.is_empty()
+                && self.get_property(RESTORE_TASK_ID_KEY).as_deref() == Some(restore_task_id)
+            {
+                return true;
+            }
             if let Some(ingest_id) = is_legacy_ingest(ingest_files) {
                 // For legacy BR.
                 if let Some(old_ingest_id) = self.get_property(INGEST_ID_KEY) {
@@ -786,7 +792,9 @@ impl ShardMeta {
             } else {
                 // For load data.
                 let is_empty = self.dedup_ingest_files_of_load_data(ingest_files);
-                if is_empty {
+                // File-ID deduplication can empty an already committed ingest.
+                // Keep its task ID even when all files are already known.
+                if is_empty && ingest_files.get_restore_task_id().is_empty() {
                     info!("{} skip duplicated ingest files", self.tag(),);
                     return true;
                 }
@@ -1200,6 +1208,10 @@ impl ShardMeta {
         }
         if let Some(table_id) = get_table_id_from_ingest_files(ingest_files) {
             self.columnar_table_ids.retain(|id| *id != table_id);
+        }
+        let restore_task_id = ingest_files.get_restore_task_id();
+        if !restore_task_id.is_empty() {
+            self.set_property(RESTORE_TASK_ID_KEY, restore_task_id);
         }
     }
 
@@ -1856,6 +1868,9 @@ impl ShardMeta {
     }
 
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+        // A record for one side cannot prove completion over the merged range.
+        // Classic restore therefore requires merge to remain disabled.
+        self.del_property(RESTORE_TASK_ID_KEY);
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
         let belongs_to_same_keyspace =
@@ -3305,6 +3320,199 @@ mod tests {
                 idx
             );
         }
+    }
+
+    fn restore_task_change_set(sequence: u64, task: &[u8], file_ids: &[u64]) -> pb::ChangeSet {
+        let mut cs = new_change_set(1, 1);
+        cs.sequence = sequence;
+        let ingest = cs.mut_ingest_files();
+        ingest.set_restore_task_id(task.to_vec());
+        for &id in file_ids {
+            ingest.mut_table_creates().push(pb::TableCreate {
+                id,
+                cf: WRITE_CF as i32,
+                level: 1,
+                smallest: b"a".to_vec(),
+                biggest: b"z".to_vec(),
+                ..Default::default()
+            });
+        }
+        cs
+    }
+
+    #[test]
+    fn test_restore_task_dedup_uses_identity_not_output_files() {
+        let mut meta = ShardMeta::default();
+        let task_a = [1; 32];
+        let task_b = [2; 32];
+        let mut first = restore_task_change_set(1, &task_a, &[10]);
+        assert!(!meta.is_duplicated_change_set(&mut first));
+        meta.apply_change_set(&first);
+        assert!(meta.get_property(INGEST_ID_KEY).is_none());
+
+        // A repeated Prepare may publish completely new files for the same task.
+        let mut retry = restore_task_change_set(2, &task_a, &[11]);
+        assert!(meta.is_duplicated_change_set(&mut retry));
+        assert!(!meta.files.contains_key(&11));
+
+        // A different identity is accepted, including the existing file-ID
+        // deduplication used by non-legacy ingestion.
+        let mut other = restore_task_change_set(3, &task_b, &[10, 12]);
+        assert!(!meta.is_duplicated_change_set(&mut other));
+        assert_eq!(other.get_ingest_files().get_table_creates().len(), 1);
+        assert_eq!(other.get_ingest_files().get_table_creates()[0].id, 12);
+        meta.apply_change_set(&other);
+        assert_eq!(
+            meta.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_b.as_slice())
+        );
+        assert!(!meta.is_duplicated_change_set(&mut restore_task_change_set(4, &task_a, &[13])));
+        let mut known_files = restore_task_change_set(4, &task_a, &[10, 12]);
+        assert!(!meta.is_duplicated_change_set(&mut known_files));
+        assert!(
+            known_files
+                .get_ingest_files()
+                .get_table_creates()
+                .is_empty()
+        );
+
+        // Empty IDs retain ordinary file-ID deduplication and do not erase the
+        // most recent classic restore identity.
+        let mut without_id = restore_task_change_set(5, &[], &[14]);
+        assert!(!meta.is_duplicated_change_set(&mut without_id));
+        meta.apply_change_set(&without_id);
+        assert!(meta.is_duplicated_change_set(&mut restore_task_change_set(6, &[], &[14])));
+        assert_eq!(
+            meta.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_b.as_slice())
+        );
+    }
+
+    #[test]
+    fn test_restore_task_empty_result_persists_through_snapshots_and_flush() {
+        let mut meta = ShardMeta {
+            id: 1,
+            ver: 1,
+            range: ShardRange::new(b"x000a", b"x000z"),
+            inner_key_off: 4,
+            ..Default::default()
+        };
+        let task_a = [1; 32];
+        let task_b = [2; 32];
+        let mut first = restore_task_change_set(1, &task_a, &[]);
+        assert!(!meta.is_duplicated_change_set(&mut first));
+        meta.apply_change_set(&first);
+        let snapshot = meta.to_change_set();
+        let decoded: pb::ChangeSet =
+            protobuf::parse_from_bytes(&snapshot.write_to_bytes().unwrap()).unwrap();
+        let mut recovered = ShardMeta::new(1, &decoded);
+        assert!(
+            recovered.is_duplicated_change_set(&mut restore_task_change_set(2, &task_a, &[10]))
+        );
+
+        // Metadata diff persistence stores the accepted IngestFiles itself.
+        let mut next = restore_task_change_set(3, &task_b, &[]);
+        assert!(!recovered.is_duplicated_change_set(&mut next));
+        let decoded: pb::ChangeSet =
+            protobuf::parse_from_bytes(&next.write_to_bytes().unwrap()).unwrap();
+        recovered.apply_change_set(&decoded);
+        assert_eq!(
+            recovered.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_b.as_slice())
+        );
+
+        // A subsequent metadata-only diff must not drop the task property.
+        let mut diff = recovered.new_snapshot_diff_pb();
+        diff.sequence = 4;
+        recovered.apply_change_set(&diff);
+        assert_eq!(
+            recovered.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_b.as_slice())
+        );
+
+        // Flushes do not carry the task property. In particular, an initial
+        // flush built before the latest ingest must preserve the newer record.
+        let mut initial_flush = new_change_set(1, 1);
+        initial_flush.sequence = 5;
+        initial_flush.set_initial_flush(snapshot.get_snapshot().clone());
+        initial_flush.mut_initial_flush().clear_properties();
+        recovered.apply_change_set(&initial_flush);
+        let full = recovered.to_change_set();
+        recovered = ShardMeta::new(1, &full);
+        assert!(
+            recovered.is_duplicated_change_set(&mut restore_task_change_set(6, &task_b, &[20]))
+        );
+        assert!(!is_property_need_initial_flush(RESTORE_TASK_ID_KEY));
+        assert!(!is_property_need_flush(RESTORE_TASK_ID_KEY));
+    }
+
+    #[test]
+    fn test_restore_task_split_inherits_identity_with_data() {
+        let mut parent = ShardMeta {
+            id: 1,
+            ver: 1,
+            range: ShardRange::new(b"x000a", b"x000z"),
+            inner_key_off: 4,
+            ..Default::default()
+        };
+        let task = [1; 32];
+        parent.apply_change_set(&restore_task_change_set(1, &task, &[10]));
+        let helper = crate::util::PropertiesHelper::new_from_shard_meta(&parent);
+        let mut split = pb::Split::new();
+        split.mut_keys().push(b"x000m".to_vec());
+        for (id, start, end) in [(1, b"x000a", b"x000m"), (2, b"x000m", b"x000z")] {
+            let mut props = pb::Properties::new();
+            props.shard_id = id;
+            helper.split_to_properties(start, end, &mut props);
+            split.mut_new_shards().push(props);
+        }
+        let children = parent.apply_split(&split, 10, 5);
+        assert_eq!(children.len(), 2);
+        for child in children {
+            assert!(child.files.contains_key(&10));
+            let recovered = ShardMeta::new(1, &child.to_change_set());
+            let mut retry = restore_task_change_set(11, &task, &[20]);
+            retry.shard_id = child.id;
+            retry.shard_ver = child.ver;
+            assert!(recovered.is_duplicated_change_set(&mut retry));
+            assert!(recovered.get_property(INGEST_ID_KEY).is_none());
+        }
+
+        // A freshly created whole keyspace does not inherit the parent's files.
+        let mut empty_keyspace = pb::Properties::new();
+        helper.split_to_properties(b"x000", b"x001", &mut empty_keyspace);
+        assert!(get_shard_property(RESTORE_TASK_ID_KEY, &empty_keyspace).is_none());
+    }
+
+    #[test]
+    fn test_restore_task_merge_clears_range_specific_identity() {
+        let mut target = ShardMeta {
+            id: 1,
+            ver: 1,
+            range: ShardRange::new(b"x000a", b"x000m"),
+            inner_key_off: 4,
+            ..Default::default()
+        };
+        let source = ShardMeta {
+            id: 2,
+            ver: 1,
+            range: ShardRange::new(b"x000m", b"x000z"),
+            inner_key_off: 4,
+            ..Default::default()
+        };
+        let task = [1; 32];
+        target.set_property(RESTORE_TASK_ID_KEY, &task);
+        target.commit_merge(&source, 10);
+        assert!(target.get_property(RESTORE_TASK_ID_KEY).is_none());
+        assert!(
+            target
+                .parent
+                .as_ref()
+                .unwrap()
+                .get_property(RESTORE_TASK_ID_KEY)
+                .is_none()
+        );
+        assert!(!target.is_duplicated_change_set(&mut restore_task_change_set(11, &task, &[])));
     }
 
     #[test]

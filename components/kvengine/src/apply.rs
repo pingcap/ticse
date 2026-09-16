@@ -1119,6 +1119,12 @@ impl EngineCore {
 
     fn apply_ingest_files(&self, shard: &Shard, cs: &ChangeSet) -> Result<()> {
         let ingest_files = cs.get_ingest_files();
+        let restore_task_id = ingest_files.get_restore_task_id();
+        if !restore_task_id.is_empty()
+            && shard.get_property(RESTORE_TASK_ID_KEY).as_deref() == Some(restore_task_id)
+        {
+            return Ok(());
+        }
         if let (Some(ingest_id), Some(old_ingest_id)) = (
             get_shard_property(INGEST_ID_KEY, ingest_files.get_properties()),
             shard.get_property(INGEST_ID_KEY),
@@ -1173,6 +1179,11 @@ impl EngineCore {
         let write_seq = shard.get_write_sequence();
         if cs.sequence > write_seq {
             store_u64(&shard.write_sequence, cs.sequence);
+        }
+        // Publish the applied identity only after the corresponding files are
+        // installed. ShardMeta persists it independently during preprocessing.
+        if !restore_task_id.is_empty() {
+            shard.set_property(RESTORE_TASK_ID_KEY, restore_task_id);
         }
         Ok(())
     }
@@ -1587,6 +1598,92 @@ fn try_pack_sstable_meta(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_restore_task_apply_deduplicates_fresh_files() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let shard = engine.get_shard(1).unwrap();
+        let first_sequence = shard.get_meta_sequence() + 1;
+        let make_ingest = |sequence, task: &[u8], file_id, key: &[u8]| {
+            let options = &engine.opts.table_builder_options;
+            let mut builder = table::sstable::builder::Builder::new(
+                file_id,
+                options.block_size,
+                options.compression_tps[0],
+                options.compression_lvl,
+                table::ChecksumType::Crc32,
+                None,
+            );
+            builder
+                .add(
+                    table::InnerKey::from_inner_buf(key),
+                    &table::Value::new_with_version(b"value", 42),
+                    None,
+                )
+                .unwrap();
+            let mut bytes = Vec::new();
+            builder.finish(0, &mut bytes).unwrap();
+            let table = SsTable::new(
+                Arc::new(table::file::InMemFile::new(file_id, bytes.into())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            let mut pb = new_change_set(shard.id, shard.ver);
+            pb.sequence = sequence;
+            let ingest = pb.mut_ingest_files();
+            ingest.set_restore_task_id(task.to_vec());
+            ingest.mut_table_creates().push(pb::TableCreate {
+                id: file_id,
+                cf: WRITE_CF as i32,
+                level: 1,
+                smallest: key.to_vec(),
+                biggest: key.to_vec(),
+                ..Default::default()
+            });
+            let mut cs = ChangeSet::new(pb);
+            cs.ln_tables.insert(file_id, table);
+            cs
+        };
+        let task_a = [1; 32];
+        let task_b = [2; 32];
+        let first = make_ingest(first_sequence, &task_a, 101, b"1000");
+        assert!(shard.get_property(RESTORE_TASK_ID_KEY).is_none());
+        engine.apply_change_set(&first).unwrap();
+        assert_eq!(
+            shard.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_a.as_slice())
+        );
+
+        // Bypass rfstore's metadata check to exercise the applied-state guard.
+        let retry = make_ingest(first_sequence + 1, &task_a, 102, b"1000");
+        engine.apply_change_set(&retry).unwrap();
+        let data = shard.get_data();
+        let tables = &data.cfs[WRITE_CF].get_level(1).tables;
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].id(), 101);
+        assert_eq!(shard.get_meta_sequence(), first_sequence + 1);
+
+        let next = make_ingest(first_sequence + 2, &task_b, 103, b"2000");
+        engine.apply_change_set(&next).unwrap();
+        assert_eq!(shard.get_data().cfs[WRITE_CF].get_level(1).tables.len(), 2);
+        assert_eq!(
+            shard.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_b.as_slice())
+        );
+
+        let mut stale = make_ingest(first_sequence + 3, &[3; 32], 104, b"3000");
+        stale.change_set.shard_ver += 1;
+        assert!(matches!(
+            engine.apply_change_set(&stale),
+            Err(Error::ShardNotMatch)
+        ));
+        assert_eq!(
+            shard.get_property(RESTORE_TASK_ID_KEY).as_deref(),
+            Some(task_b.as_slice())
+        );
+        assert_eq!(shard.get_data().cfs[WRITE_CF].get_level(1).tables.len(), 2);
+    }
 
     #[test]
     fn test_estimate_tables_size_from_snapshot() {

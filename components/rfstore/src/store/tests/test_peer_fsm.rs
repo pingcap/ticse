@@ -3743,6 +3743,156 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
 }
 
 #[test]
+fn test_stale_peer_prepare_error_does_not_stop_current_peer() {
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let stale_peer_id = fsm.peer.peer_id() + 1;
+    let message_count = raft_ctx.apply_msgs.msgs.len();
+    PeerMsgHandler::new(&mut fsm, &mut raft_ctx)
+        .on_prepared_change_set(Err(kvengine::Error::ShardNotMatch), stale_peer_id);
+    assert_eq!(raft_ctx.apply_msgs.msgs.len(), message_count);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_restore_task_preprocess_validates_before_dedup_and_skips_duplicate_overlap() {
+    let mut region = initial_region(1, 1, 1);
+    region.set_start_key(encode_bytes(b"a"));
+    region.set_end_key(encode_bytes(b"z"));
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
+    let mut next_index = meta.seq + 1;
+    let mut first = kvengine::new_change_set(meta.id, meta.ver);
+    let files = first.mut_ingest_files();
+    files.set_restore_task_id(vec![1; 32]);
+    let mut table = TableCreate::default();
+    table.set_id(100);
+    table.set_cf(kvengine::WRITE_CF as i32);
+    table.set_level(1);
+    table.set_smallest(b"c".to_vec());
+    table.set_biggest(b"d".to_vec());
+    files.mut_table_creates().push(table);
+
+    let mut preprocess =
+        |fsm: &mut PeerFsm, raft_ctx: &mut RaftContext, cs: &kvenginepb::ChangeSet| {
+            let mut builder = CustomBuilder::new();
+            builder.set_change_set(cs);
+            let mut entry = Entry::default();
+            entry.set_index(next_index);
+            entry.set_term(fsm.peer.term());
+            next_index += 1;
+            let mut ctx = PreprocessContext::from_raft_context(raft_ctx);
+            PreprocessRef::from_peer(&mut fsm.peer).preprocess_change_set(
+                &mut ctx,
+                &entry,
+                &builder.build(),
+            )
+        };
+
+    assert!(matches!(
+        preprocess(&mut fsm, &mut raft_ctx, &first),
+        PreprocessResult::Ok
+    ));
+    let accepted_seq = fsm.peer.get_store().shard_meta.as_ref().unwrap().seq;
+    let prepared_count = raft_ctx.apply_msgs.msgs.len();
+
+    // Fresh output files for the accepted identity are rejected before their
+    // intentional same-level overlap can become an IngestOverlap error.
+    let mut duplicate = first.clone();
+    duplicate.mut_ingest_files().mut_table_creates()[0].set_id(101);
+    assert!(matches!(
+        preprocess(&mut fsm, &mut raft_ctx, &duplicate),
+        PreprocessResult::Rejected {
+            reason: RejectedReason::Duplicated,
+            report_err: None
+        }
+    ));
+
+    // Identity matching does not authorize a stale Region or malformed output.
+    let mut invalid = Vec::new();
+    let mut stale = duplicate.clone();
+    stale.set_shard_ver(stale.get_shard_ver() + 1);
+    invalid.push(stale);
+    for len in [1, 31, 33] {
+        let mut cs = duplicate.clone();
+        cs.mut_ingest_files().set_restore_task_id(vec![1; len]);
+        invalid.push(cs);
+    }
+    let mut cs = duplicate.clone();
+    cs.mut_ingest_files().mut_table_creates()[0].set_smallest(b"0".to_vec());
+    invalid.push(cs);
+    for level in [0, kvengine::WRITE_CF_BOTTOM_LEVEL + 1] {
+        let mut cs = duplicate.clone();
+        cs.mut_ingest_files().mut_table_creates()[0].set_level(level);
+        invalid.push(cs);
+    }
+    let mut cs = duplicate.clone();
+    cs.mut_ingest_files().mut_table_creates()[0].set_cf(kvengine::LOCK_CF as i32);
+    invalid.push(cs);
+    let mut cs = duplicate.clone();
+    cs.mut_ingest_files().mut_table_creates()[0].set_smallest(b"e".to_vec());
+    invalid.push(cs);
+    let mut cs = duplicate.clone();
+    cs.mut_ingest_files().mut_properties();
+    invalid.push(cs);
+    let mut cs = duplicate.clone();
+    cs.mut_ingest_files()
+        .mut_l0_creates()
+        .push(Default::default());
+    invalid.push(cs);
+    let mut cs = duplicate.clone();
+    cs.mut_ingest_files()
+        .mut_blob_creates()
+        .push(Default::default());
+    invalid.push(cs);
+    for cs in invalid {
+        assert!(matches!(
+            preprocess(&mut fsm, &mut raft_ctx, &cs),
+            PreprocessResult::Rejected {
+                report_err: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            fsm.peer.get_store().shard_meta.as_ref().unwrap().seq,
+            accepted_seq
+        );
+        assert_eq!(raft_ctx.apply_msgs.msgs.len(), prepared_count);
+    }
+
+    // A different identity remains subject to normal overlap checks, while an
+    // empty task is still accepted and becomes the next recorded identity.
+    let mut different = duplicate.clone();
+    different
+        .mut_ingest_files()
+        .set_restore_task_id(vec![2; 32]);
+    assert!(matches!(
+        preprocess(&mut fsm, &mut raft_ctx, &different),
+        PreprocessResult::Rejected {
+            report_err: Some(Error::IngestOverlap { .. }),
+            ..
+        }
+    ));
+    different.mut_ingest_files().clear_table_creates();
+    assert!(matches!(
+        preprocess(&mut fsm, &mut raft_ctx, &different),
+        PreprocessResult::Ok
+    ));
+    assert_eq!(raft_ctx.apply_msgs.msgs.len(), prepared_count + 1);
+    assert!(matches!(
+        preprocess(&mut fsm, &mut raft_ctx, &different),
+        PreprocessResult::Rejected {
+            reason: RejectedReason::Duplicated,
+            report_err: None
+        }
+    ));
+    assert_eq!(raft_ctx.apply_msgs.msgs.len(), prepared_count + 1);
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
 fn test_preprocess_change_set_rejects_legacy_ingest_overlap() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());

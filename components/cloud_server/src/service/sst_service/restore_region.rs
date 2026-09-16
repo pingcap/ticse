@@ -64,8 +64,7 @@ impl RestoreRegionService {
         request: protocol::PrepareTaskRequest,
     ) -> Result<protocol::PrepareTaskResult> {
         // A disjoint prefix domain proves there are no target write records.
-        // Still submit an explicit empty IngestFiles below to validate the original
-        // version.
+        // No Worker execution or ingest is needed for that range.
         if !request
             .task_spec
             .source_ssts
@@ -191,7 +190,10 @@ impl<Router: 'static + RaftStoreRouter> ImportSstService<Router> {
         let region_id = worker_request.task_spec.region_id;
         let region_version = worker_request.task_spec.region_epoch.version;
         let result = self.restore.prepare(worker_request).await?;
-        let cs = build_ingest_change_set(region_id, region_version, restore_task_id, result);
+        let Some(cs) = build_ingest_change_set(region_id, region_version, restore_task_id, result)
+        else {
+            return Ok(IngestResponse::default());
+        };
         if u64::from(cs.compute_size()) > self.raft_entry_max_size.0 {
             return Err(status(
                 RpcStatusCode::RESOURCE_EXHAUSTED,

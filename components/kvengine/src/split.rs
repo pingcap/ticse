@@ -502,6 +502,8 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
         // TODO: Do we need to merge pending operations here?
+        // The target's identity does not cover data inherited from the source.
+        new_shard.del_property(RESTORE_TASK_ID_KEY);
         new_shard.range.outer_start = min(
             old_shard.outer_start.clone(),
             source_snap.outer_start.clone().into(),
@@ -1053,6 +1055,39 @@ mod tests {
         DataBound, InnerKey,
         fts::test_util::{new_ded, new_packed},
     };
+
+    #[test]
+    fn test_restore_task_commit_merge_clears_applied_identity() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        let mut props = pb::Properties::new();
+        props.shard_id = 2;
+        let shard = Shard::new(
+            engine.get_engine_id(),
+            &props,
+            1,
+            ShardRange::new(b"a", b"m"),
+            0,
+            engine.core.opts.clone(),
+            &engine.get_master_key(),
+            engine.get_encryption_key_manager(),
+        );
+        shard.set_property(RESTORE_TASK_ID_KEY, &[1; 32]);
+        store_bool(&shard.initial_flushed, true);
+        engine.insert_shard(Arc::new(shard));
+
+        let mut source = new_change_set(3, 1);
+        source.sequence = 1;
+        let snap = source.mut_snapshot();
+        snap.outer_start = b"m".to_vec();
+        snap.outer_end = b"z".to_vec();
+        engine
+            .commit_merge(2, 1, &ChangeSet::new(source), 10)
+            .unwrap();
+        let merged = engine.get_shard(2).unwrap();
+        assert_eq!(merged.outer_start.as_ref(), b"a");
+        assert_eq!(merged.outer_end.as_ref(), b"z");
+        assert!(merged.get_property(RESTORE_TASK_ID_KEY).is_none());
+    }
 
     #[test]
     fn test_need_clear_region_data_on_merge() {

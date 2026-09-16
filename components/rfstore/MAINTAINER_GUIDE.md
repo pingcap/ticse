@@ -571,7 +571,10 @@ Where change sets originate.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
-- Duplicated change sets are detected and skipped.
+- Duplicated change sets are detected and skipped. Classic Restore validates
+  the task ID, regular WRITE SST layout, and Region bounds before checking its
+  identity, and checks file overlap only for a newly accepted task. Fresh output
+  file IDs are recognized without bypassing Region authority checks.
 - Ingest change sets check overlap (unless legacy ingest).
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.
 
@@ -592,6 +595,14 @@ Ordering and pausing.
 - `prepared_change_sets` stores prepared results by sequence.
 - `paused_apply_queue` delays apply when a change set must be applied first.
 - This avoids applying raft logs that depend on a change set not yet applied.
+- A duplicate Classic Restore entry is an ordered no-op; its callback stays
+  behind the accepted ingest's apply pause. The task ID in preprocessed
+  metadata records the accepted file set, not proof of completed local apply.
+  Restore identities do not change existing Prepare, Apply, or snapshot error
+  handling. Ingest pauses later raft-log apply while files are prepared, so a
+  later split cannot overtake its installation. Once metadata references the
+  files, replica preparation and recovery use those files; client retries keep
+  the same task ID instead of replacing an accepted file set.
 
 Special cases.
 - Snapshot change sets reset apply state from snapshot metadata.
@@ -1036,12 +1047,17 @@ Region-orchestrated Classic Restore protocol.
   boundary.
 - `classic_restore::build_ingest_change_set` consumes a protocol-validated
   Worker result and moves its descriptors into an ordinary `IngestFiles`
-  ChangeSet, including an explicit empty operation for zero output. The caller
-  owns Region authority checks; the adapter performs no IO or proposal and
+  ChangeSet, returning `None` for zero output so the caller can succeed without
+  proposing an ingest or recording an identity. The caller owns Region
+  authority checks; the adapter performs no IO or proposal and
   carries the caller's stable batch identity in `IngestFiles.restore_task_id`,
-  separately from legacy `_ingest_id` properties. Identity transport alone does
-  not suppress duplicates. Existing `on_ingest_files` selects live ingest levels,
-  and replica preparation continues to follow the Region's storage class.
+  separately from legacy `_ingest_id` properties. Committed preprocessing uses
+  the shard's last accepted identity for duplicate suppression; different IDs
+  follow normal ingest validation. This assumes offline restore, pre-split
+  batch boundaries, and no merge or interleaved batches in one Region. Existing
+  `on_ingest_files` selects live ingest levels, and replica preparation continues
+  to follow the Region's storage class. A duplicate can still receive the
+  existing pre-proposal busy response while levels require compaction.
 
 Why blacklist exists.
 - Recovery sometimes needs to skip corrupted or irrelevant ranges.

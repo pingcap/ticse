@@ -1042,8 +1042,9 @@ Additional notes.
 
 Classic Restore uses the same runtime but bypasses local importer file state.
 `RestoreRegion` releases its data snapshot before calling one registered Worker,
-then submits the result through the existing `IngestFiles` callback. The original
-Region version survives the remote build; logical outer-key crop bounds come from
+then submits nonempty output through the existing `IngestFiles` callback. Valid
+empty output succeeds without a ChangeSet, Raft proposal, or task-ID record.
+The original Region version survives the remote build; logical outer-key crop bounds come from
 Region metadata intersected with each source's rewrite prefix domain. Store
 admission remains owned by the processing task even if the RPC caller disconnects.
 The optional 32-byte `restore_task_id` follows the original BR batch into the

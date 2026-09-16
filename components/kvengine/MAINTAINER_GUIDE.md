@@ -704,7 +704,21 @@ Why:
 ### 12.4 Ingest And Restore ChangeSets
 
 - IngestFiles introduces externally built tables (bulk import).
-- An ingest id property deduplicates repeated ingestion.
+- Classic restore's nonempty `IngestFiles.restore_task_id` is recorded as
+  `_restore_task_id` with accepted files in ShardMeta; ordered preprocessing
+  checks it before accepting another file set. Worker output with no files
+  never produces a ChangeSet; an already committed ingest reduced to no files
+  by file-ID deduplication still records its task. The live Shard records it
+  only after files are installed. This property never selects legacy ingest
+  and is not emitted by memtable flushes, which
+  could otherwise overwrite a newer accepted ID. Full snapshots and accepted
+  ChangeSet diffs persist it together with the files; split properties carry it
+  to children inheriting data, excluding newly created empty keyspaces.
+  Only the latest task is retained: offline restore must isolate batches by
+  range and suppress merge; commit-merge clears the range-specific record to
+  avoid claiming completion over the added range, and retries across merge
+  are not supported. This is not deduplication of arbitrary content or
+  interleaved historical tasks. rfstore owns validation and completion ordering.
 - Legacy BR conversion sets the ingest id property and does not run the
   load-data apply-time overlap check. Level selection uses one applied
   `ShardData` snapshot for both WRITE_CF L0 and L1+ ranges; without an L0

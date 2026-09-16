@@ -29,6 +29,8 @@ mod cdc;
 mod classic_restore_prepare;
 mod classic_restore_region;
 mod classic_restore_region_errors;
+mod classic_restore_retry;
+mod classic_restore_retry_util;
 mod columnar;
 mod delete_range;
 mod delta_scanner;

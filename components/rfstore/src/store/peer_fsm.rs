@@ -3382,13 +3382,6 @@ impl<'a> PeerMsgHandler<'a> {
         res: kvengine::Result<kvengine::ChangeSet>,
         peer_id: u64,
     ) {
-        let change_set = match res {
-            Ok(change_set) => change_set,
-            Err(err) => {
-                // TODO(x): properly handle this error.
-                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
-            }
-        };
         // If peer_msg is from a stale peer, ignore it. prepare_change_set in kvengine
         // will be return empty change set if old peer has be destroyed.
         if peer_id != self.peer_id() {
@@ -3400,6 +3393,14 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
+        let change_set = match res {
+            Ok(change_set) => change_set,
+            Err(err) => {
+                // Committed changes must be reconstructed on restart before
+                // their queued callbacks or later duplicate entries can finish.
+                panic!("{} failed to prepare change set {:?}", self.peer.tag(), err);
+            }
+        };
         self.ctx
             .apply_msgs
             .msgs

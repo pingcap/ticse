@@ -2153,6 +2153,11 @@ impl Applier {
             let region_id = cs.shard_id;
             let cs_pb = cs.change_set.clone();
             let notify_storage_class_transition = is_storage_class_change_set(&cs_pb);
+            fail_point!(
+                "classic_restore_before_apply",
+                !cs_pb.get_ingest_files().get_restore_task_id().is_empty(),
+                |_| {}
+            );
             let result = if cs.has_snapshot() {
                 PEER_WRITE_CMD_COUNTER.ingest_shard.inc();
                 // The lock may already committed in the snapshot.

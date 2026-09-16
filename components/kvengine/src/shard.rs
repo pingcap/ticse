@@ -224,6 +224,10 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 
 // Following properties are maintained by ShardMeta, and should be skipped
 // during flush.
+/// Most recently accepted classic restore task, persisted with its ingest
+/// files. Unlike `_ingest_id`, this property does not select the legacy ingest
+/// path.
+pub const RESTORE_TASK_ID_KEY: &str = "_restore_task_id";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";

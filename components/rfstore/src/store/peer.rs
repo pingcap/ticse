@@ -2779,7 +2779,19 @@ impl PreprocessRef<'_> {
                 "shard_meta_ver" => shard_meta.ver,
                 "version" => cs.get_shard_ver(),
             );
+        } else if let Err(err) = check_restore_ingest_files(
+            cs.get_ingest_files(),
+            self.get_preprocessed_region(),
+            shard_meta,
+        ) {
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::PreprocessError,
+                report_err: Some(err),
+            });
         } else if shard_meta.is_duplicated_change_set(&mut cs) {
+            if cs.get_ingest_files().get_restore_task_id().len() == 32 {
+                fail_point!("classic_restore_duplicate_preprocessed");
+            }
             if self.is_leader {
                 ENGINE_DUPLICATED_CHANGE_SET_COUNTER.inc();
             }
@@ -2816,7 +2828,9 @@ impl PreprocessRef<'_> {
                 };
             }
 
-            if kvengine::is_legacy_ingest(ingest_files).is_none() {
+            if ingest_files.get_restore_task_id().is_empty()
+                && kvengine::is_legacy_ingest(ingest_files).is_none()
+            {
                 let encode_key = |key: &[u8]| {
                     let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
                     Key::from_raw(&outer_key).into_encoded()
@@ -5848,6 +5862,42 @@ impl Drop for Peer {
         self.clear_cold_state_for_removal();
         self.set_encryption_paused_index(None);
     }
+}
+
+/// Validate Classic Restore before identity deduplication. A duplicate may
+/// contain fresh file IDs that overlap the accepted output, but its identity
+/// must never bypass Region bounds or malformed-ID checks.
+fn check_restore_ingest_files(
+    ingest_files: &kvenginepb::IngestFiles,
+    region: &Region,
+    shard_meta: &ShardMeta,
+) -> Result<()> {
+    let task_id = ingest_files.get_restore_task_id();
+    if task_id.is_empty() {
+        return Ok(());
+    }
+    if task_id.len() != 32 {
+        return Err(Error::Other(box_err!(
+            "restore task ID must contain exactly 32 bytes"
+        )));
+    }
+    if ingest_files.has_properties()
+        || !ingest_files.get_l0_creates().is_empty()
+        || !ingest_files.get_blob_creates().is_empty()
+        || ingest_files.get_table_creates().iter().any(|file| {
+            file.get_cf() != kvengine::WRITE_CF as i32
+                || !(1..=kvengine::WRITE_CF_BOTTOM_LEVEL).contains(&file.get_level())
+                || file.get_smallest() > file.get_biggest()
+        })
+    {
+        return Err(Error::Other(box_err!(
+            "restore task requires regular WRITE SSTs without ingest properties"
+        )));
+    }
+    check_ingest_files_bounds(ingest_files, region, |key| {
+        let outer_key = shard_meta.range.to_outer_key(InnerKey::from_inner_buf(key));
+        Key::from_raw(&outer_key).into_encoded()
+    })
 }
 
 fn check_ingest_files_bounds<F>(

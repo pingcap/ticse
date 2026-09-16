@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use api_version::api_v2::is_whole_keyspace_range;
 use bytes::{Buf, Bytes};
 use collections::HashMap;
 use kvenginepb::TxnFileRef;
@@ -11,7 +12,8 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, RESTORE_TASK_ID_KEY, ShardMeta, ShardTag,
+    UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -196,7 +198,8 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 
 /// Helper for merging or splitting properties.
 ///
-/// Currently only delete prefixes are handled.
+/// Merges delete prefixes and carries restore task identity only across splits
+/// that retain the parent's data.
 ///
 /// Splitting properties is necessary for the following scenarios:
 /// 1. `preprocess_pending_splits` (`build_split_pb`).
@@ -208,6 +211,8 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
+    // Inherited only by split children that retain the parent's data.
+    restore_task_id: Option<Bytes>,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -219,11 +224,13 @@ pub struct PropertiesHelper {
 
 impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
-        Self::new(
+        let mut helper = Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
-        )
+        );
+        helper.restore_task_id = meta.get_property(RESTORE_TASK_ID_KEY);
+        helper
     }
 
     fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {
@@ -234,6 +241,7 @@ impl PropertiesHelper {
         };
         Self {
             del_prefixes,
+            restore_task_id: None,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -294,6 +302,14 @@ impl PropertiesHelper {
         if !split_del_prefixes.is_empty() {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
+        }
+        // A whole-keyspace split creates an empty shard instead of inheriting
+        // the parent's data, so it must not inherit a completion record.
+        if !is_whole_keyspace_range(start_key, end_key) {
+            if let Some(task_id) = self.restore_task_id.as_ref() {
+                props.mut_keys().push(RESTORE_TASK_ID_KEY.to_owned());
+                props.mut_values().push(task_id.to_vec());
+            }
         }
     }
 }

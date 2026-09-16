@@ -12,18 +12,21 @@ use super::worker_protocol::PrepareTaskResult;
 /// preserve the request's Region version through the existing leader, version,
 /// and range checks in the ingest path.
 /// `restore_task_id` is the original BR batch identity, validated by the caller
-/// as empty (old clients) or 32 bytes. Carrying it does not yet suppress
-/// duplicates. This function only moves the supplied metadata; it performs no
-/// IO or validation and does not propose the ChangeSet. The existing
+/// as empty (old clients) or 32 bytes. Committed preprocessing consumes this
+/// identity for deduplication. This function only moves metadata; it performs
+/// no IO or validation and does not propose the ChangeSet. The existing
 /// `on_ingest_files` path replaces the bottom-level placeholders using the live
-/// shard metadata. Empty results retain an explicit `IngestFiles` operation for
-/// that same path.
+/// shard metadata. Empty results return `None`: there are no files to ingest
+/// and no task identity to record.
 pub fn build_ingest_change_set(
     region_id: u64,
     region_version: u64,
     restore_task_id: Vec<u8>,
     result: PrepareTaskResult,
-) -> ChangeSet {
+) -> Option<ChangeSet> {
+    if result.outputs.is_empty() {
+        return None;
+    }
     let mut change_set = new_change_set(region_id, region_version);
     let ingest_files = change_set.mut_ingest_files();
     ingest_files.set_max_ts(result.max_ts);
@@ -44,7 +47,7 @@ pub fn build_ingest_change_set(
             })
             .collect(),
     );
-    change_set
+    Some(change_set)
 }
 
 #[cfg(test)]
@@ -56,9 +59,9 @@ mod tests {
 
     fn decode_and_build(json: &[u8]) -> ChangeSet {
         let result = decode_prepare_task_result(json).unwrap();
-        let change_set = build_ingest_change_set(42, 7, vec![42; 32], result);
+        let change_set = build_ingest_change_set(42, 7, vec![42; 32], result).unwrap();
         // The ingest operation and its descriptors must survive the Raft
-        // protobuf boundary, including an explicitly present empty operation.
+        // protobuf boundary.
         let mut decoded = ChangeSet::default();
         decoded
             .merge_from_bytes(&change_set.write_to_bytes().unwrap())
@@ -127,18 +130,20 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_output_retains_explicit_ingest_operation() {
-        let change_set = decode_and_build(br#"{"outputs":[],"max_ts":0}"#);
-        assert_only_ingest(&change_set);
-        let ingest = change_set.get_ingest_files();
-        assert!(ingest.get_table_creates().is_empty());
-        assert_eq!(ingest.get_max_ts(), 0);
+    fn test_empty_output_does_not_build_change_set() {
+        for task_id in [Vec::new(), vec![42; 32]] {
+            let result = decode_prepare_task_result(br#"{"outputs":[],"max_ts":0}"#).unwrap();
+            assert!(build_ingest_change_set(42, 7, task_id, result).is_none());
+        }
     }
 
     #[test]
     fn test_old_client_without_task_id_retains_regular_ingest() {
-        let result = decode_prepare_task_result(br#"{"outputs":[],"max_ts":0}"#).unwrap();
-        let change_set = build_ingest_change_set(42, 7, Vec::new(), result);
+        let result = decode_prepare_task_result(
+            br#"{"outputs":[{"file_id":100,"smallest":"YQ==","biggest":"Yg==","meta_offset":4096}],"max_ts":20}"#,
+        )
+        .unwrap();
+        let change_set = build_ingest_change_set(42, 7, Vec::new(), result).unwrap();
         assert!(change_set.has_ingest_files());
         assert!(
             change_set
