@@ -419,6 +419,31 @@ mod tests {
     }
 
     #[test]
+    fn test_dispatch_rejects_percentage_without_sample_without_publishing_config() {
+        let mut cfg = KvEngineConfig::default();
+        cfg.ia.segment_size = 1;
+        cfg.ia.mem_cap = 64_u64.into();
+        cfg.ia.disk_cap = 100_u64.into();
+        let (track, mut manager, ia_mgr) = new_enabled_manager(cfg.clone(), 64, 100);
+
+        let mut updated = cfg.clone();
+        updated.ia.mem_cap = 128_u64.into();
+        updated.ia.disk_cap = AbsoluteOrPercentSize::Percent(50.0);
+        let err = manager.dispatch(cfg.diff(&updated)).unwrap_err();
+        assert!(err.to_string().contains("has not been refreshed yet"));
+        assert_eq!(*track.value(), cfg);
+        ia_mgr.notify_total_data_size(10_000);
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 100));
+
+        // A memory-only update still succeeds without a physical disk sample.
+        updated.ia.disk_cap = cfg.ia.disk_cap;
+        manager.dispatch(cfg.diff(&updated)).unwrap();
+        ia_mgr.notify_total_data_size(10_000);
+        assert_eq!(*track.value(), updated);
+        assert_eq!(ia_mgr.cache_queue_capacities(), (128, 100));
+    }
+
+    #[test]
     fn test_dispatch_defers_cache_capacity_snapshot_until_next_size_notification() {
         let mut cfg = KvEngineConfig::default();
         cfg.ia.segment_size = MIB as i64;

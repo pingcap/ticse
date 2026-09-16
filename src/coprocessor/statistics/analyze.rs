@@ -34,7 +34,7 @@ use tidb_query_datatype::{
 };
 use tidb_query_executors::{BatchTableScanExecutor, interface::BatchExecutor};
 use tidb_query_expr::BATCH_MAX_SIZE;
-use tikv_alloc::trace::{MemoryTraceGuard, TraceEvent};
+use tikv_alloc::trace::TraceEvent;
 use tikv_util::{
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
@@ -369,7 +369,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
 
 #[async_trait]
 impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
         let active = self
             .remote_ctx
@@ -400,17 +400,16 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                     start_time.saturating_elapsed(),
                     tag,
                 );
-                let memory_size = resp.data.capacity();
                 if is_remote {
                     self.remote_exec_details = resp.exec_details_v2.take();
                 }
-                Ok(MEMTRACE_ANALYZE.trace_guard(resp, memory_size))
+                Ok(HandlerOutput::ready_with_trace(resp, &MEMTRACE_ANALYZE))
             }
             Err(Error::Other(e)) => {
                 error!("analyze other failed, {} error {}", tag, e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
                 error!("analyze failed, {} error {:?}", tag, e,);
