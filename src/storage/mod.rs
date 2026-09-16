@@ -74,7 +74,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
+use api_version::{ActiveLayout, ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
@@ -405,14 +405,27 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             _ => None,
         };
+        let requested_identity = if self.api_version == ApiVersion::V3 {
+            match ActiveLayout::identity_from_context(ctx) {
+                Ok(identity) => Some(identity),
+                Err(e) => {
+                    cb(Err(e.into()));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>> = match self.api_version {
             ApiVersion::V2 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
-                ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
+                ActiveLayout::parse_keyspace_identity(&entry.key)
+                    .map(|identity| identity.keyspace_id().get())
+                    == requested_keyspace
+            })),
+            ApiVersion::V3 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
+                ActiveLayout::parse_keyspace_identity(&entry.key) == requested_identity
             })),
             ApiVersion::V1 | ApiVersion::V1ttl => None,
-            ApiVersion::V3 => {
-                unreachable!("API V3 is not supported on the cloud-engine branch")
-            }
         };
         self.sched
             .dump_wait_for_entries(filter, Box::new(|res| cb(Ok(res))));
@@ -557,6 +570,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     }
                 }
             }
+            #[cfg(feature = "api-v3-only")]
+            (ApiVersion::V3, ApiVersion::V3) => {
+                // API V3 request keys are user keys. Do not apply API V2
+                // prefix-mode checks here.
+            }
             _ => {
                 return Err(Error::from(ErrorInner::ApiVersionNotMatched {
                     cmd,
@@ -628,6 +646,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .into());
                     }
                 }
+            }
+            #[cfg(feature = "api-v3-only")]
+            (ApiVersion::V3, ApiVersion::V3) => {
+                // API V3 request ranges are user-key ranges. Do not apply API
+                // V2 prefix-mode checks here.
             }
             _ => {
                 return Err(Error::from(ErrorInner::ApiVersionNotMatched {
@@ -984,9 +1007,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let first_ctx = requests[0].get_context();
         let priority = first_ctx.get_priority();
         assert!(
-            requests
-                .iter()
-                .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
+            requests.iter().all(|req| {
+                ActiveLayout::identity_from_context(req.get_context())
+                    .map(|identity| identity.keyspace_id().get() == keyspace_id)
+                    .unwrap_or(false)
+            }),
             "batch_get_command requests must belong to one keyspace"
         );
         let task_id = thread_rng().next_u64();
@@ -1031,6 +1056,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let read_id = Some(ThreadReadId::new());
                 let mut statistics = Statistics::default();
                 let mut req_snaps = vec![];
+                let mut key_rewriter =
+                    api_version::KeyRewriter::<api_version::ActiveLayout>::default();
                 // `remaining_responses == 0` indicates that the request currently being handled
                 // is the last one in the batch. When handling the last request, perform cleanup
                 // such as stopping pool-metrics tracking.
@@ -1042,7 +1069,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let source = ctx.take_request_source();
                     let region_id = ctx.get_region_id();
 
-                    let key = Key::from_raw(req.get_key());
+                    api_version::ActiveLayout::check_request(&ctx)?;
+                    let key = key_rewriter.encode_txn_key(&ctx, req.get_key());
                     let query_guard = if defer_read_query {
                         Some(ReadQueryGuard::new(
                             region_id,

@@ -7,6 +7,7 @@ use engine_traits::Error as EngineTraitError;
 use kvproto::{brpb::Error as ErrorPb, errorpb::Error as RegionError, kvrpcpb::KeyError};
 use thiserror::Error;
 use tikv::storage::{
+    errors::normalize_lock_infos_for_api_v3,
     kv::{Error as KvError, ErrorInner as EngineErrorInner},
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
@@ -77,6 +78,8 @@ impl From<Error> for ErrorPb {
                     .with_label_values(&["key_is_locked"])
                     .inc();
                 let mut e = KeyError::default();
+                let mut info = info;
+                normalize_lock_infos_for_api_v3(std::slice::from_mut(&mut info));
                 e.set_locked(info);
                 err.set_kv_error(e);
             }

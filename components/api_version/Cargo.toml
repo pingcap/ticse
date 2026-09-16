@@ -6,6 +6,7 @@ publish = false
 
 [features]
 testexport = []
+api-v3-only = []
 
 [dependencies]
 bitflags = { workspace = true }

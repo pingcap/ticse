@@ -9,10 +9,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{
-    ApiV2,
-    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
-};
+use api_version::{ActiveLayout, KeyspaceIdentity};
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
@@ -611,19 +608,26 @@ impl SchemaManager {
         keyspace_stats: &mut HashMap<u32, Vec<ShardStatsLite>>,
         shard_stats: ShardStatsLite,
     ) {
-        let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(&shard_stats.start) else {
+        let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(&shard_stats.start)
+            .map(|identity| identity.keyspace_id().get())
+        else {
             return;
         };
-        let Some(end_keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(&shard_stats.end) else {
+        let Some(end_keyspace_id) = ActiveLayout::parse_keyspace_identity(&shard_stats.end)
+            .map(|identity| identity.keyspace_id().get())
+        else {
             return;
         };
         if keyspace_id != end_keyspace_id
-            && !is_whole_keyspace_range(&shard_stats.start[..KEYSPACE_PREFIX_LEN], &shard_stats.end)
+            && !ActiveLayout::is_whole_keyspace_range(
+                &shard_stats.start[..ActiveLayout::PREFIX_LEN],
+                &shard_stats.end,
+            )
         {
             return;
         }
         // Skip the empty keyspace or tombstone keyspace.
-        if is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
+        if ActiveLayout::is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
             && shard_stats.total_size == 0
         {
             return;
@@ -640,7 +644,10 @@ impl SchemaManager {
         keyspace_id: u32,
         keyspace_shard_stats: &[ShardStatsLite],
     ) -> bool {
-        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let Ok(identity) = KeyspaceIdentity::from_keyspace_id(keyspace_id) else {
+            return false;
+        };
+        let (keyspace_start, keyspace_end) = ActiveLayout::txn_keyspace_range(identity);
         let mut latest_shards = HashMap::with_capacity(keyspace_shard_stats.len());
 
         for shard_stats in keyspace_shard_stats {
@@ -720,7 +727,10 @@ impl SchemaManager {
         // Skip the default keyspace. The transactional client is created in
         // api-v2-no-prefix mode, which doesn't support accessing the default
         // keyspace.
-        if keyspace_id == DEFAULT_KEYSPACE_ID {
+        if api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits")
+            .is_default_keyspace()
+        {
             return None;
         }
 
@@ -2307,7 +2317,8 @@ mod tests {
     fn test_collect_keyspace_stats_tolerates_store_failure() {
         let healthy_store = make_store(1);
         let failed_store = make_store(2);
-        let (start, end) = ApiV2::get_txn_keyspace_range(1);
+        let (start, end) =
+            ActiveLayout::txn_keyspace_range(KeyspaceIdentity::from_keyspace_id(1).unwrap());
         let mut stats = make_shard_stats(10, start, end);
         stats.total_size = 100;
         let store_results = vec![
@@ -2360,7 +2371,9 @@ mod tests {
     #[test]
     fn test_keyspace_stats_require_full_range_coverage() {
         let keyspace_id = 1;
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (start, end) = ActiveLayout::txn_keyspace_range(
+            KeyspaceIdentity::from_keyspace_id(keyspace_id).unwrap(),
+        );
         let mut middle = start.clone();
         middle.push(100);
         let mut beyond_keyspace_end = end.clone();
@@ -2409,7 +2422,9 @@ mod tests {
     #[test]
     fn test_keyspace_stats_use_latest_shard_epoch() {
         let keyspace_id = 1;
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (start, end) = ActiveLayout::txn_keyspace_range(
+            KeyspaceIdentity::from_keyspace_id(keyspace_id).unwrap(),
+        );
         let mut middle = start.clone();
         middle.push(100);
         let mut stale = make_shard_stats(10, start.clone(), end.clone());
@@ -2432,7 +2447,9 @@ mod tests {
     #[test]
     fn test_partial_restore_stats_do_not_establish_safe_coverage() {
         let keyspace_id = 1;
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (start, end) = ActiveLayout::txn_keyspace_range(
+            KeyspaceIdentity::from_keyspace_id(keyspace_id).unwrap(),
+        );
         let mut middle = start.clone();
         middle.push(100);
         let mut old_restore = make_shard_stats(10, start, middle.clone());

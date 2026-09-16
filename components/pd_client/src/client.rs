@@ -27,7 +27,7 @@ use futures::{
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
 use http::{Method, StatusCode};
 use kvproto::{
-    keyspacepb,
+    apipb, keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
     metapb,
     pdpb::{
@@ -1700,37 +1700,78 @@ impl PdClient for RpcClient {
     }
 
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
+        self.get_keyspace_encryption_by_identity(0, keyspace_id)
+    }
+
+    fn get_keyspace_encryption_by_identity(
+        &self,
+        namespace_id: u32,
+        keyspace_id: u32,
+    ) -> Result<KeyspaceEncryptionConfig> {
         let _timer = PD_REQUEST_HISTOGRAM_VEC
             .with_label_values(&["get_keyspace_encryption"])
             .start_coarse_timer();
-        let keyspace_meta = match load_keyspace_for_encryption(
-            keyspace_id,
-            |id| self.load_ready_keyspace_by_id(id),
-            |id| self.load_persisted_keyspace_by_id(id),
-        ) {
-            Ok(meta) => meta,
-            Err(e) if should_use_default_keyspace_encryption(&e) => {
-                debug!(
-                    "keyspace is missing, use default encryption config";
-                    "keyspace_id" => keyspace_id,
-                    "err" => ?e,
-                );
-                return Ok(KeyspaceEncryptionConfig::default());
+        let keyspace_meta = if namespace_id == 0 {
+            match load_keyspace_for_encryption(
+                keyspace_id,
+                |id| self.load_ready_keyspace_by_id(id),
+                |id| self.load_persisted_keyspace_by_id(id),
+            ) {
+                Ok(meta) => meta,
+                Err(e) if should_use_default_keyspace_encryption(&e) => {
+                    debug!(
+                        "keyspace is missing, use default encryption config";
+                        "namespace_id" => namespace_id,
+                        "keyspace_id" => keyspace_id,
+                        "err" => ?e,
+                    );
+                    return Ok(KeyspaceEncryptionConfig::default());
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        } else {
+            let mut req = keyspacepb::GetAllKeyspacesRequest::default();
+            req.set_header(self.header());
+            let mut namespace = keyspacepb::NamespaceRef::default();
+            namespace.set_namespace_id(namespace_id);
+            req.set_namespace(namespace);
+            let mut identity = apipb::KeyspaceIdentity::default();
+            identity.set_namespace_id(namespace_id);
+            identity.set_keyspace_id(keyspace_id);
+            req.set_start_keyspace_identity(identity);
+            req.set_limit(1);
+            let mut resp = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, option| {
+                let keyspace_client = KeyspaceClient::new(client.client.channel().clone());
+                keyspace_client.get_all_keyspaces_opt(&req, option)
+            })?;
+            check_resp_header(resp.get_header())?;
+            match resp.mut_keyspaces().pop() {
+                Some(meta) => meta,
+                None => {
+                    debug!(
+                        "keyspace is missing, use default encryption config";
+                        "namespace_id" => namespace_id,
+                        "keyspace_id" => keyspace_id,
+                    );
+                    return Ok(KeyspaceEncryptionConfig::default());
+                }
+            }
         };
         if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
             let cfg =
                 KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(|err| {
                     Error::Other(
                         format!(
-                            "invalid PD keyspace encryption config JSON for keyspace {}: {}",
-                            keyspace_id, err
+                            "invalid PD keyspace encryption config JSON for keyspace {}/{}: {}",
+                            namespace_id, keyspace_id, err
                         )
                         .into(),
                     )
                 })?;
-            info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
+            info!(
+                "got keyspace {}/{} encryption config {:?}",
+                namespace_id, keyspace_id, cfg
+            );
             return Ok(cfg);
         }
         Ok(KeyspaceEncryptionConfig::default())

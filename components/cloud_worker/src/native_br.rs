@@ -29,8 +29,8 @@ use native_br::{
     online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
     restore, restore_keyspace,
     restore_keyspace::{
-        ObjectCache, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
-        restore_keyspace_with_cfg,
+        ObjectCache, ReportRestoreStepTrait, RestoreKeyspaceIdentity, RestoreStep,
+        RestoredKeyspace, restore_keyspace_with_cfg, restore_keyspace_with_identity_cfg,
     },
 };
 use pd_client::{PdClient, pd_control::PdControl};
@@ -218,6 +218,31 @@ async fn parse_restore_source(
     })
 }
 
+fn parse_restore_keyspace_identity(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    prefix: &str,
+) -> Result<Option<RestoreKeyspaceIdentity>> {
+    let namespace_key = format!("{prefix}_namespace_id");
+    let keyspace_key = format!("{prefix}_keyspace_id");
+    let namespace_id = get_param::<u32>(query_pairs, &namespace_key);
+    let keyspace_id = get_param::<u32>(query_pairs, &keyspace_key);
+    match (namespace_id, keyspace_id) {
+        (None, None) => Ok(None),
+        (Some(namespace_id), Some(keyspace_id)) => {
+            RestoreKeyspaceIdentity::new(namespace_id, keyspace_id)
+                .map(Some)
+                .map_err(|err| {
+                    Error::CheckError(format!(
+                        "Invalid {prefix} keyspace identity {namespace_id}/{keyspace_id}: {err}"
+                    ))
+                })
+        }
+        _ => Err(Error::CheckError(format!(
+            "{prefix}_namespace_id and {prefix}_keyspace_id must be specified together"
+        ))),
+    }
+}
+
 pub(crate) async fn handle_restore_keyspace(
     manager: Arc<NativeBrManager>,
     parts: Parts,
@@ -279,6 +304,14 @@ pub(crate) async fn handle_restore_keyspace(
     };
 
     let keyspace_tag = format!("{}->{}", source_keyspace, target_keyspace);
+    let source_identity = match parse_restore_keyspace_identity(&query_pairs, "source") {
+        Ok(identity) => identity,
+        Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+    };
+    let target_identity = match parse_restore_keyspace_identity(&query_pairs, "target") {
+        Ok(identity) => identity,
+        Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+    };
 
     match parts.method {
         Method::GET => {
@@ -319,6 +352,8 @@ pub(crate) async fn handle_restore_keyspace(
                 restore_id,
                 source_keyspace,
                 target_keyspace.clone(),
+                source_identity,
+                target_identity,
                 restore_source.clone(),
                 max_throughput,
             ) {
@@ -678,6 +713,12 @@ struct RestoreParams {
     /// For "Branch" or restore to another cluster.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_keyspace: Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_identity: Option<RestoreKeyspaceIdentity>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_identity: Option<RestoreKeyspaceIdentity>,
 }
 
 impl RestoreParams {
@@ -685,17 +726,23 @@ impl RestoreParams {
         restore_source: &RestoreSource,
         source_keyspace: &str,
         target_keyspace: &str,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
     ) -> Result<Self> {
         let src_ks_opt = (source_keyspace != target_keyspace).then(|| source_keyspace.to_string());
         match restore_source {
             RestoreSource::Normal(backup) => Ok(Self {
                 backup_name: Some(backup.name().to_string()),
                 source_keyspace: src_ks_opt,
+                source_identity,
+                target_identity,
                 ..Default::default()
             }),
             RestoreSource::Pitr { point_in_time, .. } => Ok(Self {
                 point_in_time: Some(point_in_time.timestamp()),
                 source_keyspace: src_ks_opt,
+                source_identity,
+                target_identity,
                 ..Default::default()
             }),
             RestoreSource::OnlineSnapshot => {
@@ -707,6 +754,8 @@ impl RestoreParams {
                 };
                 Ok(Self {
                     source_keyspace: Some(source_keyspace),
+                    source_identity,
+                    target_identity,
                     ..Default::default()
                 })
             }
@@ -998,6 +1047,8 @@ impl BrContext {
         working_path: PathBuf,
         keyspace_name: &str,
         target_keyspace_name: &str,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: RestoreSource,
         progress_reporter: Arc<RestoreProgressReporter>,
         max_throughput: ReadableSize,
@@ -1071,21 +1122,44 @@ impl BrContext {
             RestoreSource::OnlineSnapshot => unreachable!("handled before instant backup"),
         };
         let restore_config = config.to_restore_config();
-        Ok(restore_keyspace_with_cfg(
-            restore_config,
-            keyspace_name,
-            target_keyspace_name,
-            backup_file.name(),
-            Some(working_path),
-            self.dfs.clone(),
-            self.pd_client.clone(),
-            &self.runtime,
-            truncate_ts,
-            Some(self.master_key.clone()),
-            progress_reporter,
-            self.object_cache.clone(),
-            limiter,
-        )?)
+        let restored = match (source_identity, target_identity) {
+            (Some(source_identity), Some(target_identity)) => restore_keyspace_with_identity_cfg(
+                restore_config,
+                source_identity,
+                target_identity,
+                backup_file.name(),
+                Some(working_path),
+                self.dfs.clone(),
+                self.pd_client.clone(),
+                &self.runtime,
+                truncate_ts,
+                Some(self.master_key.clone()),
+                progress_reporter,
+                self.object_cache.clone(),
+                limiter,
+            )?,
+            (None, None) => restore_keyspace_with_cfg(
+                restore_config,
+                keyspace_name,
+                target_keyspace_name,
+                backup_file.name(),
+                Some(working_path),
+                self.dfs.clone(),
+                self.pd_client.clone(),
+                &self.runtime,
+                truncate_ts,
+                Some(self.master_key.clone()),
+                progress_reporter,
+                self.object_cache.clone(),
+                limiter,
+            )?,
+            _ => {
+                return Err(Error::CheckError(
+                    "source and target keyspace identities must both be specified".to_string(),
+                ));
+            }
+        };
+        Ok(restored)
     }
 
     fn restore_keyspace(
@@ -1094,6 +1168,8 @@ impl BrContext {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: RestoreSource,
         max_throughput: ReadableSize,
     ) -> Result<()> {
@@ -1139,6 +1215,8 @@ impl BrContext {
             working_path,
             &keyspace_name,
             &target_keyspace_name,
+            source_identity,
+            target_identity,
             restore_source,
             progress_reporter.clone(),
             max_throughput,
@@ -1516,6 +1594,8 @@ impl NativeBrManager {
         restore_id: u64,
         keyspace_name: String,
         target_keyspace_name: String,
+        source_identity: Option<RestoreKeyspaceIdentity>,
+        target_identity: Option<RestoreKeyspaceIdentity>,
         restore_source: RestoreSource,
         max_throughput: ReadableSize,
     ) -> Result<bool> {
@@ -1531,8 +1611,13 @@ impl NativeBrManager {
         }
 
         let restore_type = restore_source.restore_type();
-        let restore_params =
-            RestoreParams::new(&restore_source, &keyspace_name, &target_keyspace_name)?;
+        let restore_params = RestoreParams::new(
+            &restore_source,
+            &keyspace_name,
+            &target_keyspace_name,
+            source_identity,
+            target_identity,
+        )?;
 
         if self.context.init_restore_state(
             restore_id,
@@ -1548,6 +1633,8 @@ impl NativeBrManager {
                     restore_id,
                     keyspace_name,
                     target_keyspace_name,
+                    source_identity,
+                    target_identity,
                     restore_source,
                     max_throughput,
                 )
@@ -4370,6 +4457,8 @@ mod tests {
                 &RestoreSource::Normal(IncrementalBackupFile::from_datetime(Utc::now())),
                 "ks0",
                 "ks1",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams::new(
@@ -4379,9 +4468,11 @@ mod tests {
                 },
                 "ks2",
                 "ks2",
+                None,
+                None,
             )
             .unwrap(),
-            RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks3", "ks4").unwrap(),
+            RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks3", "ks4", None, None).unwrap(),
         ] {
             meta.restore_params = params;
             assert_eq!(
@@ -4397,7 +4488,14 @@ mod tests {
         let utc = Utc::now();
         let backup = IncrementalBackupFile::from_datetime(utc);
         assert_eq!(
-            RestoreParams::new(&RestoreSource::Normal(backup.clone()), "ks0", "ks0",).unwrap(),
+            RestoreParams::new(
+                &RestoreSource::Normal(backup.clone()),
+                "ks0",
+                "ks0",
+                None,
+                None
+            )
+            .unwrap(),
             RestoreParams {
                 backup_name: Some(backup.name().to_string()),
                 ..Default::default()
@@ -4411,6 +4509,8 @@ mod tests {
                 },
                 "ks1",
                 "ks0",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams {
@@ -4427,6 +4527,8 @@ mod tests {
                 },
                 "ks1",
                 "ks1",
+                None,
+                None,
             )
             .unwrap(),
             RestoreParams {
@@ -4435,13 +4537,30 @@ mod tests {
             }
         );
         assert_eq!(
-            RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks2",).unwrap(),
+            RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks2", None, None).unwrap(),
             RestoreParams {
                 source_keyspace: Some("ks1".to_string()),
                 ..Default::default()
             }
         );
-        RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks1").unwrap_err();
+        RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks1", None, None).unwrap_err();
+        let source_identity = RestoreKeyspaceIdentity::new(7, 1).unwrap();
+        let target_identity = RestoreKeyspaceIdentity::new(8, 1).unwrap();
+        let params = RestoreParams::new(
+            &RestoreSource::OnlineSnapshot,
+            "ks1",
+            "ks2",
+            Some(source_identity),
+            Some(target_identity),
+        )
+        .unwrap();
+        assert_eq!(params.source_identity, Some(source_identity));
+        assert_eq!(params.target_identity, Some(target_identity));
+        assert_eq!(
+            serde_json::from_str::<RestoreParams>(&serde_json::to_string(&params).unwrap())
+                .unwrap(),
+            params
+        );
     }
 
     #[tokio::test]

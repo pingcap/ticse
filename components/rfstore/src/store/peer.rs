@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::{EncryptionKey, EncryptionState, encryption_state_from_meta_bytes};
@@ -719,8 +719,9 @@ impl Peer {
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_state = ps.get_encryption_state();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         let wait_snapshot_ack_timeout = cfg.raft_base_tick_interval.0 * WAIT_SNAPSHOT_ACK_TICKS;
         let mut peer = Peer {
             peer,
@@ -981,8 +982,9 @@ impl Peer {
             self.mut_store().preprocessed_region = None;
         }
         self.mut_store().set_region(region.clone());
-        self.keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()).unwrap_or_default();
+        self.keyspace_id = ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         {
             let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
             pessimistic_locks.term = self.term();
@@ -1945,8 +1947,8 @@ impl Peer {
     }
 
     pub fn notify_role_changed(&self, pd_scheduler: &Scheduler<PdTask>, role: StateRole) {
-        let keyspace_id =
-            api_version::ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key());
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
+            .map(|identity| identity.keyspace_id().get());
         if let Err(e) = pd_scheduler.schedule_force(PdTask::RoleChanged {
             region_id: self.region_id,
             keyspace_id,
@@ -3036,8 +3038,9 @@ impl PreprocessRef<'_> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
+            let keyspace_id = ActiveLayout::parse_keyspace_identity(snap.get_outer_start())
+                .map(|identity| identity.keyspace_id().get())
+                .unwrap_or_default();
             let encryption_state = encryption_state_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
@@ -3182,7 +3185,8 @@ impl PreprocessRef<'_> {
                 );
                 write_engine_meta(ctx.raft_wb, new_peer_id, new_meta);
                 let region_version = new_region.get_region_epoch().get_version();
-                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
+                let keyspace_id = ActiveLayout::parse_keyspace_identity(new_region.get_start_key())
+                    .map(|identity| identity.keyspace_id().get())
                     .unwrap_or_default();
                 write_initial_raft_state(
                     ctx.raft_wb,

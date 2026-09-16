@@ -3,7 +3,7 @@
 
 use std::{cmp, collections::HashMap, iter::Iterator};
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use cloud_encryption::encryption_state_from_meta_bytes;
 use file_system::IoType;
@@ -361,7 +361,7 @@ impl Engine {
         let mut size = mem_tbl.size();
         let skip_list_entries = mem_tbl.skip_list_entries();
         if data.prepend_keyspace_id().is_some() {
-            size += (skip_list_entries * KEYSPACE_PREFIX_LEN) as u64;
+            size += (skip_list_entries * ActiveLayout::PREFIX_LEN) as u64;
         }
         let unpersisted_props_size = mem_tbl.unpersisted_props_size();
 

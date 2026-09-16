@@ -500,7 +500,10 @@ impl super::Engine {
         let mut vector_index_ready = 0;
         let mut fts_index_ready = 0;
         let mut total = 0;
-        let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let prefix = api_version::ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let mut table_lower_key = prefix.clone();
         Self::append_table_record_prefix(&mut table_lower_key, table_id);
         let table_upper_key = keys::next_key(&table_lower_key);

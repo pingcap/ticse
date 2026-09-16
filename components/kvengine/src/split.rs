@@ -11,10 +11,7 @@ use std::{
     },
 };
 
-use api_version::{
-    ApiV2, KeyMode, KvFormat,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
-};
+use api_version::{ActiveLayout, ApiV2, KeyMode, KvFormat};
 use bytes::{Buf, Bytes};
 use collections::HashSet;
 use kvenginepb as pb;
@@ -91,18 +88,22 @@ impl Engine {
                 split.get_keys(),
                 i,
             );
-            let (range, inner_key_off) = if is_whole_keyspace_range(start_key, end_key) {
-                (ShardRange::new(start_key, end_key), KEYSPACE_PREFIX_LEN)
-            } else {
-                debug!(
-                    "engine split";
-                    "shard_id" => old_shard.id,
-                    "start_key" => format!("{:?}", start_key),
-                    "end_key" => format!("{:?}", end_key),
-                    "inner_key_off" => old_data.inner_key_off
-                );
-                (ShardRange::new(start_key, end_key), old_data.inner_key_off)
-            };
+            let (range, inner_key_off) =
+                if ActiveLayout::is_whole_keyspace_range(start_key, end_key) {
+                    (
+                        ShardRange::new(start_key, end_key),
+                        ActiveLayout::PREFIX_LEN,
+                    )
+                } else {
+                    debug!(
+                        "engine split";
+                        "shard_id" => old_shard.id,
+                        "start_key" => format!("{:?}", start_key),
+                        "end_key" => format!("{:?}", end_key),
+                        "inner_key_off" => old_data.inner_key_off
+                    );
+                    (ShardRange::new(start_key, end_key), old_data.inner_key_off)
+                };
             // Note: properties of new shards are processed in `build_split_pb`.
             let mut new_shard = Shard::new(
                 self.get_engine_id(),
@@ -147,7 +148,7 @@ impl Engine {
             .map(|l0| l0.id())
             .collect();
         for new_shard in &new_shards {
-            if is_whole_keyspace_range(
+            if ActiveLayout::is_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
             ) {
@@ -336,7 +337,7 @@ impl Engine {
         let target_sc_spec =
             StorageClassSpec::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
-        let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
+        let belongs_to_same_keyspace = ActiveLayout::is_belongs_to_same_keyspace(
             &source_shard.outer_start,
             &target_shard.outer_start,
         );
@@ -386,7 +387,7 @@ impl Engine {
         let shard_is_empty = |shard: &Shard| -> bool {
             shard.is_empty()
                 || shard.get_del_prefixes().cover_full_keyspace(
-                    ApiV2::get_keyspace_prefix(&shard.outer_start).unwrap_or_default(),
+                    ActiveLayout::get_keyspace_prefix(&shard.outer_start).unwrap_or_default(),
                 )
         };
         let source_require_empty = clear_source && !shard_is_empty(source_shard.as_ref());
@@ -464,8 +465,10 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let source_snap = source.get_snapshot();
 
-        let belongs_to_same_keyspace =
-            ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
+        let belongs_to_same_keyspace = ActiveLayout::is_belongs_to_same_keyspace(
+            &source_snap.outer_start,
+            &old_shard.outer_start,
+        );
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
@@ -1001,7 +1004,7 @@ pub fn need_clear_region_data_on_merge(
     target_outer_start: &[u8],
 ) -> (bool /* clear_source */, bool /* clear_target */) {
     let is_same_keyspace_merge =
-        ApiV2::is_belongs_to_same_keyspace(source_outer_start, target_outer_start);
+        ActiveLayout::is_belongs_to_same_keyspace(source_outer_start, target_outer_start);
     let clear_region = |key: &[u8]| -> bool {
         let key_mode = ApiV2::parse_key_mode(key);
         let in_keyspace = key_mode == KeyMode::Txn || key_mode == KeyMode::Raw;

@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
@@ -342,7 +342,9 @@ fn test_txn_client() {
     .pd(pd_wrapper)
     .build();
     let mut client = cluster.new_client();
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    let keyspace_id = ActiveLayout::parse_keyspace_identity(&i_to_key(0))
+        .map(|identity| identity.keyspace_id().get())
+        .unwrap();
     client.split_keyspace(keyspace_id);
     cluster.wait_pd_region_count(3);
 
@@ -467,7 +469,9 @@ fn test_on_real_pd() {
         .build();
 
     let mut client = cluster.new_client();
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    let keyspace_id = ActiveLayout::parse_keyspace_identity(&i_to_key(0))
+        .map(|identity| identity.keyspace_id().get())
+        .unwrap();
     client.split_keyspace(keyspace_id);
 
     runtime.block_on(async {
@@ -738,7 +742,9 @@ fn test_tikv_worker() {
     .build();
     cluster.start_tikv_workers(alloc_node_id_vec(2), TikvWorkerOptions::default());
     let mut client = cluster.new_client();
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    let keyspace_id = ActiveLayout::parse_keyspace_identity(&i_to_key(0))
+        .map(|identity| identity.keyspace_id().get())
+        .unwrap();
     client.split_keyspace(keyspace_id);
     cluster.wait_pd_region_count(3);
 

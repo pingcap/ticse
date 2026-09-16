@@ -13,7 +13,7 @@ use std::{
     vec::Drain,
 };
 
-use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{
     EncryptionKeyError, EncryptionState, ToEncryptionState, encryption_state_from_meta_bytes,
@@ -469,11 +469,38 @@ fn is_storage_class_change_set(cs: &kvenginepb::ChangeSet) -> bool {
 
 #[inline]
 fn should_skip_duplicated_keyspace_prefix_for_rollback(tag: PeerTag, key: &[u8]) -> bool {
-    if !ApiV2::has_duplicated_keyspace_prefix(key) {
+    let Some(prefix) = ActiveLayout::get_keyspace_prefix(key) else {
+        return false;
+    };
+    if !key[ActiveLayout::PREFIX_LEN..].starts_with(prefix) {
         return false;
     }
     warn!(
         "{} rollback: skip duplicated keyspace prefix",
+        tag;
+        "key" => %Value::key(key),
+    );
+    true
+}
+
+#[inline]
+fn should_skip_missing_nested_txn_lock_for_replay(
+    tag: PeerTag,
+    key: &[u8],
+    old_commit_ts: u64,
+) -> bool {
+    if old_commit_ts != 0 {
+        return false;
+    }
+    let Some(prefix) = ActiveLayout::get_keyspace_prefix(key) else {
+        return false;
+    };
+    let inner = &key[prefix.len()..];
+    if ActiveLayout::get_keyspace_prefix(inner).is_none_or(|inner_prefix| inner_prefix == prefix) {
+        return false;
+    }
+    warn!(
+        "{} commit replay: skip missing nested txn lock",
         tag;
         "key" => %Value::key(key),
     );
@@ -843,6 +870,9 @@ impl Applier {
             UserMeta::from_slice(item.user_meta()).commit_ts
         };
         if old_commit_ts != commit_ts {
+            if should_skip_missing_nested_txn_lock_for_replay(self.tag(), key, old_commit_ts) {
+                return Ok(vec![]);
+            }
             panic!(
                 "{} failed to get lock for key {:?}, snap_write_sequence: {}, snap_files: {:?}, log_index:{}",
                 snap.get_tag(),
@@ -1254,7 +1284,10 @@ impl Applier {
                                 self.encryption_state = encryption_state_from_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
-                                    ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
+                                    ActiveLayout::parse_keyspace_identity(
+                                        self.region.get_start_key(),
+                                    )
+                                    .map(|identity| identity.keyspace_id().get()),
                                 );
                                 info!(
                                     "{} exec custom log: encryption_key updated after sync",
@@ -1799,7 +1832,8 @@ impl Applier {
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
-                ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
+                ActiveLayout::parse_keyspace_identity(self.region.get_start_key())
+                    .map(|identity| identity.keyspace_id().get()),
             )
         } else {
             EncryptionState::Disabled
@@ -2264,7 +2298,8 @@ impl Applier {
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                ActiveLayout::parse_keyspace_identity(snap.get_outer_start())
+                    .map(|identity| identity.keyspace_id().get()),
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
@@ -3251,8 +3286,10 @@ pub(crate) fn build_split_pb(
         } else if let Some(encryption_key) = parent_encryption_key.as_ref() {
             props.mut_keys().push(ENCRYPTION_KEY.to_string());
             props.mut_values().push(encryption_key.to_vec());
-        } else if is_whole_keyspace_range(&raw_start, &raw_end) {
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
+        } else if ActiveLayout::is_whole_keyspace_range(&raw_start, &raw_end) {
+            let keyspace_id = ActiveLayout::parse_keyspace_identity(&raw_start)
+                .map(|identity| identity.keyspace_id().get())
+                .unwrap_or_default();
             if let Some(encryption_meta) = keyspace_encryption_metas.remove(&keyspace_id) {
                 props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
                 props
@@ -3846,7 +3883,10 @@ fn to_request(
     requests: &mut Vec<Request>,
     keyspace_id: u32,
 ) {
-    let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key = ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     key.extend_from_slice(entry.key(buf));
     let key = match cf {
         WRITE_CF => Key::from_raw(&key)
@@ -3896,7 +3936,10 @@ fn to_request(
             let user_meta = UserMeta::from_slice(user_meta);
             let has_default = entry.val_len >= u8::MAX as u32;
             if has_default {
-                let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                let mut key = ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                );
                 key.extend_from_slice(entry.key(buf));
                 let mut default_req = Request::default();
                 let mut default_put_req = PutRequest::default();
@@ -4725,7 +4768,9 @@ mod tests {
         let (engines, _tmp_dir) = new_test_engines();
         let engine = engines.kv.clone();
         let start_ts = 10;
-        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+        let keyspace_prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(0xaa).unwrap(),
+        );
         let mut key = keyspace_prefix.clone();
         key.extend_from_slice(b"table-key");
         let mut double_prefixed_key = keyspace_prefix.clone();
@@ -4778,13 +4823,46 @@ mod tests {
     }
 
     #[test]
+    fn test_commit_replay_skips_missing_nested_txn_lock() {
+        ::test_util::init_log_for_test();
+
+        let prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(0xaa).unwrap(),
+        );
+        let mut nested_txn_key = prefix.clone();
+        nested_txn_key.extend_from_slice(b"x\0\0\0");
+        nested_txn_key.extend_from_slice(&prefix);
+        nested_txn_key.extend_from_slice(b"d_\0\0\0\0\0\0\0\x01_sys_next_table_id");
+        assert!(should_skip_missing_nested_txn_lock_for_replay(
+            PeerTag::default(),
+            &nested_txn_key,
+            0,
+        ));
+
+        let mut normal_table_key = prefix;
+        normal_table_key.extend_from_slice(b"t\0\0\0\0\0\0\0\x01");
+        assert!(!should_skip_missing_nested_txn_lock_for_replay(
+            PeerTag::default(),
+            &normal_table_key,
+            0,
+        ));
+        assert!(!should_skip_missing_nested_txn_lock_for_replay(
+            PeerTag::default(),
+            &nested_txn_key,
+            42,
+        ));
+    }
+
+    #[test]
     fn test_resolve_lock_skips_duplicated_keyspace_prefix_for_rollback() {
         ::test_util::init_log_for_test();
 
         let (engines, _tmp_dir) = new_test_engines();
         let engine = engines.kv.clone();
         let start_ts = 10;
-        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(0xaa);
+        let keyspace_prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(0xaa).unwrap(),
+        );
         let mut key = keyspace_prefix.clone();
         key.extend_from_slice(b"table-key");
         let mut double_prefixed_key = keyspace_prefix.clone();

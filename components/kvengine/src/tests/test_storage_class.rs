@@ -2,7 +2,7 @@
 
 use std::{rc::Rc, time::Duration};
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::ActiveLayout;
 use schema::schema::{StorageClass, StorageClassSpec, StorageClassTransitRule};
 use test_util::init_log_for_test;
 
@@ -219,7 +219,7 @@ fn test_stats_and_gc() {
             &shard.properties.to_pb(1),
             shard.ver + 1,
             new_range,
-            KEYSPACE_PREFIX_LEN,
+            ActiveLayout::PREFIX_LEN,
             engine.opts.clone(),
             &engine.master_key,
             engine.get_encryption_key_manager(),

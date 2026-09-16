@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use async_trait::async_trait;
 use log_wrappers::Value as LogValue;
 use tikv_util::{
@@ -268,7 +268,10 @@ async fn sync_all_schemas(
     schema_version: i64,
     start_ts: TimeStamp,
 ) -> Result<SchemaSyncResult, String> {
-    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let keyspace_prefix = ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     let db_infos =
         load_schema_with_required_changes(kv_scanner, &keyspace_prefix, start_ts).await?;
 
@@ -345,7 +348,10 @@ async fn schema_diff_key_exists(
 }
 
 fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
-    let mut key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key = api_version::ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     let encoded_key = encode_bytes(TIDB_SCHEMA_VERSION_KEY);
     key.reserve(encoded_key.len() + 1 + 8);
     key.push(TIDB_META_KEY_PREFIX);
@@ -356,7 +362,10 @@ fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
 
 fn schema_diff_key(keyspace_id: u32, ver: i64) -> Vec<u8> {
     let ver_str = ver.to_string();
-    let mut key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key = api_version::ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     let mut raw_key = TIDB_SCHEMA_DIFF_PREFIX.to_vec();
     raw_key.push(b':');
     raw_key.extend_from_slice(ver_str.as_bytes());
@@ -369,7 +378,10 @@ fn schema_diff_key(keyspace_id: u32, ver: i64) -> Vec<u8> {
 }
 
 fn schema_data_key(keyspace_id: u32, db_id: i64, table_id: i64) -> Vec<u8> {
-    let mut key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key = api_version::ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     let enc_db_key = encode_bytes(format!("DB:{}", db_id).as_bytes());
     let enc_table_key = encode_bytes(format!("Table:{}", table_id).as_bytes());
     key.reserve(enc_db_key.len() + enc_table_key.len() + 1 + 8);
@@ -478,7 +490,10 @@ mod tests {
     }
 
     fn dbs_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
-        let mut key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let mut key = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let enc_dbs = encode_bytes(TIDB_DBS);
         let enc_db_key = encode_bytes(format!("DB:{}", db_id).as_bytes());
         key.reserve(enc_dbs.len() + enc_db_key.len() + 1 + 8);
@@ -800,7 +815,10 @@ pub mod test_utils {
     }
 
     fn dbs_db_key(keyspace_id: u32, db_id: i64) -> Vec<u8> {
-        let mut key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let mut key = api_version::ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let enc_dbs = encode_bytes(TIDB_DBS);
         let enc_db_key = encode_bytes(format!("DB:{}", db_id).as_bytes());
         key.reserve(enc_dbs.len() + enc_db_key.len() + 1 + 8);

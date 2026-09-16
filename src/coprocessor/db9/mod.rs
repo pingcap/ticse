@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use api_version::{ApiV1, ApiV2};
+use api_version::{ActiveLayout, ApiV1};
 use async_trait::async_trait;
 use bincode::Options;
 use chrono::{Datelike, TimeZone, Timelike, Utc};
@@ -1678,6 +1678,7 @@ where
     scanner_snap: Option<S>,
     row_fetch_snap: Option<S>,
     req_ctx: ReqContext,
+    api_v3_txn_prefix: Option<Vec<u8>>,
     read_reschedule_options: ReadRescheduleOptions,
     row_fetch_store: Option<CloudStore<S>>,
     scanner: Option<RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>>,
@@ -1706,6 +1707,7 @@ where
             scanner_snap: Some(snap.clone()),
             row_fetch_snap: Some(snap),
             req_ctx: req_ctx.clone(),
+            api_v3_txn_prefix: api_v3_txn_prefix_from_context(&req_ctx.context),
             read_reschedule_options,
             row_fetch_store: None,
             scanner: None,
@@ -2621,7 +2623,7 @@ fn encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
 }
 
 fn encode_snapshot_scoped_txn_raw_key(snapshot_start_key: &[u8], raw_key: &[u8]) -> Vec<u8> {
-    if let Some(prefix) = ApiV2::get_keyspace_prefix(snapshot_start_key) {
+    if let Some(prefix) = ActiveLayout::get_keyspace_prefix(snapshot_start_key) {
         let mut scoped_key = Vec::with_capacity(prefix.len() + raw_key.len());
         scoped_key.extend_from_slice(prefix);
         scoped_key.extend_from_slice(raw_key);
@@ -2629,6 +2631,15 @@ fn encode_snapshot_scoped_txn_raw_key(snapshot_start_key: &[u8], raw_key: &[u8])
     } else {
         raw_key.to_vec()
     }
+}
+
+fn api_v3_txn_prefix_from_context(ctx: &kvrpcpb::Context) -> Option<Vec<u8>> {
+    if ctx.get_api_version() != kvrpcpb::ApiVersion::V3 {
+        return None;
+    }
+    ActiveLayout::identity_from_context(ctx)
+        .ok()
+        .map(ActiveLayout::txn_keyspace_prefix)
 }
 
 fn encode_index_key_prefix(db_id: u64, table_id: u64, index_id: u64) -> Vec<u8> {
@@ -2660,6 +2671,501 @@ fn expected_scan_prefix(request: &Db9DagRequest) -> Result<Vec<u8>> {
         }
         _ => Err(Error::Other(TABLE_SCAN_REQUIRED.to_owned())),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_scoped_txn_raw_key_adds_keyspace_prefix_from_snapshot_bounds() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let snapshot_start_key = ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(42)
+            .expect("keyspace id must fit in 24 bits"),
+    );
+
+    let scoped = encode_snapshot_scoped_txn_raw_key(&snapshot_start_key, &raw_key);
+
+    let mut expected = snapshot_start_key;
+    expected.extend_from_slice(&raw_key);
+    assert_eq!(scoped, expected);
+}
+
+#[cfg(test)]
+#[test]
+fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+
+    let scoped = encode_snapshot_scoped_txn_raw_key(b"", &raw_key);
+
+    assert_eq!(scoped, raw_key);
+}
+
+#[cfg(test)]
+#[test]
+fn visible_scanned_key_strips_explicit_api_v3_prefix() {
+    let prefix = [b'x', 0, 0, 0, 81, 0, 0, 12];
+    let mut scanned_key = prefix.to_vec();
+    scanned_key.extend_from_slice(b"d_user_key");
+
+    assert_eq!(
+        visible_scanned_key_with_prefix(&scanned_key, Some(&prefix)),
+        b"d_user_key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn visible_scanned_key_strips_repeated_explicit_api_v3_prefix() {
+    let prefix = [b'x', 0x10, 0, 7];
+    let mut scanned_key = prefix.to_vec();
+    scanned_key.extend_from_slice(&prefix);
+    scanned_key.extend_from_slice(b"d_user_key");
+
+    assert_eq!(
+        visible_scanned_key_with_prefix(&scanned_key, Some(&prefix)),
+        b"d_user_key"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn visible_scanned_key_keeps_other_api_v3_keyspace_physical() {
+    let expected_prefix = [b'x', 0, 0, 0, 81, 0, 0, 12];
+    let other_prefix = [b'x', 0, 0, 0, 81, 0, 0, 13];
+    let mut scanned_key = other_prefix.to_vec();
+    scanned_key.extend_from_slice(b"d_user_key");
+
+    assert_eq!(
+        visible_scanned_key_with_prefix(&scanned_key, Some(&expected_prefix)),
+        scanned_key.as_slice()
+    );
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct FixtureRegionStorageAccessor {
+    raw_key: Vec<u8>,
+    region: kvproto::metapb::Region,
+    original_region_id: Option<u64>,
+    data: std::collections::BTreeMap<Key, Vec<u8>>,
+}
+
+#[cfg(test)]
+#[async_trait]
+impl RegionStorageAccessor for FixtureRegionStorageAccessor {
+    type Storage = crate::storage::txn::FixtureStore;
+
+    async fn find_region_by_key(&self, key: &[u8]) -> FindRegionResult {
+        assert_eq!(key, Key::from_raw(&self.raw_key).as_encoded());
+        FindRegionResult::with_found(self.region.clone(), StateRole::Leader)
+    }
+
+    async fn get_local_region_storage(
+        &self,
+        region: &kvproto::metapb::Region,
+        key_ranges: &[KeyRange],
+    ) -> tidb_query_common::storage::Result<Self::Storage> {
+        assert_eq!(region.get_id(), self.region.get_id());
+        assert_eq!(key_ranges.len(), 1);
+        assert_eq!(key_ranges[0].get_start(), self.raw_key.as_slice());
+        let mut end = self.raw_key.clone();
+        convert_to_prefix_next(&mut end);
+        assert_eq!(key_ranges[0].get_end(), end.as_slice());
+        Ok(crate::storage::txn::FixtureStore::new(
+            self.data
+                .iter()
+                .map(|(key, value)| (key.clone(), Ok(value.clone())))
+                .collect(),
+        ))
+    }
+
+    fn get_original_region_id(&self) -> Option<u64> {
+        self.original_region_id
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn codec_version_zero_is_rejected() {
+    let err = validate_codec_version(0).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported DB9 codec_version 0, expected 2")
+    );
+    validate_codec_version(DB9_CODEC_VERSION).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_uses_region_storage_accessor() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), b"row".to_vec());
+    let accessor = FixtureRegionStorageAccessor {
+        raw_key: raw_key.clone(),
+        region: kvproto::metapb::Region {
+            id: 7,
+            ..Default::default()
+        },
+        original_region_id: Some(7),
+        data,
+    };
+
+    let (snapshot_row_key, row_bytes) =
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key, &raw_key))
+            .unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct PanicRegionStorageAccessor;
+
+#[cfg(test)]
+#[async_trait]
+impl RegionStorageAccessor for PanicRegionStorageAccessor {
+    type Storage = crate::storage::txn::FixtureStore;
+
+    async fn find_region_by_key(&self, _key: &[u8]) -> FindRegionResult {
+        panic!("unexpected region lookup for local row fetch hit");
+    }
+
+    async fn get_local_region_storage(
+        &self,
+        _region: &kvproto::metapb::Region,
+        _key_ranges: &[KeyRange],
+    ) -> tidb_query_common::storage::Result<Self::Storage> {
+        panic!("unexpected region storage fetch for local row fetch hit");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_prefers_local_store_before_region_storage() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), Ok(b"row".to_vec()));
+    let mut store = crate::storage::txn::FixtureStore::new(data);
+
+    let (snapshot_row_key, row_bytes) =
+        futures::executor::block_on(fetch_row_from_store_or_region_storage(
+            &mut store,
+            Some(&PanicRegionStorageAccessor),
+            &raw_key,
+        ))
+        .unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_allows_cross_region_storage_accessor() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), b"row".to_vec());
+    let accessor = FixtureRegionStorageAccessor {
+        raw_key: raw_key.clone(),
+        region: kvproto::metapb::Region {
+            id: 8,
+            ..Default::default()
+        },
+        original_region_id: Some(7),
+        data,
+    };
+
+    let (snapshot_row_key, row_bytes) =
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key, &raw_key))
+            .unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
+fn response_size_tracker_matches_protobuf_compute_size() {
+    let mut response = Db9SelectResponse::default();
+    response.mut_stats().set_scanned_keys(3);
+    response.mut_stats().set_scanned_rows(2);
+    response.mut_stats().set_decoded_rows(2);
+    response.mut_stats().set_returned_rows(2);
+    response.mut_warnings().push("warn-1".to_owned());
+    response.mut_warnings().push("warn-2".to_owned());
+
+    let mut tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
+
+    let mut first_value = Db9Value::default();
+    first_value.set_text_value("alpha".to_owned());
+    let mut first_row = Db9Row::default();
+    first_row.mut_values().push(first_value);
+    tracker.add_row(&first_row);
+    response.mut_rows().push(first_row);
+
+    let mut second_value = Db9Value::default();
+    second_value.set_int64_value(42);
+    let mut second_row = Db9Row::default();
+    second_row.mut_values().push(second_value);
+    tracker.add_row(&second_row);
+    response.mut_rows().push(second_row);
+
+    let total_size = tracker.total_size(&response);
+    assert_eq!(total_size, response.compute_size() as u64);
+    assert!(response.compute_size() as u64 > total_size - 1);
+}
+
+#[cfg(test)]
+#[test]
+fn response_size_tracker_incrementally_accounts_for_warnings() {
+    let response = Db9SelectResponse::default();
+    let mut tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
+    tracker.add_warning("warn-1");
+    tracker.add_warning("warn-2");
+
+    let expected = db9_length_delimited_field_size("warn-1".len() as u32)
+        .saturating_add(db9_length_delimited_field_size("warn-2".len() as u32));
+    assert_eq!(tracker.warnings_size, expected);
+}
+
+#[cfg(test)]
+fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
+    let mut data_type = Db9Type::default();
+    data_type.set_kind(kind);
+    data_type
+}
+
+#[cfg(test)]
+fn test_db9_table(columns: &[Db9TypeKind]) -> Db9TableInfo {
+    let mut table = Db9TableInfo::default();
+    for (idx, kind) in columns.iter().enumerate() {
+        let mut column = kvproto::db9_coprocessor::Db9ColumnInfo::default();
+        column.set_name(format!("c{idx}"));
+        column.set_data_type(test_db9_type(*kind));
+        table.mut_columns().push(column);
+    }
+    table
+}
+
+#[cfg(test)]
+fn test_db9_named_table(columns: &[(&str, Db9TypeKind)]) -> Db9TableInfo {
+    let mut table = Db9TableInfo::default();
+    for (name, kind) in columns.iter() {
+        let mut column = kvproto::db9_coprocessor::Db9ColumnInfo::default();
+        column.set_name((*name).to_owned());
+        column.set_data_type(test_db9_type(*kind));
+        table.mut_columns().push(column);
+    }
+    table
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_row_allows_short_physical_rows() {
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7)],
+    };
+    let encoded = encode_response_row(
+        &test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]),
+        row,
+    )
+    .unwrap();
+
+    assert_eq!(encoded.get_values().len(), 1);
+    assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_row_ignores_stale_trailing_values_from_old_wide_rows() {
+    let row = StoredRow {
+        values: vec![
+            StoredValue::Int64(7),
+            StoredValue::Text("alpha".to_owned()),
+            StoredValue::Boolean(true),
+        ],
+    };
+    let encoded = encode_response_row(
+        &test_db9_table(&[Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindText]),
+        row,
+    )
+    .unwrap();
+
+    assert_eq!(encoded.get_values().len(), 2);
+    assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
+    assert_eq!(encoded.get_values()[1].get_text_value(), "alpha");
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_value_supports_timestamp_and_timestamptz() {
+    let timestamp = encode_response_value(
+        StoredValue::Timestamp(1_700_000_000_000),
+        &test_db9_type(Db9TypeKind::Db9TypeKindTimestamp),
+    )
+    .unwrap();
+    assert!(timestamp.has_timestamp_value());
+    assert_eq!(timestamp.get_timestamp_value(), 1_700_000_000_000);
+
+    let timestamptz = encode_response_value(
+        StoredValue::Timestamp(1_700_000_000_001),
+        &test_db9_type(Db9TypeKind::Db9TypeKindTimestamptz),
+    )
+    .unwrap();
+    assert!(timestamptz.has_timestamptz_value());
+    assert_eq!(timestamptz.get_timestamptz_value(), 1_700_000_000_001);
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_supports_timestamp_and_timestamptz() {
+    let timestamp_type = test_db9_type(Db9TypeKind::Db9TypeKindTimestamp);
+    let mut timestamp = Db9Value::default();
+    timestamp.set_timestamp_value(1_700_000_000_000);
+    assert_eq!(
+        decode_wire_value(&timestamp, &timestamp_type).unwrap(),
+        StoredValue::Timestamp(1_700_000_000_000)
+    );
+
+    let timestamptz_type = test_db9_type(Db9TypeKind::Db9TypeKindTimestamptz);
+    let mut timestamptz = Db9Value::default();
+    timestamptz.set_timestamptz_value(1_700_000_000_001);
+    assert_eq!(
+        decode_wire_value(&timestamptz, &timestamptz_type).unwrap(),
+        StoredValue::Timestamp(1_700_000_000_001)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn timestamp_values_support_equality_and_ordering() {
+    assert_eq!(
+        values_equal(
+            &StoredValue::Timestamp(1_700_000_000_000),
+            &StoredValue::Timestamp(1_700_000_000_000),
+        )
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        compare_values(
+            &StoredValue::Timestamp(1_700_000_000_000),
+            &StoredValue::Timestamp(1_700_000_000_001),
+        )
+        .unwrap(),
+        Some(Ordering::Less)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn schema_evolved_column_refs_evaluate_to_null() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("name", Db9TypeKind::Db9TypeKindText),
+    ]);
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7)],
+    };
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column_ref.set_column_index(1);
+    column_ref.set_column_name("name".to_owned());
+    expr.set_column_ref(column_ref);
+
+    assert_eq!(eval_expr(&expr, &table, &row).unwrap(), StoredValue::Null);
+}
+
+#[cfg(test)]
+#[test]
+fn schema_evolved_missing_columns_work_in_filters() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("name", Db9TypeKind::Db9TypeKindText),
+    ]);
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7)],
+    };
+    let mut column_expr = Db9Expr::default();
+    column_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column_ref.set_column_index(1);
+    column_ref.set_column_name("name".to_owned());
+    column_expr.set_column_ref(column_ref);
+
+    let mut filter = Db9Expr::default();
+    filter.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
+    let mut is_null = kvproto::db9_coprocessor::Db9IsNullExpr::default();
+    is_null.set_expr(column_expr);
+    filter.set_is_null(is_null);
+
+    assert!(row_matches_selection(&filter, &table, &row).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
+    let table = test_db9_named_table(&[
+        ("id", Db9TypeKind::Db9TypeKindInt64),
+        ("name", Db9TypeKind::Db9TypeKindText),
+    ]);
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(7), StoredValue::Text("alice".to_owned())],
+    };
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut column_ref = kvproto::db9_coprocessor::Db9ColumnRefExpr::default();
+    column_ref.set_column_index(0);
+    column_ref.set_column_name("name".to_owned());
+    expr.set_column_ref(column_ref);
+
+    assert_eq!(
+        eval_expr(&expr, &table, &row).unwrap(),
+        StoredValue::Text("alice".to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn abs_saturates_min_signed_values() {
+    let row = StoredRow { values: vec![] };
+    let mut call = Db9FuncCallExpr::default();
+    call.set_function_name("abs".to_owned());
+    let mut arg = Db9Expr::default();
+    arg.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut value = Db9Value::default();
+    value.set_int64_value(i64::MIN);
+    constant.set_value(value);
+    arg.set_constant(constant);
+    call.mut_args().push(arg);
+
+    assert_eq!(
+        eval_function_call(&call, &test_db9_table(&[]), &row).unwrap(),
+        StoredValue::Int64(i64::MAX)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn int_float_comparisons_remain_exact_above_f64_precision_limit() {
+    let large = 9_007_199_254_740_993_i64;
+    let rounded = 9_007_199_254_740_992_f64;
+
+    assert_eq!(
+        values_equal(&StoredValue::Int64(large), &StoredValue::Float64(rounded)).unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Int64(large), &StoredValue::Float64(rounded)).unwrap(),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
+        compare_values(&StoredValue::Float64(rounded), &StoredValue::Int64(large)).unwrap(),
+        Some(Ordering::Less)
+    );
 }
 
 fn find_index_info(request: &Db9DagRequest) -> Result<&Db9IndexInfo> {
@@ -3219,7 +3725,24 @@ fn scan_key_matches_prefix(expected_prefix: &[u8], scanned_key: &[u8]) -> bool {
 }
 
 fn visible_scanned_key(scanned_key: &[u8]) -> &[u8] {
-    if let Some(prefix) = ApiV2::get_keyspace_prefix(scanned_key) {
+    visible_scanned_key_with_prefix(scanned_key, None)
+}
+
+fn visible_scanned_key_with_prefix<'a>(
+    scanned_key: &'a [u8],
+    expected_prefix: Option<&[u8]>,
+) -> &'a [u8] {
+    if let Some(prefix) = expected_prefix {
+        let mut visible_key = scanned_key;
+        for _ in 0..4 {
+            if !visible_key.starts_with(prefix) {
+                break;
+            }
+            visible_key = &visible_key[prefix.len()..];
+        }
+        return visible_key;
+    }
+    if let Some(prefix) = ActiveLayout::get_keyspace_prefix(scanned_key) {
         &scanned_key[prefix.len()..]
     } else {
         scanned_key
@@ -5374,8 +5897,10 @@ where
             };
             let kv_bytes = kv.key().len().saturating_add(kv.value().len());
             self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(kv_bytes);
+            let visible_key =
+                visible_scanned_key_with_prefix(kv.key(), self.api_v3_txn_prefix.as_deref());
 
-            if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
+            if !scan_key_matches_prefix(&self.scan_prefix, visible_key) {
                 continue;
             }
 
@@ -5386,7 +5911,10 @@ where
             self.exec_stats.scanned_keys = self.exec_stats.scanned_keys.saturating_add(1);
 
             let row = if uses_index_row_fetch {
-                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
+                let row_fetch = self
+                    .fetch_row_for_index_entry(visible_key, kv.value())
+                    .await;
+                let row_bytes = row_fetch?;
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
                 self.exec_stats.scanned_rows = self.exec_stats.scanned_rows.saturating_add(1);

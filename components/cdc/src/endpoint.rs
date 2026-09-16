@@ -1543,9 +1543,12 @@ pub mod tests {
     };
 
     pub fn api_v2_key(raw_key: &[u8]) -> Vec<u8> {
-        use api_version::ApiV2;
+        use api_version::ActiveLayout;
         let mut key = Vec::with_capacity(raw_key.len() + 4);
-        let keyspace = ApiV2::get_keyspace_prefix_by_id(1);
+        let keyspace = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(1)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         key.extend(&keyspace);
         key.extend(raw_key);
         key

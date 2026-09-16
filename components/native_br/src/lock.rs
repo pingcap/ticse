@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use api_version::ActiveLayout;
 use cloud_server::modifies_to_requests;
 use dashmap::DashMap;
 use file_system::IoType;
@@ -160,12 +161,13 @@ impl LockResolver {
         let end = Key::from_raw(&shard.outer_end);
         let (kv_pairs, _) =
             reader.scan_locks_from_storage(Some(&start), Some(&end), |_| true, 10)?;
-        assert!(
-            kv_pairs.is_empty(),
-            "{} has more locks to resolve: {:?}",
-            self.tag,
-            kv_pairs
-        );
+        if !kv_pairs.is_empty() {
+            return Err(box_err!(
+                "{} has more locks to resolve: {:?}",
+                self.tag,
+                kv_pairs
+            ));
+        }
 
         Ok((normal_locks_cnt, txn_file_locks_cnt))
     }
@@ -260,6 +262,16 @@ impl LockResolver {
                         continue;
                     }
                 };
+                if Self::has_duplicated_keyspace_prefix(&key) {
+                    // Native BR may restore old physical APIV3 keys into a target
+                    // APIV3 shard, producing a lock key whose raw form starts with
+                    // the same keyspace prefix twice. The normal rollback replay path
+                    // intentionally skips such keys as a user-request safety guard.
+                    // Restore still has to remove the exact physical LOCK_CF key it
+                    // scanned, so force this batch onto the direct shared-lock replay
+                    // format.
+                    shared_lock_lifecycle = true;
+                }
                 let commit_ts = if lock.ts.into_inner() < self.truncate_ts {
                     self.txn_status.check_txn_status(&self.tag, &lock).await?
                 } else {
@@ -364,6 +376,16 @@ impl LockResolver {
             TimeStamp::zero(), // unused
         );
         Ok(())
+    }
+
+    fn has_duplicated_keyspace_prefix(key: &Key) -> bool {
+        let Ok(raw_key) = key.to_raw() else {
+            return false;
+        };
+        let Some(prefix) = ActiveLayout::get_keyspace_prefix(&raw_key) else {
+            return false;
+        };
+        raw_key[prefix.len()..].starts_with(prefix)
     }
 
     async fn apply(
@@ -861,5 +883,28 @@ mod tests {
             );
             assert_eq!(write.write_type, expected, "lock_type {:?}", lock_type);
         }
+    }
+
+    #[test]
+    fn test_has_duplicated_keyspace_prefix() {
+        let prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(0xaa).unwrap(),
+        );
+
+        let mut duplicated = prefix.clone();
+        duplicated.extend_from_slice(&prefix);
+        duplicated.extend_from_slice(b"table-key");
+        assert!(LockResolver::has_duplicated_keyspace_prefix(
+            &Key::from_raw(&duplicated)
+        ));
+
+        let mut single = prefix;
+        single.extend_from_slice(b"table-key");
+        assert!(!LockResolver::has_duplicated_keyspace_prefix(
+            &Key::from_raw(&single)
+        ));
+        assert!(!LockResolver::has_duplicated_keyspace_prefix(
+            &Key::from_raw(b"table-key")
+        ));
     }
 }

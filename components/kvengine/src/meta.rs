@@ -8,10 +8,7 @@ use std::{
     iter::Iterator,
 };
 
-use api_version::{
-    ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
-};
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use fail::fail_point;
 use kvenginepb as pb;
@@ -432,8 +429,8 @@ impl ShardMeta {
         props: &pb::Properties,
         parent: Box<ShardMeta>,
     ) -> Self {
-        let (range, inner_key_off) = if is_whole_keyspace_range(start, end) {
-            (ShardRange::new(start, end), KEYSPACE_PREFIX_LEN)
+        let (range, inner_key_off) = if ActiveLayout::is_whole_keyspace_range(start, end) {
+            (ShardRange::new(start, end), ActiveLayout::PREFIX_LEN)
         } else {
             debug!(
                 "engine new_split";
@@ -1294,7 +1291,8 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
+            if ActiveLayout::is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end)
+            {
                 new_shards.push(meta);
                 continue;
             }
@@ -1315,7 +1313,10 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
-            if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
+            if ActiveLayout::is_whole_keyspace_range(
+                &new_shard.range.outer_start,
+                &new_shard.range.outer_end,
+            ) {
                 continue;
             }
             let has_columnar_tables = !new_shard.columnar_table_ids.is_empty();
@@ -1858,8 +1859,10 @@ impl ShardMeta {
     pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
-        let belongs_to_same_keyspace =
-            ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
+        let belongs_to_same_keyspace = ActiveLayout::is_belongs_to_same_keyspace(
+            &source.range.outer_start,
+            &self.range.outer_start,
+        );
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
@@ -4164,7 +4167,11 @@ mod tests {
     }
 
     fn outer_row_key(keyspace_id: u32, table_id: i64, handle: i64) -> Vec<u8> {
-        let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut key = ActiveLayout::encode_prefix(
+            b'x',
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         key.extend_from_slice(&encode_row_key(table_id, handle));
         key
     }

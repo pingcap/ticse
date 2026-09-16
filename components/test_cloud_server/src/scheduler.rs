@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::ActiveLayout;
 use dashmap::DashMap;
 use futures::executor::block_on;
 use kvproto::metapb::{Peer, PeerRole, Region};
@@ -266,9 +266,10 @@ impl Scheduler {
         regions.sort_by(|a, b| a.start_key.cmp(&b.start_key));
 
         let in_same_keyspace = |left: &Region, right: &Region| -> bool {
-            left.start_key.len() >= KEYSPACE_PREFIX_LEN
-                && right.start_key.len() >= KEYSPACE_PREFIX_LEN
-                && left.start_key[..KEYSPACE_PREFIX_LEN] == right.start_key[..KEYSPACE_PREFIX_LEN]
+            left.start_key.len() >= ActiveLayout::PREFIX_LEN
+                && right.start_key.len() >= ActiveLayout::PREFIX_LEN
+                && left.start_key[..ActiveLayout::PREFIX_LEN]
+                    == right.start_key[..ActiveLayout::PREFIX_LEN]
         };
 
         let mut get_adjacent_regions = || -> Option<(&Region, &Region)> {

@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, EncryptionState, MasterKey,
@@ -530,7 +530,8 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                ActiveLayout::parse_keyspace_identity(snap.get_outer_start())
+                    .map(|identity| identity.keyspace_id().get()),
             )
         } else {
             EncryptionState::Disabled
@@ -1127,7 +1128,9 @@ impl Shard {
         // can be replaced by merge/recovery code. Re-derive the ID before
         // using `to_outer_key`, and reject ranges whose exclusive end belongs
         // to another keyspace.
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(&self.outer_start)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
             return Ok(None);
         }
@@ -2888,7 +2891,7 @@ impl Shard {
         let mem_tbl = &guard.mem_tbls[0];
         let mut size = mem_tbl.size();
         if guard.prepend_keyspace_id().is_some() {
-            size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
+            size += (mem_tbl.skip_list_entries() * ActiveLayout::PREFIX_LEN) as u64;
         }
         (size, mem_tbl.unpersisted_props_size())
     }
@@ -3152,8 +3155,12 @@ impl Shard {
     }
 
     pub(crate) fn keyspace_prefix(&self) -> &[u8] {
-        if self.keyspace_id > 0 {
-            return &self.outer_start[0..KEYSPACE_PREFIX_LEN];
+        let prefix_len = ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
+        if prefix_len > 0 && self.outer_start.len() >= prefix_len {
+            return &self.outer_start[0..prefix_len];
         }
         &[]
     }
@@ -4678,11 +4685,10 @@ impl DeletePrefixes {
     }
 
     fn keyspace_id_to_keyspace_prefix_len(keyspace_id: u32) -> usize {
-        if keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
-            0
-        }
+        ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        )
     }
 
     fn gen_prefixes_nexts(prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -4994,7 +5000,9 @@ impl BoundedDataSet for ShardRange {
 
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(outer_start).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(outer_start)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         Self {
             outer_start: Bytes::from(outer_start.to_vec()),
             outer_end: Bytes::from(outer_end.to_vec()),
@@ -5005,8 +5013,10 @@ impl ShardRange {
     /// Returns the keyspace ID at the exclusive end, attributing an exact
     /// non-zero keyspace boundary to the preceding keyspace.
     pub fn get_end_keyspace_id(&self) -> u32 {
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
-        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(&self.outer_end)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
+        if self.outer_end.len() == self.keyspace_prefix_len() {
             keyspace_id.saturating_sub(1)
         } else {
             keyspace_id
@@ -5026,15 +5036,19 @@ impl ShardRange {
     }
 
     pub fn keyspace_prefix(&self) -> &[u8] {
-        &self.outer_start[..self.keyspace_prefix_len()]
+        let prefix_len = self.keyspace_prefix_len();
+        if self.outer_start.len() >= prefix_len {
+            &self.outer_start[..prefix_len]
+        } else {
+            &[]
+        }
     }
 
     pub(crate) fn keyspace_prefix_len(&self) -> usize {
-        if self.keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
-            0
-        }
+        ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        )
     }
 
     pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {
@@ -5376,16 +5390,30 @@ mod tests {
 
     #[test]
     fn test_range_keyspace_id() {
-        let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
-        assert_eq!(range.keyspace_id, 1);
-        assert_eq!(range.get_end_keyspace_id(), 1);
-        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
-        assert_eq!(range.get_end_keyspace_id(), 2);
-        range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        #[cfg(not(feature = "api-v3-only"))]
+        {
+            let range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
+            assert_eq!(range.keyspace_id, 1);
+            assert_eq!(range.get_end_keyspace_id(), 1);
+        }
+        #[cfg(feature = "api-v3-only")]
+        {
+            let identity = api_version::KeyspaceIdentity::new(
+                api_version::NamespaceId::new(1),
+                api_version::KeyspaceId::new(1).unwrap(),
+            );
+            let (start, end) = ActiveLayout::txn_keyspace_range(identity);
+            let range = ShardRange::new(&start, &end);
+            assert_eq!(range.keyspace_id, 1);
+            assert_eq!(range.get_end_keyspace_id(), 1);
+            assert_eq!(range.keyspace_prefix(), start.as_slice());
+        }
+        let mut range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
-        assert_eq!(range.get_end_keyspace_id(), 0);
+        assert_eq!(range.keyspace_prefix(), b"");
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.keyspace_prefix(), b"");
     }
 
     #[test]

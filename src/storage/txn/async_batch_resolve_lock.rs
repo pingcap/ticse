@@ -44,6 +44,7 @@ use crate::{
 pub struct AsyncResolveLockBatchKey {
     api_version: ApiVersion,
     keyspace_id: u32,
+    keyspace_identity: Option<(u32, u32)>,
     store_id: u64,
     region_id: u64,
     peer_id: u64,
@@ -53,9 +54,15 @@ impl AsyncResolveLockBatchKey {
     /// Extracts the batch key from the request context.
     fn from_context(ctx: &Context) -> Self {
         let peer = ctx.get_peer();
+        let keyspace_identity =
+            (ctx.get_api_version() == ApiVersion::V3 && ctx.has_keyspace_identity()).then(|| {
+                let identity = ctx.get_keyspace_identity();
+                (identity.get_namespace_id(), identity.get_keyspace_id())
+            });
         Self {
             api_version: ctx.get_api_version(),
             keyspace_id: ctx.get_keyspace_id(),
+            keyspace_identity,
             store_id: peer.get_store_id(),
             region_id: ctx.get_region_id(),
             peer_id: peer.get_id(),
@@ -72,6 +79,12 @@ impl AsyncResolveLockBatchKey {
     #[cfg(test)]
     pub fn keyspace_id(&self) -> u32 {
         self.keyspace_id
+    }
+
+    /// Returns the API V3 keyspace identity part of the batch key.
+    #[cfg(test)]
+    pub fn keyspace_identity(&self) -> Option<(u32, u32)> {
+        self.keyspace_identity
     }
 
     /// Returns the store id part of the batch key.
@@ -174,6 +187,9 @@ impl AsyncResolveLockBatch {
         batch_ctx.set_peer(ctx.get_peer().clone());
         batch_ctx.set_api_version(ctx.get_api_version());
         batch_ctx.set_keyspace_id(ctx.get_keyspace_id());
+        if ctx.has_keyspace_identity() {
+            batch_ctx.set_keyspace_identity(ctx.get_keyspace_identity().clone());
+        }
         batch_ctx.set_keyspace_name(ctx.get_keyspace_name().to_owned());
         batch_ctx.set_cluster_id(ctx.get_cluster_id());
         batch_ctx.set_not_fill_cache(ctx.get_not_fill_cache());
@@ -1206,7 +1222,7 @@ pub fn duration_to_micros(duration: Duration) -> u64 {
 mod tests {
     use std::sync::Mutex;
 
-    use kvproto::{kvrpcpb::Context_oneof_keyspace, metapb::Peer};
+    use kvproto::{apipb, metapb::Peer};
     use protobuf::SingularPtrField;
 
     use super::*;
@@ -1229,15 +1245,35 @@ mod tests {
     }
 
     fn new_test_req_ctx(region_id: u64) -> Context {
-        Context {
+        new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "ks42".to_owned(),
             region_id,
             region_epoch: SingularPtrField::some(region_epoch(2, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        }
+        })
+    }
+
+    fn new_test_req_ctx_with_keyspace(mut ctx: Context) -> Context {
+        ctx.set_keyspace_id(42);
+        ctx
+    }
+
+    fn new_test_v3_req_ctx(namespace_id: u32, keyspace_id: u32, region_id: u64) -> Context {
+        let mut identity = apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(namespace_id);
+        identity.set_keyspace_id(keyspace_id);
+        let mut ctx = Context {
+            api_version: ApiVersion::V3,
+            keyspace_name: format!("ns{namespace_id}_ks{keyspace_id}"),
+            region_id,
+            region_epoch: SingularPtrField::some(region_epoch(2, 3)),
+            peer: SingularPtrField::some(peer(1001, 3003)),
+            ..Default::default()
+        };
+        ctx.set_keyspace_identity(identity);
+        ctx
     }
 
     fn ts(ts: u64) -> TimeStamp {
@@ -1309,10 +1345,24 @@ mod tests {
     }
 
     #[test]
+    fn test_v3_batch_key_includes_full_keyspace_identity() {
+        let ns1 = new_test_v3_req_ctx(1, 7, 2002);
+        let ns2 = new_test_v3_req_ctx(2, 7, 2002);
+
+        let key1 = AsyncResolveLockBatchKey::from_context(&ns1);
+        let key2 = AsyncResolveLockBatchKey::from_context(&ns2);
+
+        assert_eq!(key1.api_version(), ApiVersion::V3);
+        assert_eq!(key1.keyspace_id(), 0);
+        assert_eq!(key1.keyspace_identity(), Some((1, 7)));
+        assert_eq!(key2.keyspace_identity(), Some((2, 7)));
+        assert_ne!(key1, key2);
+    }
+
+    #[test]
     fn test_batch_context_keeps_required_fields_and_normalizes_background_fields() {
-        let ctx = Context {
+        let ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(4, 5)),
@@ -1323,7 +1373,7 @@ mod tests {
             not_fill_cache: true,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
-        };
+        });
 
         let first_seen = Instant::now();
         let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), first_seen);
@@ -1350,6 +1400,25 @@ mod tests {
 
         assert_eq!(batch_ctx.get_term(), 0);
         assert_eq!(batch_ctx.buckets_version, 0);
+    }
+
+    #[test]
+    fn test_v3_batch_context_keeps_keyspace_identity() {
+        let ctx = new_test_v3_req_ctx(11, 42, 2002);
+
+        let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), Instant::now());
+        let batch_ctx = &batch.ctx;
+
+        assert_eq!(batch.key(), AsyncResolveLockBatchKey::from_context(&ctx));
+        assert_eq!(batch_ctx.get_api_version(), ApiVersion::V3);
+        assert_eq!(batch_ctx.get_keyspace_id(), 0);
+        assert!(batch_ctx.has_keyspace_identity());
+        assert_eq!(batch_ctx.get_keyspace_identity().get_namespace_id(), 11);
+        assert_eq!(batch_ctx.get_keyspace_identity().get_keyspace_id(), 42);
+        assert_eq!(
+            batch_ctx.get_request_source(),
+            "internal_async_batch_resolve_lock"
+        );
     }
 
     #[test]
@@ -1392,9 +1461,8 @@ mod tests {
         let ctx = new_test_req_ctx(2002);
         let mut batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), Instant::now());
 
-        let incoming = Context {
+        let incoming = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1404,7 +1472,7 @@ mod tests {
             not_fill_cache: false,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
-        };
+        });
 
         batch.maybe_update_context(&incoming);
 
@@ -1417,27 +1485,25 @@ mod tests {
         );
         assert_eq!(batch.ctx.get_term(), 0);
 
-        let incomparable = Context {
+        let incomparable = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(4, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         batch.maybe_update_context(&incomparable);
         assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
 
-        let older = Context {
+        let older = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "changed".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 3)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         batch.maybe_update_context(&older);
         assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
     }
@@ -1467,9 +1533,8 @@ mod tests {
 
     #[test]
     fn test_into_command_builds_resolve_lock_read_phase() {
-        let ctx = Context {
+        let ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
@@ -1479,7 +1544,7 @@ mod tests {
             not_fill_cache: false,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
-        };
+        });
         let batch =
             AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20), (11, 0)]), Instant::now());
 
@@ -1614,15 +1679,14 @@ mod tests {
 
         // case: inserting the same region with a newer epoch updates the merged batch
         // context.
-        let newer_epoch_ctx = Context {
+        let newer_epoch_ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         let (newer_epoch_key, newer_epoch_txn_count, inserted) = {
             let (newer_epoch_key, batch, inserted) = queue
                 .insert_for_batch(&newer_epoch_ctx, txn_status(&[(12, 30)]))
@@ -1641,15 +1705,14 @@ mod tests {
 
         // case: inserting the same region with an older epoch keeps the newer batch
         // context.
-        let older_epoch_ctx = Context {
+        let older_epoch_ctx = new_test_req_ctx_with_keyspace(Context {
             api_version: ApiVersion::V2,
-            keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "ks42".to_owned(),
             region_id: 2002,
             region_epoch: SingularPtrField::some(region_epoch(2, 2)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
-        };
+        });
         let (older_epoch_key, older_epoch_txn_count, inserted) = {
             let (older_epoch_key, batch, inserted) = queue
                 .insert_for_batch(&older_epoch_ctx, txn_status(&[(13, 0)]))

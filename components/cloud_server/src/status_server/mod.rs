@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
+use api_version::{ActiveLayout, api_v2::TXN_KEY_PREFIX};
 use builtin_dfs::BuiltinDfsFileMeta;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use collections::{HashMap, HashMapExt, HashSet};
@@ -865,7 +865,10 @@ impl StatusServer {
         } else {
             None
         };
-        let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut table_prefix_key = ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         table_prefix_key.extend_from_slice(&encode_row_key_prefix(table_id));
         let table_prefix_end_key = next_key(&table_prefix_key);
         let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
@@ -1123,11 +1126,11 @@ impl StatusServer {
     }
 
     fn validate_online_snapshot_shard(shard: &Shard) -> std::result::Result<(), String> {
-        let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.outer_start.as_ref())
+        let Some(identity) = ActiveLayout::parse_keyspace_identity(shard.outer_start.as_ref())
         else {
-            return Err("online snapshot requires an API-v2 keyspace".to_string());
+            return Err("online snapshot requires a keyspace-aware shard".to_string());
         };
-        if ApiV2::is_default_keyspace(keyspace_id) {
+        if identity.is_default_keyspace() {
             return Err("online snapshot does not support the default keyspace".to_string());
         }
         Ok(())
@@ -1704,7 +1707,10 @@ impl StatusServer {
         if let Ok(id) = u64::from_str(last) {
             // get all shard state in given keyspace id.
             if path.starts_with("/kvengine/keyspace") {
-                let range = ApiV2::get_txn_keyspace_range(id as u32);
+                let range = ActiveLayout::txn_keyspace_range(
+                    api_version::KeyspaceIdentity::from_keyspace_id(id as u32)
+                        .expect("keyspace id must fit in 24 bits"),
+                );
                 match Self::get_covered_shards_by_range(Some(range), engine) {
                     Ok(shards) => {
                         let states: Vec<ShardStats> =
@@ -2169,7 +2175,8 @@ impl StatusServer {
                     }
                     let cs = cs.unwrap();
                     let keyspace_id =
-                        ApiV2::get_u32_keyspace_id_by_key(&cs.get_snapshot().outer_start)
+                        ActiveLayout::parse_keyspace_identity(&cs.get_snapshot().outer_start)
+                            .map(|identity| identity.keyspace_id().get())
                             .unwrap_or_default();
                     vec![(peer_id, region_id, cs.shard_ver, keyspace_id)]
                 }
@@ -2184,7 +2191,10 @@ impl StatusServer {
                 Ok(keyspace_id) => keyspace_id,
                 Err(e) => return Ok(bad_request_resp(e.to_string().as_str())),
             };
-            let mut prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let mut prefix = ActiveLayout::txn_keyspace_prefix(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             if let Some(table_id) = table_id {
                 let table_id = match u64::from_str(table_id) {
                     Ok(table_id) => table_id,
@@ -3648,7 +3658,10 @@ impl StatusServer {
                 return Ok(make_response(StatusCode::INTERNAL_SERVER_ERROR, msg));
             }
         };
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id as u32);
+        let (start, end) = ActiveLayout::txn_keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id as u32)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let (callback, future) = paired_future_callback();
         ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
             start,
@@ -3715,7 +3728,10 @@ impl StatusServer {
                 }
                 (vec![TXN_KEY_PREFIX], GLOBAL_SHARD_END_KEY.to_vec())
             } else {
-                ApiV2::get_txn_keyspace_range(keyspace_id as u32)
+                ActiveLayout::txn_keyspace_range(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id as u32)
+                        .expect("keyspace id must fit in 24 bits"),
+                )
             };
             let (callback, future) = paired_future_callback();
             ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
@@ -3821,7 +3837,10 @@ impl StatusServer {
                 }
                 (vec![TXN_KEY_PREFIX], GLOBAL_SHARD_END_KEY.to_vec())
             } else {
-                ApiV2::get_txn_keyspace_range(keyspace_id as u32)
+                ActiveLayout::txn_keyspace_range(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id as u32)
+                        .expect("keyspace id must fit in 24 bits"),
+                )
             };
             let (callback, future) = paired_future_callback();
             ctx.router.send_store_msg(StoreMsg::GetRegionsInRange {
@@ -5357,6 +5376,7 @@ mod tests {
         time::Duration,
     };
 
+    use api_version::ActiveLayout;
     use bytes::Bytes;
     use hyper::{
         Body, Client, Request, Server,
@@ -5788,7 +5808,10 @@ mod tests {
         let keyspace_id = 1u32;
         let table_id = 120i64;
 
-        let mut raw_table_row_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut raw_table_row_prefix = ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         raw_table_row_prefix.extend_from_slice(
             &tidb_query_datatype::codec::table::encode_row_key_prefix(table_id),
         );
@@ -5797,7 +5820,10 @@ mod tests {
         let encoded_start = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix);
         let encoded_end = tikv_util::codec::bytes::encode_bytes(&raw_table_row_prefix_next);
 
-        let mut raw_row_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let mut raw_row_key = ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         raw_row_key.extend_from_slice(&tidb_query_datatype::codec::table::encode_row_key(
             table_id, 42,
         ));

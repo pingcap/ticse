@@ -420,8 +420,8 @@ impl Default for Config {
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: true,
-            api_version: 1,
-            enable_ttl: false,
+            api_version: if cfg!(feature = "api-v3-only") { 3 } else { 1 },
+            enable_ttl: cfg!(feature = "api-v3-only"),
             extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
@@ -478,13 +478,24 @@ impl Config {
             )
             .into());
         }
-        if !matches!(self.api_version, 1 | 2) {
-            return Err("storage.api_version can only be set to 1 or 2.".into());
+        #[cfg(feature = "api-v3-only")]
+        {
+            if self.api_version != 3 {
+                return Err("storage.api_version must be set to 3 with api-v3-only.".into());
+            }
+        }
+        #[cfg(not(feature = "api-v3-only"))]
+        {
+            if !matches!(self.api_version, 1 | 2) {
+                return Err(
+                    "storage.api_version can only be set to 1 or 2 without api-v3-only.".into(),
+                );
+            }
         }
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
-        if self.api_version == 2 && !self.enable_ttl {
+        if matches!(self.api_version, 2 | 3) && !self.enable_ttl {
             return Err(
-                "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
+                "storage.enable_ttl must be true in API V2/V3 because API V2/V3 forces to enable TTL."
                     .into(),
             );
         };
@@ -531,6 +542,7 @@ impl Config {
             1 if self.enable_ttl => ApiVersion::V1ttl,
             1 => ApiVersion::V1,
             2 => ApiVersion::V2,
+            3 => ApiVersion::V3,
             _ => unreachable!(),
         }
     }
@@ -550,7 +562,8 @@ impl Config {
                 self.enable_ttl = true;
             }
             ApiVersion::V3 => {
-                unreachable!("API V3 is not supported on the cloud-engine branch")
+                self.api_version = 3;
+                self.enable_ttl = true;
             }
         }
     }
@@ -922,6 +935,8 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        #[cfg(feature = "api-v3-only")]
+        cfg.set_api_version(ApiVersion::V3);
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
         assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();
@@ -1018,5 +1033,28 @@ mod tests {
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_api_v3_only_requires_api_version_3() {
+        let mut cfg = Config::default();
+        cfg.validate().unwrap();
+
+        cfg.set_api_version(ApiVersion::V2);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.api_version must be set to 3 with api-v3-only"));
+
+        cfg.set_api_version(ApiVersion::V3);
+        cfg.validate().unwrap();
+    }
+
+    #[cfg(not(feature = "api-v3-only"))]
+    #[test]
+    fn test_default_build_rejects_api_version_3() {
+        let mut cfg = Config::default();
+        cfg.set_api_version(ApiVersion::V3);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.api_version can only be set to 1 or 2 without api-v3-only"));
     }
 }

@@ -191,7 +191,10 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
             master_key.clone(),
             txn_chunk_manager.clone(),
         ));
-        let keyspace_prefix = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let keyspace_prefix = api_version::ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let dbs = block_on(schema::load_schema(
             backup_reader.clone(),
             &keyspace_prefix,

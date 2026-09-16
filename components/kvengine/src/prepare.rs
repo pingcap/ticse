@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
@@ -358,7 +358,8 @@ impl EngineCore {
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
-                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+                ActiveLayout::parse_keyspace_identity(snap.get_outer_start())
+                    .map(|identity| identity.keyspace_id().get()),
             );
             prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {

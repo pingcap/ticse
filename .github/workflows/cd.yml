@@ -91,6 +91,7 @@ jobs:
             GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
             GIT_BRANCH=${{ github.ref }}
             GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+            ENABLE_FEATURES=api-v3-only
           tags: |
             ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-arm64
   build-amd64:
@@ -122,6 +123,7 @@ jobs:
             GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
             GIT_BRANCH=${{ github.ref }}
             GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+            ENABLE_FEATURES=api-v3-only
           tags: |
             ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-amd64
   multi-arch:

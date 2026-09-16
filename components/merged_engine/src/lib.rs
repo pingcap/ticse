@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::MasterKey;
 use collections::{HashMap, HashMapExt, HashSet};
@@ -1168,7 +1168,8 @@ impl MergedEngine {
                         "origin" => %origin_tag, "region_state" => ?region_state);
                     continue;
                 }
-                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
+                let keyspace_id = ActiveLayout::parse_keyspace_identity(new_region.get_start_key())
+                    .map(|identity| identity.keyspace_id().get())
                     .unwrap_or_default();
 
                 // raft state.
@@ -1389,7 +1390,8 @@ impl MergedEngine {
             let region_version = region_state.get_region().get_region_epoch().get_version();
             let tag = tag.with_region_version(region_version);
             let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
+                ActiveLayout::parse_keyspace_identity(region_state.get_region().get_start_key())
+                    .map(|identity| identity.keyspace_id().get())
                     .unwrap_or_default();
 
             if region_state.state == PeerState::Tombstone {
@@ -1743,7 +1745,8 @@ impl MergedEngine {
                         }
                         let new_region = region_state.get_region();
                         let keyspace_id =
-                            ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
+                            ActiveLayout::parse_keyspace_identity(new_region.get_start_key())
+                                .map(|identity| identity.keyspace_id().get())
                                 .unwrap_or_default();
                         debug!(
                             "{} update_wal: new region: {:?}", tag, region_state;
@@ -2040,7 +2043,8 @@ impl MergedEngine {
             preprocessor_ref.raft_state.set_hard_state(&hs);
             preprocessor_ref.raft_state.set_last_index(log_index);
             let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(preprocessor_ref.region.get_start_key())
+                ActiveLayout::parse_keyspace_identity(preprocessor_ref.region.get_start_key())
+                    .map(|identity| identity.keyspace_id().get())
                     .unwrap_or_default();
             wb_encoded_len +=
                 ctx.raft_wb
@@ -2870,7 +2874,9 @@ impl RaftLogOpWithCounter {
 }
 
 fn get_keyspace_id_of_snapshot(snap: &kvenginepb::Snapshot) -> u32 {
-    ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default()
+    ActiveLayout::parse_keyspace_identity(snap.get_outer_start())
+        .map(|identity| identity.keyspace_id().get())
+        .unwrap_or_default()
 }
 
 #[cfg(feature = "testexport")]
@@ -3063,8 +3069,10 @@ fn collect_installable_region_bootstrap(
         .unwrap_or_default()
         .max(RAFT_INIT_LOG_INDEX);
 
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
-        .unwrap_or_default();
+    let keyspace_id =
+        ActiveLayout::parse_keyspace_identity(region_state.get_region().get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
     debug_assert_eq!(shard_meta.range.keyspace_id, keyspace_id);
     shard_meta.engine_id = merged_store_id;
 
@@ -3147,9 +3155,13 @@ mod regions_raft_progress_tests {
     fn new_region_state(region_id: u64, region_ver: u64, keyspace_id: u32) -> RegionLocalState {
         let mut region = metapb::Region::default();
         region.set_id(region_id);
-        region.set_start_key(encode_bytes(&ApiV2::get_txn_keyspace_prefix(keyspace_id)));
-        region.set_end_key(encode_bytes(&ApiV2::get_txn_keyspace_prefix(
-            keyspace_id + 1,
+        region.set_start_key(encode_bytes(&ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        )));
+        region.set_end_key(encode_bytes(&ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                .expect("keyspace id must fit in 24 bits"),
         )));
         region.mut_region_epoch().set_version(region_ver);
         region.mut_region_epoch().set_conf_ver(1);
@@ -3171,8 +3183,14 @@ mod regions_raft_progress_tests {
         keyspace_id: u32,
     ) -> ShardMeta {
         let mut snap = Snapshot::default();
-        snap.set_outer_start(ApiV2::get_txn_keyspace_prefix(keyspace_id));
-        snap.set_outer_end(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
+        snap.set_outer_start(ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
+        snap.set_outer_end(ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
 
         let mut cs = ChangeSet::default();
         cs.set_shard_id(region_id);

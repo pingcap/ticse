@@ -1,7 +1,7 @@
 // Copyright 20211 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
-use api_version::KvFormat;
+use api_version::{ActiveLayout, KeyspaceIdentity, KvFormat};
 use collections::HashMap;
 use kvproto::kvrpcpb::*;
 use raftstore::store::is_load_based_split_enabled;
@@ -12,7 +12,7 @@ use tikv::{
     },
     storage::{
         ResponseBatchConsumer, Result, Storage,
-        errors::{extract_key_error, extract_region_error},
+        errors::{extract_key_error_with_prefix, extract_region_error},
         kv::{Engine, Statistics},
         lock_manager::LockManager,
     },
@@ -30,7 +30,7 @@ pub const MAX_QUEUE_SIZE_PER_WORKER: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct GetBatchKey {
-    keyspace_id: u32,
+    keyspace_identity: KeyspaceIdentity,
     region_id: Option<u64>,
 }
 
@@ -38,14 +38,15 @@ impl GetBatchKey {
     fn new(req: &GetRequest, partition_by_region: bool) -> Self {
         let ctx = req.get_context();
         Self {
-            keyspace_id: ctx.get_keyspace_id(),
+            keyspace_identity: ActiveLayout::identity_from_context(ctx)
+                .expect("batch requires a valid keyspace identity"),
             region_id: partition_by_region.then(|| ctx.get_region_id()),
         }
     }
 
     fn matches(self, req: &GetRequest) -> bool {
         let ctx = req.get_context();
-        ctx.get_keyspace_id() == self.keyspace_id
+        ActiveLayout::identity_from_context(ctx).ok() == Some(self.keyspace_identity)
             && self
                 .region_id
                 .is_none_or(|region_id| ctx.get_region_id() == region_id)
@@ -103,6 +104,7 @@ impl ReqBatcher {
 
     pub fn can_batch_get(&self, req: &GetRequest) -> bool {
         req.get_context().get_priority() == CommandPri::Normal
+            && ActiveLayout::identity_from_context(req.get_context()).is_ok()
     }
 
     pub fn add_get_request(&mut self, req: GetRequest, id: u64) {
@@ -161,7 +163,7 @@ fn dispatch_get_batch<E: Engine, L: LockManager, F: KvFormat>(
     );
     future_batch_get_command(
         storage,
-        batch.key.keyspace_id,
+        batch.key.keyspace_identity.keyspace_id().get(),
         batch.ids,
         batch.gets,
         batch.trackers,
@@ -208,8 +210,18 @@ impl BatcherBuilder {
     }
 }
 
+fn api_v3_txn_prefix_from_context(ctx: &Context) -> Option<Vec<u8>> {
+    if ctx.get_api_version() != ApiVersion::V3 {
+        return None;
+    }
+    ActiveLayout::identity_from_context(ctx)
+        .ok()
+        .map(ActiveLayout::txn_keyspace_prefix)
+}
+
 pub struct GetCommandResponseConsumer {
     tx: Sender<MeasuredSingleResponse>,
+    expected_prefixes: HashMap<u64, Vec<u8>>,
 }
 
 impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponseConsumer {
@@ -234,7 +246,10 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
                         None => resp.set_not_found(true),
                     }
                 }
-                Err(e) => resp.set_error(extract_key_error(&e)),
+                Err(e) => resp.set_error(extract_key_error_with_prefix(
+                    &e,
+                    self.expected_prefixes.get(&id).map(Vec::as_slice),
+                )),
             }
         }
         with_tls_tracker(|tracker| {
@@ -305,12 +320,22 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         .zip(gets.iter())
         .map(|(id, req)| (*id, req.get_context().get_request_source().to_string()))
         .collect();
+    let expected_prefixes: HashMap<u64, Vec<u8>> = requests
+        .iter()
+        .zip(gets.iter())
+        .filter_map(|(id, req)| {
+            api_v3_txn_prefix_from_context(req.get_context()).map(|prefix| (*id, prefix))
+        })
+        .collect();
     let res = storage.batch_get_command(
         keyspace_id,
         gets,
         requests,
         trackers.clone(),
-        GetCommandResponseConsumer { tx: tx.clone() },
+        GetCommandResponseConsumer {
+            tx: tx.clone(),
+            expected_prefixes,
+        },
         begin_instant,
     );
     let f = async move {
@@ -346,11 +371,36 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_api_v3_txn_prefix_from_context_uses_identity() {
+        let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(0x0102_0304);
+        identity.set_keyspace_id(0x05_0607);
+        let mut ctx = kvproto::kvrpcpb::Context::default();
+        ctx.set_api_version(kvproto::kvrpcpb::ApiVersion::V3);
+        ctx.set_keyspace_identity(identity);
+
+        assert_eq!(
+            super::api_v3_txn_prefix_from_context(&ctx),
+            Some(vec![b'x', 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+        );
+    }
+
     fn new_get_request(keyspace_id: u32, region_id: u64) -> GetRequest {
         let mut req = GetRequest::default();
-        req.mut_context().set_keyspace_id(keyspace_id);
         req.mut_context().set_region_id(region_id);
         req.mut_context().set_priority(CommandPri::Normal);
+        #[cfg(not(feature = "api-v3-only"))]
+        req.mut_context().set_keyspace_id(keyspace_id);
+        #[cfg(feature = "api-v3-only")]
+        {
+            let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+            identity.set_namespace_id(1);
+            identity.set_keyspace_id(keyspace_id);
+            req.mut_context().set_api_version(ApiVersion::V3);
+            req.mut_context().set_keyspace_identity(identity);
+        }
         req
     }
 
@@ -378,33 +428,34 @@ mod tests {
 
         assert_eq!(batcher.ready_get_batches.len(), 1);
         let ready_batch = &batcher.ready_get_batches[0];
-        assert_eq!(ready_batch.key.keyspace_id, KEYSPACE_A);
+        assert_eq!(
+            ready_batch.key.keyspace_identity.keyspace_id().get(),
+            KEYSPACE_A
+        );
         assert_eq!(ready_batch.key.region_id, None);
         assert_eq!(ready_batch.ids, vec![1, 3]);
-        assert!(
-            ready_batch
-                .gets
-                .iter()
-                .all(|req| req.get_context().get_keyspace_id() == KEYSPACE_A)
-        );
+        assert!(ready_batch.gets.iter().all(|req| {
+            ActiveLayout::identity_from_context(req.get_context())
+                .map(|identity| identity.keyspace_id().get() == KEYSPACE_A)
+                .unwrap_or(false)
+        }));
 
         let keyspace_a = GetBatchKey {
-            keyspace_id: KEYSPACE_A,
+            keyspace_identity: KeyspaceIdentity::from_keyspace_id(KEYSPACE_A).unwrap(),
             region_id: None,
         };
         let keyspace_b = GetBatchKey {
-            keyspace_id: KEYSPACE_B,
+            keyspace_identity: KeyspaceIdentity::from_keyspace_id(KEYSPACE_B).unwrap(),
             region_id: None,
         };
         assert!(!batcher.get_batches.contains_key(&keyspace_a));
         let pending_batch = batcher.get_batches.get(&keyspace_b).unwrap();
         assert_eq!(pending_batch.ids, vec![2]);
-        assert!(
-            pending_batch
-                .gets
-                .iter()
-                .all(|req| req.get_context().get_keyspace_id() == KEYSPACE_B)
-        );
+        assert!(pending_batch.gets.iter().all(|req| {
+            ActiveLayout::identity_from_context(req.get_context())
+                .map(|identity| identity.keyspace_id().get() == KEYSPACE_B)
+                .unwrap_or(false)
+        }));
 
         remove_trackers(&batcher);
     }
@@ -422,16 +473,19 @@ mod tests {
 
         assert_eq!(batcher.ready_get_batches.len(), 1);
         let ready_batch = &batcher.ready_get_batches[0];
-        assert_eq!(ready_batch.key.keyspace_id, KEYSPACE_ID);
+        assert_eq!(
+            ready_batch.key.keyspace_identity.keyspace_id().get(),
+            KEYSPACE_ID
+        );
         assert_eq!(ready_batch.key.region_id, Some(REGION_A));
         assert_eq!(ready_batch.ids, vec![1, 3]);
 
         let region_a = GetBatchKey {
-            keyspace_id: KEYSPACE_ID,
+            keyspace_identity: KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID).unwrap(),
             region_id: Some(REGION_A),
         };
         let region_b = GetBatchKey {
-            keyspace_id: KEYSPACE_ID,
+            keyspace_identity: KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID).unwrap(),
             region_id: Some(REGION_B),
         };
         assert!(!batcher.get_batches.contains_key(&region_a));

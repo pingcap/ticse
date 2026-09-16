@@ -11,7 +11,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
+use api_version::{ActiveLayout, KeyspaceIdentity};
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, EncryptionState};
@@ -177,7 +177,10 @@ impl SsTable {
 
     fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
         if let Some(keyspace_id) = self.keyspace_id {
-            let mut outer_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            let mut outer_key = ActiveLayout::keyspace_start_key(
+                KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             outer_key.extend_from_slice(key.deref());
             *key_hash = farmhash::fingerprint64(&outer_key);
         }
@@ -417,7 +420,8 @@ impl SsTableCore {
                 snap_version = parse_u64_property(val)?.into();
             }
         }
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(smallest_buf.chunk())
+            .map(|identity| identity.keyspace_id().get());
         let core = Self {
             file,
             cache,

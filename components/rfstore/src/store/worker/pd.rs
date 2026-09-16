@@ -15,10 +15,7 @@ use std::{
 };
 
 use anyhow::Context;
-use api_version::{
-    ApiV2,
-    api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
-};
+use api_version::ActiveLayout;
 use cloud_encryption::{
     EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig,
     set_master_key_encryption_context,
@@ -1554,9 +1551,22 @@ impl PdRunner {
                     .into_raw()
                     .unwrap_or_default()
             };
-            if is_whole_keyspace_range(&raw_start, &raw_end) {
-                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-                match pd_client.get_keyspace_encryption(keyspace_id) {
+            if ActiveLayout::is_whole_keyspace_range(&raw_start, &raw_end) {
+                let identity =
+                    ActiveLayout::parse_keyspace_identity(&raw_start).unwrap_or_default();
+                #[cfg(feature = "api-v3-only")]
+                if identity.namespace_id().get() == 0 {
+                    warn!(
+                        "skip keyspace encryption config lookup for namespace-less APIV3 physical keyspace split";
+                        "region" => tag,
+                        "keyspace_id" => identity.keyspace_id().get(),
+                    );
+                    continue;
+                }
+                let keyspace_id = identity.keyspace_id().get();
+                match pd_client
+                    .get_keyspace_encryption_by_identity(identity.namespace_id().get(), keyspace_id)
+                {
                     Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
                         warn!(
                             "get_keyspace_encryption is unimplemented, skip encryption";
@@ -1806,9 +1816,9 @@ impl PdRunner {
         } else {
             None
         };
-
         // For Starter/Essential, update the storage_size metrics for metering
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get());
         if !skip_storage_size_metric {
             let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
@@ -3180,7 +3190,7 @@ impl Runnable for PdRunner {
                             .unwrap_or_default();
                         let raw_end = decode_bytes(&mut hb_task.region.get_end_key(), false)
                             .unwrap_or_default();
-                        is_one_or_multi_whole_keyspace_range(&raw_start, &raw_end)
+                        ActiveLayout::is_one_or_multi_whole_keyspace_range(&raw_start, &raw_end)
                     } else {
                         false
                     };

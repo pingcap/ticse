@@ -15,6 +15,7 @@ is_async = ["maybe-async/is_async"]
 failpoints = ["fail/failpoints"]
 debug-trace-ia-segments = []
 debug-trace-mem-table = []
+api-v3-only = ["api_version/api-v3-only"]
 
 [dependencies]
 aligned-vec = { workspace = true }

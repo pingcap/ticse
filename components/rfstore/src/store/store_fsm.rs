@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
 use health_controller::{
@@ -2637,14 +2637,18 @@ impl<'a> StoreMsgHandler<'a> {
                 debug!("region {} blocked by black list", region_id);
                 return;
             }
-            if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(msg.get_start_key()) {
+            if let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(msg.get_start_key())
+                .map(|identity| identity.keyspace_id().get())
+            {
                 if black_list.is_keyspace_blocked(keyspace_id) {
                     debug!("keyspace {} blocked by black list", keyspace_id);
                     return;
                 }
             }
-            if let Some((keyspace_id, table_id)) = ApiV2::get_keyspace_table_id(msg.get_start_key())
+            if let Some((identity, table_id)) =
+                ActiveLayout::get_keyspace_table_id(msg.get_start_key())
             {
+                let keyspace_id = identity.keyspace_id().get();
                 if black_list.is_table_blocked(keyspace_id, table_id) {
                     debug!("table {} blocked by black list", table_id);
                     return;
@@ -3095,7 +3099,9 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_wb = &mut self.ctx.raft_wb;
 
         raft_wb.clear_peer(peer_id);
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&region.start_key).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(&region.start_key)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         raft.iterate_peer_states(peer_id, false, |k, _| {
             raft_wb.set_state_bytes(
                 peer_id,
@@ -3313,7 +3319,9 @@ impl<'a> StoreMsgHandler<'a> {
             let peer_id = peer_fsm.peer_id();
             meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
         }
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(peer_fsm.peer.region().get_start_key());
+        let keyspace_id =
+            ActiveLayout::parse_keyspace_identity(peer_fsm.peer.region().get_start_key())
+                .map(|identity| identity.keyspace_id().get());
         let task = PdTask::DestroyPeer {
             region_id,
             keyspace_id,

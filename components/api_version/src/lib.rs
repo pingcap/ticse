@@ -6,6 +6,9 @@
 mod api_v1;
 mod api_v1ttl;
 pub mod api_v2;
+mod api_v3;
+mod key_rewriter;
+mod layout;
 
 use engine_traits::Result;
 use kvproto::kvrpcpb::ApiVersion;
@@ -28,12 +31,19 @@ pub trait KvFormat: Clone + Copy + 'static + Send + Sync {
     }
 }
 
+pub use key_rewriter::KeyRewriter;
+pub use layout::{
+    ActiveLayout, ApiLayout, DEFAULT_NAMESPACE_ID, KeyspaceId, KeyspaceIdentity, NamespaceId,
+};
+
 #[derive(Default, Clone, Copy)]
 pub struct ApiV1;
 #[derive(Default, Clone, Copy)]
 pub struct ApiV1Ttl;
 #[derive(Default, Clone, Copy)]
 pub struct ApiV2;
+#[derive(Default, Clone, Copy)]
+pub struct ApiV3;
 
 #[macro_export]
 macro_rules! test_kv_format_impl {
@@ -44,7 +54,7 @@ macro_rules! test_kv_format_impl {
     ($func:ident<> $(($($arg:expr),*))?) => {
     };
     ($func:ident $(($($arg:expr),*))?) => {
-        $crate::test_kv_format_impl!($func<ApiV1 ApiV1Ttl ApiV2>$(($($arg),*))?);
+        $crate::test_kv_format_impl!($func<ApiV1 ApiV1Ttl ApiV2 ApiV3>$(($($arg),*))?);
     };
     (__imp $func:ident<$ver:ident>) => {
         $func::<$crate::$ver>();
@@ -63,6 +73,7 @@ macro_rules! match_template_api_version {
                 V1 => $crate::ApiV1,
                 V1ttl => $crate::ApiV1Ttl,
                 V2 => $crate::ApiV2,
+                V3 => $crate::ApiV3,
             ],
             $($tail)*
          }
@@ -100,6 +111,7 @@ macro_rules! dispatch_api_version {
                 V1 => $crate::ApiV1,
                 V1ttl => $crate::ApiV1Ttl,
                 V2 => $crate::ApiV2,
+                V3 => $crate::ApiV3,
             ],
             match $api_version {
                 kvproto::kvrpcpb::ApiVersion::API => $e,

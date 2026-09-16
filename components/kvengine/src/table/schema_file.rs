@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut};
 use collections::HashSet;
 use kvenginepb::{
@@ -291,8 +291,8 @@ impl SchemaFile {
             return false;
         }
         if keyspace_id > 0 {
-            start_key.advance(KEYSPACE_PREFIX_LEN);
-            end_key.advance(KEYSPACE_PREFIX_LEN);
+            start_key.advance(ActiveLayout::PREFIX_LEN);
+            end_key.advance(ActiveLayout::PREFIX_LEN);
         }
         if !end_key.is_empty() && end_key < TABLE_PREFIX {
             // meta data region is not overlapped.
@@ -1221,7 +1221,7 @@ pub struct SchemaBufInner {
 mod tests {
     use std::iter::FromIterator;
 
-    use api_version::{ApiV2, api_v2::TIDB_META_KEY_PREFIX};
+    use api_version::api_v2::TIDB_META_KEY_PREFIX;
     use bytes::Bytes;
     use schema::schema::{
         CiStr, FieldType, FullTextPathHierarchyOption, IndexColumn, STATE_PUBLIC, StorageClass,
@@ -1599,23 +1599,38 @@ mod tests {
 
         for case in vec![
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 end_key: encode_meta_key(keyspace_id, b"def"),
                 overlap: false,
             },
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 20, false, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 21, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: false,
             },
             OverlapCase {
@@ -1690,23 +1705,38 @@ mod tests {
 
         for case in vec![
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 end_key: encode_meta_key(keyspace_id, b"def"),
                 overlap: false,
             },
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 19, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 21, false, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: false,
             },
             OverlapCase {
@@ -1804,23 +1834,38 @@ mod tests {
 
         for case in vec![
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 end_key: encode_meta_key(keyspace_id, b"def"),
                 overlap: false,
             },
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 29, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 31, false, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: false,
             },
             OverlapCase {
@@ -1990,33 +2035,54 @@ mod tests {
         assert_eq!(schema_version, schema_file.get_version());
         for case in vec![
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 end_key: encode_meta_key(keyspace_id, b"def"),
                 overlap: false,
             },
             OverlapCase {
-                start_key: ApiV2::get_txn_keyspace_prefix(keyspace_id),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                start_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 20, false, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 21, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 23, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: true,
             },
             OverlapCase {
                 start_key: encode_table_key(keyspace_id, 24, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 overlap: false,
             },
             OverlapCase {
@@ -2120,13 +2186,22 @@ mod tests {
 
         for case in vec![
             ScOverlapCase {
-                start_key: ApiV2::get_keyspace_prefix_by_id(keyspace_id),
+                start_key: ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 end_key: encode_meta_key(keyspace_id, b"def"),
                 expect: Either::Right(vec![]),
             },
             ScOverlapCase {
-                start_key: ApiV2::get_keyspace_prefix_by_id(keyspace_id),
-                end_key: ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1),
+                start_key: ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
+                end_key: ActiveLayout::keyspace_end_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 expect: Either::Right(vec![
                     encode_table_prefix(keyspace_id, 10),
                     encode_table_prefix(keyspace_id, 11),
@@ -2136,7 +2211,10 @@ mod tests {
             },
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 20, false, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 expect: Either::Right(vec![
                     encode_table_prefix(keyspace_id, 22),
                     encode_table_prefix(keyspace_id, 23),
@@ -2144,7 +2222,10 @@ mod tests {
             },
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 21, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 expect: Either::Right(vec![
                     encode_table_prefix(keyspace_id, 22),
                     encode_table_prefix(keyspace_id, 23),
@@ -2152,12 +2233,18 @@ mod tests {
             },
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 23, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 expect: Either::Right(vec![]),
             },
             ScOverlapCase {
                 start_key: encode_table_key(keyspace_id, 24, true, b""),
-                end_key: ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+                end_key: ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 expect: Either::Right(vec![]),
             },
             ScOverlapCase {
@@ -2320,8 +2407,14 @@ mod tests {
     }
 
     fn encode_table_key(keyspace_id: u32, table_id: i64, is_row: bool, suffix: &[u8]) -> Vec<u8> {
-        let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
-        key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
+        let mut key = Vec::with_capacity(ActiveLayout::PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
+        key.put(
+            ActiveLayout::txn_keyspace_prefix(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            )
+            .as_slice(),
+        );
         key.put(TABLE_PREFIX);
         key.encode_i64(table_id).unwrap();
         if is_row {
@@ -2334,16 +2427,28 @@ mod tests {
     }
 
     fn encode_table_prefix(keyspace_id: u32, table_id: i64) -> Vec<u8> {
-        let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
-        key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
+        let mut key = Vec::with_capacity(ActiveLayout::PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
+        key.put(
+            ActiveLayout::txn_keyspace_prefix(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            )
+            .as_slice(),
+        );
         key.put(TABLE_PREFIX);
         key.encode_i64(table_id).unwrap();
         key
     }
 
     fn encode_meta_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
-        let mut key = Vec::with_capacity(KEYSPACE_PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
-        key.put(ApiV2::get_txn_keyspace_prefix(keyspace_id).as_slice());
+        let mut key = Vec::with_capacity(ActiveLayout::PREFIX_LEN + TABLE_PREFIX_KEY_LEN);
+        key.put(
+            ActiveLayout::txn_keyspace_prefix(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            )
+            .as_slice(),
+        );
         key.push(TIDB_META_KEY_PREFIX);
         key.put(suffix);
         key

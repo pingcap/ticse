@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use chrono::Utc;
@@ -1101,7 +1101,8 @@ impl PeerMeta {
             return None;
         }
         self.get_latest_peer_state().map(|local_state| {
-            ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
+            ActiveLayout::parse_keyspace_identity(local_state.get_region().get_start_key())
+                .map(|identity| identity.keyspace_id().get())
                 .unwrap_or_default()
         })
     }

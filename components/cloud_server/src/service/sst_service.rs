@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use api_version::ActiveLayout;
 use collections::HashSet;
 use file_system::{IoType, set_io_type};
 use futures::{TryFutureExt, sink::SinkExt, stream::TryStreamExt};
@@ -19,7 +20,7 @@ use kvproto::{
     encryptionpb::EncryptionMethod,
     errorpb,
     import_sstpb::{WriteRequest_oneof_chunk as Chunk, *},
-    kvrpcpb::Context,
+    kvrpcpb::{ApiVersion, Context},
     raft_cmdpb::*,
 };
 use rfstore::{
@@ -30,7 +31,10 @@ use sst_importer::{
     Config, Error, Result, SstImporter, error_inc, metrics::*, sst_importer::DownloadExt,
     sst_meta_to_path,
 };
-use tikv::import::{duplicate_detect::DuplicateDetector, make_rpc_error};
+use tikv::{
+    import::{duplicate_detect::DuplicateDetector, make_rpc_error},
+    storage::errors::normalize_txn_key_for_api_v3_with_prefix,
+};
 use tikv_util::{
     config::ReadableSize,
     future::{create_stream_with_buffer, paired_future_callback},
@@ -613,6 +617,8 @@ where
         let label = "duplicate_detect";
         let timer = Instant::now_coarse();
         let context = request.take_context();
+        let is_api_v3 = context.get_api_version() == ApiVersion::V3;
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(&context);
         let router = self.router.clone();
         let start_key = request.take_start_key();
         let min_commit_ts = request.get_min_commit_ts();
@@ -656,7 +662,13 @@ where
             let detector =
                 DuplicateDetector::new(snapshot, start_key, end_key, min_commit_ts, key_only)
                     .unwrap();
-            for resp in detector {
+            for mut resp in detector {
+                if is_api_v3 {
+                    normalize_duplicate_detect_response_for_api_v3(
+                        &mut resp,
+                        v3_txn_prefix.as_deref(),
+                    );
+                }
                 if let Err(e) = sink
                     .send((resp, WriteFlags::default().buffer_hint(true)))
                     .await
@@ -674,6 +686,24 @@ where
     }
 
     impl_write!(write, WriteRequest, WriteResponse, Chunk, new_txn_writer);
+}
+
+fn api_v3_txn_prefix_from_context(ctx: &Context) -> Option<Vec<u8>> {
+    if ctx.get_api_version() != ApiVersion::V3 {
+        return None;
+    }
+    ActiveLayout::identity_from_context(ctx)
+        .ok()
+        .map(ActiveLayout::txn_keyspace_prefix)
+}
+
+fn normalize_duplicate_detect_response_for_api_v3(
+    resp: &mut DuplicateDetectResponse,
+    expected_prefix: Option<&[u8]>,
+) {
+    for pair in resp.mut_pairs().iter_mut() {
+        normalize_txn_key_for_api_v3_with_prefix(pair.mut_key(), expected_prefix);
+    }
 }
 
 // add error statistics from pb error response

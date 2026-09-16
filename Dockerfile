@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.3
 # This Docker image contains a minimal build environment for TiKV
 #
 # It contains all the tools necessary to reproduce official production builds of TiKV
@@ -19,7 +18,9 @@
 
 
 # The prepare image avoid ruining the cache of the builder
-FROM amazonlinux:2023.5.20241001.1 as prepare
+ARG AMAZONLINUX_IMAGE=hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
+
+FROM ${AMAZONLINUX_IMAGE} as prepare
 WORKDIR /tikv
 
 RUN yum install -y findutils
@@ -35,7 +36,7 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM amazonlinux:2023.5.20241001.1 as builder
+FROM ${AMAZONLINUX_IMAGE} as builder
 
 ARG GITHUB_TOKEN=
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -97,6 +98,7 @@ ARG GIT_FALLBACK="Unknown (no git or not git repo)"
 ARG GIT_HASH=${GIT_FALLBACK}
 ARG GIT_TAG
 ARG GIT_BRANCH=${GIT_FALLBACK}
+ARG ENABLE_FEATURES=""
 ENV TIKV_BUILD_GIT_HASH=${GIT_HASH}
 ENV TIKV_BUILD_GIT_TAG=${GIT_TAG}
 ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
@@ -105,13 +107,13 @@ ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 RUN --mount=type=cache,target=/root/.cargo/registry \
   --mount=type=cache,target=/root/.cargo/git \
   --mount=type=cache,target=/tikv/target,sharing=locked \
-  make release \
+  ENABLE_FEATURES="${ENABLE_FEATURES}" make release \
   && cp /tikv/target/release/tikv-server /tikv-server \
   && cp /tikv/target/release/cse-ctl /cse-ctl \
   && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM amazonlinux:2023.5.20241001.1
+FROM ${AMAZONLINUX_IMAGE}
 
 RUN dnf update -y && dnf install -y procps-ng
 

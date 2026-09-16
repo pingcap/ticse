@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::BufMut;
 use codec::number::NumberEncoder;
 use dashmap::{
@@ -154,7 +154,10 @@ impl KeyspaceManagerCore {
         }
 
         // Rewrite the del_prefixes with new keyspace prefix.
-        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        let keyspace_prefix = ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         meta.del_prefixes.rewrite_range_prefix(&keyspace_prefix);
 
         info!(
@@ -244,7 +247,10 @@ impl KeyspaceManagerCore {
     /// Get complementary ranges from destroyed ranges.
     pub fn get_complementary_ranges(&self, keyspace_id: u32) -> Vec<(Vec<u8>, Vec<u8>)> {
         let keyspace = self.keyspaces.get(&keyspace_id).unwrap();
-        let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (start, end) = ActiveLayout::txn_keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         keyspace.del_prefixes.get_complementary_ranges(&start, &end)
     }
 
@@ -722,7 +728,10 @@ impl ClusterKeyspaceClient {
             .ref_stores()
             .get_keyspace_ref_store(keyspace_id);
         let ref_store = ref_store.lock().unwrap().clone();
-        let (start_key, end_key) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (start_key, end_key) = ActiveLayout::txn_keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         self.verify_data_by_scan(&ref_store, Some((&start_key, &end_key)))
             .await
     }
@@ -801,7 +810,10 @@ pub fn make_table_key(keyspace_id: u32, table_id: i64, sep: &[u8], user_key: &[u
     let mut buf = Vec::with_capacity(
         4 + TABLE_PREFIX.len() + mem::size_of_val(&table_id) + sep.len() + user_key.len(),
     );
-    buf.extend_from_slice(&ApiV2::get_txn_keyspace_prefix(keyspace_id));
+    buf.extend_from_slice(&ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    ));
     buf.put_slice(TABLE_PREFIX);
     buf.write_i64(table_id).unwrap();
     if !user_key.is_empty() {

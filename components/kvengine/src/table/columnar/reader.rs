@@ -11,7 +11,7 @@ use std::{
 };
 
 use aligned_vec::{AVec, avec};
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use arrow_buffer::i256;
 use async_trait::async_trait;
 use bytes::Buf;
@@ -3756,7 +3756,9 @@ impl ColumnarReader for ColumnarConcatReader {
         } else {
             encode_common_handle_row_key(self.schema.table_id, handle)
         };
-        if let Some(prefix) = ApiV2::get_keyspace_prefix(self.files[0].get_smallest().deref()) {
+        if let Some(prefix) =
+            ActiveLayout::get_keyspace_prefix(self.files[0].get_smallest().deref())
+        {
             let mut buf = Vec::with_capacity(prefix.len() + row_key.len());
             buf.extend_from_slice(prefix);
             buf.extend_from_slice(&row_key);

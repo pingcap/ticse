@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use clap::{Args, Subcommand};
 use futures::executor::block_on;
 use kvengine::table::OwnedInnerKey;
@@ -115,8 +115,14 @@ pub fn execute_region_merge(args: RegionMergeArgs) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _enter = runtime.enter();
 
-    let ks_start_key = Key::from_raw(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
-    let ks_end_key = Key::from_raw(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+    let ks_start_key = Key::from_raw(&ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    ));
+    let ks_end_key = Key::from_raw(&ActiveLayout::keyspace_end_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    ));
     if args.verbose {
         println!(
             "Start region merge, keyspace_id: {}, start_key: {:?}, end_key: {:?}",

@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::{ActiveLayout, ApiV2, KeyspaceId, KeyspaceIdentity, NamespaceId};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::{
@@ -129,6 +129,86 @@ const SNAPSHOT_RESTORE_STORE_ID: u64 = 0;
 const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct RestoreKeyspaceIdentity {
+    pub namespace_id: u32,
+    pub keyspace_id: u32,
+}
+
+impl RestoreKeyspaceIdentity {
+    pub fn new(namespace_id: u32, keyspace_id: u32) -> Result<Self> {
+        let _ = checked_keyspace_id(keyspace_id)?;
+        Ok(Self {
+            namespace_id,
+            keyspace_id,
+        })
+    }
+
+    pub fn from_keyspace_id(keyspace_id: u32) -> Result<Self> {
+        let identity = KeyspaceIdentity::from_keyspace_id(keyspace_id).map_err(|err| {
+            Error::Other(box_err!(
+                "invalid keyspace id {} for restore identity: {}",
+                keyspace_id,
+                err
+            ))
+        })?;
+        Ok(Self {
+            namespace_id: identity.namespace_id().get(),
+            keyspace_id: identity.keyspace_id().get(),
+        })
+    }
+
+    fn to_layout_identity(self) -> Result<KeyspaceIdentity> {
+        Ok(KeyspaceIdentity::new(
+            NamespaceId::new(self.namespace_id),
+            checked_keyspace_id(self.keyspace_id)?,
+        ))
+    }
+
+    fn keyspace_range(self) -> Result<(Vec<u8>, Vec<u8>)> {
+        Ok(ActiveLayout::keyspace_range(self.to_layout_identity()?))
+    }
+
+    fn keyspace_prefix_len(self) -> Result<usize> {
+        Ok(ActiveLayout::keyspace_prefix_len(
+            self.to_layout_identity()?,
+        ))
+    }
+
+    fn is_default_keyspace(self) -> Result<bool> {
+        Ok(self.to_layout_identity()?.is_default_keyspace())
+    }
+}
+
+fn checked_keyspace_id(keyspace_id: u32) -> Result<KeyspaceId> {
+    KeyspaceId::new(keyspace_id).map_err(|err| {
+        Error::Other(box_err!(
+            "invalid restore keyspace id {}: {}",
+            keyspace_id,
+            err
+        ))
+    })
+}
+
+fn ranges_overlap(
+    left_start: &[u8],
+    left_end: &[u8],
+    right_start: &[u8],
+    right_end: &[u8],
+) -> bool {
+    left_start < right_end && right_start < left_end
+}
+
+impl fmt::Display for RestoreKeyspaceIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.namespace_id == 0 {
+            write!(f, "{}", self.keyspace_id)
+        } else {
+            write!(f, "{}/{}", self.namespace_id, self.keyspace_id)
+        }
+    }
+}
 
 #[derive(Clone)]
 struct SnapshotNoopRecovery;
@@ -566,15 +646,48 @@ pub fn restore_keyspace_with_cfg(
         step!("Removed keyspace {keyspace_name} tiflash replica");
         keyspace_id
     };
-    restore_keyspace(
-        keyspace_id,
-        target_keyspace_id,
+    restore_keyspace_with_identity(
+        RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+        RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?,
         backup_name,
         working_path,
         dfs,
         config,
         pd_client,
         Some(pd_control),
+        runtime,
+        truncate_ts,
+        master_key,
+        reporter,
+        object_cache,
+        limiter,
+    )
+}
+
+pub fn restore_keyspace_with_identity_cfg(
+    config: RestoreConfig,
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
+    backup_name: &str,
+    working_path: Option<PathBuf>,
+    dfs: Arc<dyn Dfs>,
+    pd_client: Arc<dyn PdClient>,
+    runtime: &Runtime,
+    truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+) -> Result<RestoredKeyspace> {
+    restore_keyspace_with_identity(
+        source_identity,
+        target_identity,
+        backup_name,
+        working_path,
+        dfs,
+        config,
+        pd_client,
+        None,
         runtime,
         truncate_ts,
         master_key,
@@ -799,12 +912,47 @@ pub fn restore_keyspace(
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
-    let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+    restore_keyspace_with_identity(
+        RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+        RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?,
+        backup_name,
+        working_path,
+        dfs,
+        config,
+        pd_client,
+        pd_control,
+        runtime,
+        truncate_ts,
+        master_key,
+        reporter,
+        object_cache,
+        limiter,
+    )
+}
 
-    let inplace_restore = target_keyspace_id == keyspace_id;
+pub fn restore_keyspace_with_identity(
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
+    backup_name: &str,
+    working_path: Option<PathBuf>,
+    dfs: Arc<dyn Dfs>,
+    config: RestoreConfig,
+    pd_client: Arc<dyn PdClient>,
+    pd_control: Option<PdControl>,
+    runtime: &Runtime,
+    truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+    object_cache: Option<ObjectCache>,
+    limiter: Option<Arc<ThroughputLimiter>>,
+) -> Result<RestoredKeyspace> {
+    let keyspace_id = source_identity.keyspace_id;
+    let target_keyspace_id = target_identity.keyspace_id;
+    let keyspace_tag = make_keyspace_identity_tag(source_identity, target_identity);
+
+    let inplace_restore = target_identity == source_identity;
     if !inplace_restore
-        && (ApiV2::is_default_keyspace(keyspace_id)
-            || ApiV2::is_default_keyspace(target_keyspace_id))
+        && (source_identity.is_default_keyspace()? || target_identity.is_default_keyspace()?)
     {
         error!(
             "{} restore other keyspace from/to default keyspace",
@@ -822,9 +970,8 @@ pub fn restore_keyspace(
         }
     };
 
-    let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-    let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_keyspace_range_by_id(target_keyspace_id);
+    let (keyspace_start, keyspace_end) = source_identity.keyspace_range()?;
+    let (target_keyspace_start, target_keyspace_end) = target_identity.keyspace_range()?;
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
@@ -885,6 +1032,8 @@ pub fn restore_keyspace(
         restore_conf: config.clone(),
         keyspace_id,
         target_keyspace_id,
+        keyspace_identity: source_identity,
+        target_keyspace_identity: target_identity,
         truncate_ts,
         archiving: false,
         archive_reader,
@@ -1088,8 +1237,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
 
     cluster.prepare_restore_encryption_meta(runtime)?;
 
-    let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
+    let (target_keyspace_start, target_keyspace_end) = cluster.target_region_range()?;
     if let Some(guard) = scheduling_guard.as_ref() {
         guard.check_healthy()?;
     }
@@ -2250,6 +2398,8 @@ pub struct BackupClusterOptions {
     pub object_cache: Option<ObjectCache>,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
+    pub keyspace_identity: RestoreKeyspaceIdentity,
+    pub target_keyspace_identity: RestoreKeyspaceIdentity,
     pub truncate_ts: u64,
     pub archiving: bool,
     pub archive_reader: Option<ArchiveReader>,
@@ -2275,8 +2425,11 @@ pub struct BackupCluster {
     source_cluster_id: u64,
     keyspace_id: u32,
     target_keyspace_id: u32,
+    keyspace_identity: RestoreKeyspaceIdentity,
+    target_keyspace_identity: RestoreKeyspaceIdentity,
     keyspace_start: Vec<u8>,
     keyspace_end: Vec<u8>,
+    use_bare_keyspace_boundary: bool,
     truncate_ts: u64,
     archive_reader: Option<ArchiveReader>,
 
@@ -2376,13 +2529,47 @@ fn resolve_master_key(
 }
 
 impl BackupCluster {
+    fn should_skip_store_by_keyspace_size(
+        store: &rfenginepb::StoreBackupMeta,
+        keyspace_identity: RestoreKeyspaceIdentity,
+        archiving: bool,
+    ) -> bool {
+        if archiving || store.keyspace_size.is_empty() {
+            return false;
+        }
+        if keyspace_identity.namespace_id != 0 {
+            // Store backup metadata is keyed by the bare keyspace id. In API V3,
+            // a missing entry cannot prove a namespace-scoped keyspace has no data.
+            return false;
+        }
+        !store
+            .keyspace_size
+            .contains_key(&keyspace_identity.keyspace_id)
+    }
+
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
-        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+        self.reset_keyspace_identity(
+            RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+            RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?,
+        )
+    }
+
+    pub fn reset_keyspace_identity(
+        &mut self,
+        keyspace_identity: RestoreKeyspaceIdentity,
+        target_keyspace_identity: RestoreKeyspaceIdentity,
+    ) -> Result<()> {
+        let (keyspace_start, keyspace_end) = keyspace_identity.keyspace_range()?;
+        self.tag = make_keyspace_identity_tag(keyspace_identity, target_keyspace_identity);
+        self.keyspace_identity = keyspace_identity;
+        self.target_keyspace_identity = target_keyspace_identity;
+        let keyspace_id = keyspace_identity.keyspace_id;
+        let target_keyspace_id = target_keyspace_identity.keyspace_id;
         self.keyspace_id = keyspace_id;
         self.target_keyspace_id = target_keyspace_id;
         self.keyspace_start = keyspace_start;
         self.keyspace_end = keyspace_end;
+        self.use_bare_keyspace_boundary = false;
 
         let kv_engine = self.kv_engine.take().unwrap();
         kv_engine.close();
@@ -2441,6 +2628,10 @@ impl BackupCluster {
             object_cache,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?,
+            target_keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(
+                target_keyspace_id,
+            )?,
             truncate_ts,
             archiving,
             archive_reader,
@@ -2462,6 +2653,8 @@ impl BackupCluster {
             object_cache,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity,
+            target_keyspace_identity,
             truncate_ts,
             archiving,
             archive_reader,
@@ -2474,11 +2667,11 @@ impl BackupCluster {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
         } else {
-            ApiV2::get_keyspace_range_by_id(keyspace_id)
+            keyspace_identity.keyspace_range()?
         };
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, injected_master_key)?;
-        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+        let tag = make_keyspace_identity_tag(keyspace_identity, target_keyspace_identity);
         let mut cluster = Self {
             tag: tag.clone(),
             path,
@@ -2490,8 +2683,11 @@ impl BackupCluster {
             source_cluster_id: cluster_meta.cluster_id,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity,
+            target_keyspace_identity,
             keyspace_start,
             keyspace_end,
+            use_bare_keyspace_boundary: false,
             truncate_ts,
             archive_reader,
             shards: Default::default(),
@@ -2569,10 +2765,7 @@ impl BackupCluster {
 
         for store in &cluster_meta.stores {
             let store_id = store.get_store_id();
-            if !archiving
-                && !store.keyspace_size.is_empty()
-                && !store.keyspace_size.contains_key(&keyspace_id)
-            {
+            if Self::should_skip_store_by_keyspace_size(store, keyspace_identity, archiving) {
                 info!(
                     "Keyspace {} skip store {} which has no data",
                     cluster.tag(),
@@ -2677,8 +2870,11 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
+        let keyspace_identity = RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)?;
+        let target_keyspace_identity =
+            RestoreKeyspaceIdentity::from_keyspace_id(target_keyspace_id)?;
+        let (keyspace_start, keyspace_end) = keyspace_identity.keyspace_range()?;
+        let tag = make_keyspace_identity_tag(keyspace_identity, target_keyspace_identity);
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
         Ok(Self {
@@ -2692,8 +2888,11 @@ impl BackupCluster {
             source_cluster_id,
             keyspace_id,
             target_keyspace_id,
+            keyspace_identity,
+            target_keyspace_identity,
             keyspace_start,
             keyspace_end,
+            use_bare_keyspace_boundary: false,
             truncate_ts,
             archive_reader: None,
             shards: Default::default(),
@@ -3228,6 +3427,7 @@ impl BackupCluster {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
         let mut no_meta_peers = vec![];
+        let mut skipped_samples = vec![];
         for (region_id, peer_id) in region_peers {
             if region_id == 0 {
                 continue;
@@ -3249,16 +3449,39 @@ impl BackupCluster {
             assert_eq!(region_id, meta.shard_id);
 
             let snap = meta.get_snapshot();
-            if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
+            if ranges_overlap(
+                keyspace_start,
+                keyspace_end,
+                snap.get_outer_start(),
+                snap.get_outer_end(),
+            ) {
                 let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
                 debug!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
+            } else if skipped_samples.len() < 5 {
+                skipped_samples.push((
+                    region_id,
+                    peer_id,
+                    log_wrappers::hex_encode_upper(snap.get_outer_start()),
+                    log_wrappers::hex_encode_upper(snap.get_outer_end()),
+                    ActiveLayout::parse_keyspace_identity(snap.get_outer_start()),
+                ));
             }
         }
         if !no_meta_peers.is_empty() {
             warn!(
                 "{} collect_keyspace_shards: peers has no meta: {:?}",
                 tag, no_meta_peers
+            );
+        }
+        if prefix_shards.is_empty() && !skipped_samples.is_empty() {
+            warn!(
+                "{} collect_keyspace_shards: no shard matched requested range",
+                tag;
+                "store_id" => store_id,
+                "requested_start" => log_wrappers::hex_encode_upper(keyspace_start),
+                "requested_end" => log_wrappers::hex_encode_upper(keyspace_end),
+                "skipped_samples" => ?skipped_samples,
             );
         }
         Ok(prefix_shards)
@@ -3357,7 +3580,7 @@ impl BackupCluster {
     }
 
     fn load_shards(&mut self) -> Result<()> {
-        let tag = self.tag();
+        let tag = self.tag().to_owned();
         // Will need to retry when `get_leader_shards_and_preprocess` produce new shards
         // after preprocess.
         let mut leader_shards = HashMap::default();
@@ -3373,7 +3596,7 @@ impl BackupCluster {
                     collection.shards
                 } else {
                     Self::collect_keyspace_shards(
-                        tag,
+                        &tag,
                         store_id,
                         rf_engine,
                         &self.keyspace_start,
@@ -3392,7 +3615,17 @@ impl BackupCluster {
                         "full-range reconstruction excluded {tombstone_peer_count} persisted tombstone peers and no eligible peers remain"
                     )));
                 }
-                return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+                if let Some(bare_keyspace_boundary_shards) =
+                    self.try_fallback_bare_keyspace_boundary_source_shards(is_full_range)?
+                {
+                    all_shards = bare_keyspace_boundary_shards;
+                } else if let Some(default_namespace_shards) =
+                    self.try_fallback_default_namespace_source_shards(is_full_range)?
+                {
+                    all_shards = default_namespace_shards;
+                } else {
+                    return Err(Error::BackupEmptyForKeyspace(self.keyspace_id));
+                }
             }
 
             match self.get_leader_shards_and_preprocess(all_shards)? {
@@ -3559,6 +3792,187 @@ impl BackupCluster {
         files
     }
 
+    fn bare_keyspace_boundary_range(keyspace_id: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+        let _ = checked_keyspace_id(keyspace_id)?;
+        Ok(ApiV2::get_keyspace_range_by_id(keyspace_id))
+    }
+
+    fn target_region_range(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.use_bare_keyspace_boundary {
+            Self::bare_keyspace_boundary_range(self.target_keyspace_id)
+        } else {
+            self.target_keyspace_identity.keyspace_range()
+        }
+    }
+
+    fn try_fallback_bare_keyspace_boundary_source_shards(
+        &mut self,
+        is_full_range: bool,
+    ) -> Result<Option<HashMap<u64, Vec<BackupShard>>>> {
+        if is_full_range || self.keyspace_identity.namespace_id == 0 {
+            return Ok(None);
+        }
+
+        let requested_identity = self.keyspace_identity;
+        let requested_start = self.keyspace_start.clone();
+        let requested_end = self.keyspace_end.clone();
+        let (bare_start, bare_end) = Self::bare_keyspace_boundary_range(self.keyspace_id)?;
+        if bare_start == requested_start && bare_end == requested_end {
+            return Ok(None);
+        }
+
+        let mut all_shards = HashMap::default();
+        for (&store_id, rf_engine) in &self.raft_engines {
+            let mut store_shards = Self::collect_keyspace_shards(
+                self.tag(),
+                store_id,
+                rf_engine,
+                &bare_start,
+                &bare_end,
+            )?;
+            for shard in &mut store_shards {
+                Self::remap_bare_boundary_shard_range(
+                    shard,
+                    &bare_start,
+                    &bare_end,
+                    &requested_start,
+                    &requested_end,
+                )?;
+            }
+            all_shards.insert(store_id, store_shards);
+        }
+        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+            return Ok(None);
+        }
+
+        warn!(
+            "{} restore source APIV3 range is empty; falling back to bare keyspace boundary range",
+            self.tag();
+            "requested_identity" => ?requested_identity,
+            "requested_start" => log_wrappers::hex_encode_upper(&requested_start),
+            "requested_end" => log_wrappers::hex_encode_upper(&requested_end),
+            "bare_start" => log_wrappers::hex_encode_upper(&bare_start),
+            "bare_end" => log_wrappers::hex_encode_upper(&bare_end),
+        );
+        self.use_bare_keyspace_boundary = true;
+        Ok(Some(all_shards))
+    }
+
+    fn remap_bare_boundary_key(
+        key: &[u8],
+        bare_start: &[u8],
+        bare_end: &[u8],
+        requested_start: &[u8],
+        requested_end: &[u8],
+    ) -> Result<Vec<u8>> {
+        if key == bare_end {
+            return Ok(requested_end.to_vec());
+        }
+        let suffix = key.strip_prefix(bare_start).ok_or_else(|| -> Error {
+            box_err!(
+                "bare-boundary shard key is outside source keyspace boundary: key {}, bare_start {}, bare_end {}",
+                log_wrappers::hex_encode_upper(key),
+                log_wrappers::hex_encode_upper(bare_start),
+                log_wrappers::hex_encode_upper(bare_end)
+            )
+        })?;
+        let mut remapped = Vec::with_capacity(requested_start.len() + suffix.len());
+        remapped.extend_from_slice(requested_start);
+        remapped.extend_from_slice(suffix);
+        Ok(remapped)
+    }
+
+    fn remap_bare_boundary_raw_meta_range(raw_meta: &mut pb::ChangeSet, start: &[u8], end: &[u8]) {
+        let snap = if raw_meta.has_snapshot() {
+            raw_meta.mut_snapshot()
+        } else if raw_meta.has_initial_flush() {
+            raw_meta.mut_initial_flush()
+        } else {
+            raw_meta.mut_restore_shard()
+        };
+        snap.set_outer_start(start.to_vec());
+        snap.set_outer_end(end.to_vec());
+    }
+
+    fn remap_bare_boundary_shard_range(
+        shard: &mut BackupShard,
+        bare_start: &[u8],
+        bare_end: &[u8],
+        requested_start: &[u8],
+        requested_end: &[u8],
+    ) -> Result<()> {
+        let remapped_start = Self::remap_bare_boundary_key(
+            shard.start(),
+            bare_start,
+            bare_end,
+            requested_start,
+            requested_end,
+        )?;
+        let remapped_end = Self::remap_bare_boundary_key(
+            shard.end(),
+            bare_start,
+            bare_end,
+            requested_start,
+            requested_end,
+        )?;
+
+        shard.meta.range = ShardRange::new(&remapped_start, &remapped_end);
+        if let Some(raw_meta) = shard.raw_meta.as_mut() {
+            Self::remap_bare_boundary_raw_meta_range(raw_meta, &remapped_start, &remapped_end);
+        }
+        Ok(())
+    }
+
+    fn try_fallback_default_namespace_source_shards(
+        &mut self,
+        is_full_range: bool,
+    ) -> Result<Option<HashMap<u64, Vec<BackupShard>>>> {
+        if is_full_range || self.keyspace_identity.namespace_id == 0 {
+            return Ok(None);
+        }
+
+        let requested_identity = self.keyspace_identity;
+        let requested_start = self.keyspace_start.clone();
+        let requested_end = self.keyspace_end.clone();
+        let fallback_identity = RestoreKeyspaceIdentity::from_keyspace_id(self.keyspace_id)?;
+        let (fallback_start, fallback_end) = fallback_identity.keyspace_range()?;
+        if fallback_start == requested_start && fallback_end == requested_end {
+            return Ok(None);
+        }
+
+        let mut all_shards = HashMap::default();
+        for (&store_id, rf_engine) in &self.raft_engines {
+            let store_shards = Self::collect_keyspace_shards(
+                self.tag(),
+                store_id,
+                rf_engine,
+                &fallback_start,
+                &fallback_end,
+            )?;
+            all_shards.insert(store_id, store_shards);
+        }
+        if all_shards.iter().all(|(_, shards)| shards.is_empty()) {
+            return Ok(None);
+        }
+
+        warn!(
+            "{} restore source APIV3 range is empty; falling back to default-namespace keyspace range",
+            self.tag();
+            "requested_identity" => ?requested_identity,
+            "fallback_identity" => ?fallback_identity,
+            "requested_start" => log_wrappers::hex_encode_upper(&requested_start),
+            "requested_end" => log_wrappers::hex_encode_upper(&requested_end),
+            "fallback_start" => log_wrappers::hex_encode_upper(&fallback_start),
+            "fallback_end" => log_wrappers::hex_encode_upper(&fallback_end),
+        );
+        self.keyspace_identity = fallback_identity;
+        self.keyspace_start = fallback_start;
+        self.keyspace_end = fallback_end;
+        self.use_bare_keyspace_boundary = false;
+        self.tag = make_keyspace_identity_tag(fallback_identity, self.target_keyspace_identity);
+        Ok(Some(all_shards))
+    }
+
     // Should be called after load_shard & collect_txn_chunks_in_wal.
     pub fn get_all_shard_files(
         &self,
@@ -3578,9 +3992,14 @@ impl BackupCluster {
                 }
             }
             if let Some(skip_keyspace_ids) = &skip_keyspace_ids {
-                if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.start()) {
+                if let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(shard.start())
+                    .map(|identity| identity.keyspace_id().get())
+                {
                     if skip_keyspace_ids.contains(&keyspace_id) {
-                        let keyspace_end_key = ApiV2::get_keyspace_end_by_id(keyspace_id);
+                        let keyspace_end_key = ActiveLayout::keyspace_end_key(
+                            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                                .expect("keyspace id must fit in 24 bits"),
+                        );
                         if shard.end() <= keyspace_end_key.as_slice() {
                             info!(
                                 "skip keyspace {} shard {} files {}",
@@ -3961,13 +4380,15 @@ impl BackupCluster {
 
         let first_shard = self.get_sorted_shard(0);
         let last_shard = self.get_sorted_shard(self.sorted_shards.len() - 1);
-        if first_shard.start() != self.keyspace_start {
+        if first_shard.start() > self.keyspace_start.as_slice()
+            || first_shard.end() <= self.keyspace_start.as_slice()
+        {
             return Err(box_err!(
                 "start key of first region not match: {:?}",
                 first_shard
             ));
         }
-        if last_shard.end() != self.keyspace_end {
+        if last_shard.end() < self.keyspace_end.as_slice() {
             return Err(box_err!(
                 "end key of last region not match: {:?}",
                 last_shard
@@ -3977,7 +4398,7 @@ impl BackupCluster {
         for shards_id in self.sorted_shards.windows(2) {
             let left = self.get_shard(shards_id[0]).unwrap();
             let right = self.get_shard(shards_id[1]).unwrap();
-            if left.end() != right.start() {
+            if left.end() < right.start() {
                 return Err(box_err!(
                     "region boundary not match: {:?}, {:?}",
                     left,
@@ -4333,8 +4754,21 @@ impl BackupCluster {
         deadline: Option<RestoreDeadline>,
         runtime: &Runtime,
     ) -> Result<()> {
-        let (target_keyspace_start, target_keyspace_end) =
-            ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
+        let (target_keyspace_start, target_keyspace_end) = self.target_region_range()?;
+        let boundary_split_keys =
+            keyspace_boundary_split_keys(&target_keyspace_start, &target_keyspace_end);
+        if !boundary_split_keys.is_empty() {
+            info!(
+                "{} split target keyspace boundary regions",
+                self.tag();
+                "keys" => ?boundary_split_keys,
+            );
+            self.split_keyspace_boundary_regions_with_retry(
+                boundary_split_keys,
+                config.timeout_split_regions.0,
+                runtime,
+            )?;
+        }
         let scan_timeout = match deadline {
             Some(deadline) => deadline.cap_timeout(
                 config.timeout_restore_snapshot.0,
@@ -4407,6 +4841,52 @@ impl BackupCluster {
             .filter(|shard| shard.meta.schema.is_valid())
             .map(|shard| (shard.meta.schema.file_id(), shard.meta.schema.file_ver()))
             .max_by_key(|&(file_id, _)| file_id)
+    }
+
+    fn split_keyspace_boundary_regions_with_retry(
+        &self,
+        raw_keys: Vec<Vec<u8>>,
+        timeout: Duration,
+        runtime: &Runtime,
+    ) -> Result<()> {
+        match split_regions_with_retry(
+            self.tag(),
+            self.pd_client.as_ref(),
+            raw_keys,
+            true,
+            timeout,
+            None,
+            runtime,
+        ) {
+            Ok(()) => Ok(()),
+            Err(Error::SpitRegionsError(pd_client::Error::SplitRegionsNotFinished {
+                regions_id,
+                finished_percent,
+            })) => {
+                warn!(
+                    "{} keyspace boundary split returned unfinished; verifying target boundaries",
+                    self.tag();
+                    "regions_id" => ?regions_id,
+                    "finished_percent" => finished_percent,
+                );
+                let (target_keyspace_start, target_keyspace_end) = self.target_region_range()?;
+                let regions = runtime.block_on(get_target_regions_with_retry(
+                    self.pd_client.as_ref(),
+                    &target_keyspace_start,
+                    &target_keyspace_end,
+                    timeout,
+                ))?;
+                info!(
+                    "{} keyspace boundary split verified by target regions",
+                    self.tag();
+                    "region_count" => regions.len(),
+                    "start" => ?target_keyspace_start,
+                    "end" => ?target_keyspace_end,
+                );
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn schema_reader(&self) -> Arc<BackupSchemaReader> {
@@ -5229,15 +5709,13 @@ impl BackupCluster {
     }
 
     fn target_inner_key_off(&self) -> usize {
-        if ApiV2::is_default_keyspace(self.target_keyspace_id) {
-            0
-        } else {
-            KEYSPACE_PREFIX_LEN
-        }
+        self.target_keyspace_identity
+            .keyspace_prefix_len()
+            .expect("keyspace identity must be valid")
     }
 
     fn is_inplace_restore(&self) -> bool {
-        self.keyspace_id == self.target_keyspace_id
+        self.keyspace_identity == self.target_keyspace_identity
     }
 
     fn get_keyspace_exported_encryption_key(&self) -> Option<Vec<u8>> {
@@ -5823,6 +6301,17 @@ where
     results
 }
 
+fn keyspace_boundary_split_keys(start_key: &[u8], end_key: &[u8]) -> Vec<Vec<u8>> {
+    let mut keys = vec![];
+    if !start_key.is_empty() {
+        keys.push(start_key.to_vec());
+    }
+    if !end_key.is_empty() && !end_key.iter().all(|b| *b == u8::MAX) && end_key != start_key {
+        keys.push(end_key.to_vec());
+    }
+    keys
+}
+
 fn restore_snapshots(
     tag: &str,
     runtime: &Runtime,
@@ -6197,8 +6686,11 @@ fn estimate_snapshot_size<'a>(
     (snapshots_size, need_calibrate)
 }
 
-fn make_keyspace_tag(source_keyspace_id: u32, target_keyspace_id: u32) -> String {
-    format!("{}->{}", source_keyspace_id, target_keyspace_id)
+fn make_keyspace_identity_tag(
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
+) -> String {
+    format!("{source_identity}->{target_identity}")
 }
 
 struct PeerPreprocessor {
@@ -6327,7 +6819,7 @@ mod tests {
         collections::BTreeMap, convert::Infallible, net::TcpListener, sync::atomic::AtomicUsize,
     };
 
-    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+    use api_version::{ActiveLayout, api_v2::KEYSPACE_PREFIX_LEN};
     use hyper::{
         Response, Server,
         service::{make_service_fn, service_fn},
@@ -6591,7 +7083,7 @@ mod tests {
     }
 
     struct RegionScanPdClient {
-        region: pdpb::Region,
+        regions: Vec<pdpb::Region>,
     }
 
     impl PdClient for RegionScanPdClient {
@@ -6601,8 +7093,8 @@ mod tests {
             _end_key: Vec<u8>,
             _limit: usize,
         ) -> pd_client::PdFuture<Vec<pdpb::Region>> {
-            let region = self.region.clone();
-            Box::pin(async move { Ok(vec![region]) })
+            let regions = self.regions.clone();
+            Box::pin(async move { Ok(regions) })
         }
     }
 
@@ -6913,7 +7405,7 @@ mod tests {
         let mut scanned_region = pdpb::Region::default();
         scanned_region.set_region(region);
         let pd_client = RegionScanPdClient {
-            region: scanned_region,
+            regions: vec![scanned_region],
         };
 
         let runtime = Runtime::new().unwrap();
@@ -6997,7 +7489,10 @@ mod tests {
     }
 
     fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
-        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let (keyspace_start, keyspace_end) = RestoreKeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits")
+            .keyspace_range()
+            .unwrap();
         let mut snapshot = pb::Snapshot::new();
         snapshot.set_outer_start(keyspace_start);
         snapshot.set_outer_end(keyspace_end);
@@ -7256,6 +7751,316 @@ mod tests {
         expected.resize(32, 11);
 
         assert_eq!(resolved.export(), MasterKey::new(&expected).export());
+    }
+
+    #[test]
+    fn test_apiv3_restore_does_not_skip_store_by_bare_keyspace_size() {
+        let mut store = rfenginepb::StoreBackupMeta::new();
+        store
+            .mut_keyspace_size()
+            .insert(7, rfenginepb::BackupSize::new());
+
+        let legacy_identity = RestoreKeyspaceIdentity::new(0, 42).unwrap();
+        assert!(BackupCluster::should_skip_store_by_keyspace_size(
+            &store,
+            legacy_identity,
+            false
+        ));
+
+        let apiv3_identity = RestoreKeyspaceIdentity::new(81, 42).unwrap();
+        assert!(!BackupCluster::should_skip_store_by_keyspace_size(
+            &store,
+            apiv3_identity,
+            false
+        ));
+        assert!(!BackupCluster::should_skip_store_by_keyspace_size(
+            &store,
+            legacy_identity,
+            true
+        ));
+    }
+
+    #[test]
+    fn test_apiv3_restore_bare_keyspace_boundary_range() {
+        const KEYSPACE_ID: u32 = 0x100272;
+
+        let (bare_start, bare_end) =
+            BackupCluster::bare_keyspace_boundary_range(KEYSPACE_ID).unwrap();
+        assert_eq!(bare_start, vec![b'x', 0x10, 0x02, 0x72]);
+        assert_eq!(bare_end, vec![b'x', 0x10, 0x02, 0x73]);
+
+        assert_eq!(
+            (bare_start, bare_end),
+            ApiV2::get_keyspace_range_by_id(KEYSPACE_ID)
+        );
+    }
+
+    #[test]
+    fn test_apiv3_restore_identity_uses_keyspace_boundary_range() {
+        const NAMESPACE_ID: u32 = 81;
+        const KEYSPACE_ID: u32 = 0x100272;
+
+        let identity = RestoreKeyspaceIdentity::new(NAMESPACE_ID, KEYSPACE_ID).unwrap();
+        let (start, end) = identity.keyspace_range().unwrap();
+        let (bare_start, bare_end) =
+            BackupCluster::bare_keyspace_boundary_range(KEYSPACE_ID).unwrap();
+
+        assert_eq!((start, end), (bare_start, bare_end));
+        assert_eq!(identity.keyspace_prefix_len().unwrap(), KEYSPACE_PREFIX_LEN);
+    }
+
+    #[test]
+    fn test_restore_range_overlap_accepts_covering_full_shard() {
+        let requested_start = vec![b'x', 0x10, 0x02, 0x72];
+        let requested_end = vec![b'x', 0x10, 0x02, 0x73];
+
+        assert!(ranges_overlap(
+            &requested_start,
+            &requested_end,
+            &[],
+            GLOBAL_SHARD_END_KEY
+        ));
+        assert!(ranges_overlap(
+            &requested_start,
+            &requested_end,
+            &[b'x', 0x10, 0x02, 0x72, b'a'],
+            &[b'x', 0x10, 0x02, 0x72, b'z']
+        ));
+        assert!(!ranges_overlap(
+            &requested_start,
+            &requested_end,
+            &[b'x', 0x10, 0x02, 0x73],
+            &[b'x', 0x10, 0x02, 0x74]
+        ));
+    }
+
+    fn test_backup_cluster_for_verify(
+        keyspace_start: &[u8],
+        keyspace_end: &[u8],
+        shard_ranges: Vec<(u64, &[u8], &[u8])>,
+    ) -> BackupCluster {
+        const VERIFY_KEYSPACE_ID: u32 = 42;
+
+        let pd_client: Arc<dyn PdClient> = Arc::new(MockPdClient);
+        let mut shards = HashMap::default();
+        let mut sorted_shards = Vec::new();
+        for (id, start, end) in shard_ranges {
+            let mut shard = BackupShard::default();
+            shard.region_id = id;
+            shard.meta.range = ShardRange::new(start, end);
+            sorted_shards.push(id);
+            shards.insert(id, shard);
+        }
+
+        BackupCluster {
+            tag: "test".to_owned(),
+            path: TempDirBuilder::new()
+                .prefix("verify-shards-test")
+                .tempdir()
+                .unwrap()
+                .path()
+                .to_path_buf(),
+            pd_client: pd_client.clone(),
+            pd_control: None,
+            dfs: Arc::new(new_test_s3fs(b"")),
+            security_conf: SecurityConfig::default(),
+            master_key: MasterKey::new(&[0; 32]),
+            source_cluster_id: 1,
+            keyspace_id: VERIFY_KEYSPACE_ID,
+            target_keyspace_id: VERIFY_KEYSPACE_ID + 1,
+            keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(VERIFY_KEYSPACE_ID)
+                .unwrap(),
+            target_keyspace_identity: RestoreKeyspaceIdentity::from_keyspace_id(
+                VERIFY_KEYSPACE_ID + 1,
+            )
+            .unwrap(),
+            keyspace_start: keyspace_start.to_vec(),
+            keyspace_end: keyspace_end.to_vec(),
+            use_bare_keyspace_boundary: true,
+            truncate_ts: 0,
+            archive_reader: None,
+            raft_engines: Default::default(),
+            store_configs: Default::default(),
+            kv_engine: None,
+            shards,
+            raw_metas: Default::default(),
+            store_shards: Default::default(),
+            shards_store_map: None,
+            static_region_metas: Default::default(),
+            sorted_shards,
+            shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
+            shards_need_reset_columnar: Default::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
+            restore_encryption_meta: None,
+            meta_applier: None,
+            meta_sender: None,
+            tolerated_err: 0,
+            txn_chunk_ids_in_wal: None,
+            load_all_tables: false,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
+            override_dfs: None,
+        }
+    }
+
+    #[test]
+    fn test_verify_snapshot_shards_accepts_covering_subrange_shard() {
+        let cluster = test_backup_cluster_for_verify(b"b", b"c", vec![(1, b"", b"z")]);
+
+        cluster.verify_snapshot_shards().unwrap();
+    }
+
+    #[test]
+    fn test_verify_snapshot_shards_rejects_uncovered_requested_start() {
+        let cluster = test_backup_cluster_for_verify(b"b", b"e", vec![(1, b"c", b"f")]);
+
+        assert!(cluster.verify_snapshot_shards().is_err());
+    }
+
+    #[test]
+    fn test_verify_snapshot_shards_rejects_gap_inside_requested_range() {
+        let cluster =
+            test_backup_cluster_for_verify(b"b", b"f", vec![(1, b"a", b"c"), (2, b"d", b"g")]);
+
+        assert!(cluster.verify_snapshot_shards().is_err());
+    }
+
+    #[test]
+    fn test_apiv3_restore_target_range_uses_keyspace_boundary() {
+        const NAMESPACE_ID: u32 = 81;
+        const SOURCE_KEYSPACE_ID: u32 = 0x1002fd;
+        const TARGET_KEYSPACE_ID: u32 = 0x100307;
+
+        let target_keyspace_identity =
+            RestoreKeyspaceIdentity::new(NAMESPACE_ID, TARGET_KEYSPACE_ID).unwrap();
+        let (target_start, target_end) = target_keyspace_identity.keyspace_range().unwrap();
+        let (bare_target_start, bare_target_end) =
+            BackupCluster::bare_keyspace_boundary_range(TARGET_KEYSPACE_ID).unwrap();
+
+        let pd_client: Arc<dyn PdClient> = Arc::new(MockPdClient);
+        let cluster = BackupCluster {
+            tag: "test".to_owned(),
+            path: TempDirBuilder::new()
+                .prefix("restore-keyspace-test")
+                .tempdir()
+                .unwrap()
+                .path()
+                .to_path_buf(),
+            pd_client: pd_client.clone(),
+            pd_control: None,
+            dfs: Arc::new(new_test_s3fs(b"")),
+            security_conf: SecurityConfig::default(),
+            master_key: MasterKey::new(&[0; 32]),
+            source_cluster_id: 1,
+            keyspace_id: SOURCE_KEYSPACE_ID,
+            target_keyspace_id: TARGET_KEYSPACE_ID,
+            keyspace_identity: RestoreKeyspaceIdentity::new(NAMESPACE_ID, SOURCE_KEYSPACE_ID)
+                .unwrap(),
+            target_keyspace_identity,
+            keyspace_start: vec![],
+            keyspace_end: vec![],
+            use_bare_keyspace_boundary: true,
+            truncate_ts: 0,
+            archive_reader: None,
+            raft_engines: Default::default(),
+            store_configs: Default::default(),
+            kv_engine: None,
+            shards: Default::default(),
+            raw_metas: Default::default(),
+            store_shards: Default::default(),
+            shards_store_map: None,
+            static_region_metas: Default::default(),
+            sorted_shards: Default::default(),
+            shards_need_flush: Default::default(),
+            shards_need_truncate: Default::default(),
+            shards_need_reset_columnar: Default::default(),
+            restored_schema: None,
+            derived_metadata_retention: None,
+            restore_encryption_meta: None,
+            meta_applier: None,
+            meta_sender: None,
+            tolerated_err: 0,
+            txn_chunk_ids_in_wal: None,
+            load_all_tables: false,
+            id_allocator: Arc::new(PdIdAllocator::new(pd_client)),
+            override_dfs: None,
+        };
+
+        assert_eq!(
+            cluster.target_region_range().unwrap(),
+            (bare_target_start.clone(), bare_target_end.clone())
+        );
+        assert_eq!(cluster.target_region_range().unwrap().0, target_start);
+        assert_eq!(cluster.target_region_range().unwrap().1, target_end);
+        assert_eq!(
+            cluster.target_inner_key_off(),
+            target_keyspace_identity.keyspace_prefix_len().unwrap()
+        );
+        assert_eq!(cluster.target_inner_key_off(), KEYSPACE_PREFIX_LEN);
+    }
+
+    #[test]
+    fn test_apiv3_restore_remaps_bare_boundary_shard_range() {
+        const NAMESPACE_ID: u32 = 81;
+        const KEYSPACE_ID: u32 = 0x10027f;
+
+        let requested_identity = RestoreKeyspaceIdentity::new(NAMESPACE_ID, KEYSPACE_ID).unwrap();
+        let (requested_start, requested_end) = requested_identity.keyspace_range().unwrap();
+        let (bare_start, bare_end) =
+            BackupCluster::bare_keyspace_boundary_range(KEYSPACE_ID).unwrap();
+
+        let mut snapshot = pb::Snapshot::new();
+        snapshot.set_outer_start(bare_start.clone());
+        snapshot.set_outer_end(bare_end.clone());
+
+        let mut raw_meta = pb::ChangeSet::new();
+        raw_meta.set_shard_id(33454);
+        raw_meta.set_shard_ver(413);
+        raw_meta.set_snapshot(snapshot);
+
+        let mut shard = BackupShard {
+            region_id: 33454,
+            store_id: 1001,
+            peer_id: 33455,
+            need_flush: false,
+            meta: ShardMeta::new(1001, &raw_meta),
+            raw_meta: Some(raw_meta),
+            raft_state: RaftState::default(),
+        };
+
+        BackupCluster::remap_bare_boundary_shard_range(
+            &mut shard,
+            &bare_start,
+            &bare_end,
+            &requested_start,
+            &requested_end,
+        )
+        .unwrap();
+
+        assert_eq!(shard.start(), requested_start.as_slice());
+        assert_eq!(shard.end(), requested_end.as_slice());
+        assert_eq!(
+            shard
+                .raw_meta
+                .as_ref()
+                .unwrap()
+                .get_snapshot()
+                .get_outer_start(),
+            requested_start.as_slice()
+        );
+        assert_eq!(
+            shard
+                .raw_meta
+                .as_ref()
+                .unwrap()
+                .get_snapshot()
+                .get_outer_end(),
+            requested_end.as_slice()
+        );
+
+        assert_eq!(shard.meta.range.outer_start, requested_start);
+        assert_eq!(shard.meta.range.outer_end, requested_end);
     }
 
     #[test]
@@ -7669,25 +8474,37 @@ mod tests {
             shard.region_id = tuple.0;
             shard.meta.ver = tuple.1;
             let outer_start = if tuple.2 == "00" {
-                ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID)
+                ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                        .expect("keyspace id must fit in 24 bits"),
+                )
             } else {
                 [
-                    ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID),
+                    ActiveLayout::keyspace_start_key(
+                        api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                            .expect("keyspace id must fit in 24 bits"),
+                    ),
                     tuple.2.as_bytes().to_vec(),
                 ]
                 .concat()
             };
             let outer_end = if tuple.3 == "99" {
-                ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID + 1)
+                ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                )
             } else {
                 [
-                    ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID),
+                    ActiveLayout::keyspace_start_key(
+                        api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                            .expect("keyspace id must fit in 24 bits"),
+                    ),
                     tuple.3.as_bytes().to_vec(),
                 ]
                 .concat()
             };
             shard.meta.range = ShardRange::new(&outer_start, &outer_end);
-            shard.meta.inner_key_off = 4;
+            shard.meta.inner_key_off = ActiveLayout::PREFIX_LEN;
             shard
         };
 
@@ -7915,9 +8732,56 @@ mod tests {
         test_align_target_regions_helper(true);
     }
 
+    #[test]
+    fn test_keyspace_boundary_split_keys() {
+        assert_eq!(
+            keyspace_boundary_split_keys(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]),
+            vec![vec![b'x', 0, 0, 1], vec![b'x', 0, 0, 2]]
+        );
+        assert_eq!(
+            keyspace_boundary_split_keys(&[], &[b'x', 0, 0, 2]),
+            vec![vec![b'x', 0, 0, 2]]
+        );
+        assert_eq!(
+            keyspace_boundary_split_keys(&[b'x', 0, 0, 1], &[u8::MAX; 8]),
+            vec![vec![b'x', 0, 0, 1]]
+        );
+    }
+
+    #[test]
+    fn test_get_target_regions_accepts_exact_keyspace_range() {
+        let start = vec![b'x', 0, 0, 1];
+        let middle = vec![b'x', 0, 0, 2];
+        let end = vec![b'x', 0, 0, 3];
+        let regions = [(&start, &middle), (&middle, &end)]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (start, end))| {
+                let mut region = metapb::Region::default();
+                region.set_id(index as u64 + 1);
+                region.set_start_key(Key::from_raw(start).into_encoded());
+                region.set_end_key(Key::from_raw(end).into_encoded());
+                let mut scanned_region = pdpb::Region::default();
+                scanned_region.set_region(region);
+                scanned_region
+            })
+            .collect();
+        let pd_client = RegionScanPdClient { regions };
+        let runtime = Runtime::new().unwrap();
+        let regions = runtime
+            .block_on(get_target_regions(&pd_client, &start, &end))
+            .unwrap();
+
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].raw_start, start);
+        assert_eq!(regions[0].raw_end, middle);
+        assert_eq!(regions[1].raw_start, middle);
+        assert_eq!(regions[1].raw_end, end);
+    }
+
     fn test_align_target_regions_helper(inner_key_off_enabled: bool) {
         let inner_key_off = if inner_key_off_enabled {
-            KEYSPACE_PREFIX_LEN
+            ActiveLayout::PREFIX_LEN
         } else {
             0
         };

@@ -260,7 +260,7 @@ impl RegionTxnLatch {
 
 #[cfg(test)]
 mod tests {
-    use api_version::ApiV2;
+    use api_version::ActiveLayout;
     use kvengine::{
         EncryptionState, GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
@@ -281,8 +281,9 @@ mod tests {
         let global_latches = GlobalLatches::new(1024);
 
         let key_1_str = "x001abc";
-        let keyspace_1 =
-            ApiV2::get_u32_keyspace_id_by_key(key_1_str.as_bytes()).unwrap_or_default();
+        let keyspace_1 = ActiveLayout::parse_keyspace_identity(key_1_str.as_bytes())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         let mut lock_1 = Lock::new(keyspace_1, &[Key::from_raw(key_1_str.as_bytes())], None);
         assert!(global_latches.acquire(&mut lock_1, 1));
 
@@ -296,8 +297,9 @@ mod tests {
         assert!(global_latches.acquire(&mut lock_1_conflict, 2));
 
         let key_2_str = "x002abc";
-        let keyspace_2 =
-            ApiV2::get_u32_keyspace_id_by_key(key_2_str.as_bytes()).unwrap_or_default();
+        let keyspace_2 = ActiveLayout::parse_keyspace_identity(key_2_str.as_bytes())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         let mut lock_2 = Lock::new(keyspace_2, &[Key::from_raw(key_2_str.as_bytes())], None);
 
         // The key hash is calculated with keyspace prefix trimmed, so the hashes should

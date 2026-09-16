@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut, Bytes};
 use encryption::{DecrypterReader, EncrypterWriter, Iv};
 use futures::executor;
@@ -1419,7 +1419,7 @@ impl BuildingWorker {
     fn read_batch(&mut self, merge_iter: &mut MergeIterator, batch_size: usize) -> Result<Vec<u8>> {
         let mut buf = Vec::with_capacity(batch_size);
         let mut pre_range_prefix = vec![];
-        let table_prefix_offset = KEYSPACE_PREFIX_LEN - self.task_ctx.inner_key_off.unwrap();
+        let table_prefix_offset = ActiveLayout::PREFIX_LEN - self.task_ctx.inner_key_off.unwrap();
         let split_by_table = self.config.building_worker_num == 1;
         while merge_iter.valid() {
             let key = merge_iter.key();

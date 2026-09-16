@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use api_version::api_v2::{KEYSPACE_PREFIX_LEN, TIDB_META_KEY_PREFIX};
+use api_version::{ActiveLayout, api_v2::TIDB_META_KEY_PREFIX};
 use dashmap::DashSet;
 use kvengine::table::InnerKey;
 use merged_engine::PinnedShardPolicy;
@@ -47,15 +47,18 @@ pub(in crate::worker) struct TidbMetaPinnedShardPolicy {}
 impl TidbMetaPinnedShardPolicy {
     // Keep this aligned with `kvengine::table::InnerKey::trim_keyspace`.
     fn trim_keyspace(key: &[u8]) -> &[u8] {
-        if ApiV2::is_txn_key(key) {
-            &key[KEYSPACE_PREFIX_LEN..]
+        if ActiveLayout::is_txn_key(key) {
+            &key[ActiveLayout::PREFIX_LEN..]
         } else {
             key
         }
     }
 
     fn tidb_meta_key_range_raw(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
-        let prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let mut start = Vec::with_capacity(prefix.len() + 1);
         start.extend_from_slice(&prefix);
         start.push(TIDB_META_KEY_PREFIX);
@@ -90,8 +93,9 @@ impl PinnedShardPolicy for TidbMetaPinnedShardPolicy {
     }
 
     fn should_pin_region(&self, region: &metapb::Region) -> bool {
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         let (start_enc, end_enc) = Self::tidb_meta_key_range_encoded(keyspace_id);
         // Region keys are memcomparable-encoded, so direct encoded-range
         // intersection preserves correctness without decoding bytes.
@@ -199,8 +203,9 @@ impl RegionChangeObserver for PinnedRegionObserver {
 
         let region = context.region();
         let region_id = region.get_id();
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
 
         if !self.enabled_keyspaces.contains(&keyspace_id) {
             return;
@@ -424,8 +429,9 @@ impl ReplicationWorker {
         }
 
         let region = region_state.get_region();
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         if !self.keyspaces.contains_key(&keyspace_id) {
             return None;
         }
@@ -999,7 +1005,10 @@ mod tests {
     fn test_should_pin_snapshot_non_default_keyspace() {
         let policy = TidbMetaPinnedShardPolicy::default();
         let keyspace_id = 7;
-        let mut prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let mut prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
 
         let mut pinned = kvenginepb::Snapshot::default();
         let mut start = prefix.clone();
