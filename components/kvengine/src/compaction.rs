@@ -4711,10 +4711,13 @@ async fn load_table_files_from_dfs(
     sst_level: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
 ) -> Result<Vec<Arc<dyn File>>> {
     // Route per id. An id goes through IA only when the caller declared this a
-    // level AND the request carries IA-eligible metadata for it.
+    // level AND the request carries IA-eligible metadata for it. Opened once per
+    // id, since a repeated id would put its segments on the ring twice.
+    let mut seen_ids = HashSet::new();
     let ia_inputs: Vec<(u64, FileMeta)> = match sst_level {
         Some((_, input_files)) => tbl_ids
             .iter()
+            .filter(|id| seen_ids.insert(**id))
             .filter_map(|id| input_files.get(id).map(|fm| (*id, fm.clone())))
             .filter(|(_, fm)| fm.can_use_ia_for_compaction())
             .collect(),
@@ -4771,10 +4774,10 @@ async fn load_table_files_from_dfs(
         }
     }
 
-    // Reassemble in `tbl_ids` order: `files_to_tables` is positional.
-    // Safe: every id went into exactly one of `non_ia_inputs` or `ia_inputs`,
-    // and both loads insert one file per id.
-    let files: Vec<Arc<dyn File>> = tbl_ids.iter().map(|id| by_id.remove(id).unwrap()).collect();
+    // Reassemble in `tbl_ids` order: `files_to_tables` is positional. A repeated
+    // id gets the same file again, as whole-file loading always did.
+    // Safe: every id went into `non_ia_inputs` or `ia_inputs`, and both insert it.
+    let files: Vec<Arc<dyn File>> = tbl_ids.iter().map(|id| by_id[id].clone()).collect();
     debug_assert_eq!(files.len(), tbl_ids.len());
     Ok(files)
 }
@@ -9998,6 +10001,43 @@ mod tests {
                 total_entries, 1500,
                 "expected every input entry in the output"
             );
+        });
+    }
+
+    /// A request that repeats an input id must not panic the worker. Whole-file
+    /// loading always returned the file once per position; both routes must.
+    #[test]
+    fn test_load_table_files_tolerates_a_repeated_id() {
+        let _serial = super::prefetch::metrics_test_lock();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        rt.block_on(async {
+            let req = l1_plus_request_over(&fs, 1, 1).await;
+            let opts = dfs::Options::default();
+
+            let whole = load_table_files_from_dfs(&[11, 12, 11], fs.clone(), opts, None)
+                .await
+                .unwrap();
+            let whole_ids: Vec<u64> = whole.iter().map(|f| f.id()).collect();
+            assert_eq!(whole_ids, vec![11, 12, 11]);
+
+            let prefetcher = Arc::new(Prefetcher::new(no_cache_source(fs.clone(), &rt), 2));
+            let ia = load_table_files_from_dfs(
+                &[11, 12, 11],
+                fs.clone(),
+                opts,
+                Some((&prefetcher, &req.input_files)),
+            )
+            .await
+            .unwrap();
+            let ia_ids: Vec<u64> = ia.iter().map(|f| f.id()).collect();
+            assert_eq!(ia_ids, vec![11, 12, 11]);
         });
     }
 

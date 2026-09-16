@@ -121,6 +121,11 @@ impl CompactionLimiterConfig {
         if self.max_queue_size == 0 {
             return Err("max queue size must be greater than 0".into());
         }
+        // A 64 MiB blob table is 16 segments, so a deeper ring holds the whole
+        // file and no longer saves memory; it also bounds `depth + 1` arithmetic.
+        if self.prefetch_segments > 16 {
+            return Err("prefetch-segments must be at most 16".into());
+        }
         Ok(())
     }
 }

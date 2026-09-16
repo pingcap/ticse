@@ -419,6 +419,12 @@ impl Prefetcher {
                     "prefetch: blob table {file_id} footer not match"
                 )));
             }
+            if meta_off != footer.index_offset as u64 {
+                return Err(Error::IaMgr(format!(
+                    "prefetch: blob table {file_id} meta offset {meta_off} does not match footer {}",
+                    footer.index_offset
+                )));
+            }
             let offsets = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
             let mut segments = vec![];
             let mut ranges = HashMap::new();
@@ -466,6 +472,14 @@ impl SstLayout {
         if !footer.is_match() {
             return Err(Error::IaMgr(format!(
                 "prefetch: sst {file_id} footer not match"
+            )));
+        }
+        // The meta offset comes from the request, and every offset below is read
+        // relative to it; a wrong one would underflow instead of failing cleanly.
+        if meta_off != footer.meta_offset() as u64 {
+            return Err(Error::IaMgr(format!(
+                "prefetch: sst {file_id} meta offset {meta_off} does not match footer {}",
+                footer.meta_offset()
             )));
         }
         let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
@@ -1168,6 +1182,54 @@ mod tests {
             assert!(
                 abort_handle.is_finished(),
                 "dropping the buffer must abort its in-flight fetch"
+            );
+        });
+    }
+
+    /// The meta offset comes from the request. One that disagrees with the
+    /// footer must fail the open, not underflow the offset arithmetic.
+    #[test]
+    fn test_open_rejects_a_meta_offset_that_disagrees_with_the_footer() {
+        use crate::{WRITE_CF, table::sstable::test_util::new_table_builder_for_test};
+
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let sst_id = 41;
+        let mut builder = new_table_builder_for_test(sst_id);
+        for i in 0..100 {
+            let key = format!("{:08}", i);
+            let value_buf = crate::table::Value::encode_buf(0u8, &[0], 1, key.as_bytes());
+            builder
+                .add(
+                    crate::table::InnerKey::from_inner_buf(key.as_bytes()),
+                    &crate::table::Value::decode(value_buf.as_slice()),
+                    None,
+                )
+                .unwrap();
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        runtime
+            .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
+            .unwrap();
+        let source = no_cache_manager_over(fs.clone(), &runtime);
+        runtime.block_on(async {
+            let file_meta = FileMeta {
+                cf: WRITE_CF as i8,
+                level: 2,
+                file_type: FileType::Sst,
+                table_meta_off: res.meta_offset + 1,
+                ..Default::default()
+            };
+            let prefetcher = Arc::new(Prefetcher::new(source, 2));
+            let err = prefetcher
+                .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
+                .await
+                .err();
+            assert!(
+                matches!(&err, Some(Error::IaMgr(msg)) if msg.contains("does not match footer")),
+                "unexpected result: {err:?}"
             );
         });
     }

@@ -472,11 +472,12 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn test_validate_rejects_no_cache_ia_mode_on_tikv_server() {
         let mut cfg = Config::default();
-        cfg.ia.mode = crate::ia::util::IaMode::NoCache;
+        cfg.ia.mode = IaMode::NoCache;
         let err = cfg.validate().unwrap_err();
         assert!(
             format!("{err}").contains("must be `cached` or `disabled`"),
@@ -484,7 +485,15 @@ mod tests {
             err
         );
     }
-    use super::*;
+
+    #[test]
+    fn test_validate_accepts_disabled_ia_mode_with_default_caps() {
+        // The server defaults to non-zero caps; `disabled` alone must be enough.
+        let mut cfg = Config::default();
+        assert!(!cfg.ia.mem_cap.is_zero());
+        cfg.ia.mode = IaMode::Disabled;
+        cfg.validate().unwrap();
+    }
 
     #[test]
     fn test_remote_coprocessor_topn_max_pushdown_rows_default() {

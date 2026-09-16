@@ -1229,6 +1229,11 @@ impl Config {
         {
             return Err("ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into());
         }
+        // A no-cache manager serves compaction fetches only; zero permits would
+        // hang every IA compaction on its first segment.
+        if self.ia.mode == IaMode::NoCache && self.ia.dfs_concurrency == 0 {
+            return Err("ia.dfs-concurrency must be positive when ia.mode = \"no-cache\"".into());
+        }
         Ok(())
     }
 
@@ -1449,6 +1454,30 @@ report-wru = false
         let mut cfg: Config =
             toml::from_str("[compaction-limiter]\nprefetch-segments = 0\n").unwrap();
         assert_eq!(cfg.compaction_limiter.prefetch_segments, 0);
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_bounds_prefetch_segments() {
+        let mut cfg: Config =
+            toml::from_str("[compaction-limiter]\nprefetch-segments = 16\n").unwrap();
+        cfg.validate().unwrap();
+        let mut cfg: Config =
+            toml::from_str("[compaction-limiter]\nprefetch-segments = 17\n").unwrap();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_dfs_concurrency_under_no_cache() {
+        let mut cfg = config_with_ia(IaMode::NoCache, "0%", "0%");
+        cfg.validate().unwrap();
+        cfg.ia.dfs_concurrency = 0;
+        let err = cfg.validate().unwrap_err();
+        assert!(format!("{err}").contains("dfs-concurrency"), "{}", err);
+
+        // `cached` without caps builds no manager, so zero permits are harmless.
+        let mut cfg = config_with_ia(IaMode::Cached, "0%", "0%");
+        cfg.ia.dfs_concurrency = 0;
         cfg.validate().unwrap();
     }
 }

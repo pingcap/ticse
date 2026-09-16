@@ -658,17 +658,15 @@ impl IaManagerCore {
         })
     }
 
-    /// Fetches one segment straight from DFS. Reads nothing from the cache and
-    /// writes nothing to it. Used by compaction, which reads each byte once.
-    ///
-    /// No per-keyspace permit and no read-segment stats: compaction is not a
-    /// tenant read, and counting these as cache misses would dilute the IA
-    /// hit rate. The prefetch metrics cover this path instead.
+    /// Fetches one segment straight from DFS, bypassing the cache both ways;
+    /// used by compaction, which reads each byte once. No per-keyspace
+    /// permit and no read-segment stats: compaction is not a tenant read,
+    /// and counting it as cache misses would dilute the IA hit rate.
     pub async fn fetch_segment(&self, ident: FileSegmentIdent, ftype: FileType) -> Result<Bytes> {
         let _permit = self.acquire_concurrency_permit(None).await;
-        // Keep the throttle, but it is not the download ceiling: production sets
-        // `remote-read-max-throughput = 0`, which maps to infinity. The real
-        // ceiling is the pod's network cap, outside this code.
+        // Compaction reads share the remote-read throttle with tenant reads. The
+        // default is 500 MiB/s, which a fast blob compaction can exceed; the
+        // whole-file path does not go through this throttle yet.
         let charge = self.io_limiter.throttle_remote_read(ident.size()).await;
         let opts = dfs::Options::default()
             .with_type(ftype)
