@@ -10,7 +10,7 @@ use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 pub use raftstore::store::Config as RaftStoreConfig;
 use regex::Regex;
 use tikv_util::{
-    config::{self, ReadableDuration, ReadableSize, VersionTrack},
+    config::{self, ReadableDuration, ReadableSize, VersionTrack, cpu_tier_for_default_config},
     sys::SysQuota,
 };
 
@@ -25,14 +25,8 @@ const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
 fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
-    const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
-    // For example, a 16-core TiDB X machine reserves one core for sidecars,
-    // leaving a 15-core quota for TiKV.
-    const RESERVED_CPU_CORES: f64 = 1.0;
-
-    // TiDB X reserves one machine core for sidecars. Add it back before applying
-    // the original floor-based tier calculation.
-    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
+    const DEFAULT_CPU_QUOTA_UNIT: usize = 8;
+    cpu_tier_for_default_config(cpu_quota, DEFAULT_CPU_QUOTA_UNIT)
 }
 
 fn calculate_grpc_concurrency() -> usize {
