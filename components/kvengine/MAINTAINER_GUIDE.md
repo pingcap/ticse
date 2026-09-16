@@ -1512,9 +1512,12 @@ Why:
   feed bytes and later hand off completion ownership.
 - S3 retry delays use one bounded exponential-backoff helper. It saturates
   defensively so malformed settings cannot overflow the retry calculation.
-- S3 multipart upload uses the same AWS CRC32 checksum representation as
-  single-object uploads. Uploaded part metadata carries the optional checksum
-  through to the complete request.
+- Object writes carry an integrity check the store verifies and rejects on
+  mismatch. AWS is sent CRC-32 as `x-amz-checksum-crc32` and GCS is sent CRC-32C
+  as `x-goog-hash`; the two are different polynomials, so `PutChecksum` records
+  which one a value was computed with and picks the header from that. Single
+  uploads and multipart parts use the same path. Only AWS repeats the checksum
+  in the complete request - GCS verifies each part as it arrives.
 
 ### 24.2 File Naming And Directories
 

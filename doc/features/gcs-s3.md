@@ -51,5 +51,20 @@ A file left with a stale custom time would keep the lifecycle rule armed while
 in use, and could never be marked again: the next deletion would have to move
 custom time backwards.
 
+## Write integrity
+
+Every object write carries a checksum that GCS recomputes and compares, so a
+write corrupted in transit is rejected rather than stored. A mismatch fails the
+request with `CrcMismatch` and the object does not appear.
+
+GCS verifies CRC-32C (Castagnoli) under `x-goog-hash`, while AWS verifies CRC-32
+(ISO-HDLC) under `x-amz-checksum-crc32`. Those are different numbers over the
+same bytes, so `PutChecksum` carries the polynomial alongside the value and the
+header follows from the variant. GCS ignores the AWS header outright: sending it
+there returns 200 and checks nothing.
+
+Multipart parts take the same path, and GCS checks each part as it is uploaded,
+so the completion request repeats the checksum only for AWS.
+
 References: [lifecycle conditions](https://docs.cloud.google.com/storage/docs/lifecycle#conditions),
 [object metadata](https://docs.cloud.google.com/storage/docs/metadata).
