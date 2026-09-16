@@ -20,7 +20,6 @@ use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
-    retry::sleep_async,
     sys::disk,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
@@ -1375,7 +1374,7 @@ impl IaManager {
             if pending_tasks == 0 {
                 return Ok(());
             }
-            sleep_async(Duration::from_millis(100)).await;
+            tikv_util::retry::sleep_async(Duration::from_millis(100)).await;
         }
         Err(Error::IaMgr("wait for pending tasks timeout".to_string()))
     }

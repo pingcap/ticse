@@ -1511,15 +1511,34 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- S3-backed DFS also speaks the GCS XML API through the
+  `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
+  empty signing region to `auto`.
+- `DFS_GCS_AUTH_MODE=oauth` sends the process's own Google access token as a
+  bearer token and signs nothing; a static `DFS_S3_KEY_ID` still takes
+  precedence and is signed with SigV4. OAuth over an `http://` endpoint is
+  refused, because the token is a credential in plain text. AWS and OSS
+  credential selection is unchanged.
+- GCS logical deletion is the `x-goog-custom-time` stamp, read back by the
+  engine and matched by the bucket lifecycle rule; a rule cannot select on
+  metadata, which is why it is a timestamp and not a tag. `cse-ctl dfs-gc` only
+  marks, as on every other provider; the bucket rule reclaims. Undoing a marker
+  pins `x-goog-copy-source-generation` so the self-copy becomes a rewrite and
+  clears the stamp, which a plain metadata update cannot do; that read also
+  settles an attempt whose response was lost. `deleted` metadata from an earlier
+  version is still recognised. See [GCS operation](../../doc/features/gcs-s3.md).
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
   feed bytes and later hand off completion ownership.
 - S3 retry delays use one bounded exponential-backoff helper. It saturates
   defensively so malformed settings cannot overflow the retry calculation.
-- S3 multipart upload uses the same AWS CRC32 checksum representation as
-  single-object uploads. Uploaded part metadata carries the optional checksum
-  through to the complete request.
+- Object writes carry an integrity check the store verifies and rejects on
+  mismatch. AWS is sent CRC-32 as `x-amz-checksum-crc32` and GCS is sent CRC-32C
+  as `x-goog-hash`; the two are different polynomials, so `PutChecksum` records
+  which one a value was computed with and picks the header from that. Single
+  uploads and multipart parts use the same path. Only AWS repeats the checksum
+  in the complete request - GCS verifies each part as it arrives.
 
 ### 24.2 File Naming And Directories
 

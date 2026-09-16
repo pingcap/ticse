@@ -27,6 +27,9 @@
 - Update it only when existing guidance becomes inaccurate or a lasting architectural concept is introduced. Consolidate or replace content instead of appending history, prefer source links over duplication, and keep its size flat unless architectural complexity genuinely grows.
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
 - When creating git commits, always use `--signoff` (or `-s`).
+- For newly created source code files, add the copyright header, using the current year: `Copyright {{YYYY}} PingCAP, Inc.`
+  - Use the comment style of the file type: `// Copyright ...` for Rust/Go/C-style files, `# Copyright ...` for scripts (shell/Python/etc.).
+  - Place it at the top of the file; for scripts with a shebang (`#!...`), place it on the line after the shebang.
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
 - Add failpoint-based tests to `tests/cloud_engine_failpoints/` instead of ordinary unit or integration suites, because failpoints are global and standard Rust tests run concurrently.
 - Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.
