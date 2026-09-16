@@ -6744,6 +6744,10 @@ async fn compact_for_cf(
             // If we are not building blob tables, we can still convert blob refs to inline
             // values when the caller provides the referenced blob tables (e.g.
             // blob enabled -> disabled).
+            // Bound here, not inside the `if`: `fill_in_blob` stores a raw pointer and
+            // `read_blob_async` can return a freshly allocated buffer, so the blob must
+            // outlive the `sst_builder.add` that copies it.
+            let inlined_blob;
             if val.is_blob_ref() && !blob_tables.is_empty() {
                 let blob_ref = val.get_blob_ref();
                 let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
@@ -6752,7 +6756,7 @@ async fn compact_for_cf(
                         shard_id, blob_ref.fid, key,
                     )
                 });
-                let blob = blob_table
+                inlined_blob = blob_table
                     .read_blob_async(
                         &blob_ref,
                         true,
@@ -6761,7 +6765,7 @@ async fn compact_for_cf(
                         ctx.encryption_key.clone(),
                     )
                     .await?;
-                val.fill_in_blob(&blob);
+                val.fill_in_blob(&inlined_blob);
             }
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
@@ -9953,8 +9957,9 @@ mod tests {
         let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
         let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
         rt.block_on(async {
-            let non_ia_req = major_request_with_blobs(&non_ia_fs).await;
-            let ia_req = major_request_with_blobs(&ia_fs).await;
+            let non_ia_req =
+                major_request_with_blobs(&non_ia_fs, crate::table::NO_COMPRESSION).await;
+            let ia_req = major_request_with_blobs(&ia_fs, crate::table::NO_COMPRESSION).await;
 
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
@@ -9998,12 +10003,65 @@ mod tests {
         });
     }
 
+    /// Inlining an LZ4 blob back into an SST: `read_blob_async` returns a
+    /// freshly decompressed buffer and `fill_in_blob` keeps only its
+    /// pointer, so the buffer must outlive `sst_builder.add`. Not a
+    /// deterministic reproducer: the freed block is usually still intact
+    /// when the builder copies it.
+    #[test]
+    fn test_inlined_lz4_blob_values_match_the_input() {
+        let _serial = super::prefetch::metrics_test_lock();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
+        // and dropping one inside `block_on` panics.
+        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        rt.block_on(async {
+            let lz4 = crate::table::LZ4_COMPRESSION;
+            let non_ia_req = major_request_with_blobs(&non_ia_fs, lz4).await;
+            let ia_req = major_request_with_blobs(&ia_fs, lz4).await;
+            let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
+                .await
+                .unwrap();
+            let source = no_cache_source(ia_fs.clone(), &rt);
+            let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
+                .await
+                .unwrap();
+
+            for (fs, cs) in [(&non_ia_fs, &non_ia_cs), (&ia_fs, &ia_cs)] {
+                let creates = cs
+                    .get_major_compaction()
+                    .get_sstable_change()
+                    .get_table_creates();
+                let mut total_entries = 0;
+                for create in creates {
+                    for (key, _, value) in dump_sst(fs, create.get_id()).await {
+                        let i: usize = std::str::from_utf8(&key).unwrap().parse().unwrap();
+                        let len = if i % 100 == 0 { 6000 } else { 120 };
+                        assert_eq!(value, vec![(i % 251) as u8; len], "key {i}");
+                        total_entries += 1;
+                    }
+                }
+                assert_eq!(
+                    total_entries, 1500,
+                    "expected every input entry in the output"
+                );
+            }
+        });
+    }
+
     /// One IA-eligible L1 SST whose values live in one IA-eligible blob table.
     /// `bt_config: None` makes the compaction inline every blob back into the
     /// output SSTs, so each entry exercises the IA blob read.
-    async fn major_request_with_blobs(fs: &Arc<dyn dfs::Dfs>) -> CompactionRequest {
+    async fn major_request_with_blobs(
+        fs: &Arc<dyn dfs::Dfs>,
+        compression: u8,
+    ) -> CompactionRequest {
         use crate::table::{
-            NO_COMPRESSION,
             blobtable::{
                 blobtable::BlobTable,
                 builder::{BlobFooter, BlobTableBuilder},
@@ -10014,7 +10072,7 @@ mod tests {
         let mut req = empty_compaction_request();
         let sst_id = 31;
         let blob_id = 41;
-        let mut bt_builder = BlobTableBuilder::new(blob_id, NO_COMPRESSION, 0, 0, 4096, None);
+        let mut bt_builder = BlobTableBuilder::new(blob_id, compression, 0, 0, 4096, None);
         let mut sst_builder = new_table_builder_for_test(sst_id);
         for i in 0..1500 {
             let key = format!("{:08}", i);
