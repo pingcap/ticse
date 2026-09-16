@@ -160,6 +160,16 @@ fn test_restore_region_rejects_follower_and_stale_epoch() {
     }
     let (leader_client, context) = restore_context(&cluster);
 
+    // Malformed task identities fail before consulting Region state or Worker.
+    for length in [1, 31, 33] {
+        let mut invalid = request(context.clone());
+        invalid.set_restore_task_id(vec![42; length]);
+        assert_rpc_error(
+            leader_client.restore_region_opt(&invalid, rpc_options()),
+            RpcStatusCode::INVALID_ARGUMENT,
+        );
+    }
+
     // The follower must reject the request before any remote construction.
     let mut client = cluster.new_client();
     let region = client.get_region_by_id(context.get_region_id());
@@ -180,8 +190,10 @@ fn test_restore_region_rejects_follower_and_stale_epoch() {
     let mut stale_context = context;
     let stale_version = stale_context.get_region_epoch().get_version() - 1;
     stale_context.mut_region_epoch().set_version(stale_version);
+    let mut stale_request = request(stale_context);
+    stale_request.set_restore_task_id(vec![42; 32]);
     let response = leader_client
-        .restore_region_opt(&request(stale_context), rpc_options())
+        .restore_region_opt(&stale_request, rpc_options())
         .unwrap();
     assert!(response.get_error().has_epoch_not_match(), "{:?}", response);
     worker.assert_request_count(0);

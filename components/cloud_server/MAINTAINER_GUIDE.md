@@ -1046,6 +1046,9 @@ then submits the result through the existing `IngestFiles` callback. The origina
 Region version survives the remote build; logical outer-key crop bounds come from
 Region metadata intersected with each source's rewrite prefix domain. Store
 admission remains owned by the processing task even if the RPC caller disconnects.
+The optional 32-byte `restore_task_id` follows the original BR batch into the
+ChangeSet, without entering Worker output identity or legacy ingest properties.
+Accepting this field does not advertise durable duplicate suppression.
 
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.

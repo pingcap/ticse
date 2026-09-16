@@ -142,8 +142,14 @@ impl RestoreRegionService {
 impl<Router: 'static + RaftStoreRouter> ImportSstService<Router> {
     pub(super) async fn restore_region_task(
         self,
-        request: RestoreRegionRequest,
+        mut request: RestoreRegionRequest,
     ) -> Result<IngestResponse> {
+        if !matches!(request.get_restore_task_id().len(), 0 | 32) {
+            return Err(status(
+                RpcStatusCode::INVALID_ARGUMENT,
+                "RestoreRegion task ID must be empty or exactly 32 bytes",
+            ));
+        }
         if request.compute_size() as usize > protocol::MAX_PREPARE_REQUEST_BYTES
             || request.get_sources().len() > protocol::MAX_SOURCE_SSTS
         {
@@ -179,12 +185,13 @@ impl<Router: 'static + RaftStoreRouter> ImportSstService<Router> {
             snapshot.snapshot.get_start_key(),
             snapshot.snapshot.get_end_key(),
         );
+        let restore_task_id = request.take_restore_task_id();
         let worker_request = map_request(self.restore.cluster_id, request, &range)?;
         drop(snapshot);
         let region_id = worker_request.task_spec.region_id;
         let region_version = worker_request.task_spec.region_epoch.version;
         let result = self.restore.prepare(worker_request).await?;
-        let cs = build_ingest_change_set(region_id, region_version, result);
+        let cs = build_ingest_change_set(region_id, region_version, restore_task_id, result);
         if u64::from(cs.compute_size()) > self.raft_entry_max_size.0 {
             return Err(status(
                 RpcStatusCode::RESOURCE_EXHAUSTED,

@@ -194,6 +194,10 @@ message IngestFiles {
   Properties properties = 3;
   repeated BlobCreate BlobCreates = 4;
   uint64 max_ts = 5;
+  // Stable identity of the original BR logical file batch. Empty for ordinary
+  // ingests and old RestoreRegion clients; otherwise a 32-byte SHA-256 digest.
+  // Kept separate from properties to preserve legacy _ingest_id routing.
+  bytes restore_task_id = 6;
 }
 
 message Properties {

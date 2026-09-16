@@ -11,19 +11,23 @@ use super::worker_protocol::PrepareTaskResult;
 /// The caller must validate the result through the shared Worker protocol and
 /// preserve the request's Region version through the existing leader, version,
 /// and range checks in the ingest path.
-/// This function only moves the supplied metadata; it performs no IO or
-/// validation and does not propose the ChangeSet. The existing
+/// `restore_task_id` is the original BR batch identity, validated by the caller
+/// as empty (old clients) or 32 bytes. Carrying it does not yet suppress
+/// duplicates. This function only moves the supplied metadata; it performs no
+/// IO or validation and does not propose the ChangeSet. The existing
 /// `on_ingest_files` path replaces the bottom-level placeholders using the live
 /// shard metadata. Empty results retain an explicit `IngestFiles` operation for
 /// that same path.
 pub fn build_ingest_change_set(
     region_id: u64,
     region_version: u64,
+    restore_task_id: Vec<u8>,
     result: PrepareTaskResult,
 ) -> ChangeSet {
     let mut change_set = new_change_set(region_id, region_version);
     let ingest_files = change_set.mut_ingest_files();
     ingest_files.set_max_ts(result.max_ts);
+    ingest_files.set_restore_task_id(restore_task_id);
     ingest_files.set_table_creates(
         result
             .outputs
@@ -52,7 +56,7 @@ mod tests {
 
     fn decode_and_build(json: &[u8]) -> ChangeSet {
         let result = decode_prepare_task_result(json).unwrap();
-        let change_set = build_ingest_change_set(42, 7, result);
+        let change_set = build_ingest_change_set(42, 7, vec![42; 32], result);
         // The ingest operation and its descriptors must survive the Raft
         // protobuf boundary, including an explicitly present empty operation.
         let mut decoded = ChangeSet::default();
@@ -67,6 +71,7 @@ mod tests {
         assert_eq!(change_set.get_shard_ver(), 7);
         assert!(change_set.has_ingest_files());
         let ingest = change_set.get_ingest_files();
+        assert_eq!(ingest.get_restore_task_id(), &[42; 32]);
         assert!(!ingest.has_properties());
         assert!(ingest.get_l0_creates().is_empty());
         assert!(ingest.get_blob_creates().is_empty());
@@ -128,5 +133,19 @@ mod tests {
         let ingest = change_set.get_ingest_files();
         assert!(ingest.get_table_creates().is_empty());
         assert_eq!(ingest.get_max_ts(), 0);
+    }
+
+    #[test]
+    fn test_old_client_without_task_id_retains_regular_ingest() {
+        let result = decode_prepare_task_result(br#"{"outputs":[],"max_ts":0}"#).unwrap();
+        let change_set = build_ingest_change_set(42, 7, Vec::new(), result);
+        assert!(change_set.has_ingest_files());
+        assert!(
+            change_set
+                .get_ingest_files()
+                .get_restore_task_id()
+                .is_empty()
+        );
+        assert!(!change_set.get_ingest_files().has_properties());
     }
 }

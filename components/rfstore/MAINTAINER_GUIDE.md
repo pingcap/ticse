@@ -1038,7 +1038,9 @@ Region-orchestrated Classic Restore protocol.
   Worker result and moves its descriptors into an ordinary `IngestFiles`
   ChangeSet, including an explicit empty operation for zero output. The caller
   owns Region authority checks; the adapter performs no IO or proposal and
-  adds no ingest identity. Existing `on_ingest_files` selects live ingest levels,
+  carries the caller's stable batch identity in `IngestFiles.restore_task_id`,
+  separately from legacy `_ingest_id` properties. Identity transport alone does
+  not suppress duplicates. Existing `on_ingest_files` selects live ingest levels,
   and replica preparation continues to follow the Region's storage class.
 
 Why blacklist exists.
