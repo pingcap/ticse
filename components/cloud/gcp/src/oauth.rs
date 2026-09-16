@@ -1,4 +1,4 @@
-// Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 //! GCP OAuth access tokens for talking to the GCS XML API.
 //!

@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 //! Cloud KMS master key decryption.
 //!
@@ -20,10 +20,12 @@
 
 use std::convert::TryInto;
 
-use hyper::{Body, Client, Request, body::Bytes, client::HttpConnector};
+use hyper::{Body, Client, Request, client::HttpConnector};
 use hyper_tls::HttpsConnector;
 use serde::{Deserialize, Serialize};
 use tame_oauth::gcp::{TokenOrRequest, TokenProvider, TokenProviderWrapper};
+
+use crate::gcs::{to_hyper_request, to_oauth_response};
 
 /// Cloud KMS is a global service with regional endpoints; the key's own
 /// resource name carries its location, so the default needs no region.
@@ -207,7 +209,13 @@ async fn access_token(
             scope_hash,
             ..
         } => {
-            let resp = client.request(to_hyper_request(request)?).await?;
+            let request = to_hyper_request(request).map_err(|e| {
+                GcpKmsError::InvalidRequest(format!(
+                    "build token request: {}",
+                    std::io::Error::from(e)
+                ))
+            })?;
+            let resp = client.request(request).await?;
             let (parts, body) = resp.into_parts();
             let body = hyper::body::to_bytes(body).await?;
             let status = parts.status;
@@ -219,7 +227,15 @@ async fn access_token(
                 )));
             }
             provider
-                .parse_token_response(scope_hash, to_oauth_response(parts, body)?)
+                .parse_token_response(
+                    scope_hash,
+                    to_oauth_response(parts, body).map_err(|e| {
+                        GcpKmsError::InvalidResponse(format!(
+                            "build token response: {}",
+                            std::io::Error::from(e)
+                        ))
+                    })?,
+                )
                 .map_err(|e| GcpKmsError::Credentials(format!("parse token failed: {}", e)))?
         }
     };
@@ -229,37 +245,6 @@ async fn access_token(
         .map_err(|e| GcpKmsError::Credentials(format!("build auth header failed: {}", e)))?;
     hyper::header::HeaderValue::from_bytes(value.as_bytes())
         .map_err(|e| GcpKmsError::Credentials(format!("invalid auth header: {}", e)))
-}
-
-// tame-oauth speaks http 1.x while hyper 0.14 speaks http 0.2, so requests and
-// responses have to be rebuilt across the two. gcs.rs carries equivalent
-// helpers; they are not shared because they are written against that module's
-// RequestError, and widening that error type to serve both would touch the GCS
-// path for no benefit to it. Worth unifying if a third caller appears.
-fn to_hyper_request(request: http1::Request<Vec<u8>>) -> Result<Request<Body>, GcpKmsError> {
-    let (parts, body) = request.into_parts();
-    let mut builder = Request::builder()
-        .method(parts.method.as_str())
-        .uri(parts.uri.to_string());
-    for (name, value) in &parts.headers {
-        builder = builder.header(name.as_str(), value.as_bytes());
-    }
-    builder
-        .body(Body::from(body))
-        .map_err(|e| GcpKmsError::InvalidRequest(format!("build token request: {}", e)))
-}
-
-fn to_oauth_response(
-    parts: http::response::Parts,
-    body: Bytes,
-) -> Result<http1::Response<Bytes>, GcpKmsError> {
-    let mut builder = http1::Response::builder().status(parts.status.as_u16());
-    for (name, value) in &parts.headers {
-        builder = builder.header(name.as_str(), value.as_bytes());
-    }
-    builder
-        .body(body)
-        .map_err(|e| GcpKmsError::InvalidResponse(format!("build token response: {}", e)))
 }
 
 #[cfg(test)]

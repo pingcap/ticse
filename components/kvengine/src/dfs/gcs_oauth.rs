@@ -1,4 +1,4 @@
-// Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 //! Dispatches S3-shaped requests to GCS authenticated with an OAuth bearer
 //! token instead of a SigV4 signature.

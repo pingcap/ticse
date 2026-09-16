@@ -19,15 +19,15 @@ pub struct Config {
 
     pub s3_secret_key: String,
 
+    pub s3_bucket: String,
+
+    pub s3_region: String,
+
     /// How to authenticate to GCS: "oauth" sends the caller's own Google access
     /// token as a bearer token and signs nothing. Anything else falls back to
     /// the default credential chain, and a static DFS_S3_KEY_ID still wins over
     /// both.
     pub gcs_auth_mode: String,
-
-    pub s3_bucket: String,
-
-    pub s3_region: String,
 
     pub remote_compactor_addr: String,
 
