@@ -11,12 +11,16 @@ collections = { workspace = true }
 fail = { workspace = true }
 futures = { workspace = true }
 grpcio = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+hyper = { workspace = true }
 keys = { workspace = true }
 kvproto = { workspace = true }
 log_wrappers = { workspace = true }
 pd_client = { workspace = true }
 raft = { workspace = true }
 security = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }

@@ -74,9 +74,8 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
         assert_ne!(f1.cipher_iv, f2.cipher_iv);
         f1.cipher_iv = "".to_string().into_bytes();
         f2.cipher_iv = "".to_string().into_bytes();
-        // After RocksDB 6.12, each SST file writer writes its own session id to the
-        // generated file. The SHA will not never be the same.
-        // Detail: https://github.com/facebook/rocksdb/pull/6983
+        // Encryption metadata differs between backup runs, so file hashes are
+        // intentionally not stable.
         f1.sha256.clear();
         f2.sha256.clear();
         assert_eq!(f1, f2);
@@ -207,6 +206,8 @@ fn test_backup_and_import() {
     // Wait split applied and PD notified. Otherwise the backup can race with the
     // split.
     cluster2.wait_pd_region_count(2);
+    cluster2.wait_region_replicated(&[], 1);
+    cluster2.wait_region_replicated(b"t_key", 1);
 
     // Backup file should have same contents.
     let resps2 = backup(

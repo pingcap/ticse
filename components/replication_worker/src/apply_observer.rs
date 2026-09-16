@@ -6,8 +6,8 @@ use api_version::ActiveLayout;
 use bytes::Buf;
 use cloud_encryption::ToEncryptionState;
 use kvengine::{
-    IdVer, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
-    WriteBatch,
+    IdVer, IoType, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta,
+    WRITE_CF, WriteBatch,
     table::{
         memtable::WriteBatchEntry,
         txn_file::{SkipOpTxnFileIterator, TxnFileIterator},
@@ -154,12 +154,12 @@ impl ApplyObserver for CdcApplyObserver {
         let snap_access = self.kv.get_snap_access(region_id).unwrap();
         debug_assert_eq!(snap_access.get_version(), region_version);
         let mut event_builder = EventBuilder::new(snap_access, log_index);
-        write_cf.iterate(|entry, buf| {
-            event_builder.add_row(entry, buf);
+        write_cf.iterate(|entry, buf, value| {
+            event_builder.add_row(entry, buf, value);
         });
         let lock_cf = wb.get_cf(LOCK_CF);
-        lock_cf.iterate(|entry, buf| {
-            event_builder.add_lock(entry, buf);
+        lock_cf.iterate(|entry, buf, value| {
+            event_builder.add_lock(entry, buf, value);
         });
         let handle = self.runtime.spawn(async move {
             event_builder.fetch_old_values().await;
@@ -231,7 +231,7 @@ impl EventBuilder {
         self.snap_access.get_tag()
     }
 
-    fn add_row(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
+    fn add_row(&mut self, entry: &WriteBatchEntry, buf: &[u8], value: &[u8]) {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
@@ -239,7 +239,7 @@ impl EventBuilder {
         }
         let mut event_row = cdcpb::EventRow::default();
         event_row.set_key(entry_key.to_vec());
-        event_row.set_value(entry.value(buf).to_vec());
+        event_row.set_value(value.to_vec());
         event_row.set_commit_ts(entry.version);
         let user_meta = UserMeta::from_slice(entry.user_meta(buf));
         event_row.set_start_ts(user_meta.start_ts);
@@ -260,13 +260,13 @@ impl EventBuilder {
         );
     }
 
-    fn add_lock(&mut self, entry: &WriteBatchEntry, buf: &[u8]) {
+    fn add_lock(&mut self, entry: &WriteBatchEntry, buf: &[u8], value: &[u8]) {
         let entry_key = entry.key(buf);
         if is_index_key(entry_key) {
             // Skip index keys as CDC does not need them.
             return;
         }
-        if entry.value(buf).is_empty() {
+        if value.is_empty() {
             self.tracked_locks.push((entry_key.to_vec(), 0));
 
             trace!("{} add_lock (untrack)", self.tag();
@@ -276,7 +276,7 @@ impl EventBuilder {
             );
             return;
         }
-        let lock = match parse_lock(entry.value(buf)).unwrap() {
+        let lock = match parse_lock(value).unwrap() {
             tikv_util::Either::Left(lock) => lock,
             tikv_util::Either::Right(shared_locks) => {
                 trace!("{} add_lock (skip shared)", self.tag();
@@ -442,6 +442,7 @@ impl CdcApplyObserver {
                     &txn_file_ref,
                     is_prepared,
                     encryption_state,
+                    IoType::Export,
                 )
             });
             let txn_file = prepare_task
@@ -596,8 +597,8 @@ mod tests {
         wb.put(LOCK_CF, &outer_key_del, &delete_lock, 0, &[], 0);
 
         let lock_cf = wb.get_cf(LOCK_CF);
-        lock_cf.iterate(|entry, buf| {
-            event_builder.add_lock(entry, buf);
+        lock_cf.iterate(|entry, buf, value| {
+            event_builder.add_lock(entry, buf, value);
         });
 
         assert_eq!(
@@ -652,8 +653,8 @@ mod tests {
         wb.put(LOCK_CF, &outer_key, &shared_locks.to_bytes(), 0, &[], 0);
 
         let lock_cf = wb.get_cf(LOCK_CF);
-        lock_cf.iterate(|entry, buf| {
-            event_builder.add_lock(entry, buf);
+        lock_cf.iterate(|entry, buf, value| {
+            event_builder.add_lock(entry, buf, value);
         });
 
         assert!(event_builder.tracked_locks.is_empty());
@@ -689,8 +690,8 @@ mod tests {
         wb.delete(LOCK_CF, &outer_key, 0);
 
         let lock_cf = wb.get_cf(LOCK_CF);
-        lock_cf.iterate(|entry, buf| {
-            event_builder.add_lock(entry, buf);
+        lock_cf.iterate(|entry, buf, value| {
+            event_builder.add_lock(entry, buf, value);
         });
 
         assert_eq!(event_builder.tracked_locks, vec![(b"k".to_vec(), 0)]);

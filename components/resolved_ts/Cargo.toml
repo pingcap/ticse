@@ -14,10 +14,6 @@ portable = ["tikv/portable"]
 sse = ["tikv/sse"]
 mem-profiling = ["tikv/mem-profiling"]
 failpoints = ["tikv/failpoints"]
-test-engine-kv-rocksdb = []
-test-engine-raft-raft-engine = []
-test-engines-rocksdb = []
-test-engines-panic = []
 
 [dependencies]
 collections = { workspace = true }
@@ -47,7 +43,6 @@ txn_types = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
-engine_rocks = { workspace = true }
 tempfile = { workspace = true }
 test_raftstore = { workspace = true }
 test_sst_importer = { workspace = true }

@@ -8,3 +8,7 @@ dependencies = [
     "black==26.5.1",
     "isort==8.0.1",
 ]
+
+[tool.setuptools]
+# Dashboard generator scripts are invoked directly and are not package modules.
+py-modules = ["common"]

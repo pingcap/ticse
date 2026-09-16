@@ -11,15 +11,15 @@ use kvproto::kvrpcpb::Context;
 
 use super::Result;
 use crate::{
-    Engine, Modify, OnAppliedCb, RocksEngine, SnapContext, TrackerToken, WriteData, WriteEvent,
+    BTreeEngine, Engine, Modify, OnAppliedCb, SnapContext, TrackerToken, WriteData, WriteEvent,
 };
 
-/// A mock engine is a simple wrapper around RocksEngine
+/// A mock engine is a simple wrapper around `BTreeEngine`
 /// but with the ability to assert the modifies,
 /// the callback used, and other aspects during interaction with the engine
 #[derive(Clone)]
 pub struct MockEngine {
-    base: RocksEngine,
+    base: BTreeEngine,
     expected_modifies: Option<Arc<ExpectedWriteList>>,
     last_modifies: Arc<Mutex<Vec<Vec<Modify>>>>,
     pre_async_snapshot: Option<Arc<Box<dyn Fn(&SnapContext<'_>) + Send + Sync + 'static>>>,
@@ -31,7 +31,7 @@ impl MockEngine {
         std::mem::take(&mut last_modifies)
     }
 
-    pub fn rocks_engine(&self) -> &RocksEngine {
+    pub fn base_engine(&self) -> &BTreeEngine {
         &self.base
     }
 }
@@ -154,14 +154,14 @@ fn check_expected_write(
 }
 
 impl Engine for MockEngine {
-    type Snap = <RocksEngine as Engine>::Snap;
-    type Local = <RocksEngine as Engine>::Local;
+    type Snap = <BTreeEngine as Engine>::Snap;
+    type Local = <BTreeEngine as Engine>::Local;
 
     fn kv_engine(&self) -> Option<Self::Local> {
         self.base.kv_engine()
     }
 
-    type RaftExtension = <RocksEngine as Engine>::RaftExtension;
+    type RaftExtension = <BTreeEngine as Engine>::RaftExtension;
     fn raft_extension(&self) -> &Self::RaftExtension {
         self.base.raft_extension()
     }
@@ -170,7 +170,7 @@ impl Engine for MockEngine {
         self.base.modify_on_kv_engine(region_modifies)
     }
 
-    type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;
+    type SnapshotRes = <BTreeEngine as Engine>::SnapshotRes;
     fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
         if let Some(f) = self.pre_async_snapshot.as_ref() {
             f(&ctx);
@@ -178,7 +178,7 @@ impl Engine for MockEngine {
         self.base.async_snapshot(ctx)
     }
 
-    type WriteRes = <RocksEngine as Engine>::WriteRes;
+    type WriteRes = <BTreeEngine as Engine>::WriteRes;
     fn async_write(
         &self,
         ctx: &Context,
@@ -204,15 +204,15 @@ impl Engine for MockEngine {
 }
 
 pub struct MockEngineBuilder {
-    base: RocksEngine,
+    base: BTreeEngine,
     expected_modifies: Option<LinkedList<ExpectedWrite>>,
     pre_async_snapshot: Option<Arc<Box<dyn Fn(&SnapContext<'_>) + Send + Sync + 'static>>>,
 }
 
 impl MockEngineBuilder {
-    pub fn from_rocks_engine(rocks_engine: RocksEngine) -> Self {
+    pub fn from_engine(engine: BTreeEngine) -> Self {
         Self {
-            base: rocks_engine,
+            base: engine,
             expected_modifies: None,
             pre_async_snapshot: None,
         }

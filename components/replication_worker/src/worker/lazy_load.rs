@@ -197,7 +197,8 @@ impl RegionChangeObserver for PinnedRegionObserver {
             RegionChangeEvent::Create | RegionChangeEvent::Update(_) => {}
             RegionChangeEvent::Destroy
             | RegionChangeEvent::UpdateBuckets(_)
-            | RegionChangeEvent::UpdateLeader(_) => return,
+            | RegionChangeEvent::UpdateLeader(_)
+            | RegionChangeEvent::UpdateColdState(_) => return,
         }
 
         let region = context.region();

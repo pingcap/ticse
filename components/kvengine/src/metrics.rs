@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -450,12 +450,30 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_USAGE: IntGauge = register_int_gauge!(
         "kv_engine_dfs_load_memory_usage_bytes",
-        "kv engine dfs load memory usage in bytes",
+        "Required DFS load memory reservations in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting_required_loads",
+        "Number of required DFS loads waiting for memory admission",
     )
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
         "kv_engine_dfs_load_memory_wait_duration_seconds",
         "Histogram of wait duration when acquiring DFS load memory",
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_materialization_remote_logical_read_bytes_total",
+        "Total logical DFS payload bytes returned while materializing files by I/O type",
+        &["io_type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_READ_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_materialization_remote_read_duration_seconds",
+        "DFS read duration while materializing files by I/O type and transport result",
+        &["io_type", "result"],
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
@@ -639,6 +657,27 @@ lazy_static! {
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
+/// Records one high-level DFS read used to materialize a file locally.
+///
+/// `bytes` is the logical payload returned by DFS, not physical object-store
+/// traffic. A successful transport read is recorded as success even if later
+/// file validation fails.
+pub(crate) fn observe_materialization_remote_read(
+    io_type: file_system::IoType,
+    bytes: Option<usize>,
+    elapsed: Duration,
+) {
+    let result = if bytes.is_some() { "success" } else { "error" };
+    ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+        .with_label_values(&[io_type.as_str(), result])
+        .observe(elapsed.as_secs_f64());
+    if let Some(bytes) = bytes {
+        ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[io_type.as_str()])
+            .inc_by(bytes as u64);
+    }
+}
+
 // Keep compaction metrics in their own `lazy_static!` block to keep the
 // TT-muncher recursion depth within the default limit.
 lazy_static! {
@@ -721,6 +760,42 @@ lazy_static! {
     ).unwrap();
 }
 
+// Keep columnar meta cache metrics in their own `lazy_static!` block.
+// A separate block avoids a crate-wide `#![recursion_limit]` bump.
+lazy_static! {
+    pub static ref ENGINE_COLUMNAR_META_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_columnar_meta_cache_hit",
+        "Total number of columnar TableMeta cache hit",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_MISS: IntCounter = register_int_counter!(
+        "kv_engine_columnar_meta_cache_miss",
+        "Total number of columnar TableMeta cache miss",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_PARSE: IntCounter = register_int_counter!(
+        "kv_engine_columnar_meta_cache_parse",
+        "Successful TableMeta fills via columnar meta cache miss path",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_ENTRIES: IntGauge = register_int_gauge!(
+        "kv_engine_columnar_meta_cache_entries",
+        "Approximate number of live columnar TableMeta cache entries in this process",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_WEIGHTED_SIZE: IntGauge = register_int_gauge!(
+        "kv_engine_columnar_meta_cache_weighted_size",
+        "Approximate sum of weighter weights for live columnar TableMeta cache entries in this process",
+    )
+    .unwrap();
+    pub static ref ENGINE_COLUMNAR_META_CACHE_REPORTED_SIZE_BYTES: IntCounter =
+        register_int_counter!(
+            "kv_engine_columnar_meta_cache_reported_size_bytes",
+            "Sum of TableMeta.size on each successful meta cache fill",
+        )
+        .unwrap();
+}
+
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
     let d = Instant::now().saturating_duration_since(t);
     let nanos = f64::from(d.subsec_nanos());
@@ -775,6 +850,12 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of overlapping non-empty loaded WRITE SSTables examined for a half split",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
 }

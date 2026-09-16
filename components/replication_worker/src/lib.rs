@@ -61,7 +61,11 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    Either, box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota,
+    Either, box_err, box_try,
+    config::ReadableDuration,
+    debug, error, info,
+    memory::MemoryQuota,
+    metrics::{ServerIsBusyType, new_server_is_busy},
     warn,
 };
 use txn_types::{LockType, TimeStamp};
@@ -558,9 +562,10 @@ impl ReplicationService {
             .send(CdcMsg::EnsurePinnedShardLoaded { region_id, trigger });
 
         let mut region_err = kvproto::errorpb::Error::default();
-        region_err
-            .mut_server_is_busy()
-            .set_reason(format!("pinned shard not loaded: region {}", region_id));
+        region_err.set_server_is_busy(new_server_is_busy(
+            ServerIsBusyType::ReplicationWorker,
+            format!("pinned shard not loaded: region {}", region_id),
+        ));
         Some(region_err)
     }
 
@@ -1128,12 +1133,12 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
         use_async_commit: lock.get_use_async_commit(),
         min_commit_ts: lock.get_min_commit_ts(),
         secondaries: lock.take_secondaries().into_iter().collect(),
+        duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         shared_lock_infos: lock
             .take_shared_lock_infos()
             .into_iter()
             .map(convert_lock_info)
             .collect(),
-        duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
     }
 }
@@ -1150,6 +1155,23 @@ mod tests {
     const SHARD_ID: u64 = 1;
     const KEYSPACE_ID: u32 = test_engine::KEYSPACE_ID;
     const TABLE_ID: i64 = 42;
+
+    #[test]
+    fn test_convert_lock_info_preserves_shared_lock_holders() {
+        let mut holder = kvproto::kvrpcpb::LockInfo::default();
+        holder.set_primary_lock(b"primary".to_vec());
+        holder.set_key(b"key".to_vec());
+        holder.set_lock_version(42);
+
+        let mut wrapper = kvproto::kvrpcpb::LockInfo::default();
+        wrapper.mut_shared_lock_infos().push(holder);
+
+        let converted = convert_lock_info(wrapper);
+        assert_eq!(converted.shared_lock_infos.len(), 1);
+        assert_eq!(converted.shared_lock_infos[0].primary_lock, b"primary");
+        assert_eq!(converted.shared_lock_infos[0].key, b"key");
+        assert_eq!(converted.shared_lock_infos[0].lock_version, 42);
+    }
 
     fn lock_value(lock_type: LockType, start_ts: u64) -> Vec<u8> {
         Lock::new(

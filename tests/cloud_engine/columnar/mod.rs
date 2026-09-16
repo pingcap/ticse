@@ -208,7 +208,7 @@ fn test_schema_file() {
         keyspace_id,
         schema_file_id,
     ));
-    std::thread::sleep(Duration::from_secs(3));
+    std::thread::sleep(Duration::from_secs(1));
     must_wait(
         || {
             for &id_ver in &all_ids_vers {
@@ -400,7 +400,7 @@ fn test_sst_and_columnar_with_ia() {
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
         conf.coprocessor.region_split_size = ReadableSize::kb(512);
         conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16));
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16).into());
         conf.dfs = dfs_config.clone();
         conf.kvengine.ia.segment_size = SEGMENT_SIZE;
         conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);

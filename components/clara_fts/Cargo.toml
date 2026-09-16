@@ -7,16 +7,21 @@ publish = false
 
 [dependencies]
 anyhow = { workspace = true }
+base64 = { workspace = true }
 charabia = { workspace = true }
 fastrand = { workspace = true }
+kvenginepb = { workspace = true }
 lazy_static = { workspace = true }
 memmap2 = { workspace = true }
 once_cell = { workspace = true }
 ordered-float = "5.0.0"
 prost = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 stable_deref_trait = { workspace = true }
 tantivy = { workspace = true }
 tempfile = { workspace = true }
+tidb_query_datatype = { workspace = true }
 tipb = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
@@ -26,7 +31,6 @@ prost-build = { workspace = true }
 [dev-dependencies]
 flate2 = { workspace = true }
 paste = { workspace = true }
-serde_json = { workspace = true }
 
 [lints.clippy]
 needless_lifetimes = "allow"

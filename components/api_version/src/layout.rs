@@ -263,15 +263,7 @@ impl ActiveLayout {
 
         #[cfg(feature = "api-v3-only")]
         {
-            let start = Self::txn_keyspace_prefix(identity);
-            let start_u64 = u64::from_be_bytes(
-                start
-                    .as_slice()
-                    .try_into()
-                    .expect("txn_keyspace_prefix always returns PREFIX_LEN bytes"),
-            );
-            let end = start_u64.wrapping_add(1).to_be_bytes().to_vec();
-            (start, end)
+            Self::keyspace_range(identity)
         }
     }
 
@@ -703,6 +695,24 @@ mod tests {
         assert!(ActiveLayout::identity_from_context(&v3_context(0, 42)).is_err());
         assert!(ActiveLayout::identity_from_context(&v3_context(7, 0)).is_err());
         assert!(ActiveLayout::identity_from_context(&v3_context(7, 0x0100_0000)).is_err());
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_v3_txn_range_uses_four_byte_physical_boundaries() {
+        for (id, end) in [
+            (7, vec![TXN_KEY_PREFIX, 0, 0, 8]),
+            (0x00ff_ffff, vec![TXN_KEY_PREFIX + 1, 0, 0, 0]),
+        ] {
+            let identity =
+                KeyspaceIdentity::new(NamespaceId::new(42), KeyspaceId::new(id).unwrap());
+            let (start, actual_end) = ActiveLayout::txn_keyspace_range(identity);
+            assert_eq!(
+                start,
+                vec![TXN_KEY_PREFIX, (id >> 16) as u8, (id >> 8) as u8, id as u8]
+            );
+            assert_eq!(actual_end, end);
+        }
     }
 
     #[cfg(feature = "api-v3-only")]

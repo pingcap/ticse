@@ -74,6 +74,7 @@ use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
+    config::Tracker,
     debug, defer, error, info,
     logger::get_log_level,
     metrics::ThreadInfoStatistics,
@@ -96,10 +97,10 @@ use yatp::Remote;
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
-        AutoSplitController, Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector,
-        PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
-        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
+        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
+        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
+        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -824,8 +825,18 @@ impl StoreStatsReporter for WrappedScheduler {
             return;
         }
         let candidate_count = split_infos.len() as u64;
+        let split_key_candidate_count = split_infos
+            .iter()
+            .filter(|split_info| split_info.is_split_key())
+            .count() as u64;
+        let key_range_candidate_count = candidate_count - split_key_candidate_count;
         if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
-            LOAD_BASE_SPLIT_EVENT.split_failed.inc_by(candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .split_failed
+                .inc_by(split_key_candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .fallback_dispatch_failed
+                .inc_by(key_range_candidate_count);
             warn!(
                 "failed to send auto split candidates to pd worker";
                 "candidate_count" => candidate_count,
@@ -1102,12 +1113,17 @@ pub struct PdRunner {
     store_id: u64,
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
+    cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
     keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
+    cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+    cold_store_down_grace_period: Option<Duration>,
+    last_cold_store_liveness_refresh: Option<Instant>,
+    cold_store_liveness_refreshing: Arc<AtomicBool>,
     store_stat: StoreStat,
     store_map: HashMap<u64, bool>,
     is_hb_receiver_scheduled: bool,
@@ -1150,8 +1166,6 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
-
-    ia_kv_size_discount: f64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -1159,6 +1173,7 @@ const HOTSPOT_QUERY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
 const HOTSPOT_REPORT_METRICS: usize = 5;
+const MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
 // Keep scheduler matching broad for CPU attribution. It matches both
 // `sched-worker-*` and `sched-*` thread families.
@@ -1388,11 +1403,13 @@ impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
 
-    pub fn new(
+    pub(crate) fn new(
         cfg: &RfStoreConfig,
+        cold_region_cfg_tracker: Tracker<RfStoreConfig>,
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
+        cold_store_liveness: Arc<ColdStoreLiveness>,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -1440,7 +1457,13 @@ impl PdRunner {
             store_id,
             pd_client,
             router,
+            cold_store_liveness,
             store_heartbeat_interval,
+            cold_region_cfg_tracker,
+            cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0),
+            last_cold_store_liveness_refresh: None,
+            cold_store_liveness_refreshing: Arc::new(AtomicBool::new(false)),
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
             region_storage_size_metrics: HashMap::default(),
@@ -1472,8 +1495,6 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator,
-
-            ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
     }
 
@@ -1754,6 +1775,8 @@ impl PdRunner {
             }
         }
 
+        // For tiflash replica created through tiflash-write, there must be at least one
+        // tiflash peer. TODO: remove this after we totally sunset tiflash-write.
         let has_tiflash_replicas = region.get_peers().iter().any(|p| {
             let store_id = p.get_store_id();
             self.store_map
@@ -1776,8 +1799,14 @@ impl PdRunner {
         } else {
             false
         };
-        // If there has tiflash replicas, use the kv size as the columnar kv size.
         let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
+            // If a region has tiflash replica created through placement-rule, the Region
+            // key range contains only row data, not index data.
+            // Therefore, we can set `approximate_columnar_kv_size` equal to
+            // `approximate_kv_size` to accurately record the region’s uncompressed columnar
+            // KV size.
+            // If a region has columnar file and its key range contains only one table_id
+            // data bound, we also use the kv size as the columnar kv size.
             Some(region_stat.approximate_kv_size)
         // TODO: uncomment after columnar kv size freshed.
         // } else if region_stat.approximate_columnar_kv_size > 0 {
@@ -1787,16 +1816,12 @@ impl PdRunner {
         } else {
             None
         };
+        // For Starter/Essential, update the storage_size metrics for metering
         let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
             .map(|identity| identity.keyspace_id().get());
         if !skip_storage_size_metric {
-            let mut ia_kv_size = region_stat.approximate_ia_kv_size;
+            let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA".
-            if ia_kv_size > 0 && self.ia_kv_size_discount != 0.0 {
-                ia_kv_size = (ia_kv_size as f64 * self.ia_kv_size_discount) as u64;
-            }
 
             self.update_region_storage_size_metric(
                 region.id,
@@ -2190,6 +2215,17 @@ impl PdRunner {
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
+        let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
+            (
+                self.pd_client.clone(),
+                self.cold_store_liveness.clone(),
+                self.store_id,
+                grace_period,
+            )
+        });
+        let liveness_refreshing = liveness_refresh
+            .as_ref()
+            .map(|_| self.cold_store_liveness_refreshing.clone());
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
@@ -2207,13 +2243,49 @@ impl PdRunner {
                         // Log when the server readiness condition changes.
                         info!("ServerReadiness: connected to PD");
                     }
+                    if let Some((pd_client, liveness, store_id, grace_period)) = liveness_refresh {
+                        match pd_client.get_all_stores_async(true).await {
+                            Ok(stores) => liveness.update(store_id, grace_period, &stores),
+                            Err(err) => warn!(
+                                "failed to refresh cold store liveness";
+                                "store_id" => store_id,
+                                "err" => ?err,
+                            ),
+                        }
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
                 }
             }
+            if let Some(refreshing) = liveness_refreshing {
+                refreshing.store(false, Ordering::Release);
+            }
         };
         self.remote.spawn(f);
+    }
+
+    fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
+        if let Some(cfg) = self.cold_region_cfg_tracker.any_new() {
+            self.cold_store_down_grace_period = (cfg.cold_region.policy
+                != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0);
+        }
+        let grace_period = self.cold_store_down_grace_period?;
+        let refresh_interval = cmp::min(MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL, grace_period);
+        let now = Instant::now();
+        if self
+            .last_cold_store_liveness_refresh
+            .is_some_and(|last| now.saturating_duration_since(last) < refresh_interval)
+            || self
+                .cold_store_liveness_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return None;
+        }
+        self.last_cold_store_liveness_refresh = Some(now);
+        Some(grace_period)
     }
 
     /// Force to send a special heartbeat to pd when current store is hung on
@@ -2968,15 +3040,16 @@ impl Runnable for PdRunner {
 
                 let f = async move {
                     for split_info in split_infos {
-                        let SplitInfo {
-                            region_id,
-                            split_key,
-                        } = split_info;
-                        let region_id = region_id.into();
+                        let region_id = split_info.region_id().into();
+                        let is_split_key = split_info.is_split_key();
                         let region = match pd_client.get_region_by_id(region_id).await {
                             Ok(Some(region)) => region,
                             Ok(None) => {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                if is_split_key {
+                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                                }
                                 warn!(
                                     "region disappeared before auto split dispatch";
                                     "region_id" => region_id,
@@ -2984,7 +3057,11 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                             Err(e) => {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                if is_split_key {
+                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                                }
                                 warn!(
                                     "failed to load region before auto split dispatch";
                                     "region_id" => region_id,
@@ -2993,12 +3070,25 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                         };
-                        if !router.ask_load_split(
-                            region_id,
-                            region.get_region_epoch().clone(),
-                            split_key,
-                        ) {
-                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        let region_epoch = region.get_region_epoch().clone();
+                        let dispatched = match split_info {
+                            SplitInfo::SplitKey { split_key, .. } => {
+                                router.ask_load_split(region_id, region_epoch, split_key)
+                            }
+                            SplitInfo::KeyRange { key_range, .. } => router.try_send(
+                                region_id,
+                                PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+                                    region_epoch,
+                                    key_range,
+                                }),
+                            ),
+                        };
+                        if !dispatched {
+                            if is_split_key {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                            } else {
+                                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                            }
                         }
                     }
                 };
@@ -3658,7 +3748,6 @@ mod tests {
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
             read_stats.add_query_num(
                 1,
-                &metapb::Peer::default(),
                 util::build_key_range(start, end, false),
                 pdpb::QueryKind::Get,
             );
@@ -3758,12 +3847,62 @@ mod tests {
         assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
     }
 
+    #[test]
+    fn test_auto_split_schedule_failure_records_candidate_stage() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let config_manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(
+            enabled_split_config(),
+        )));
+        let mut controller = AutoSplitController::new(config_manager, 0, 0, None);
+        let mut context = AutoSplitControllerContext::new(1);
+        let (read_sender, read_receiver) = mpsc::sync_channel(1);
+        let (_cpu_sender, cpu_receiver) = mpsc::sync_channel(1);
+        read_sender.send(hot_read_stats()).unwrap();
+        let (_, mut split_infos) = controller.flush(
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &SplitValidator::new(),
+        );
+        assert_eq!(split_infos.len(), 1);
+        let split_key_candidate = split_infos.pop().unwrap();
+        assert!(split_key_candidate.is_split_key());
+        let region_id = split_key_candidate.region_id();
+
+        let (scheduler, receiver) = tikv_util::worker::dummy_scheduler::<PdTask>();
+        let reporter = WrappedScheduler(scheduler);
+        drop(receiver);
+
+        let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+        let dispatch_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+        reporter.auto_split(vec![SplitInfo::KeyRange {
+            region_id,
+            key_range: Default::default(),
+        }]);
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
+
+        reporter.auto_split(vec![split_key_candidate]);
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
+    }
+
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
         Arc::new(TagInfos {
             store_id,
             region_id,
             peer_id: region_id + 10,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::default(),
         })
     }

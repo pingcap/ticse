@@ -11,7 +11,7 @@ use std::{
     },
 };
 
-use bytes::{Buf, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 
 use super::arena::*;
 use crate::{
@@ -26,10 +26,12 @@ pub const MAX_HEIGHT: usize = 14;
 const HEIGHT_INCREASE: u32 = u32::MAX / 4;
 const RAND_SEED: u32 = 410958445;
 const AVG_NODE_SIZE: usize = 56;
+const NO_OVERSIZED_VALUE: u32 = u32::MAX;
 
 pub struct WriteBatch {
     pub(crate) entries: Vec<WriteBatchEntry>,
     pub(crate) buf: BytesMut,
+    oversized_values: Vec<Bytes>,
 }
 
 impl Default for WriteBatch {
@@ -43,11 +45,22 @@ impl WriteBatch {
         Self {
             entries: Vec::new(),
             buf: BytesMut::new(),
+            oversized_values: Vec::new(),
         }
     }
 
     pub fn put(&mut self, key: InnerKey<'_>, meta: u8, user_meta: &[u8], version: u64, val: &[u8]) {
         let offset = self.buf.len();
+        let oversized_value_index =
+            if VALUE_VERSION_OFF + VALUE_VERSION_LEN + user_meta.len() + val.len()
+                > super::arena::MAX_VAL_SIZE as usize
+            {
+                let index = self.oversized_values.len() as u32;
+                self.oversized_values.push(Bytes::copy_from_slice(val));
+                index
+            } else {
+                NO_OVERSIZED_VALUE
+            };
         let entry = WriteBatchEntry {
             buf_off: offset as u32,
             meta,
@@ -55,10 +68,13 @@ impl WriteBatch {
             key_len: key.len() as u16,
             version,
             val_len: val.len() as u32,
+            oversized_value_index,
         };
         self.buf.extend_from_slice(key.deref());
         self.buf.extend_from_slice(user_meta);
-        self.buf.extend_from_slice(val);
+        if oversized_value_index == NO_OVERSIZED_VALUE {
+            self.buf.extend_from_slice(val);
+        }
         self.entries.push(entry);
     }
 
@@ -78,6 +94,24 @@ impl WriteBatch {
         total_size
     }
 
+    pub(super) fn buffered_data_size(&self) -> usize {
+        self.buf.len() + self.oversized_values.iter().map(Bytes::len).sum::<usize>()
+    }
+
+    /// Returns an entry's value regardless of whether it uses packed or
+    /// dedicated backing.
+    pub fn value(&self, entry: &WriteBatchEntry) -> &[u8] {
+        match self.oversized_value(entry) {
+            Some(value) => value,
+            None => entry.value(&self.buf),
+        }
+    }
+
+    pub(super) fn oversized_value(&self, entry: &WriteBatchEntry) -> Option<&Bytes> {
+        (entry.oversized_value_index != NO_OVERSIZED_VALUE)
+            .then(|| &self.oversized_values[entry.oversized_value_index as usize])
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -85,6 +119,7 @@ impl WriteBatch {
     pub fn reset(&mut self) {
         self.entries.clear();
         self.buf.clear();
+        self.oversized_values.clear();
     }
 
     pub fn iterate_mut<F>(&mut self, f: F)
@@ -96,17 +131,19 @@ impl WriteBatch {
         }
     }
 
+    /// Visits each entry with its packed key/meta buffer and resolved value.
+    /// Oversized values use dedicated backing and are not part of `buf`.
     pub fn iterate<F>(&self, mut f: F)
     where
-        F: FnMut(&WriteBatchEntry, &[u8]),
+        F: FnMut(&WriteBatchEntry, &[u8], &[u8]),
     {
         for e in &self.entries {
-            f(e, self.buf.chunk())
+            f(e, self.buf.chunk(), self.value(e))
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct WriteBatchEntry {
     buf_off: u32,
     pub meta: u8,
@@ -114,6 +151,21 @@ pub struct WriteBatchEntry {
     key_len: u16,
     pub version: u64,
     pub val_len: u32,
+    oversized_value_index: u32,
+}
+
+impl Default for WriteBatchEntry {
+    fn default() -> Self {
+        Self {
+            buf_off: 0,
+            meta: 0,
+            user_meta_len: 0,
+            key_len: 0,
+            version: 0,
+            val_len: 0,
+            oversized_value_index: NO_OVERSIZED_VALUE,
+        }
+    }
 }
 
 impl WriteBatchEntry {
@@ -129,7 +181,11 @@ impl WriteBatchEntry {
         &buf[start..end]
     }
 
-    pub fn value(self, buf: &[u8]) -> &[u8] {
+    pub(crate) fn value(self, buf: &[u8]) -> &[u8] {
+        assert_eq!(
+            self.oversized_value_index, NO_OVERSIZED_VALUE,
+            "oversized write batch values require the Crossbeam memtable"
+        );
         let start = self.buf_off as usize + self.key_len as usize + self.user_meta_len as usize;
         let end = start + self.val_len as usize;
         &buf[start..end]
@@ -300,7 +356,26 @@ impl SkipListCore {
         self.put_batch_impl(batch, snap, cf);
     }
 
+    /// Inserts a batch while preserving delete markers even when no local
+    /// snapshot is available to prove that an older value exists.
+    ///
+    /// This is used when reconstructing a remotely captured memtable. Dropping
+    /// a tombstone there could expose an older value from a referenced SST.
+    pub fn put_batch_preserve_tombstones(&self, batch: &mut WriteBatch, cf: usize) {
+        self.put_batch_impl_with_tombstone_policy(batch, None, cf, true);
+    }
+
     fn put_batch_impl(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
+        self.put_batch_impl_with_tombstone_policy(batch, snap, cf, false);
+    }
+
+    fn put_batch_impl_with_tombstone_policy(
+        &self,
+        batch: &mut WriteBatch,
+        snap: Option<&SnapAccess>,
+        cf: usize,
+        preserve_tombstones: bool,
+    ) {
         let mut hint = self.hint.lock().unwrap();
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
@@ -310,13 +385,15 @@ impl SkipListCore {
                 let key = entry.key(&batch.buf);
                 // Do not call `contains_in_older_table` for async table as it is expensive and
                 // requires async execution.
-                if snap
-                    .map(|snap| {
-                        !snap.is_cf_sync(cf)
-                            || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
-                    })
-                    .unwrap_or_default()
+                if preserve_tombstones
+                    || snap
+                        .map(|snap| {
+                            !snap.is_cf_sync(cf)
+                                || snap.contains_in_older_table(InnerKey::from_inner_buf(key), cf)
+                        })
+                        .unwrap_or_default()
                 {
+                    batch_max_ts = batch_max_ts.max(entry.version);
                     self.put_with_hint(&batch.buf, entry, &mut hint);
                 } else {
                     self.delete_with_hint(key, &mut hint);
@@ -1437,6 +1514,28 @@ mod tests {
         }
         assert!(l.size() > l.arena.size() as u64);
         assert!(l.size() * 9 / 10 < l.arena.size() as u64);
+    }
+
+    #[test]
+    fn test_write_batch_reset_retains_packed_buffer() {
+        let value = vec![b'x'; 1024 * 1024];
+        let mut batch = WriteBatch::new();
+        for key in 0u64..17 {
+            batch.put(
+                InnerKey::from_inner_buf(&key.to_be_bytes()),
+                0,
+                &[],
+                1,
+                &value,
+            );
+        }
+        let capacity = batch.buf.capacity();
+        assert!(capacity > 16 * 1024 * 1024);
+
+        batch.reset();
+
+        assert_eq!(batch.buf.capacity(), capacity);
+        assert_eq!(batch.buffered_data_size(), 0);
     }
 
     #[test]

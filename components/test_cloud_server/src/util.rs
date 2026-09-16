@@ -381,7 +381,7 @@ pub async fn broadcast_schema_file_request(
                         warn!("broadcast schema file failed"; "uri" => &uri, "error" => ?e);
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
             panic!("broadcast schema file timeout, uri {}", uri);
         };
@@ -437,12 +437,12 @@ pub async fn broadcast_schema_file_request_and_check(
     while start_time.saturating_elapsed() < timeout {
         broadcast_schema_file_request(stores, keyspace_id, schema_file.get_file_id(), timeout)
             .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
 
         if check_schema_file_applied(stores, keyspace_id, schema_file, timeout).await {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
     panic!("broadcast_schema_file_request_and_check timeout");

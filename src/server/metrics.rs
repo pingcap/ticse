@@ -365,11 +365,6 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
-    pub static ref GC_TOO_BUSY_COUNTER: IntCounter = register_int_counter!(
-        "tikv_gc_worker_too_busy",
-        "Counter of occurrence of gc_worker being too busy"
-    )
-    .unwrap();
     pub static ref AUTO_GC_STATUS_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_gcworker_autogc_status",
         "State of the auto gc manager",
@@ -440,6 +435,12 @@ lazy_static! {
         "tikv_config_rocksdb",
         "Config information of rocksdb",
         &["cf", "name"]
+    )
+    .unwrap();
+    pub static ref ADVERTISE_ADDR_PROBE_FAILURE_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_server_advertise_addr_probe_failure_total",
+        "Total number of advertised address probe failures",
+        &["endpoint", "reason"]
     )
     .unwrap();
     pub static ref REQUEST_BATCH_SIZE_HISTOGRAM_VEC: RequestBatchSizeHistogramVec =

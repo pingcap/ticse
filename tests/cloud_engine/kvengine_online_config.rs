@@ -4,26 +4,31 @@ use std::{collections::HashMap, sync::Arc};
 
 use bytes::Bytes;
 use hyper::Method;
-use security::{RestfulClient, SecurityConfig, SecurityManager};
+use security::{HttpResult, RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::ServerCluster;
+use tikv_util::config::AbsoluteOrPercentSize;
 
 use crate::alloc_node_id_vec;
 
-fn update_config(status_addr: String, key: &str, value: &str) {
+fn try_update_config(status_addr: String, key: &str, value: &str) -> HttpResult<Bytes> {
     let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
     let rt = tokio::runtime::Runtime::new().unwrap();
     let change = HashMap::from([(key.to_owned(), value.to_owned())]);
     rt.block_on(async move {
-        RestfulClient::new("kvengine-config", vec![status_addr], security_mgr)
-            .unwrap()
+        let mut client = RestfulClient::new("kvengine-config", vec![status_addr], security_mgr)?;
+        client.set_retry_on_server_error(false);
+        client
             .request(
                 "config",
                 Method::POST,
                 Some(Bytes::from(serde_json::to_vec(&change).unwrap())),
             )
             .await
-            .unwrap();
-    });
+    })
+}
+
+fn update_config(status_addr: String, key: &str, value: &str) {
+    try_update_config(status_addr, key, value).unwrap();
 }
 
 fn get_config(status_addr: String) -> serde_json::Value {
@@ -53,6 +58,29 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "");
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.3);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "64MiB");
+
+    // Apply a percentage through the real storage config manager and verify
+    // that the running KVEngine cache shrinks, not only the persisted config.
+    let kvengine = cluster.get_kvengine(node_id);
+    let initial_block_cache_capacity = kvengine.block_cache_capacity().unwrap();
+    update_config(status_addr.clone(), "storage.block-cache.capacity", "10%");
+    let minimum_capacity = 512 * kvengine.opts.table_builder_options.block_size as u64;
+    let expected_capacity = AbsoluteOrPercentSize::Percent(10.0)
+        .as_memory_size()
+        .max(minimum_capacity);
+    let effective_capacity = kvengine.block_cache_capacity().unwrap();
+    // Quick cache rounds the requested capacity up across its internal shards.
+    assert!(effective_capacity >= expected_capacity);
+    assert!(effective_capacity < initial_block_cache_capacity);
+    let cfg = get_config(status_addr.clone());
+    assert_eq!(cfg["storage"]["block-cache"]["capacity"], "10%");
+
+    // A percentage cannot reserve more cache than the process memory budget.
+    let err = try_update_config(status_addr.clone(), "storage.block-cache.capacity", "90%")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("exceeds memory-usage-limit"), "{}", err);
+    assert_eq!(kvengine.block_cache_capacity(), Some(effective_capacity));
 
     // Update remote-worker-addr twice to verify repeated changes.
     update_config(
@@ -99,6 +127,11 @@ fn test_kvengine_online_config_via_http() {
     );
     update_config(
         status_addr.clone(),
+        "kvengine.remote-coprocessor-topn-max-pushdown-rows",
+        "12345",
+    );
+    update_config(
+        status_addr.clone(),
         "kvengine.compaction-old-data-ratio",
         "0.5",
     );
@@ -114,6 +147,10 @@ fn test_kvengine_online_config_via_http() {
     assert_eq!(
         cfg["kvengine"]["remote-coprocessor-min-process-duration"],
         "500ms"
+    );
+    assert_eq!(
+        cfg["kvengine"]["remote-coprocessor-topn-max-pushdown-rows"],
+        12345
     );
     assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.5);
     assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "128MiB");

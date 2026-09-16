@@ -56,7 +56,7 @@ pub(in crate::coprocessor::db9) use tests::{
 use self::functions::*;
 use crate::{
     coprocessor::{
-        Error, ReqContext, RequestHandler, Result, dag::TikvStorage,
+        Error, HandlerOutput, ReqContext, RequestHandler, Result, dag::TikvStorage,
         metrics::COPR_DB9_STRING_OUTPUT_LIMIT_EXCEEDED,
     },
     storage::{Snapshot, Statistics, Store, config::ReadRescheduleOptions, txn::CloudStore},
@@ -1777,6 +1777,7 @@ where
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
                 !self.req_ctx.context.get_not_fill_cache(),
+                false, // Db9 requests does not support caching, no need to check newer ts data.
             )
             .with_read_reschedule_options(self.read_reschedule_options);
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
@@ -1784,9 +1785,8 @@ where
                 ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
                 scan_backward_in_range: self.req.get_scan().get_desc(),
                 is_key_only: false,
-                reschedule_check_keys: self
-                    .read_reschedule_options
-                    .range_scan_reschedule_check_keys,
+                load_commit_ts: false,
+                reschedule: self.read_reschedule_options.range_scan(),
             }));
         }
         Ok(self.scanner.as_mut().unwrap())
@@ -1802,12 +1802,15 @@ where
             let snap = self.row_fetch_snap.take().ok_or_else(|| {
                 Error::Other("DB9 row fetch store was already initialized".to_owned())
             })?;
+
             self.row_fetch_store = Some(
                 CloudStore::new(
                     snap,
                     self.req_ctx.txn_start_ts.into_inner(),
                     self.req_ctx.bypass_locks.clone(),
                     !self.req_ctx.context.get_not_fill_cache(),
+                    false, /* Db9 requests does not support caching, no need to check newer ts
+                            * data. */
                 )
                 .with_read_reschedule_options(self.read_reschedule_options),
             );
@@ -5795,12 +5798,12 @@ impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
 where
     A: RegionStorageAccessor<Storage = CloudStore<S>> + Send + Sync,
 {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let begin = Instant::now();
         let result = self.handle_request_inner().await;
         self.exec_stats.process_nanos = begin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-        result
+        result.map(HandlerOutput::ready_traced)
     }
 
     async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
