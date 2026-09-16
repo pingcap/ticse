@@ -4040,6 +4040,7 @@ mod tests {
     use raftstore::coprocessor::{BoxCmdObserver, CmdObserver, Coprocessor, ObserveLevel};
 
     use super::*;
+    use crate::store::tests::new_test_engines;
     fn new_test_txn_file(start_ts: u64) -> TxnFile {
         TxnFile::new(
             TxnFileId::new(1, 1, start_ts),
@@ -4868,7 +4869,6 @@ mod tests {
                     cb: Callback::write(Box::new(move |_| {
                         events.lock().unwrap().push(Event::Callback(index));
                     })),
-                    trace_ctx: TraceContext::default(),
                     propose_time: None,
                     must_pass_epoch_check: false,
                 });
@@ -5018,7 +5018,7 @@ mod tests {
         for (region_id, observing) in [(1, true), (2, false)] {
             let mut applier = new_applier(region_id, observing);
             let mut pass = new_pass(&mut applier, &events);
-            applier.handle_raft_committed_entries(&mut ctx, &mut pass, vec![]);
+            applier.handle_raft_committed_entries(&mut ctx, &mut pass);
             assert!(pass.entries.is_empty());
             assert!(ctx.deferred_cbs.is_empty());
             assert!(!ctx.defer_callbacks_for_cdc);
@@ -5048,7 +5048,7 @@ mod tests {
         // A nonzero encryption header cannot be resolved by Disabled encryption.
         pass.entries[1].set_context(ProposalContext::ENCRYPTED.to_vec().into());
         pass.entries[1].set_data(1u32.to_be_bytes().to_vec().into());
-        applier.handle_raft_committed_entries(&mut ctx, &mut pass, vec![]);
+        applier.handle_raft_committed_entries(&mut ctx, &mut pass);
         assert_eq!(applier.encryption_paused_index(), Some(7));
         assert!(ctx.deferred_cbs.is_empty());
         assert!(!ctx.defer_callbacks_for_cdc);
@@ -5090,7 +5090,7 @@ mod tests {
         pass.entries[1].set_data(conf_change.write_to_bytes().unwrap().into());
         let cmd = applier.pending_cmds.normals.remove(1).unwrap();
         applier.pending_cmds.set_conf_change(cmd);
-        applier.handle_raft_committed_entries(&mut ctx, &mut pass, vec![]);
+        applier.handle_raft_committed_entries(&mut ctx, &mut pass);
         assert!(applier.pending_remove);
         assert!(ctx.deferred_cbs.is_empty());
         assert!(!ctx.defer_callbacks_for_cdc);
