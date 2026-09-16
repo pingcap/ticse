@@ -30,7 +30,8 @@ use tokio::{
     runtime::Runtime,
     sync::{mpsc, oneshot},
 };
-pub const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+// Five jittered backoffs can take 34 seconds before RPC/cluster overhead.
+pub const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct ControlledWorker {
     _runtime: Runtime,
@@ -62,10 +63,15 @@ impl ControlledWorker {
                         count.fetch_add(1, Ordering::SeqCst);
                         let (reply_tx, reply_rx) = oneshot::channel();
                         requests_tx.send(reply_tx).unwrap();
-                        let response = tokio::time::timeout(WAIT_TIMEOUT, reply_rx)
-                            .await
-                            .expect("test did not release the Worker request")
-                            .expect("test dropped the Worker response sender");
+                        let mut response: Response<Body> =
+                            tokio::time::timeout(WAIT_TIMEOUT, reply_rx)
+                                .await
+                                .expect("test did not release the Worker request")
+                                .expect("test dropped the Worker response sender");
+                        response
+                            .headers_mut()
+                            .entry(hyper::header::CONTENT_TYPE)
+                            .or_insert(hyper::header::HeaderValue::from_static("application/json"));
                         Ok::<_, Infallible>(response)
                     }
                 }))

@@ -1,6 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
+mod classify_error;
 mod cse_build;
 mod prepare_execution;
 mod runtime;

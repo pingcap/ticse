@@ -803,3 +803,28 @@ fn debug_output_redacts_wire_secrets() {
     let response = ErrorResponse::from_safe_message("error-secret-sentinel").unwrap();
     assert!(!format!("{response:?}").contains("error-secret-sentinel"));
 }
+
+#[test]
+fn test_error_retry_contract_rejects_mismatched_and_unknown_categories() {
+    let response = ErrorResponse::from_safe_message("dependency failed")
+        .unwrap()
+        .with_reason(ErrorReason::DependencyUnavailable);
+    let encoded = encode_error_response(&response).unwrap();
+    assert_eq!(
+        decode_error_response(&encoded).unwrap().reason(),
+        Some(ErrorReason::DependencyUnavailable)
+    );
+    for body in [
+        r#"{"code":"unavailable","reason":"permission_denied","error":"failed"}"#,
+        r#"{"code":"busy","reason":"future_reason","error":"failed"}"#,
+        r#"{"code":"busy","error":"failed"}"#,
+    ] {
+        decode_error_response(body.as_bytes()).unwrap_err();
+    }
+    assert_eq!(
+        decode_error_response(br#"{"error":"old worker"}"#)
+            .unwrap()
+            .reason(),
+        None
+    );
+}

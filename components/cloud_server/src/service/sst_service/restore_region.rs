@@ -3,7 +3,7 @@
 
 //! Region-scoped Classic Restore orchestration on the importer runtime.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use grpcio::{RpcStatus, RpcStatusCode};
 use hyper::{Body, Request, StatusCode, Uri, body::HttpBody};
@@ -22,7 +22,7 @@ use rfstore::{
     },
 };
 use security::HttpClient;
-use tikv_util::future::paired_future_callback;
+use tikv_util::{backoff::ExponentialBackoff, future::paired_future_callback};
 use tokio::sync::Semaphore;
 use trace_event::types::TraceContext;
 
@@ -76,65 +76,209 @@ impl RestoreRegionService {
                 max_ts: 0,
             });
         }
-        let body =
-            protocol::encode_prepare_task_request(&request).map_err(request_protocol_error)?;
+        let body = hyper::body::Bytes::from(
+            protocol::encode_prepare_task_request(&request).map_err(request_protocol_error)?,
+        );
         drop(request);
-        let worker = self.compaction_client.get_remote_compactor();
-        if worker.remote_url().is_empty() {
-            return Err(status(
-                RpcStatusCode::UNAVAILABLE,
-                "no Classic Restore Worker available",
-            ));
+        let mut backoff =
+            ExponentialBackoff::new(Duration::from_secs(1), Duration::from_secs(10), 5);
+        let mut previous = String::new();
+        let mut retried_internal = false;
+        for attempt in 1..=6 {
+            let worker = self.next_worker(&previous);
+            let result = if worker.is_empty() {
+                Err(PrepareError::Unavailable)
+            } else {
+                self.prepare_once(&worker, body.clone()).await
+            };
+            match result {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    let retry = error.retryable(&mut retried_internal);
+                    if !retry || attempt == 6 {
+                        return Err(error.into_status());
+                    }
+                    // This loop owns only Prepare. Once it returns a result, neither
+                    // an Ingest error nor a lost callback can re-enter it.
+                    info!("retry Classic Restore Worker Prepare";
+                        "attempt" => attempt, "reason" => ?error);
+                    previous = worker;
+                    tokio::time::sleep(backoff.next_delay().unwrap()).await;
+                }
+            }
         }
-        let uri = prepare_uri(worker.remote_url())?;
+        unreachable!("the final Prepare attempt always returns")
+    }
+
+    fn next_worker(&self, previous: &str) -> String {
+        if !previous.is_empty() {
+            let workers = self.compaction_client.get_remote_compactors();
+            if let Some(index) = workers.iter().position(|url| url == previous) {
+                return workers[(index + 1) % workers.len()].clone();
+            }
+        }
+        self.compaction_client
+            .get_remote_compactor()
+            .remote_url()
+            .to_owned()
+    }
+
+    async fn prepare_once(
+        &self,
+        worker: &str,
+        body: hyper::body::Bytes,
+    ) -> std::result::Result<protocol::PrepareTaskResult, PrepareError> {
+        let uri = prepare_uri(worker).map_err(|_| PrepareError::Protocol)?;
         let req = Request::builder()
             .method(hyper::Method::POST)
             .uri(uri)
             .header(hyper::header::CONTENT_TYPE, "application/json")
             .body(Body::from(body))
-            .map_err(|_| status(RpcStatusCode::INTERNAL, "cannot build Worker request"))?;
-        let response = self.http_client.request(req).await.map_err(|_| {
-            status(
-                RpcStatusCode::UNAVAILABLE,
-                "Classic Restore Worker request failed",
-            )
-        })?;
+            .map_err(|_| PrepareError::Protocol)?;
+        let response = self
+            .http_client
+            .request(req)
+            .await
+            .map_err(PrepareError::from_http)?;
         let response_status = response.status();
-        if !response_status.is_success() {
-            // Never forward arbitrary Worker error bodies: they may contain source
-            // credentials.
-            return Err(status(
-                match response_status {
-                    StatusCode::SERVICE_UNAVAILABLE => RpcStatusCode::UNAVAILABLE,
-                    StatusCode::PAYLOAD_TOO_LARGE => RpcStatusCode::RESOURCE_EXHAUSTED,
-                    StatusCode::BAD_REQUEST => RpcStatusCode::INVALID_ARGUMENT,
-                    StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED => {
-                        RpcStatusCode::UNIMPLEMENTED
-                    }
-                    _ => RpcStatusCode::INTERNAL,
-                },
-                "Classic Restore Worker rejected the request",
+        let json = response
+            .headers()
+            .get(hyper::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                matches!(
+                    value,
+                    "application/json" | "application/json; charset=utf-8"
+                )
+            });
+        // Authentication and missing-route responses may not use Worker JSON.
+        if matches!(
+            response_status,
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
+            return Err(PrepareError::Worker(
+                protocol::ErrorReason::PermissionDenied,
             ));
         }
+        if !json {
+            return Err(
+                if matches!(
+                    response_status,
+                    StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED
+                ) {
+                    PrepareError::Incompatible
+                } else {
+                    PrepareError::Protocol
+                },
+            );
+        }
+        let limit = if response_status.is_success() {
+            protocol::MAX_BUILD_RESULT_BYTES
+        } else {
+            protocol::MAX_ERROR_RESPONSE_BYTES
+        };
         let mut body = response.into_body();
         let mut bytes = Vec::new();
         while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(|_| {
-                status(
-                    RpcStatusCode::UNAVAILABLE,
-                    "Classic Restore Worker response interrupted",
-                )
-            })?;
-            if chunk.len() > protocol::MAX_BUILD_RESULT_BYTES.saturating_sub(bytes.len()) {
-                return Err(status(
-                    RpcStatusCode::RESOURCE_EXHAUSTED,
-                    "Classic Restore Worker result is too large",
-                ));
+            let chunk = chunk.map_err(|_| PrepareError::Unavailable)?;
+            if chunk.len() > limit.saturating_sub(bytes.len()) {
+                return Err(PrepareError::Protocol);
             }
             bytes.extend_from_slice(&chunk);
         }
-        protocol::decode_prepare_task_result(&bytes)
-            .map_err(|error| status(RpcStatusCode::INTERNAL, error.safe_message()))
+        if !response_status.is_success() {
+            let error =
+                protocol::decode_error_response(&bytes).map_err(|_| PrepareError::Protocol)?;
+            let reason = error.reason().ok_or(PrepareError::Incompatible)?;
+            if reason.http_status() != response_status.as_u16()
+                && !(reason == protocol::ErrorReason::EndpointUnavailable
+                    && response_status == StatusCode::NOT_FOUND)
+            {
+                return Err(PrepareError::Protocol);
+            }
+            return Err(PrepareError::Worker(reason));
+        }
+        protocol::decode_prepare_task_result(&bytes).map_err(|_| PrepareError::Protocol)
+    }
+}
+
+/// Errors are local to Prepare; they never describe Raft submission state.
+#[derive(Debug)]
+enum PrepareError {
+    Worker(protocol::ErrorReason),
+    Unavailable,
+    Incompatible,
+    Protocol,
+}
+
+impl PrepareError {
+    fn retryable(&self, retried_internal: &mut bool) -> bool {
+        match self {
+            Self::Unavailable => true,
+            Self::Worker(protocol::ErrorReason::Internal) => {
+                !std::mem::replace(retried_internal, true)
+            }
+            Self::Worker(reason) => matches!(
+                reason.code(),
+                protocol::ErrorCode::Busy | protocol::ErrorCode::Unavailable
+            ),
+            _ => false,
+        }
+    }
+
+    fn from_http(error: security::HttpClientError) -> Self {
+        // Inspect typed nested errors before treating a failed connection as
+        // transient; TLS failures must not consume repeated Prepare work.
+        use std::error::Error;
+
+        use security::HttpClientError;
+        let mut cause: &dyn Error = &error;
+        loop {
+            if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+                if matches!(
+                    io.kind(),
+                    std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::InvalidData
+                ) {
+                    return Self::Protocol;
+                }
+            }
+            let Some(next) = cause.source() else {
+                break;
+            };
+            cause = next;
+        }
+        match error {
+            HttpClientError::Hyper(_)
+            | HttpClientError::HyperUtil(_)
+            | HttpClientError::Timeout(_)
+            | HttpClientError::Io(_) => Self::Unavailable,
+            _ => Self::Protocol,
+        }
+    }
+
+    fn into_status(self) -> RpcStatus {
+        use protocol::ErrorReason::*;
+        let code = match &self {
+            Self::Unavailable => RpcStatusCode::UNAVAILABLE,
+            Self::Incompatible => RpcStatusCode::UNIMPLEMENTED,
+            Self::Protocol => RpcStatusCode::FAILED_PRECONDITION,
+            Self::Worker(reason) => match reason {
+                AdmissionFull | DependencyUnavailable | Cancelled => RpcStatusCode::UNAVAILABLE,
+                Internal => RpcStatusCode::INTERNAL,
+                InvalidArgument => RpcStatusCode::INVALID_ARGUMENT,
+                PermissionDenied => RpcStatusCode::PERMISSION_DENIED,
+                SourceNotFound => RpcStatusCode::NOT_FOUND,
+                Corruption => RpcStatusCode::DATA_LOSS,
+                ProtocolVersion | EndpointUnavailable | Unsupported => RpcStatusCode::UNIMPLEMENTED,
+                TargetMismatch | OutputConflict | LimitExceeded => {
+                    RpcStatusCode::FAILED_PRECONDITION
+                }
+            },
+        };
+        // Only locally defined enum variants appear here, never remote messages.
+        RpcStatus::with_message(code, format!("Classic Restore Prepare failed: {self:?}"))
     }
 }
 
@@ -153,7 +297,7 @@ impl<Router: 'static + RaftStoreRouter> ImportSstService<Router> {
             || request.get_sources().len() > protocol::MAX_SOURCE_SSTS
         {
             return Err(status(
-                RpcStatusCode::RESOURCE_EXHAUSTED,
+                RpcStatusCode::FAILED_PRECONDITION,
                 "RestoreRegion request is too large",
             ));
         }
@@ -196,7 +340,7 @@ impl<Router: 'static + RaftStoreRouter> ImportSstService<Router> {
         };
         if u64::from(cs.compute_size()) > self.raft_entry_max_size.0 {
             return Err(status(
-                RpcStatusCode::RESOURCE_EXHAUSTED,
+                RpcStatusCode::FAILED_PRECONDITION,
                 "RestoreRegion ingest exceeds Raft entry limit",
             ));
         }
@@ -229,7 +373,7 @@ fn status(code: RpcStatusCode, message: &'static str) -> RpcStatus {
 fn request_protocol_error(error: protocol::WorkerProtocolError) -> RpcStatus {
     let code = match error.kind() {
         protocol::WorkerProtocolErrorKind::Malformed => RpcStatusCode::INVALID_ARGUMENT,
-        protocol::WorkerProtocolErrorKind::TooLarge => RpcStatusCode::RESOURCE_EXHAUSTED,
+        protocol::WorkerProtocolErrorKind::TooLarge => RpcStatusCode::FAILED_PRECONDITION,
         protocol::WorkerProtocolErrorKind::Unsupported => RpcStatusCode::UNIMPLEMENTED,
         protocol::WorkerProtocolErrorKind::Internal => RpcStatusCode::INTERNAL,
     };

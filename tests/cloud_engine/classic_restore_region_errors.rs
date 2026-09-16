@@ -181,7 +181,7 @@ fn test_restore_region_rejects_busy_and_releases_permit_after_worker_failure() {
                 .unwrap(),
         )
         .unwrap();
-    assert_rpc_error(block_on(first), RpcStatusCode::INTERNAL);
+    assert_rpc_error(block_on(first), RpcStatusCode::FAILED_PRECONDITION);
     worker.assert_request_count(1);
 
     // The next request obtains the released slot and succeeds with no output.
@@ -341,5 +341,102 @@ fn test_restore_region_keeps_permit_after_client_cancellation() {
     let response = block_on(next).unwrap();
     assert!(!response.has_error(), "{:?}", response);
     worker.assert_request_count(2);
+    cluster.stop();
+}
+
+fn worker_failure(
+    reason: rfstore::store::classic_restore::worker_protocol::ErrorReason,
+) -> Response<Body> {
+    use rfstore::store::classic_restore::worker_protocol::{ErrorResponse, encode_error_response};
+    let error = ErrorResponse::from_safe_message("injected failure")
+        .unwrap()
+        .with_reason(reason);
+    Response::builder()
+        .status(reason.http_status())
+        .body(Body::from(encode_error_response(&error).unwrap()))
+        .unwrap()
+}
+
+#[test]
+fn test_restore_region_rotates_workers_and_bounds_prepare_retries() {
+    use rfstore::store::classic_restore::worker_protocol::ErrorReason;
+    let nodes = alloc_node_id_vec(1);
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, _: &mut TikvConfig| {}).build();
+    cluster.wait_region_replicated(&[], 1);
+    let engine = cluster.get_kvengine(nodes[0]);
+    let mut first = ControlledWorker::new();
+    let mut second = ControlledWorker::new();
+    engine
+        .comp_client
+        .add_remote_compactor(first.address.clone());
+    let (client, context) = restore_context(&cluster);
+    let mode = client
+        .get_mode(&kvproto::import_sstpb::GetModeRequest::default())
+        .unwrap();
+    assert!(mode.get_supports_restore_region_retry());
+    let mut rpc = client
+        .restore_region_async_opt(&request(context), rpc_options())
+        .unwrap();
+    let reply = first.next_request(&mut rpc);
+    engine
+        .comp_client
+        .add_remote_compactor(second.address.clone());
+    reply
+        .send(worker_failure(ErrorReason::AdmissionFull))
+        .unwrap();
+    for attempt in 2..=6 {
+        let worker = if attempt % 2 == 0 {
+            &mut second
+        } else {
+            &mut first
+        };
+        worker
+            .next_request(&mut rpc)
+            .send(worker_failure(ErrorReason::DependencyUnavailable))
+            .unwrap();
+    }
+    assert_rpc_error(block_on(rpc), RpcStatusCode::UNAVAILABLE);
+    first.assert_request_count(3);
+    second.assert_request_count(3);
+    cluster.stop();
+}
+
+#[test]
+fn test_restore_region_limits_internal_retry_and_stops_on_permanent_error() {
+    use rfstore::store::classic_restore::worker_protocol::ErrorReason;
+    let nodes = alloc_node_id_vec(1);
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |_, _: &mut TikvConfig| {}).build();
+    cluster.wait_region_replicated(&[], 1);
+    let mut worker = ControlledWorker::new();
+    cluster
+        .get_kvengine(nodes[0])
+        .comp_client
+        .add_remote_compactor(worker.address.clone());
+    let (client, context) = restore_context(&cluster);
+    let request = request(context);
+    let mut rpc = client
+        .restore_region_async_opt(&request, rpc_options())
+        .unwrap();
+    for reason in [
+        ErrorReason::Internal,
+        ErrorReason::AdmissionFull,
+        ErrorReason::Internal,
+    ] {
+        worker
+            .next_request(&mut rpc)
+            .send(worker_failure(reason))
+            .unwrap();
+    }
+    assert_rpc_error(block_on(rpc), RpcStatusCode::INTERNAL);
+    worker.assert_request_count(3);
+    let mut rpc = client
+        .restore_region_async_opt(&request, rpc_options())
+        .unwrap();
+    worker
+        .next_request(&mut rpc)
+        .send(worker_failure(ErrorReason::Corruption))
+        .unwrap();
+    assert_rpc_error(block_on(rpc), RpcStatusCode::DATA_LOSS);
+    worker.assert_request_count(4);
     cluster.stop();
 }

@@ -171,6 +171,7 @@ impl Error for ClassicRestoreServiceError {}
 
 fn pipeline_error_category(error: &PrepareExecutionError) -> &'static str {
     match error {
+        PrepareExecutionError::Classified { .. } => "classified",
         PrepareExecutionError::InvalidInput { .. } => "invalid-input",
         PrepareExecutionError::TargetMismatch { .. } => "target-mismatch",
         PrepareExecutionError::Unsupported { .. } => "unsupported",

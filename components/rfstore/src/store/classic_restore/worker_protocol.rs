@@ -14,7 +14,7 @@ mod request;
 mod result;
 
 pub use error::{WorkerProtocolError, WorkerProtocolErrorKind};
-pub use error_response::ErrorResponse;
+pub use error_response::{ErrorCode, ErrorReason, ErrorResponse};
 pub use json::{
     decode_error_response, decode_prepare_task_request, decode_prepare_task_result,
     encode_error_response, encode_prepare_task_request, encode_prepare_task_result,

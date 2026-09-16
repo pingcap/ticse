@@ -130,9 +130,7 @@ async fn build_and_publish_outputs_with_limit(
         // Check the bound before obtaining an ID so rejected output 100,001
         // cannot consume a target-cluster file identity.
         if output_count >= max_outputs {
-            return Err(PrepareExecutionError::SourceOrBuild {
-                operation: "limit Prepare task outputs",
-            });
+            return Err(PrepareExecutionError::ResultTooLarge);
         }
         let file_id = target.allocate_file_id().await?;
         check_cancelled(cancellation)?;
@@ -201,8 +199,14 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<(), PrepareExecut
     }
 }
 
-fn source_or_build<T>(operation: &'static str, _source: T) -> PrepareExecutionError {
-    PrepareExecutionError::SourceOrBuild { operation }
+fn source_or_build<T: std::error::Error + 'static>(
+    operation: &'static str,
+    source: T,
+) -> PrepareExecutionError {
+    PrepareExecutionError::Classified {
+        reason: super::classify_error::classify(&source),
+        operation,
+    }
 }
 
 fn finish_source_with_cleanup<T>(
@@ -213,10 +217,8 @@ fn finish_source_with_cleanup<T>(
 ) -> Result<T, PrepareExecutionError> {
     match (operation_result, cleanup_result) {
         (Ok(value), Ok(())) => Ok(value),
-        (Err(_), _) => Err(PrepareExecutionError::SourceOrBuild { operation }),
-        (Ok(_), Err(_)) => Err(PrepareExecutionError::SourceOrBuild {
-            operation: cleanup_operation,
-        }),
+        (Err(error), _) => Err(source_or_build(operation, error)),
+        (Ok(_), Err(error)) => Err(source_or_build(cleanup_operation, error)),
     }
 }
 
@@ -614,7 +616,13 @@ mod tests {
 
         let error = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap_err();
 
-        assert!(matches!(error, PrepareExecutionError::SourceOrBuild { .. }));
+        assert!(matches!(
+            error,
+            PrepareExecutionError::Classified {
+                reason: rfstore::store::classic_restore::worker_protocol::ErrorReason::Corruption,
+                ..
+            }
+        ));
         assert_eq!(target.store.data().len(), 1);
         source.assert_importer_clean(&plan);
     }
@@ -693,12 +701,7 @@ mod tests {
             ))
             .unwrap_err();
 
-        assert!(matches!(
-            error,
-            PrepareExecutionError::SourceOrBuild {
-                operation: "limit Prepare task outputs"
-            }
-        ));
+        assert!(matches!(error, PrepareExecutionError::ResultTooLarge));
         assert_eq!(
             target
                 .events()

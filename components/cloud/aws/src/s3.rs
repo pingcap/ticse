@@ -324,12 +324,23 @@ impl S3Storage {
                             format!("no key {} at bucket {}", key, *bucket),
                         ),
                         _ => create_error_stream(
-                            io::ErrorKind::Other,
+                            match service_err.raw().status().as_u16() {
+                                401 | 403 => io::ErrorKind::PermissionDenied,
+                                408 | 429 | 500 | 502 | 503 | 504 => io::ErrorKind::TimedOut,
+                                400 => io::ErrorKind::InvalidInput,
+                                _ => io::ErrorKind::Other,
+                            },
                             format!("failed to get object {:?}", service_err),
                         ),
                     },
                     Err(e) => create_error_stream(
-                        io::ErrorKind::Other,
+                        match &e {
+                            SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => {
+                                io::ErrorKind::TimedOut
+                            }
+                            SdkError::ConstructionFailure(_) => io::ErrorKind::InvalidInput,
+                            _ => io::ErrorKind::Other,
+                        },
                         format!("failed to get object {}", e),
                     ),
                 };
@@ -751,6 +762,46 @@ mod tests {
     use http::Uri;
 
     use super::*;
+
+    #[tokio::test]
+    async fn test_s3_read_preserves_permission_and_missing_source_errors() {
+        for (status, code, expected) in [
+            (403, "AccessDenied", io::ErrorKind::PermissionDenied),
+            (404, "NoSuchKey", io::ErrorKind::NotFound),
+        ] {
+            let bucket =
+                BucketConf::default(StringNonEmpty::required("backup".to_owned()).unwrap());
+            let mut config = Config::default(bucket);
+            config.bucket.region = StringNonEmpty::opt("us-east-1".to_owned());
+            config.force_path_style = true;
+            let client = StaticReplayClient::new(vec![ReplayEvent::new(
+                http::Request::builder()
+                    .method("GET")
+                    .uri("https://s3.us-east-1.amazonaws.com/backup/data?x-id=GetObject")
+                    .body(SdkBody::empty())
+                    .unwrap(),
+                http::Response::builder()
+                    .status(status)
+                    .body(SdkBody::from(format!(
+                        "<Error><Code>{code}</Code><Message>redacted</Message></Error>"
+                    )))
+                    .unwrap(),
+            )]);
+            let storage = S3Storage::new_with_creds_client(
+                config,
+                client.clone(),
+                Credentials::from_keys("test", "test", None),
+            )
+            .unwrap();
+            let error = storage
+                .get("data")
+                .read_to_end(&mut Vec::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), expected);
+            client.assert_requests_match(&[]);
+        }
+    }
 
     #[test]
     fn test_s3_get_content_md5() {

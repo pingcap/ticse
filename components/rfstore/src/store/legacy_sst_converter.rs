@@ -10,7 +10,7 @@ use kvengine::{
 use kvproto::import_sstpb::SstMeta;
 use legacy_sst::{Reader as LegacySstReader, TableIterator as LegacySstIterator};
 use sst_importer::SstImporter;
-use tikv_util::{box_err, codec, error};
+use tikv_util::{codec, error};
 use txn_types::{Key, WriteRef, WriteType};
 
 /// Streams CSE entries converted from legacy transactional SSTs.
@@ -137,16 +137,20 @@ impl LegacyEntryConverter {
 
         while self.default.key_without_ts() != self.write.key_without_ts() {
             if self.default.key_without_ts() > self.write.key_without_ts() {
-                return Err(crate::Error::Other(box_err!(
-                    "default not found for key {}",
-                    log_wrappers::hex_encode(self.write.key_without_ts())
+                return Err(crate::Error::Other(Box::new(
+                    legacy_sst::Error::Corruption(format!(
+                        "default not found for key {}",
+                        log_wrappers::hex_encode(self.write.key_without_ts())
+                    )),
                 )));
             }
             self.default.next_impl()?;
             if !self.default.valid_impl()? {
-                return Err(crate::Error::Other(box_err!(
-                    "default not found for key {}",
-                    log_wrappers::hex_encode(self.write.key_without_ts())
+                return Err(crate::Error::Other(Box::new(
+                    legacy_sst::Error::Corruption(format!(
+                        "default not found for key {}",
+                        log_wrappers::hex_encode(self.write.key_without_ts())
+                    )),
                 )));
             }
         }

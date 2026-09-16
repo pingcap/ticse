@@ -733,7 +733,10 @@ runtime access carries optional temporary source credentials and cipher
 material. There is no task or execution identity in this HTTP contract: one HTTP
 request and response describe one physical Prepare attempt, and repeated
 requests may repeat the work. Secrets must never appear in errors, logs, debug
-output, or the successful response. The external crop contract is logical
+output, or the successful response. Failures carry validated `code`/`reason`
+pairs; typed dependency errors are classified before dropping their diagnostics.
+The Store owns retries. HTTP 500 alone cannot distinguish corruption from an
+unknown internal failure; use the shared [reason table](../rfstore/src/store/classic_restore/worker_protocol/error_response.rs). The external crop contract is logical
 `[start, end)`, with empty bounds meaning unbounded; only the effective first and
 last keys returned by `download_ext` become inclusive conversion metadata after
 stripping MVCC timestamps.

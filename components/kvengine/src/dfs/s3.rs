@@ -890,7 +890,7 @@ impl S3FsCore {
                         warn!("retry head file {}, error {:?}", &file_name, &err);
                         continue;
                     }
-                    return Err(dfs::Error::S3(err.to_string()));
+                    return Err(err.into());
                 }
             }
         }

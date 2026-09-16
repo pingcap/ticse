@@ -14,6 +14,7 @@ use kvengine::{
     dfs::{self, Dfs, FileType, Options},
     table::ChecksumType,
 };
+use rfstore::store::classic_restore::worker_protocol::ErrorReason;
 use thiserror::Error;
 
 const TARGET_NAMESPACE_FINGERPRINT_DOMAIN: &[u8] =
@@ -32,6 +33,13 @@ pub const TARGET_NAMESPACE_LAYOUT_REVISION_V1: u64 = 1;
 /// reporters cannot recover sensitive endpoint or object-key details.
 #[derive(Error)]
 pub enum PrepareExecutionError {
+    /// A dependency error classified before its sensitive diagnostic is
+    /// dropped.
+    #[error("classic restore {reason:?} during {operation}")]
+    Classified {
+        reason: ErrorReason,
+        operation: &'static str,
+    },
     /// The caller supplied a structurally invalid contract or descriptor.
     #[error("invalid classic restore prepare input: {reason}")]
     InvalidInput { reason: &'static str },
@@ -68,6 +76,9 @@ impl fmt::Debug for PrepareExecutionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = formatter.debug_struct("PrepareExecutionError");
         match self {
+            Self::Classified { reason, operation } => {
+                debug.field("reason", reason).field("operation", operation)
+            }
             Self::InvalidInput { reason } => debug
                 .field("category", &"InvalidInput")
                 .field("reason", reason),
@@ -102,8 +113,16 @@ impl PrepareExecutionError {
         Self::InvalidInput { reason }
     }
 
-    pub(super) fn dependency<T>(operation: &'static str, _source: T) -> Self {
-        Self::Dependency { operation }
+    pub(super) fn dependency<T: std::error::Error + 'static>(
+        operation: &'static str,
+        source: T,
+    ) -> Self {
+        let reason = super::classify_error::classify(&source);
+        if reason == ErrorReason::Internal {
+            Self::Dependency { operation }
+        } else {
+            Self::Classified { reason, operation }
+        }
     }
 
     pub(super) fn source_or_build<T>(operation: &'static str, _source: T) -> Self {
@@ -114,10 +133,6 @@ impl PrepareExecutionError {
 #[derive(Debug, Error)]
 #[error("target file ID allocator returned an invalid response")]
 struct InvalidFileIdAllocation;
-
-#[derive(Debug, Error)]
-#[error("target PUT result could not be confirmed")]
-struct UnconfirmedPut;
 
 /// Backend families supported by the Stage 5 target namespace contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +591,9 @@ impl TargetStoreCapabilities {
 /// Errors emitted by the narrow target object-store boundary.
 #[derive(Error)]
 pub enum TargetStoreError {
+    /// A typed dependency failure with its diagnostic removed.
+    #[error("target object-store {0:?}")]
+    Classified(ErrorReason),
     /// The exact requested object does not exist.
     #[error("target object was not found")]
     NotFound,
@@ -587,6 +605,10 @@ pub enum TargetStoreError {
 impl fmt::Debug for TargetStoreError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Classified(reason) => formatter
+                .debug_tuple("TargetStoreError::Classified")
+                .field(reason)
+                .finish(),
             Self::NotFound => formatter.write_str("TargetStoreError::NotFound"),
             Self::Dependency => formatter.write_str("TargetStoreError::Dependency"),
         }
@@ -594,8 +616,13 @@ impl fmt::Debug for TargetStoreError {
 }
 
 impl TargetStoreError {
-    fn dependency<T>(_source: T) -> Self {
-        Self::Dependency
+    fn dependency<T: std::error::Error + 'static>(source: T) -> Self {
+        let reason = super::classify_error::classify(&source);
+        if reason == ErrorReason::Internal {
+            Self::Dependency
+        } else {
+            Self::Classified(reason)
+        }
     }
 }
 
@@ -873,7 +900,8 @@ pub fn preflight_target<'a>(
 /// Publishes one frozen regular CSE SST.
 ///
 /// A successful first PUT is followed only by an exact size check. A failed
-/// PUT is ambiguous: the publisher reads at most the expected size plus one
+/// PUT with a permanent error stops immediately. Other failures are ambiguous:
+/// the publisher reads at most the expected size plus one
 /// byte and accepts the object only when size and SHA-256 match. NotFound
 /// permits one retry with the same file ID and identical `Bytes`; no other
 /// result is retried.
@@ -896,15 +924,26 @@ pub async fn publish_sst(
         physical_sha256,
     };
 
-    if runtime
+    match runtime
         .dfs
         .output_store
         .put_sst(file_id, data.clone(), runtime.dfs_write_hint)
         .await
-        .is_ok()
     {
-        verify_sst_size(runtime, &expected).await?;
-        return Ok(());
+        Ok(()) => {
+            verify_sst_size(runtime, &expected).await?;
+            return Ok(());
+        }
+        Err(TargetStoreError::Classified(reason))
+            if reason.code()
+                == rfstore::store::classic_restore::worker_protocol::ErrorCode::NotRetryable =>
+        {
+            return Err(PrepareExecutionError::Classified {
+                reason,
+                operation: "publish target SST",
+            });
+        }
+        Err(_) => {}
     }
 
     match read_back_sst(runtime, &expected).await? {
@@ -919,13 +958,27 @@ pub async fn publish_sst(
         .await
     {
         Ok(()) => verify_sst_size(runtime, &expected).await?,
-        Err(_) => match read_back_sst(runtime, &expected).await? {
+        Err(TargetStoreError::Classified(reason))
+            if reason.code()
+                == rfstore::store::classic_restore::worker_protocol::ErrorCode::NotRetryable =>
+        {
+            return Err(PrepareExecutionError::Classified {
+                reason,
+                operation: "publish target SST",
+            });
+        }
+        Err(error) => match read_back_sst(runtime, &expected).await? {
             ReadBack::Matching => {}
             ReadBack::NotFound => {
-                return Err(PrepareExecutionError::dependency(
-                    "confirm target SST PUT",
-                    UnconfirmedPut,
-                ));
+                return Err(match error {
+                    TargetStoreError::Classified(reason) => PrepareExecutionError::Classified {
+                        reason,
+                        operation: "confirm target SST PUT",
+                    },
+                    _ => PrepareExecutionError::Dependency {
+                        operation: "confirm target SST PUT",
+                    },
+                });
             }
         },
     }
@@ -959,6 +1012,12 @@ async fn read_back_sst(
     {
         Ok(bytes) => bytes,
         Err(TargetStoreError::NotFound) => return Ok(ReadBack::NotFound),
+        Err(TargetStoreError::Classified(reason)) => {
+            return Err(PrepareExecutionError::Classified {
+                reason,
+                operation: "read back target SST",
+            });
+        }
         Err(TargetStoreError::Dependency) => {
             return Err(PrepareExecutionError::Dependency {
                 operation: "read back target SST",
@@ -1002,6 +1061,10 @@ async fn verify_sst_size(
             object: "target SST",
             reason: "object is missing",
         }),
+        Err(TargetStoreError::Classified(reason)) => Err(PrepareExecutionError::Classified {
+            reason,
+            operation: "read target SST size",
+        }),
         Err(TargetStoreError::Dependency) => Err(PrepareExecutionError::Dependency {
             operation: "read target SST size",
         }),
@@ -1030,6 +1093,8 @@ mod tests {
     use super::*;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum PutAction {
+        PermissionDenied,
+        Unavailable,
         Success,
         FailBeforeCommit,
         CommitThenFail,
@@ -1114,6 +1179,12 @@ mod tests {
                 .pop_front()
                 .unwrap_or(PutAction::Success)
             {
+                PutAction::Unavailable => Err(TargetStoreError::Classified(
+                    ErrorReason::DependencyUnavailable,
+                )),
+                PutAction::PermissionDenied => {
+                    Err(TargetStoreError::Classified(ErrorReason::PermissionDenied))
+                }
                 PutAction::Success => {
                     state.data.insert(file_id, data);
                     Ok(())
@@ -1428,6 +1499,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_publish_permission_denied_stops_without_readback_or_reupload() {
+        let ns = namespace("restore-target");
+        let store = Arc::new(ScriptedStore::default());
+        store.push_sst_put_actions([PutAction::PermissionDenied]);
+        let target_runtime = runtime(
+            ns.clone(),
+            8,
+            TargetStoreCapabilities::prepare_v1(),
+            store.clone(),
+            Arc::new(ScriptedAllocator::new([101])),
+        );
+        let binding = contract(&ns, 8, TargetEncryptionProfile::Disabled);
+        let target = preflight_target(&binding, &target_runtime).unwrap();
+        let error = publish_sst(&target, 7001, Bytes::from_static(b"sst"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PrepareExecutionError::Classified {
+                reason: ErrorReason::PermissionDenied,
+                ..
+            }
+        ));
+        assert_eq!(store.events().len(), 1);
+    }
+
+    #[tokio::test]
     async fn test_publish_sst_explicit_success_only_verifies_size() {
         let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
@@ -1541,36 +1639,52 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_sst_fails_closed_after_two_unconfirmed_puts() {
-        let ns = namespace("restore-target");
-        let store = Arc::new(ScriptedStore::default());
-        store.push_sst_put_actions([PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        for unavailable in [false, true] {
+            let ns = namespace("restore-target");
+            let store = Arc::new(ScriptedStore::default());
+            store.push_sst_put_actions(if unavailable {
+                [PutAction::Unavailable, PutAction::Unavailable]
+            } else {
+                [PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]
+            });
+            let target_runtime = runtime(
+                ns.clone(),
+                8,
+                TargetStoreCapabilities::prepare_v1(),
+                store.clone(),
+                Arc::new(ScriptedAllocator::new([101])),
+            );
+            let target = preflight_target(
+                &contract(&ns, 8, TargetEncryptionProfile::Disabled),
+                &target_runtime,
+            )
+            .unwrap();
 
-        let error = publish_sst(&target, 7001, Bytes::from_static(b"regular-cse-sst"))
-            .await
-            .unwrap_err();
+            let error = publish_sst(&target, 7001, Bytes::from_static(b"regular-cse-sst"))
+                .await
+                .unwrap_err();
 
-        assert!(matches!(error, PrepareExecutionError::Dependency { .. }));
-        assert_eq!(store.events().len(), 4);
-        assert_eq!(
-            store
-                .events()
-                .iter()
-                .filter(|event| matches!(event, StoreEvent::PutSst { .. }))
-                .count(),
-            2
-        );
+            if unavailable {
+                assert!(matches!(
+                    error,
+                    PrepareExecutionError::Classified {
+                        reason: ErrorReason::DependencyUnavailable,
+                        ..
+                    }
+                ));
+            } else {
+                assert!(matches!(error, PrepareExecutionError::Dependency { .. }));
+            }
+            assert_eq!(store.events().len(), 4);
+            assert_eq!(
+                store
+                    .events()
+                    .iter()
+                    .filter(|event| matches!(event, StoreEvent::PutSst { .. }))
+                    .count(),
+                2
+            );
+        }
     }
 
     #[tokio::test]

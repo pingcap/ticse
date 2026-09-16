@@ -36,6 +36,7 @@ kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
+legacy_sst = { workspace = true }
 libc = { workspace = true }
 load_data = { workspace = true }
 log_wrappers = { workspace = true }
@@ -82,7 +83,6 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 encryption = { workspace = true }
 external_storage_export = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
-legacy_sst = { workspace = true }
 rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }

@@ -447,7 +447,7 @@ slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d59
 tipb = { git = "https://github.com/pingcap/tipb.git" }
 tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "dda06dbf58f34e9c7633b8a55dc7a1141683cafe", default-features = false }
 # RestoreRegion protocol: https://github.com/pingcap/kvproto/pull/1533.
-kvproto = { git = "https://github.com/RidRisR/kvproto.git", rev = "d51dc4098c8683943efcb031b4dcae45aefefae9" }
+kvproto = { git = "https://github.com/RidRisR/kvproto.git", rev = "698a8958f77440d7f54a1ec55f70d25ec4574711" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
 aligned-vec = { version = "0.6.1", default-features = true }

@@ -859,6 +859,18 @@ pub type Result<T> = result::Result<T, Error>;
 
 #[derive(Debug, Error, Clone)]
 pub enum Error {
+    /// Preserve transport status for callers with a bounded retry policy.
+    #[error("S3 HTTP {status}: {message}")]
+    S3Response { status: u16, message: String },
+    #[error("S3 transport error: {0}")]
+    S3Transport(String),
+    #[error("S3 configuration error: {0}")]
+    S3Configuration(String),
+    #[error("IO error ({kind:?}): {message}")]
+    IoKind {
+        kind: io::ErrorKind,
+        message: String,
+    },
     #[error("IO error: {0}")]
     Io(String),
     #[error("File {0} not exists")]
@@ -889,7 +901,10 @@ pub enum Error {
 impl From<io::Error> for Error {
     #[inline]
     fn from(e: io::Error) -> Error {
-        Error::Io(e.to_string())
+        Error::IoKind {
+            kind: e.kind(),
+            message: e.to_string(),
+        }
     }
 }
 
@@ -902,7 +917,17 @@ impl From<hyper::Error> for Error {
 
 impl<E: Debug> From<rusoto_core::RusotoError<E>> for Error {
     fn from(err: rusoto_core::RusotoError<E>) -> Self {
-        Error::S3(format!("{:?}", err))
+        let message = format!("{:?}", err);
+        match err {
+            rusoto_core::RusotoError::Unknown(response) => Self::S3Response {
+                status: response.status.as_u16(),
+                message,
+            },
+            rusoto_core::RusotoError::HttpDispatch(_) => Self::S3Transport(message),
+            rusoto_core::RusotoError::InvalidDnsName(_)
+            | rusoto_core::RusotoError::Validation(_) => Self::S3Configuration(message),
+            _ => Self::S3(message),
+        }
     }
 }
 

@@ -44,8 +44,8 @@ use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{
     PdIdAllocator, RegionSnapshot,
     classic_restore::worker_protocol::{
-        ErrorResponse, MAX_PREPARE_REQUEST_BYTES, PrepareRequestDecodePolicy, PrepareTaskResult,
-        WorkerProtocolError, WorkerProtocolErrorKind,
+        ErrorReason, ErrorResponse, MAX_PREPARE_REQUEST_BYTES, PrepareRequestDecodePolicy,
+        PrepareTaskResult, WorkerProtocolError, WorkerProtocolErrorKind,
         decode_prepare_task_request as decode_prepare_task_json, encode_error_response,
         encode_prepare_task_result,
     },
@@ -500,54 +500,59 @@ fn prepare_service_error_response(error: &ClassicRestoreServiceError) -> Respons
 }
 
 fn prepare_pipeline_error_response(error: &PrepareExecutionError) -> Response<Body> {
-    let (status, metric, safe_message) = match error {
+    let (reason, metric, safe_message) = match error {
+        PrepareExecutionError::Classified { reason, .. } => (
+            *reason,
+            PrepareRequestMetricResult::ExecutionFailed,
+            "classic restore dependency or build failed",
+        ),
         PrepareExecutionError::InvalidInput { .. } => (
-            StatusCode::BAD_REQUEST,
+            ErrorReason::InvalidArgument,
             PrepareRequestMetricResult::InvalidArgument,
             "invalid classic restore prepare execution input",
         ),
         PrepareExecutionError::TargetMismatch { .. } => (
-            StatusCode::CONFLICT,
+            ErrorReason::TargetMismatch,
             PrepareRequestMetricResult::TargetMismatch,
             "classic restore prepare target does not match this worker",
         ),
         PrepareExecutionError::Unsupported { .. } => (
-            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorReason::Unsupported,
             PrepareRequestMetricResult::Unsupported,
             "unsupported classic restore prepare execution",
         ),
         PrepareExecutionError::Conflict { .. } => (
-            StatusCode::CONFLICT,
+            ErrorReason::OutputConflict,
             PrepareRequestMetricResult::Conflict,
             "classic restore prepare output conflicts with an existing object",
         ),
         PrepareExecutionError::Corruption { .. } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorReason::Corruption,
             PrepareRequestMetricResult::Corruption,
             "classic restore prepare found corrupt durable output",
         ),
         PrepareExecutionError::Cancelled => (
-            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorReason::Cancelled,
             PrepareRequestMetricResult::Cancelled,
             "classic restore prepare execution was cancelled",
         ),
         PrepareExecutionError::ResultTooLarge => (
-            StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorReason::LimitExceeded,
             PrepareRequestMetricResult::ExecutionFailed,
             "classic restore prepare result exceeds the response size limit",
         ),
         PrepareExecutionError::Dependency { .. } => (
-            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorReason::Internal,
             PrepareRequestMetricResult::ExecutionFailed,
             "classic restore prepare dependency failed",
         ),
         PrepareExecutionError::SourceOrBuild { .. } => (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorReason::Internal,
             PrepareRequestMetricResult::ExecutionFailed,
             "classic restore prepare source or build failed",
         ),
     };
-    prepare_error_response(status, metric, safe_message)
+    prepare_classified_error_response(reason, metric, safe_message)
 }
 
 fn prepare_error_response(
@@ -555,8 +560,41 @@ fn prepare_error_response(
     metric: PrepareRequestMetricResult,
     safe_message: &'static str,
 ) -> Response<Body> {
+    let reason = match (status, metric) {
+        (_, PrepareRequestMetricResult::Busy) => ErrorReason::AdmissionFull,
+        (_, PrepareRequestMetricResult::Cancelled) => ErrorReason::Cancelled,
+        (StatusCode::NOT_FOUND, _) => ErrorReason::EndpointUnavailable,
+        (StatusCode::PAYLOAD_TOO_LARGE, _) => ErrorReason::LimitExceeded,
+        (StatusCode::UNPROCESSABLE_ENTITY, _) => ErrorReason::Unsupported,
+        (StatusCode::INTERNAL_SERVER_ERROR, _) => ErrorReason::Internal,
+        _ => ErrorReason::InvalidArgument,
+    };
+    // Keep routing errors (405/415) in their existing HTTP form. They cannot be
+    // produced by a valid Store request and are treated as protocol failures.
+    encode_prepare_error(status, reason, metric, safe_message)
+}
+
+fn prepare_classified_error_response(
+    reason: ErrorReason,
+    metric: PrepareRequestMetricResult,
+    safe_message: &'static str,
+) -> Response<Body> {
+    encode_prepare_error(
+        StatusCode::from_u16(reason.http_status()).unwrap(),
+        reason,
+        metric,
+        safe_message,
+    )
+}
+
+fn encode_prepare_error(
+    status: StatusCode,
+    reason: ErrorReason,
+    metric: PrepareRequestMetricResult,
+    safe_message: &'static str,
+) -> Response<Body> {
     let error = ErrorResponse::from_safe_message(safe_message)
-        .and_then(|error| encode_error_response(&error))
+        .and_then(|error| encode_error_response(&error.with_reason(reason)))
         .expect("fixed classic restore error response must be valid");
     prepare_json_response(status, metric, error)
 }
@@ -1899,7 +1937,7 @@ mod tests {
                 ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Dependency {
                     operation: "test marker must not be returned",
                 }),
-                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::INTERNAL_SERVER_ERROR,
             ),
             (
                 ClassicRestoreServiceError::Pipeline(PrepareExecutionError::ResultTooLarge),

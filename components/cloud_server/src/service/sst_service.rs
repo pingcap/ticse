@@ -491,6 +491,20 @@ where
         );
     }
 
+    fn get_mode(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: GetModeRequest,
+        sink: UnarySink<GetModeResponse>,
+    ) {
+        let mut response = GetModeResponse::default();
+        response.set_mode(self.importer.get_mode());
+        response.set_supports_restore_region_retry(true);
+        ctx.spawn(sink.success(response).unwrap_or_else(|error| {
+            warn!("send import mode response failed"; "err" => %error);
+        }));
+    }
+
     /// Builds Region-scoped backup data on a Worker and responds after ingest
     /// Apply.
     fn restore_region(

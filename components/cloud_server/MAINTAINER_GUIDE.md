@@ -1041,15 +1041,20 @@ Additional notes.
 - A periodic tick shrinks importer state to control memory usage.
 
 Classic Restore uses the same runtime but bypasses local importer file state.
-`RestoreRegion` releases its data snapshot before calling one registered Worker,
-then submits nonempty output through the existing `IngestFiles` callback. Valid
+`RestoreRegion` releases its data snapshot before preparing output on registered
+Workers. Prepare retries have a request-local six-attempt budget and rotate
+Workers; an unknown internal error permits only one extra retry within that budget.
+After one result succeeds, nonempty output enters `IngestFiles` exactly once;
+an Ingest error cannot restart this Prepare loop. Valid
 empty output succeeds without a ChangeSet, Raft proposal, or task-ID record.
 The original Region version survives the remote build; logical outer-key crop bounds come from
 Region metadata intersected with each source's rewrite prefix domain. Store
 admission remains owned by the processing task even if the RPC caller disconnects.
 The optional 32-byte `restore_task_id` follows the original BR batch into the
 ChangeSet, without entering Worker output identity or legacy ingest properties.
-Accepting this field does not advertise durable duplicate suppression.
+`GetModeResponse.supports_restore_region_retry` explicitly advertises durable
+deduplication and the retry error contract. Clients must check every replica
+before retrying, including learners; field presence alone proves no capability.
 
 ## Backup and diagnostics services
 cloud_server registers several additional gRPC services.
