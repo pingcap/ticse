@@ -1511,6 +1511,22 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- S3-backed DFS also supports the GCS XML API through the
+  `storage.googleapis.com` endpoint and GCS HMAC credentials. It uses path-style
+  requests and defaults an empty signing region to `auto`.
+- With no static S3 key, setting `gcs-project-id` and
+  `gcs-service-account-email` uses the existing GCP token provider (service
+  account JSON, gcloud authorized-user credentials, or GCP metadata) to
+  impersonate the service account, create one GCS HMAC key, and cache its
+  credential for the process lifetime. AWS and OSS credential selection is
+  unchanged when these fields are empty.
+- GCS token preparation retries with capped backoff; HMAC creation is attempted
+  once because a lost response can hide a successfully created persistent key.
+- GCS logical deletion uses metadata. `cse-ctl dfs-gc` requires an explicit
+  retention lifetime and rechecks the marker/age before deleting with both
+  generation and metageneration preconditions, so a concurrent retain cancels
+  deletion. Unconditional permanent deletion remains disabled. See
+  [GCS operation](../../doc/features/gcs-s3.md) for deployment requirements.
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only

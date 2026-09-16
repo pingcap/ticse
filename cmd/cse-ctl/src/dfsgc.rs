@@ -54,8 +54,8 @@ use tokio::sync::{Mutex, Semaphore, mpsc::Sender};
 ///
 /// NOTE:
 ///
-/// * `gc_lifetime` MUST NOT be set for production environment, in which files
-///   are recycled by S3 lifecycle.
+/// * GCS requires `gc_lifetime` and uses conditional deletion after retention.
+///   Other production providers recycle files through bucket lifecycle rules.
 ///
 /// * A file is "removed" when it's in "STANDARD_IA" storage class or tagged
 ///   with "delete=true".
@@ -73,8 +73,9 @@ pub struct DfsGcArgs {
 
     /// GC lifetime in duration string (see `ReadableDuration`).
     ///
-    /// WARNING: will permanently remove files if this argument is set. Should
-    /// be used for test environment ONLY.
+    /// Required for GCS: retain deletion-marked files for at least this long
+    /// before conditional deletion. Must cover the backup/restore retention
+    /// window. For other providers, use only in test environments.
     #[clap(long)]
     pub gc_lifetime: Option<ReadableDuration>,
 
@@ -89,7 +90,7 @@ pub struct DfsGcArgs {
     /// Start time safe interval, in duration string (see `ReadableDuration`).
     /// GC `start_time` = now() - `start-time-safe-interval`.
     /// Production requires at least 30 minutes; 1 hour is recommended.
-    /// Test profiles that set `gc-lifetime` may use a shorter interval.
+    /// Non-GCS test profiles that set `gc-lifetime` may use a shorter interval.
     #[clap(long, default_value = "1h")]
     pub start_time_safe_interval: ReadableDuration,
 
@@ -181,6 +182,24 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
 }
 
 fn validate_config(config: &DfsGcConfig, start_time_safe_interval: Duration) {
+    let gcs = !config.dfs.backend.eq_ignore_ascii_case("azure")
+        && dfs::CloudProvider::from_endpoint(&config.dfs.s3_endpoint) == dfs::CloudProvider::Gcs;
+    if gcs {
+        let lifetime = config
+            .gc_lifetime
+            .expect("GCS requires an explicit gc_lifetime");
+        assert!(
+            lifetime >= DFS_GC_MIN_START_TIME_SAFE_INTERVAL,
+            "GCS gc_lifetime must be at least {:?}",
+            DFS_GC_MIN_START_TIME_SAFE_INTERVAL
+        );
+        assert!(
+            start_time_safe_interval >= DFS_GC_MIN_START_TIME_SAFE_INTERVAL,
+            "start_time_safe_interval must be at least {:?} in production",
+            DFS_GC_MIN_START_TIME_SAFE_INTERVAL
+        );
+        return;
+    }
     if config.gc_lifetime.is_some() {
         let s3_endpoint = url::Url::parse(&config.dfs.s3_endpoint).expect("parse dfs.s3_endpoint");
         // Assume that in test environment (e.g. minio) s3 endpoint must be configured
@@ -549,20 +568,30 @@ impl GcWorker {
             let duration = *start_time - s3_obj.last_modified;
 
             if duration > gc_lifetime {
-                if let Err(err) = self.dfs.permanently_remove(s3_obj.file_id, opts).await {
-                    warn!("{} permanently_remove error: {:?}", s3_obj.file_id, err);
-                    return Err(Error::DfsError(err));
+                if let Some(s3) = (self.dfs.as_ref() as &dyn std::any::Any)
+                    .downcast_ref::<dfs::S3Fs>()
+                    .filter(|s3| s3.is_on_gcs())
+                {
+                    // Recheck the marker and its age against fresh metadata;
+                    // generation preconditions protect a concurrent retain.
+                    if !s3
+                        .remove_expired_gcs_object(&s3_obj.key, *start_time - gc_lifetime)
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 } else {
-                    info!(
-                        "{}.{} ({}) is permanently removed, removed at {} ({:.2} min)",
-                        s3_obj.file_id,
-                        s3_obj.ftype,
-                        &s3_obj.key,
-                        s3_obj.last_modified,
-                        duration.num_seconds() as f64 / 60.0
-                    );
-                    stat.lock().await.permanently_removed += 1;
+                    self.dfs.permanently_remove(s3_obj.file_id, opts).await?;
                 }
+                info!(
+                    "{}.{} ({}) is permanently removed, removed at {} ({:.2} min)",
+                    s3_obj.file_id,
+                    s3_obj.ftype,
+                    &s3_obj.key,
+                    s3_obj.last_modified,
+                    duration.num_seconds() as f64 / 60.0
+                );
+                stat.lock().await.permanently_removed += 1;
             }
         }
         Ok(())
@@ -585,6 +614,22 @@ mod tests {
     #[test]
     fn test_validate_config_accepts_minimum_interval_in_production() {
         validate_config(&DfsGcConfig::default(), DFS_GC_MIN_START_TIME_SAFE_INTERVAL);
+    }
+
+    #[test]
+    fn test_validate_config_accepts_gcs_gc_with_explicit_retention() {
+        let mut config = DfsGcConfig::default();
+        config.dfs.s3_endpoint = "https://storage.googleapis.com".into();
+        config.gc_lifetime = Some(Duration::from_secs(100 * 24 * 3600));
+        validate_config(&config, DFS_GC_MIN_START_TIME_SAFE_INTERVAL);
+    }
+
+    #[test]
+    #[should_panic(expected = "GCS requires an explicit gc_lifetime")]
+    fn test_validate_config_rejects_gcs_without_retention() {
+        let mut config = DfsGcConfig::default();
+        config.dfs.s3_endpoint = "https://storage.googleapis.com".into();
+        validate_config(&config, DFS_GC_MIN_START_TIME_SAFE_INTERVAL);
     }
 
     #[test]

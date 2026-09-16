@@ -1,7 +1,17 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{convert::TryInto, fmt::Display, io, sync::Arc};
+use std::{
+    collections::HashMap,
+    convert::TryInto,
+    fmt::Display,
+    io,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use cloud::{
@@ -17,12 +27,16 @@ use http::{HeaderValue, Version};
 use hyper::{Body, Client, Request, Response, StatusCode, client::HttpConnector};
 use hyper_tls::HttpsConnector;
 pub use kvproto::brpb::{CloudDynamic, Gcs as InputConfig};
+use rusoto_credential::{AwsCredentials, CredentialsError, ProvideAwsCredentials};
+use serde::{Deserialize, Serialize};
 use tame_gcs::{
     common::{PredefinedAcl, StorageClass},
     objects::{InsertObjectOptional, Metadata, Object},
     types::{BucketName, ObjectId},
 };
-use tame_oauth::gcp::{ServiceAccountInfo, ServiceAccountProvider, TokenOrRequest, TokenProvider};
+use tame_oauth::gcp::{
+    ServiceAccountInfo, ServiceAccountProvider, TokenOrRequest, TokenProvider, TokenProviderWrapper,
+};
 use tikv_util::{
     stream::{AsyncReadAsSyncStreamOfBytes, RetryError, error_stream},
     time::Instant,
@@ -32,6 +46,13 @@ use crate::utils::retry;
 
 const GOOGLE_APIS: &str = "https://www.googleapis.com";
 const HARDCODED_ENDPOINTS_SUFFIX: &[&str] = &["upload/storage/v1/", "storage/v1/"];
+const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+const IAM_CREDENTIALS_ENDPOINT: &str = "https://iamcredentials.googleapis.com";
+const GCS_JSON_ENDPOINT: &str = "https://storage.googleapis.com";
+const CREDENTIAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const HMAC_PROPAGATION_DELAY: Duration = Duration::from_secs(60);
+
+type CredentialState = Option<Result<AwsCredentials, String>>;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -137,6 +158,341 @@ pub struct GcsStorage {
     config: Config,
     svc_access: Option<Arc<ServiceAccountProvider>>,
     client: Client<HttpsConnector<HttpConnector>, Body>,
+}
+
+/// Creates one GCS HMAC key through service account impersonation and reuses
+/// it.
+#[derive(Clone)]
+pub struct GcsS3CredentialsProvider {
+    project_id: String,
+    service_account_email: String,
+    client: Client<HttpsConnector<HttpConnector>, Body>,
+    started: Arc<AtomicBool>,
+    state: tokio::sync::watch::Sender<CredentialState>,
+}
+
+struct CredentialTaskGuard {
+    state: Option<tokio::sync::watch::Sender<CredentialState>>,
+}
+
+impl CredentialTaskGuard {
+    fn new(state: tokio::sync::watch::Sender<CredentialState>) -> Self {
+        Self { state: Some(state) }
+    }
+
+    fn finish(mut self, result: Result<AwsCredentials, String>) {
+        self.state.take().unwrap().send_replace(Some(result));
+    }
+}
+
+impl Drop for CredentialTaskGuard {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            state.send_replace(Some(Err(
+                "GCS credential task stopped before completion".to_string()
+            )));
+        }
+    }
+}
+
+impl GcsS3CredentialsProvider {
+    /// Returns the process-wide provider for the project and service account.
+    pub fn shared(project_id: String, service_account_email: String) -> Self {
+        static PROVIDERS: OnceLock<Mutex<HashMap<(String, String), GcsS3CredentialsProvider>>> =
+            OnceLock::new();
+        let key = (project_id, service_account_email);
+        PROVIDERS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(key.clone())
+            .or_insert_with(|| Self::new(key.0, key.1))
+            .clone()
+    }
+
+    fn new(project_id: String, service_account_email: String) -> Self {
+        let (state, _) = tokio::sync::watch::channel(None);
+        Self {
+            project_id,
+            service_account_email,
+            client: Client::builder().build(HttpsConnector::new()),
+            started: Arc::new(AtomicBool::new(false)),
+            state,
+        }
+    }
+
+    async fn send(
+        &self,
+        request: Request<Body>,
+    ) -> Result<(http::response::Parts, hyper::body::Bytes), CredentialsError> {
+        tokio::time::timeout(CREDENTIAL_REQUEST_TIMEOUT, async {
+            let response =
+                self.client.request(request).await.map_err(|e| {
+                    CredentialsError::new(format!("send GCP credential request: {e}"))
+                })?;
+            let (parts, body) = response.into_parts();
+            let body = hyper::body::to_bytes(body)
+                .await
+                .map_err(|e| CredentialsError::new(format!("read GCP credential response: {e}")))?;
+            Ok((parts, body))
+        })
+        .await
+        .map_err(|_| CredentialsError::new("GCP credential request timed out"))?
+    }
+
+    async fn source_access_token(&self) -> Result<String, CredentialsError> {
+        let provider = TokenProviderWrapper::get_default_provider()
+            .map_err(|e| CredentialsError::new(format!("load GCP default credentials: {e}")))?
+            .ok_or_else(|| CredentialsError::new("GCP default credentials not found"))?;
+        let scopes = &[CLOUD_PLATFORM_SCOPE];
+        let token = match provider
+            .get_token(scopes)
+            .map_err(|e| CredentialsError::new(format!("get GCP source token: {e}")))?
+        {
+            TokenOrRequest::Token(token) => token,
+            TokenOrRequest::Request {
+                request,
+                scope_hash,
+                ..
+            } => {
+                let (parts, body) = self
+                    .send(to_hyper_request(request).map_err(|e| {
+                        CredentialsError::new(format!(
+                            "build GCP source token request: {}",
+                            io::Error::from(e)
+                        ))
+                    })?)
+                    .await?;
+                let response = to_oauth_response(parts, body).map_err(|e| {
+                    CredentialsError::new(format!(
+                        "build GCP source token response: {}",
+                        io::Error::from(e)
+                    ))
+                })?;
+                provider
+                    .parse_token_response(scope_hash, response)
+                    .map_err(|e| CredentialsError::new(format!("parse GCP source token: {e}")))?
+            }
+        };
+        Ok(token.access_token)
+    }
+
+    async fn create_credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+        if self.project_id.is_empty() {
+            return Err(CredentialsError::new("GCS project ID is missing"));
+        }
+        if self.service_account_email.is_empty() {
+            return Err(CredentialsError::new(
+                "GCS service account email is missing",
+            ));
+        }
+
+        initialize_hmac_credentials(
+            || self.impersonated_access_token(),
+            |token| async move {
+                let (parts, body) = self
+                    .send(build_create_hmac_key_request(
+                        &token,
+                        &self.project_id,
+                        &self.service_account_email,
+                    )?)
+                    .await?;
+                let credentials = parse_hmac_key_response(parts.status, &body)?;
+                tokio::time::sleep(HMAC_PROPAGATION_DELAY).await;
+                Ok(credentials)
+            },
+        )
+        .await
+    }
+
+    async fn impersonated_access_token(&self) -> Result<String, CredentialsError> {
+        let source_token = self.source_access_token().await?;
+        let (parts, body) = self
+            .send(build_impersonation_request(
+                &source_token,
+                &self.service_account_email,
+            )?)
+            .await?;
+        if !parts.status.is_success() {
+            return Err(CredentialsError::new(format!(
+                "service account impersonation failed with {}: {}",
+                parts.status,
+                String::from_utf8_lossy(&body)
+            )));
+        }
+        let token: ImpersonationResponse = serde_json::from_slice(&body)
+            .map_err(|e| CredentialsError::new(format!("parse impersonation response: {e}")))?;
+
+        Ok(token.access_token)
+    }
+}
+
+// Keep token preparation separate from the non-idempotent HMAC create call.
+async fn initialize_hmac_credentials<P, PF, C, CF>(
+    mut prepare: P,
+    create: C,
+) -> Result<AwsCredentials, CredentialsError>
+where
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = Result<String, CredentialsError>>,
+    C: FnOnce(String) -> CF,
+    CF: std::future::Future<Output = Result<AwsCredentials, CredentialsError>>,
+{
+    let mut delay = Duration::from_secs(1);
+    let token = loop {
+        match prepare().await {
+            Ok(token) => break token,
+            Err(err) => {
+                warn!("retry GCS credential preparation"; "err" => %err,
+                    "retry_after_secs" => delay.as_secs());
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        }
+    };
+    create(token).await
+}
+
+#[async_trait]
+impl ProvideAwsCredentials for GcsS3CredentialsProvider {
+    async fn credentials(&self) -> Result<AwsCredentials, CredentialsError> {
+        let mut state = self.state.subscribe();
+        if !self.started.swap(true, Ordering::AcqRel) {
+            let provider = self.clone();
+            let guard = CredentialTaskGuard::new(provider.state.clone());
+            tokio::spawn(async move {
+                // Never repeat HMAC creation: a timed-out call may have created a key
+                // whose secret cannot be retrieved again.
+                let result = provider
+                    .create_credentials()
+                    .await
+                    .map_err(|e| e.to_string());
+                guard.finish(result);
+            });
+        }
+        loop {
+            if let Some(result) = state.borrow().clone() {
+                return result.map_err(CredentialsError::new);
+            }
+            state
+                .changed()
+                .await
+                .map_err(|_| CredentialsError::new("GCS credential task stopped"))?;
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ImpersonationRequest<'a> {
+    scope: [&'a str; 1],
+    lifetime: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImpersonationResponse {
+    access_token: String,
+}
+
+#[derive(Deserialize)]
+struct HmacKeyResponse {
+    metadata: HmacKeyMetadata,
+    secret: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HmacKeyMetadata {
+    access_id: String,
+}
+
+fn bearer_header(token: &str) -> Result<HeaderValue, CredentialsError> {
+    HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|e| CredentialsError::new(format!("invalid OAuth token: {e}")))
+}
+
+fn build_impersonation_request(
+    source_token: &str,
+    service_account_email: &str,
+) -> Result<Request<Body>, CredentialsError> {
+    let mut url = url::Url::parse(IAM_CREDENTIALS_ENDPOINT)
+        .map_err(|e| CredentialsError::new(format!("invalid IAM endpoint: {e}")))?;
+    url.path_segments_mut()
+        .map_err(|_| CredentialsError::new("invalid IAM endpoint"))?
+        .extend([
+            "v1",
+            "projects",
+            "-",
+            "serviceAccounts",
+            &format!("{service_account_email}:generateAccessToken"),
+        ]);
+    let body = serde_json::to_vec(&ImpersonationRequest {
+        scope: [CLOUD_PLATFORM_SCOPE],
+        lifetime: "3600s",
+    })
+    .map_err(|e| CredentialsError::new(format!("serialize impersonation request: {e}")))?;
+    Request::builder()
+        .method(hyper::Method::POST)
+        .uri(url.as_str())
+        .header(http::header::AUTHORIZATION, bearer_header(source_token)?)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .map_err(|e| CredentialsError::new(format!("build impersonation request: {e}")))
+}
+
+fn build_create_hmac_key_request(
+    impersonated_token: &str,
+    project_id: &str,
+    service_account_email: &str,
+) -> Result<Request<Body>, CredentialsError> {
+    let mut url = url::Url::parse(GCS_JSON_ENDPOINT)
+        .map_err(|e| CredentialsError::new(format!("invalid GCS endpoint: {e}")))?;
+    url.path_segments_mut()
+        .map_err(|_| CredentialsError::new("invalid GCS endpoint"))?
+        .extend(["storage", "v1", "projects", project_id, "hmacKeys"]);
+    url.query_pairs_mut()
+        .append_pair("serviceAccountEmail", service_account_email);
+    Request::builder()
+        .method(hyper::Method::POST)
+        .uri(url.as_str())
+        .header(
+            http::header::AUTHORIZATION,
+            bearer_header(impersonated_token)?,
+        )
+        // Content-Length is required, not optional. The HMAC key parameters travel in the query
+        // string, so the body is empty - but hyper does not add a Content-Length for an empty
+        // body on this path, and storage.googleapis.com answers a POST without one with
+        // "411 Length Required: POST requests require a Content-length header". The request
+        // never reaches the API, so the failure looks like a credentials problem rather than a
+        // malformed request.
+        .header(http::header::CONTENT_LENGTH, "0")
+        .body(Body::empty())
+        .map_err(|e| CredentialsError::new(format!("build HMAC key request: {e}")))
+}
+
+fn parse_hmac_key_response(
+    status: StatusCode,
+    body: &[u8],
+) -> Result<AwsCredentials, CredentialsError> {
+    if !status.is_success() {
+        return Err(CredentialsError::new(format!(
+            "create GCS HMAC key failed with {status}: {}",
+            String::from_utf8_lossy(body)
+        )));
+    }
+    let response: HmacKeyResponse = serde_json::from_slice(body)
+        .map_err(|e| CredentialsError::new(format!("parse HMAC key response: {e}")))?;
+    if response.metadata.access_id.is_empty() || response.secret.is_empty() {
+        return Err(CredentialsError::new(
+            "GCS HMAC key response is missing access ID or secret",
+        ));
+    }
+    Ok(AwsCredentials::new(
+        response.metadata.access_id,
+        response.secret,
+        None,
+        None,
+    ))
 }
 
 trait ResultExt {
@@ -687,6 +1043,131 @@ mod tests {
             &Config::default(bucket).url().unwrap().to_string(),
             "http://endpoint.com/bucket/backup%2002/prefix/"
         );
+    }
+
+    #[tokio::test]
+    async fn test_gcs_s3_retries_preparation_before_creating_one_key() {
+        let prepares = std::sync::atomic::AtomicUsize::new(0);
+        let creates = std::sync::atomic::AtomicUsize::new(0);
+        let credentials = initialize_hmac_credentials(
+            || {
+                let attempt = prepares.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(if attempt < 2 {
+                    Err(CredentialsError::new("temporary token service failure"))
+                } else {
+                    Ok("impersonated-token".to_owned())
+                })
+            },
+            |token| {
+                assert_eq!(token, "impersonated-token");
+                creates.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok(AwsCredentials::new("id", "secret", None, None)))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(credentials.aws_access_key_id(), "id");
+        assert_eq!(prepares.load(Ordering::SeqCst), 3);
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn test_gcs_s3_never_retries_ambiguous_key_creation() {
+        let creates = std::sync::atomic::AtomicUsize::new(0);
+        let err = initialize_hmac_credentials(
+            || std::future::ready(Ok("token".to_owned())),
+            |_| {
+                creates.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(CredentialsError::new("create response lost")))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "create response lost");
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_gcs_s3_hmac_requests() {
+        let email = "cloud-engine@example.iam.gserviceaccount.com";
+        let impersonation = build_impersonation_request("source-token", email).unwrap();
+        assert_eq!(impersonation.method(), hyper::Method::POST);
+        assert_eq!(
+            impersonation.uri(),
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/cloud-engine@example.iam.gserviceaccount.com:generateAccessToken"
+        );
+        assert_eq!(
+            impersonation.headers()[http::header::AUTHORIZATION],
+            "Bearer source-token"
+        );
+
+        let create = build_create_hmac_key_request("impersonated-token", "example", email).unwrap();
+        assert_eq!(create.method(), hyper::Method::POST);
+        assert_eq!(
+            create.uri(),
+            "https://storage.googleapis.com/storage/v1/projects/example/hmacKeys?serviceAccountEmail=cloud-engine%40example.iam.gserviceaccount.com"
+        );
+        assert_eq!(
+            create.headers()[http::header::AUTHORIZATION],
+            "Bearer impersonated-token"
+        );
+        // Without this the request is answered with 411 Length Required and never
+        // reaches the API, which surfaces as a credentials error rather than a
+        // malformed request.
+        assert_eq!(create.headers()[http::header::CONTENT_LENGTH], "0");
+
+        let credentials = parse_hmac_key_response(
+            StatusCode::OK,
+            br#"{
+                "metadata": {"accessId": "GOOG1EXAMPLE"},
+                "secret": "secret"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(credentials.aws_access_key_id(), "GOOG1EXAMPLE");
+        assert_eq!(credentials.aws_secret_access_key(), "secret");
+    }
+
+    #[test]
+    fn test_gcs_s3_credentials_provider_is_shared_per_target() {
+        let first = GcsS3CredentialsProvider::shared(
+            "example".to_string(),
+            "cloud-engine@example.iam.gserviceaccount.com".to_string(),
+        );
+        let second = GcsS3CredentialsProvider::shared(
+            "example".to_string(),
+            "cloud-engine@example.iam.gserviceaccount.com".to_string(),
+        );
+        let other = GcsS3CredentialsProvider::shared(
+            "other".to_string(),
+            "cloud-engine@other.iam.gserviceaccount.com".to_string(),
+        );
+
+        assert!(first.state.same_channel(&second.state));
+        assert!(!first.state.same_channel(&other.state));
+    }
+
+    #[test]
+    fn test_gcs_s3_credentials_task_cancellation_is_reported() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (state, _) = tokio::sync::watch::channel::<CredentialState>(None);
+            let guard = CredentialTaskGuard::new(state.clone());
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                futures_util::future::pending::<()>().await;
+            });
+
+            task.abort();
+            assert!(task.await.is_err());
+            assert_eq!(
+                state.borrow().as_ref().unwrap().as_ref().unwrap_err(),
+                "GCS credential task stopped before completion"
+            );
+        });
     }
 
     enum ThrottleReadState {
