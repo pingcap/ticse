@@ -775,19 +775,12 @@ impl CompactionRequest {
         );
     }
 
-    /// Bytes to reserve from the worker-wide memory limiter for this
-    /// compaction.
-    ///
-    /// `prefetch_depth == 0` means the request runs as non-IA compaction, and
-    /// each input is loaded whole while the output buffers are about the same
-    /// size again: `input_size * 2`.
-    ///
-    /// IA compaction shrinks the IA inputs to their prefetch windows:
-    ///   `non_ia_input_size + buffers * (depth + 1) * segment_size +
-    /// input_size` where the last term is the unchanged output share.
-    ///
-    /// The buffer count is per level, not per file, so this walks
-    /// `compaction_tp` rather than flattening `input_files`.
+    /// Bytes to reserve from the worker-wide memory limiter: the inputs plus an
+    /// output share. `prefetch_depth == 0` keeps the whole-file reservation
+    /// `input_size * 2`; IA compaction replaces the input term with the
+    /// prefetch windows and leaves the output term at `input_size`. The
+    /// buffer count is per level, not per file, so this walks
+    /// `compaction_tp`.
     pub fn memory_size(&self, prefetch_depth: usize, segment_size: u64) -> u64 {
         if prefetch_depth == 0 || self.input_files.is_empty() {
             return self.input_size * 2;
@@ -842,6 +835,11 @@ impl CompactionRequest {
             _ => return self.input_size * 2,
         }
 
+        // TODO(hhwyt): the `+ input_size` output term is a worst case that only
+        // binds when S3 uploads stall, because `persist_sst` spawns them without
+        // a bound. Once uploads are capped at k in flight, replace it with
+        // `min(input_size, (k + 2) * max_table_size)`. Staging worker PUT p99 is
+        // 1.024 s for blob and 0.256 s for sst, which gives k = 3.
         non_ia_input_size + buffers * (prefetch_depth as u64 + 1) * segment_size + self.input_size
     }
 }
