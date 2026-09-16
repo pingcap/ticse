@@ -1,6 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    collections::HashMap,
     io::Write as _,
     ops::Div,
     path::{Path, PathBuf},
@@ -23,7 +24,7 @@ use kvengine::{
 use native_br::metrics::NATIVE_BR_BACKUP_SUCCESS;
 use pd_client::{
     pd_control,
-    pd_control::{OpKind, PdControl, PdScheduleConfig},
+    pd_control::{KeyspaceGroupParams, OpKind, PdControl, PdScheduleConfig},
 };
 use rand::prelude::*;
 use schema::schema::{StorageClassSpec, StorageClassTransitionInfo};
@@ -35,7 +36,7 @@ use test_cloud_server::{
     TikvWorkerOptions, oss::prepare_dfs, table::TableMeta, tidb::*, tikv_worker_cop_url,
     try_wait_async,
 };
-use test_pd_client::PdWrapper;
+use test_pd_client::{PdClientExt, PdWrapper};
 use tikv::{
     config::TikvConfig, server::config::GrpcCompressionType,
     storage::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER,
@@ -279,8 +280,7 @@ pub(crate) fn prepare_tidb_cluster(
         ..Default::default()
     };
 
-    let mut rng = rand::thread_rng();
-    let pd_mode = if rng.gen_ratio(1, 10) {
+    let pd_mode = if !switches.enable_pd_microservices {
         PdServerMode::Normal
     } else {
         PdServerMode::MicroServices {
@@ -348,6 +348,15 @@ pub(crate) fn prepare_cluster(
     // Initial keyspaces have been created by `pre_alloc_keyspaces` of PD.
     let (keyspace_ids, keyspace_names) =
         get_pre_alloc_keyspaces(initial_keyspace_count, &pd_control);
+    if switches.enable_keyspace_group {
+        assert!(
+            switches.enable_pd_microservices,
+            "keyspace group requires PD microservices"
+        );
+        // Assign user keyspaces to a dedicated TSO keyspace group before any
+        // component (TiDB/CDC) allocates TSO for them.
+        setup_tso_keyspace_group(&pd_control, &cluster.get_pd_client_ext(), &keyspace_names);
+    }
 
     // TODO: create by API to be uniform with test PD.
     // TODO: enable encryption.
@@ -487,6 +496,80 @@ pub(crate) fn generate_update_conf_fn<'a>(
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
         }
     }
+}
+
+/// TSO keyspace group id that pre-allocated user keyspaces are assigned to
+/// when `switches.enable_keyspace_group` is on. Fresh PD per iteration
+/// guarantees group 0 is the only existing group. See
+/// https://github.com/tidbcloud/cloud-storage-engine/issues/6276.
+pub(crate) const USER_TSO_KEYSPACE_GROUP_ID: u32 = 1;
+
+/// Creates a `basic` TSO keyspace group, allocates TSO service nodes to it,
+/// and assigns the given user keyspaces to it, so their transactions allocate
+/// TSO from an independent TSO domain. Pre-allocated keyspaces initially land
+/// in group 0, so explicit reassignment is required; using `basic` avoids the
+/// user-kind-match constraint.
+///
+/// Requires PD API-service mode; must run before TiDB bootstrap so the
+/// keyspaces' first TSO allocations already come from the new group. Blocks
+/// until `get_min_tso` succeeds, which proves every group (including the new
+/// one) has an elected primary serving TSO.
+pub(crate) fn setup_tso_keyspace_group(
+    pd_control: &PdControl,
+    pd_client: &Arc<dyn PdClientExt>,
+    keyspace_names: &[String],
+) {
+    block_on(pd_control.create_keyspace_groups(&[KeyspaceGroupParams {
+        id: USER_TSO_KEYSPACE_GROUP_ID,
+        user_kind: "basic".to_string(),
+        members: vec![],
+        keyspaces: vec![],
+    }]))
+    .unwrap();
+    block_on(
+        pd_control.alloc_keyspace_group_nodes(USER_TSO_KEYSPACE_GROUP_ID, PD_TSO_SVC_COUNT as u32),
+    )
+    .unwrap();
+    for name in keyspace_names {
+        block_on(pd_control.update_keyspace_config(
+            name,
+            HashMap::from([(
+                "tso_keyspace_group_id".to_string(),
+                USER_TSO_KEYSPACE_GROUP_ID.to_string(),
+            )]),
+        ))
+        .unwrap();
+        let meta = block_on(pd_control.get_keyspace_by_name_fresh_group(name)).unwrap();
+        assert_eq!(
+            meta.config.get("tso_keyspace_group_id"),
+            Some(&USER_TSO_KEYSPACE_GROUP_ID.to_string()),
+            "keyspace {name} is not assigned to TSO keyspace group {USER_TSO_KEYSPACE_GROUP_ID}",
+        );
+    }
+    // The new group's primary may not be elected yet, and `get_min_tso` errors
+    // while any group's primary is unelected.
+    let start = Instant::now_coarse();
+    let min_tso = loop {
+        match block_on(pd_client.get_min_tso()) {
+            Ok(min_tso) => break min_tso,
+            Err(e) => {
+                assert!(
+                    start.saturating_elapsed() < Duration::from_secs(30),
+                    "TSO keyspace group {} is not serving after 30s: {:?}",
+                    USER_TSO_KEYSPACE_GROUP_ID,
+                    e,
+                );
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    };
+    let group0_tso = block_on(pd_client.get_tso()).unwrap();
+    info!("user keyspaces assigned to TSO keyspace group";
+        "group_id" => USER_TSO_KEYSPACE_GROUP_ID,
+        "keyspaces" => ?keyspace_names,
+        "min_tso" => min_tso.into_inner(),
+        "group0_tso" => group0_tso.into_inner(),
+    );
 }
 
 pub(crate) fn get_pre_alloc_keyspaces(
@@ -1151,6 +1234,8 @@ pub(crate) struct Switches {
     pub enable_columnar_fulltext_workload: bool,
     pub enable_blob: bool,
     pub enable_tikv_cdc: bool,
+    pub enable_pd_microservices: bool,
+    pub enable_keyspace_group: bool,
 
     pub rep_log_level: String, // Log level of "rep-" components: "info", "debug".
     pub rep_resolve_locks_fp_ratio: f64,
@@ -1196,6 +1281,9 @@ impl Switches {
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_tikv_cdc = false;
 
+        let enable_pd_microservices = rng.gen_ratio(9, 10);
+        let enable_keyspace_group = enable_pd_microservices && env_switch("ENABLE_KEYSPACE_GROUP");
+
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
@@ -1232,6 +1320,8 @@ impl Switches {
             enable_columnar_fulltext_workload,
             enable_blob,
             enable_tikv_cdc,
+            enable_pd_microservices,
+            enable_keyspace_group,
             rep_log_level,
             rep_resolve_locks_fp_ratio,
             rep_lazy_load_shards,

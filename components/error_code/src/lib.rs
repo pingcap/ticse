@@ -29,7 +29,6 @@ pub const UNKNOWN: ErrorCode = ErrorCode {
 };
 
 pub mod backup_stream;
-pub mod causal_ts;
 pub mod cloud;
 pub mod codec;
 pub mod coprocessor;
