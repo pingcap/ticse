@@ -865,7 +865,7 @@ lazy_static! {
     .unwrap();
     pub static ref HALF_SPLIT_INDEX_BUDGET_EXHAUSTED: IntCounter = register_int_counter!(
         "kv_engine_half_split_index_budget_exhausted",
-        "Half-split checks that stopped loading WRITE SST current indexes after hitting the per-check file or byte budget. Distinct from index-load errors. The check returns no in-span key so last-resort bucket fallback can still run.",
+        "Half-split checks that hit the per-check file-load or byte budget. The file cap counts attempted index loads (cached and failed), not skipped oversized tables. Distinct from index-load errors. The check returns no in-span key so last-resort bucket fallback can still run.",
     )
     .unwrap();
 }

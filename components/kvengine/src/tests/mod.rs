@@ -2468,6 +2468,49 @@ fn test_approx_split_finds_smaller_sst_within_index_budget() {
 }
 
 #[test]
+fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
+    ::test_util::init_log_for_test();
+    let (engine, shard) = approx_split_two_write_ssts(
+        &[
+            20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 400,
+        ],
+        &[50, 150, 180],
+    );
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let mut tables: Vec<_> = shard
+        .get_data()
+        .get_cf(WRITE_CF)
+        .levels
+        .iter()
+        .flat_map(|level| level.tables.iter().cloned())
+        .collect();
+    tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size));
+    assert_eq!(tables.len(), 2);
+    let large = &tables[0];
+    let small = &tables[1];
+    assert!(large.kv_size > small.kv_size);
+    assert!(
+        large.current_index_size() > small.current_index_size(),
+        "large index {}, small index {}",
+        large.current_index_size(),
+        small.current_index_size()
+    );
+    let key = shard
+        .approx_split_with_index_budget_for_test(
+            &outer_key(100),
+            &outer_key(200),
+            1,
+            small.current_index_size(),
+        )
+        .unwrap()
+        .expect("oversized SST must not consume the only file-load slot");
+    match key {
+        ApproxSplitKey::Block(_) => {}
+        ApproxSplitKey::Sst(_) => panic!("SST starts are outside the hot span"),
+    }
+}
+
+#[test]
 fn test_approx_split_region_fallback_prefers_hot_block_over_cold_sst_start() {
     let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
     let outer_key = |i| engine.key_builder.i_to_outer_key(i);

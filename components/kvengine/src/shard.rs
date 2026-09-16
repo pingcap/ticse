@@ -1332,12 +1332,16 @@ impl Shard {
         // bounding work in the store's single split-check slot. Count cached
         // indexes and failed loads too, so cache state cannot bypass the cap.
         let mut remaining_index_bytes = max_index_bytes;
-        for (attempt, table) in tables.iter().enumerate() {
+        // Count attempted loads (including cached and failed), not metadata
+        // candidates. Skipping a table whose index does not fit the remaining
+        // bytes must not consume a file slot.
+        let mut loaded_index_files = 0;
+        for table in tables.iter() {
             if !table.overlap_bound(range) && fallback.is_some() {
                 break;
             }
             let index_bytes = table.current_index_size();
-            if attempt >= max_index_files {
+            if loaded_index_files >= max_index_files {
                 HALF_SPLIT_INDEX_BUDGET_EXHAUSTED.inc();
                 break;
             }
@@ -1348,6 +1352,7 @@ impl Shard {
                 continue;
             }
             remaining_index_bytes -= index_bytes;
+            loaded_index_files += 1;
             match Self::in_span_block_keys(
                 table,
                 range,
