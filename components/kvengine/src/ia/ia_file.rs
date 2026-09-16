@@ -1073,6 +1073,78 @@ impl IaFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::table::{
+        InnerKey, Value,
+        blobtable::{
+            blobtable::BlobTable,
+            builder::{BlobFooter, BlobTableBuilder},
+        },
+        sstable::{SsTable, test_util::new_table_builder_for_test},
+    };
+
+    /// Locks the shared segment-offset shape the IaFile read path and
+    /// compaction prefetch both rely on: offsets start at 0, are strictly
+    /// increasing, and carry the exact new/old region boundaries.
+    #[test]
+    fn test_sst_segment_offsets_cover_both_regions() {
+        let mut builder = new_table_builder_for_test(1);
+        for i in 0..500 {
+            let key = format!("{:08}", i);
+            // Two versions per key: the older one lands in the old region.
+            for version in [2u64, 1] {
+                let value_buf = Value::encode_buf(0u8, &[0], version, key.as_bytes());
+                let value = Value::decode(value_buf.as_slice());
+                builder
+                    .add(InnerKey::from_inner_buf(key.as_bytes()), &value, None)
+                    .unwrap();
+            }
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        let meta_off = res.meta_offset as u64;
+        let meta_file = InMemFile::new(1, Bytes::copy_from_slice(&buf[res.meta_offset as usize..]));
+        let footer_data = meta_file.read_footer(SsTable::footer_size()).unwrap();
+        let mut footer = sstable::Footer::default();
+        footer.unmarshal(&footer_data);
+        assert!(footer.is_match());
+        assert!(footer.old_data_len() > 0, "want an old region in this test");
+
+        let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, 1024).unwrap();
+        assert_eq!(offsets[0], 0);
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]));
+        let new_region_end = footer.data_len() as u64;
+        let old_region_end = (footer.data_len() + footer.old_data_len()) as u64;
+        assert!(offsets.contains(&new_region_end));
+        assert_eq!(*offsets.last().unwrap(), old_region_end);
+        assert!(offsets.len() > 3, "1 KiB segments over both regions");
+    }
+
+    #[test]
+    fn test_blob_segment_offsets_end_at_the_meta_tail() {
+        use crate::table::NO_COMPRESSION;
+
+        let mut builder = BlobTableBuilder::new(2, NO_COMPRESSION, 0, 0, 512, None);
+        for i in 0..64 {
+            let key = format!("{:08}", i);
+            let blob = vec![i as u8; 200];
+            builder
+                .add_blob(InnerKey::from_inner_buf(key.as_bytes()), &blob, None)
+                .unwrap();
+        }
+        let data = builder.finish();
+        let footer_data = &data[data.len() - BlobTable::footer_size()..];
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(footer_data);
+        assert!(footer.is_match());
+
+        let meta_off = footer.index_offset as u64;
+        let meta_file = InMemFile::new(2, data.slice(meta_off as usize..));
+        let offsets = blob_segment_offsets(&meta_file, meta_off, &footer, 1024).unwrap();
+        assert_eq!(offsets[0], 0);
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(*offsets.last().unwrap(), meta_off);
+        assert!(offsets.len() > 3, "1 KiB segments over the blob data");
+    }
 
     #[test]
     fn test_align_to_segment() {

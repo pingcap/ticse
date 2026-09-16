@@ -659,6 +659,12 @@ impl SsTableCore {
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
     ) -> Result<Bytes> {
+        // A sync-backed table must never reach `File::read_async`. Routing it
+        // here lets one async iterator walk mixed inputs — an IA-read L1
+        // beside a whole-file L0 — which async seek and rewind need.
+        if self.file.is_sync() {
+            return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);
+        }
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
             .try_get_with_ext_async(

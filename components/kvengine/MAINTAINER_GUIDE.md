@@ -969,6 +969,42 @@ Why:
 - `trim_over_bound` removes data outside shard range.
 - Both are implemented as specialized compactions to keep metadata consistent.
 
+### 16.6 IA Compaction Inputs (`compaction/prefetch.rs`)
+
+A remote compaction can read eligible inputs by IA segment instead of
+loading each file whole. It covers the three merge shapes, L0, L1Plus and
+Major. The in-place rewrites (`destroy_range`, `truncate_ts`,
+`trim_over_bound`) are not merges and always load every input whole. The
+design has one rule everything hangs off:
+`FileMeta::can_use_ia_for_compaction()` is the single predicate shared by
+request accounting (`CompactionRequest::memory_size`) and worker routing
+(`load_table_files_from_dfs`, `load_blob_tables`). If the two ever disagree,
+the memory limiter admits work it cannot hold.
+
+How it fits together:
+
+- The tikv-server attaches a `FileMeta` per input (`add_input_file`) at the L0,
+  L1Plus and Major request-building sites; the in-place sites attach nothing.
+  `debug_assert_input_files_cover_inputs` catches a missed site in debug
+  builds, a `warn!` catches it at runtime.
+- The worker opts in with `[ia] mode = "no-cache"`, which builds an
+  `IaManager` that fetches segments and caches nothing
+  (`IaManager::new_no_cache`, `fetch_segment`). The snapshot read path stays
+  `IaCtx::Disabled`; only compaction sees the manager.
+- `Prefetcher` owns one `PrefetchBuffer` per SST-level region (new/old) and
+  per blob table. A buffer is a `depth + 1` slot ring over an ordered segment
+  list; the cursor only moves forward, and a backward read is an error
+  (`kv_engine_compaction_prefetch_backward_read_total`).
+- `PrefetchedFile` serves the data region from the ring and the meta tail
+  from a copy downloaded at open, so footer/index/filter reads stay sync.
+- Mixed inputs are normal: an L0 compaction merges whole-file L0 tables and
+  IA-read L1 tables under one `AsyncMergeIterator`. The sync/async split is
+  handled at the block-load layer (`load_block_by_addr_len_async` routes
+  sync-backed tables to the sync load), so async seek/rewind work on both.
+- Back-out: `[compaction-limiter] prefetch-segments = 0`, or per input via
+  `ia-min-input-size`. Both feed `ia_source_for` in cloud_worker, the one
+  place that decides admission and routing together.
+
 ## 17. Columnar Pipeline And Schema Files
 
 ### 17.1 SchemaFile Role

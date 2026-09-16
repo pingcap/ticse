@@ -660,8 +660,11 @@ impl IaManagerCore {
 
     /// Fetches one segment straight from DFS. Reads nothing from the cache and
     /// writes nothing to it. Used by compaction, which reads each byte once.
+    ///
+    /// No per-keyspace permit and no read-segment stats: compaction is not a
+    /// tenant read, and counting these as cache misses would dilute the IA
+    /// hit rate. The prefetch metrics cover this path instead.
     pub async fn fetch_segment(&self, ident: FileSegmentIdent, ftype: FileType) -> Result<Bytes> {
-        let collect_stats = ReadSegmentStatsCollector::new(ident);
         let _permit = self.acquire_concurrency_permit(None).await;
         // Keep the throttle, but it is not the download ceiling: production sets
         // `remote-read-max-throughput = 0`, which maps to infinity. The real
@@ -673,8 +676,6 @@ impl IaManagerCore {
             .with_end_off(ident.end_off);
         let data = self.fs.read_file(ident.file_id, opts).await?;
         charge.commit();
-        // Every fetch is a real remote read, so `miss` is always the right arm.
-        collect_stats.miss();
         Ok(data)
     }
 

@@ -472,6 +472,18 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn test_validate_rejects_no_cache_ia_mode_on_tikv_server() {
+        let mut cfg = Config::default();
+        cfg.ia.mode = crate::ia::util::IaMode::NoCache;
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            format!("{err}").contains("must be `cached` or `disabled`"),
+            "{}",
+            err
+        );
+    }
     use super::*;
 
     #[test]

@@ -274,52 +274,6 @@ impl BlobTable {
     // be used to store decompressed data, and the returned slice is a reference
     // to the decompressed data. Otherwise, the returned slice is a reference to
     // the original data.
-    pub fn get_from_preloaded<'a>(
-        &'a self,
-        blob_ref: &BlobRef,
-        need_decompress: bool,
-        buf: &'a mut Vec<u8>,
-        decryption_buf: &'a mut Vec<u8>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<&'a [u8]> {
-        let data = &self.preloaded_data.as_ref().unwrap()[blob_ref.offset as usize
-            ..blob_ref.offset as usize + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
-        let meta_slice = &data[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &data[BLOB_ENTRY_META_SIZE..];
-        verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
-
-        if let Some(encryption_key) = &encryption_key {
-            decryption_buf.clear();
-            let encryption_key = encryption_key
-                .switch_if_header_mismatch(self.encryption_ver)
-                .map_err(|_| {
-                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
-                })?;
-            encryption_key.decrypt(
-                data_slice,
-                // Must use blob_ref.fid instead of self.id(), since self.file is not
-                // initialized by BlobTable::from_bytes() at preload.
-                blob_ref.fid,
-                blob_ref.offset,
-                decryption_buf,
-            );
-            data_slice = decryption_buf;
-        }
-        if need_decompress
-            && self.decompress(
-                meta_slice,
-                data_slice,
-                blob_ref.len,
-                blob_ref.original_len,
-                buf,
-            )?
-        {
-            Ok(buf.as_slice())
-        } else {
-            Ok(data_slice)
-        }
-    }
-
     pub fn decompress(
         &self,
         meta_slice: &[u8],
@@ -696,32 +650,32 @@ mod tests {
         let mut decompress_buf = vec![];
         let mut decrypt_buf = vec![];
 
-        // Test retrieval using get_from_preloaded
-        let result = table.get_from_preloaded(
+        // Test retrieval from a preloaded table
+        let result = futures::executor::block_on(table.read_blob_async(
             &blob_ref,
             true,
             &mut decompress_buf,
             &mut decrypt_buf,
             encryption_key.clone(),
-        );
+        ));
 
         // Verify the result
         assert!(result.is_ok(), "Data retrieval should succeed");
         let retrieved_value = result.unwrap();
         assert_eq!(
-            retrieved_value,
+            &retrieved_value[..],
             test_data.as_slice(),
             "Retrieved data should match original"
         );
 
         // Verify that buffer reuse works by using the same buffers again
-        let result2 = table.get_from_preloaded(
+        let result2 = futures::executor::block_on(table.read_blob_async(
             &blob_ref,
             true,
             &mut decompress_buf,
             &mut decrypt_buf,
             encryption_key,
-        );
+        ));
         assert!(result2.is_ok(), "Second retrieval should succeed");
         assert_eq!(
             result2.unwrap(),
@@ -932,13 +886,13 @@ mod tests {
             let mut decompress_buf = vec![];
             let mut decrypt_buf = vec![];
 
-            let result = table.get_from_preloaded(
+            let result = futures::executor::block_on(table.read_blob_async(
                 &blob_ref,
                 compression_type != NO_COMPRESSION,
                 &mut decompress_buf,
                 &mut decrypt_buf,
                 encryption_key.clone(),
-            );
+            ));
             assert!(
                 result.is_err(),
                 "Preloaded access: Should detect corrupted data"

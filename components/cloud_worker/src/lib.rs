@@ -360,15 +360,13 @@ fn start_server_impl(
     // could sum past pod RSS limit and OOM under cop full-scan / checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
-    // Subtract the cop block cache only under `cached`: the coprocessor-worker's
-    // remote DAG reads actually fill it, so the limiter must leave room or cache
-    // + in-flight bytes OOM the pod. Under `no-cache` and `disabled` the worker
-    // runs analyze/checksum/compaction with fill_cache=false, so the cache stays
-    // empty and subtracting its 20% would just waste budget.
-    let cop_block_cache_in_use = config.ia_mode() == IaMode::Cached
-        && !config.ia.mem_cap.is_zero()
-        && !config.ia.disk_cap.is_zero();
-    let memory_limiter_cap = if cop_block_cache_in_use {
+    // Subtract the cop block cache only when the IA cache is really built: the
+    // coprocessor-worker's remote DAG reads actually fill it, so the limiter
+    // must leave room or cache + in-flight bytes OOM the pod. Under `no-cache`
+    // and `disabled` the worker runs analyze/checksum/compaction with
+    // fill_cache=false, so the cache stays empty and subtracting its 20% would
+    // just waste budget.
+    let memory_limiter_cap = if config.is_ia_cache_enabled() {
         memory_upper_threshold.saturating_sub(cop_block_cache_size)
     } else {
         memory_upper_threshold
@@ -630,12 +628,11 @@ fn create_ia_ctx(
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<(IaCtx, Option<IaManager>), String> {
-    let caps_are_zero = config.ia.mem_cap.is_zero() || config.ia.disk_cap.is_zero();
     match config.ia_mode() {
-        // Zero caps have always been how a worker turns IA off, and `mode`
-        // defaults to `cached`, so honouring them here is what keeps every
-        // existing config starting unchanged.
-        IaMode::Cached if caps_are_zero => Ok((IaCtx::disabled(&config.ia), None)),
+        // Zero caps or an empty data-dir have always been how a worker turns IA
+        // off, and `mode` defaults to `cached`, so honouring them here is what
+        // keeps every existing config starting unchanged.
+        IaMode::Cached if !config.is_ia_cache_enabled() => Ok((IaCtx::disabled(&config.ia), None)),
         IaMode::Cached => {
             let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
@@ -1093,8 +1090,9 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
-    /// ia.disk_cap > 0`.
+    /// IA config. `mode` picks the build (`cached` by default, `no-cache` for
+    /// IA compaction, `disabled`); zero caps or an empty `data-dir` keep IA off
+    /// under `cached`. See `is_ia_cache_enabled`.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1237,6 +1235,16 @@ impl Config {
     pub fn ia_mode(&self) -> IaMode {
         self.ia.mode
     }
+
+    /// True when this worker really builds the IA cache: `cached` mode with
+    /// non-zero caps and a data-dir to keep the segments in. Gates both the
+    /// manager creation and the cop-block-cache share of the memory limiter.
+    pub fn is_ia_cache_enabled(&self) -> bool {
+        self.ia.mode == IaMode::Cached
+            && !self.ia.mem_cap.is_zero()
+            && !self.ia.disk_cap.is_zero()
+            && !self.data_dir.is_empty()
+    }
 }
 
 struct ServiceHandles {
@@ -1376,6 +1384,61 @@ report-wru = false
         cfg.validate().unwrap();
         let mut cfg = config_with_ia(IaMode::Disabled, "0%", "70%");
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_ia_cache_enabled_needs_cached_mode_caps_and_data_dir() {
+        let mut cfg = config_with_ia(IaMode::Cached, "15%", "70%");
+        cfg.data_dir = "/tmp/worker".to_owned();
+        assert!(cfg.is_ia_cache_enabled());
+        // An empty data-dir has always meant IA off; it must not flip to
+        // "build the cache in the working directory".
+        cfg.data_dir = String::new();
+        assert!(!cfg.is_ia_cache_enabled());
+        let mut cfg = config_with_ia(IaMode::Cached, "0%", "70%");
+        cfg.data_dir = "/tmp/worker".to_owned();
+        assert!(!cfg.is_ia_cache_enabled());
+        let cfg = config_with_ia(IaMode::NoCache, "0%", "0%");
+        assert!(!cfg.is_ia_cache_enabled());
+    }
+
+    /// The read path (`IaCtx`) and the compaction segment source must split
+    /// exactly by mode: `no-cache` keeps reads on `Disabled` while compaction
+    /// gets a manager, and a `cached` config without caps or data-dir builds
+    /// nothing at all.
+    #[test]
+    fn test_create_ia_ctx_mode_matrix() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let case = |cfg: Config| {
+            let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+            create_ia_ctx(&cfg, dfs, runtime.handle()).unwrap()
+        };
+
+        let (ctx, source) = case(config_with_ia(IaMode::Cached, "0%", "0%"));
+        assert!(!ctx.is_enabled());
+        assert!(source.is_none());
+
+        // Caps set but no data-dir: stays off instead of creating "./ia".
+        let (ctx, source) = case(config_with_ia(IaMode::Cached, "15%", "70%"));
+        assert!(!ctx.is_enabled());
+        assert!(source.is_none());
+
+        let (ctx, source) = case(config_with_ia(IaMode::NoCache, "0%", "0%"));
+        assert!(!ctx.is_enabled());
+        assert!(source.is_some());
+
+        let (ctx, source) = case(config_with_ia(IaMode::Disabled, "0%", "0%"));
+        assert!(!ctx.is_enabled());
+        assert!(source.is_none());
+
+        // The full cached build: read context enabled, and the same manager
+        // doubles as the segment source.
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config_with_ia(IaMode::Cached, "16MiB", "64MiB");
+        cfg.data_dir = dir.path().to_string_lossy().into_owned();
+        let (ctx, source) = case(cfg);
+        assert!(ctx.is_enabled());
+        assert!(source.is_some());
     }
 
     #[test]

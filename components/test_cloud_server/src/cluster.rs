@@ -24,7 +24,10 @@ use hyper::{Body, Request, http};
 use kvengine::{
     ShardStats, dfs,
     dfs::{DFSConnOptions, Dfs, FileType},
-    ia::{gc::IaGcConfig, util::IaConfig},
+    ia::{
+        gc::IaGcConfig,
+        util::{IaConfig, IaMode},
+    },
     table::{
         file::InMemFile,
         schema_file::{SchemaFile, build_schema_file},
@@ -1054,6 +1057,7 @@ impl ServerCluster {
                     ..Default::default()
                 },
                 ia: IaConfig {
+                    mode: opts.ia_mode,
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
@@ -1068,6 +1072,8 @@ impl ServerCluster {
                 memory_upper_threshold,
                 ..Default::default()
             };
+
+            tikv_worker_conf.compaction_limiter.ia_min_input_size = opts.ia_min_input_size;
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1777,6 +1783,10 @@ pub struct TikvWorkerOptions {
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
+    /// `no-cache` turns on IA compaction on the worker.
+    pub ia_mode: IaMode,
+    /// Inputs below this never use IA; lower it so tiny test inputs do.
+    pub ia_min_input_size: ReadableSize,
 
     pub backup_interval: Duration,
     pub backup_delay: Duration,
@@ -1801,6 +1811,8 @@ impl Default for TikvWorkerOptions {
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
+            ia_mode: IaMode::Cached,
+            ia_min_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,

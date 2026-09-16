@@ -176,10 +176,24 @@ impl PrefetchBuffer {
                 // Forward skips are normal: `ConcatIterator` abandons a table as
                 // soon as it is exhausted and the merge stops at its end key, so
                 // the tail of a level is often never read.
-                for passed in current..target {
+                let ring_len = self.ring.len();
+                // Only [current, window_end) can be in the ring. The segment at
+                // `current` was read, so it is not waste, and segments past
+                // `window_end` were never fetched.
+                let window_end = (current + ring_len).min(self.segments.len());
+                let released_end = target.min(window_end);
+                for passed in current + 1..released_end {
                     COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.inc_by(self.segments[passed].size());
+                }
+                for passed in current..released_end {
                     self.release(passed);
-                    self.spawn(passed + self.ring.len());
+                }
+                // Top the window back up to [target, target + ring_len). Slots
+                // for [target, window_end) keep their segments, and `spawn`
+                // no-ops past the end of the level, so a far skip costs O(ring)
+                // instead of one spawn-and-abort per passed segment.
+                for index in target.max(window_end)..target + ring_len {
+                    self.spawn(index);
                 }
                 self.cursor = Some(target);
             }
@@ -230,24 +244,36 @@ impl PrefetchBuffer {
         let data = match std::mem::replace(&mut self.ring[slot], Slot::Empty) {
             Slot::Ready(data) => data,
             Slot::InFlight(handle) => {
-                COMPACTION_PREFETCH_STARVED_TOTAL.inc();
+                // A finished handle just has not been consumed yet; only an
+                // actual wait means the window was empty.
+                let starved = !handle.is_finished();
+                if starved {
+                    COMPACTION_PREFETCH_STARVED_TOTAL.inc();
+                }
                 let wait_start = tikv_util::time::Instant::now_coarse();
-                let data = handle
-                    .await
-                    .map_err(|err| {
-                        Error::IaMgr(format!(
-                            "prefetch: fetch of {:?} was cancelled: {err}",
-                            self.segments[index]
-                        ))
-                    })?
-                    .map_err(|err| {
-                        Error::IaMgr(format!(
+                // The slot is already Empty on the error paths, so `clear_slot`
+                // will never see this fetch: undo its gauge share here.
+                let data = match handle.await {
+                    Ok(Ok(data)) => data,
+                    Ok(Err(err)) => {
+                        COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
+                        return Err(Error::IaMgr(format!(
                             "prefetch: fetch of {:?} failed: {err}",
                             self.segments[index]
-                        ))
-                    })?;
-                COMPACTION_PREFETCH_WAIT_SECONDS
-                    .observe(wait_start.saturating_elapsed().as_secs_f64());
+                        )));
+                    }
+                    Err(err) => {
+                        COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
+                        return Err(Error::IaMgr(format!(
+                            "prefetch: fetch of {:?} was cancelled: {err}",
+                            self.segments[index]
+                        )));
+                    }
+                };
+                if starved {
+                    COMPACTION_PREFETCH_WAIT_SECONDS
+                        .observe(wait_start.saturating_elapsed().as_secs_f64());
+                }
                 COMPACTION_PREFETCH_INFLIGHT_BYTES.add(data.len() as i64);
                 data
             }
@@ -294,6 +320,15 @@ impl Prefetcher {
         opts: dfs::Options,
         dfs: &dyn Dfs,
     ) -> Result<Vec<Arc<dyn File>>> {
+        // Without this a columnar input reaches `SstLayout::parse` and fails
+        // with a footer mismatch, which reads like a corrupt file rather than
+        // a routing bug.
+        if let Some((file_id, fm)) = files.iter().find(|(_, fm)| fm.file_type != FileType::Sst) {
+            return Err(Error::IaMgr(format!(
+                "prefetch: IA compaction supports SST inputs only, but file {file_id} is {:?}",
+                fm.file_type
+            )));
+        }
         let mut files = files.to_vec();
         files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
         let metas = download_metas(&files, FileType::Sst, opts, dfs).await?;
@@ -597,6 +632,15 @@ impl File for PrefetchedFile {
     }
 }
 
+/// Serializes tests that assert on the process-global prefetch metrics.
+/// Every test that reads or bumps those counters must hold it, in this module
+/// and in the IA-compaction tests, or delta assertions race.
+#[cfg(test)]
+pub(crate) fn metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: StdMutex<()> = StdMutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,11 +649,7 @@ mod tests {
     const SEGMENT_SIZE: i64 = 16;
     const FILE_ID: u64 = 7;
 
-    fn no_cache_manager(runtime: &tokio::runtime::Runtime, data: Bytes) -> IaManager {
-        let fs = Arc::new(InMemFs::new());
-        runtime
-            .block_on(fs.create(FILE_ID, data, dfs::Options::default()))
-            .unwrap();
+    fn no_cache_manager_over(fs: Arc<InMemFs>, runtime: &tokio::runtime::Runtime) -> IaManager {
         let opts = crate::ia::util::IaConfig {
             mode: crate::ia::util::IaMode::NoCache,
             segment_size: SEGMENT_SIZE,
@@ -618,6 +658,14 @@ mod tests {
         .to_manager_options_no_cache()
         .unwrap();
         IaManager::new_no_cache(opts, fs, runtime.handle().clone().into()).unwrap()
+    }
+
+    fn no_cache_manager(runtime: &tokio::runtime::Runtime, data: Bytes) -> IaManager {
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(FILE_ID, data, dfs::Options::default()))
+            .unwrap();
+        no_cache_manager_over(fs, runtime)
     }
 
     /// Four 16-byte segments over a 64-byte file.
@@ -643,6 +691,7 @@ mod tests {
 
     #[test]
     fn test_ring_holds_at_most_depth_plus_one_segments() {
+        let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
@@ -663,6 +712,7 @@ mod tests {
 
     #[test]
     fn test_second_read_inside_one_segment_does_not_refetch() {
+        let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
@@ -679,6 +729,7 @@ mod tests {
 
     #[test]
     fn test_forward_skip_succeeds_and_refills() {
+        let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
@@ -697,6 +748,7 @@ mod tests {
 
     #[test]
     fn test_backward_read_is_an_error() {
+        let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
@@ -715,6 +767,7 @@ mod tests {
 
     #[test]
     fn test_read_stitches_across_segments() {
+        let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
@@ -729,7 +782,366 @@ mod tests {
     }
 
     #[test]
+    fn test_starved_does_not_count_a_finished_fetch() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        runtime.block_on(async {
+            let mut buffer = buffer_with(1, source.clone());
+            buffer.cursor = Some(0);
+            buffer.spawn(0);
+            // Wait until the fetch has finished but is still unconsumed.
+            loop {
+                let Slot::InFlight(handle) = &buffer.ring[0] else {
+                    panic!("expected an in-flight fetch");
+                };
+                if handle.is_finished() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let before = COMPACTION_PREFETCH_STARVED_TOTAL.get();
+            let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
+            assert_eq!(&data[..], &[0, 1, 2, 3]);
+            assert_eq!(
+                COMPACTION_PREFETCH_STARVED_TOTAL.get(),
+                before,
+                "consuming a finished fetch is not starvation"
+            );
+        });
+    }
+
+    #[test]
+    fn test_wasted_bytes_skips_read_and_never_fetched_segments() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        runtime.block_on(async {
+            // Ring of 2: window is {0, 1} after the first read.
+            let mut buffer = buffer_with(1, source.clone());
+            buffer.read(FILE_ID, 0, 4).await.unwrap();
+            let before = COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
+            // Stepping to the next segment skips nothing: segment 0 was read.
+            buffer.read(FILE_ID, 16, 4).await.unwrap();
+            assert_eq!(
+                COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get(),
+                before,
+                "a fully-read segment is not waste"
+            );
+            // Jump from segment 1 over segment 2 (in the ring) to segment 3:
+            // only segment 2 was fetched and then skipped.
+            let before = COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
+            buffer.read(FILE_ID, 48, 4).await.unwrap();
+            assert_eq!(
+                COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get() - before,
+                SEGMENT_SIZE as u64,
+                "only the fetched-but-unread segment counts"
+            );
+
+            // Ring of 1: jump from segment 0 straight to 3. Segments 1 and 2
+            // were never fetched, segment 0 was read, so nothing is wasted.
+            let mut buffer = buffer_with(0, source.clone());
+            buffer.read(FILE_ID, 0, 4).await.unwrap();
+            let before = COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
+            buffer.read(FILE_ID, 48, 4).await.unwrap();
+            assert_eq!(
+                COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get(),
+                before,
+                "segments that were never fetched are not waste"
+            );
+        });
+    }
+
+    #[test]
+    fn test_fetch_failure_frees_the_inflight_segments_gauge() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // No file in the store, so every fetch fails.
+        let source = no_cache_manager_over(Arc::new(InMemFs::new()), &runtime);
+        runtime.block_on(async {
+            let before = COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get();
+            let mut buffer = buffer_with(1, source.clone());
+            buffer.read(FILE_ID, 0, 4).await.unwrap_err();
+            drop(buffer);
+            assert_eq!(
+                COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get(),
+                before,
+                "a failed fetch must not leak the in-flight gauge"
+            );
+        });
+    }
+
+    /// The sync entry points and every malformed-range read must come back as
+    /// errors, never panics: a compaction hitting them fails one request, not
+    /// the worker.
+    #[test]
+    fn test_prefetched_file_bad_reads_error_instead_of_panicking() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        runtime.block_on(async {
+            let file = PrefetchedFile {
+                prefetcher: Arc::new(Prefetcher::new(source.clone(), 1)),
+                buffer_ids: vec![],
+                new_region_end: u64::MAX,
+                file_id: FILE_ID,
+                size: 100,
+                meta: Bytes::from(vec![0u8; 20]),
+                meta_off: 80,
+            };
+            assert!(file.read(0, 4).is_err());
+            assert!(file.read_at(&mut [0u8; 4], 0).is_err());
+            // Below the meta tail and past the end of the file.
+            assert!(file.read_table_meta(79, 2).is_err());
+            assert!(file.read_table_meta(95, 10).is_err());
+            assert_eq!(file.read_table_meta(80, 20).unwrap().len(), 20);
+            assert_eq!(file.read_async(85, 5).await.unwrap().len(), 5);
+
+            // A buffer rejects files it does not hold and offsets past the end.
+            let mut buffer = buffer_with(1, source.clone());
+            assert!(buffer.read(FILE_ID + 1, 0, 4).await.is_err());
+            assert!(buffer.read(FILE_ID, 64, 4).await.is_err());
+            // A read running past the last segment is an error, not a panic.
+            assert!(buffer.read(FILE_ID, 56, 32).await.is_err());
+        });
+    }
+
+    /// An IA-read SST must route iteration through the async path
+    /// (`is_sync() == false`) and walk every version of every key — the old
+    /// region included — without touching a sync read.
+    #[test]
+    fn test_ia_sstable_iterates_fully_via_async_path() {
+        use cloud_encryption::EncryptionState;
+
+        use crate::{
+            WRITE_CF,
+            table::{
+                Iterator,
+                sstable::{BlockCache, test_util::new_table_builder_for_test},
+            },
+        };
+
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let sst_id = 31;
+        let mut builder = new_table_builder_for_test(sst_id);
+        for i in 0..1000 {
+            let key = format!("{:08}", i);
+            // Two versions per key so the old region is populated and read.
+            for version in [2u64, 1] {
+                let value_buf = crate::table::Value::encode_buf(0u8, &[0], version, key.as_bytes());
+                let value = crate::table::Value::decode(value_buf.as_slice());
+                builder
+                    .add(
+                        crate::table::InnerKey::from_inner_buf(key.as_bytes()),
+                        &value,
+                        None,
+                    )
+                    .unwrap();
+            }
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        runtime
+            .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
+            .unwrap();
+        let source = no_cache_manager_over(fs.clone(), &runtime);
+
+        runtime.block_on(async {
+            let source = source.clone();
+            let file_meta = FileMeta {
+                cf: WRITE_CF as i8,
+                level: 2,
+                file_type: FileType::Sst,
+                smallest: Bytes::copy_from_slice(&res.smallest),
+                biggest: Bytes::copy_from_slice(&res.biggest),
+                l0_size: 0,
+                table_meta_off: res.meta_offset,
+                snap_version: None,
+            };
+            let prefetcher = Arc::new(Prefetcher::new(source, 2));
+            let file = prefetcher
+                .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(!file.is_sync(), "IA inputs must route to async reads");
+
+            let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
+            let mut iter = table.new_iterator(false, false);
+            iter.rewind_async().await;
+            let mut entries = 0;
+            while iter.valid() {
+                entries += 1;
+                crate::next_all_version_async!(iter);
+            }
+            assert_eq!(
+                entries, 2000,
+                "every version of every key, old region included"
+            );
+        });
+    }
+
+    /// A consumed-then-emptied slot refetches on demand instead of erroring.
+    #[test]
+    fn test_read_refetches_an_empty_slot_on_demand() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        runtime.block_on(async {
+            let mut buffer = buffer_with(1, source.clone());
+            // Cursor parked on segment 0 with nothing spawned.
+            buffer.cursor = Some(0);
+            let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
+            assert_eq!(&data[..], &[0, 1, 2, 3]);
+        });
+    }
+
+    #[test]
+    fn test_cancelled_fetch_surfaces_as_an_error_not_a_hang() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        runtime.block_on(async {
+            let mut buffer = buffer_with(1, source.clone());
+            buffer.cursor = Some(0);
+            buffer.spawn(0);
+            let Slot::InFlight(handle) = &buffer.ring[0] else {
+                panic!("expected an in-flight fetch");
+            };
+            handle.abort();
+            let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
+            assert!(
+                format!("{err}").contains("cancelled"),
+                "unexpected error: {}",
+                err
+            );
+        });
+    }
+
+    /// A corrupt meta tail must fail the open with an error, not a panic, for
+    /// both SSTs and blob tables.
+    #[test]
+    fn test_open_with_corrupt_meta_tail_errors() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                FILE_ID,
+                Bytes::from(vec![0u8; 256]),
+                dfs::Options::default(),
+            ))
+            .unwrap();
+        let source = no_cache_manager_over(fs.clone(), &runtime);
+        runtime.block_on(async {
+            let file_meta = FileMeta {
+                cf: 0,
+                level: 2,
+                file_type: FileType::Sst,
+                table_meta_off: 64,
+                ..Default::default()
+            };
+            let prefetcher = Arc::new(Prefetcher::new(source.clone(), 1));
+            let err = prefetcher
+                .open_sst_level(
+                    &[(FILE_ID, file_meta.clone())],
+                    dfs::Options::default(),
+                    fs.as_ref(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert!(format!("{err}").contains("footer not match"), "{}", err);
+
+            let err = prefetcher
+                .open_blob_tables(
+                    &[(FILE_ID, file_meta)],
+                    dfs::Options::default(),
+                    fs.as_ref(),
+                )
+                .await
+                .err()
+                .unwrap();
+            assert!(format!("{err}").contains("footer not match"), "{}", err);
+        });
+    }
+
+    /// The rest of the `File` surface: byte-exact `read_at_async`, the IA
+    /// storage class, downcast, and the never-mmapped contract.
+    #[test]
+    fn test_prefetched_file_small_surface() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        runtime.block_on(async {
+            let prefetcher = Arc::new(Prefetcher::new(source.clone(), 1));
+            // The data region below `meta_off` routes through a buffer over the
+            // whole 64-byte file; the meta tail is served from the copy.
+            let buffer_id = prefetcher.add_buffer(buffer_with(1, source.clone()));
+            let file = Arc::new(PrefetchedFile {
+                prefetcher,
+                buffer_ids: vec![buffer_id],
+                new_region_end: u64::MAX,
+                file_id: FILE_ID,
+                size: 84,
+                meta: Bytes::from(vec![0u8; 20]),
+                meta_off: 64,
+            });
+            let mut buf = [0u8; 4];
+            file.read_at_async(&mut buf, 8).await.unwrap();
+            assert_eq!(buf, [8, 9, 10, 11]);
+            assert!(matches!(file.storage_class(), StorageClass::Ia));
+            let any = file.clone().as_any();
+            assert!(any.downcast_ref::<PrefetchedFile>().is_some());
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    file.mmap().ok();
+                }))
+                .is_err()
+            );
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    file.mmap2().ok();
+                }))
+                .is_err()
+            );
+            assert!(
+                futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
+                    file.mmap_range(0, 1)
+                ))
+                .await
+                .is_err()
+            );
+        });
+    }
+
+    /// The no-cache manager errors by caller name on cached-only entry points
+    /// instead of silently no-opping, and `IaConfig::disabled` stays disabled.
+    #[test]
+    fn test_no_cache_manager_rejects_cached_entry_points() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let source = no_cache_manager(&runtime, test_data());
+        let err = runtime
+            .block_on(source.flush_tasks(std::time::Duration::from_secs(1)))
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("unavailable on a no-cache IA manager"),
+            "{}",
+            err
+        );
+        assert_eq!(
+            crate::ia::util::IaConfig::disabled().mode,
+            crate::ia::util::IaMode::Disabled
+        );
+    }
+
+    #[test]
     fn test_drop_aborts_inflight_fetches() {
+        let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
@@ -756,6 +1168,34 @@ mod tests {
             assert!(
                 abort_handle.is_finished(),
                 "dropping the buffer must abort its in-flight fetch"
+            );
+        });
+    }
+
+    /// A columnar input can only arrive here through a routing bug, so it must
+    /// name the routing, not fail later as a footer mismatch.
+    #[test]
+    fn test_open_sst_level_rejects_non_sst_input() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let source = no_cache_manager_over(fs.clone(), &runtime);
+        let file_meta = FileMeta {
+            cf: crate::WRITE_CF as i8,
+            level: 1,
+            file_type: FileType::Columnar,
+            table_meta_off: 4096,
+            ..Default::default()
+        };
+        runtime.block_on(async {
+            let prefetcher = Arc::new(Prefetcher::new(source, 2));
+            let err = prefetcher
+                .open_sst_level(&[(51, file_meta)], dfs::Options::default(), fs.as_ref())
+                .await
+                .err();
+            assert!(
+                matches!(&err, Some(Error::IaMgr(msg))
+                    if msg.contains("SST inputs only") && msg.contains("Columnar")),
+                "unexpected result: {err:?}"
             );
         });
     }

@@ -880,7 +880,7 @@ lazy_static! {
 lazy_static! {
     pub static ref COMPACTION_PREFETCH_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_prefetch_wait_seconds",
-        "Time a compaction read waited for a prefetched segment",
+        "Time a compaction read waited for a segment whose fetch had not finished",
         exponential_buckets(0.0005, 2.0, 20).unwrap()
     )
     .unwrap();
