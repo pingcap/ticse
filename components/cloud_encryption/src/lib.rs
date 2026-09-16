@@ -2288,37 +2288,27 @@ mod tests {
         );
         let inner_rt_task = std::sync::Arc::clone(&inner_rt);
 
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let task = caller.spawn(async move {
             tokio::task::block_in_place(|| {
                 inner_rt_task.block_on(async {
                     tokio::task::block_in_place(|| {});
                 });
             });
-            let _ = done_tx.send(());
         });
 
-        // Deliberately not `caller.block_on(..)`: the caller runtime has a single
-        // worker thread, and the nested `block_in_place` is what we wait on.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let outcome = loop {
-            if done_rx.try_recv().is_ok() {
-                break Ok(());
-            }
-            if task.is_finished() {
-                break Err("the nested block_in_place task ended without completing");
-            }
-            if std::time::Instant::now() >= deadline {
-                break Err("the nested block_in_place task did not complete within 30s");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
+        // Wait on the task itself, as tokio's own regression test for this shape
+        // does. Watching a channel and `is_finished()` separately would race: the
+        // task can report success and finish between the two checks, which would
+        // fail the test for a task that completed successfully.
+        let joined = caller.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .expect("the nested block_in_place task did not complete within 5s")
+        });
 
         caller.shutdown_timeout(std::time::Duration::from_secs(5));
         drop(inner_rt);
-        if let Err(err) = outcome {
-            panic!("nested block_in_place did not complete: {}", err);
-        }
+        joined.expect("the nested block_in_place task panicked");
     }
 
     #[test]
