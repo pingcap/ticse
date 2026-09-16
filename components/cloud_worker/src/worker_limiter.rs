@@ -85,21 +85,17 @@ pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
     pub wait_timeout: ReadableDuration,
-    /// Segments kept in flight per stream beyond the one being read. `0` turns
-    /// streaming off and every input goes back to whole-file loading.
-    ///
-    /// Default 2, because this change exists to save memory and 2 saves the
-    /// most: 52-96 MB less resident than 4, for about 5% latency on L1+ merges.
-    ///
-    /// Raise to 4 if `kv_engine_compaction_prefetch_starved_total` is not flat
-    /// at zero, or if `kv_engine_compaction_prefetch_wait_seconds` is more than
-    /// a few percent of compaction wall-clock.
+    /// Segments kept in flight per input beyond the one being read. `0` turns
+    /// IA compaction off and every input goes back to whole-file loading.
+    /// Default 2: it saves the most memory (52-96 MB less resident than 4, for
+    /// ~5% latency on L1+ merges). Raise to 4 if
+    /// `kv_engine_compaction_prefetch_starved_total` is not flat at zero.
     pub prefetch_segments: usize,
 
-    /// Compaction inputs below this never stream. Default 128 MiB, which is the
-    /// smallest size that clears both the prefetch window and the fixed cost of
-    /// downloading every input's meta tail before the merge starts.
-    pub streaming_min_input_size: ReadableSize,
+    /// Compaction inputs below this never use IA compaction. Default 128 MiB,
+    /// the smallest size that clears both the prefetch window and the fixed
+    /// cost of downloading every input's meta tail before the merge starts.
+    pub ia_min_input_size: ReadableSize,
 }
 
 impl Default for CompactionLimiterConfig {
@@ -109,7 +105,7 @@ impl Default for CompactionLimiterConfig {
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
             prefetch_segments: 2,
-            streaming_min_input_size: ReadableSize::mb(128),
+            ia_min_input_size: ReadableSize::mb(128),
         }
     }
 }

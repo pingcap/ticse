@@ -870,7 +870,7 @@ lazy_static! {
     .unwrap();
 }
 
-// Streamed compaction inputs. Their own block: the blocks above are at the
+// IA compaction inputs. Their own block: the blocks above are at the
 // `histogram_opts!` macro recursion limit, so adding a histogram to one of
 // them fails to compile.
 //
@@ -907,14 +907,14 @@ lazy_static! {
     pub static ref COMPACTION_PREFETCH_BACKWARD_READ_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_prefetch_backward_read_total",
-            "Compaction reads that went backwards over a streamed file. Should stay at zero; \
+            "Compaction reads that went backwards over an IA input. Should stay at zero; \
              non-zero means the monotonic-read invariant is broken.",
             &["file_type"]
         )
         .unwrap();
     pub static ref COMPACTION_PREFETCH_META_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_prefetch_meta_seconds",
-        "Time to download every input file's meta tail before a streamed compaction starts",
+        "Time to download every input file's meta tail before an IA compaction starts",
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();

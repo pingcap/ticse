@@ -499,7 +499,7 @@ impl CompactionClient {
             local_dirs: self.local_dirs.clone(),
             for_restore: self.for_restore,
             columnar_meta_cache: self.columnar_meta_cache.clone(),
-            // The server-side local-compact fallback never streams.
+            // The server-side local-compact fallback never uses IA compaction.
             segment_source: None,
             prefetch_depth: 0,
         };
@@ -672,8 +672,8 @@ pub struct CompactionRequest {
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
 
-    /// Per-input-file metadata the worker uses to route each id between a
-    /// streamed `PrefetchedFile` and a whole-file `InMemFile`. Empty from a
+    /// Per-input-file metadata the worker uses to route each id between an IA
+    /// `PrefetchedFile` and a whole-file `InMemFile`. Empty from a
     /// server older than this change, which degrades to whole-file reads.
     pub input_files: HashMap<u64, FileMeta>,
 }
@@ -736,8 +736,9 @@ impl CompactionRequest {
         self.input_files.insert(file_id, file_meta);
     }
 
-    /// Every input id the compactor may want to stream must carry a `FileMeta`.
-    /// A missed `add_input_file` at a request-building site costs no error and
+    /// Every input id the compactor may read through IA must carry a
+    /// `FileMeta`. A missed `add_input_file` at a request-building site costs
+    /// no error and
     /// no test failure of its own — it just silently reads the file whole — so
     /// this runs under every debug build that compacts anything.
     fn debug_assert_input_files_cover_inputs(&self) {
@@ -781,11 +782,11 @@ impl CompactionRequest {
     /// Bytes to reserve from the worker-wide memory limiter for this
     /// compaction.
     ///
-    /// `prefetch_depth == 0` means the request will not stream, and each input
-    /// is loaded whole while the output buffers are about the same size again:
-    /// `input_size * 2`.
+    /// `prefetch_depth == 0` means the request runs as non-IA compaction, and
+    /// each input is loaded whole while the output buffers are about the same
+    /// size again: `input_size * 2`.
     ///
-    /// Streaming shrinks the streamed inputs to their prefetch windows:
+    /// IA compaction shrinks the IA inputs to their prefetch windows:
     ///   `non_ia_input_size + buffers * (depth + 1) * segment_size +
     /// input_size` where the last term is the unchanged output share.
     ///
@@ -4907,10 +4908,10 @@ pub struct CompactionCtx {
     pub for_restore: bool,
     pub columnar_meta_cache: ColumnarMetaCache,
 
-    /// Where compaction fetches input segments. `None` disables streaming and
-    /// every input is read whole into an `InMemFile`, exactly as before. The
-    /// worker sets it to `None` for a small input or a zero depth, so kvengine
-    /// carries no threshold of its own.
+    /// Where compaction fetches input segments. `None` turns IA compaction off
+    /// and every input is read whole into an `InMemFile`, exactly as before.
+    /// The worker sets it to `None` for a small input or a zero depth, so
+    /// kvengine carries no threshold of its own.
     pub segment_source: Option<IaManager>,
     /// Segments kept in flight per buffer beyond the one being read.
     pub prefetch_depth: usize,

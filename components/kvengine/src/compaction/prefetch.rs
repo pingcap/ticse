@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Streamed compaction inputs.
+//! IA compaction inputs.
 //!
 //! A merge walks its inputs in key order and reads each byte once, so an input
 //! does not have to be resident as a whole. [`PrefetchedFile`] serves a file's
@@ -488,7 +488,7 @@ fn push_segments(
     ranges.insert(file_id, (start, segments.len()));
 }
 
-/// One input file read as a stream. The data region comes from the prefetch
+/// One IA compaction input. The data region comes from the prefetch
 /// ring; the meta tail was downloaded when the file was opened, which is what
 /// lets the synchronous footer, index and filter reads work unchanged.
 pub struct PrefetchedFile {
@@ -527,24 +527,24 @@ impl File for PrefetchedFile {
     }
 
     /// Routes `TableIterator` onto `next_async` and `SsTableCore` onto
-    /// `read_async`, which is what makes streaming happen at all.
+    /// `read_async`, which is what makes segment reads happen at all.
     fn is_sync(&self) -> bool {
         false
     }
 
-    /// Reaching a sync read means an iterator took the sync path over a
-    /// streamed file. That is a bug, not a slow path, so do not block on
-    /// the runtime here.
+    /// Reaching a sync read means an iterator took the sync path over an IA
+    /// input. That is a bug, not a slow path, so do not block on the runtime
+    /// here.
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
         Err(Error::IaMgr(format!(
-            "prefetch: sync read on streamed file {}: offset {off}, length {length}",
+            "prefetch: sync read on IA input {}: offset {off}, length {length}",
             self.file_id
         )))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         Err(Error::IaMgr(format!(
-            "prefetch: sync read_at on streamed file {}: offset {offset}, length {}",
+            "prefetch: sync read_at on IA input {}: offset {offset}, length {}",
             self.file_id,
             buf.len()
         )))
@@ -577,15 +577,15 @@ impl File for PrefetchedFile {
     }
 
     fn mmap(&self) -> Result<MmapData> {
-        unimplemented!("streamed compaction inputs are never mmapped")
+        unimplemented!("IA compaction inputs are never mmapped")
     }
 
     fn mmap2(&self) -> Result<Bytes> {
-        unimplemented!("streamed compaction inputs are never mmapped")
+        unimplemented!("IA compaction inputs are never mmapped")
     }
 
     async fn mmap_range(&self, _offset: u64, _length: usize) -> Result<(Bytes, FileMmapGuard)> {
-        unimplemented!("streamed compaction inputs are never mmapped")
+        unimplemented!("IA compaction inputs are never mmapped")
     }
 
     fn storage_class(&self) -> StorageClass {

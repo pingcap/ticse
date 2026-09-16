@@ -320,14 +320,14 @@ async fn handle_compaction_internal(
     resp
 }
 
-/// The one predicate that decides whether a compaction streams its inputs.
+/// The one predicate that decides whether a compaction runs as IA compaction.
 /// Both the memory reservation and `CompactionCtx::segment_source` come from
 /// this, so admission and routing can never disagree.
-fn streaming_source_for(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
+fn ia_source_for(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
     let limiter = &ctx.config.compaction_limiter;
     if limiter.prefetch_segments == 0
         || comp_req.input_files.is_empty()
-        || comp_req.input_size < limiter.streaming_min_input_size.0
+        || comp_req.input_size < limiter.ia_min_input_size.0
     {
         return None;
     }
@@ -391,10 +391,10 @@ async fn execute_remote_compaction(
         };
 
     // One predicate decides both the admitted size and whether the compaction
-    // streams, so the two can never disagree. With `prefetch-segments = 0` this
+    // uses IA, so the two can never disagree. With `prefetch-segments = 0` this
     // is `None` throughout: no meta tail is downloaded, no buffer is created,
     // and every input is an `InMemFile` — byte-for-byte the pre-change path.
-    let segment_source = streaming_source_for(&comp_req, &ctx);
+    let segment_source = ia_source_for(&comp_req, &ctx);
     let prefetch_depth = if segment_source.is_some() {
         ctx.config.compaction_limiter.prefetch_segments
     } else {
