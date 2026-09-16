@@ -10,14 +10,18 @@ use std::{
     time::Instant as StdInstant,
 };
 
-use api_version::api_v2::is_whole_keyspace_range;
+use api_version::{
+    ApiV2,
+    api_v2::{TXN_KEY_PREFIX, is_whole_keyspace_range},
+};
 use bytes::{Buf, Bytes};
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    CheckMergeResult, DEL_PREFIXES_KEY, IdVer, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
-    MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
-    MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, ShardRange, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
+    CheckMergeResult, DEL_PREFIXES_KEY, ENCRYPTION_KEY, ENCRYPTION_META_KEY, IdVer,
+    LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE,
+    MANUAL_MAJOR_COMPACTION_ENABLE, MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, ShardRange,
+    TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
     table::{
         DataBound, InnerKey,
@@ -51,7 +55,7 @@ use raftstore::{
 };
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
-    codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
+    codec::bytes::{decode_bytes, encode_bytes_maybe_empty},
     debug, error, info,
     metrics::{ServerIsBusyType, new_server_is_busy},
     spawn_anonymous_thread_with,
@@ -92,6 +96,7 @@ use crate::{
         notify_req_region_removed,
         peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
+        raw_end_key, raw_start_key,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
@@ -106,6 +111,17 @@ const _MAX_REGIONS_IN_ERROR: usize = 10;
 // Bound each peer's tick to about 8K tombstones because every version can have
 // both a raft state key and a region state key. Later ticks continue the GC.
 const OBSOLETE_VERSION_GC_BATCH_SIZE: usize = 4096;
+
+/// Whether a raw outer-key range crosses a keyspace boundary. The exclusive
+/// end may equal the next keyspace prefix without crossing into that keyspace.
+fn spans_multiple_keyspaces(start: &[u8], end: &[u8]) -> bool {
+    let keyspace_end = match ApiV2::get_keyspace_prefix(start) {
+        Some(mut prefix) => (prefix.get_u32() + 1).to_be_bytes(),
+        // Legacy keys precede the first API V2 transaction keyspace.
+        None => [TXN_KEY_PREFIX, 0, 0, 0],
+    };
+    start < keyspace_end.as_slice() && (end.is_empty() || end > keyspace_end.as_slice())
+}
 
 fn tracked_fts_indexes_from_snapshot(snapshot: &kvenginepb::Snapshot) -> TrackedFtsIndexMap {
     let mut tracked_indexes = TrackedFtsIndexMap::default();
@@ -859,6 +875,35 @@ impl<'a> PeerMsgHandler<'a> {
                 expected_conf_ver,
                 callback,
             } => self.on_restore_shard(cs, expected_conf_ver, callback),
+            CasualMessage::UnsafeRecoverClear {
+                region_version,
+                snapshot,
+                callback,
+            } => {
+                self.on_unsafe_recover_clear(region_version, snapshot, callback);
+            }
+            CasualMessage::UnsafeRecoverClearApplied {
+                region_version,
+                response,
+                callback,
+            } => {
+                // Apply sends the restore result before its proposal callback. This
+                // peer message therefore follows that ApplyResult, and the store
+                // query follows its StoreMsg::ApplyResult in the store queue.
+                self.ctx.global.router.send_store(StoreMsg::GetRegionById {
+                    region_id: self.region_id(),
+                    callback: Box::new(move |region| {
+                        let response = if region
+                            .is_some_and(|r| r.get_region_epoch().version >= region_version)
+                        {
+                            response
+                        } else {
+                            message_error("region changed before unsafe recover clear completed")
+                        };
+                        callback.invoke_with_response(response);
+                    }),
+                });
+            }
             CasualMessage::TriggerTrimOverBound(parameter) => {
                 self.trigger_trim_over_bound(parameter.target_shard.unwrap().ver, parameter)
             }
@@ -4188,6 +4233,68 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
+    /// Builds an empty restore from the current peer metadata, so background
+    /// changes and concurrent writes are ordered with the clear by Raft.
+    fn on_unsafe_recover_clear(
+        &mut self,
+        region_version: u64,
+        snapshot: Option<kvenginepb::Snapshot>,
+        callback: Callback,
+    ) {
+        let region = self.peer.get_preprocessed_region();
+        let start = raw_start_key(region);
+        let end = raw_end_key(region);
+        if !spans_multiple_keyspaces(&start, &end) {
+            callback.invoke_with_response(message_error(format!(
+                "region {} not in blacklist and does not span multiple keyspaces",
+                self.region_id()
+            )));
+            return;
+        }
+        let expected_conf_ver = region.get_region_epoch().conf_ver;
+        let Some(meta) = self.peer.get_store().shard_meta.as_ref() else {
+            callback.invoke_with_response(message_error("shard metadata not found"));
+            return;
+        };
+        let mut snap = snapshot.unwrap_or_default();
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.set_inner_key_off(meta.inner_key_off as u32);
+        let props = snap.mut_properties();
+        props.set_shard_id(self.region_id());
+        let encryption_property = if meta.get_property(ENCRYPTION_META_KEY).is_some() {
+            ENCRYPTION_META_KEY
+        } else {
+            ENCRYPTION_KEY
+        };
+        if let Some(value) = meta.get_property(encryption_property) {
+            props.mut_keys().push(encryption_property.to_owned());
+            props.mut_values().push(value.to_vec());
+        }
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(self.region_id());
+        cs.set_shard_ver(region_version);
+        cs.set_restore_shard(snap);
+
+        let router = self.ctx.global.router.clone();
+        let region_id = self.region_id();
+        let applied_cb = Callback::write(Box::new(move |res| {
+            if res.response.get_header().has_error() {
+                callback.invoke_with_response(res.response);
+                return;
+            }
+            router.send(
+                region_id,
+                PeerMsg::CasualMessage(CasualMessage::UnsafeRecoverClearApplied {
+                    region_version: region_version + 1,
+                    response: res.response,
+                    callback,
+                }),
+            );
+        }));
+        self.on_restore_shard(cs, Some(expected_conf_ver), applied_cb);
+    }
+
     pub(crate) fn on_restore_shard(
         &mut self,
         mut cs: kvenginepb::ChangeSet,
@@ -4202,17 +4309,16 @@ impl<'a> PeerMsgHandler<'a> {
             callback.invoke_with_response(message_error("invalid changeset"));
             return;
         }
-        // The start key of first region is b"", but `encode_bytes(b""") ==
-        // 0000000000000000F7`.
-        let encoded_start_key = encode_bytes_maybe_empty(cs.get_restore_shard().get_outer_start());
-        let encoded_end_key = encode_bytes(cs.get_restore_shard().get_outer_end());
-        if encoded_start_key != region.get_start_key() || encoded_end_key != region.get_end_key() {
+        let start_key = raw_start_key(region);
+        let end_key = raw_end_key(region);
+        let snap = cs.get_restore_shard();
+        if snap.get_outer_start() != start_key || snap.get_outer_end() != end_key {
             let err_msg = format!(
                 "invalid snapshot range: [{:?},{:?}), expect: [{:?},{:?})",
-                encoded_start_key,
-                encoded_end_key,
-                region.get_start_key(),
-                region.get_end_key()
+                snap.get_outer_start(),
+                snap.get_outer_end(),
+                start_key,
+                end_key
             );
             callback.invoke_with_response(message_error(err_msg));
             return;
@@ -4873,8 +4979,39 @@ mod tests {
     use api_version::ApiV2;
     use kvengine::table::fts::new_tracked_index_meta;
     use kvenginepb::fts::{FtsFieldLayout, FullTextIndexFieldDef};
+    use tikv_util::codec::bytes::encode_bytes;
 
     use super::*;
+
+    #[test]
+    fn test_unsafe_recover_range_spans_multiple_keyspaces() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (b"x\x00\x00\x2aa", b"x\x00\x00\x2ab", false),
+            (b"x\x00\x00\x2a", b"x\x00\x00\x2b", false),
+            (b"x\x00\x00\x2aa", b"x\x00\x00\x2b", false),
+            (b"x\x00\x00\x2a", b"x\x00\x00\x2c", true),
+            (b"x\x00\x00\x2aa", b"x\x00\x00\x2ba", true),
+            (b"x\x00\xff\xff", b"x\x01\x00\x00", false),
+            (b"x\x00\xff\xff", b"x\x01\x00\x00a", true),
+            (b"x\xff\xff\xff", b"y", false),
+            (b"", b"t", false),
+            (b"", b"x\x00\x00\x00", false),
+            (b"", b"x\x00\x00\x01", true),
+            (b"x\x00\x00\x00", b"x\x00\x00\x01", false),
+            (b"", b"", true),
+            (b"", kvengine::GLOBAL_SHARD_END_KEY, true),
+            (b"x\x00\x00\x2a", b"", true),
+            (b"x\x00\x00\x2a", kvengine::GLOBAL_SHARD_END_KEY, true),
+            (b"y", b"", false),
+        ];
+        for &(start, end, expected) in cases {
+            assert_eq!(
+                spans_multiple_keyspaces(start, end),
+                expected,
+                "range [{start:?}, {end:?})"
+            );
+        }
+    }
 
     fn region_with_buckets(raw_keys: &[Vec<u8>]) -> (Region, BucketMeta) {
         let mut region = Region::default();

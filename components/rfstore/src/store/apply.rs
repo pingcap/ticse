@@ -2217,6 +2217,9 @@ impl Applier {
             router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
         } else if cs.has_restore_shard() {
             debug_assert_eq!(self.region.get_region_epoch().get_version(), cs.shard_ver);
+            // Earlier entries may have repopulated these caches while restore
+            // preparation was pending. Clear them at the data replacement boundary.
+            self.clear_caches();
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
@@ -2937,9 +2940,6 @@ impl Applier {
     /// Without the pause, `apply_restore_shard` would clear the mem-table on
     /// different apply index with other peer, and lead to data inconsistency.
     fn handle_prepare_restore_shard(&mut self, cs: &kvenginepb::ChangeSet) {
-        // Invalidate caches, otherwise they would be inconsistent with restored data.
-        self.clear_caches();
-
         // Will resume after `apply_restore_shard`. See `apply_prepared_change_set`.
         self.paused_apply_queue
             .pause(cs.sequence, &format!("{} restore_shard", self.tag()));

@@ -1024,6 +1024,10 @@ Restore shard flow (runtime).
 - `learner_skip_idx` is advanced to avoid sending restore to learners.
 - Preprocess sets `pending_truncate` to trigger later log truncation.
 - Region epoch is bumped to invalidate older change sets.
+- Unsafe-recover clear uses an empty restore for live cross-keyspace regions.
+  Apply caches are cleared when the shard is replaced, after preceding entries
+  finish. Its completion is ordered through the peer and store queues so the
+  response follows the region update and in-memory pessimistic-lock cleanup.
 
 Why blacklist exists.
 - Recovery sometimes needs to skip corrupted or irrelevant ranges.

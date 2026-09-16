@@ -775,6 +775,19 @@ pub enum CasualMessage {
         expected_conf_ver: Option<u64>,
         callback: Callback,
     },
+    /// Clears a live cross-keyspace region through the replicated restore path.
+    UnsafeRecoverClear {
+        region_version: u64,
+        snapshot: Option<kvenginepb::Snapshot>,
+        callback: Callback,
+    },
+    /// Orders the clear response after the store has handled the restore
+    /// result.
+    UnsafeRecoverClearApplied {
+        region_version: u64,
+        response: RaftCmdResponse,
+        callback: Callback,
+    },
     TriggerTrimOverBound(TrimOverBoundParameter),
     MajorCompact {
         major_compact: bool,
@@ -822,6 +835,16 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::RestoreShard { cs, .. } => {
                 write!(fmt, "restore shard from {:?}", cs)
+            }
+            CasualMessage::UnsafeRecoverClear { region_version, .. } => {
+                write!(fmt, "unsafe recover clear version {}", region_version)
+            }
+            CasualMessage::UnsafeRecoverClearApplied { region_version, .. } => {
+                write!(
+                    fmt,
+                    "unsafe recover clear applied version {}",
+                    region_version
+                )
             }
             CasualMessage::TriggerTrimOverBound(param) => {
                 write!(fmt, "trigger trim over bound {:?}", param)

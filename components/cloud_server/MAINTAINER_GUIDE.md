@@ -1242,6 +1242,15 @@ Whitelist override.
 - Whitelist file can remove keyspaces from blacklist.
 - This allows targeted recovery and exception handling.
 
+`/unsafe_recover/clear` accepts exactly one target region and rejects snapshots
+with a parent before changing any state. Loaded regions spanning multiple
+keyspaces can be cleared online. Requests must reach the leader with a working
+Raft quorum. The replicated restore path replaces live shard data and peer
+metadata. Success waits for the local region update and in-memory lock cleanup.
+An exclusive end at the next keyspace prefix still belongs to a single
+keyspace and requires blacklisting. Blacklisted, unloaded regions retain the
+offline recovery path, which rewrites persisted metadata for the next startup.
+
 ### Recovery mode
 Recovery mode is toggled via config and status server.
 It enables recovery oriented behavior in kvengine.

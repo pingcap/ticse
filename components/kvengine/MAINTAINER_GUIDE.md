@@ -749,7 +749,8 @@ Why:
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
-  the shard version to invalidate earlier ChangeSets.
+  the shard version to invalidate earlier ChangeSets. Online unsafe-recover
+  clear uses an empty snapshot, which may have no schema or restore version.
 
 Why:
 
