@@ -250,6 +250,9 @@ pub fn get_tag_from_header(header: &errorpb::Error) -> &'static str {
 
 pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
     match e {
+        Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+            box MvccErrorInner::IncompatibleRequest(incompatible),
+        ))))) => Some(incompatible.clone().into_region_error()),
         // TODO: use `Error::cause` instead.
         Error(box ErrorInner::Kv(KvError(box KvErrorInner::Request(ref e))))
         | Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Engine(KvError(

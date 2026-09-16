@@ -58,6 +58,7 @@ pub use metrics::SCHED_WRITE_FLOW_GAUGE;
 pub use metrics::TXN_FILE_LOCK_REJECT_IN_NORMAL_PATH_COUNTER;
 pub mod mvcc;
 pub mod txn;
+pub mod txn_protocol;
 
 mod read_pool;
 mod types;
