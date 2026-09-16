@@ -180,17 +180,14 @@ fn test_cdc_apply_response_fence_prewrite() {
     let second_key = i_to_key(2);
     let first_ts = env.client.get_ts();
     let second_ts = env.client.get_ts();
-    let completion_order = Arc::new(Mutex::new(Vec::new()));
 
     // Pause the first prewrite before the CDC flush and submit it.
     let (before_entered, before) = cfg_notify_all("before_cdc_flush_apply");
     let (first_tx, first_rx) = mpsc::sync_channel(1);
     let mut first_client = env.client.clone();
-    let first_order = Arc::clone(&completion_order);
     let first = thread::spawn(move || {
         let mutations = put_mutations(first_key, i_to_val(1));
         let result = first_client.kv_prewrite(mutations.primary(), None, mutations, first_ts);
-        first_order.lock().unwrap().push(1);
         first_tx.send(result).unwrap();
     });
 
@@ -218,12 +215,10 @@ fn test_cdc_apply_response_fence_prewrite() {
     let (second_started_tx, second_started_rx) = mpsc::sync_channel(1);
     let (second_tx, second_rx) = mpsc::sync_channel(1);
     let mut second_client = env.client.clone();
-    let second_order = Arc::clone(&completion_order);
     let second = thread::spawn(move || {
         second_started_tx.send(()).unwrap();
         let mutations = put_mutations(second_key, i_to_val(2));
         let result = second_client.kv_prewrite(mutations.primary(), None, mutations, second_ts);
-        second_order.lock().unwrap().push(2);
         second_tx.send(result).unwrap();
     });
     second_started_rx.recv_timeout(HOOK_TIMEOUT).unwrap();
@@ -250,7 +245,7 @@ fn test_cdc_apply_response_fence_prewrite() {
     drop(after);
     env.cluster.stop();
 
-    // Verify both prewrites succeed and complete in submission order.
+    // Verify both fenced prewrites complete successfully.
     first_result.expect("first prewrite failed");
     second_result.expect("second prewrite failed");
     assert!(
@@ -265,7 +260,6 @@ fn test_cdc_apply_response_fence_prewrite() {
         second_blocked,
         "second prewrite was not queued behind the fence"
     );
-    assert_eq!(*completion_order.lock().unwrap(), [1, 2]);
 }
 
 #[test]

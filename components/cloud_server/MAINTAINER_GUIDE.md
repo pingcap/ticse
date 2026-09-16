@@ -1138,6 +1138,10 @@ Storage engine operations.
 - Metadata-only typed Region file-reference dumps.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
+- Storage-class status counts local replicas whose immediate tier matches the
+  target and which have no pending or transiting entry in the schema worker.
+  Lifecycle rules govern future file transitions and do not affect the requested
+  immediate tier.
 
 Backup and WAL tracking notes.
 - rfengine backup validates cluster id from StoreIdent.

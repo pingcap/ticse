@@ -81,6 +81,8 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
+    // Whether the schema worker has a pending or transiting entry for this shard.
+    pub(crate) storage_class_transition_pending: bool,
     pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
 }
 
@@ -92,6 +94,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
+            storage_class_transition_pending: false,
             gc_lock_files: HashMap::new(),
         }
     }
@@ -2951,6 +2954,16 @@ impl Shard {
 
     pub fn get_storage_class_spec(&self) -> StorageClassSpec {
         self.pending_ops.read().unwrap().storage_class_spec.clone()
+    }
+
+    /// Mirrors the schema worker's pending or transiting entry for this shard.
+    /// Only the schema worker maintains this flag; it does not track queued
+    /// schema tasks or independent Raft preparation and apply work.
+    pub fn set_storage_class_transition_pending(&self, pending: bool) {
+        self.pending_ops
+            .write()
+            .unwrap()
+            .storage_class_transition_pending = pending;
     }
 
     #[cfg(feature = "testexport")]
