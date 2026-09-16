@@ -360,6 +360,23 @@ fn update_keyspace_gc_safe_point_metrics(
     *last_reported_keyspace_labels = desired_keyspace_labels;
 }
 
+// Metrics run on the store tick and visit only locally reportable keyspaces.
+// Stream reception never scans all PD states or performs label lookups.
+fn update_watched_gc_safe_point_metrics(
+    engine: &kvengine::Engine,
+    reportable_keyspaces: &HashSet<u32>,
+    last_reported_labels: &Mutex<HashSet<String>>,
+) {
+    if engine.fallback_to_legacy_gc_api() {
+        clear_keyspace_gc_safe_point_metrics(last_reported_labels);
+        return;
+    }
+    let states = engine.gc_states_for_keyspaces(
+        std::iter::once(NULL_KEYSPACE_ID).chain(reportable_keyspaces.iter().copied()),
+    );
+    update_keyspace_gc_safe_point_metrics(&states, reportable_keyspaces, last_reported_labels);
+}
+
 fn clear_keyspace_gc_safe_point_metrics(
     last_reported_gc_safe_point_keyspace_labels: &Mutex<HashSet<String>>,
 ) {
@@ -1227,6 +1244,7 @@ pub struct PdRunner {
     fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
     legacy_gc_api_watch_started: Arc<AtomicBool>,
     update_gc_safe_point_in_progress: Arc<AtomicBool>,
+    gc_states_sync: Option<super::gc_states::GcStatesSync>,
     // Metric label values currently present in KEYSPACE_GC_SAFE_POINTS_GAUGE_VEC.
     // Store label strings instead of keyspace IDs so stale series can be removed
     // with the exact label value that was used when the series was created.
@@ -1530,6 +1548,14 @@ impl PdRunner {
                 owner_store_id: store_id,
             },
         );
+        let gc_states_sync = cfg.enable_watch_gc_states.then(|| {
+            super::gc_states::GcStatesSync::start(
+                pd_client.clone(),
+                kv.clone(),
+                enable_safe_point_v2,
+                &background_worker_remote,
+            )
+        });
         PdRunner {
             store_id,
             pd_client,
@@ -1568,6 +1594,7 @@ impl PdRunner {
             fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
             update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
+            gc_states_sync,
             last_reported_gc_safe_point_keyspace_labels: Arc::new(Mutex::new(HashSet::default())),
 
             stats_monitor,
@@ -2956,6 +2983,19 @@ impl PdRunner {
     }
 
     fn handle_update_gc_safe_point(&mut self) {
+        if let Some(sync) = self.gc_states_sync.as_mut() {
+            sync.tick();
+            let reportable = reportable_gc_safe_point_keyspaces(
+                &self.keyspace_storage_size_metrics,
+                self.skip_storage_size_metrics_threshold,
+            );
+            update_watched_gc_safe_point_metrics(
+                &self.kv,
+                &reportable,
+                &self.last_reported_gc_safe_point_keyspace_labels,
+            );
+            return;
+        }
         if self.fallback_to_legacy_gc_api.load(Ordering::Acquire) {
             let fallback_start_time = self
                 .fallback_to_legacy_gc_api_start_time
@@ -3659,6 +3699,7 @@ impl Runnable for PdRunner {
     }
 
     fn shutdown(&mut self) {
+        self.gc_states_sync.take();
         self.stats_monitor.stop();
     }
 }

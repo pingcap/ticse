@@ -31,14 +31,12 @@ use tikv_util::{
     HandyRwLock, box_err,
     config::{AbsoluteOrPercentSize, ReadableSize},
     memory::MemoryLimiterGuard,
-    mpsc,
-    rolling_retriever::RollingRetriever,
-    spawn_anonymous_thread_with,
+    mpsc, spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
     time::{Instant, monotonic_raw_now, timespec_to_ns},
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::ClusterGcStates;
+use txn_types::GcState;
 
 use crate::{
     apply::ChangeSet,
@@ -225,14 +223,8 @@ impl Engine {
             file_locks,
             files_in_blacklist: Arc::new(files_in_blacklist),
             shutting_down: AtomicBool::new(false),
-            fallback_to_legacy_gc_api: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    tikv_util::time::Instant::now(),
-                ))
-            }),
+            cluster_gc_states: RwLock::new(GcStatesCache::default()),
             master_key,
             encryption_key_manager,
             txn_chunk_mgr,
@@ -529,10 +521,9 @@ pub struct EngineCore {
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
     pub(crate) shutting_down: AtomicBool,
-    pub(crate) fallback_to_legacy_gc_api: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
-    pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
+    pub(crate) cluster_gc_states: RwLock<GcStatesCache>,
     pub(crate) master_key: MasterKey,
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
@@ -2336,4 +2327,13 @@ mod tests {
             0
         );
     }
+}
+
+/// The source selector and state map share one lock so readers cannot mix a
+/// legacy source with a newly accepted Watch generation.
+#[derive(Default)]
+pub(crate) struct GcStatesCache {
+    pub generation: u64,
+    pub legacy: bool,
+    pub states: collections::HashMap<u32, GcState>,
 }

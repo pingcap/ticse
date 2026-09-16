@@ -957,9 +957,14 @@ Why:
 
 ### 15.4 Safe Point Integration
 
-- Compaction uses GC safe point to drop old versions.
-- Prefer API v2 safe points; fallback to v1 when allowed.
-- Keyspace id is derived from shard range prefix.
+- Compaction resolves effective safe points through `get_gc_safe_point`; unknown
+  ordinary keyspaces return zero, while unified/default scopes retain null-scope
+  resolution. Keyspace id comes from the shard range prefix.
+- The shared cache fences writers by generation under its read/write lock. Watch
+  applies ordered changes in bounded chunks; accepting a new subscription resets
+  the view with its first valid batch. Replaced maps are destroyed outside locks.
+- Legacy cache updates affect GC only while the source selector enables legacy.
+  Raw scope snapshots are for metrics; they are not effective GC boundaries.
 
 Why:
 

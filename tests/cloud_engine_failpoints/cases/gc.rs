@@ -14,6 +14,15 @@ use txn_types::{Key, NULL_KEYSPACE_ID};
 
 #[test]
 fn test_gc_safe_point_passing_to_compaction() {
+    gc_safe_point_passing_to_compaction(false);
+}
+
+#[test]
+fn test_gc_watch_safe_point_passing_to_compaction() {
+    gc_safe_point_passing_to_compaction(true);
+}
+
+fn gc_safe_point_passing_to_compaction(watch: bool) {
     let node_ids = alloc_node_id_vec(3);
     fail::cfg(
         "rfstore_config_from_old_force_short_update_gc_safe_point_interval",
@@ -22,6 +31,7 @@ fn test_gc_safe_point_passing_to_compaction() {
     .unwrap();
     let cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
         conf.raft_store.enable_inner_key_offset = true;
+        conf.raft_store.enable_watch_gc_states = watch;
     })
     .build();
     cluster.wait_region_replicated(&[], 3);
@@ -81,15 +91,43 @@ fn test_gc_safe_point_passing_to_compaction() {
         assert_eq!(gc_state.gc_safe_point, gc_safe_point.into());
     }
 
-    // Wait for store tick to update the GC safe poitns.
-    std::thread::sleep(
-        cluster
-            .get_node_config(node_ids[0])
-            .raft_store
-            .raft_base_tick_interval
-            .0
-            * 2,
-    );
+    // Wait for the background source to publish the effective boundaries.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for &node in &node_ids {
+        for (&keyspace_id, expected) in keyspace_ids.iter().zip([10003u64, 10005, 10007]) {
+            while cluster
+                .get_kvengine(node)
+                .get_gc_safe_point(keyspace_id)
+                .into_inner()
+                != expected
+            {
+                assert!(Instant::now() < deadline, "GC state did not reach engine");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    // Advance again after observing the first boundaries, so Watch must deliver
+    // live events even when its initial scan raced with the earlier advances.
+    for (&keyspace_id, point) in keyspace_ids.iter().zip([10013u64, 10015, 10017]) {
+        block_on(pd_client.advance_txn_safe_point(keyspace_id, (point + 1).into())).unwrap();
+        block_on(pd_client.advance_gc_safe_point(keyspace_id, point.into())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for &node in &node_ids {
+            while cluster
+                .get_kvengine(node)
+                .get_gc_safe_point(keyspace_id)
+                .into_inner()
+                != point
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "live GC update did not reach engine"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
 
     fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
 
@@ -120,7 +158,7 @@ fn test_gc_safe_point_passing_to_compaction() {
         &cluster,
         &node_ids,
         ks1_region,
-        10003,
+        10013,
         Duration::from_secs(5),
     );
     let ks2_region = pd_client
@@ -131,7 +169,7 @@ fn test_gc_safe_point_passing_to_compaction() {
         &cluster,
         &node_ids,
         ks2_region,
-        10005,
+        10015,
         Duration::from_secs(5),
     );
     let ks3_region = pd_client
@@ -142,7 +180,7 @@ fn test_gc_safe_point_passing_to_compaction() {
         &cluster,
         &node_ids,
         ks3_region,
-        10007,
+        10017,
         Duration::from_secs(5),
     );
 

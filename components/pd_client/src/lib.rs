@@ -55,6 +55,10 @@ pub use self::{
 pub type Key = Vec<u8>;
 pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 
+/// Ordered GC changes. Dropping the stream cancels the subscription.
+pub type GcStatesStream =
+    futures::stream::BoxStream<'static, Result<Vec<txn_types::GcStateChange>>>;
+
 #[derive(Default, Clone)]
 pub struct RegionStat {
     pub down_peers: Vec<pdpb::PeerStats>,
@@ -594,6 +598,12 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         _target: TimeStamp,
     ) -> PdFuture<(TimeStamp, TimeStamp)> {
         unimplemented!();
+    }
+
+    /// Subscribes with initial loading. Errors may arrive on the first receive;
+    /// creating a stream does not establish remote capability support.
+    fn watch_gc_states(&self) -> PdFuture<GcStatesStream> {
+        Box::pin(async { Err(Error::Incompatible) })
     }
 
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {

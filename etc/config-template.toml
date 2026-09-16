@@ -548,6 +548,10 @@
 # enable-crossbeam-memtable = true
 
 [raftstore]
+## Use incremental PD GC state subscriptions. Starter deployments explicitly enable this.
+## Requires restart; unsupported PD versions fall back to full polling and then legacy GC.
+# enable-watch-gc-states = false
+
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase
 ## election.

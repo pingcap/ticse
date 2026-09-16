@@ -4,6 +4,7 @@
 mod check_leader;
 mod disk_checker;
 mod gc;
+mod gc_states;
 mod metrics;
 mod pd;
 mod read;

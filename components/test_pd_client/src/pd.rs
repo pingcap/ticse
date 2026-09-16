@@ -423,6 +423,7 @@ struct PdCluster {
     min_resolved_ts: u64,
     keyspace_info_provider: Option<Arc<dyn KeyspaceInfoProvider>>,
     keyspace_gc_states: HashMap<u32, GcState>,
+    gc_state_watchers: Vec<mpsc::Sender<Result<Vec<txn_types::GcStateChange>>>>,
 
     replication_status: Option<ReplicationStatus>,
     region_replication_status: HashMap<u64, RegionReplicationStatus>,
@@ -468,6 +469,7 @@ impl PdCluster {
             keyspace_service_safe_points: HashMap::default(),
             keyspace_info_provider: None,
             keyspace_gc_states: HashMap::default(),
+            gc_state_watchers: Vec::new(),
             min_resolved_ts: 0,
             replication_status: None,
             region_replication_status: HashMap::default(),
@@ -993,6 +995,10 @@ impl PdCluster {
             return Err(Error::Other("decreasing txn safe point".into()));
         }
         state.txn_safe_point = new_txn_safe_point;
+        let changed = state.clone();
+        if old_txn_safe_point != new_txn_safe_point {
+            self.publish_gc_state(changed);
+        }
         Ok((old_txn_safe_point, new_txn_safe_point))
     }
 
@@ -1011,7 +1017,21 @@ impl PdCluster {
             return Err(Error::Other("gc safe point exceeds txn safe point".into()));
         }
         state.gc_safe_point = target;
+        let changed = state.clone();
+        if old_gc_safe_point != new_gc_safe_point {
+            self.publish_gc_state(changed);
+        }
         Ok((old_gc_safe_point, new_gc_safe_point))
+    }
+
+    // Match PD's current event sources: only effective safe point changes,
+    // never synthetic keyspace creation/deletion or mode-change events.
+    fn publish_gc_state(&mut self, state: GcState) {
+        self.gc_state_watchers.retain_mut(|watcher| {
+            watcher
+                .try_send(Ok(vec![txn_types::GcStateChange::Upsert(state.clone())]))
+                .is_ok()
+        });
     }
 
     fn get_all_keyspace_gc_states(&self) -> HashMap<u32, GcState> {
@@ -2444,6 +2464,27 @@ impl PdClient for TestPdClient {
         Box::pin(ready(
             self.cluster.wl().advance_gc_safe_point(keyspace_id, target),
         ))
+    }
+
+    fn watch_gc_states(&self) -> PdFuture<pd_client::GcStatesStream> {
+        if let Err(error) = self.check_bootstrap() {
+            return Box::pin(err(error));
+        }
+        // Register and capture initial state under the same lock as live changes.
+        let mut cluster = self.cluster.wl();
+        let initial = cluster
+            .get_all_keyspace_gc_states()
+            .into_values()
+            .map(txn_types::GcStateChange::Upsert)
+            .collect::<Vec<_>>();
+        let (sender, receiver) = mpsc::channel(128);
+        cluster.gc_state_watchers.push(sender);
+        let initial = initial
+            .chunks(2)
+            .map(|batch| Ok(batch.to_vec()))
+            .collect::<Vec<_>>();
+        let stream = stream::iter(initial).chain(receiver);
+        Box::pin(ok(Box::pin(stream) as pd_client::GcStatesStream))
     }
 
     fn get_all_keyspaces_gc_states(&self) -> PdFuture<txn_types::ClusterGcStates> {

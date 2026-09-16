@@ -330,6 +330,64 @@ fn test_destroy_range() {
 }
 
 #[test]
+fn test_gc_watch_changes_preserve_order_and_fence_old_generations() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    let (engine, _) = new_test_engine();
+    let state = |id, independent, ts: u64| {
+        Upsert(GcState::new(
+            id,
+            independent,
+            ts.into(),
+            ts.into(),
+            vec![],
+            Instant::now(),
+        ))
+    };
+    let generation = engine.new_gc_states_generation();
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        true,
+        vec![
+            state(1, true, 10),
+            state(NULL_KEYSPACE_ID, false, 30),
+            state(2, false, 0),
+        ]
+    ));
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 10);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        30
+    );
+    assert_eq!(engine.get_gc_safe_point(3).into_inner(), 0);
+
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        false,
+        vec![state(1, true, 20), Removed(1), state(1, true, 25),]
+    ));
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 25);
+    assert!(engine.apply_gc_states_changes(generation, false, vec![Removed(1)]));
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
+
+    assert!(engine.apply_gc_states_changes(generation, false, vec![state(1, true, 27)]));
+    // New subscriptions discard absent scopes; old subscriptions cannot publish.
+    let next = engine.new_gc_states_generation();
+    assert!(engine.apply_gc_states_changes(next, true, vec![state(2, true, 40)]));
+    assert!(!engine.apply_gc_states_changes(generation, false, vec![state(1, true, 99)]));
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 40);
+    assert!(!engine.replace_gc_states_cache(
+        generation,
+        ClusterGcStates::new(HashMap::default(), Instant::now())
+    ));
+    assert!(!engine.use_legacy_gc_states(generation));
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 40);
+}
+
+#[test]
 fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
     ::test_util::init_log_for_test();
     let ks_safe_point_v2_cache = Arc::new(DashMap::new());
