@@ -166,6 +166,7 @@ impl EngineCore {
             engine_id: AtomicU64::new(1),
             shards: papaya::HashMap::new(),
             keyspace_shards: DashMap::new(),
+            shard_lifecycle_lock: Mutex::new(()),
             opts,
             per_keyspace_configs: Arc::new(HashMap::new()),
             flush_tx,

@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
-    cmp::{max, min},
+    cmp::max,
     collections::HashMap,
     iter::Iterator,
     sync::{
@@ -255,26 +255,35 @@ impl Engine {
         }
         for shard in new_shards.drain(..) {
             let id = shard.id;
-            if id != old_shard.id {
-                self.insert_keyspace_shard(shard.keyspace_id, id);
+            let current_shard = if id != old_shard.id {
+                let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
                 let shards = self.shards.pin();
                 // If the shard already exists, it must be created by ingest, and it maybe
                 // newer than this one, we avoid insert it.
-                let _ = shards.try_insert(id, shard.clone());
+                let (current_shard, previous_keyspace_id) =
+                    match shards.try_insert(id, shard.clone()) {
+                        Ok(inserted) => (inserted.clone(), None),
+                        Err(existing) => (existing.current.clone(), Some(shard.keyspace_id)),
+                    };
+                drop(shards);
+                self.update_keyspace_shard_registry_locked(&current_shard, previous_keyspace_id);
+                current_shard
             } else {
-                let shards = self.shards.pin();
-                shards.insert(id, shard.clone());
-            }
-            self.refresh_shard_states(&shard);
-            let all_files = shard.get_all_files();
-            let all_col_files = shard.get_all_col_files();
-            let all_vec_files = shard.get_all_vec_idx_files();
-            let all_fts_files = shard.get_all_fts_files();
+                // The original Region ID may move to another keyspace at a boundary split, so
+                // use the registry-aware replacement path for this child as well.
+                self.insert_shard(shard.clone());
+                shard.clone()
+            };
+            self.refresh_shard_states(&current_shard);
+            let all_files = current_shard.get_all_files();
+            let all_col_files = current_shard.get_all_col_files();
+            let all_vec_files = current_shard.get_all_vec_idx_files();
+            let all_fts_files = current_shard.get_all_fts_files();
             info!(
                 "split new shard {}, start {:x}, end {:x}, all files {:?} (columnar {:?}, vector {:?}, fts {:?})",
-                shard.tag(),
-                shard.outer_start,
-                shard.outer_end,
+                current_shard.tag(),
+                current_shard.outer_start,
+                current_shard.outer_end,
                 all_files,
                 all_col_files,
                 all_vec_files,
@@ -467,8 +476,10 @@ impl Engine {
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
+            let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
+            old_shard.set_encryption_state(EncryptionState::Disabled);
             // Cross-keyspace commit-merge keeps the merge *target* shard id but removes its
             // encryption properties, so deregister the current encryption key for the merge
             // target shard to avoid leaving a stale `shard_id -> key` mapping in memory.
@@ -479,6 +490,13 @@ impl Engine {
 
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
+
+        let merged_range = ShardRange::from_merged_adjacent(
+            old_shard.outer_start.clone(),
+            old_shard.outer_end.clone(),
+            source_snap.outer_start.clone().into(),
+            source_snap.outer_end.clone().into(),
+        );
 
         if clear_target {
             info!(
@@ -499,17 +517,7 @@ impl Engine {
                 false,
             );
         }
-        let mut new_shard = self.new_shard_version(&old_shard, sequence);
-
-        // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
-        );
+        let mut new_shard = self.new_shard_version_with_range(&old_shard, sequence, merged_range);
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
         let source_mem_tbl_version = source_snap.base_version + source.sequence;
@@ -832,13 +840,22 @@ impl Engine {
     }
 
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
+        self.new_shard_version_with_range(old_shard, sequence, old_shard.range.clone())
+    }
+
+    pub(crate) fn new_shard_version_with_range(
+        &self,
+        old_shard: &Shard,
+        sequence: u64,
+        range: ShardRange,
+    ) -> Shard {
         let engine_id = self.get_engine_id();
         let inner_key_off = old_shard.get_data().inner_key_off;
         let new_shard = Shard::new(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,
-            old_shard.range.clone(),
+            range,
             inner_key_off,
             old_shard.opt.clone(),
             &self.master_key,
