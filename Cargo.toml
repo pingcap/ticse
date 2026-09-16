@@ -721,7 +721,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.1", default-features = true }
-tokio = { version = "=1.26.0", features = [
+tokio = { version = "=1.29.1", features = [
     "fs",
     "full",
     "macros",
