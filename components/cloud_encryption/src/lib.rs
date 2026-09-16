@@ -16,7 +16,7 @@ use derive_more::Deref;
 use hmac::{Hmac, Mac, NewMac};
 use kvenginepb::EncryptionMeta;
 use openssl::{
-    rand::rand_bytes,
+    rand::{rand_bytes, rand_priv_bytes},
     symm,
     symm::{Cipher, Crypter, Mode},
 };
@@ -1148,7 +1148,7 @@ impl MasterKeyCore {
     pub fn generate_encryption_key_gcm(&self) -> EncryptionKey {
         assert!(self.is_valid());
         let mut plain_text = vec![0u8; 32];
-        rand_bytes(&mut plain_text).unwrap();
+        rand_priv_bytes(&mut plain_text).unwrap();
         let mut nonce = [0u8; KEY_NONCE_SIZE_GCM];
         rand_bytes(&mut nonce).unwrap();
         let mut tag = [0u8; KEY_TAG_SIZE_GCM];
@@ -1176,7 +1176,7 @@ impl MasterKeyCore {
     ) -> EncryptionKey {
         assert!(self.is_valid());
         let mut plain_text = vec![0u8; plain_text_len];
-        rand_bytes(&mut plain_text).unwrap();
+        rand_priv_bytes(&mut plain_text).unwrap();
         let cipher_text = symm::encrypt(
             Cipher::aes_256_ctr(),
             &self.master_key,
