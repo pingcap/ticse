@@ -832,6 +832,16 @@ impl EngineCore {
         shards.get(&id).cloned()
     }
 
+    /// Returns whether `shard` is still the canonical map entry for its id.
+    ///
+    /// Callers that publish encryption or keyspace membership must hold
+    /// `shard_lifecycle_lock` and check this before updating secondary
+    /// registries from a previously captured `Arc<Shard>`.
+    pub(crate) fn shard_is_canonical(&self, shard: &Arc<Shard>) -> bool {
+        self.get_shard(shard.id)
+            .is_some_and(|canonical| Arc::ptr_eq(&canonical, shard))
+    }
+
     /// Get all levels' files metadata for a specific CF for testing.
     /// Returns a vector indexed by level (1-based), each containing files:
     /// (file_id, smallest_key, biggest_key). Index 0 is reserved for L0

@@ -660,6 +660,18 @@ fn test_constructing_uninserted_shard_does_not_change_live_encryption() {
 }
 
 #[test]
+fn test_replaced_shard_is_not_canonical() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_api_v2();
+    let old = engine.get_shard(1).unwrap();
+    assert!(engine.shard_is_canonical(&old));
+    let new_shard = engine.new_shard_version(&old, old.get_write_sequence() + 1);
+    engine.insert_shard(Arc::new(new_shard));
+    assert!(!engine.shard_is_canonical(&old));
+    assert!(engine.shard_is_canonical(&engine.get_shard(1).unwrap()));
+}
+
+#[test]
 fn test_engine_commit_merge_preserves_empty_end_both_directions() {
     ::test_util::init_log_for_test();
     let cases: [(&[u8], &[u8], &[u8], &[u8]); 2] = [(b"", b"k", b"k", b""), (b"k", b"", b"", b"k")];

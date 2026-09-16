@@ -328,8 +328,11 @@ impl Engine {
                             "{} kvengine::write: empty encryption meta bytes, clear current encryption key",
                             shard.tag()
                         );
-                        shard.set_encryption_state(EncryptionState::Disabled);
                         let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
+                        if !self.shard_is_canonical(&shard) {
+                            continue;
+                        }
+                        shard.set_encryption_state(EncryptionState::Disabled);
                         self.encryption_key_manager
                             .deregister_current_key_for_shard(shard.id);
                         shard.del_property(k.as_str());
@@ -340,8 +343,11 @@ impl Engine {
                             v.chunk(),
                             Some(shard.range.keyspace_id),
                         );
-                        shard.set_encryption_state(key_state.clone());
                         let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
+                        if !self.shard_is_canonical(&shard) {
+                            continue;
+                        }
+                        shard.set_encryption_state(key_state.clone());
                         let _ = self
                             .encryption_key_manager
                             .register_current_encryption_state_for_shard(shard.id, &key_state);
