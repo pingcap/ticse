@@ -25,7 +25,6 @@ use dashmap::{DashMap, DashSet};
 use fail::fail_point;
 use file_system::IoRateLimiter;
 use fslock;
-use papaya::{Compute, Operation};
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
@@ -193,7 +192,6 @@ impl Engine {
                 .collector(seize::Collector::new().batch_size(SHARD_REGISTRY_RECLAIM_BATCH_SIZE))
                 .build(),
             keyspace_shards: DashMap::new(),
-            shard_lifecycle_lock: Mutex::new(()),
             opts: opts.clone(),
             per_keyspace_configs,
             flush_tx,
@@ -506,11 +504,6 @@ pub struct EngineCore {
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
     pub(crate) keyspace_shards:
         DashMap<u32 /* keyspace id */, Arc<DashSet<u64 /* shard_id */>>>,
-    // Shard lifecycle updates must publish the canonical shard and both
-    // secondary registries as one transition. This lock is intentionally
-    // absent from KV reads and ordinary writes. Publishing ENCRYPTION_META_KEY
-    // takes the same lock.
-    pub(crate) shard_lifecycle_lock: Mutex<()>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -744,62 +737,32 @@ impl EngineCore {
     pub fn ingest(&self, cs: ChangeSet, active: bool) -> Result<()> {
         let shard = Arc::new(self.new_shard_from_change_set(cs));
         shard.set_active(active);
-
-        // Decide and update the canonical shard entry atomically. The update closure
-        // must stay side-effect free because papaya may invoke it more than
-        // once while retrying a CAS.
-        let (old_mem_tbls, accepted) = {
-            let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
-            let result = {
-                let shards = self.shards.pin();
-                match shards.compute(shard.id, |entry| match entry {
-                    Some((_, old)) => {
-                        let old_total_seq = old.get_write_sequence() + old.get_meta_sequence();
-                        let new_total_seq = shard.get_write_sequence() + shard.get_meta_sequence();
-                        // It's possible that the new version shard has the same write_sequence and
-                        // meta sequence, so we need to compare shard version first.
-                        if shard.ver > old.ver || new_total_seq > old_total_seq {
-                            Operation::Insert(shard.clone())
-                        } else {
-                            Operation::Abort(old.clone())
-                        }
-                    }
-                    None => Operation::Insert(shard.clone()),
-                }) {
-                    Compute::Inserted(..) => (shard.clone(), Vec::new(), None, true),
-                    Compute::Updated { old: (_, old), .. } => (
-                        shard.clone(),
-                        old.get_data().mem_tbls.clone(),
-                        Some(old.keyspace_id),
-                        true,
-                    ),
-                    Compute::Aborted(old) => {
-                        info!(
-                            "ingest shard {} found old shard {} already exists with higher or equal sequence, skip insert",
-                            shard.tag(), old.tag();
-                            "new_write_seq" => shard.get_write_sequence(),
-                            "new_meta_seq" => shard.get_meta_sequence(),
-                            "old_write_seq" => old.get_write_sequence(),
-                            "old_meta_seq" => old.get_meta_sequence(),
-                        );
-                        (old, Vec::new(), Some(shard.keyspace_id), false)
-                    }
-                    Compute::Removed(..) => unreachable!("ingest never removes a shard"),
+        self.insert_keyspace_shard(shard.keyspace_id, shard.id);
+        let shards = self.shards.pin();
+        shards.update_or_insert(shard.id, |old| {
+            let mut old_mem_tbls = old.get_data().mem_tbls.clone();
+            let old_total_seq = old.get_write_sequence() + old.get_meta_sequence();
+            let new_total_seq = shard.get_write_sequence() + shard.get_meta_sequence();
+            // It's possible that the new version shard has the same write_sequence and meta
+            // sequence, so we need to compare shard version first.
+            if shard.ver > old.ver || new_total_seq > old_total_seq {
+                for mem_tbl in old_mem_tbls.drain(..) {
+                    self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
                 }
-            };
-            self.update_keyspace_shard_registry_locked(&result.0, result.2);
-            (result.1, result.3)
-        };
-
-        for mem_tbl in old_mem_tbls {
-            self.send_free_mem_msg(FreeMemMsg::FreeMem(mem_tbl));
-        }
-        // A rejected candidate is not in the canonical map. Refreshing it can
-        // still enqueue Compact(id, ver) and hit the live shard when versions
-        // match (duplicate ingest).
-        if accepted {
-            self.refresh_shard_states(&shard);
-        }
+                shard.clone()
+            } else {
+                info!(
+                        "ingest shard {} found old shard {} already exists with higher or equal sequence, skip insert",
+                        shard.tag(), old.tag();
+                        "new_write_seq" => shard.get_write_sequence(),
+                        "new_meta_seq" => shard.get_meta_sequence(),
+                        "old_write_seq" => old.get_write_sequence(),
+                        "old_meta_seq" => old.get_meta_sequence(),
+                    );
+                old.clone()
+            }
+        }, shard.clone());
+        self.refresh_shard_states(&shard);
         Ok(())
     }
 
@@ -896,12 +859,18 @@ impl EngineCore {
     }
 
     pub fn remove_shard(&self, shard_id: u64) -> bool {
-        let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
         let shards = self.shards.pin();
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
-            self.remove_keyspace_shard_locked(shard.keyspace_id, shard_id);
+            let keyspace_id = shard.keyspace_id;
+            let shards_entry = self
+                .keyspace_shards
+                .get(&keyspace_id)
+                .map(|r| r.value().clone());
+            if let Some(shards) = shards_entry {
+                shards.remove(&shard_id);
+            }
 
             self.encryption_key_manager
                 .deregister_current_key_for_shard(shard_id);
@@ -911,49 +880,22 @@ impl EngineCore {
     }
 
     pub fn remove_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
-        let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
         let (_, shards) = self.keyspace_shards.remove(&keyspace_id)?;
         let shard_ids: Vec<u64> = shards.iter().map(|r| *r).collect();
 
-        let mut removed_ids = Vec::with_capacity(shard_ids.len());
-        let mut shards_to_resync = Vec::new();
-        let live_shards = self.shards.pin();
-        for shard_id in shard_ids {
-            match live_shards.remove_if(&shard_id, |_, shard| shard.keyspace_id == keyspace_id) {
-                Ok(Some(_)) => {
-                    removed_ids.push(shard_id);
-                }
-                Ok(None) => {}
-                Err((_, shard)) => {
-                    // A stale registry entry must not remove a shard that now belongs to
-                    // another keyspace. Restore the current shard's registry membership below.
-                    shards_to_resync.push(shard.clone());
-                }
-            }
+        let shards = self.shards.pin();
+        for shard_id in &shard_ids {
+            shards.remove(shard_id);
         }
-        drop(live_shards);
-
-        for shard in shards_to_resync {
-            self.update_keyspace_shard_registry_locked(&shard, None);
-        }
-        self.encryption_key_manager
-            .deregister_current_keys_for_shards(&removed_ids);
-        Some(removed_ids)
+        Some(shard_ids)
     }
 
     pub fn insert_shard(&self, shard: Arc<Shard>) -> Option<Arc<Shard>> {
-        let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
-        self.insert_shard_locked(shard)
-    }
-
-    fn insert_shard_locked(&self, shard: Arc<Shard>) -> Option<Arc<Shard>> {
         let shard_id = shard.id;
+        let keyspace_id = shard.keyspace_id;
+        self.insert_keyspace_shard(keyspace_id, shard_id);
         let shards = self.shards.pin();
-        let replaced = shards.insert(shard_id, shard.clone()).cloned();
-        drop(shards);
-        let previous_keyspace_id = replaced.as_ref().map(|old| old.keyspace_id);
-        self.update_keyspace_shard_registry_locked(&shard, previous_keyspace_id);
-        replaced
+        shards.insert(shard_id, shard).cloned()
     }
 
     pub fn insert_shard_and_refresh(&self, shard: Arc<Shard>) {
@@ -967,13 +909,9 @@ impl EngineCore {
         self.try_trigger_compact(&shard);
     }
 
-    /// Inserts a shard ID into the keyspace registry.
+    // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
+    // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
-        let _lifecycle_guard = self.shard_lifecycle_lock.lock().unwrap();
-        self.insert_keyspace_shard_locked(keyspace_id, shard_id);
-    }
-
-    fn insert_keyspace_shard_locked(&self, keyspace_id: u32, shard_id: u64) {
         if let Some(shards) = self.get_keyspace_shards(keyspace_id) {
             shards.insert(shard_id);
             return;
@@ -990,39 +928,6 @@ impl EngineCore {
         self.keyspace_shards
             .get(&keyspace_id)
             .map(|r| r.value().clone())
-    }
-
-    /// Updates the secondary registry entry after a shard map operation.
-    ///
-    /// `previous_keyspace_id` is the keyspace that may still contain a stale
-    /// membership for this shard ID. The canonical shard map is updated before
-    /// this helper is called, so a rejected insert can remove its candidate
-    /// membership without touching the live shard. Callers must hold
-    /// `shard_lifecycle_lock`.
-    pub(crate) fn update_keyspace_shard_registry_locked(
-        &self,
-        shard: &Shard,
-        previous_keyspace_id: Option<u32>,
-    ) {
-        self.insert_keyspace_shard_locked(shard.keyspace_id, shard.id);
-        if let Some(previous_keyspace_id) = previous_keyspace_id {
-            if previous_keyspace_id != shard.keyspace_id {
-                self.remove_keyspace_shard_locked(previous_keyspace_id, shard.id);
-            }
-        }
-
-        // Publish encryption only after the canonical shard is accepted.
-        // Construction must not register; a rejected candidate would otherwise
-        // overwrite or clear the live shard's mapping.
-        let _ = self
-            .encryption_key_manager
-            .register_current_encryption_state_for_shard(shard.id, &shard.get_encryption_state());
-    }
-
-    fn remove_keyspace_shard_locked(&self, keyspace_id: u32, shard_id: u64) {
-        if let Some(shards) = self.get_keyspace_shards(keyspace_id) {
-            shards.remove(&shard_id);
-        }
     }
 
     pub fn get_files_in_blacklist(&self) -> Arc<HashSet<u64>> {

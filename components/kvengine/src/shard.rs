@@ -386,6 +386,8 @@ impl Shard {
             master_key,
             Some(range.keyspace_id),
         );
+        let _ = encryption_key_manager
+            .register_current_encryption_state_for_shard(props.shard_id, &encryption_state);
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -5220,12 +5222,6 @@ impl BoundedDataSet for ShardRange {
     }
 }
 
-fn adjacent_end_start(end: &[u8], start: &[u8]) -> bool {
-    // Empty end is +inf and empty start is -inf. They are not a shared
-    // exclusive boundary, so `[k, +inf)` is not left-adjacent to `[-inf, k)`.
-    !end.is_empty() && !start.is_empty() && end == start
-}
-
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
         Self::from_bytes(
@@ -5241,23 +5237,6 @@ impl ShardRange {
             outer_start,
             outer_end,
             keyspace_id,
-        }
-    }
-
-    /// Builds the outer range of two adjacent shards.
-    ///
-    /// An empty exclusive end is unbounded and must be kept as empty. Byte-wise
-    /// `max` would treat it as the smallest key and shrink the merged range.
-    pub(crate) fn from_merged_adjacent(
-        a_start: Bytes,
-        a_end: Bytes,
-        b_start: Bytes,
-        b_end: Bytes,
-    ) -> Self {
-        if adjacent_end_start(a_end.as_ref(), b_start.as_ref()) {
-            Self::from_bytes(a_start, b_end)
-        } else {
-            Self::from_bytes(b_start, a_end)
         }
     }
 
@@ -5423,41 +5402,6 @@ mod tests {
             panic!("Region fallback should use the remaining index budget");
         };
         assert_eq!(key.to_raw().unwrap(), b"m");
-    }
-
-    #[test]
-    fn test_from_merged_adjacent_preserves_empty_end() {
-        let left_start = Bytes::from_static(b"a");
-        let boundary = Bytes::from_static(b"b");
-        let empty_end = Bytes::new();
-
-        let merged = ShardRange::from_merged_adjacent(
-            left_start.clone(),
-            boundary.clone(),
-            boundary.clone(),
-            empty_end.clone(),
-        );
-        assert_eq!(merged.outer_start, left_start);
-        assert!(merged.outer_end.is_empty());
-
-        let merged = ShardRange::from_merged_adjacent(
-            boundary.clone(),
-            empty_end.clone(),
-            left_start.clone(),
-            boundary.clone(),
-        );
-        assert_eq!(merged.outer_start, left_start);
-        assert!(merged.outer_end.is_empty());
-
-        let empty_start = Bytes::new();
-        let merged = ShardRange::from_merged_adjacent(
-            boundary.clone(),
-            empty_end.clone(),
-            empty_start.clone(),
-            boundary.clone(),
-        );
-        assert!(merged.outer_start.is_empty());
-        assert!(merged.outer_end.is_empty());
     }
 
     #[test]

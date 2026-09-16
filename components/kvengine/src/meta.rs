@@ -1868,13 +1868,6 @@ impl ShardMeta {
         let (clear_source, clear_target) =
             need_clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
 
-        let merged_range = ShardRange::from_merged_adjacent(
-            self.range.outer_start.clone(),
-            self.range.outer_end.clone(),
-            source.range.outer_start.clone(),
-            source.range.outer_end.clone(),
-        );
-
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
         let mut parent = self.clone();
@@ -1928,7 +1921,7 @@ impl ShardMeta {
             if let Some(new_del_prefixes) = merge_del_prefixes_if_needed(
                 source_del_prefixes,
                 parent_del_prefixes,
-                merged_range.keyspace_id,
+                self.range.keyspace_id,
             ) {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
@@ -1941,7 +1934,11 @@ impl ShardMeta {
             );
         }
 
-        self.range = merged_range;
+        if self.range.outer_end == source.range.outer_start {
+            self.range.outer_end = source.range.outer_end.clone();
+        } else {
+            self.range.outer_start = source.range.outer_start.clone();
+        }
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
         let target_mem_tbl_version = self.base_version + sequence;
@@ -4115,44 +4112,6 @@ mod tests {
         assert!(!right.columnar_table_ids.is_empty());
         assert_eq!(left.unconverted_l0s, vec![left_l0_id]);
         assert_eq!(right.unconverted_l0s, vec![right_l0_id]);
-    }
-
-    #[test]
-    fn test_commit_merge_recomputes_keyspace_id_from_merged_range() {
-        let keyspace_100 = ApiV2::get_txn_keyspace_prefix(100);
-        let keyspace_101 = ApiV2::get_txn_keyspace_prefix(101);
-        let keyspace_102 = ApiV2::get_txn_keyspace_prefix(102);
-
-        let mut source = ShardMeta::default();
-        source.range = ShardRange::new(&keyspace_100, &keyspace_101);
-        let mut target = ShardMeta::default();
-        target.range = ShardRange::new(&keyspace_101, &keyspace_102);
-
-        target.commit_merge(&source, 1);
-
-        assert_eq!(target.range.outer_start, keyspace_100);
-        assert_eq!(target.range.keyspace_id, 100);
-
-        let mut api_v1_source = ShardMeta::default();
-        api_v1_source.range = ShardRange::new(&[], &keyspace_100);
-        let mut keyspace_target = ShardMeta::default();
-        keyspace_target.range = ShardRange::new(&keyspace_100, &keyspace_101);
-
-        keyspace_target.commit_merge(&api_v1_source, 1);
-
-        assert!(keyspace_target.range.outer_start.is_empty());
-        assert_eq!(keyspace_target.range.keyspace_id, 0);
-
-        let mut last_source = ShardMeta::default();
-        last_source.range = ShardRange::new(&keyspace_101, &[]);
-        let mut left_target = ShardMeta::default();
-        left_target.range = ShardRange::new(&keyspace_100, &keyspace_101);
-
-        left_target.commit_merge(&last_source, 1);
-
-        assert_eq!(left_target.range.outer_start, keyspace_100);
-        assert!(left_target.range.outer_end.is_empty());
-        assert_eq!(left_target.range.keyspace_id, 100);
     }
 
     fn new_shard_meta_for_range(

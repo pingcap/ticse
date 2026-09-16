@@ -578,7 +578,7 @@ impl super::Engine {
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
             for shard_id in shard_ids.iter() {
                 if let Some(shard) = self.get_shard(*shard_id) {
-                    if shard.is_active() && shard.keyspace_id == keyspace_id {
+                    if shard.is_active() {
                         set_current_region(*shard_id);
                         res_map.merge_from(shard.collect_columnar_index_stats()?);
                     }
