@@ -7,7 +7,9 @@
 extern crate slog_global;
 
 mod gcs;
+mod kms;
 pub use gcs::{Config, GcsStorage};
+pub use kms::{GcpKmsError, decrypt_master_key};
 
 pub mod utils {
     use std::future::Future;

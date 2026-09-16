@@ -788,6 +788,7 @@ pub enum KmsVendor {
     Aliyun,
     Tencentcloud,
     Volcengine,
+    Gcp,
     Test,
 }
 
@@ -876,7 +877,14 @@ impl MasterKeyConfig {
                         cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
                     Ok((master_key, master_key_ciphertext))
                 }
-                Some(KmsVendor::Tencentcloud) | Some(KmsVendor::Volcengine) => {
+                // Decrypt-only vendors. The master key is minted out of band and
+                // only ever unwrapped here, so there is no generate path to
+                // implement. Cloud KMS additionally has no data-key API at all -
+                // no GenerateDataKey, no GenerateDataKeyWithoutPlaintext - so for
+                // Gcp this is not a gap but the shape of the service.
+                Some(KmsVendor::Tencentcloud)
+                | Some(KmsVendor::Volcengine)
+                | Some(KmsVendor::Gcp) => {
                     Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
                 }
                 Some(KmsVendor::Test) => {
@@ -970,6 +978,19 @@ impl MasterKeyConfig {
                     Ok(MasterKey::new_with_kms_vendor(
                         &master_key_plain_text,
                         KmsVendor::Volcengine,
+                    ))
+                }
+                Some(KmsVendor::Gcp) => {
+                    // key_id is the full CryptoKey resource name and carries the
+                    // location, so region is unused here; endpoint stays
+                    // configurable for the regional Cloud KMS hosts.
+                    let master_key_plain_text =
+                        gcp::decrypt_master_key(&self.cipher_text, &self.key_id, &self.endpoint)
+                            .await
+                            .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                    Ok(MasterKey::new_with_kms_vendor(
+                        &master_key_plain_text,
+                        KmsVendor::Gcp,
                     ))
                 }
                 Some(KmsVendor::Test) => {
@@ -2280,6 +2301,9 @@ mod tests {
             ("Aliyun", KmsVendor::Aliyun),
             ("tencentcloud", KmsVendor::Tencentcloud),
             ("volcengine", KmsVendor::Volcengine),
+            ("gcp", KmsVendor::Gcp),
+            ("Gcp", KmsVendor::Gcp),
+            ("GCP", KmsVendor::Gcp),
             ("test", KmsVendor::Test),
         ];
 
