@@ -63,10 +63,12 @@ const KEY_WRAP_ZERO_IV: [u8; 16] = [0; 16];
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
-/// Next-gen data key wrapped with authenticated encryption.
+/// A 32-byte data key wrapped with AES-256-GCM.
 ///
-/// The nonce, ciphertext, and authentication tag are stored in the exported key
-/// while the encrypted data continues to use data format 1.
+/// Exported as `type || nonce || ciphertext || authentication tag`.
+/// Note that AES-256-GCM is used only to wrap the data key. Once unwrapped,
+/// the data key is still used with AES-256-CTR to encrypt and decrypt user
+/// data.
 pub const KEY_TYPE_AES_256_GCM: u8 = 4;
 const KEY_NONCE_SIZE_GCM: usize = 12;
 const KEY_TAG_SIZE_GCM: usize = 16;
