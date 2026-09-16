@@ -18,7 +18,7 @@ use cloud_encryption::KeyspaceEncryptionConfig;
 use hyper::{Body, Request, StatusCode, Uri};
 use kvengine::dfs;
 use kvenginepb::EncryptionMeta;
-use kvproto::metapb::StoreState;
+use kvproto::{keyspacepb::KeyspaceState, metapb::StoreState};
 use log::{error, info};
 use pd_client::{Error as PdError, PdClient, RegionInfo};
 use protobuf::Message;
@@ -43,6 +43,10 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
+/// PD keyspace config key that opts a keyspace into CMEK data key auto
+/// rotation. This exact key is the contract with the control plane;
+/// `PdKeyspaceEncryptionStatus::cmek_data_key_rotation_period` only holds its
+/// parsed value.
 pub const KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD: &str =
     "encryption_meta_data_rotation_period";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
@@ -200,6 +204,7 @@ pub struct PdEncryptionMetaState {
 pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_id: u32,
     pub keyspace_name: String,
+    pub keyspace_state: KeyspaceState,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
     /// Per-keyspace CMEK data key rotation period, parsed from the keyspace
     /// config key `encryption_meta_data_rotation_period`.
@@ -225,6 +230,26 @@ pub enum KeyspaceEncryptionMetaId {
     ///
     /// Callers may choose to fall back to in-memory cached encryption meta.
     UnavailableInPd,
+}
+
+/// What a CMEK data key auto-rotation check should do for a keyspace, see
+/// `PdKeyspaceEncryptionStatus::cmek_auto_rotate_action`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmekAutoRotateAction {
+    /// The keyspace has not opted in: encryption is off, or
+    /// `encryption_meta_data_rotation_period` is missing or zero. Do nothing,
+    /// not even start a rollout that other flows (enable/switch CMEK, manual
+    /// rotation, canceled jobs) left pending.
+    Disabled,
+    /// A rollout is pending on a nonterminal keyspace; ask its owner store to
+    /// run it.
+    StartPendingRollout,
+    /// Generate a new encryption meta if the current data key is older than
+    /// `rotation_period`.
+    GenerateMeta { rotation_period: Duration },
+    /// The keyspace is archived or tombstone; neither generate encryption meta
+    /// nor start a pending rollout.
+    SkipTerminalKeyspace,
 }
 
 impl PdKeyspaceEncryptionStatus {
@@ -262,6 +287,41 @@ impl PdKeyspaceEncryptionStatus {
             // Remaining cases always have `current_file_id != 0`, so both the
             // stable view and latest-without-next fall back to `current`.
             (current, ..) => MetaFileId(current),
+        }
+    }
+
+    /// Archived and tombstone keyspaces never become enabled again.
+    fn is_terminal_keyspace(&self) -> bool {
+        matches!(
+            self.keyspace_state,
+            KeyspaceState::Archived | KeyspaceState::Tombstone
+        )
+    }
+
+    /// Decides what a CMEK data key auto-rotation check should do for this
+    /// keyspace. `min_rotation_period` is the lower bound applied to the
+    /// configured rotation period.
+    pub fn cmek_auto_rotate_action(&self, min_rotation_period: Duration) -> CmekAutoRotateAction {
+        let encryption_enabled = self
+            .encryption_config
+            .as_ref()
+            .is_some_and(|config| config.enabled);
+        // Check the opt-in before `next_file_id`: rollouts pending on keyspaces
+        // that have not opted in are not auto rotation's to start.
+        let rotation_period = match self.cmek_data_key_rotation_period {
+            Some(period) if encryption_enabled && !period.is_zero() => period,
+            _ => return CmekAutoRotateAction::Disabled,
+        };
+        // PD rejects config changes on terminal keyspaces, so a pending
+        // rollout cannot finalize there.
+        if self.is_terminal_keyspace() {
+            return CmekAutoRotateAction::SkipTerminalKeyspace;
+        }
+        if self.meta_state.next_file_id != 0 {
+            return CmekAutoRotateAction::StartPendingRollout;
+        }
+        CmekAutoRotateAction::GenerateMeta {
+            rotation_period: rotation_period.max(min_rotation_period),
         }
     }
 }
@@ -395,6 +455,7 @@ impl EncryptionConfChangeManager {
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
             keyspace_name: meta.get_name().to_owned(),
+            keyspace_state: meta.get_state(),
             encryption_config,
             cmek_data_key_rotation_period,
             meta_state: PdEncryptionMetaState {
@@ -403,6 +464,17 @@ impl EncryptionConfChangeManager {
             },
             encryption_meta_job_owner_store_id,
         })
+    }
+
+    /// Like `load_keyspace_encryption_status_from_pd`, but runs the blocking
+    /// PD read on the blocking pool.
+    async fn load_keyspace_encryption_status_from_pd_async(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<PdKeyspaceEncryptionStatus, EncryptionConfChangeError> {
+        let mgr = self.clone();
+        spawn_blocking_pd_call(move || mgr.load_keyspace_encryption_status_from_pd(keyspace_id))
+            .await
     }
 
     async fn resolve_effective_current_file_id_for_gen_meta(
@@ -702,7 +774,9 @@ impl EncryptionConfChangeManager {
         let GenMetaRequest { keyspace_id, mode } = req;
 
         let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
-        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        let status = self
+            .load_keyspace_encryption_status_from_pd_async(keyspace_id)
+            .await?;
         let pd_before = status.meta_state;
 
         if let (Some(current_cfg), Some(requested_cfg)) = (
@@ -795,7 +869,7 @@ impl EncryptionConfChangeManager {
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
 
-        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let meta = self.load_keyspace_meta_from_pd_async(keyspace_id).await?;
         let current = parse_pd_meta_state(meta.get_config())?;
         if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
@@ -811,16 +885,20 @@ impl EncryptionConfChangeManager {
         let mut config = build_ids_config(target);
         config.extend(extra_config);
 
-        self.inner
-            .pd_client
-            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
-            .await
-            .map_err(|e| {
-                EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
-            })?;
+        // `PdClient::patch_keyspace_config` resolves the keyspace name with a
+        // blocking PD read before it returns the patch future.
+        let pd_client = self.inner.pd_client.clone();
+        let patch = spawn_blocking_pd_call(move || {
+            Ok(pd_client.patch_keyspace_config(keyspace_id, config, Some(preconditions)))
+        })
+        .await?;
+        patch.await.map_err(|e| {
+            EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
+        })?;
 
         let updated = self
-            .load_keyspace_encryption_status_from_pd(keyspace_id)?
+            .load_keyspace_encryption_status_from_pd_async(keyspace_id)
+            .await?
             .meta_state;
         if updated != target {
             return Err(EncryptionConfChangeError::failed(format!(
@@ -857,6 +935,16 @@ impl EncryptionConfChangeManager {
         Ok(meta)
     }
 
+    /// Like `load_keyspace_meta_from_pd`, but runs the blocking PD read on the
+    /// blocking pool.
+    async fn load_keyspace_meta_from_pd_async(
+        &self,
+        keyspace_id: u32,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta, EncryptionConfChangeError> {
+        let mgr = self.clone();
+        spawn_blocking_pd_call(move || mgr.load_keyspace_meta_from_pd(keyspace_id)).await
+    }
+
     /// Starts a rollout job on the owner store recorded in PD.
     ///
     /// This is a client-side helper: it resolves the owner store ID from PD and
@@ -867,7 +955,9 @@ impl EncryptionConfChangeManager {
         &self,
         keyspace_id: u32,
     ) -> Result<StartRolloutJobResponse, EncryptionConfChangeError> {
-        let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
+        let status = self
+            .load_keyspace_encryption_status_from_pd_async(keyspace_id)
+            .await?;
         let expected_state = status.meta_state;
         if expected_state.next_file_id == 0 {
             return Ok(StartRolloutJobResponse {
@@ -1401,6 +1491,22 @@ impl EncryptionConfChangeManager {
         job.is_stuck = true;
         update_job_metrics(&job_guard);
     }
+}
+
+/// Runs a blocking PD client call on the tokio blocking pool.
+///
+/// Keyspace loads through `PdClient` block the calling thread, and the async
+/// entrypoints of `EncryptionConfChangeManager` may run on a runtime with a
+/// single worker: the CMEK auto-rotate loops share `EncryptionKeyManager`'s
+/// runtime with the CMEK health check and master key decryption.
+async fn spawn_blocking_pd_call<T, F>(f: F) -> Result<T, EncryptionConfChangeError>
+where
+    F: FnOnce() -> Result<T, EncryptionConfChangeError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        EncryptionConfChangeError::failed(format!("blocking PD call task failed: {}", e))
+    })?
 }
 
 fn update_job_metrics(jobs: &HashMap<u32, RunningJob>) {
@@ -2016,6 +2122,56 @@ mod tests {
         }
     }
 
+    /// Sets the keyspace state on top of `KeyspaceMetaPdClient` and records the
+    /// threads issuing blocking PD calls.
+    struct RecordingPdClient {
+        inner: KeyspaceMetaPdClient,
+        keyspace_state: KeyspaceState,
+        blocking_call_threads: Mutex<Vec<std::thread::ThreadId>>,
+    }
+
+    impl RecordingPdClient {
+        fn new(inner: KeyspaceMetaPdClient, keyspace_state: KeyspaceState) -> Self {
+            Self {
+                inner,
+                keyspace_state,
+                blocking_call_threads: Mutex::default(),
+            }
+        }
+
+        fn record_blocking_call(&self) {
+            self.blocking_call_threads
+                .lock()
+                .unwrap()
+                .push(std::thread::current().id());
+        }
+    }
+
+    impl GetSecurityManager for RecordingPdClient {}
+
+    impl PdClient for RecordingPdClient {
+        fn load_keyspace_by_id(
+            &self,
+            keyspace_id: u32,
+        ) -> pd_client::Result<kvproto::keyspacepb::KeyspaceMeta> {
+            self.record_blocking_call();
+            let mut meta = self.inner.load_keyspace_by_id(keyspace_id)?;
+            meta.set_state(self.keyspace_state);
+            Ok(meta)
+        }
+
+        // Like `RpcClient`, loads the keyspace before returning the future.
+        fn patch_keyspace_config(
+            &self,
+            _keyspace_id: u32,
+            _config: HashMap<String, Option<String>>,
+            _preconditions: Option<HashMap<String, Option<String>>>,
+        ) -> pd_client::PdFuture<()> {
+            self.record_blocking_call();
+            Box::pin(async { Ok::<(), pd_client::Error>(()) })
+        }
+    }
+
     fn runtime() -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -2059,6 +2215,7 @@ mod tests {
             let status = PdKeyspaceEncryptionStatus {
                 keyspace_id: 1,
                 keyspace_name: "test".to_owned(),
+                keyspace_state: KeyspaceState::Enabled,
                 encryption_config: enabled.then(|| KeyspaceEncryptionConfig {
                     enabled: true,
                     ..Default::default()
@@ -2104,6 +2261,7 @@ mod tests {
         let status = PdKeyspaceEncryptionStatus {
             keyspace_id: 7,
             keyspace_name: "test".to_owned(),
+            keyspace_state: KeyspaceState::Enabled,
             encryption_config: None,
             cmek_data_key_rotation_period: None,
             meta_state: PdEncryptionMetaState {
@@ -2514,6 +2672,184 @@ mod tests {
             err.to_string().contains("duration overflow"),
             "expected overflow error, got: {}",
             err,
+        );
+    }
+
+    #[test]
+    fn test_cmek_auto_rotate_action() {
+        use CmekAutoRotateAction::*;
+
+        let min_period = Duration::from_secs(100);
+        let period = Duration::from_secs(24 * 60 * 60);
+        let short_period = Duration::from_secs(1);
+        let cases = [
+            // Not opted in: pending rollouts are left alone as well.
+            (true, None, 0, KeyspaceState::Enabled, Disabled),
+            (true, None, 11, KeyspaceState::Enabled, Disabled),
+            (
+                true,
+                Some(Duration::ZERO),
+                11,
+                KeyspaceState::Enabled,
+                Disabled,
+            ),
+            (false, Some(period), 0, KeyspaceState::Enabled, Disabled),
+            (false, Some(period), 11, KeyspaceState::Enabled, Disabled),
+            // Opted in with a pending rollout; terminal keyspaces are skipped.
+            (
+                true,
+                Some(period),
+                11,
+                KeyspaceState::Enabled,
+                StartPendingRollout,
+            ),
+            (
+                true,
+                Some(period),
+                11,
+                KeyspaceState::Archived,
+                SkipTerminalKeyspace,
+            ),
+            (
+                true,
+                Some(period),
+                11,
+                KeyspaceState::Tombstone,
+                SkipTerminalKeyspace,
+            ),
+            // Opted in without a pending rollout.
+            (
+                true,
+                Some(period),
+                0,
+                KeyspaceState::Enabled,
+                GenerateMeta {
+                    rotation_period: period,
+                },
+            ),
+            (
+                true,
+                Some(period),
+                0,
+                KeyspaceState::Disabled,
+                GenerateMeta {
+                    rotation_period: period,
+                },
+            ),
+            (
+                true,
+                Some(short_period),
+                0,
+                KeyspaceState::Enabled,
+                GenerateMeta {
+                    rotation_period: min_period,
+                },
+            ),
+            (
+                true,
+                Some(period),
+                0,
+                KeyspaceState::Archived,
+                SkipTerminalKeyspace,
+            ),
+            (
+                true,
+                Some(period),
+                0,
+                KeyspaceState::Tombstone,
+                SkipTerminalKeyspace,
+            ),
+        ];
+
+        for (enabled, rotation_period, next_file_id, keyspace_state, expected) in cases {
+            let status = PdKeyspaceEncryptionStatus {
+                keyspace_id: 1,
+                keyspace_name: "test".to_owned(),
+                keyspace_state,
+                encryption_config: enabled.then(|| KeyspaceEncryptionConfig {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                cmek_data_key_rotation_period: rotation_period,
+                meta_state: PdEncryptionMetaState {
+                    current_file_id: 10,
+                    next_file_id,
+                },
+                encryption_meta_job_owner_store_id: None,
+            };
+            assert_eq!(
+                status.cmek_auto_rotate_action(min_period),
+                expected,
+                "unexpected action for {:?}",
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn test_load_keyspace_encryption_status_reads_keyspace_state() {
+        let pd_client: Arc<dyn PdClient> = Arc::new(RecordingPdClient::new(
+            KeyspaceMetaPdClient {
+                keyspace_id: 9,
+                current_file_id: 10,
+                next_file_id: 0,
+                encryption_config: None,
+                owner_store_id: None,
+            },
+            KeyspaceState::Archived,
+        ));
+        let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+        let status = mgr.load_keyspace_encryption_status_from_pd(9).unwrap();
+        assert_eq!(status.keyspace_state, KeyspaceState::Archived);
+        assert!(status.is_terminal_keyspace());
+    }
+
+    #[test]
+    fn test_gen_meta_and_start_rollout_offload_blocking_pd_calls() {
+        let pd_client = Arc::new(RecordingPdClient::new(
+            KeyspaceMetaPdClient {
+                keyspace_id: 9,
+                current_file_id: 10,
+                next_file_id: 11,
+                encryption_config: None,
+                owner_store_id: None,
+            },
+            KeyspaceState::Enabled,
+        ));
+        let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);
+        let state = PdEncryptionMetaState {
+            current_file_id: 10,
+            next_file_id: 11,
+        };
+
+        // A current-thread runtime polls these futures on this thread, so any
+        // blocking PD call made inline would be recorded with its thread id.
+        runtime().block_on(async {
+            // Loads the status, then rejects the already pending conf change.
+            mgr.handle_gen_meta(GenMetaRequest {
+                keyspace_id: 9,
+                mode: EncryptionMetaGenMode::RotateDataKey {
+                    max_data_key_age: None,
+                },
+            })
+            .await
+            .unwrap_err();
+            // Loads the status, then fails on the missing owner store.
+            mgr.request_start_rollout_job_on_owner(9).await.unwrap_err();
+            // Loads the meta, patches the config and reloads the status.
+            mgr.update_keyspace_config(9, state, state, HashMap::new())
+                .await
+                .unwrap();
+        });
+
+        let threads = pd_client.blocking_call_threads.lock().unwrap();
+        assert_eq!(threads.len(), 5, "{:?}", threads);
+        let runtime_thread = std::thread::current().id();
+        assert!(
+            threads.iter().all(|id| *id != runtime_thread),
+            "blocking PD calls ran on the runtime thread: {:?}",
+            threads
         );
     }
 

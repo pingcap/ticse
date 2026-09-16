@@ -26,7 +26,8 @@ use cloud_encryption::{
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
 use encryption_conf_change::{
-    EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
+    CmekAutoRotateAction, EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest,
+    OwnerCheckMode,
 };
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
@@ -3156,19 +3157,27 @@ fn aggregate_keyspace_storage_size_metrics<'a>(
 /// Per-keyspace background loop that drives the CMEK data-key auto-rotation.
 ///
 /// Ownership: spawned only on the keyspace's anchor-region leader; cancelled
-/// via `cancel_rx` when leadership moves away. Each iteration:
+/// via `cancel_rx` when leadership moves away. Each iteration reads the
+/// keyspace encryption state from PD
+/// (`load_keyspace_encryption_status_from_pd`) and acts on
+/// `PdKeyspaceEncryptionStatus::cmek_auto_rotate_action`:
 ///
-/// 1. Reads the keyspace encryption state from PD
-///    (`load_keyspace_encryption_status_from_pd`).
-/// 2. If there is no pending rollout (`next_file_id == 0`), checks whether
-///    auto-rotation is enabled (encryption on, current meta present, period
-///    configured) and calls `handle_gen_meta(RotateDataKey)` — the age check
-///    itself is done server-side by `derive_rotate_data_key` with
-///    `max_data_key_age`, so the loop can safely tick frequently.
-/// 3. If there is a pending rollout (either newly generated or left over), asks
-///    the owner store to run the rollout via
-///    `request_start_rollout_job_on_owner`. Owner-failover is handled inside
-///    the manager, not here.
+/// - `Disabled`: the keyspace has not opted in via
+///   `encryption_meta_data_rotation_period` (or encryption is off). Nothing is
+///   done, not even starting a rollout that another flow left pending.
+/// - `GenerateMeta`: calls `handle_gen_meta(RotateDataKey)` — the age check
+///   itself is done server-side by `derive_rotate_data_key` with
+///   `max_data_key_age`, so the loop can safely tick frequently. A newly
+///   generated meta is rolled out right away.
+/// - `StartPendingRollout`: asks the owner store to run the pending rollout via
+///   `request_start_rollout_job_on_owner`. Owner-failover is handled inside the
+///   manager, not here.
+/// - `SkipTerminalKeyspace`: archived / tombstone keyspaces neither get new
+///   meta nor start pending rollouts.
+///
+/// The loop runs on the single-worker `EncryptionKeyManager` runtime, so the
+/// blocking PD reads on these paths run on the blocking pool, here and inside
+/// `EncryptionConfChangeManager`.
 async fn run_cmek_auto_rotate_loop(
     mgr: EncryptionConfChangeManager,
     keyspace_id: u32,
@@ -3250,27 +3259,26 @@ async fn run_cmek_auto_rotate_loop(
             return;
         }
 
-        let mut pending = status.meta_state.next_file_id != 0;
-        if !pending {
-            let rotation_secs = status
-                .cmek_data_key_rotation_period
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let encryption_enabled = status.encryption_config.as_ref().is_some_and(|c| c.enabled);
-
-            // NB: we do not gate on `current_file_id != 0` here.
-            // `handle_gen_meta` backfills from the anchor region's in-memory
-            // meta when PD shows 0 (CMEK-born keyspaces), so the auto loop
-            // can drive the first rotation too.
-            if encryption_enabled && rotation_secs != 0 {
-                let rotation_period = cmp::max(
-                    Duration::from_secs(rotation_secs),
-                    cmek_auto_rotate_min_rotation_period(),
+        let action = status.cmek_auto_rotate_action(cmek_auto_rotate_min_rotation_period());
+        let start_rollout = match action {
+            CmekAutoRotateAction::Disabled => false,
+            CmekAutoRotateAction::SkipTerminalKeyspace => {
+                debug!(
+                    "[CMEK] auto rotate: skip terminal keyspace";
+                    "keyspace_id" => keyspace_id,
+                    "keyspace_state" => ?status.keyspace_state,
                 );
-                let rotation_secs = rotation_period.as_secs();
+                false
+            }
+            CmekAutoRotateAction::StartPendingRollout => true,
+            CmekAutoRotateAction::GenerateMeta { rotation_period } => {
+                // NB: we do not gate on `current_file_id != 0` here.
+                // `handle_gen_meta` backfills from the anchor region's in-memory
+                // meta when PD shows 0 (CMEK-born keyspaces), so the auto loop
+                // can drive the first rotation too.
                 idle_interval = cmp::min(rotation_period, regular_interval);
                 let mode = EncryptionMetaGenMode::RotateDataKey {
-                    max_data_key_age: Some(rotation_secs),
+                    max_data_key_age: Some(rotation_period.as_secs()),
                 };
                 match mgr
                     .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
@@ -3278,7 +3286,6 @@ async fn run_cmek_auto_rotate_loop(
                 {
                     Ok(gen) => {
                         if gen.pd_updated {
-                            pending = true;
                             info!(
                                 "[CMEK] auto rotate: generated new encryption meta";
                                 "keyspace_id" => keyspace_id,
@@ -3288,6 +3295,7 @@ async fn run_cmek_auto_rotate_loop(
                                 "local_store_id" => local_store_id,
                             );
                         }
+                        gen.pd_updated
                     }
                     Err(e) => {
                         warn!(
@@ -3295,14 +3303,13 @@ async fn run_cmek_auto_rotate_loop(
                             "keyspace_id" => keyspace_id,
                             "err" => %e,
                         );
-                        delay = idle_interval;
-                        continue;
+                        false
                     }
                 }
             }
-        }
+        };
 
-        if !pending {
+        if !start_rollout {
             delay = idle_interval;
             continue;
         }
