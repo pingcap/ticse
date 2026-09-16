@@ -760,10 +760,6 @@ impl CompactionRequest {
                 expected.extend(&c.blob_tables);
                 expected.extend(c.ln_tables.values().flatten().flat_map(|(_, ids)| ids));
             }
-            // Only the row SSTs are attached; columnar inputs never stream.
-            CompactionType::InPlaceWithColumnar(c) => {
-                expected.extend(c.file_ids.iter().map(|(id, ..)| *id))
-            }
             _ => return,
         }
         let missing: Vec<u64> = expected
@@ -841,18 +837,6 @@ impl CompactionRequest {
                             buffers += 1;
                         }
                     }
-                }
-            }
-            CompactionType::InPlaceWithColumnar(c) => {
-                // Only one file is ever live, so the window is 2 buffers total,
-                // not 2 per file. Any tighter accounting would have to predict
-                // which input is largest, and getting that wrong under-reserves.
-                if c.file_ids.iter().any(|(id, ..)| {
-                    self.input_files
-                        .get(id)
-                        .is_some_and(|fm| fm.can_use_ia() && fm.table_meta_off > 0)
-                }) {
-                    buffers += 2;
                 }
             }
             _ => return self.input_size * 2,
@@ -1773,9 +1757,6 @@ impl Engine {
         // Tables that partially covered by delete-prefixes.
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
-        // Collected next to `overlaps` because the tables are only in scope here;
-        // drained into the request once it exists below.
-        let mut overlap_file_metas = vec![];
         let mut total_size = 0;
         for t in &data.l0_tbls {
             if del_prefixes.cover_range(t.smallest(), t.biggest()) {
@@ -1791,7 +1772,6 @@ impl Engine {
                 .any(|bound| t.has_data_in_bound(bound))
             {
                 overlaps.push((t.id(), 0, -1));
-                overlap_file_metas.push((t.id(), l0_input_file_meta(t)));
                 total_size += t.size();
             }
         }
@@ -1812,7 +1792,6 @@ impl Engine {
                         .await
                     {
                         overlaps.push((t.id(), lh.level as u32, cf as i32));
-                        overlap_file_metas.push((t.id(), sst_input_file_meta(t, cf, lh.level)));
                         total_size += t.size();
                     }
                 }
@@ -1876,9 +1855,6 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_shard(shard);
-            for (id, file_meta) in overlap_file_metas {
-                req.add_input_file(id, file_meta);
-            }
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
@@ -1932,14 +1908,10 @@ impl Engine {
 
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
-        // Collected next to `overlaps` because the tables are only in scope here;
-        // drained into the request once it exists below.
-        let mut overlap_file_metas = vec![];
         let mut total_size = 0;
         for t in &data.l0_tbls {
             if truncate_ts < t.max_ts() {
                 overlaps.push((t.id(), 0, -1));
-                overlap_file_metas.push((t.id(), l0_input_file_meta(t)));
                 total_size += t.size();
             }
         }
@@ -1947,7 +1919,6 @@ impl Engine {
             for t in lh.tables.iter() {
                 if truncate_ts < t.max_ts {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
-                    overlap_file_metas.push((t.id(), sst_input_file_meta(t, cf, lh.level)));
                     total_size += t.size();
                 }
             }
@@ -1984,9 +1955,6 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_shard(shard);
-            for (id, file_meta) in overlap_file_metas {
-                req.add_input_file(id, file_meta);
-            }
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
@@ -2032,9 +2000,6 @@ impl Engine {
         // Tables that are partially over bound.
         let mut overlaps = vec![];
         let mut col_overlaps = vec![];
-        // Collected next to `overlaps` because the tables are only in scope here;
-        // drained into the request once it exists below.
-        let mut overlap_file_metas = vec![];
         let mut total_size = 0;
         let mut direct_destroy_stats = CompactionFileStats::default();
         let shard_bound = shard.data_bound();
@@ -2050,7 +2015,6 @@ impl Engine {
                 deletes.push(delete);
             } else if !shard_bound.contains_bound(table_bound) {
                 overlaps.push((t.id(), 0, -1));
-                overlap_file_metas.push((t.id(), l0_input_file_meta(t)));
                 total_size += t.size();
             }
         }
@@ -2067,7 +2031,6 @@ impl Engine {
                     deletes.push(delete);
                 } else if !shard_bound.contains_bound(table_bound) {
                     overlaps.push((t.id(), lh.level as u32, cf as i32));
-                    overlap_file_metas.push((t.id(), sst_input_file_meta(t, cf, lh.level)));
                     total_size += t.size();
                 }
             }
@@ -2118,9 +2081,6 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_shard(shard);
-            for (id, file_meta) in overlap_file_metas {
-                req.add_input_file(id, file_meta);
-            }
             req.file_ids = self
                 .id_allocator
                 .alloc_id_async(overlaps.len() + col_overlaps.len() + fts_pending.tasks.len())
@@ -2165,8 +2125,6 @@ impl Engine {
         // Tables that are partially over bound.
         let mut over_bounds = vec![];
         let mut col_over_bounds = vec![];
-        // Collected next to `over_bounds`; drained into the request once it exists.
-        let mut over_bound_file_metas = vec![];
         let mut total_size = 0;
         for (&id, f) in &meta.files {
             let shard_bound = meta.range.data_bound();
@@ -2189,7 +2147,6 @@ impl Engine {
                     col_over_bounds.push((id, f.level as u32));
                 } else {
                     over_bounds.push((id, f.level as u32, f.cf as i32));
-                    over_bound_file_metas.push((id, f.clone()));
                 }
                 total_size += if f.is_l0_sst_with_size() {
                     f.l0_size
@@ -2221,9 +2178,6 @@ impl Engine {
             cs
         } else {
             let mut req = self.new_compact_request_with_meta(meta);
-            for (id, file_meta) in over_bound_file_metas {
-                req.add_input_file(id, file_meta);
-            }
             req.file_ids = self.id_allocator.alloc_id_async(over_bounds.len()).await?;
             let mut columnar_table_ids = meta.columnar_table_ids.clone();
             columnar_table_ids.sort();
@@ -4972,6 +4926,11 @@ impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
 /// to filter out data matching the operation spec (destroy range, truncate
 /// timestamp, or trim over-bound). Each file is opened, filtered entry by
 /// entry, and written back at the same level — no cross-file merging.
+///
+/// None of the three reads through IA. Only LN files were ever eligible
+/// (`can_use_ia_for_compaction` requires `level > 0`); destroy range and trim
+/// over-bound rewrite only the LN files a bound cuts through, and truncate ts
+/// grows as `truncate_ts` moves back but has not hurt memory.
 async fn inplace_compact(
     ctx: &CompactionCtx,
     inplace: &InPlaceCompactionCtx,
@@ -5395,25 +5354,18 @@ async fn compact_destroy_range(
     assert!(files.len() <= req.file_ids.len());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    // Keep today's up-front parallel load on the non-streaming path: opening one
-    // file at a time would serialize N whole-file downloads that are concurrent
-    // today, and truncate-ts can cover every file in the shard.
-    let mut table_files: HashMap<u64, Arc<dyn File>> = if ctx.segment_source.is_some() {
-        HashMap::new()
-    } else {
-        load_table_files(
-            &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-            dfs.clone(),
-            opts,
-            &ctx.local_dirs,
-            ctx.for_restore,
-            None,
-        )
-        .await?
-        .into_iter()
-        .map(|file| (file.id(), file))
-        .collect()
-    };
+    let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+        &ctx.local_dirs,
+        ctx.for_restore,
+        None,
+    )
+    .await?
+    .into_iter()
+    .map(|file| (file.id(), file))
+    .collect();
 
     let mut destroy = pb::TableChange::new();
     let mut deletes = vec![];
@@ -5428,27 +5380,7 @@ async fn compact_destroy_range(
         delete.set_level(level);
         delete.set_cf(cf);
         deletes.push(delete);
-        // One `Prefetcher` per file, dropped at the end of this iteration, which
-        // aborts anything still in flight. Bind it here, not inside the `match`,
-        // or it drops while the `PrefetchedFile` is still in use.
-        let prefetcher = ctx
-            .segment_source
-            .clone()
-            .map(|source| Arc::new(Prefetcher::new(source, ctx.prefetch_depth)));
-        let file = match &prefetcher {
-            Some(p) => load_table_files(
-                &[id],
-                dfs.clone(),
-                opts,
-                &ctx.local_dirs,
-                ctx.for_restore,
-                Some((p, &ctx.req.input_files)),
-            )
-            .await?
-            .pop()
-            .unwrap(),
-            None => table_files.remove(&id).unwrap(),
-        };
+        let file = table_files.remove(&id).unwrap();
         let (data, smallest, biggest, meta_offset) = if level == 0 {
             let encryption_state = ctx.encryption_key.to_encryption_state();
             let t = sstable::L0Table::new(file, BlockCache::None, false, encryption_state)
@@ -5466,14 +5398,7 @@ async fn compact_destroy_range(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    // Async seek only when an input may be streamed: the async path loads
-                    // blocks through `File::read_async`, which a whole-file `InMemFile`
-                    // input rejects.
-                    if ctx.segment_source.is_some() {
-                        iter.seek_async(req.inner_start()).await;
-                    } else {
-                        iter.seek(req.inner_start());
-                    }
+                    iter.seek(req.inner_start());
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -5483,7 +5408,7 @@ async fn compact_destroy_range(
                             builder.add(cf, key, &iter.value(), None)?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter);
+                        iter.next_all_version();
                     }
                 }
             }
@@ -5506,14 +5431,7 @@ async fn compact_destroy_range(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            // Async seek only when an input may be streamed: the async path loads
-            // blocks through `File::read_async`, which a whole-file `InMemFile`
-            // input rejects.
-            if ctx.segment_source.is_some() {
-                iter.seek_async(req.inner_start()).await;
-            } else {
-                iter.seek(req.inner_start());
-            }
+            iter.seek(req.inner_start());
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -5523,7 +5441,7 @@ async fn compact_destroy_range(
                     builder.add(key, &iter.value(), None)?;
                     output_rows += 1;
                 }
-                next_all_version_async!(iter);
+                iter.next_all_version();
             }
             if builder.is_empty() {
                 continue;
@@ -5735,25 +5653,18 @@ async fn compact_truncate_ts(
     assert!(!files.is_empty());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    // Keep today's up-front parallel load on the non-streaming path: opening one
-    // file at a time would serialize N whole-file downloads that are concurrent
-    // today, and truncate-ts can cover every file in the shard.
-    let mut table_files: HashMap<u64, Arc<dyn File>> = if ctx.segment_source.is_some() {
-        HashMap::new()
-    } else {
-        load_table_files(
-            &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-            dfs.clone(),
-            opts,
-            ctx.local_dirs.as_ref(),
-            ctx.for_restore,
-            None,
-        )
-        .await?
-        .into_iter()
-        .map(|file| (file.id(), file))
-        .collect()
-    };
+    let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        ctx.for_restore,
+        None,
+    )
+    .await?
+    .into_iter()
+    .map(|file| (file.id(), file))
+    .collect();
 
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
@@ -5762,27 +5673,7 @@ async fn compact_truncate_ts(
     for &(id, level, cf) in files.iter() {
         let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
-        // One `Prefetcher` per file, dropped at the end of this iteration, which
-        // aborts anything still in flight. Bind it here, not inside the `match`,
-        // or it drops while the `PrefetchedFile` is still in use.
-        let prefetcher = ctx
-            .segment_source
-            .clone()
-            .map(|source| Arc::new(Prefetcher::new(source, ctx.prefetch_depth)));
-        let file = match &prefetcher {
-            Some(p) => load_table_files(
-                &[id],
-                dfs.clone(),
-                opts,
-                &ctx.local_dirs,
-                ctx.for_restore,
-                Some((p, &ctx.req.input_files)),
-            )
-            .await?
-            .pop()
-            .unwrap(),
-            None => table_files.remove(&id).unwrap(),
-        };
+        let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -5806,14 +5697,7 @@ async fn compact_truncate_ts(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    // Async seek only when an input may be streamed: the async path loads
-                    // blocks through `File::read_async`, which a whole-file `InMemFile`
-                    // input rejects.
-                    if ctx.segment_source.is_some() {
-                        iter.rewind_async().await;
-                    } else {
-                        iter.rewind();
-                    }
+                    iter.rewind();
                     while iter.valid() {
                         let key = iter.key();
                         let value = iter.value();
@@ -5823,7 +5707,7 @@ async fn compact_truncate_ts(
                             builder.add(cf, key, &value, None)?;
                             output_rows += 1;
                         }
-                        next_all_version_async!(iter);
+                        iter.next_all_version();
                     }
                 }
             }
@@ -5846,14 +5730,7 @@ async fn compact_truncate_ts(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            // Async seek only when an input may be streamed: the async path loads
-            // blocks through `File::read_async`, which a whole-file `InMemFile`
-            // input rejects.
-            if ctx.segment_source.is_some() {
-                iter.rewind_async().await;
-            } else {
-                iter.rewind();
-            }
+            iter.rewind();
             while iter.valid() {
                 let key = iter.key();
                 let value = iter.value();
@@ -5863,7 +5740,7 @@ async fn compact_truncate_ts(
                     builder.add(key, &value, None)?;
                     output_rows += 1;
                 }
-                next_all_version_async!(iter);
+                iter.next_all_version();
             }
             if builder.is_empty() {
                 continue;
@@ -6057,25 +5934,18 @@ async fn compact_trim_over_bound(
     assert!(files.len() <= req.file_ids.len());
 
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    // Keep today's up-front parallel load on the non-streaming path: opening one
-    // file at a time would serialize N whole-file downloads that are concurrent
-    // today, and truncate-ts can cover every file in the shard.
-    let mut table_files: HashMap<u64, Arc<dyn File>> = if ctx.segment_source.is_some() {
-        HashMap::new()
-    } else {
-        load_table_files(
-            &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
-            dfs.clone(),
-            opts,
-            ctx.local_dirs.as_ref(),
-            ctx.for_restore,
-            None,
-        )
-        .await?
-        .into_iter()
-        .map(|file| (file.id(), file))
-        .collect()
-    };
+    let mut table_files: HashMap<u64, Arc<dyn File>> = load_table_files(
+        &files.iter().map(|(id, ..)| *id).collect::<Vec<_>>(),
+        dfs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        ctx.for_restore,
+        None,
+    )
+    .await?
+    .into_iter()
+    .map(|file| (file.id(), file))
+    .collect();
 
     let mut table_change = pb::TableChange::new();
     let mut deletes = vec![];
@@ -6084,27 +5954,7 @@ async fn compact_trim_over_bound(
     for &(id, level, cf) in files.iter() {
         let mut output_rows: u64 = 0;
         let new_id = id_allocator.alloc_id().await?;
-        // One `Prefetcher` per file, dropped at the end of this iteration, which
-        // aborts anything still in flight. Bind it here, not inside the `match`,
-        // or it drops while the `PrefetchedFile` is still in use.
-        let prefetcher = ctx
-            .segment_source
-            .clone()
-            .map(|source| Arc::new(Prefetcher::new(source, ctx.prefetch_depth)));
-        let file = match &prefetcher {
-            Some(p) => load_table_files(
-                &[id],
-                dfs.clone(),
-                opts,
-                &ctx.local_dirs,
-                ctx.for_restore,
-                Some((p, &ctx.req.input_files)),
-            )
-            .await?
-            .pop()
-            .unwrap(),
-            None => table_files.remove(&id).unwrap(),
-        };
+        let file = table_files.remove(&id).unwrap();
 
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -6129,14 +5979,7 @@ async fn compact_trim_over_bound(
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
-                    // Async seek only when an input may be streamed: the async path loads
-                    // blocks through `File::read_async`, which a whole-file `InMemFile`
-                    // input rejects.
-                    if ctx.segment_source.is_some() {
-                        iter.seek_async(req.inner_start()).await;
-                    } else {
-                        iter.seek(req.inner_start());
-                    }
+                    iter.seek(req.inner_start());
                     while iter.valid() {
                         let key = iter.key();
                         if key >= req.inner_end() {
@@ -6144,7 +5987,7 @@ async fn compact_trim_over_bound(
                         }
                         builder.add(cf, key, &iter.value(), None)?;
                         output_rows += 1;
-                        next_all_version_async!(iter);
+                        iter.next_all_version();
                     }
                 }
             }
@@ -6167,14 +6010,7 @@ async fn compact_trim_over_bound(
                 ctx.encryption_key.clone(),
             );
             let mut iter = t.new_iterator(false, false);
-            // Async seek only when an input may be streamed: the async path loads
-            // blocks through `File::read_async`, which a whole-file `InMemFile`
-            // input rejects.
-            if ctx.segment_source.is_some() {
-                iter.seek_async(req.inner_start()).await;
-            } else {
-                iter.seek(req.inner_start());
-            }
+            iter.seek(req.inner_start());
             while iter.valid() {
                 let key = iter.key();
                 if key >= req.inner_end() {
@@ -6182,7 +6018,7 @@ async fn compact_trim_over_bound(
                 }
                 builder.add(key, &iter.value(), None)?;
                 output_rows += 1;
-                next_all_version_async!(iter);
+                iter.next_all_version();
             }
             if builder.is_empty() {
                 continue;
