@@ -491,13 +491,15 @@ Why persistence is split.
 Per-Region committed-log export.
 - One store-level worker serves Regions enabled through Raft. Control lives in
   the `raft-log-export-control` shard property; missing control means Stopped.
-  Control requests capture Raft log `last_index` under the Peer lock before
-  proposal. Apply decides repeated-mode Nops and otherwise uses the requested
-  `modified_index`, clearing opaque progress in the same persisted batch.
-  Metadata preprocessing, KV apply, and recovery share this transition rule.
-  Progress captures this index at creation; join, backup, and GC require a
-  matching Running lifecycle. Split preserves mode and initializes new IDs at
-  index zero; a mixed-mode merge stops with context from both Raft inputs.
+  The TiKV worker allocates one PD TSO as an opaque generation for a complete
+  keyspace control operation and reuses it across Store batches and retries.
+  Apply decides repeated-mode Nops and otherwise uses the requested generation,
+  clearing opaque progress in the same persisted batch. Metadata and KV replay
+  use change-set sequence, not generation ordering, to preserve recovered state.
+  Progress captures the generation at creation; join, backup, and GC require a
+  matching Running lifecycle. Split preserves mode and generation but gives new
+  Region IDs empty progress; a mixed-mode merge stops with context from both
+  Raft inputs and retains the target generation.
 - Only commit indexes confirmed by `Persisted` are exported; leader activation
   resends the last durable boundary so restart and leadership changes resume.
 - The worker-owned Region progress keeps the current baseline directly in

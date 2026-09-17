@@ -3858,7 +3858,7 @@ pub struct RegionExportState {
     pub exported_index: u64,
     pub dependency_objects: ::protobuf::RepeatedField<FileDependency>,
     pub end_segment_id: u64,
-    pub modified_index: u64,
+    pub generation: u64,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -3978,19 +3978,19 @@ impl RegionExportState {
         self.end_segment_id = v;
     }
 
-    // uint64 modified_index = 7;
+    // uint64 generation = 7;
 
 
-    pub fn get_modified_index(&self) -> u64 {
-        self.modified_index
+    pub fn get_generation(&self) -> u64 {
+        self.generation
     }
-    pub fn clear_modified_index(&mut self) {
-        self.modified_index = 0;
+    pub fn clear_generation(&mut self) {
+        self.generation = 0;
     }
 
     // Param is passed by value, moved
-    pub fn set_modified_index(&mut self, v: u64) {
-        self.modified_index = v;
+    pub fn set_generation(&mut self, v: u64) {
+        self.generation = v;
     }
 }
 
@@ -4045,7 +4045,7 @@ impl ::protobuf::Message for RegionExportState {
                         return ::std::result::Result::Err(::protobuf::rt::unexpected_wire_type(wire_type));
                     }
                     let tmp = is.read_uint64()?;
-                    self.modified_index = tmp;
+                    self.generation = tmp;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -4076,8 +4076,8 @@ impl ::protobuf::Message for RegionExportState {
         if self.end_segment_id != 0 {
             my_size += ::protobuf::rt::value_size(5, self.end_segment_id, ::protobuf::wire_format::WireTypeVarint);
         }
-        if self.modified_index != 0 {
-            my_size += ::protobuf::rt::value_size(7, self.modified_index, ::protobuf::wire_format::WireTypeVarint);
+        if self.generation != 0 {
+            my_size += ::protobuf::rt::value_size(7, self.generation, ::protobuf::wire_format::WireTypeVarint);
         }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
@@ -4104,8 +4104,8 @@ impl ::protobuf::Message for RegionExportState {
         if self.end_segment_id != 0 {
             os.write_uint64(5, self.end_segment_id)?;
         }
-        if self.modified_index != 0 {
-            os.write_uint64(7, self.modified_index)?;
+        if self.generation != 0 {
+            os.write_uint64(7, self.generation)?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -4175,9 +4175,9 @@ impl ::protobuf::Message for RegionExportState {
                     |m: &mut RegionExportState| { &mut m.end_segment_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
-                    "modified_index",
-                    |m: &RegionExportState| { &m.modified_index },
-                    |m: &mut RegionExportState| { &mut m.modified_index },
+                    "generation",
+                    |m: &RegionExportState| { &m.generation },
+                    |m: &mut RegionExportState| { &mut m.generation },
                 ));
                 ::protobuf::reflect::MessageDescriptor::new::<RegionExportState>(
                     "RegionExportState",
@@ -4206,7 +4206,7 @@ impl ::protobuf::Clear for RegionExportState {
         self.exported_index = 0;
         self.dependency_objects.clear();
         self.end_segment_id = 0;
-        self.modified_index = 0;
+        self.generation = 0;
         self.unknown_fields.clear();
     }
 }
@@ -4221,7 +4221,7 @@ impl ::protobuf::PbPrint for RegionExportState {
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", buf);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", buf);
         ::protobuf::PbPrint::fmt(&self.end_segment_id, "end_segment_id", buf);
-        ::protobuf::PbPrint::fmt(&self.modified_index, "modified_index", buf);
+        ::protobuf::PbPrint::fmt(&self.generation, "generation", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -4237,7 +4237,7 @@ impl ::std::fmt::Debug for RegionExportState {
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_segment_id, "end_segment_id", &mut s);
-        ::protobuf::PbPrint::fmt(&self.modified_index, "modified_index", &mut s);
+        ::protobuf::PbPrint::fmt(&self.generation, "generation", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -6881,26 +6881,26 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     y\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySp\
     aceBackupMeta:\x028\x01:\0\":\n\x0eFileDependency\x12\x13\n\tfile_type\
     \x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0:\0\"\
-    \xdd\x01\n\x11RegionExportState\x12)\n\x08baseline\x18\x01\x20\x01(\x0b2\
+    \xd9\x01\n\x11RegionExportState\x12)\n\x08baseline\x18\x01\x20\x01(\x0b2\
     \x15.rfpb.RaftLogBaselineB\0\x12\x19\n\x0fbase_segment_id\x18\x02\x20\
     \x01(\x04B\0\x12\x18\n\x0eexported_index\x18\x03\x20\x01(\x04B\0\x122\n\
     \x12dependency_objects\x18\x04\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\
-    \x12\x18\n\x0eend_segment_id\x18\x05\x20\x01(\x04B\0\x12\x18\n\x0emodifi\
-    ed_index\x18\x07\x20\x01(\x04B\0:\0\"=\n\x0fRaftLogBaseline\x12\x0f\n\
-    \x05index\x18\x01\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x02\x20\
-    \x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\
-    \x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\
-    \n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01\
-    (\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04\
-    data\x18\x06\x20\x01(\x0cB\0:\0\"F\n\x18RaftEntrySegmentDataFile\x12\x0c\
-    \n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\
-    \x20\x01(\rB\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeyspace_id\
-    \x18\x01\x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\x1e.rfpb\
-    .RaftEntrySegmentDataFileB\0:\0\"\xc5\x01\n\x10RaftEntrySegment\x12\x11\
-    \n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
-    \x01(\x04B\0\x12(\n\x07entries\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftEntryR\
-    ecordB\0\x12\x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_\
-    id\x18\x05\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x06\x20\x03(\x0b2\
+    \x12\x18\n\x0eend_segment_id\x18\x05\x20\x01(\x04B\0\x12\x14\n\ngenerati\
+    on\x18\x07\x20\x01(\x04B\0:\0\"=\n\x0fRaftLogBaseline\x12\x0f\n\x05index\
+    \x18\x01\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x02\x20\x01(\x0cB\
+    \0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\x20\
+    \x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\n\x04ter\
+    m\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01(\rB\0\
+    \x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04data\
+    \x18\x06\x20\x01(\x0cB\0:\0\"F\n\x18RaftEntrySegmentDataFile\x12\x0c\n\
+    \x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\x02\x20\
+    \x01(\rB\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeyspace_id\x18\
+    \x01\x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\x1e.rfpb.Raf\
+    tEntrySegmentDataFileB\0:\0\"\xc5\x01\n\x10RaftEntrySegment\x12\x11\n\
+    \x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\x01(\
+    \x04B\0\x12(\n\x07entries\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftEntryRecord\
+    B\0\x12\x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_id\
+    \x18\x05\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x06\x20\x03(\x0b2\
     \x1a.rfpb.RaftEntrySegmentDataB\0:\0\"l\n\x16CommittedLogBackupMeta\x12\
     \x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\
     \x20\x01(\x04B\0\x12%\n\x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.Region\

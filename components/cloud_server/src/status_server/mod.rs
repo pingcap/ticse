@@ -70,8 +70,8 @@ use rfenginepb::{
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, CommittedLogBackupRequest, RAFT_INIT_LOG_INDEX,
-        RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg, TERM_KEY,
+        Callback, CasualMessage, CommittedLogBackupRequest, CommittedLogControlRequest,
+        RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg, TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
@@ -3414,10 +3414,16 @@ impl StatusServer {
         enabled: bool,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let request: CommittedLogBackupRequest = match serde_json::from_slice(&body) {
+        let request: CommittedLogControlRequest = match serde_json::from_slice(&body) {
             Ok(request) => request,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };
+        if request.generation == 0 {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "Control generation must be non-zero",
+            ));
+        }
         if let Err(response) = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id) {
             return Ok(response);
         }
@@ -3426,6 +3432,7 @@ impl StatusServer {
             ctx.router.clone(),
             &request.regions,
             enabled,
+            request.generation,
         )
         .await;
         let results: Vec<_> = results

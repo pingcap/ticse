@@ -230,7 +230,7 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
         !fsm.peer
             .broadcast_raft_log_export_state(&mut raft_ctx, late.clone())
     );
-    late.modified_index = control.modified_index;
+    late.generation = control.generation;
     assert!(
         fsm.peer
             .broadcast_raft_log_export_state(&mut raft_ctx, late)
@@ -3410,14 +3410,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
                         .as_deref(),
                     );
                     assert!(inherited.is_running());
-                    assert_eq!(
-                        inherited.modified_index,
-                        if properties.shard_id == region.id {
-                            4
-                        } else {
-                            0
-                        }
-                    );
+                    assert_eq!(inherited.generation, 4);
                 }
                 assert_eq!(pending_split.cs.get_sequence(), entry_index, "{case_name}");
                 assert_eq!(

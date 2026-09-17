@@ -120,8 +120,8 @@ message RegionExportState {
     repeated FileDependency dependency_objects = 4;
     uint64 end_segment_id = 5;
     reserved 6;
-    // Raft control lifecycle captured when this export state was created.
-    uint64 modified_index = 7;
+    // Opaque Raft control generation captured when this export state was created.
+    uint64 generation = 7;
 }
 
 // Opaque snapshot selected by its Raft log index.

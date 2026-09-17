@@ -24,7 +24,9 @@ use rfenginepb::{
     CommittedLogBackupMeta, CommittedLogBackupResponse, RegionExport,
     RegionExportResult_oneof_result as ExportResult,
 };
-use rfstore::store::{CommittedLogBackupRegion, CommittedLogBackupRequest};
+use rfstore::store::{
+    CommittedLogBackupRegion, CommittedLogBackupRequest, CommittedLogControlRequest,
+};
 use slog_global::{info, warn};
 use tempfile::Builder as TempDirBuilder;
 use tikv_util::{http::HeaderExt, time::Instant};
@@ -167,6 +169,7 @@ impl RangeOperation for BackupOperation {
 
 struct ControlOperation {
     enabled: bool,
+    generation: u64,
 }
 
 #[async_trait]
@@ -185,8 +188,13 @@ impl RangeOperation for ControlOperation {
             "/committed-log/disable"
         };
         let response = async {
-            let body =
-                request_store(context, store, path, &backup_request(context, regions)).await?;
+            let body = request_store(
+                context,
+                store,
+                path,
+                &control_request(context, self.generation, regions),
+            )
+            .await?;
             let results =
                 serde_json::from_slice::<Vec<(u64, std::result::Result<(), Vec<u8>>)>>(&body)
                     .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
@@ -252,12 +260,31 @@ pub async fn set_export_enabled(
     enabled: bool,
     timeout: Duration,
 ) -> Result<Vec<u64>> {
-    let operation = ControlOperation { enabled };
+    let generation = pd.get_tso().await?.into_inner();
+    let operation = ControlOperation {
+        enabled,
+        generation,
+    };
     Ok(request_keyspace(pd, keyspace_id, timeout, &operation)
         .await?
         .into_iter()
         .map(|(region, ())| region.id)
         .collect())
+}
+
+fn control_request(
+    context: &RequestContext,
+    generation: u64,
+    regions: &[metapb::Region],
+) -> CommittedLogControlRequest {
+    CommittedLogControlRequest {
+        cluster_id: context.cluster_id,
+        generation,
+        regions: regions
+            .iter()
+            .map(CommittedLogBackupRegion::from_region)
+            .collect(),
+    }
 }
 
 fn backup_request(
@@ -278,7 +305,7 @@ async fn request_store(
     context: &RequestContext,
     store: &Store,
     path: &str,
-    request: &CommittedLogBackupRequest,
+    request: &impl serde::Serialize,
 ) -> Result<Bytes> {
     let start = Instant::now();
     let retry_delay = Duration::from_millis(200);

@@ -1245,8 +1245,12 @@ impl Applier {
                                 let requested = super::export_control::ExportControl::decode(Some(
                                     &cs.property_value,
                                 ));
-                                cs.property_value =
-                                    current.apply_request(&requested, log_index).encode();
+                                let updated = if shard.get_meta_sequence() >= log_index {
+                                    current
+                                } else {
+                                    current.apply_request(&requested)
+                                };
+                                cs.property_value = updated.encode();
                             }
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
                             if cs.get_property_key() == ENCRYPTION_META_KEY {
@@ -4157,13 +4161,14 @@ mod tests {
         ctx.exec_log_term = 1;
 
         // Prepare every request before any apply, including Stop followed by Start.
+        let first_generation = 1_000_000_000_009;
         let requests = [true, true, false, false, true]
             .iter()
             .copied()
             .enumerate()
             .map(|(i, enabled)| {
                 let requested = ExportControl {
-                    modified_index: 9 + i as u64,
+                    generation: first_generation + i as u64,
                     current: if enabled {
                         ExportMode::Running
                     } else {
@@ -4173,13 +4178,19 @@ mod tests {
                 let mut cs = kvengine::new_change_set(meta.id, meta.ver);
                 cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
                 cs.set_property_value(requested.encode());
-                cs
+                (cs, 10 + i as u64)
             })
             .collect::<Vec<_>>();
 
-        for (cs, expected_index) in requests.iter().zip([9, 9, 11, 11, 13]) {
+        for ((cs, log_index), expected_generation) in requests.iter().zip([
+            first_generation,
+            first_generation,
+            first_generation + 2,
+            first_generation + 2,
+            first_generation + 4,
+        ]) {
             let requested = ExportControl::decode(Some(&cs.property_value));
-            ctx.exec_log_index = requested.modified_index + 1;
+            ctx.exec_log_index = *log_index;
             let mut applied = cs.clone();
             prepare_export_control(&mut applied, &meta, ctx.exec_log_index);
             applied.sequence = ctx.exec_log_index;
@@ -4201,14 +4212,13 @@ mod tests {
                 ExportControl::decode(shard.get_property(EXPORT_CONTROL_KEY).as_deref());
             assert_eq!(kv_control, ExportControl::load(&engines.raft, 1));
             assert_eq!(kv_control.is_running(), requested.is_running());
-            assert_eq!(kv_control.modified_index, expected_index);
+            assert_eq!(kv_control.generation, expected_generation);
         }
 
         // Recovery starts with metadata already preprocessed through the final Start.
-        for cs in requests {
-            let requested = ExportControl::decode(Some(&cs.property_value));
+        for (cs, log_index) in requests {
             let mut entry = Entry::default();
-            entry.index = requested.modified_index + 1;
+            entry.index = log_index;
             let mut builder = rlog::CustomBuilder::new();
             builder.set_change_set(&cs);
             let req = builder.build();

@@ -868,7 +868,7 @@ impl PeerStorage {
                 self.peer_id,
                 &region,
                 last_index,
-                control.modified_index,
+                control.generation,
                 previous_export_state.as_ref(),
             )?;
         } else {
@@ -990,15 +990,15 @@ fn join_snapshot_raft_log_export_state(
     peer_id: u64,
     region: &metapb::Region,
     snapshot_index: u64,
-    modified_index: u64,
+    generation: u64,
     previous: Option<&RegionExportState>,
 ) -> Result<()> {
     let mut candidate = RegionExportState::new();
     candidate.exported_index = snapshot_index;
-    candidate.modified_index = modified_index;
+    candidate.generation = generation;
 
     let joined = match previous {
-        Some(previous) if previous.modified_index == modified_index => {
+        Some(previous) if previous.generation == generation => {
             join_export_states(previous, &candidate)?
         }
         _ => candidate,
@@ -1599,7 +1599,7 @@ mod committed_log_tests {
             .unwrap();
         engine.write(wb).unwrap();
         let joined = load_export_state(&engine, peer_id).unwrap().unwrap();
-        assert_eq!(joined.modified_index, 42);
+        assert_eq!(joined.generation, 42);
         assert_eq!(joined.exported_index, 110);
         assert!(!joined.has_baseline());
         assert_eq!(joined.end_segment_id, 0);

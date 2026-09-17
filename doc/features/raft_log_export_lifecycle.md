@@ -32,40 +32,42 @@ Running 表示 export log 已启用, baseline 却可能尚未满足 backup 条�
 控制状态与 `export_state` 分开管理:
 
 ```text
-state = { modified_index, current: Running | Stopped { error? } }
+state = { generation, current: Running | Stopped { error? } }
 export_state
 ```
 
-`state` 随 Raft 持久化, 并沿用重启 replay, Raft snapshot 安装和 split/merge 初始化的保障. `modified_index` 标识所属的控制状态变更, 也用于区分变更前后的 export 进度.
+`state` 随 Raft 持久化, 并沿用重启 replay, Raft snapshot 安装和 split/merge 初始化的保障. `generation` 是当前 export lifecycle 的 opaque identity, 只用于相等性判断, 不具有时间或 Raft index 语义.
 
-Start/Stop 在 propose 时取 Raft log 的 `last_index` 作为 `modified_index`, 随请求复制. 这里需要的是有序标识, 而非该 command 的精确 committed index. 请求是否为 Nop, 由 apply 时的控制状态决定:
+TiKV worker 在一次 keyspace Start/Stop 操作开始时从 PD 获取一个 TSO 作为 `generation`. 同一次操作的所有 Store batch, region 请求和内部重试共用该值. 请求是否为 Nop, 由 apply 时的控制状态决定:
 
-- 请求与当前 Running/Stopped 相同: 保留原有 `modified_index` 和 `export_state`.
-- 切换到 Running: 采用请求中的 `modified_index`, 使用空 `export_state`.
-- 切换到 Stopped: 采用请求中的 `modified_index`, 移除 `export_state`, 并可携带说明原因的 `error`.
+- 请求与当前 Running/Stopped 相同: 保留原有 `generation` 和 `export_state`.
+- 切换到 Running: 采用请求中的 `generation`, 使用空 `export_state`.
+- 切换到 Stopped: 采用请求中的 `generation`, 移除 `export_state`, 并可携带说明原因的 `error`.
+
+Metadata 预处理和 KV apply 使用 change set sequence 识别 recovery 中已经反映在 metadata 里的旧 entry, 不使用 `generation` 比较顺序.
 
 启停以控制状态切换为边界, 不做 drain; 缺少 baseline 时沿用现有 exporter 行为.
 
 ### 隔离旧的异步结果
 
-状态切换后, 旧的异步工作仍可能返回结果. 为保留其原有归属, `export_state` 在创建时就绑定 `modified_index`, 后续异步结果和 gossip 始终沿用该值.
+状态切换后, 旧的异步工作仍可能返回结果. 为保留其原有归属, `export_state` 在创建时就绑定 `generation`, 后续异步结果和 gossip 始终沿用该值.
 
-Join 的前置条件是本地仍为 Running, 且消息与本地的 `modified_index` 相等. 满足条件时合并进度, 否则丢弃收到的结果. `export_state` 由此仅在所属的 Running 状态下有效.
+Join 的前置条件是本地仍为 Running, 且消息与本地的 `generation` 相等. 满足条件时合并进度, 否则丢弃收到的结果. `export_state` 由此仅在所属的 Running 状态下有效.
 
 ## Split/merge 如何继承
 
 ### Split
 
-Split 继承 parent region 的 Running/Stopped, 进度则按 region 身份分别处理:
+Split 继承 parent region 的 Running/Stopped 和 `generation`, 进度则按 region 身份分别处理:
 
-- 新 region 的 `modified_index` 为 `0`. Region ID 变化后, Running 使用空 `export_state`, Stopped 没有有效进度.
-- 保留原 region ID 且继续 Running 时, `modified_index` 不变, `export_state` 沿用现有 exporter 的处理.
+- 新 region 的 Region ID 变化后, Running 使用空 `export_state`, Stopped 没有有效进度.
+- 保留原 region ID 且继续 Running 时, `export_state` 沿用现有 exporter 的处理.
 
 Baseline placeholder 属于未来 split/merge 依赖扩展, 用于描述新 epoch 起始 baseline 的创建依赖, 仍归 exporter 管理.
 
 ### Merge
 
-Merge 以 apply Commit Merge 时 source 与 target 的 Running/Stopped 为准, 沿用其他 Raft state machine 数据的 merge 保障. 两端的 `modified_index` 属于各自的 Raft log 空间, `export_state` 也各自独立.
+Merge 以 apply Commit Merge 时 source 与 target 的 Running/Stopped 为准, 沿用其他 Raft state machine 数据的 merge 保障. 两端的 `generation` 和 `export_state` 各自独立. Merge 结果保留 target `generation`; mode 不一致时结果为 Stopped, 不接受任何旧进度, 后续显式 Start 会分配新 `generation`.
 
 | Source | Target | Result |
 | --- | --- | --- |
@@ -76,7 +78,7 @@ Merge 以 apply Commit Merge 时 source 与 target 的 Running/Stopped 为准, �
 
 Source 与 target 的 Running/Stopped 理论上应当一致. 若出现差异, merge 后停止 export, 并在 error 中保留说明原因所需的 context:
 
-- Source 与 target 的 region ID, epoch, `modified_index`, Running/Stopped 和已有停止原因.
+- Source 与 target 的 region ID, epoch, `generation`, Running/Stopped 和已有停止原因.
 - 本次 merge 的 index 及 result region 身份.
 
 外层 TiKV worker 将这些信息反馈给用户.
@@ -92,7 +94,7 @@ Backup 与管控分开处理. Backup 遇到 `Stopped { error }` 等业务失败�
 设计中的查询接口支持 server 在一轮请求中处理多个 region. 请求携带 region ID 和 epoch 供校验, 响应返回:
 
 ```text
-region_id -> { modified_index, current: Running | Stopped { error? } }
+region_id -> { generation, current: Running | Stopped { error? } }
 ```
 
 TiKV worker 在请求 context 中保留 PD 提供的 epoch 和 range, 将响应中的控制状态与这份信息关联.
@@ -142,7 +144,7 @@ RangeRequest 在统一 deadline 内维护 region tree, 保存已成功取得的 
 
 ## 当前实现与设计余项
 
-Enable/Disable PoC 已接入 per-region Raft 控制和 `modified_index` 校验. Backup 与管控共用 [`range_request.rs`](../../components/native_br/src/range_request.rs), 实现取舍见 [Export control PoC](raft_log_export_poc.md).
+Enable/Disable PoC 已接入 per-region Raft 控制和 `generation` 校验. Backup 与管控共用 [`range_request.rs`](../../components/native_br/src/range_request.rs), 实现取舍见 [Export control PoC](raft_log_export_poc.md).
 
 当前的 baseline 行为与职责分布如下:
 

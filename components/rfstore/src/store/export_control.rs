@@ -16,6 +16,7 @@ pub async fn set_export_enabled(
     router: RaftRouter,
     regions: &[CommittedLogBackupRegion],
     enabled: bool,
+    generation: u64,
 ) -> Vec<(u64, Result<(), errorpb::Error>)> {
     let region_peers = raft.get_region_peer_map();
     futures::future::join_all(regions.iter().map(|requested| {
@@ -23,20 +24,12 @@ pub async fn set_export_enabled(
         let router = router.clone();
         async move {
             let result = async move {
-                let (peer_id, state) = matching_peer(raft, region_peers, requested)?;
-                let raft_state = super::peer_storage::load_peer_raft_state(
-                    raft,
-                    peer_id,
-                    requested.epoch_version,
-                )
-                .ok_or_else(|| {
-                    errorpb::Error::from(crate::Error::RegionNotInitialized(requested.region_id))
-                })?;
+                let (_, state) = matching_peer(raft, region_peers, requested)?;
                 let mut cs = kvengine::new_change_set(requested.region_id, requested.epoch_version);
                 cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
                 cs.set_property_value(
                     ExportControl {
-                        modified_index: raft_state.last_index,
+                        generation,
                         current: if enabled {
                             ExportMode::Running
                         } else {
@@ -75,9 +68,8 @@ pub const EXPORT_CONTROL_KEY: &str = "raft-log-export-control";
 /// Identity and mode of one Region's export lifecycle.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ExportControl {
-    /// Lifecycle identity captured from Raft last_index before sending the
-    /// proposal.
-    pub modified_index: u64,
+    /// Opaque identity shared by control and progress in one lifecycle.
+    pub generation: u64,
     pub current: ExportMode,
 }
 
@@ -128,16 +120,16 @@ impl ExportControl {
 
     /// Progress is meaningful only within its original Running lifecycle.
     pub fn accepts(&self, state: &rfenginepb::RegionExportState) -> bool {
-        self.is_running() && self.modified_index == state.modified_index
+        self.is_running() && self.generation == state.generation
     }
 
     /// Repeated control requests preserve the lifecycle identity.
-    pub fn transition(&self, enabled: bool, index: u64) -> Self {
+    pub fn transition(&self, enabled: bool, generation: u64) -> Self {
         if self.is_running() == enabled {
             return self.clone();
         }
         Self {
-            modified_index: index,
+            generation,
             current: if enabled {
                 ExportMode::Running
             } else {
@@ -147,12 +139,8 @@ impl ExportControl {
     }
 
     /// Resolves a committed request against state at apply, preserving Nops.
-    /// Recovery may start from metadata already ahead of the replayed entry.
-    pub fn apply_request(&self, requested: &Self, log_index: u64) -> Self {
-        if self.modified_index >= log_index {
-            return self.clone();
-        }
-        self.transition(requested.is_running(), requested.modified_index)
+    pub fn apply_request(&self, requested: &Self) -> Self {
+        self.transition(requested.is_running(), requested.generation)
     }
 
     /// Computes a replica-independent merge result from the two Raft inputs.
@@ -167,7 +155,7 @@ impl ExportControl {
             return self.clone();
         }
         Self {
-            modified_index: index,
+            generation: self.generation,
             current: ExportMode::Stopped {
                 error: Some(format!(
                     "export mode mismatch at merge index {index}: target {target:?} {self:?}, source {source_region:?} {source:?}, result ({}, {}) stopped",
@@ -179,9 +167,10 @@ impl ExportControl {
     }
 }
 
-/// Resolves a committed property request without changing its lifecycle index.
-/// Both online preprocessing and recovery use the same transition rule.
-/// Returns whether the control changed and old progress must be discarded.
+/// Resolves a committed property request without changing its lifecycle
+/// generation. Metadata sequence detects entries already reflected in recovered
+/// state. Returns whether the control changed and old progress must be
+/// discarded.
 pub fn prepare_export_control(
     cs: &mut kvenginepb::ChangeSet,
     meta: &ShardMeta,
@@ -192,7 +181,11 @@ pub fn prepare_export_control(
     }
     let requested = ExportControl::decode(Some(cs.get_property_value()));
     let current = ExportControl::from_meta(meta);
-    let updated = current.apply_request(&requested, index);
+    let updated = if meta.seq >= index {
+        current.clone()
+    } else {
+        current.apply_request(&requested)
+    };
     cs.property_value = updated.encode();
     updated != current
 }
@@ -202,7 +195,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_export_control_preserves_request_index_and_preprocessed_recovery() {
+    fn test_export_control_uses_opaque_generation_and_metadata_sequence() {
         // Delayed flushes must not overwrite a more recent Raft control property.
         assert!(!kvengine::is_property_need_flush(EXPORT_CONTROL_KEY));
         assert!(!kvengine::is_property_need_initial_flush(
@@ -213,25 +206,41 @@ mod tests {
         meta.ver = 2;
         let mut cs = kvengine::new_change_set(meta.id, meta.ver);
         cs.property_key = EXPORT_CONTROL_KEY.to_owned();
-        cs.property_value = ExportControl::default().transition(true, 9).encode();
+        cs.property_value = ExportControl::default()
+            .transition(true, 1_000_000_000_009)
+            .encode();
         assert!(prepare_export_control(&mut cs, &meta, 10));
-        meta.set_property(EXPORT_CONTROL_KEY, &cs.property_value);
-        assert_eq!(ExportControl::from_meta(&meta).modified_index, 9);
-        cs.property_value = ExportControl::default().transition(true, 10).encode();
+        cs.sequence = 10;
+        meta.apply_change_set(&cs);
+        assert_eq!(
+            ExportControl::from_meta(&meta).generation,
+            1_000_000_000_009
+        );
+        cs.property_value = ExportControl::default()
+            .transition(true, 1_000_000_000_010)
+            .encode();
         assert!(!prepare_export_control(&mut cs, &meta, 11));
         assert_eq!(
-            ExportControl::decode(Some(&cs.property_value)).modified_index,
-            9
+            ExportControl::decode(Some(&cs.property_value)).generation,
+            1_000_000_000_009
         );
+        cs.sequence = 11;
+        meta.apply_change_set(&cs);
         cs.property_value = ExportControl {
-            modified_index: 11,
+            generation: 1_000_000_000_011,
             current: ExportMode::default(),
         }
         .encode();
         assert!(prepare_export_control(&mut cs, &meta, 12));
-        meta.set_property(EXPORT_CONTROL_KEY, &cs.property_value);
-        assert_eq!(ExportControl::from_meta(&meta).modified_index, 11);
-        cs.property_value = ExportControl::default().transition(true, 9).encode();
+        cs.sequence = 12;
+        meta.apply_change_set(&cs);
+        assert_eq!(
+            ExportControl::from_meta(&meta).generation,
+            1_000_000_000_011
+        );
+        cs.property_value = ExportControl::default()
+            .transition(true, 1_000_000_000_009)
+            .encode();
         assert!(!prepare_export_control(&mut cs, &meta, 10));
         assert_eq!(
             ExportControl::decode(Some(&cs.property_value)),
@@ -245,13 +254,13 @@ mod tests {
         assert_eq!(stopped.transition(false, 9), stopped);
         let running = stopped.transition(true, 10);
         assert!(running.is_running());
-        assert_eq!(running.modified_index, 10);
+        assert_eq!(running.generation, 10);
         assert_eq!(running.transition(true, 11), running);
         let stopped = running.transition(false, 12);
-        assert_eq!(stopped.modified_index, 12);
+        assert_eq!(stopped.generation, 12);
         assert!(!stopped.is_running());
         assert_eq!(ExportControl::decode(Some(&stopped.encode())), stopped);
-        assert_eq!(stopped.transition(true, 13).modified_index, 13);
+        assert_eq!(stopped.transition(true, 13).generation, 13);
     }
 
     #[test]
@@ -262,7 +271,7 @@ mod tests {
         assert_eq!(stopped.merge((1, 2), &stopped, (3, 4), 20), stopped);
         for (target, source) in [(&running, &stopped), (&stopped, &running)] {
             let merged = target.merge((1, 2), source, (3, 4), 20);
-            assert_eq!(merged.modified_index, 20);
+            assert_eq!(merged.generation, target.generation);
             let ExportMode::Stopped { error: Some(error) } = merged.current else {
                 panic!("missing merge error")
             };

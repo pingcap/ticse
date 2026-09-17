@@ -367,10 +367,10 @@ impl RegionExportProgress {
         peer_id: u64,
         region: &kvproto::metapb::Region,
         truncated_index: u64,
-        modified_index: u64,
+        generation: u64,
     ) -> Result<Self> {
-        let loaded = load_export_state(raft, peer_id)?
-            .filter(|state| state.modified_index == modified_index);
+        let loaded =
+            load_export_state(raft, peer_id)?.filter(|state| state.generation == generation);
         let mut state = match loaded {
             Some(state)
                 if export_state_is_valid(&state)
@@ -380,7 +380,7 @@ impl RegionExportProgress {
             }
             _ => invalid_state(truncated_index),
         };
-        state.modified_index = modified_index;
+        state.generation = generation;
         let exported_index = state.exported_index;
         Ok(Self {
             region: ExportRegion::new(region),
@@ -408,9 +408,9 @@ impl RegionExportProgress {
     }
 
     fn stage_baseline(&mut self, baseline: RaftLogBaseline) {
-        let modified_index = self.base_state.modified_index;
+        let generation = self.base_state.generation;
         self.base_state = invalid_state(baseline.index);
-        self.base_state.modified_index = modified_index;
+        self.base_state.generation = generation;
         self.base_state.set_baseline(baseline);
         self.exported_index = self.base_state.exported_index;
         self.dependencies.clear();
@@ -505,11 +505,11 @@ impl ProgressBuffer {
         region: &kvproto::metapb::Region,
         keyspace_id: u32,
         truncated_index: u64,
-        modified_index: u64,
+        generation: u64,
     ) -> Result<()> {
         if let Some(buffered) = self.regions.get(&advance.region_id) {
             if buffered.keyspace_id == keyspace_id
-                && buffered.progress.base_state.modified_index == modified_index
+                && buffered.progress.base_state.generation == generation
                 && buffered
                     .progress
                     .matches(advance.peer_id, region, truncated_index)
@@ -529,13 +529,8 @@ impl ProgressBuffer {
                 self.remove_region(advance.region_id);
             }
         }
-        let progress = RegionExportProgress::load(
-            raft,
-            advance.peer_id,
-            region,
-            truncated_index,
-            modified_index,
-        )?;
+        let progress =
+            RegionExportProgress::load(raft, advance.peer_id, region, truncated_index, generation)?;
         self.regions.insert(
             advance.region_id,
             BufferedRegion::new(progress, keyspace_id),
@@ -731,7 +726,7 @@ pub(crate) fn join_export_states(
     left: &RegionExportState,
     right: &RegionExportState,
 ) -> Result<RegionExportState> {
-    if left.modified_index != right.modified_index {
+    if left.generation != right.generation {
         return Err(box_err!(
             "cannot join export progress from different lifecycles"
         ));
@@ -1039,14 +1034,12 @@ impl RaftLogExportRunner {
             let shard_meta = load_export_shard_meta(&self.resources.raft, advance)?;
             let region = region_from_shard_meta(&shard_meta);
             let control = ExportControl::from_meta(&shard_meta);
-            if !control.is_running() || control.modified_index > advance.commit_index {
+            if !control.is_running() {
                 self.progress_buffer.remove_region(advance.region_id);
                 return Err(crate::Error::ExportNotReady {
                     region_id: advance.region_id,
                     peer_id: advance.peer_id,
-                    message:
-                        "export is stopped or its lifecycle is ahead of the captured commit index"
-                            .to_owned(),
+                    message: "export is stopped".to_owned(),
                 });
             }
             self.progress_buffer.load(
@@ -1055,7 +1048,7 @@ impl RaftLogExportRunner {
                 &region,
                 shard_meta.range.keyspace_id,
                 truncated_index,
-                control.modified_index,
+                control.generation,
             )?;
             let progress = &self
                 .progress_buffer
@@ -1817,13 +1810,13 @@ mod tests {
     }
 
     #[test]
-    fn test_reenabled_progress_keeps_its_creation_index() {
+    fn test_reenabled_progress_keeps_its_generation() {
         let (engines, _dir) = new_test_engines();
         let region = load_last_peer_state(&engines.raft, 1)
             .unwrap()
             .take_region();
         let mut old = test_export_state(5, 12, 12, 1);
-        old.modified_index = 7;
+        old.generation = 7;
         apply_export_state(&engines.raft, 1, &region, &old).unwrap();
         let mut progress = RegionExportProgress::load(&engines.raft, 1, &region, 5, 8).unwrap();
         assert!(!progress.has_baseline());
@@ -1832,7 +1825,7 @@ mod tests {
         baseline.index = 10;
         progress.stage_baseline(baseline);
         let state = progress.export_state(0);
-        assert_eq!(state.modified_index, 8);
+        assert_eq!(state.generation, 8);
         join_export_states(&old, &state).unwrap_err();
     }
 

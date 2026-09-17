@@ -3378,14 +3378,10 @@ impl PreprocessRef<'_> {
         );
         let control = super::export_control::ExportControl::from_meta(shard_meta);
         for properties in split.mut_new_shards().iter_mut() {
-            let mut inherited = control.clone();
-            if properties.shard_id != region_id {
-                inherited.modified_index = 0;
-            }
             set_shard_property(
                 super::export_control::EXPORT_CONTROL_KEY,
                 properties,
-                inherited.encode(),
+                control.encode(),
             );
         }
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
