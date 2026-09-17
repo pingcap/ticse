@@ -8403,6 +8403,7 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
+ "encryption_conf_change",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
