@@ -66,7 +66,7 @@ jobs:
           CARGO_INCREMENTAL: "0"
         working-directory: ./
         run: |
-          cargo nextest run -P ci -p tikv --lib --features testexport -E 'test(scheduler_keyspace_fairness) | test(read_pool_task_fairness_recorder)'
+          cargo nextest run -P ci -p tikv -p tikv_util --lib --features tikv/testexport -E 'test(scheduler_keyspace_fairness) | test(read_pool_task_fairness_recorder) | test(keyspace_metrics) | test(task_metrics)'
       - name: Upload scheduler fairness JUnit report
         if: always() && steps.scheduler_fairness.outcome != 'skipped'
         uses: actions/upload-artifact@v4

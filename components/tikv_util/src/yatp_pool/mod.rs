@@ -5,6 +5,7 @@ mod context;
 mod future_pool;
 mod metrics;
 mod poll_fairness;
+mod task_metrics;
 mod tokio_pool;
 
 use std::{
@@ -24,10 +25,12 @@ use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
+pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
 use parking_lot::{Mutex, RwLock};
 pub use poll_fairness::KeyspaceFairnessRecorder;
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
+pub use task_metrics::KeyspaceTaskObserver;
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
     ThreadPool,
@@ -1027,7 +1030,16 @@ impl KeyspaceMetrics {
     }
 }
 
+// Optional for custom metric factories (for example, the queue simulator).
+// Production Prometheus factories always install these poll observations.
+struct KeyspacePollMetrics {
+    wall_duration: Histogram,
+    first_poll_wait: Histogram,
+    resume_wait: Histogram,
+}
+
 pub struct KeyspaceInnerMetrics {
+    poll_metrics: Option<KeyspacePollMetrics>,
     /// The queue-length histogram.
     fair_queue_keyspace_queue_len: Histogram,
     /// The task-slice wait count histogram.
@@ -1052,6 +1064,7 @@ impl KeyspaceInnerMetrics {
         keyspace_task_wall_time_counter: Counter,
     ) -> Self {
         Self {
+            poll_metrics: None,
             fair_queue_keyspace_queue_len,
             fair_queue_keyspace_task_slice_waits,
             fair_queue_keyspace_task_slice_wait_duration,
@@ -1130,9 +1143,24 @@ impl KeyspaceInnerMetricsHandle {
     #[inline]
     pub fn observe_task_wall_time(&self, wall_time: Duration) {
         self.renew_active();
+        if let Some(metrics) = &self.metrics.poll_metrics {
+            metrics.wall_duration.observe(wall_time.as_secs_f64());
+        }
         self.metrics
             .keyspace_task_wall_time_counter
             .inc_by(wall_time.as_secs_f64());
+    }
+
+    fn observe_schedule_wait(&self, first_poll: bool, duration: Duration) {
+        self.renew_active();
+        if let Some(metrics) = &self.metrics.poll_metrics {
+            let histogram = if first_poll {
+                &metrics.first_poll_wait
+            } else {
+                &metrics.resume_wait
+            };
+            histogram.observe(duration.as_secs_f64());
+        }
     }
 
     #[inline]

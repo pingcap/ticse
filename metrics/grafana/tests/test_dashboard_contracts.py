@@ -53,6 +53,25 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_scheduler_metrics_keep_pool_tenant_instance_and_phase_boundaries(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            row = find_row(load_dashboard(path), "Scheduler Keyspace Metrics")
+            expressions = row_expressions(row)
+            self.assertTrue(expressions)
+            for expression in expressions:
+                self.assertIn('name="sched-yatp-pool"', expression)
+                self.assertIn("instance", expression)
+                self.assertNotIn("unified-read", expression)
+                if "fair_queue_group_count" not in expression:
+                    self.assertIn("keyspace_id", expression)
+            for title, phase in (
+                ("Scheduler First Poll Wait", "first_poll"),
+                ("Scheduler Resume Queue Wait", "resume"),
+            ):
+                for expression in target_expressions(find_graph_panel(row, title)):
+                    self.assertIn(f'phase="{phase}"', expression)
+                    self.assertIn("task_schedule_wait_duration_seconds", expression)
+
     def test_thread_cpu_pair_selectors_use_sanitized_thread_names(self):
         selectors = thread_cpu_selectors(DETAILS_SOURCE)
         self.assertTrue(selectors)

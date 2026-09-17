@@ -9,10 +9,15 @@ use crate::generate_keyspace_key;
 fn test_scheduler_keyspace_fairness_preserves_batch_transaction_results() {
     // Exercise queue-only and cooperative scheduling with one foreground worker.
     // Read-pool fairness is not needed for either mode.
-    for (index, slice) in [0, 100].iter().copied().enumerate() {
+    for (index, (slice, metrics)) in [(0, false), (0, true), (100, false), (100, true)]
+        .iter()
+        .copied()
+        .enumerate()
+    {
         let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
             cfg.storage.use_separated_scheduler_pool = true;
             cfg.storage.scheduler_use_tokio = false;
+            cfg.storage.scheduler_enable_yatp_keyspace_metrics = metrics;
             cfg.storage.scheduler_worker_pool_size = 1;
             cfg.storage.scheduler_keyspace_fairness.enabled = true;
             cfg.storage.scheduler_keyspace_fairness.max_time_slice_us = slice;

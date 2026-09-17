@@ -86,3 +86,45 @@ stage P99s are not additive. Test at the expected active-keyspace count:
 selection scans registered groups and group creation/cleanup takes a shared
 registry's write lock. No production throughput or P99 improvement is assumed
 from functional tests alone.
+
+## Per-keyspace scheduler metrics
+
+Set `storage.scheduler-enable-yatp-keyspace-metrics=true` at startup to observe
+both ordinary and fair separated YATP schedulers. It defaults to false and
+requires `use-separated-scheduler-pool=true` and `scheduler-use-tokio=false`.
+Enabling metrics does not enable fairness or cooperative checkpoints.
+
+Read and write pools share `tikv_yatp_pool_keyspace_*` metric registration and
+inactive-handle cleanup. Select `name="sched-yatp-pool"`, `keyspace_id`, and a
+specific TiKV instance in the **Scheduler Keyspace Metrics** dashboard row.
+The read pool retains its own metrics switch and `unified-read-pool` name.
+
+- `task_schedule_wait_duration_seconds{phase="first_poll"}` measures submission
+  to first poll. `phase="resume"` measures subsequent enqueue to dispatch,
+  including wakeups and cooperative rescheduling. Immediate repolls within a
+  dispatch do not add wait samples; suspended I/O time is excluded.
+- `task_slice_cpu_duration_seconds` and `task_slice_wall_duration_seconds`
+  describe each synchronous poll. Their counts are polls, not RPCs or queue
+  dispatches. `rate(task_slice_cpu_duration_seconds_sum)` gives measured CPU
+  cores; `task_wall_seconds_total` accumulates the same wall intervals as the
+  wall histogram. All continue after an early RPC response until the task ends.
+- With fairness enabled, `fair_queue_task_slice_wait_duration_seconds` measures
+  enqueue to pop; `fair_queue_length` samples queue length before each push;
+  `fair_queue_task_slice_waits` counts successful pool-wide pops while waiting.
+  `fair_queue_task_slice_schedule_interval_seconds` measures from the later of
+  this slice's enqueue and the tenant's previous pop, excluding idle gaps.
+- `fair_queue_group_count` counts registered groups, including idle groups not
+  yet removed, rather than currently runnable tenants. Fair-queue observations
+  have no samples with fairness off; poll and dispatch metrics remain available.
+
+Keep metrics enabled in both sides of an off/on comparison. For slice=0 versus
+nonzero slices, inspect poll wall distributions as well as queue waits; the slice
+is a soft budget. Compare tenant/client latency separately, without adding stage
+P99s. These metrics do not attribute latch, Raft persistence, apply, or disk time.
+
+Metric handles are cached for each task and group. Submission-driven maintenance
+checks inactive handles at most once per minute and unregisters handles idle for
+more than ten minutes once no task or queue retains them. Continued suspended
+work keeps its handles alive. Cleanup does not cap simultaneously active tenant
+cardinality; scope dashboard queries to selected tenants and instances, and
+account for histogram series overhead before enabling on large shared pools.

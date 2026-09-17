@@ -138,3 +138,24 @@ These metrics identify the keyspace and TiKV instance consuming or waiting for
 read-pool time. They do not identify an SQL digest. Correlate a selected time
 range with TiDB TopSQL, statement summary, tracing, or exemplars rather than
 adding SQL-digest labels to Prometheus metrics.
+
+## Keyspace scheduler panels
+
+The **Scheduler Keyspace Metrics** row in TiKV Details and its serverless variant
+uses `name="sched-yatp-pool"` and preserves instance and keyspace attribution.
+Enable it with:
+
+```toml
+[storage]
+use-separated-scheduler-pool = true
+scheduler-use-tokio = false
+scheduler-enable-yatp-keyspace-metrics = true
+```
+
+This startup-only metrics switch is independent of scheduler fairness. Poll
+CPU/wall and first-poll/resume queue waits are available for ordinary YATP too;
+fair-queue metrics require `storage.scheduler-keyspace-fairness.enabled=true`.
+Queue-depth histograms sample before push; registered group counts include idle
+groups awaiting cleanup. Resume queue wait excludes suspended I/O time. Poll
+counts, dispatch counts, and RPC counts are different quantities. Keep the same
+metrics switch and instance/keyspace selection for off/on comparisons.

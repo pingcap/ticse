@@ -3207,6 +3207,7 @@ mod tests {
             latest_feature_gate(),
             "scripted-upgrade-hint",
             config.scheduler_keyspace_fairness,
+            false,
         ));
         let scheduler = Scheduler::new(
             engine,
