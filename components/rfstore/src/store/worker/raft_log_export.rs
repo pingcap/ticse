@@ -358,7 +358,7 @@ struct RegionExportProgress {
     base_state: RegionExportState,
     exported_index: u64,
     dependencies: BTreeSet<(u32, u64)>,
-    estimated_entry_bytes: u64,
+    has_staged_entries: bool,
 }
 
 impl RegionExportProgress {
@@ -388,7 +388,7 @@ impl RegionExportProgress {
             base_state: state,
             exported_index,
             dependencies: BTreeSet::new(),
-            estimated_entry_bytes: 0,
+            has_staged_entries: false,
         })
     }
 
@@ -407,15 +407,6 @@ impl RegionExportProgress {
         self.base_state.has_baseline()
     }
 
-    fn should_rotate_baseline(&self, max_entry_bytes: Option<u64>) -> bool {
-        max_entry_bytes.is_some_and(|max_entry_bytes| {
-            self.base_state
-                .estimated_entry_bytes_since_baseline
-                .saturating_add(self.estimated_entry_bytes)
-                > max_entry_bytes
-        })
-    }
-
     fn stage_baseline(&mut self, baseline: RaftLogBaseline) {
         let modified_index = self.base_state.modified_index;
         self.base_state = invalid_state(baseline.index);
@@ -423,29 +414,22 @@ impl RegionExportProgress {
         self.base_state.set_baseline(baseline);
         self.exported_index = self.base_state.exported_index;
         self.dependencies.clear();
-        self.estimated_entry_bytes = 0;
-    }
-
-    fn stage_rotated_baseline(&mut self, baseline: RaftLogBaseline) {
-        self.base_state.set_baseline(baseline);
-        self.base_state.estimated_entry_bytes_since_baseline = 0;
+        self.has_staged_entries = false;
     }
 
     fn stage_entries(
         &mut self,
         exported_index: u64,
         dependencies: Vec<FileDependency>,
-        estimated_entry_bytes: u64,
+        has_entries: bool,
     ) {
         self.exported_index = exported_index;
+        self.has_staged_entries |= has_entries;
         self.dependencies.extend(
             dependencies
                 .into_iter()
                 .map(|dependency| (dependency.file_type, dependency.file_id)),
         );
-        self.estimated_entry_bytes = self
-            .estimated_entry_bytes
-            .saturating_add(estimated_entry_bytes);
     }
 
     fn export_state(&self, segment_id: u64) -> RegionExportState {
@@ -458,9 +442,6 @@ impl RegionExportProgress {
             .collect::<BTreeSet<_>>();
         dependencies.extend(&self.dependencies);
         state.dependency_objects = to_dependencies(dependencies).into();
-        state.estimated_entry_bytes_since_baseline = state
-            .estimated_entry_bytes_since_baseline
-            .saturating_add(self.estimated_entry_bytes);
         if segment_id != 0 {
             if state.base_segment_id == 0 {
                 state.base_segment_id = segment_id;
@@ -574,12 +555,10 @@ impl ProgressBuffer {
         exported_index: u64,
         dependencies: Vec<FileDependency>,
     ) {
-        let mut estimated_entry_bytes = 0u64;
-        for record in &records {
-            let record_size = u64::from(record.compute_size());
-            estimated_entry_bytes = estimated_entry_bytes.saturating_add(record_size);
-        }
-        let estimated_size = usize::try_from(estimated_entry_bytes).unwrap_or(usize::MAX);
+        let has_entries = !records.is_empty();
+        let estimated_size = records.iter().fold(0usize, |size, record| {
+            size.saturating_add(record.compute_size() as usize)
+        });
         let buffered = self.regions.get_mut(&region_id).unwrap();
         if buffered.entries.is_empty() {
             buffered.entries = records;
@@ -588,7 +567,7 @@ impl ProgressBuffer {
         }
         buffered
             .progress
-            .stage_entries(exported_index, dependencies, estimated_entry_bytes);
+            .stage_entries(exported_index, dependencies, has_entries);
         buffered.estimated_size = buffered.estimated_size.saturating_add(estimated_size);
         self.estimated_size = self.estimated_size.saturating_add(estimated_size);
     }
@@ -619,23 +598,6 @@ impl ProgressBuffer {
             return;
         };
         self.estimated_size -= buffered.estimated_size;
-    }
-
-    fn rotate_baseline(
-        &mut self,
-        region_id: u64,
-        baseline: RaftLogBaseline,
-    ) -> Option<(u64, RegionExportState)> {
-        let buffered = self.regions.get_mut(&region_id).unwrap();
-        if buffered.estimated_size != 0
-            || buffered.progress.exported_index < baseline.index
-            || buffered.progress.base_state.get_baseline().index >= baseline.index
-        {
-            return None;
-        }
-
-        buffered.progress.stage_rotated_baseline(baseline);
-        Some((buffered.progress.peer_id, buffered.progress.export_state(0)))
     }
 
     fn freeze(&mut self) -> StagedSegmentState {
@@ -699,10 +661,10 @@ impl StagedSegmentState {
             completed.push(CompletedRegionExport {
                 region: staged.region.clone(),
                 peer_id: staged.peer_id,
-                state: staged.export_state(if staged.estimated_entry_bytes == 0 {
-                    0
-                } else {
+                state: staged.export_state(if staged.has_staged_entries {
                     segment_id
+                } else {
+                    0
                 }),
             });
         }
@@ -978,7 +940,6 @@ pub(crate) struct RaftLogExportRunner {
     resources: RaftLogExportResources,
     scheduler: RaftLogExportScheduler,
     segment_target_size: usize,
-    max_entry_bytes_per_baseline: Option<u64>,
     progress_buffer: ProgressBuffer,
     publish: Option<PublishLifecycle>,
     router: RaftRouter,
@@ -993,7 +954,6 @@ impl RaftLogExportRunner {
         cluster_id: u64,
         segment_target_size: usize,
         compression_type: rfengine::CompressionType,
-        max_entry_bytes_per_baseline: Option<u64>,
         scheduler: RaftLogExportScheduler,
         router: RaftRouter,
     ) -> Self {
@@ -1011,7 +971,6 @@ impl RaftLogExportRunner {
             },
             scheduler,
             segment_target_size,
-            max_entry_bytes_per_baseline,
             progress_buffer: ProgressBuffer::new(cluster_id),
             publish: None,
             router,
@@ -1053,18 +1012,6 @@ impl RaftLogExportRunner {
                 callback: Box::new(|_| {}),
             },
         );
-    }
-
-    fn rotate_baseline(
-        &mut self,
-        region: &kvproto::metapb::Region,
-        shard_meta: &ShardMeta,
-    ) -> Result<()> {
-        let baseline = Self::baseline_from_shard_meta(region, shard_meta)?;
-        if let Some((peer_id, state)) = self.progress_buffer.rotate_baseline(region.id, baseline) {
-            self.broadcast_baseline(region.id, peer_id, state);
-        }
-        Ok(())
     }
 
     fn advance_region(
@@ -1117,12 +1064,6 @@ impl RaftLogExportRunner {
                 .unwrap()
                 .progress;
             let has_baseline = progress.has_baseline();
-            let should_rotate_baseline = has_baseline
-                && self.publish.is_none()
-                && progress.should_rotate_baseline(self.max_entry_bytes_per_baseline);
-            if should_rotate_baseline {
-                self.rotate_baseline(&region, &shard_meta)?;
-            }
             let buffered = self
                 .progress_buffer
                 .regions
@@ -1624,22 +1565,6 @@ mod tests {
         panic!("timed out waiting for raft log export state");
     }
 
-    fn load_entry_segment(
-        dfs: &InMemFs,
-        segment: &RaftEntrySegment,
-        keyspace_id: u32,
-    ) -> RaftEntrySegment {
-        let segment_data = segment
-            .segment_data
-            .iter()
-            .find(|data| data.keyspace_id == keyspace_id)
-            .unwrap();
-        assert_eq!(segment_data.data_files.len(), 1);
-        let data_file = &segment_data.data_files[0];
-        let key = dfs.file_key(data_file.id, FileType::RaftLogSegmentData);
-        decode_segment_data_file(&dfs.object(&key).unwrap(), data_file.compression_type).unwrap()
-    }
-
     fn buffered_region(
         region_id: u64,
         peer_id: u64,
@@ -1659,7 +1584,7 @@ mod tests {
                 base_state: state,
                 exported_index,
                 dependencies: BTreeSet::new(),
-                estimated_entry_bytes: 0,
+                has_staged_entries: false,
             },
             keyspace_id,
         )
@@ -1675,7 +1600,6 @@ mod tests {
         state.base_segment_id = marker;
         state.end_segment_id = end_segment_id;
         state.exported_index = exported_index;
-        state.estimated_entry_bytes_since_baseline = marker;
         state.dependency_objects = vec![test_dependency(FileType::Sst, marker)].into();
         let mut baseline = RaftLogBaseline::new();
         baseline.index = baseline_index;
@@ -1824,7 +1748,6 @@ mod tests {
         let mut first_entry = Entry::default();
         first_entry.index = 11;
         let first_record = record_entry(first_region.id, &first_entry);
-        let first_entry_bytes = u64::from(first_record.compute_size());
         progress_buffer.stage_entries(
             first_region.id,
             vec![first_record],
@@ -1840,7 +1763,6 @@ mod tests {
         let mut second_entry = Entry::default();
         second_entry.index = 20;
         let second_record = record_entry(2, &second_entry);
-        let second_entry_bytes = u64::from(second_record.compute_size());
         second_state.exported_index = second_entry.index;
         progress_buffer
             .regions
@@ -1874,10 +1796,6 @@ mod tests {
         assert_eq!(frozen.entry_segments.len(), 2);
         assert_eq!(frozen.entry_segments[&10].entries.len(), 1);
         assert_eq!(frozen.entry_segments[&20].entries.len(), 1);
-        assert_eq!(frozen.states[&1].estimated_entry_bytes, first_entry_bytes);
-        assert!(!frozen.states[&1].should_rotate_baseline(None));
-        assert!(!frozen.states[&1].should_rotate_baseline(Some(first_entry_bytes)));
-        assert!(frozen.states[&1].should_rotate_baseline(Some(0)));
         let mut completed = frozen
             .complete_states(42)
             .into_iter()
@@ -1888,67 +1806,14 @@ mod tests {
                     completed.state.base_segment_id,
                     completed.state.end_segment_id,
                     completed.state.exported_index,
-                    completed.state.estimated_entry_bytes_since_baseline,
                 )
             })
             .collect::<Vec<_>>();
         completed.sort_unstable();
         assert_eq!(
             completed,
-            vec![
-                (1, 11, 42, 42, 11, first_entry_bytes),
-                (2, 22, 8, 42, 20, second_entry_bytes),
-                (3, 33, 0, 0, 30, 0),
-            ]
+            vec![(1, 11, 42, 42, 11), (2, 22, 8, 42, 20), (3, 33, 0, 0, 30),]
         );
-    }
-
-    #[test]
-    fn test_rotate_baseline_requires_published_export_progress() {
-        let mut progress_buffer = ProgressBuffer::new(7);
-        let mut state = RegionExportState::new();
-        state.base_segment_id = 8;
-        state.end_segment_id = 8;
-        state.exported_index = 12;
-        state.estimated_entry_bytes_since_baseline = 100;
-        let mut older_baseline = RaftLogBaseline::new();
-        older_baseline.index = 10;
-        state.set_baseline(older_baseline);
-        state
-            .dependency_objects
-            .push(test_dependency(FileType::TxnChunk, 1));
-        progress_buffer
-            .regions
-            .insert(1, buffered_region(1, 1, state, 10));
-
-        let mut baseline = RaftLogBaseline::new();
-        baseline.index = 11;
-        let (_, broadcast_state) = progress_buffer.rotate_baseline(1, baseline).unwrap();
-        let progress = &progress_buffer.regions[&1].progress;
-        assert_eq!(progress.base_state.get_baseline().index, 11);
-        assert_eq!(progress.exported_index, 12);
-        assert_eq!(progress.base_state.estimated_entry_bytes_since_baseline, 0);
-        assert_eq!(
-            progress.base_state.dependency_objects.as_ref(),
-            [test_dependency(FileType::TxnChunk, 1)]
-        );
-        assert_eq!(broadcast_state.get_baseline().index, 11);
-        assert_eq!(broadcast_state.exported_index, 12);
-        assert_eq!(broadcast_state.base_segment_id, 8);
-        assert_eq!(broadcast_state.end_segment_id, 8);
-
-        let state = progress_buffer.regions[&1].progress.base_state.clone();
-        let mut ahead_baseline = RaftLogBaseline::new();
-        ahead_baseline.index = 13;
-        assert!(progress_buffer.rotate_baseline(1, ahead_baseline).is_none());
-        let mut lagging_baseline = RaftLogBaseline::new();
-        lagging_baseline.index = 9;
-        assert!(
-            progress_buffer
-                .rotate_baseline(1, lagging_baseline)
-                .is_none()
-        );
-        assert_eq!(progress_buffer.regions[&1].progress.base_state, state);
     }
 
     #[test]
@@ -1989,7 +1854,6 @@ mod tests {
             1,
             1,
             rfengine::CompressionType::Lz4Compression,
-            None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
         );
@@ -2067,7 +1931,6 @@ mod tests {
             1,
             1, // Each Region exceeds the automatic publish threshold.
             rfengine::CompressionType::Lz4Compression,
-            None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
         );
@@ -2182,7 +2045,6 @@ mod tests {
             1,
             256 * 1024 * 1024,
             rfengine::CompressionType::Lz4Compression,
-            None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
         );
@@ -2314,7 +2176,6 @@ mod tests {
             1,
             256 * 1024 * 1024,
             rfengine::CompressionType::Lz4Compression,
-            None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
         );
@@ -2457,7 +2318,6 @@ mod tests {
             1,
             256 * 1024 * 1024,
             rfengine::CompressionType::Lz4Compression,
-            None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
         );
@@ -2513,137 +2373,6 @@ mod tests {
     }
 
     #[test]
-    fn test_advance_rotates_oversized_baseline_on_region_flush() {
-        let (engines, _dir) = new_test_engines();
-        let pd = Arc::new(TestPdClient::new(1, false));
-        let dfs = Arc::new(InMemFs::new());
-        let mut worker = tikv_util::worker::LazyWorker::new("test-baseline-replacement-worker");
-        let scheduler = worker.scheduler();
-        let runner = RaftLogExportRunner::new(
-            engines.raft.clone(),
-            engines.kv.clone(),
-            dfs.clone(),
-            pd,
-            1,
-            256 * 1024 * 1024,
-            rfengine::CompressionType::Lz4Compression,
-            Some(1),
-            scheduler.clone(),
-            test_router(engines.raft.clone()),
-        );
-        assert!(worker.start_with_timer(runner));
-
-        let mut advance = ExportAdvance {
-            region_id: 1,
-            peer_id: 1,
-            commit_index: RAFT_INIT_LOG_INDEX,
-        };
-        scheduler
-            .schedule_force(RaftLogExportTask::Advance(advance))
-            .unwrap();
-        let (initial_tx, initial_rx) = std::sync::mpsc::channel();
-        scheduler
-            .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                vec![advance],
-                Box::new(move |result| initial_tx.send(result).unwrap()),
-            ))
-            .unwrap();
-        initial_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        let initial_state = wait_export_state(&engines.raft, advance.peer_id, |state| {
-            state.exported_index == RAFT_INIT_LOG_INDEX
-        });
-        assert_eq!(initial_state.exported_index, RAFT_INIT_LOG_INDEX);
-
-        let next_index = RAFT_INIT_LOG_INDEX + 1;
-        let mut entry = Entry::default();
-        entry.index = next_index;
-        entry.term = 1;
-        entry.data = vec![7; 32].into();
-        let mut shard_meta =
-            load_engine_meta(&engines.raft, engines.raft.get_engine_id(), advance.peer_id).unwrap();
-        shard_meta.seq = next_index;
-        let mut wb = rfengine::WriteBatch::new();
-        wb.append_raft_log(advance.peer_id, advance.region_id, 0, &entry);
-        write_engine_meta(&mut wb, advance.peer_id, &shard_meta);
-        engines.raft.write(wb).unwrap();
-
-        advance.commit_index = next_index;
-        scheduler
-            .schedule_force(RaftLogExportTask::Advance(advance))
-            .unwrap();
-
-        let flush_index = next_index + 1;
-        let mut change_set = kvengine::new_change_set(advance.region_id, shard_meta.ver);
-        change_set.set_sequence(flush_index);
-        change_set.mut_flush().set_version(flush_index);
-        let mut custom_builder = rlog::CustomBuilder::new();
-        custom_builder.set_change_set(&change_set);
-        let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
-        request.set_custom_request(custom_builder.build());
-        let mut flush_entry = Entry::default();
-        flush_entry.index = flush_index;
-        flush_entry.term = 1;
-        flush_entry.context = ProposalContext::PRE_PROCESS.to_vec().into();
-        flush_entry.data = request.write_to_bytes().unwrap().into();
-        shard_meta.seq = flush_index;
-        shard_meta.data_sequence = flush_index;
-        let mut wb = rfengine::WriteBatch::new();
-        wb.append_raft_log(advance.peer_id, advance.region_id, 0, &flush_entry);
-        write_engine_meta(&mut wb, advance.peer_id, &shard_meta);
-        engines.raft.write(wb).unwrap();
-        advance.commit_index = flush_index;
-        scheduler
-            .schedule_force(RaftLogExportTask::Advance(advance))
-            .unwrap();
-        let (publish_tx, publish_rx) = std::sync::mpsc::channel();
-        scheduler
-            .schedule_force(RaftLogExportTask::ExportCommittedLogs(
-                vec![advance],
-                Box::new(move |result| publish_tx.send(result).unwrap()),
-            ))
-            .unwrap();
-        publish_rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
-        let exported_state = wait_export_state(&engines.raft, advance.peer_id, |state| {
-            state.exported_index == flush_index && state.get_baseline().index == RAFT_INIT_LOG_INDEX
-        });
-        assert!(exported_state.estimated_entry_bytes_since_baseline > 1);
-
-        // A subsequent Advance observes that the published export index covers
-        // the new baseline and broadcasts the replacement without another PUT.
-        scheduler
-            .schedule_force(RaftLogExportTask::Advance(advance))
-            .unwrap();
-        let rotated_state = wait_export_state(&engines.raft, advance.peer_id, |state| {
-            state.exported_index == flush_index && state.get_baseline().index == flush_index
-        });
-        assert_eq!(rotated_state.estimated_entry_bytes_since_baseline, 0);
-        assert_eq!(
-            rotated_state.base_segment_id,
-            exported_state.base_segment_id
-        );
-        assert_eq!(rotated_state.end_segment_id, exported_state.end_segment_id);
-        let key = dfs.file_key(rotated_state.end_segment_id, FileType::RaftLogSegment);
-        let segment = decode_segment(&dfs.object(&key).unwrap()).unwrap();
-        assert!(segment.entries.is_empty());
-        let entry_segment = load_entry_segment(&dfs, &segment, shard_meta.range.keyspace_id);
-        assert_eq!(entry_segment.entries.len(), 2);
-        assert!(
-            entry_segment
-                .entries
-                .iter()
-                .all(|entry| entry.region_id == advance.region_id)
-        );
-        assert_eq!(entry_segment.entries[1].index, flush_index);
-        worker.stop();
-    }
-
-    #[test]
     fn test_failed_export_retries_staged_segment() {
         let (engines, _dir) = new_test_engines();
         let pd = Arc::new(TestPdClient::new(1, false));
@@ -2658,7 +2387,6 @@ mod tests {
             1,
             256 * 1024 * 1024,
             rfengine::CompressionType::Lz4Compression,
-            None,
             scheduler.clone(),
             test_router(engines.raft.clone()),
         );

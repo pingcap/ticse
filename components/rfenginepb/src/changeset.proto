@@ -119,7 +119,7 @@ message RegionExportState {
     uint64 exported_index = 3;
     repeated FileDependency dependency_objects = 4;
     uint64 end_segment_id = 5;
-    uint64 estimated_entry_bytes_since_baseline = 6;
+    reserved 6;
     // Raft control lifecycle captured when this export state was created.
     uint64 modified_index = 7;
 }

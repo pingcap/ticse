@@ -194,7 +194,7 @@ pub enum RestoreStep {
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum RestoreStepProgress {
-    Regions { total: u64, finished: u64 },
+    Segments { total: u64, finished: u64 },
 }
 
 pub trait ReportRestoreStepTrait: Send + Sync {

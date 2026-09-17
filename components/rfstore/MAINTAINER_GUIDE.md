@@ -547,15 +547,7 @@ Per-Region committed-log export.
   `ShardMeta`. A state without a baseline is valid CvRDT state, but it is not a
   usable backup position or Raft-log GC fence. Restoring a snapshot joins a
   baseline-free invalidation at the received index, so a snapshot beyond the
-  exported prefix cannot leave an unusable older baseline active. When the optional
-  `raft_log_export_max_bytes_per_baseline` is set, export state also
-  persists estimated serialized entry bytes since the baseline. Once the limit
-  is exceeded and `ShardMeta` provides a newer baseline, rotation first requires
-  the currently published exported index to have reached the baseline index.
-  Rotation replaces the baseline in `RegionExportState`, resets the estimate,
-  and immediately sends the updated state to the owning Peer for whole-group
-  broadcast. Other advances never rebuild the same snapshot solely because the
-  byte count remains over the limit.
+  exported prefix cannot leave an unusable older baseline active.
 - `RegionExportState` is a CvRDT gossiped within one Running lifecycle of its Raft group. Its state body
   contains no Region ID, epoch, or range; the Raft group, Peer, router, and
   persistence slot provide that namespace. A baseline is also opaque to the
@@ -1104,6 +1096,9 @@ Recover handler overview.
   flushes each 256 MiB of applied KV writes and each completed Region's tail,
   releasing cached snapshots and locks first. Flush preserves source sequences;
   final in-memory metadata is returned to native BR without a checkpoint.
+  Native BR runs single-Region replayers as YATP futures. Each replay-pool
+  thread owns one `ApplyContext` over the shared restore KVEngine, while Region
+  state moves through task inputs and results.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.
@@ -1339,9 +1334,6 @@ Worker pools and batching.
   partial objects are published only by an explicit backup flush.
 - `raft_log_export_compression_type` controls entries-only data-file
   compression, defaults to `lz4`, and also accepts `none` for compatibility.
-- `raft_log_export_max_bytes_per_baseline` is restart-only and bounds estimated
-  serialized committed-log bytes per Region baseline. Its default `None`
-  disables proactive rotation.
 
 Metadata persistence.
 - `enable_kv_engine_meta_diff` enables diff based meta persistence.

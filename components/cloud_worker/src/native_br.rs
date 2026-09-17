@@ -3825,11 +3825,11 @@ pub mod v1x {
         }
 
         #[test]
-        fn test_restore_region_progress_uses_v1x_running_info() {
+        fn test_restore_segment_progress_uses_v1x_running_info() {
             let mut state = TaskState::Pending;
             state.running_info(
                 format!("{:?}", RestoreStep::ReplayCommittedLog),
-                RestoreStepProgress::Regions {
+                RestoreStepProgress::Segments {
                     total: 120,
                     finished: 35,
                 },

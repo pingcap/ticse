@@ -44,11 +44,12 @@ use crate::{
 };
 
 mod replay;
+mod segment_trace;
 mod source;
 mod stats;
 
 use replay::{SegmentReplayPlan, recovery_concurrency};
-use source::read_entries;
+use source::{list_segments, read_entries};
 pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 
 pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
@@ -600,17 +601,28 @@ pub fn restore_keyspace_from_committed_log(
 
     cluster.add_shards_need_flush(&shards_need_flush);
     let replay = replay_plan.start(cluster.get_kvengine(), recovery_concurrency())?;
+    let segment_objects = if replay.requires_entries() {
+        context
+            .dfs
+            .get_runtime()
+            .block_on(list_segments(context.dfs.as_ref(), &backup_meta))?
+    } else {
+        Vec::new()
+    };
+    let total_segments = segment_objects.len() as u64;
     let replayed_metas = replay.run(
         context.dfs.get_runtime(),
         read_entries(
             context.dfs.clone(),
             backup_meta,
+            segment_objects,
             context.config.committed_log_prefetch,
         ),
+        total_segments,
         |finished, total| {
             reporter.report_step_progress(
                 RestoreStep::ReplayCommittedLog,
-                crate::restore_keyspace::RestoreStepProgress::Regions { total, finished },
+                crate::restore_keyspace::RestoreStepProgress::Segments { total, finished },
             );
         },
     )?;

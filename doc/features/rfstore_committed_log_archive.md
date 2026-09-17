@@ -22,7 +22,7 @@ region epoch 中的 version 表示一次 range 拓扑版本。一次备份使用
 
 正常 Raft snapshot 已经提供 baseline 所需的一致数据边界。snapshot payload 包含 `Region` 和 `ShardMeta::to_change_set()`；它的 index 是 `ShardMeta.data_sequence`，term 来自 `ShardMeta` properties 中的 `TERM_KEY`。其中的 file metadata 和 properties 指向行数据、schema、索引和事务文件等依赖。
 
-split 或 merge 产生新的 epoch version 后，rfstore 在新 region 的第一次 initial flush 完成时生成 baseline。initial flush 是拓扑变化后的首次 flush；它把继承的数据物化到当前 region，使 `ShardMeta` 成为自包含的数据描述。后续版本还可以在两个 epoch 变化之间按导出数据量或经过时间生成新 baseline，以缩短回放区间。
+split 或 merge 产生新的 epoch version 后, rfstore 在新 region 的第一次 initial flush 完成时生成 baseline. initial flush 是拓扑变化后的首次 flush; 它把继承的数据物化到当前 region, 使 `ShardMeta` 成为自包含的数据描述.
 
 snapshot payload 作为 <u>baseline record</u> 直接写入 `RegionExportState`. 正常 snapshot 中的 peer set 和 `ConfState` 描述原 Raft 副本组的成员. 恢复会创建新的 region tree 和 Raft groups, 因此使用 baseline 中的 region identity, epoch version, key range, index, term 和 `ShardMeta` 数据.
 
@@ -42,13 +42,10 @@ RegionExportState {
     end_segment_id,
     exported_index,
     dependency_objects,
-    estimated_entry_bytes_since_baseline,
 }
 ```
 
 `baseline` 保存 snapshot payload 及其 region, epoch version 和 index. `base_segment_id` 是增量日志的扫描起点; 当 baseline 已经覆盖 `exported_index` 且没有增量 segment 时, 起止 segment ID 均为 0. `exported_index` 是从 baseline 开始已经连续发布的最高 Raft index. `dependency_objects` 记录增量日志中的 `TxnFileRef` 和 ingest 等数据操作引入的外部文件. baseline 的 `ShardMeta` 所指向的文件直接从 baseline snapshot 取得.
-
-生成新的 baseline 时, worker 首先确认当前已经发布的 `exported_index` 达到 baseline index. rotate 随即把替换 baseline 后的完整 export state 发给对应 Peer, 由 Peer 立即广播给整个 Raft group. 新 baseline 会替换旧 baseline, 不在 segment 中保留历史 baseline records.
 
 当 region 进入新的 epoch version 后, 当前 export state 暂不作为备份候选. 第一次 initial flush 产生的 baseline record 发布后, worker 再切换 export state. 这样, 一个候选位置中的 baseline 和回放区间始终属于同一 epoch version.
 
@@ -100,7 +97,6 @@ RegionExportState {
     end_segment_id,
     exported_index,
     dependency_objects,
-    estimated_entry_bytes_since_baseline,
 }
 ```
 
