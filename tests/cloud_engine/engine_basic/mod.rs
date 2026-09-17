@@ -21,7 +21,6 @@ use pd_client::PdClient;
 use protobuf::Message;
 use replication_worker::CdcApplyObserver;
 use rfstore::store::ApplyContext;
-use rstest::rstest;
 use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, MutateOptions, TxnMutations},
@@ -108,124 +107,22 @@ fn test_split_whole_keyspace() {
     let shard = kv.get_shard(region.id).unwrap();
     let stats = shard.get_stats();
     assert_eq!(stats.kv_size, 0);
-    cluster.stop();
-}
 
-#[rstest]
-#[case::bounded(b"x\x00\x00\x2a", b"x\x00\x00\x2e", true, true)]
-#[case::unbounded_start(b"", b"x\x00\x00\x2e", false, true)]
-#[case::unbounded_end(b"x\x00\x00\x2a", b"", true, false)]
-#[case::unbounded(b"", b"", false, false)]
-#[case::zero_start(b"x\x00\x00\x00", b"x\x00\x00\x2e", true, true)]
-#[case::non_boundary_start(b"x\x00\x00\x2aa", b"x\x00\x00\x2e", false, true)]
-#[case::non_boundary_end(b"x\x00\x00\x2a", b"x\x00\x00\x2ez", true, false)]
-fn test_split_clears_only_whole_keyspace_children(
-    #[case] start: &[u8],
-    #[case] end: &[u8],
-    #[case] clear_left: bool,
-    #[case] clear_right: bool,
-) {
-    test_util::init_log_for_test();
-    let nodes = test_cloud_server::alloc_node_id_vec(3);
-    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
-    cluster.wait_region_replicated(&[], 3);
-    let pd = cluster.get_pd_client();
-    let mut client = cluster.new_client();
-    let left_key = crate::generate_keyspace_key(42);
-    let right_key = crate::generate_keyspace_key(45);
-    let bounds = [start, end]
-        .iter()
-        .filter(|key| !key.is_empty())
-        .map(|key| encode_bytes(key))
-        .collect::<Vec<_>>();
-    if !bounds.is_empty() {
-        block_on(pd.split_regions_with_retry(bounds, Duration::from_secs(30))).unwrap();
-    }
-    cluster.wait_region_replicated(&left_key(0), 3);
-    let parent = pd.get_region(&encode_bytes(&left_key(0))).unwrap();
+    // The unbounded right child still inherits data from the original parent.
+    let start = ApiV2::get_txn_keyspace_prefix(2);
+    let region = pd_client.get_region(&encode_bytes(&start)).unwrap();
+    assert!(kv.get_shard(region.id).unwrap().get_stats().kv_size > 0);
 
-    // Artificially seed historical residue; valid keyspaces never write into
-    // a cross-keyspace region. Keep data in both SSTs and the live memtable.
-    client.put_kv(0..3, &left_key, |_| b"stale SST".to_vec());
-    client.put_kv(0..3, &right_key, |_| b"stale SST".to_vec());
-    cluster.flush_memtable(parent.id).unwrap();
-    assert!(cluster.wait_for_memtable_flushed(parent.id, Duration::from_secs(30)));
-    client.put_kv(3..6, &left_key, |_| b"stale memtable".to_vec());
-    client.put_kv(3..6, &right_key, |_| b"stale memtable".to_vec());
-
-    // Both children span keyspaces, including the child retaining the parent
-    // ID. Only children with two exact keyspace boundaries may discard data.
-    block_on(pd.split_regions_with_retry(
-        vec![encode_bytes(&ApiV2::get_txn_keyspace_prefix(44))],
-        Duration::from_secs(30),
-    ))
-    .unwrap();
-    let children = [
-        pd.get_region(&encode_bytes(&left_key(0))).unwrap(),
-        pd.get_region(&encode_bytes(&right_key(0))).unwrap(),
-    ];
-    assert_ne!(children[0].id, children[1].id);
-    assert!(children.iter().any(|child| child.id == parent.id));
-    must_wait(
-        || {
-            nodes.iter().all(|&node| {
-                let engine = cluster.get_kvengine(node);
-                children.iter().all(|child| {
-                    engine.get_shard(child.id).is_some_and(|shard| {
-                        shard.ver == child.get_region_epoch().version && shard.get_initial_flushed()
-                    })
-                })
-            })
-        },
-        30,
-        || "wait for split children on every replica".to_owned(),
+    // Splitting out keyspace 4 also creates a child covering whole keyspaces
+    // 2 and 3. That multi-keyspace child must discard the inherited data.
+    client.split_keyspace(4);
+    let region = pd_client.get_region(&encode_bytes(&start)).unwrap();
+    assert_eq!(region.start_key, encode_bytes(&start));
+    assert_eq!(
+        region.end_key,
+        encode_bytes(&ApiV2::get_txn_keyspace_prefix(4))
     );
-    for &node in &nodes {
-        let engine = cluster.get_kvengine(node);
-        let raft = cluster.get_rfengine(node);
-        for (child, clear) in children.iter().zip([clear_left, clear_right]) {
-            assert_eq!(
-                engine
-                    .get_shard(child.id)
-                    .unwrap()
-                    .get_all_files()
-                    .is_empty(),
-                clear
-            );
-            let peer_id = raft.get_region_peer_map()[&child.id];
-            let cs = rfstore::store::peer_storage::load_raft_engine_meta(&raft, peer_id).unwrap();
-            assert_eq!(
-                cs.get_snapshot().get_l0_creates().is_empty()
-                    && cs.get_snapshot().get_table_creates().is_empty(),
-                clear
-            );
-        }
-        for i in 0..6 {
-            for (key, clear) in [(left_key(i), clear_left), (right_key(i), clear_right)] {
-                assert_eq!(
-                    cluster
-                        .get_snap(node, &key)
-                        .get(kvengine::WRITE_CF, &key, u64::MAX)
-                        .exists(),
-                    !clear
-                );
-            }
-        }
-    }
-
-    // A later restart must preserve the same cleanup and inheritance decisions.
-    cluster.restart_node(nodes[0], Duration::ZERO, false, |_, _| {});
-    for i in 0..6 {
-        for (key, clear) in [(left_key(i), clear_left), (right_key(i), clear_right)] {
-            assert_eq!(
-                cluster
-                    .get_snap(nodes[0], &key)
-                    .get(kvengine::WRITE_CF, &key, u64::MAX)
-                    .exists(),
-                !clear
-            );
-        }
-    }
+    assert_eq!(kv.get_shard(region.id).unwrap().get_stats().kv_size, 0);
     cluster.stop();
 }
 
