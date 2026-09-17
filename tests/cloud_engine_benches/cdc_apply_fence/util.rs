@@ -1,7 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -23,35 +26,70 @@ use test_cloud_server::{
 use tikv_util::config::ReadableSize;
 use txn_types::TimeStamp;
 
-const VALUE: &[u8] = b"cdc-apply-fence";
+// Payload content does not affect the measured apply path; only the encoded
+// mutation size does. The light tier preserves the previous 15-byte value
+// size of `b"cdc-apply-fence"`.
+const VALUE_FILL_BYTE: u8 = b'v';
 
 #[derive(Clone, Copy)]
 pub enum Case {
     CdcDisabledTransaction,
     CdcEnabledTransaction,
-    CdcEnabledCommitOnly,
 }
 
 impl Case {
+    pub const ALL: [Self; 2] = [Self::CdcDisabledTransaction, Self::CdcEnabledTransaction];
+
     pub fn name(self) -> &'static str {
         match self {
             Self::CdcDisabledTransaction => "cdc_disabled_transaction",
             Self::CdcEnabledTransaction => "cdc_enabled_transaction",
-            Self::CdcEnabledCommitOnly => "cdc_enabled_commit_only",
         }
     }
 
     fn cdc_enabled(self) -> bool {
-        !matches!(self, Self::CdcDisabledTransaction)
+        matches!(self, Self::CdcEnabledTransaction)
+    }
+}
+
+/// One measurement tier, defined by the value size of the single mutation in
+/// each transaction and the number of concurrent client workers.
+#[derive(Clone, Copy)]
+pub enum Workload {
+    Light,
+    Medium,
+    Heavy,
+}
+
+impl Workload {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Medium, Self::Heavy];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Medium => "medium",
+            Self::Heavy => "heavy",
+        }
     }
 
-    // One operation is one completed transaction for the full-transaction
-    // cases and one completed commit for the commit-only case.
-    pub fn throughput_unit(self) -> &'static str {
+    fn value_size(self) -> usize {
         match self {
-            Self::CdcDisabledTransaction | Self::CdcEnabledTransaction => "transactions",
-            Self::CdcEnabledCommitOnly => "commits",
+            Self::Light => 15,
+            Self::Medium => 1024,
+            Self::Heavy => 4096,
         }
+    }
+
+    fn concurrency(self) -> usize {
+        match self {
+            Self::Light => 1,
+            Self::Medium => 32,
+            Self::Heavy => 64,
+        }
+    }
+
+    fn value(self) -> Vec<u8> {
+        vec![VALUE_FILL_BYTE; self.value_size()]
     }
 }
 
@@ -68,7 +106,7 @@ pub struct BenchmarkFixture {
     subscription: Option<CdcSubscription>,
     cluster: ServerCluster,
     client: ClusterClient,
-    next_key: u64,
+    next_key: Arc<AtomicU64>,
     region_id: u64,
 }
 
@@ -82,6 +120,12 @@ struct PendingCommit {
     commit_ts: TimeStamp,
 }
 
+struct WorkerMeasurement {
+    prewrite_latencies: Vec<Duration>,
+    commit_latencies: Vec<Duration>,
+    operations: u64,
+}
+
 impl BenchmarkFixture {
     pub fn new(node_id: u16, case: Case, data_count: usize) -> Self {
         let cluster = ServerCluster::new(vec![node_id], |_, conf| {
@@ -93,105 +137,82 @@ impl BenchmarkFixture {
             subscription: None,
             cluster,
             client,
-            next_key: 0,
+            next_key: Arc::new(AtomicU64::new(0)),
             region_id: 0,
         };
 
+        // The first setup writes must not race the region's initial leader
+        // election, which can still be in progress right after cluster start.
+        let region_id = fixture.client.get_region_id(b"x123");
+        fixture.wait_region_leader(region_id);
+
+        // Setup always uses the light payload so every tier preloads the same
+        // region state and stays far below the region split threshold.
         for _ in 0..data_count {
             fixture.write_prewrite_and_commit();
         }
-        fixture.region_id = fixture.client.get_region_id(b"x123");
+        fixture.region_id = region_id;
         if case.cdc_enabled() {
             fixture.subscription = Some(fixture.start_cdc_subscription(node_id));
         }
         fixture
     }
 
-    pub fn run_section(&mut self, case: Case, operations: u64) -> SectionMeasurement {
-        match case {
-            Case::CdcDisabledTransaction | Case::CdcEnabledTransaction => {
-                let started = Instant::now();
-                let mut prewrite_latencies = Vec::with_capacity(operations as usize);
-                let mut commit_latencies = Vec::with_capacity(operations as usize);
-                for _ in 0..operations {
-                    let (commit, prewrite_latency) = self.prewrite();
-                    prewrite_latencies.push(prewrite_latency);
-                    commit_latencies.push(self.commit(commit));
-                }
-                SectionMeasurement {
-                    elapsed: started.elapsed(),
-                    prewrite_latencies,
-                    commit_latencies,
-                    operations,
-                }
-            }
-            Case::CdcEnabledCommitOnly => {
-                // The prewrite setup is excluded from the measured elapsed
-                // time and from the operation count.
-                let commits = (0..operations)
-                    .map(|_| self.prewrite().0)
-                    .collect::<Vec<_>>();
-                let started = Instant::now();
-                let commit_latencies = commits
-                    .into_iter()
-                    .map(|commit| self.commit(commit))
-                    .collect();
-                SectionMeasurement {
-                    elapsed: started.elapsed(),
-                    prewrite_latencies: Vec::new(),
-                    commit_latencies,
-                    operations,
-                }
-            }
+    /// Runs one measured section of `operations` complete transactions
+    /// (prewrite + commit) spread over the workload's concurrent workers.
+    /// Thread spawn and client construction happen before the timed window;
+    /// the window opens when all workers release at the start barrier.
+    pub fn run_section(&mut self, workload: Workload, operations: u64) -> SectionMeasurement {
+        let concurrency = workload.concurrency() as u64;
+        let base = operations / concurrency;
+        let remainder = operations % concurrency;
+        let start = Arc::new(Barrier::new(workload.concurrency() + 1));
+        let mut handles = Vec::with_capacity(workload.concurrency());
+        for index in 0..concurrency {
+            let worker_operations = base + u64::from(index < remainder);
+            let client = self.cluster.new_client();
+            let key_counter = Arc::clone(&self.next_key);
+            let value = workload.value();
+            let start = Arc::clone(&start);
+            handles.push(thread::spawn(move || {
+                run_worker(client, key_counter, value, start, worker_operations)
+            }));
+        }
+        start.wait();
+        let started = Instant::now();
+        let mut measurement = SectionMeasurement {
+            elapsed: Duration::ZERO,
+            prewrite_latencies: Vec::with_capacity(operations as usize),
+            commit_latencies: Vec::with_capacity(operations as usize),
+            operations: 0,
+        };
+        for handle in handles {
+            let worker = handle.join().expect("benchmark worker panicked");
+            measurement
+                .prewrite_latencies
+                .extend(worker.prewrite_latencies);
+            measurement.commit_latencies.extend(worker.commit_latencies);
+            measurement.operations += worker.operations;
+        }
+        measurement.elapsed = started.elapsed();
+        measurement
+    }
+
+    fn wait_region_leader(&self, region_id: u64) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.cluster.leader_of_region(region_id).is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "region leader was not elected in time"
+            );
+            thread::sleep(Duration::from_millis(50));
         }
     }
 
     fn write_prewrite_and_commit(&mut self) {
-        let (commit, _) = self.prewrite();
-        self.commit(commit);
-    }
-
-    fn prewrite(&mut self) -> (PendingCommit, Duration) {
-        let key = self.next_key();
-        let start_ts = self.client.get_ts();
-        let mutations = TxnMutations::from_normal(vec![mutation(key)]);
-        let started = Instant::now();
-        let response = self
-            .client
-            .kv_prewrite_single_region_without_retry(
-                mutations.primary(),
-                None,
-                mutations.clone(),
-                start_ts,
-            )
-            .expect("prewrite RPC failed");
-        assert!(!response.has_region_error(), "{:?}", response);
-        assert!(response.get_errors().is_empty(), "{:?}", response);
-
-        (
-            PendingCommit {
-                mutations,
-                start_ts,
-                commit_ts: self.client.get_ts(),
-            },
-            started.elapsed(),
-        )
-    }
-
-    fn commit(&mut self, commit: PendingCommit) -> Duration {
-        let started = Instant::now();
-        black_box(
-            self.client
-                .kv_commit(commit.mutations, commit.start_ts, commit.commit_ts, false)
-                .expect("commit RPC failed"),
-        );
-        started.elapsed()
-    }
-
-    fn next_key(&mut self) -> Vec<u8> {
-        let key = format!("x123cdc-apply-fence-{:020}", self.next_key).into_bytes();
-        self.next_key += 1;
-        key
+        let (commit, _) =
+            measured_prewrite(&mut self.client, &self.next_key, &Workload::Light.value());
+        measured_commit(&mut self.client, commit);
     }
 
     fn start_cdc_subscription(&mut self, node_id: u16) -> CdcSubscription {
@@ -233,11 +254,78 @@ impl BenchmarkFixture {
     }
 }
 
-fn mutation(key: Vec<u8>) -> Mutation {
+fn run_worker(
+    mut client: ClusterClient,
+    key_counter: Arc<AtomicU64>,
+    value: Vec<u8>,
+    start: Arc<Barrier>,
+    operations: u64,
+) -> WorkerMeasurement {
+    start.wait();
+    let mut prewrite_latencies = Vec::with_capacity(operations as usize);
+    let mut commit_latencies = Vec::with_capacity(operations as usize);
+    for _ in 0..operations {
+        let (pending, prewrite_latency) = measured_prewrite(&mut client, &key_counter, &value);
+        prewrite_latencies.push(prewrite_latency);
+        commit_latencies.push(measured_commit(&mut client, pending));
+    }
+    WorkerMeasurement {
+        prewrite_latencies,
+        commit_latencies,
+        operations,
+    }
+}
+
+fn measured_prewrite(
+    client: &mut ClusterClient,
+    key_counter: &AtomicU64,
+    value: &[u8],
+) -> (PendingCommit, Duration) {
+    let key = next_key(key_counter);
+    let start_ts = client.get_ts();
+    let mutations = TxnMutations::from_normal(vec![mutation(key, value)]);
+    let started = Instant::now();
+    let response = client
+        .kv_prewrite_single_region_without_retry(
+            mutations.primary(),
+            None,
+            mutations.clone(),
+            start_ts,
+        )
+        .expect("prewrite RPC failed");
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(response.get_errors().is_empty(), "{:?}", response);
+
+    (
+        PendingCommit {
+            mutations,
+            start_ts,
+            commit_ts: client.get_ts(),
+        },
+        started.elapsed(),
+    )
+}
+
+fn measured_commit(client: &mut ClusterClient, commit: PendingCommit) -> Duration {
+    let started = Instant::now();
+    black_box(
+        client
+            .kv_commit(commit.mutations, commit.start_ts, commit.commit_ts, false)
+            .expect("commit RPC failed"),
+    );
+    started.elapsed()
+}
+
+fn next_key(key_counter: &AtomicU64) -> Vec<u8> {
+    let seq = key_counter.fetch_add(1, Ordering::Relaxed);
+    format!("x123cdc-apply-fence-{seq:020}").into_bytes()
+}
+
+fn mutation(key: Vec<u8>, value: &[u8]) -> Mutation {
     let mut mutation = Mutation::default();
     mutation.set_op(Op::Put);
     mutation.set_key(key);
-    mutation.set_value(VALUE.to_vec());
+    mutation.set_value(value.to_vec());
     mutation
 }
 
