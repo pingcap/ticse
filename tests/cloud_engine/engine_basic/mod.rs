@@ -112,13 +112,18 @@ fn test_split_whole_keyspace() {
 }
 
 #[rstest]
-#[case::bounded(Some(42), Some(46))]
-#[case::unbounded_start(None, Some(46))]
-#[case::unbounded_end(Some(42), None)]
-#[case::unbounded(None, None)]
-fn test_split_clears_cross_keyspace_children(
-    #[case] start_keyspace: Option<u32>,
-    #[case] end_keyspace: Option<u32>,
+#[case::bounded(b"x\x00\x00\x2a", b"x\x00\x00\x2e", true, true)]
+#[case::unbounded_start(b"", b"x\x00\x00\x2e", false, true)]
+#[case::unbounded_end(b"x\x00\x00\x2a", b"", true, false)]
+#[case::unbounded(b"", b"", false, false)]
+#[case::zero_start(b"x\x00\x00\x00", b"x\x00\x00\x2e", false, true)]
+#[case::non_boundary_start(b"x\x00\x00\x2aa", b"x\x00\x00\x2e", false, true)]
+#[case::non_boundary_end(b"x\x00\x00\x2a", b"x\x00\x00\x2ez", true, false)]
+fn test_split_clears_only_nonzero_keyspace_boundary_children(
+    #[case] start: &[u8],
+    #[case] end: &[u8],
+    #[case] clear_left: bool,
+    #[case] clear_right: bool,
 ) {
     test_util::init_log_for_test();
     let nodes = test_cloud_server::alloc_node_id_vec(3);
@@ -128,10 +133,10 @@ fn test_split_clears_cross_keyspace_children(
     let mut client = cluster.new_client();
     let left_key = crate::generate_keyspace_key(42);
     let right_key = crate::generate_keyspace_key(45);
-    let bounds = [start_keyspace, end_keyspace]
+    let bounds = [start, end]
         .iter()
-        .flatten()
-        .map(|&id| encode_bytes(&ApiV2::get_txn_keyspace_prefix(id)))
+        .filter(|key| !key.is_empty())
+        .map(|key| encode_bytes(key))
         .collect::<Vec<_>>();
     if !bounds.is_empty() {
         block_on(pd.split_regions_with_retry(bounds, Duration::from_secs(30))).unwrap();
@@ -148,8 +153,8 @@ fn test_split_clears_cross_keyspace_children(
     client.put_kv(3..6, &left_key, |_| b"stale memtable".to_vec());
     client.put_kv(3..6, &right_key, |_| b"stale memtable".to_vec());
 
-    // Both children still span keyspaces, including the child retaining the
-    // parent ID. A manual split must discard inherited data on every replica.
+    // Both children span keyspaces, including the child retaining the parent
+    // ID. Only children with two nonzero keyspace boundaries may discard data.
     block_on(pd.split_regions_with_retry(
         vec![encode_bytes(&ApiV2::get_txn_keyspace_prefix(44))],
         Duration::from_secs(30),
@@ -178,40 +183,46 @@ fn test_split_clears_cross_keyspace_children(
     for &node in &nodes {
         let engine = cluster.get_kvengine(node);
         let raft = cluster.get_rfengine(node);
-        for child in &children {
-            assert!(
+        for (child, clear) in children.iter().zip([clear_left, clear_right]) {
+            assert_eq!(
                 engine
                     .get_shard(child.id)
                     .unwrap()
                     .get_all_files()
-                    .is_empty()
+                    .is_empty(),
+                clear
             );
             let peer_id = raft.get_region_peer_map()[&child.id];
             let cs = rfstore::store::peer_storage::load_raft_engine_meta(&raft, peer_id).unwrap();
-            assert!(cs.get_snapshot().get_l0_creates().is_empty());
-            assert!(cs.get_snapshot().get_table_creates().is_empty());
+            assert_eq!(
+                cs.get_snapshot().get_l0_creates().is_empty()
+                    && cs.get_snapshot().get_table_creates().is_empty(),
+                clear
+            );
         }
         for i in 0..6 {
-            for key in [left_key(i), right_key(i)] {
-                assert!(
-                    !cluster
+            for (key, clear) in [(left_key(i), clear_left), (right_key(i), clear_right)] {
+                assert_eq!(
+                    cluster
                         .get_snap(node, &key)
                         .get(kvengine::WRITE_CF, &key, u64::MAX)
-                        .exists()
+                        .exists(),
+                    !clear
                 );
             }
         }
     }
 
-    // A later restart must retain the empty persisted split state.
+    // A later restart must preserve the same cleanup and inheritance decisions.
     cluster.restart_node(nodes[0], Duration::ZERO, false, |_, _| {});
     for i in 0..6 {
-        for key in [left_key(i), right_key(i)] {
-            assert!(
-                !cluster
+        for (key, clear) in [(left_key(i), clear_left), (right_key(i), clear_right)] {
+            assert_eq!(
+                cluster
                     .get_snap(nodes[0], &key)
                     .get(kvengine::WRITE_CF, &key, u64::MAX)
-                    .exists()
+                    .exists(),
+                !clear
             );
         }
     }

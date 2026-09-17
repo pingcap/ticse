@@ -1291,11 +1291,11 @@ Cleanup rules that matter to correctness:
 - Merged-engine replay may pass a small skip list of child shard IDs whose
   rfstore metadata write was intentionally skipped; kvengine must not
   materialize those stale child shards during `Engine::split`.
-- Partial single-keyspace children share parent files until initial flush.
-  Whole-keyspace and cross-keyspace children discard inherited data in both
-  metadata and live state. Splitting a cross-keyspace range can therefore clear
-  historical residue without a restart. An exclusive end at the next keyspace
-  prefix does not make a partial single-keyspace child cross-keyspace.
+- Split children discard inherited data in metadata and live state only when
+  both bounds are exact transaction-keyspace prefixes with `0 < start_id < end_id`.
+  This lets a manual split clear historical residue in one or more whole
+  nonzero keyspaces. Other ranges retain normal inheritance, including partial
+  keys, unbounded ranges, and ranges starting at keyspace zero.
 - Split metadata must stay in exactly one encryption format per request.
   The code intentionally avoids mixing legacy-key and CMEK-metadata split
   payloads instead of building a combined compatibility bundle.
