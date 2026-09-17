@@ -1011,6 +1011,32 @@ Why encryption is tied to proposal context.
 - It avoids decrypting non user metadata unnecessarily.
 - It keeps the raft log format consistent across peers.
 
+CMEK data key auto rotation.
+- `raftstore.enable-cmek-auto-rotation` defaults to false and requires restart.
+  When off, `ensure_cmek_auto_rotate_task` creates no tasks or PD polling;
+  manual encryption/rotation APIs remain available. Keep Starter disabled and
+  explicitly enable all stores in Premium clusters that need automatic rotation.
+  Once enabled, a keyspace opts in through the PD keyspace config key
+  `encryption_meta_data_rotation_period` (`<int>` seconds or `<int>s|h|d`).
+  Missing, empty, or zero disables it; periods below 7 days are raised to
+  7 days. `PdKeyspaceEncryptionStatus::cmek_data_key_rotation_period` is only
+  the parsed value, not the key name.
+- The leader of the keyspace anchor region (start key equals the keyspace
+  prefix) runs `run_cmek_auto_rotate_loop` in `worker/pd.rs`, checking once a
+  day.
+- With the store switch on but no keyspace opt-in (or with encryption off), the
+  loop still polls PD daily but neither generates meta nor starts a rollout left
+  pending by enable/switch CMEK, a manual rotation, or a canceled job.
+- Disabled keyspaces that have opted in may finish pending rollouts, but get no
+  new encryption meta until enabled again. The loop keeps polling to discover
+  re-enablement.
+- Archived and tombstone keyspaces neither get new encryption meta nor start
+  pending rollouts. Staged encryption metadata is preserved; already running
+  rollouts are not canceled by this check.
+- The loops share the single-worker `EncryptionKeyManager` runtime with the
+  CMEK health check and master key decryption, so blocking PD reads on the
+  generate/start paths run on the blocking pool.
+
 ## Recovery, blacklist, and restore flows
 rfstore includes a recovery path for offline or special restore flows.
 
@@ -1169,27 +1195,51 @@ Flow stats reporting.
 - CPU-range fallback candidates are routed through the current peer FSM after
   the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
   but the controller excludes them from split fallback and continues with the
-  next hottest non-point range. When point and non-point ranges in one Region
-  have equal CPU, the non-point range wins the tie. The raw tuple cannot
+  next hottest non-point range. Region CPU still sums every request; the
+  fallback span is chosen only among non-point ranges so a hotter point get
+  cannot hide a cooler scan in the same Region. The chosen scan span must
+  itself meet the Region CPU-busy ratio against Unified Read Pool usage, so a
+  10ms scan cannot consume the fallback slot when 990ms of point CPU made the
+  Region look busy. Each detect round replaces or clears the stored scan span
+  and its CPU together, so a vanished scan cannot be dispatched from a stale
+  recorder. The raw tuple cannot
   distinguish an API v1 empty-key point from a fully unbounded scan;
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then
   revalidates leadership and epoch, converts the recorded raw outer-key range
-  to Region encoding, intersects it with the current Region, and first uses a
-  current bucket boundary strictly inside that range. A non-point range without
-  an internal bucket boundary uses the middle boundary from the current Region.
-  If the current Region has no usable internal bucket boundary, a background
-  split-check worker checks current WRITE SST start keys across the whole
-  Region and, only when needed, one SST's current block index. The worker
-  resolves the current active Shard by Region ID and version before this work,
-  and its store-wide single-flight scheduler drops new attempts while one is
-  pending or running. The result returns through the current peer FSM for
-  leader, epoch, Region-bound, and split-precondition validation. A recorded
-  range that no longer overlaps the current Region, incomplete SST metadata,
-  and index errors produce no candidate. Analyze and checksum requests carry no
-  ranges in their resource-metering tags, and the load-split CPU collector
-  ignores records without ranges. Dispatch failures before current-Peer split
-  validation are counted separately from final Raft split failures.
+  to Region encoding, and intersects it with the current Region. Split keys are
+  chosen in this order: a current bucket boundary strictly inside the hot span;
+  otherwise `approx_split` on that span (WRITE SST start, then overlapping
+  loaded WRITE SST block indexes in descending `kv_size` order, capped at 8
+  files and 512KiB of current-index bytes), rejecting keys
+  that are not strictly inside the span; otherwise, as
+  last-resort liveness, the middle internal bucket of the current Region. The
+  last step is used only when SST metadata has no in-span candidate and valid
+  buckets exist. It may sit outside the hot span so a still-hot Region can keep
+  shrinking. When no usable internal bucket exists (including missing, stale,
+  unordered, or disabled buckets), a Region-wide WRITE SST/block key is the
+  last resort after the hot-span search. It shares the same metadata pass and
+  index budget, never scans rows or reloads an index, and can cut cold data
+  to let the hot Region keep shrinking. If no candidate fits the budget or
+  metadata is incomplete, the check can still return no key. The
+  worker resolves the current active Shard by Region ID and version, and its
+  store-wide single-flight scheduler drops new attempts while one is pending or
+  running. The result returns through the current peer FSM for leader, epoch,
+  Region-bound, and split-precondition validation. A recorded range that no
+  longer overlaps the current Region, or incomplete SST metadata, produces no
+  in-span SST key; index-load errors are counted on
+  `kv_engine_half_split_index_error` and the check still continues (later SST
+  or last-resort bucket). `tikv_load_base_split_event{type=fallback_index_error}`
+  is unused for this path. Analyze and checksum requests carry no ranges in
+  their resource-metering tags, and the load-split CPU collector ignores records
+  without ranges. Dispatch failures before current-Peer split validation are
+  counted separately from final Raft split failures.
+- Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
+  (default 0.4). It does not use the effective global read CPU budget
+  (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
+  that line, so CPU fallback may never trigger while QPS/byte split still can.
+  Whether quota-limited load should split is a product choice, not a threshold
+  tweak.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
