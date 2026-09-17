@@ -1292,10 +1292,10 @@ Cleanup rules that matter to correctness:
   rfstore metadata write was intentionally skipped; kvengine must not
   materialize those stale child shards during `Engine::split`.
 - Split children discard inherited data in metadata and live state only when
-  both bounds are exact transaction-keyspace prefixes with `0 < start_id < end_id`.
-  This lets a manual split clear historical residue in one or more whole
-  nonzero keyspaces. Other ranges retain normal inheritance, including partial
-  keys, unbounded ranges, and ranges starting at keyspace zero.
+  `is_one_or_multi_whole_keyspace_range` accepts the child range: both bounds
+  are exact transaction-keyspace prefixes with `start_id < end_id`, including
+  keyspace zero. A manual split can thus clear historical residue in one or
+  more whole keyspaces. Partial keys and unbounded ranges retain normal inheritance.
 - Split metadata must stay in exactly one encryption format per request.
   The code intentionally avoids mixing legacy-key and CMEK-metadata split
   payloads instead of building a combined compatibility bundle.

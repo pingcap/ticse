@@ -147,11 +147,11 @@ impl Engine {
             .map(|l0| l0.id())
             .collect();
         for new_shard in &new_shards {
-            if need_clear_region_data_on_split(
+            if is_one_or_multi_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
             ) {
-                // Children bounded by nonzero keyspace prefixes must start empty.
+                // Children spanning one or more whole keyspaces must start empty.
                 continue;
             }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
@@ -987,13 +987,6 @@ pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
     split_keys.len()
 }
 
-/// Whether a split child must discard parent data. Both bounds must be exact
-/// transaction-keyspace prefixes with `0 < start_id < end_id`.
-pub fn need_clear_region_data_on_split(start: &[u8], end: &[u8]) -> bool {
-    is_one_or_multi_whole_keyspace_range(start, end)
-        && ApiV2::get_u32_keyspace_id_by_key(start).is_some_and(|id| id > 0)
-}
-
 /// Whether to clear the data of source and/or target regions on merge.
 ///
 /// Merging regions of different keyspaces only happens when the keyspace(s)
@@ -1060,45 +1053,6 @@ mod tests {
         DataBound, InnerKey,
         fts::test_util::{new_ded, new_packed},
     };
-
-    #[test]
-    fn test_need_clear_region_data_on_split() {
-        let cases: &[(&[u8], &[u8], bool)] = &[
-            (b"x\x00\x00\x2aa", b"x\x00\x00\x2ab", false),
-            (b"x\x00\x00\x2a", b"x\x00\x00\x2b", true),
-            (b"x\x00\x00\x2aa", b"x\x00\x00\x2b", false),
-            (b"x\x00\x00\x2a", b"x\x00\x00\x2c", true),
-            (b"x\x00\x00\x2aa", b"x\x00\x00\x2ba", false),
-            (b"x\x00\x00\x2aa", b"x\x00\x00\x2c", false),
-            (b"x\x00\x00\x2a", b"x\x00\x00\x2ca", false),
-            (b"x\x00\xff\xff", b"x\x01\x00\x00", true),
-            (b"x\x00\xff\xffa", b"x\x01\x00\x00", false),
-            (b"x\x00\xff\xffa", b"x\x01\x00\x00a", false),
-            (b"x\x00\x00\x00", b"x\x00\x00\x01", false),
-            (b"x\x00\x00\x00", b"x\x00\x00\x2c", false),
-            (b"x\x00\x00\x2a", b"x\x00\x00\x00", false),
-            (b"x\x00\x00\x2a", b"x\x00\x00\x2a", false),
-            (b"x\x00\x00\x2c", b"x\x00\x00\x2a", false),
-            (b"r\x00\x00\x2a", b"r\x00\x00\x2c", false),
-            (b"t\x00\x00\x2a", b"x\x00\x00\x2c", false),
-            (b"x\x00\x00\x2a", b"y\x00\x00\x2c", false),
-            (b"x\x00\x00", b"x\x00\x00\x2c", false),
-            (b"", b"t", false),
-            (b"", b"x\x00\x00\x00", false),
-            (b"", b"x\x00\x00\x01", false),
-            (b"", GLOBAL_SHARD_END_KEY, false),
-            (b"x\x00\x00\x2a", GLOBAL_SHARD_END_KEY, false),
-            (b"x\x00\x00\x2a", b"", false),
-            (b"y", b"", false),
-        ];
-        for &(start, end, expected) in cases {
-            assert_eq!(
-                need_clear_region_data_on_split(start, end),
-                expected,
-                "range [{start:?}, {end:?})"
-            );
-        }
-    }
 
     #[test]
     fn test_need_clear_region_data_on_merge() {

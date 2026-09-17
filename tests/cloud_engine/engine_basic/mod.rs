@@ -116,10 +116,10 @@ fn test_split_whole_keyspace() {
 #[case::unbounded_start(b"", b"x\x00\x00\x2e", false, true)]
 #[case::unbounded_end(b"x\x00\x00\x2a", b"", true, false)]
 #[case::unbounded(b"", b"", false, false)]
-#[case::zero_start(b"x\x00\x00\x00", b"x\x00\x00\x2e", false, true)]
+#[case::zero_start(b"x\x00\x00\x00", b"x\x00\x00\x2e", true, true)]
 #[case::non_boundary_start(b"x\x00\x00\x2aa", b"x\x00\x00\x2e", false, true)]
 #[case::non_boundary_end(b"x\x00\x00\x2a", b"x\x00\x00\x2ez", true, false)]
-fn test_split_clears_only_nonzero_keyspace_boundary_children(
+fn test_split_clears_only_whole_keyspace_children(
     #[case] start: &[u8],
     #[case] end: &[u8],
     #[case] clear_left: bool,
@@ -154,7 +154,7 @@ fn test_split_clears_only_nonzero_keyspace_boundary_children(
     client.put_kv(3..6, &right_key, |_| b"stale memtable".to_vec());
 
     // Both children span keyspaces, including the child retaining the parent
-    // ID. Only children with two nonzero keyspace boundaries may discard data.
+    // ID. Only children with two exact keyspace boundaries may discard data.
     block_on(pd.split_regions_with_retry(
         vec![encode_bytes(&ApiV2::get_txn_keyspace_prefix(44))],
         Duration::from_secs(30),

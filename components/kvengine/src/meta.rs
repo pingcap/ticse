@@ -10,7 +10,7 @@ use std::{
 
 use api_version::{
     ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use fail::fail_point;
@@ -1294,7 +1294,8 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            if need_clear_region_data_on_split(&meta.range.outer_start, &meta.range.outer_end) {
+            if is_one_or_multi_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end)
+            {
                 new_shards.push(meta);
                 continue;
             }
@@ -1315,7 +1316,7 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
-            if need_clear_region_data_on_split(
+            if is_one_or_multi_whole_keyspace_range(
                 &new_shard.range.outer_start,
                 &new_shard.range.outer_end,
             ) {
