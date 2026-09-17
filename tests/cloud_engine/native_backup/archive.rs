@@ -242,7 +242,6 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
         None,
         false,
         None,
-        None,
     )
     .unwrap();
     assert!(
@@ -264,7 +263,6 @@ fn test_archive_collects_files_from_store_without_keyspace_zero() {
         true,
         None,
         false,
-        None,
         None,
     )
     .unwrap();
@@ -377,7 +375,6 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
         reporter.clone(),
         cluster.create_object_cache_randomly(),
         cluster.create_restore_limiter_randomly(runtime.handle().clone()),
-        None,
     )
     .unwrap();
     client
@@ -494,7 +491,6 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
         reporter,
         cluster.create_object_cache_randomly(),
         cluster.create_restore_limiter_randomly(runtime.handle().clone()),
-        None,
     )
     .unwrap();
     let verified_count = client
@@ -929,7 +925,6 @@ fn test_restore_archived_keyspace_impl(
                 reporter.clone(),
                 object_cache.clone(),
                 limiter.clone(),
-                None,
             )
             .unwrap();
             step!("restore done. case: {}:{}:{}", case_idx, loop_idx, idx);

@@ -128,9 +128,22 @@ async fn handle_request(
             None => text_response(StatusCode::NOT_FOUND, "keyspace not found"),
         }
     } else if method == Method::POST && path == LABEL_RULE_PATH {
-        // TestPD has no label-rule scheduler. Other test schedulers remain
-        // active so restore retry paths can still be exercised.
-        json_response(StatusCode::OK, serde_json::json!("ok"))
+        match hyper::body::to_bytes(request.into_body()).await {
+            Ok(body) => match serde_json::from_slice::<pd_client::pd_control::LabelRule>(&body) {
+                Ok(rule) => match pd_client.set_region_label_rule(&rule) {
+                    Ok(()) => json_response(StatusCode::OK, serde_json::json!("ok")),
+                    Err(err) => text_response(StatusCode::BAD_REQUEST, &err),
+                },
+                Err(err) => text_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid Region label rule: {err}"),
+                ),
+            },
+            Err(err) => text_response(
+                StatusCode::BAD_REQUEST,
+                &format!("failed to read Region label rule: {err}"),
+            ),
+        }
     } else if method == Method::GET && path == OPERATORS_PATH {
         json_response(StatusCode::OK, serde_json::json!([]))
     } else if method == Method::POST && path == OPERATORS_PATH {
@@ -361,4 +374,46 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
         .status(status)
         .body(Body::from(message.to_string()))
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_schedule_deny_rule_is_visible_to_test_pd_client() {
+        let runtime = Runtime::new().unwrap();
+        let pd_client = Arc::new(TestPdClient::new(1, false));
+        let rule = pd_client::pd_control::LabelRule {
+            id: "deny".to_string(),
+            labels: vec![pd_client::pd_control::RegionLabel {
+                key: "schedule".to_string(),
+                value: "deny".to_string(),
+                ttl: "1m".to_string(),
+            }],
+            rule_type: "key-range".to_string(),
+            data: vec![pd_client::pd_control::KeyRangeRule {
+                start_key: hex::encode(b"a"),
+                end_key: hex::encode(b"c"),
+            }],
+        };
+        let request = Request::post("/pd/api/v1/config/region-label/rule")
+            .body(Body::from(serde_json::to_vec(&rule).unwrap()))
+            .unwrap();
+        let keyspace_lookup: Arc<KeyspaceLookup> = Arc::new(|_| None);
+        let response = runtime
+            .block_on(handle_request(
+                request,
+                pd_client.clone(),
+                keyspace_lookup,
+                Arc::new(Mutex::new(())),
+            ))
+            .unwrap();
+
+        let mut region = metapb::Region::default();
+        region.set_start_key(b"b".to_vec());
+        region.set_end_key(b"d".to_vec());
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(pd_client.is_scheduling_denied(&region));
+    }
 }

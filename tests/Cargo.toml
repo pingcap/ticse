@@ -60,6 +60,11 @@ harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
 
 [[bench]]
+name = "cdc_apply_fence"
+harness = false
+path = "cloud_engine_benches/cdc_apply_fence/mod.rs"
+
+[[bench]]
 name = "memory"
 harness = false
 path = "benches/memory/mod.rs"

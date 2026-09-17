@@ -29,7 +29,7 @@ use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
 use engine_traits::ObjectCacheWithHook;
-use file_system::{IoRateLimitMode, IoRateLimiter};
+use file_system::{IoRateLimitMode, IoRateLimiter, IoType};
 use futures::{
     StreamExt,
     stream::{self, FuturesUnordered},
@@ -104,7 +104,6 @@ use crate::{
     },
     packing::RestorePackEnv,
     restore::RestoreConfig,
-    rfengine_cache::RfEngineCache,
     step,
     tiflash::remove_tiflash_replica_of_keyspace,
 };
@@ -245,8 +244,7 @@ pub trait ReportRestoreStepTrait: Send + Sync {
 ///
 /// Online snapshot restore uses this after the last target `RestoreShard` to
 /// subtract files that are still referenced by the live source keyspace. An
-/// error must be treated as an optimization failure and fall back to retaining
-/// every target file.
+/// error aborts the restore before file retention.
 pub(crate) trait RetainFileFilter {
     fn filter_files(&self, target_files: Vec<TableFile>) -> Result<Vec<TableFile>>;
 }
@@ -287,6 +285,14 @@ impl RestoreDeadline {
 
     pub(crate) fn cap_timeout(&self, timeout: Duration, phase: &str) -> Result<Duration> {
         Ok(cmp::min(timeout, self.remaining(phase)?))
+    }
+
+    /// Returns a child deadline capped by both this deadline and `timeout`.
+    pub(crate) fn capped(self, timeout: Duration) -> Result<Self> {
+        let child = Self::after(timeout)?;
+        Ok(Self {
+            expires_at: cmp::min(self.expires_at, child.expires_at),
+        })
     }
 }
 
@@ -531,7 +537,6 @@ pub fn restore_keyspace_with_cfg(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
     let load_keyspace_id = |name: &str| {
         pd_client
@@ -576,7 +581,6 @@ pub fn restore_keyspace_with_cfg(
         reporter,
         object_cache,
         limiter,
-        rfengine_cache,
     )
 }
 
@@ -794,7 +798,6 @@ pub fn restore_keyspace(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    rfengine_cache: Option<RfEngineCache>,
 ) -> Result<RestoredKeyspace> {
     let keyspace_tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
 
@@ -890,7 +893,6 @@ pub fn restore_keyspace(
         offline_packing: false,
         master_key,
         object_cache,
-        rfengine_cache,
     };
     let mut cluster = BackupCluster::new_opt(opt)?;
     step!(
@@ -1310,16 +1312,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
         &mut all_files,
     );
     let mut files = match retain_file_filter {
-        Some(filter) => match filter.filter_files(all_files.clone()) {
-            Ok(files) => files,
-            Err(err) => {
-                warn!(
-                    "Keyspace {} selective retain validation failed, retain all target files: {:?}",
-                    keyspace_tag, err
-                );
-                all_files
-            }
-        },
+        Some(filter) => filter.filter_files(all_files)?,
         None => all_files,
     };
     let skipped_recent_files = skip_recent_files_from_retain(&mut files, TimeStamp::physical_now());
@@ -1331,6 +1324,7 @@ fn prepare_and_restore_cluster_with_schedule_guard(
         );
     }
     check_restore_deadline(deadline, "file retention")?;
+    fail::fail_point!("restore_keyspace_before_retain_sst_files");
     match retain_sst_files(files, cluster.dfs.clone()) {
         Err(e) => {
             return Err(box_err!(
@@ -1554,7 +1548,7 @@ impl BackupSchemaReader {
         let mut snapshot = load()?;
         if snapshot.has_unloaded_tables() {
             self.engine
-                .load_unloaded_tables(shard.id, shard.version, false)
+                .load_unloaded_tables(shard.id, shard.version, false, IoType::Import)
                 .map_err(|err| {
                     format!(
                         "load backup shard {} version {} tables failed: {err}",
@@ -2254,7 +2248,6 @@ pub struct BackupClusterOptions {
     pub dfs: Arc<dyn Dfs>,
     pub restore_conf: RestoreConfig,
     pub object_cache: Option<ObjectCache>,
-    pub rfengine_cache: Option<RfEngineCache>,
     pub keyspace_id: u32,
     pub target_keyspace_id: u32,
     pub truncate_ts: u64,
@@ -2437,7 +2430,6 @@ impl BackupCluster {
         archive_reader: Option<ArchiveReader>,
         load_all_tables: bool, // `true` for "check_table" ONLY.
         object_cache: Option<ObjectCache>,
-        rfengine_cache: Option<RfEngineCache>,
     ) -> Result<BackupCluster> {
         Self::new_opt(BackupClusterOptions {
             cluster_meta: cluster_meta.clone(),
@@ -2447,7 +2439,6 @@ impl BackupCluster {
             dfs,
             restore_conf,
             object_cache,
-            rfengine_cache,
             keyspace_id,
             target_keyspace_id,
             truncate_ts,
@@ -2469,7 +2460,6 @@ impl BackupCluster {
             dfs,
             restore_conf,
             object_cache,
-            rfengine_cache,
             keyspace_id,
             target_keyspace_id,
             truncate_ts,
@@ -2606,7 +2596,6 @@ impl BackupCluster {
             };
             let restore_conf_cp = restore_conf.clone();
             let object_cache = object_cache.clone();
-            let rfengine_cache = rfengine_cache.clone();
             std::thread::spawn(move || {
                 let res = BackupCluster::setup_raft_engine(
                     &tag,
@@ -2620,8 +2609,6 @@ impl BackupCluster {
                     archive_store_meta,
                     &restore_conf_cp,
                     object_cache,
-                    rfengine_cache,
-                    truncate_ts,
                     offline_packing,
                 );
                 if let Err(err) = &res {
@@ -2927,10 +2914,10 @@ impl BackupCluster {
         &self.tag
     }
 
-    pub(crate) fn setup_raft_engine_for_lightweight(
+    fn setup_raft_engine_for_lightweight(
         tag: &str,
         store_id: u64,
-        keyspace_ids: Vec<u32>,
+        keyspace_id: u32,
         cluster_backup: &ClusterBackupMeta,
         conf: &TikvConfig,
         pd_client: Arc<dyn PdClient>,
@@ -2955,7 +2942,7 @@ impl BackupCluster {
         };
         rfengine::lightweight_restore(
             store_id,
-            (!archiving).then_some(keyspace_ids),
+            (!archiving).then_some(keyspace_id),
             Path::new(&conf.raft_store.raftdb_path),
             rlog_files.snap_epoch,
             rlog_files.snap_meta,
@@ -3013,22 +3000,8 @@ impl BackupCluster {
         archive_store_meta: Option<(String, StoreMeta)>, // archive date, archive store meta
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
-        rfengine_cache: Option<RfEngineCache>,
-        truncate_ts: u64,
         offline_packing: bool,
     ) -> Result<RfEngine> {
-        if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
-            let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-            if let Some(cached_engine) =
-                cache.get_for_keyspace(store_id, keyspace_id, truncate_ts, raft_db_path)
-            {
-                info!(
-                    "Keyspace {} use cached raft engine for store {}",
-                    tag, store_id
-                );
-                return Ok(cached_engine);
-            }
-        }
         if !cluster_backup.is_lightweight {
             return Err(Error::BackupError(
                 "only support lightweight restore".to_string(),
@@ -3037,7 +3010,7 @@ impl BackupCluster {
         Self::setup_raft_engine_for_lightweight(
             tag,
             store_id,
-            vec![keyspace_id],
+            keyspace_id,
             cluster_backup,
             conf,
             pd_client,
@@ -4457,8 +4430,12 @@ impl BackupCluster {
         file_id: u64,
         file_version: i64,
     ) -> Result<SchemaFile> {
-        let schema_file =
-            runtime.block_on(self.kv_engine.as_ref().unwrap().load_schema_file(file_id))?;
+        let schema_file = runtime.block_on(
+            self.kv_engine
+                .as_ref()
+                .unwrap()
+                .load_schema_file(file_id, IoType::Import),
+        )?;
         if schema_file.get_keyspace_id() != self.keyspace_id
             || schema_file.get_version() != file_version
         {
@@ -5544,6 +5521,7 @@ impl MetaApplier {
                             cs,
                             PrepareOpts {
                                 encryption_state: self.encryption_key.to_encryption_state(),
+                                io_type: IoType::Import,
                                 ..Default::default()
                             },
                         )
@@ -5772,6 +5750,7 @@ fn can_retry_restore_snapshot_batch(err: &Error) -> bool {
         err,
         Error::StoreDiskFull(_)
             | Error::RegionVerNotMatch { .. }
+            | Error::RegionConfChangePending(_)
             | Error::RegionNotFoundOrNoLeader(_)
             | Error::PdError(_)
     )
@@ -6084,20 +6063,23 @@ async fn request_restore_snapshot(
                     }
                 }
             }
-
-            if estimated_restore_size > 0 {
-                reporter.report_pending_restore_data_size(estimated_restore_size as i64);
-                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
-                limiter.consume_restore_size(estimated_restore_size).await;
-            }
-        } else {
+        }
+        if estimated_restore_size > 0 {
             reporter.report_pending_restore_data_size(estimated_restore_size as i64);
             NATIVE_BR_RESTORE_PENDING_DATA_SIZE.add(estimated_restore_size as i64);
         }
         tikv_util::defer!({
-            reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
-            NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            if estimated_restore_size > 0 {
+                reporter.report_pending_restore_data_size(-(estimated_restore_size as i64));
+                NATIVE_BR_RESTORE_PENDING_DATA_SIZE.sub(estimated_restore_size as i64);
+            }
         });
+        let restore_size_charge = match limiter.as_ref() {
+            Some(limiter) if estimated_restore_size > 0 => {
+                Some(limiter.consume_restore_size(estimated_restore_size).await)
+            }
+            _ => None,
+        };
 
         if let Some(guard) = &scheduling_guard {
             guard.check_healthy()?;
@@ -6120,6 +6102,9 @@ async fn request_restore_snapshot(
         };
         match send_request_to_store(req, &store, &client, request_timeout).await {
             Ok((_, resp)) => {
+                if let Some(charge) = restore_size_charge {
+                    charge.commit();
+                }
                 let resp: RestoreShardResponse = serde_json::from_slice(&resp).unwrap();
                 metrics::NATIVE_BR_RESTORED_SNAPSHOT_KV_BYTES.inc_by(resp.restore_bytes);
                 debug!("{} request_restore_snapshot succeed", tag);
@@ -6168,11 +6153,7 @@ async fn request_restore_snapshot(
                     warn!("restore snapshot encounters generic error."; "err" => ?err);
                     Duration::from_millis(500)
                 };
-                if let Some(limiter) = limiter.as_ref() {
-                    if estimated_restore_size > 0 {
-                        limiter.unconsume(estimated_restore_size);
-                    }
-                }
+                drop(restore_size_charge);
                 tokio::time::sleep(sleep_dur).await;
                 last_err = Some(Err(Error::HttpPbError(status, err)));
                 continue 'retry;
@@ -6186,11 +6167,7 @@ async fn request_restore_snapshot(
                 metrics::NATIVE_BR_RESTORE_ERROR
                     .with_label_values(&["restore_snapshot::unknown_internal"]);
                 last_err = Some(Err(box_err!(err_msg)));
-                if let Some(limiter) = limiter.as_ref() {
-                    if estimated_restore_size > 0 {
-                        limiter.unconsume(estimated_restore_size);
-                    }
-                }
+                drop(restore_size_charge);
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue 'retry;
             }

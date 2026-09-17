@@ -21,7 +21,7 @@ use kvengine::{
     },
 };
 use load_data::task::LoadDataConfig;
-use native_br::{backup, restore::RestoreConfig, rfengine_cache::RfEngineCache};
+use native_br::{backup, restore::RestoreConfig};
 use pd_client::PdClient;
 use rand::prelude::*;
 use rfengine::RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER;
@@ -108,7 +108,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
     info!("switches: {:?}", switches);
 
     // Prepare.
-    let (temp_dir, oss, dfs_config) = if use_builtin_dfs {
+    let (_temp_dir, oss, dfs_config) = if use_builtin_dfs {
         prepare_builtin_dfs("builtin_")
     } else {
         prepare_dfs("oss_")
@@ -195,17 +195,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         lower_memory: switches.restore_lower_memory,
         ..Default::default()
     };
-    let rfengine_cache_dir = temp_dir.path().join("rfengine_cache");
-    let rfengine_cache = if switches.enable_rfengine_cache {
-        Some(RfEngineCache::new(
-            rfengine_cache_dir,
-            restore_config.clone(),
-            s3fs.clone(),
-            pd_client.clone(),
-        ))
-    } else {
-        None
-    };
     if !use_builtin_dfs {
         let object_cache = cluster.create_object_cache_randomly();
         let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
@@ -223,7 +212,6 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                 limiter.clone(),
                 switches.enable_cmek,
                 TIMEOUT,
-                rfengine_cache.clone(),
                 cluster.tikv_worker_endpoints(),
                 pd_client.get_security_mgr(),
                 switches.online_snapshot_restore_ratio,
@@ -439,9 +427,12 @@ fn prepare_cluster(
     if switches.enable_oss_chaos {
         match rng.gen_range(0..=3) {
             0 => {
-                // To cover the scene of DFS worker exceed memory limit & get compacted WAL.
+                // Keep the limit small enough to exercise memory pressure, but leave
+                // room for WAL chunks rebuilt concurrently after a store restart.
+                // A limit equal to one target file can reject normal in-flight chunks
+                // and make the worker unhealthy before it can upload a recovery snapshot.
                 rfengine_target_file_size = ReadableSize::kb(512);
-                dfs_worker_memory_limit = ReadableSize::kb(512);
+                dfs_worker_memory_limit = rfengine_target_file_size * 8;
             }
             1 => {
                 // To cover the scene of DFS put object failure.
@@ -580,6 +571,10 @@ fn prepare_cluster(
             NativeBrConfig {
                 instant_backup_timeout: ReadableDuration(BACKUP_OPERATION_TIMEOUT),
                 backup_interval: ReadableDuration::ZERO,
+                // The on-demand client also has a 30s timeout. The default 15s batch
+                // tick needs two ticks when backup_delay is set, leaving no time for
+                // the backup itself or a retry after a concurrent store restart.
+                backup_batch_interval: ReadableDuration::secs(1),
                 backup_delay: ReadableDuration::secs(1),
                 backup_skip_keyspace_meta: true,
                 backup_tolerate_err: true,
@@ -775,7 +770,6 @@ pub(crate) struct Switches {
     pub enable_oss_chaos: bool,
     pub txn_check_backup_ts: bool,
     pub enable_value_cache: bool,
-    pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
     pub enable_cmek: bool,
     pub restore_lower_memory: bool,
@@ -791,7 +785,6 @@ impl Switches {
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
         let enable_value_cache = env_switch("ENABLE_VALUE_CACHE");
-        let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let enable_cmek = env_switch("ENABLE_CMEK");
         let lower_memory = rng.gen_bool(0.5);
@@ -813,7 +806,6 @@ impl Switches {
             enable_oss_chaos,
             txn_check_backup_ts,
             enable_value_cache,
-            enable_rfengine_cache,
             enable_blob,
             enable_cmek,
             restore_lower_memory: lower_memory,

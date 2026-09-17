@@ -24,7 +24,6 @@ use native_br::{
     limiter::ThroughputLimiter,
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
-    rfengine_cache::RfEngineCache,
 };
 use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
 use rand::Rng;
@@ -68,13 +67,9 @@ pub(crate) fn do_restore_keyspace(
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
-    rfengine_cache: Option<RfEngineCache>,
 ) -> native_br::Result<restore_keyspace::RestoredKeyspace> {
     let dfs_config = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_config);
-    if let Some(rf_cache) = &rfengine_cache {
-        rf_cache.fill_cache(backup_name, truncate_ts, object_cache.clone())?;
-    }
     restore_keyspace::restore_keyspace(
         keyspace,
         target_keyspace,
@@ -90,7 +85,6 @@ pub(crate) fn do_restore_keyspace(
         reporter,
         object_cache,
         limiter,
-        rfengine_cache,
     )
 }
 
@@ -656,7 +650,6 @@ pub(crate) fn spawn_restore_keyspace(
     limiter: Option<Arc<ThroughputLimiter>>,
     enable_cmek: bool,
     timeout: Duration,
-    rfengine_cache: Option<RfEngineCache>,
     tikv_worker_endpoints: Vec<String>,
     security_manager: Arc<SecurityManager>,
     online_snapshot_restore_ratio: f64,
@@ -690,18 +683,14 @@ pub(crate) fn spawn_restore_keyspace(
                     continue;
                 }
             };
-            if let Some(rf_cache) = &rfengine_cache {
-                rf_cache.register_keyspace(backup.keyspace_id, backup.backup_ts);
-            }
-
             let source_keyspace = backup.keyspace_id;
             let online_snapshot =
                 source_keyspace > 0 && rng.gen_bool(online_snapshot_restore_ratio);
             let branching = online_snapshot || (source_keyspace > 0 && rng.gen_bool(0.5));
-            // An online snapshot reads the live source while an in-place restore mutates
-            // it. Serialize those roles across restore workers. A branching
-            // backup restore does not mutate its source and needs no guard.
-            let source_restore_guard = if source_keyspace > 0 && (online_snapshot || !branching) {
+            // Only in-place restores mutate the source and need serialization.
+            // Online snapshot branching validates each source Region again at
+            // its file_refs observation and retries detected conflicts.
+            let source_restore_guard = if source_keyspace > 0 && !branching {
                 let Some(guard) = SourceRestoreGuard::try_acquire(
                     active_source_restores.clone(),
                     source_keyspace,
@@ -842,7 +831,6 @@ pub(crate) fn spawn_restore_keyspace(
                         reporter.clone(),
                         object_cache.clone(),
                         limiter.clone(),
-                        rfengine_cache.clone(),
                     ) {
                         Ok(res) => Some(res),
                         Err(Error::BackupEmptyForKeyspace(_)) => {

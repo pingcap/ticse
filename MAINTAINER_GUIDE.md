@@ -720,6 +720,8 @@ Key design choices:
 
 Row store and columnar store:
 - Row store is the default MVCC path.
+- Extra CF transaction-status keys use `raw_key + BigEndian(!start_ts)` for
+  reads and writes; point reads have no legacy-encoding fallback.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
 
@@ -1029,6 +1031,9 @@ rfengine failures:
 - WAL corruption in non-last file implies storage corruption or mis-rotation.
 - Async WAL corruption is tolerated; sync WAL is authoritative.
 - Persistent compaction lag leads to WAL write throttling.
+- rfstore now self-terminates when a dedicated sync-WAL probe stays stuck past
+  `raftstore.disk-hang-timeout`; recent successful WAL persists veto that
+  signal to avoid killing a store that is still making sync-backed progress.
 
 kvengine failures:
 - ChangeSet apply errors usually indicate stale metadata or version mismatch.
@@ -1065,6 +1070,14 @@ Key rfstore signals:
 - Raft ready batching and persistence timing indicate IO pressure.
 - `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
   main router -> raft worker queue when raft-message backlog is being bounded.
+- `tikv_channel_full_total{type=normal}` preserves the cross-engine channel-full
+  signal for that same bounded peer-sender rejection.
+
+Cross-component error signals:
+- Every `ServerIsBusy` response intended for a client is constructed with
+  `tikv_util::metrics::new_server_is_busy`, which records
+  `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
+  detail rather than complete response totals.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.
@@ -1099,6 +1112,13 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- A shared-holder removal emits a compact upgrade hint only when one holder
+  remains. The normal scheduler consumes hints before `ReleasedLocks` and
+  engine submission while holding every affected key latch: matching holders
+  retry, mismatches conservatively fence the pending upgrader, and
+  callback-triggered requests cannot re-read the key until write completion.
+  Ordinary waiter holder snapshots are not refreshed. Txn-file lacks per-key
+  latch coverage and must reject hints.
 - Non-prewrite txn-file commands compare the build-time optional txn-file
   snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
   When present, the command snapshot starts from live txn-file lock metadata:

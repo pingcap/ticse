@@ -65,14 +65,25 @@ fn test_split_by_key() {
         conf.coprocessor.region_split_keys = Some(3);
     });
     let mut client = cluster.new_client();
+    // Automatic data splits must run inside a valid keyspace. The surrounding
+    // cross-keyspace regions are empty and are not part of the split count.
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
     client.put_kv(0..5, i_to_key, i_to_key);
     let engine = cluster.get_kvengine(node_id);
-    let _ = try_wait(|| engine.get_all_shard_id_vers().len() == 2, 10);
-    let shard_stats = engine.get_all_shard_stats();
+    let keyspace_stats = || {
+        engine
+            .get_all_shard_stats()
+            .into_iter()
+            .filter(|stats| stats.keyspace == keyspace_id)
+            .collect::<Vec<_>>()
+    };
+    let _ = try_wait(|| keyspace_stats().len() == 2, 10);
+    let shard_stats = keyspace_stats();
     assert!(shard_stats.len() == 2, "{:?}", &shard_stats);
     client.put_kv(6..15, i_to_key, i_to_key);
-    let _ = try_wait(|| engine.get_all_shard_id_vers().len() == 5, 10);
-    let shard_stats = engine.get_all_shard_stats();
+    let _ = try_wait(|| keyspace_stats().len() == 5, 10);
+    let shard_stats = keyspace_stats();
     assert!(shard_stats.len() == 5, "{:?}", &shard_stats);
     cluster.stop();
 }
@@ -96,6 +107,52 @@ fn test_split_whole_keyspace() {
     let shard = kv.get_shard(region.id).unwrap();
     let stats = shard.get_stats();
     assert_eq!(stats.kv_size, 0);
+
+    // The unbounded right child still inherits data from the original parent.
+    let start = ApiV2::get_txn_keyspace_prefix(2);
+    let region = pd_client.get_region(&encode_bytes(&start)).unwrap();
+    assert!(kv.get_shard(region.id).unwrap().get_stats().kv_size > 0);
+
+    // Splitting out keyspace 4 also creates a child covering whole keyspaces
+    // 2 and 3. That multi-keyspace child must discard the inherited data.
+    client.split_keyspace(4);
+    let region = pd_client.get_region(&encode_bytes(&start)).unwrap();
+    assert_eq!(region.start_key, encode_bytes(&start));
+    assert_eq!(
+        region.end_key,
+        encode_bytes(&ApiV2::get_txn_keyspace_prefix(4))
+    );
+    assert_eq!(kv.get_shard(region.id).unwrap().get_stats().kv_size, 0);
+    cluster.stop();
+}
+
+#[test]
+fn test_split_preserves_partial_keyspace_children() {
+    let node = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node], |_, _| {});
+    let mut client = cluster.new_client();
+    let key = crate::generate_keyspace_key(42);
+    client.split_keyspace(42);
+    client.put_kv(0..3, &key, |_| b"keep SST".to_vec());
+    let region_id = client.get_region_id(&key(0));
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(30)));
+    client.put_kv(3..6, &key, |_| b"keep memtable".to_vec());
+
+    // The right child's exclusive end is the next keyspace prefix, but it
+    // still belongs entirely to keyspace 42 and must retain its data.
+    client.split(&key(3));
+    for i in 0..6 {
+        let expected = if i < 3 {
+            b"keep SST".to_vec()
+        } else {
+            b"keep memtable".to_vec()
+        };
+        assert_eq!(
+            client.get_key_version(&key(i), u64::MAX).unwrap(),
+            Some(expected)
+        );
+    }
     cluster.stop();
 }
 

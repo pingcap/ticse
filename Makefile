@@ -190,7 +190,7 @@ endif
 .PHONY: all build clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: build-compose-tikv-binaries build-compose-tikv-image
-.PHONY: ctl dist_artifacts dist_tarballs x-build-dist
+.PHONY: ctl dist_artifacts dist_tarballs x-build-dist third-party-notices
 .PHONY: build_dist_release dist_release dist_unportable_release
 .PHONY: fail_release prof_release release unportable_release
 .PHONY: pre-test test-build-version test-cloud-engine test-cloud-engine-integration
@@ -321,6 +321,9 @@ print-build-info:
 	@printf '%s\n' "TIKV_BUILD_GIT_HASH: $${TIKV_BUILD_GIT_HASH}"
 	@printf '%s\n' "TIKV_BUILD_GIT_BRANCH: $${TIKV_BUILD_GIT_BRANCH}"
 	@printf '%s\n' "TIKV_BUILD_GIT_TAG: $${TIKV_BUILD_GIT_TAG}"
+
+third-party-notices:
+	@./scripts/generate-third-party-notices.py
 
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag
@@ -577,7 +580,7 @@ pre-test:
 	@which cargo-nextest &> /dev/null || cargo install -q cargo-nextest@0.9.85 --locked
 
 UNIT_TEST_PACKAGES := \
-	kvengine rfstore rfengine \
+	tikv kvengine rfstore rfengine \
 	cse-ctl tikv-worker cloud_worker \
 	test_cloud_server test_pd_client \
 	native_br load_data cloud_encryption \
@@ -593,11 +596,12 @@ FAILPOINT_CRATES := $(shell for f in $$(grep -rlE '^failpoints[[:space:]]*=' --i
 	sed -n 's/^name[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$$f" | head -n 1; \
 	done)
 UNIT_TEST_FAILPOINT_FEATURES := $(foreach c,$(filter $(FAILPOINT_CRATES),$(UNIT_TEST_PACKAGES)),$(c)/failpoints)
+UNIT_TEST_FEATURES := $(UNIT_TEST_FAILPOINT_FEATURES) tikv/testexport
 
 test-cloud-engine: pre-test
 	cargo nextest run -P ci \
 		$(UNIT_TEST_PACKAGES_STR) \
-		--features "$(UNIT_TEST_FAILPOINT_FEATURES)" \
+		--features "$(UNIT_TEST_FEATURES)" \
 		--tests
 
 test-cloud-engine-integration: pre-test

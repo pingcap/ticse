@@ -30,7 +30,6 @@ use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
-use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
@@ -45,8 +44,8 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
-        decode_query_digest, metrics::*,
+        Error, HandlerOutput, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext,
+        RequestHandler, Result, decode_query_digest, metrics::*,
     },
     storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -295,11 +294,36 @@ enum RemoteDecision {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteDecisionReason {
+    BlocksSize,
+    NumRanges,
+    LongQueryBlocksSize,
+    LazyPatternBlocksSize,
+    LazyPatternDuration,
     CpuIdle,
     CpuBusy,
-    ForceOffload,
+    ForceBlocksSize,
+    ForceNumRanges,
     NoCpuSignal,
-    LegacyRule,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RemoteBlocksSize {
+    Estimated(usize),
+    RangeCountFallback(usize),
+}
+
+impl RemoteBlocksSize {
+    fn value(self) -> usize {
+        match self {
+            Self::Estimated(value) | Self::RangeCountFallback(value) => value,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RemoteDagCandidate<'a> {
+    lazy_remote_pattern: &'a str,
+    eligibility_reason: Option<RemoteDecisionReason>,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -393,34 +417,78 @@ impl RemoteContext {
         min_blocks_size: usize,
         min_process_duration: Duration,
     ) -> bool {
+        self.lazy_pattern_offload_reason(pattern, min_blocks_size, min_process_duration)
+            .is_some()
+    }
+
+    fn lazy_pattern_offload_reason(
+        &self,
+        pattern: &str,
+        min_blocks_size: usize,
+        min_process_duration: Duration,
+    ) -> Option<RemoteDecisionReason> {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
-            stats.should_offload(min_blocks_size, min_process_duration)
+            stats.offload_reason(min_blocks_size, min_process_duration)
         } else {
-            false
+            None
         }
     }
 
-    fn should_force_offload(&self, blocks_size: usize, num_ranges: usize) -> bool {
-        self.load_aware_config.enabled
-            && (blocks_size >= self.load_aware_config.force_offload_blocks_size
-                || num_ranges >= self.load_aware_config.force_offload_num_ranges)
+    fn force_offload_reason(
+        &self,
+        blocks_size: RemoteBlocksSize,
+        num_ranges: usize,
+        eligibility_reason: RemoteDecisionReason,
+    ) -> Option<RemoteDecisionReason> {
+        if !self.load_aware_config.enabled {
+            return None;
+        }
+        // Check ranges first because large-range requests use a synthetic block size.
+        if num_ranges >= self.load_aware_config.force_offload_num_ranges {
+            Some(RemoteDecisionReason::ForceNumRanges)
+        } else {
+            match blocks_size {
+                RemoteBlocksSize::Estimated(size)
+                    if size >= self.load_aware_config.force_offload_blocks_size =>
+                {
+                    Some(RemoteDecisionReason::ForceBlocksSize)
+                }
+                // Preserve the existing force-offload behavior for large-range
+                // requests, but do not attribute it to a size that was not estimated.
+                RemoteBlocksSize::RangeCountFallback(size)
+                    if size >= self.load_aware_config.force_offload_blocks_size =>
+                {
+                    Some(eligibility_reason)
+                }
+                _ => None,
+            }
+        }
     }
 
-    fn should_remote_based_on_load(&self, blocks_size: usize, num_ranges: usize) -> bool {
+    fn should_remote_based_on_load(
+        &self,
+        blocks_size: RemoteBlocksSize,
+        num_ranges: usize,
+        eligibility_reason: RemoteDecisionReason,
+    ) -> bool {
         matches!(
-            self.remote_decision_for_request(blocks_size, num_ranges),
+            self.remote_decision_for_request(blocks_size, num_ranges, eligibility_reason),
             RemoteDecision::Remote(_)
         )
     }
 
-    fn remote_decision_for_request(&self, blocks_size: usize, num_ranges: usize) -> RemoteDecision {
-        let force_offload = self.should_force_offload(blocks_size, num_ranges);
-        if !self.load_aware_config.enabled || force_offload {
-            let reason = if force_offload {
-                RemoteDecisionReason::ForceOffload
-            } else {
-                RemoteDecisionReason::LegacyRule
-            };
+    fn remote_decision_for_request(
+        &self,
+        blocks_size: RemoteBlocksSize,
+        num_ranges: usize,
+        eligibility_reason: RemoteDecisionReason,
+    ) -> RemoteDecision {
+        if !self.load_aware_config.enabled {
+            record_remote_decision(eligibility_reason, true, None);
+            return RemoteDecision::Remote(eligibility_reason);
+        }
+        if let Some(reason) = self.force_offload_reason(blocks_size, num_ranges, eligibility_reason)
+        {
             record_remote_decision(reason, true, None);
             return RemoteDecision::Remote(reason);
         }
@@ -487,12 +555,36 @@ fn record_remote_decision(reason: RemoteDecisionReason, is_remote: bool, cpu_rat
 impl RemoteDecisionReason {
     fn as_str(self) -> &'static str {
         match self {
+            RemoteDecisionReason::BlocksSize => "blocks_size",
+            RemoteDecisionReason::NumRanges => "num_ranges",
+            RemoteDecisionReason::LongQueryBlocksSize => "long_query_blocks_size",
+            RemoteDecisionReason::LazyPatternBlocksSize => "lazy_pattern_blocks_size",
+            RemoteDecisionReason::LazyPatternDuration => "lazy_pattern_duration",
             RemoteDecisionReason::CpuIdle => "cpu_idle",
             RemoteDecisionReason::CpuBusy => "cpu_busy",
-            RemoteDecisionReason::ForceOffload => "load_aware_force_offload",
+            RemoteDecisionReason::ForceBlocksSize => "load_aware_force_blocks_size",
+            RemoteDecisionReason::ForceNumRanges => "load_aware_force_num_ranges",
             RemoteDecisionReason::NoCpuSignal => "no_cpu_signal",
-            RemoteDecisionReason::LegacyRule => "legacy_rule",
         }
+    }
+}
+
+fn remote_eligibility_reason(
+    lazy_pattern_reason: Option<RemoteDecisionReason>,
+    blocks_size: RemoteBlocksSize,
+    configured_min_blocks_size: usize,
+) -> RemoteDecisionReason {
+    if let Some(reason) = lazy_pattern_reason {
+        return reason;
+    }
+    match blocks_size {
+        RemoteBlocksSize::RangeCountFallback(_) => RemoteDecisionReason::NumRanges,
+        RemoteBlocksSize::Estimated(size) if size < configured_min_blocks_size => {
+            // The caller has already checked the age-adjusted minimum, so an
+            // estimate below the configured minimum is eligible only as a long query.
+            RemoteDecisionReason::LongQueryBlocksSize
+        }
+        RemoteBlocksSize::Estimated(_) => RemoteDecisionReason::BlocksSize,
     }
 }
 
@@ -504,8 +596,7 @@ pub(crate) fn try_remote_dag_handler(
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
-    let lazy_remote_pattern =
-        evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
+    let candidate = evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
@@ -519,32 +610,36 @@ pub(crate) fn try_remote_dag_handler(
         ranges.push((start, end))
     }
     let blocks_size = if ranges.len() < kv_cfg.remote_coprocessor_num_ranges {
-        snap.estimated_range_blocks_size(&ranges)
+        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges))
     } else {
         // skip calculate blocks size if the number of ranges is too large.
-        kv_cfg.remote_coprocessor_min_blocks_size
+        RemoteBlocksSize::RangeCountFallback(kv_cfg.remote_coprocessor_min_blocks_size)
     };
-    let min_blocks_size = calc_min_blocks_size(
-        req_ctx.txn_start_ts,
-        kv_cfg.remote_coprocessor_min_blocks_size,
+    let blocks_size_value = blocks_size.value();
+    let configured_min_blocks_size = kv_cfg.remote_coprocessor_min_blocks_size;
+    let min_blocks_size = calc_min_blocks_size(req_ctx.txn_start_ts, configured_min_blocks_size);
+    let eligibility_reason = remote_eligibility_reason(
+        candidate.eligibility_reason,
+        blocks_size,
+        configured_min_blocks_size,
     );
     let topn_max_pushdown_rows = kv_cfg.remote_coprocessor_topn_max_pushdown_rows;
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
-    if blocks_size < min_blocks_size {
+    if blocks_size_value < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
         return None;
     }
-    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
+    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
     let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
-        lazy_remote_pattern,
-        blocks_size,
+        candidate.lazy_remote_pattern,
+        blocks_size_value,
         ranges.len(),
         ;
         "query_digest" => &query_digest,
@@ -591,30 +686,31 @@ pub(crate) fn try_remote_db9_handler(
     }
     let kv_cfg = remote_ctx.kvengine_config.value();
     let blocks_size = if ranges.len() < kv_cfg.remote_coprocessor_num_ranges {
-        snap.estimated_range_blocks_size(&ranges)
+        RemoteBlocksSize::Estimated(snap.estimated_range_blocks_size(&ranges))
     } else {
         // skip calculate blocks size if the number of ranges is too large.
-        kv_cfg.remote_coprocessor_min_blocks_size
+        RemoteBlocksSize::RangeCountFallback(kv_cfg.remote_coprocessor_min_blocks_size)
     };
-    let min_blocks_size = calc_min_blocks_size(
-        req_ctx.txn_start_ts,
-        kv_cfg.remote_coprocessor_min_blocks_size,
-    );
+    let blocks_size_value = blocks_size.value();
+    let configured_min_blocks_size = kv_cfg.remote_coprocessor_min_blocks_size;
+    let min_blocks_size = calc_min_blocks_size(req_ctx.txn_start_ts, configured_min_blocks_size);
+    let eligibility_reason =
+        remote_eligibility_reason(None, blocks_size, configured_min_blocks_size);
     // Drop the read guard so remote_ctx can move into RemoteDagDispatcher::new.
     drop(kv_cfg);
-    if blocks_size < min_blocks_size {
+    if blocks_size_value < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len(), eligibility_reason) {
         return None;
     }
-    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
+    COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size_value as f64);
     let tag = remote_cop_request_tag(&snap, req_ctx);
     let query_digest = decode_query_digest(req_ctx.context.get_resource_group_tag());
     info!(
         "{} send remote db9 coprocessor blocks_size:{} ranges:{}",
         tag,
-        blocks_size,
+        blocks_size_value,
         ranges.len(),
         ;
         "query_digest" => &query_digest,
@@ -738,7 +834,7 @@ fn evaluate_remote_dag_static_candidate<'a>(
     req_ctx: &'a ReqContext,
     remote_ctx: &'a RemoteContext,
     paging_size: Option<u64>,
-) -> Option<&'a str> {
+) -> Option<RemoteDagCandidate<'a>> {
     if let Some(paging_size) = paging_size {
         if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
             // Do not offload index full scan with small paging size because the upper layer
@@ -750,14 +846,15 @@ fn evaluate_remote_dag_static_candidate<'a>(
         // Dag that extracts lazy remote pattern should be offloaded to remote
         // coprocessor based on actual execution cost.
         let kv_cfg = remote_ctx.kvengine_config.value();
-        if !remote_ctx.should_offload(
+        let reason = remote_ctx.lazy_pattern_offload_reason(
             lazy_remote_pattern,
             kv_cfg.remote_coprocessor_min_blocks_size,
             kv_cfg.remote_coprocessor_min_process_duration.0,
-        ) {
-            return None;
-        }
-        Some(lazy_remote_pattern)
+        )?;
+        Some(RemoteDagCandidate {
+            lazy_remote_pattern,
+            eligibility_reason: Some(reason),
+        })
     } else {
         let last_executor = dag.get_executors().last().unwrap();
         if last_executor.has_limit() {
@@ -765,7 +862,10 @@ fn evaluate_remote_dag_static_candidate<'a>(
             // smaller.
             return None;
         }
-        Some("")
+        Some(RemoteDagCandidate {
+            lazy_remote_pattern: "",
+            eligibility_reason: None,
+        })
     }
 }
 
@@ -881,7 +981,7 @@ impl RemoteThenLocalFallbackDagHandler {
         admission: Option<FallbackLocalAdmission>,
         cpu_token_observer: Option<FallbackCpuTokenObserver>,
         local: &mut dyn RequestHandler,
-    ) -> Result<MemoryTraceGuard<Response>> {
+    ) -> Result<HandlerOutput> {
         let Some(admission) = admission else {
             return local.handle_request().await;
         };
@@ -931,7 +1031,7 @@ impl RemoteThenLocalFallbackDagHandler {
 
 #[async_trait]
 impl RequestHandler for RemoteThenLocalFallbackDagHandler {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         match self.remote.handle_request().await {
             Ok(resp) => Ok(resp),
             Err(err) if should_fallback_to_local(&err) => {
@@ -1155,7 +1255,7 @@ impl RemoteDagDispatcher {
 
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
@@ -1178,13 +1278,15 @@ impl RequestHandler for RemoteDagDispatcher {
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
-                Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
+                Ok(HandlerOutput::ready_traced(
+                    MEMTRACE_ROOT.trace_guard(resp, memory_size),
+                ))
             }
             Err(Error::Other(e)) => {
                 error!("{} remote coprocessor failed, error {}", self.tag, e);
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.set_other_error(e);
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
                 error!("{} remote coprocessor failed, error {:?}", self.tag, e);
@@ -1347,15 +1449,25 @@ impl RemotePatternStats {
         }
     }
 
-    fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> bool {
+    fn offload_reason(
+        &self,
+        threshold_size: usize,
+        threshold_dur: Duration,
+    ) -> Option<RemoteDecisionReason> {
         if self.process_stats.len() < 2 {
-            return false;
+            return None;
         }
         let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
         let avg_size = sum_size / self.process_stats.len();
         let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
         let avg_duration = sum_duration / self.process_stats.len() as u32;
-        avg_size > threshold_size || avg_duration > threshold_dur
+        if avg_size > threshold_size {
+            Some(RemoteDecisionReason::LazyPatternBlocksSize)
+        } else if avg_duration > threshold_dur {
+            Some(RemoteDecisionReason::LazyPatternDuration)
+        } else {
+            None
+        }
     }
 }
 
@@ -1473,9 +1585,11 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for OkRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+            Ok(HandlerOutput::ready_traced(
+                MEMTRACE_ROOT.trace_guard(Response::default(), 0),
+            ))
         }
 
         async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
@@ -1491,9 +1605,11 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for RuntimeBudgetAwareRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+            Ok(HandlerOutput::ready_traced(
+                MEMTRACE_ROOT.trace_guard(Response::default(), 0),
+            ))
         }
 
         fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
@@ -1510,7 +1626,7 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for ErrRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(self.err.clone())
         }
@@ -1714,7 +1830,7 @@ mod tests {
             None,
             "ks1:1:1:1".to_owned(),
         );
-        let err = handler.handle_request().await.unwrap_err();
+        let err = handler.handle_request().await.err().unwrap();
         assert!(matches!(err, Error::RemoteServiceUnavailable(_)));
 
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);
@@ -1869,6 +1985,65 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_eligibility_reason() {
+        assert_eq!(
+            remote_eligibility_reason(None, RemoteBlocksSize::Estimated(100), 100),
+            RemoteDecisionReason::BlocksSize
+        );
+        assert_eq!(
+            remote_eligibility_reason(None, RemoteBlocksSize::RangeCountFallback(100), 100),
+            RemoteDecisionReason::NumRanges
+        );
+        assert_eq!(
+            remote_eligibility_reason(None, RemoteBlocksSize::Estimated(50), 100),
+            RemoteDecisionReason::LongQueryBlocksSize
+        );
+        assert_eq!(
+            remote_eligibility_reason(
+                Some(RemoteDecisionReason::LazyPatternDuration),
+                RemoteBlocksSize::RangeCountFallback(100),
+                100,
+            ),
+            RemoteDecisionReason::LazyPatternDuration
+        );
+    }
+
+    #[test]
+    fn test_remote_decision_reason_labels() {
+        let cases = [
+            (RemoteDecisionReason::BlocksSize, "blocks_size"),
+            (RemoteDecisionReason::NumRanges, "num_ranges"),
+            (
+                RemoteDecisionReason::LongQueryBlocksSize,
+                "long_query_blocks_size",
+            ),
+            (
+                RemoteDecisionReason::LazyPatternBlocksSize,
+                "lazy_pattern_blocks_size",
+            ),
+            (
+                RemoteDecisionReason::LazyPatternDuration,
+                "lazy_pattern_duration",
+            ),
+            (RemoteDecisionReason::CpuIdle, "cpu_idle"),
+            (RemoteDecisionReason::CpuBusy, "cpu_busy"),
+            (
+                RemoteDecisionReason::ForceBlocksSize,
+                "load_aware_force_blocks_size",
+            ),
+            (
+                RemoteDecisionReason::ForceNumRanges,
+                "load_aware_force_num_ranges",
+            ),
+            (RemoteDecisionReason::NoCpuSignal, "no_cpu_signal"),
+        ];
+
+        for (reason, label) in cases {
+            assert_eq!(reason.as_str(), label);
+        }
+    }
+
+    #[test]
     fn test_remote_patten() {
         let mut dag = DagRequest::default();
         dag.mut_executors()
@@ -1925,34 +2100,42 @@ mod tests {
         let cfg_min_dur = Duration::from_millis(10);
         remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
         assert!(!remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur));
+        assert_eq!(
+            remote_ctx.lazy_pattern_offload_reason(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+            None
+        );
         remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
         assert!(remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur));
+        assert_eq!(
+            remote_ctx.lazy_pattern_offload_reason(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+            Some(RemoteDecisionReason::LazyPatternBlocksSize)
+        );
         #[derive(Debug)]
         struct Case {
             processed_size: usize,
             process_duration: Duration,
-            should_offload: bool,
+            expected_reason: Option<RemoteDecisionReason>,
         }
         let cases = vec![
             Case {
                 processed_size: 50,
                 process_duration: short_process_dur,
-                should_offload: false,
+                expected_reason: None,
             },
             Case {
                 processed_size: 50,
                 process_duration: long_process_dur,
-                should_offload: true,
+                expected_reason: Some(RemoteDecisionReason::LazyPatternDuration),
             },
             Case {
                 processed_size: 101,
                 process_duration: short_process_dur,
-                should_offload: true,
+                expected_reason: Some(RemoteDecisionReason::LazyPatternBlocksSize),
             },
             Case {
                 processed_size: 101,
                 process_duration: long_process_dur,
-                should_offload: true,
+                expected_reason: Some(RemoteDecisionReason::LazyPatternBlocksSize),
             },
         ];
         for case in cases {
@@ -1964,8 +2147,8 @@ mod tests {
                 );
             }
             assert_eq!(
-                remote_ctx.should_offload(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
-                case.should_offload,
+                remote_ctx.lazy_pattern_offload_reason(&tbl_pattern, cfg_min_blocks, cfg_min_dur),
+                case.expected_reason,
                 "case: {:?}",
                 case
             );
@@ -1994,6 +2177,42 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_offload_without_load_aware_reports_eligibility_reason() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                false,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+
+        for reason in [
+            RemoteDecisionReason::BlocksSize,
+            RemoteDecisionReason::NumRanges,
+            RemoteDecisionReason::LongQueryBlocksSize,
+            RemoteDecisionReason::LazyPatternBlocksSize,
+            RemoteDecisionReason::LazyPatternDuration,
+        ] {
+            assert_eq!(
+                remote_ctx.remote_decision_for_request(RemoteBlocksSize::Estimated(200), 1, reason),
+                RemoteDecision::Remote(reason)
+            );
+        }
+    }
+
+    #[test]
     fn test_load_aware_remote_offload_uses_cpu_hysteresis() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
@@ -2017,7 +2236,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2027,7 +2250,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.40);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2037,7 +2264,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.80);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -2047,7 +2278,11 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.40);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
@@ -2080,21 +2315,37 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.remote_decision_for_request(400, 1),
-            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(400),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceBlocksSize)
         );
         assert_eq!(
-            remote_ctx.remote_decision_for_request(800, 1),
-            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(800),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceBlocksSize)
         );
 
         remote_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
@@ -2119,7 +2370,11 @@ mod tests {
         );
         no_signal_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
-            no_signal_ctx.remote_decision_for_request(200, 1),
+            no_signal_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(
@@ -2152,8 +2407,45 @@ mod tests {
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 4),
-            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::RangeCountFallback(200),
+                4,
+                RemoteDecisionReason::NumRanges,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceNumRanges)
+        );
+    }
+
+    #[test]
+    fn test_load_aware_remote_offload_does_not_report_unmeasured_blocks_size() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                100,
+                4,
+            ),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::RangeCountFallback(100),
+                2,
+                RemoteDecisionReason::NumRanges,
+            ),
+            RemoteDecision::Remote(RemoteDecisionReason::NumRanges)
         );
     }
 
@@ -2214,7 +2506,11 @@ mod tests {
         sleep(Duration::from_millis(100));
 
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
@@ -2231,7 +2527,11 @@ mod tests {
         sleep(Duration::from_millis(100));
 
         assert_eq!(
-            remote_ctx.remote_decision_for_request(200, 1),
+            remote_ctx.remote_decision_for_request(
+                RemoteBlocksSize::Estimated(200),
+                1,
+                RemoteDecisionReason::BlocksSize,
+            ),
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(

@@ -13,7 +13,6 @@ use std::{
 use anyhow::bail;
 use bstr::ByteSlice;
 use bytes::Bytes;
-use causal_ts::CausalTsProviderImpl;
 use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{CloudWorker, local_gc::LocalGcConfig, native_br::NativeBrConfig};
 use dashmap::DashMap;
@@ -1460,13 +1459,6 @@ impl ServerCluster {
             warn!("remove panic region mark failed: {:?}", e; "path" => ?path);
         }
     }
-
-    pub fn get_causal_ts_provider(&self, store_id: u64) -> Option<&Arc<CausalTsProviderImpl>> {
-        self.servers
-            .values()
-            .find(|s| s.get_store_id() == store_id)
-            .and_then(|s| s.get_causal_ts_provider())
-    }
 }
 
 #[cfg(feature = "testexport")]
@@ -1722,9 +1714,8 @@ fn update_config_by_total_mem(
     let total_mem =
         (SysQuota::memory_limit_in_bytes() / nodes_count as u64) as f64 * memory_capacity_ratio;
 
-    config.storage.block_cache.capacity = Some(ReadableSize(
-        (total_mem * tikv::config::BLOCK_CACHE_RATE) as u64,
-    ));
+    config.storage.block_cache.capacity =
+        Some(ReadableSize((total_mem * tikv::config::BLOCK_CACHE_RATE) as u64).into());
 
     let soft_store_mem_limit = total_mem * tikv::storage::config::SOFT_STORE_MEM_LIMIT_RATE;
     let hard_store_mem_limit = total_mem * tikv::storage::config::HARD_STORE_MEM_LIMIT_RATE;

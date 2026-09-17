@@ -24,7 +24,9 @@ use tidb_query_common::storage::scanner::{
     DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US, ScanRescheduleOptions,
 };
 use tikv_util::{
-    config::{self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    config::{
+        self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize, cpu_tier_for_default_config,
+    },
     sys::SysQuota,
 };
 
@@ -302,13 +304,7 @@ impl TryFrom<String> for ExtraCfScanMode {
 }
 
 fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
-    // For example, a 16-core TiDB X machine reserves one core for sidecars,
-    // leaving a 15-core quota for TiKV.
-    const RESERVED_CPU_CORES: f64 = 1.0;
-
-    // TiDB X reserves one machine core for sidecars. Add it back before applying
-    // the original floor-based worker calculation.
-    (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).clamp(1, 8)
+    cpu_tier_for_default_config(cpu_quota, 2).clamp(1, 8)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -368,6 +364,8 @@ pub struct Config {
     /// path.
     pub scheduler_async_resolve_lock_batch_interval: ReadableDuration,
     pub max_txn_file_locks_per_region: usize,
+    /// Tracks transactions against backup timestamps so backup barriers can
+    /// wait for in-flight commit records.
     #[online_config(skip)]
     pub check_backup_ts: bool,
     #[online_config(skip)]
@@ -421,7 +419,7 @@ impl Default for Config {
             enable_async_apply_prewrite: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
-            check_backup_ts: false,
+            check_backup_ts: true,
             api_version: 1,
             enable_ttl: false,
             extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
@@ -506,6 +504,9 @@ impl Config {
         if self.scheduler_low_priority_worker_pool_size.is_none() {
             let pool_size = std::cmp::max(1, self.scheduler_worker_pool_size / 4);
             self.scheduler_low_priority_worker_pool_size = Some(pool_size);
+        }
+        if let Some(capacity) = self.block_cache.capacity {
+            BlockCacheConfig::validate_capacity(capacity)?;
         }
         self.flow_control.validate()?;
         self.io_rate_limit.validate()?;
@@ -664,7 +665,7 @@ impl FlowControlConfig {
 pub struct BlockCacheConfig {
     #[online_config(skip)]
     pub shared: bool,
-    pub capacity: Option<ReadableSize>,
+    pub capacity: Option<AbsoluteOrPercentSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,
     #[online_config(skip)]
@@ -689,9 +690,33 @@ impl Default for BlockCacheConfig {
 }
 
 impl BlockCacheConfig {
-    pub fn default_capacity() -> ReadableSize {
-        let total_mem = SysQuota::memory_limit_in_bytes();
-        ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
+    /// Returns the default block cache capacity as a percentage of the
+    /// process-visible memory quota.
+    pub fn default_capacity() -> AbsoluteOrPercentSize {
+        AbsoluteOrPercentSize::Percent(BLOCK_CACHE_RATE * 100.0)
+    }
+
+    /// Validates a block cache capacity before startup or an online update.
+    /// Percentage capacities must be finite and in the range `[0, 100]`;
+    /// absolute capacities retain their legacy handling in KVEngine.
+    pub fn validate_capacity(capacity: AbsoluteOrPercentSize) -> Result<(), Box<dyn Error>> {
+        if let AbsoluteOrPercentSize::Percent(percent) = capacity {
+            if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+                return Err(format!(
+                    "storage.block-cache.capacity percentage must be finite and between 0 and 100, got {percent}%"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves the configured block cache capacity against the process-visible
+    /// memory quota when the capacity is applied.
+    pub fn capacity_in_bytes(&self) -> u64 {
+        self.capacity
+            .unwrap_or_else(Self::default_capacity)
+            .as_memory_size()
     }
 }
 
@@ -843,6 +868,56 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_block_cache_capacity() {
+        let cfg = BlockCacheConfig::default();
+        assert_eq!(
+            cfg.capacity,
+            Some(AbsoluteOrPercentSize::Percent(BLOCK_CACHE_RATE * 100.0))
+        );
+        assert_eq!(
+            cfg.capacity_in_bytes(),
+            (SysQuota::memory_limit_in_bytes() as f64 * BLOCK_CACHE_RATE) as u64
+        );
+
+        let cfg: BlockCacheConfig = toml::from_str("capacity = \"20%\"").unwrap();
+        assert_eq!(
+            cfg.capacity_in_bytes(),
+            SysQuota::memory_limit_in_bytes() / 5
+        );
+
+        let cfg: BlockCacheConfig = toml::from_str("capacity = \"8GiB\"").unwrap();
+        assert_eq!(cfg.capacity_in_bytes(), ReadableSize::gb(8).0);
+    }
+
+    #[test]
+    fn test_validate_block_cache_capacity() {
+        for capacity in ["0%", "100%", "0B", "8GiB"] {
+            let mut cfg = Config::default();
+            cfg.block_cache.capacity = Some(capacity.parse().unwrap());
+            cfg.validate().unwrap();
+        }
+
+        for capacity in ["-1%", "100.1%", "NaN%", "inf%"] {
+            let mut cfg = Config::default();
+            cfg.block_cache.capacity = Some(capacity.parse().unwrap());
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "storage.block-cache.capacity percentage must be finite and between 0 and 100"
+                ),
+                "capacity: {}, error: {}",
+                capacity,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_backup_ts_enabled_by_default() {
+        assert!(Config::default().check_backup_ts);
+    }
 
     #[test]
     fn test_validate_storage_config() {

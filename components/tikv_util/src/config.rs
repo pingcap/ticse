@@ -40,6 +40,22 @@ pub enum ConfigError {
     FileSystem(String),
 }
 
+const SIDECAR_RESERVED_CPU_CORES: f64 = 1.0;
+
+/// Maps TiKV's sidecar-reduced CPU quota to a nominal CPU sizing tier.
+///
+/// TiDB X reserves one CPU core for sidecars. Configuration defaults use the
+/// original machine-size tiers, so this restores that core before applying
+/// floor division. This helper is for sizing defaults, not CPU accounting.
+///
+/// # Panics
+///
+/// Panics if `cores_per_tier` is zero.
+pub fn cpu_tier_for_default_config(cpu_quota: f64, cores_per_tier: usize) -> usize {
+    assert!(cores_per_tier > 0);
+    ((cpu_quota + SIDECAR_RESERVED_CPU_CORES) / cores_per_tier as f64).floor() as usize
+}
+
 const UNIT: u64 = 1;
 
 const BINARY_DATA_MAGNITUDE: u64 = 1024;
@@ -427,7 +443,7 @@ impl From<f64> for AbsoluteOrPercentSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Default)]
 pub struct ReadableDuration(pub Duration);
 
 impl Add for ReadableDuration {
@@ -1769,6 +1785,23 @@ mod tests {
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_cpu_tier_for_default_config() {
+        assert_eq!(cpu_tier_for_default_config(3.0, 4), 1);
+        assert_eq!(cpu_tier_for_default_config(7.0, 8), 1);
+        assert_eq!(cpu_tier_for_default_config(15.0, 8), 2);
+        assert_eq!(cpu_tier_for_default_config(31.0, 8), 4);
+
+        // Fractional quotas do not advance to the next nominal tier.
+        assert_eq!(cpu_tier_for_default_config(8.1, 8), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cores_per_tier > 0")]
+    fn test_cpu_tier_for_default_config_rejects_zero_tier_size() {
+        cpu_tier_for_default_config(7.0, 0);
+    }
 
     #[test]
     fn test_readable_size() {
