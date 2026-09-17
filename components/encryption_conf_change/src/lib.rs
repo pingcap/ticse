@@ -247,6 +247,9 @@ pub enum CmekAutoRotateAction {
     /// Generate a new encryption meta if the current data key is older than
     /// `rotation_period`.
     GenerateMeta { rotation_period: Duration },
+    /// The keyspace is disabled with no pending rollout; do not generate new
+    /// encryption meta until it is enabled again.
+    SkipDisabledKeyspace,
     /// The keyspace is archived or tombstone; neither generate encryption meta
     /// nor start a pending rollout.
     SkipTerminalKeyspace,
@@ -319,6 +322,11 @@ impl PdKeyspaceEncryptionStatus {
         }
         if self.meta_state.next_file_id != 0 {
             return CmekAutoRotateAction::StartPendingRollout;
+        }
+        // Disabled keyspaces may finish a pending rollout, but must not start
+        // a new rotation. PD still permits their config updates for finalization.
+        if self.keyspace_state == KeyspaceState::Disabled {
+            return CmekAutoRotateAction::SkipDisabledKeyspace;
         }
         CmekAutoRotateAction::GenerateMeta {
             rotation_period: rotation_period.max(min_rotation_period),
@@ -2695,12 +2703,21 @@ mod tests {
             ),
             (false, Some(period), 0, KeyspaceState::Enabled, Disabled),
             (false, Some(period), 11, KeyspaceState::Enabled, Disabled),
+            (true, None, 11, KeyspaceState::Disabled, Disabled),
+            (false, Some(period), 11, KeyspaceState::Disabled, Disabled),
             // Opted in with a pending rollout; terminal keyspaces are skipped.
             (
                 true,
                 Some(period),
                 11,
                 KeyspaceState::Enabled,
+                StartPendingRollout,
+            ),
+            (
+                true,
+                Some(period),
+                11,
+                KeyspaceState::Disabled,
                 StartPendingRollout,
             ),
             (
@@ -2732,9 +2749,7 @@ mod tests {
                 Some(period),
                 0,
                 KeyspaceState::Disabled,
-                GenerateMeta {
-                    rotation_period: period,
-                },
+                SkipDisabledKeyspace,
             ),
             (
                 true,

@@ -1164,6 +1164,7 @@ pub struct PdRunner {
     /// Active auto-rotate loops keyed by `keyspace_id`. Only populated on the
     /// anchor region's leader and cleared when leadership moves away.
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
+    enable_cmek_auto_rotation: bool,
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
@@ -1516,6 +1517,7 @@ impl PdRunner {
             pd_client,
             encryption_conf_change_mgr,
             cmek_auto_rotate_tasks: HashMap::default(),
+            enable_cmek_auto_rotation: cfg.enable_cmek_auto_rotation,
             router,
             cold_store_liveness,
             store_heartbeat_interval,
@@ -1574,6 +1576,9 @@ impl PdRunner {
     /// active. Safe to call repeatedly — a
     /// missing or already-finished task is (re)created.
     fn ensure_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
+        if !self.enable_cmek_auto_rotation {
+            return;
+        }
         if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
             return;
         }
@@ -3172,6 +3177,8 @@ fn aggregate_keyspace_storage_size_metrics<'a>(
 /// - `StartPendingRollout`: asks the owner store to run the pending rollout via
 ///   `request_start_rollout_job_on_owner`. Owner-failover is handled inside the
 ///   manager, not here.
+/// - `SkipDisabledKeyspace`: disabled keyspaces without a pending rollout wait
+///   until they are enabled again before generating new meta.
 /// - `SkipTerminalKeyspace`: archived / tombstone keyspaces neither get new
 ///   meta nor start pending rollouts.
 ///
@@ -3262,9 +3269,10 @@ async fn run_cmek_auto_rotate_loop(
         let action = status.cmek_auto_rotate_action(cmek_auto_rotate_min_rotation_period());
         let start_rollout = match action {
             CmekAutoRotateAction::Disabled => false,
-            CmekAutoRotateAction::SkipTerminalKeyspace => {
+            CmekAutoRotateAction::SkipDisabledKeyspace
+            | CmekAutoRotateAction::SkipTerminalKeyspace => {
                 debug!(
-                    "[CMEK] auto rotate: skip terminal keyspace";
+                    "[CMEK] auto rotate: skip keyspace due to state";
                     "keyspace_id" => keyspace_id,
                     "keyspace_state" => ?status.keyspace_state,
                 );

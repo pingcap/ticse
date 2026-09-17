@@ -1,6 +1,13 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{thread, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use cloud_encryption::KeyspaceEncryptionConfig;
 use encryption_conf_change::{
@@ -17,7 +24,7 @@ use tikv::config::TikvConfig;
 use tikv_util::info;
 use tokio::runtime::Runtime;
 
-use super::new_security_config;
+use super::{FailpointGuard, new_security_config};
 
 const AUTO_ROTATE_FAILPOINT: &str = "mock_cmek_auto_rotate_check_interval";
 const AUTO_ROTATE_MIN_PERIOD_FAILPOINT: &str = "mock_cmek_auto_rotate_min_rotation_period";
@@ -79,8 +86,8 @@ fn read_shard_current_file_id(cluster: &ServerCluster, node_id: u16, region_id: 
 ///    keyspace's initial encryption meta has `current_file_id = F0`.
 /// 3. Wait a little over the rotation period so the data key is old enough to
 ///    exceed `max_data_key_age` when the loop asks to rotate.
-/// 4. Write `encryption_meta_data_rotation_period=1s` into PD — this is the
-///    only switch that turns auto rotation on for the keyspace.
+/// 4. Write `encryption_meta_data_rotation_period=1s` into PD to opt the
+///    keyspace in after enabling the store-level auto-rotation switch.
 /// 5. Assert the auto loop rotates at least once: PD's `current_file_id`
 ///    advances past `F0` and `next_file_id` falls back to 0 (finalized).
 /// 6. Assert the shard picks up the new `current_file_id` too.
@@ -106,6 +113,7 @@ fn test_cmek_data_key_auto_rotate_end_to_end() {
     let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config_clone.clone();
         conf.security = new_security_config();
+        conf.raft_store.enable_cmek_auto_rotation = true;
     })
     .pd_server_cnt(1)
     .build();
@@ -215,6 +223,7 @@ fn test_cmek_data_key_auto_rotate_idle_check_uses_rotation_period() {
     let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config_clone.clone();
         conf.security = new_security_config();
+        conf.raft_store.enable_cmek_auto_rotation = true;
     })
     .pd_server_cnt(1)
     .build();
@@ -302,6 +311,7 @@ fn test_cmek_auto_rotate_needs_rotation_period_to_start_pending_rollout() {
     let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config_clone.clone();
         conf.security = new_security_config();
+        conf.raft_store.enable_cmek_auto_rotation = true;
     })
     .pd_server_cnt(1)
     .build();
@@ -394,6 +404,124 @@ fn test_cmek_auto_rotate_needs_rotation_period_to_start_pending_rollout() {
 
     fail::remove(AUTO_ROTATE_FAILPOINT);
     fail::remove(AUTO_ROTATE_MIN_PERIOD_FAILPOINT);
+
+    drop(cluster);
+    oss.graceful_shutdown();
+}
+
+/// The default store-level switch prevents background task creation, including
+/// heartbeat retries, while explicit rotation and rollout requests still work.
+#[test]
+fn test_cmek_auto_rotation_disabled_by_default_allows_manual_rotation() {
+    test_util::init_log_for_test();
+
+    let keyspace_id = 1u32;
+    let loop_entries = Arc::new(AtomicUsize::new(0));
+    let loop_entries_clone = loop_entries.clone();
+    // The loop reads its check interval before sleeping or querying PD. Count
+    // those reads to catch task creation even if it skips rotation later.
+    let _failpoint_guard = FailpointGuard::new().cfg_callback(AUTO_ROTATE_FAILPOINT, move || {
+        loop_entries_clone.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let (_base_dir, mut oss, dfs_config) =
+        prepare_dfs("test_cmek_auto_rotation_disabled_by_default");
+    let nodes = alloc_node_id_vec(1);
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config.clone();
+        conf.security = new_security_config();
+        assert!(!conf.raft_store.enable_cmek_auto_rotation);
+    })
+    .pd_server_cnt(1)
+    .build();
+
+    let node_id = nodes[0];
+    let pd_client = cluster.get_pd_client();
+    let runtime = Runtime::new().unwrap();
+    create_keyspace_meta(&cluster, keyspace_id, &runtime);
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Enable rotation in PD before the anchor becomes leader. The store-level
+    // default must prevent both role changes and later heartbeats from spawning
+    // a loop, regardless of this keyspace's configuration.
+    let mut patch = std::collections::HashMap::new();
+    patch.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD.to_owned(),
+        Some("1s".to_owned()),
+    );
+    runtime
+        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch, None))
+        .unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+    let region_id =
+        wait_for_anchor_region_ready(&cluster, node_id, pd_client.as_ref(), keyspace_id);
+    let baseline_file_id = read_shard_current_file_id(&cluster, node_id, region_id);
+
+    // Manual metadata generation must remain available while automatic
+    // scheduling is disabled.
+    let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);
+    let gen_result = runtime
+        .block_on(mgr.handle_gen_meta(GenMetaRequest {
+            keyspace_id,
+            mode: EncryptionMetaGenMode::RotateDataKey {
+                max_data_key_age: None,
+            },
+        }))
+        .unwrap();
+    assert!(gen_result.pd_updated);
+    let staged_file_id = gen_result.pd_after.next_file_id;
+    assert!(staged_file_id > baseline_file_id);
+
+    // The test cluster sends leader heartbeats every 100ms. Allow several
+    // heartbeats to exercise task creation before starting the rollout manually.
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(loop_entries.load(Ordering::SeqCst), 0);
+    let status = mgr
+        .load_keyspace_encryption_status_from_pd(keyspace_id)
+        .unwrap();
+    assert_eq!(status.meta_state.next_file_id, staged_file_id);
+    assert_eq!(
+        status.meta_state.current_file_id,
+        gen_result.pd_after.current_file_id
+    );
+    assert_eq!(
+        read_shard_current_file_id(&cluster, node_id, region_id),
+        baseline_file_id
+    );
+
+    let response = runtime
+        .block_on(mgr.request_start_rollout_job_on_owner(keyspace_id))
+        .unwrap();
+    assert!(response.started);
+    let rolled_out = try_wait(
+        || {
+            let status = mgr
+                .load_keyspace_encryption_status_from_pd(keyspace_id)
+                .unwrap();
+            status.meta_state.current_file_id == staged_file_id
+                && status.meta_state.next_file_id == 0
+                && read_shard_current_file_id(&cluster, node_id, region_id) == staged_file_id
+        },
+        30,
+    );
+    assert!(
+        rolled_out,
+        "manual rotation should finalize in PD and the shard"
+    );
+    assert_eq!(loop_entries.load(Ordering::SeqCst), 0);
 
     drop(cluster);
     oss.graceful_shutdown();
