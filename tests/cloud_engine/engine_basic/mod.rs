@@ -21,6 +21,7 @@ use pd_client::PdClient;
 use protobuf::Message;
 use replication_worker::CdcApplyObserver;
 use rfstore::store::ApplyContext;
+use rstest::rstest;
 use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, MutateOptions, TxnMutations},
@@ -65,14 +66,25 @@ fn test_split_by_key() {
         conf.coprocessor.region_split_keys = Some(3);
     });
     let mut client = cluster.new_client();
+    // Automatic data splits must run inside a valid keyspace. The surrounding
+    // cross-keyspace regions are empty and are not part of the split count.
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
     client.put_kv(0..5, i_to_key, i_to_key);
     let engine = cluster.get_kvengine(node_id);
-    let _ = try_wait(|| engine.get_all_shard_id_vers().len() == 2, 10);
-    let shard_stats = engine.get_all_shard_stats();
+    let keyspace_stats = || {
+        engine
+            .get_all_shard_stats()
+            .into_iter()
+            .filter(|stats| stats.keyspace == keyspace_id)
+            .collect::<Vec<_>>()
+    };
+    let _ = try_wait(|| keyspace_stats().len() == 2, 10);
+    let shard_stats = keyspace_stats();
     assert!(shard_stats.len() == 2, "{:?}", &shard_stats);
     client.put_kv(6..15, i_to_key, i_to_key);
-    let _ = try_wait(|| engine.get_all_shard_id_vers().len() == 5, 10);
-    let shard_stats = engine.get_all_shard_stats();
+    let _ = try_wait(|| keyspace_stats().len() == 5, 10);
+    let shard_stats = keyspace_stats();
     assert!(shard_stats.len() == 5, "{:?}", &shard_stats);
     cluster.stop();
 }
@@ -96,6 +108,143 @@ fn test_split_whole_keyspace() {
     let shard = kv.get_shard(region.id).unwrap();
     let stats = shard.get_stats();
     assert_eq!(stats.kv_size, 0);
+    cluster.stop();
+}
+
+#[rstest]
+#[case::bounded(Some(42), Some(46))]
+#[case::unbounded_start(None, Some(46))]
+#[case::unbounded_end(Some(42), None)]
+#[case::unbounded(None, None)]
+fn test_split_clears_cross_keyspace_children(
+    #[case] start_keyspace: Option<u32>,
+    #[case] end_keyspace: Option<u32>,
+) {
+    test_util::init_log_for_test();
+    let nodes = test_cloud_server::alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+    let pd = cluster.get_pd_client();
+    let mut client = cluster.new_client();
+    let left_key = crate::generate_keyspace_key(42);
+    let right_key = crate::generate_keyspace_key(45);
+    let bounds = [start_keyspace, end_keyspace]
+        .iter()
+        .flatten()
+        .map(|&id| encode_bytes(&ApiV2::get_txn_keyspace_prefix(id)))
+        .collect::<Vec<_>>();
+    if !bounds.is_empty() {
+        block_on(pd.split_regions_with_retry(bounds, Duration::from_secs(30))).unwrap();
+    }
+    cluster.wait_region_replicated(&left_key(0), 3);
+    let parent = pd.get_region(&encode_bytes(&left_key(0))).unwrap();
+
+    // Artificially seed historical residue; valid keyspaces never write into
+    // a cross-keyspace region. Keep data in both SSTs and the live memtable.
+    client.put_kv(0..3, &left_key, |_| b"stale SST".to_vec());
+    client.put_kv(0..3, &right_key, |_| b"stale SST".to_vec());
+    cluster.flush_memtable(parent.id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(parent.id, Duration::from_secs(30)));
+    client.put_kv(3..6, &left_key, |_| b"stale memtable".to_vec());
+    client.put_kv(3..6, &right_key, |_| b"stale memtable".to_vec());
+
+    // Both children still span keyspaces, including the child retaining the
+    // parent ID. A manual split must discard inherited data on every replica.
+    block_on(pd.split_regions_with_retry(
+        vec![encode_bytes(&ApiV2::get_txn_keyspace_prefix(44))],
+        Duration::from_secs(30),
+    ))
+    .unwrap();
+    let children = [
+        pd.get_region(&encode_bytes(&left_key(0))).unwrap(),
+        pd.get_region(&encode_bytes(&right_key(0))).unwrap(),
+    ];
+    assert_ne!(children[0].id, children[1].id);
+    assert!(children.iter().any(|child| child.id == parent.id));
+    must_wait(
+        || {
+            nodes.iter().all(|&node| {
+                let engine = cluster.get_kvengine(node);
+                children.iter().all(|child| {
+                    engine.get_shard(child.id).is_some_and(|shard| {
+                        shard.ver == child.get_region_epoch().version && shard.get_initial_flushed()
+                    })
+                })
+            })
+        },
+        30,
+        || "wait for split children on every replica".to_owned(),
+    );
+    for &node in &nodes {
+        let engine = cluster.get_kvengine(node);
+        let raft = cluster.get_rfengine(node);
+        for child in &children {
+            assert!(
+                engine
+                    .get_shard(child.id)
+                    .unwrap()
+                    .get_all_files()
+                    .is_empty()
+            );
+            let peer_id = raft.get_region_peer_map()[&child.id];
+            let cs = rfstore::store::peer_storage::load_raft_engine_meta(&raft, peer_id).unwrap();
+            assert!(cs.get_snapshot().get_l0_creates().is_empty());
+            assert!(cs.get_snapshot().get_table_creates().is_empty());
+        }
+        for i in 0..6 {
+            for key in [left_key(i), right_key(i)] {
+                assert!(
+                    !cluster
+                        .get_snap(node, &key)
+                        .get(kvengine::WRITE_CF, &key, u64::MAX)
+                        .exists()
+                );
+            }
+        }
+    }
+
+    // A later restart must retain the empty persisted split state.
+    cluster.restart_node(nodes[0], Duration::ZERO, false, |_, _| {});
+    for i in 0..6 {
+        for key in [left_key(i), right_key(i)] {
+            assert!(
+                !cluster
+                    .get_snap(nodes[0], &key)
+                    .get(kvengine::WRITE_CF, &key, u64::MAX)
+                    .exists()
+            );
+        }
+    }
+    cluster.stop();
+}
+
+#[test]
+fn test_split_preserves_partial_keyspace_children() {
+    let node = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node], |_, _| {});
+    let mut client = cluster.new_client();
+    let key = crate::generate_keyspace_key(42);
+    client.split_keyspace(42);
+    client.put_kv(0..3, &key, |_| b"keep SST".to_vec());
+    let region_id = client.get_region_id(&key(0));
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(30)));
+    client.put_kv(3..6, &key, |_| b"keep memtable".to_vec());
+
+    // The right child's exclusive end is the next keyspace prefix, but it
+    // still belongs entirely to keyspace 42 and must retain its data.
+    client.split(&key(3));
+    for i in 0..6 {
+        let expected = if i < 3 {
+            b"keep SST".to_vec()
+        } else {
+            b"keep memtable".to_vec()
+        };
+        assert_eq!(
+            client.get_key_version(&key(i), u64::MAX).unwrap(),
+            Some(expected)
+        );
+    }
     cluster.stop();
 }
 

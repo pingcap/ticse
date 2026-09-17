@@ -13,7 +13,7 @@ use std::{
 
 use api_version::{
     ApiV2, KeyMode, KvFormat,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, TXN_KEY_PREFIX, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
@@ -147,11 +147,11 @@ impl Engine {
             .map(|l0| l0.id())
             .collect();
         for new_shard in &new_shards {
-            if is_whole_keyspace_range(
+            if need_clear_region_data_on_split(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
             ) {
-                // The newly split keyspace should be empty.
+                // Whole keyspaces and ranges spanning keyspaces must start empty.
                 continue;
             }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());
@@ -987,6 +987,20 @@ pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
     split_keys.len()
 }
 
+/// Whether a split child must discard parent data. Whole keyspaces and ranges
+/// spanning keyspaces cannot contain valid inherited data. The exclusive end
+/// at the next keyspace prefix still belongs to the preceding keyspace.
+pub fn need_clear_region_data_on_split(start: &[u8], end: &[u8]) -> bool {
+    if is_whole_keyspace_range(start, end) {
+        return true;
+    }
+    let keyspace_end = match ApiV2::get_keyspace_prefix(start) {
+        Some(mut prefix) => (prefix.get_u32() + 1).to_be_bytes(),
+        None => [TXN_KEY_PREFIX, 0, 0, 0],
+    };
+    start < keyspace_end.as_slice() && (end.is_empty() || end > keyspace_end.as_slice())
+}
+
 /// Whether to clear the data of source and/or target regions on merge.
 ///
 /// Merging regions of different keyspaces only happens when the keyspace(s)
@@ -1053,6 +1067,33 @@ mod tests {
         DataBound, InnerKey,
         fts::test_util::{new_ded, new_packed},
     };
+
+    #[test]
+    fn test_need_clear_region_data_on_split() {
+        let cases: &[(&[u8], &[u8], bool)] = &[
+            (b"x\x00\x00\x2aa", b"x\x00\x00\x2ab", false),
+            (b"x\x00\x00\x2a", b"x\x00\x00\x2b", true),
+            (b"x\x00\x00\x2aa", b"x\x00\x00\x2b", false),
+            (b"x\x00\x00\x2a", b"x\x00\x00\x2c", true),
+            (b"x\x00\x00\x2aa", b"x\x00\x00\x2ba", true),
+            (b"x\x00\xff\xffa", b"x\x01\x00\x00", false),
+            (b"x\x00\xff\xffa", b"x\x01\x00\x00a", true),
+            (b"", b"t", false),
+            (b"", b"x\x00\x00\x00", false),
+            (b"", b"x\x00\x00\x01", true),
+            (b"", GLOBAL_SHARD_END_KEY, true),
+            (b"x\x00\x00\x2a", GLOBAL_SHARD_END_KEY, true),
+            (b"x\x00\x00\x2a", b"", true),
+            (b"y", b"", false),
+        ];
+        for &(start, end, expected) in cases {
+            assert_eq!(
+                need_clear_region_data_on_split(start, end),
+                expected,
+                "range [{start:?}, {end:?})"
+            );
+        }
+    }
 
     #[test]
     fn test_need_clear_region_data_on_merge() {

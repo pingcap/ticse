@@ -1179,7 +1179,7 @@ impl EngineCore {
 
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
         debug_assert!(cs.has_restore_shard());
-        // An empty restore used by unsafe recover clear has no schema restore version.
+        debug_assert!(cs.get_restore_version() > 0);
         // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();

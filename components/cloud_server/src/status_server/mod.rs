@@ -71,7 +71,6 @@ use rfstore::{
         Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
         TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
-        raw_end_key, raw_start_key,
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
     },
@@ -87,7 +86,7 @@ use tikv::{
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
-    codec::bytes::encode_bytes,
+    codec::bytes::{decode_bytes, encode_bytes},
     config::{AbsoluteOrPercentSize, ReadableSize, VersionTrack},
     future::paired_future_callback,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
@@ -486,13 +485,18 @@ impl StatusServer {
             PeerState::Normal,
             None,
         );
+        let mut enc_start_key = region_local_state.get_region().get_start_key();
+        let mut enc_end_key = region_local_state.get_region().get_end_key();
+        let start_key = decode_bytes(&mut enc_start_key, false).unwrap();
+        let end_key = decode_bytes(&mut enc_end_key, false).unwrap();
+
         let mut cs = new_cs.unwrap_or_default();
         cs.set_shard_id(region_id);
         cs.set_shard_ver(ver);
         cs.set_sequence(index);
         let snap = cs.mut_snapshot();
-        snap.set_outer_start(raw_start_key(region_local_state.get_region()));
-        snap.set_outer_end(raw_end_key(region_local_state.get_region()));
+        snap.set_outer_start(start_key.to_vec());
+        snap.set_outer_end(end_key.to_vec());
         snap.set_inner_key_off(inner_key_off);
         snap.set_data_sequence(index);
         let props = snap.mut_properties();
@@ -2118,14 +2122,13 @@ impl StatusServer {
 
     // URI: /unsafe_recover/clear?cluster_id=xxx&[keyspace_id=xxx[&table_id=xxx]][&
     // region_id=xxx]
-    // The selector must match exactly one region. The request body can be empty
-    // or a DelegateResponse containing a ChangeSet without a parent, which is
-    // used instead of an empty ChangeSet.
+    // The request body can be empty or a DelegateResponse protobuf message.
+    // If the request body is provided, it only support single region clear, and the
+    // ChangeSet in the body will be used instead of empty ChangeSet.
     async fn unsafe_recover(
         req: Request<Body>,
         rf: &RfEngine,
         engine: &kvengine::Engine,
-        router: RaftRouter,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp =
             |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned() + "\n");
@@ -2200,14 +2203,14 @@ impl StatusServer {
         };
 
         let target_regions_len = target_regions.len();
-        if target_regions_len != 1 {
-            return Ok(bad_request_resp(
-                "unsafe recover clear only supports a single region",
-            ));
-        }
         let mut wb = WriteBatch::new();
         let body = hyper::body::to_bytes(req.into_body()).await?;
         let cs_snap = if !body.is_empty() {
+            if target_regions_len != 1 {
+                return Ok(bad_request_resp(
+                    "body not empty only support single region clear",
+                ));
+            }
             let (_, target_shard_id, target_shard_ver, _) = target_regions[0];
             let mut delegate_resp = DelegateResponse::default();
             delegate_resp.merge_from_bytes(body.chunk()).unwrap();
@@ -2215,11 +2218,6 @@ impl StatusServer {
             change_set
                 .merge_from_bytes(delegate_resp.get_snapshot())
                 .unwrap();
-            if change_set.has_parent() {
-                return Ok(bad_request_resp(
-                    "unsafe recover clear does not support snapshots with a parent",
-                ));
-            }
             if change_set.get_shard_id() != target_shard_id {
                 return Ok(bad_request_resp(&format!(
                     "body shard_id {} not match target {}",
@@ -2245,42 +2243,9 @@ impl StatusServer {
                 region_id, peer_id, shard_stats
             );
             if shard_stats.id != 0 {
-                let (cb, fut) = paired_future_callback();
-                router.send_casual_msg(
-                    region_id,
-                    CasualMessage::UnsafeRecoverClear {
-                        region_version,
-                        snapshot: cs_snap.as_ref().map(|cs| cs.get_snapshot().clone()),
-                        callback: Callback::write(Box::new(cb)),
-                    },
-                );
-                let res = match tokio::time::timeout(Duration::from_secs(60), fut).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(err)) => {
-                        return Ok(make_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            format!(
-                                "region {region_id} unsafe recover clear callback dropped: {err}"
-                            ),
-                        ));
-                    }
-                    Err(_) => {
-                        return Ok(make_response(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            format!(
-                                "region {region_id} unsafe recover clear timed out; completion is unknown"
-                            ),
-                        ));
-                    }
-                };
-                if res.response.get_header().has_error() {
-                    return Ok(bad_request_resp(&format!(
-                        "region {} unsafe recover clear failed: {:?}",
-                        region_id,
-                        res.response.get_header().get_error(),
-                    )));
-                }
-                continue;
+                return Ok(bad_request_resp(
+                    format!("region {} not in blacklist", region_id).as_str(),
+                ));
             }
 
             let old_raft_state = match Self::load_raft_state(rf, peer_id, region_version) {
@@ -4614,7 +4579,7 @@ impl StatusServer {
                                 Self::ingest_s3(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/unsafe_recover") => {
-                                Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine, ctx.router.clone()).await
+                                Self::unsafe_recover(req, &ctx.rfengine, &ctx.kvengine).await
                             }
                             (Method::POST, path) if path.starts_with("/major-compact") => {
                                 Self::major_compact(req, ctx).await

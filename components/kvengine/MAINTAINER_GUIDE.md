@@ -749,8 +749,7 @@ Why:
 - Ingest updates can adjust `columnar_table_ids` to force re-derivation
   of columnar data for that table id.
 - RestoreShard ChangeSets rebuild shard state from a snapshot and advance
-  the shard version to invalidate earlier ChangeSets. Online unsafe-recover
-  clear uses an empty snapshot, which may have no schema or restore version.
+  the shard version to invalidate earlier ChangeSets.
 
 Why:
 
@@ -1292,7 +1291,11 @@ Cleanup rules that matter to correctness:
 - Merged-engine replay may pass a small skip list of child shard IDs whose
   rfstore metadata write was intentionally skipped; kvengine must not
   materialize those stale child shards during `Engine::split`.
-- New shards share parent files until initial flush completes.
+- Partial single-keyspace children share parent files until initial flush.
+  Whole-keyspace and cross-keyspace children discard inherited data in both
+  metadata and live state. Splitting a cross-keyspace range can therefore clear
+  historical residue without a restart. An exclusive end at the next keyspace
+  prefix does not make a partial single-keyspace child cross-keyspace.
 - Split metadata must stay in exactly one encryption format per request.
   The code intentionally avoids mixing legacy-key and CMEK-metadata split
   payloads instead of building a combined compatibility bundle.
