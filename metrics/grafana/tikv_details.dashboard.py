@@ -2996,6 +2996,124 @@ def LocalReader() -> RowPanel:
     return layout.row_panel
 
 
+def SchedulerKeyspaceMetrics() -> RowPanel:
+    layout = Layout(title="Scheduler Keyspace Metrics")
+    selectors = ['name="sched-yatp-pool"', 'keyspace_id=~"$keyspace_id"']
+    labels = ["instance", "keyspace_id"]
+    prefix = "tikv_yatp_pool_keyspace_"
+
+    def histogram(title, metric, description, extra_selectors=(), unit=UNITS.SECONDS):
+        return graph_panel_histogram_quantiles(
+            title=title,
+            description=description,
+            yaxes=yaxes(left_format=unit),
+            metric=prefix + metric,
+            label_selectors=selectors + list(extra_selectors),
+            by_labels=labels,
+            hide_p9999=True,
+            hide_count=True,
+            additional_groupby=False,
+        )
+
+    layout.row(
+        [
+            histogram(
+                "Scheduler First Poll Wait",
+                "task_schedule_wait_duration_seconds",
+                "Submission to first poll, per task. Available with or without fairness.",
+                ['phase="first_poll"'],
+            ),
+            histogram(
+                "Scheduler Resume Queue Wait",
+                "task_schedule_wait_duration_seconds",
+                "Subsequent enqueue to dispatch, once per dispatch; excludes suspended I/O time and immediate repolls. Includes wakeups and cooperative rescheduling.",
+                ['phase="resume"'],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            histogram(
+                "Scheduler Poll CPU Duration",
+                "task_slice_cpu_duration_seconds",
+                "Thread CPU time inside each poll; includes work after an early RPC response.",
+            ),
+            histogram(
+                "Scheduler Poll Wall Duration",
+                "task_slice_wall_duration_seconds",
+                "Wall time inside each poll, excluding time suspended between polls. The cooperative time slice is a soft budget.",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Scheduler CPU and Poll Wall Time Rate",
+                description="CPU seconds/second measures cores consumed by task polls. Wall seconds/second measures poll occupancy, including preemption; neither includes suspended I/O time.",
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            prefix + metric, label_selectors=selectors, by_labels=labels
+                        ),
+                        legend_format=label + "-{{instance}}-KSID-{{keyspace_id}}",
+                        additional_groupby=False,
+                    )
+                    for metric, label in [
+                        ("task_slice_cpu_duration_seconds_sum", "CPU"),
+                        ("task_wall_seconds_total", "wall"),
+                    ]
+                ],
+            ),
+            histogram(
+                "Scheduler Fair Queue Wait",
+                "fair_queue_task_slice_wait_duration_seconds",
+                "Fairness only: enqueue to pop for each task slice. First enqueue and resumed slices are combined; slice counts are not RPC counts.",
+            ),
+        ]
+    )
+    layout.row(
+        [
+            histogram(
+                "Scheduler Fair Queue Length",
+                "fair_queue_length",
+                "Fairness only: per-keyspace runnable queue length sampled before each push, not an instantaneous gauge.",
+                unit=UNITS.SHORT,
+            ),
+            histogram(
+                "Scheduler Fair Queue Waited Slices",
+                "fair_queue_task_slice_waits",
+                "Fairness only: successful pool-wide pops while this slice was queued, including the same tenant.",
+                unit=UNITS.SHORT,
+            ),
+        ]
+    )
+    layout.row(
+        [
+            histogram(
+                "Scheduler Fair Scheduling Interval",
+                "fair_queue_task_slice_schedule_interval_seconds",
+                "Fairness only: time since the later of this tenant's previous pop and this slice's enqueue; excludes idle gaps without work.",
+            ),
+            graph_panel(
+                title="Scheduler Registered Keyspace Groups",
+                description="Registered fair-queue groups, including idle groups awaiting cleanup. Updated by periodic queue maintenance; not a count of currently runnable tenants.",
+                targets=[
+                    target(
+                        expr=expr_max(
+                            prefix + "fair_queue_group_count",
+                            label_selectors=['name="sched-yatp-pool"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                        additional_groupby=False,
+                    )
+                ],
+            ),
+        ]
+    )
+    return layout.row_panel
+
+
 def UnifiedReadPool() -> RowPanel:
     layout = Layout(title="Unified Read Pool")
     yatp_keyspace_label_selectors = [
@@ -10039,6 +10157,7 @@ dashboard = Dashboard(
         FlowControl(),
         Scheduler(),
         SchedulerWorkerPool(),
+        SchedulerKeyspaceMetrics(),
         Yatp(),
         SchedulerCommands(),
         CoprocessorOverview(),

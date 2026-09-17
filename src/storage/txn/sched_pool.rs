@@ -25,8 +25,9 @@ use tikv_util::{
     sys::{SysQuota, thread::ThreadBuildWrapper},
     task_reschedule::PollRescheduleContextGuard,
     yatp_pool::{
-        self, FuturePool, KeyspaceFairnessRecorder, PoolTicker, ScalableTokioHandle,
-        ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        self, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics, KeyspaceTaskObserver,
+        PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, TaskMetadata, YatpKeyspaceFairQueue,
+        YatpPoolBuilder,
     },
 };
 use tracker::TrackedFuture;
@@ -65,6 +66,7 @@ pub enum SchedPool {
         pool: FuturePool,
         fair_queue: Option<Arc<YatpKeyspaceFairQueue>>,
         fairness_config: SchedulerKeyspaceFairnessConfig,
+        keyspace_metrics: Option<Arc<KeyspaceMetrics>>,
     },
     Tokio {
         handle: ScalableTokioHandle,
@@ -75,28 +77,44 @@ pub enum SchedPool {
 /// Accounts every scheduler poll, including resumed and internal tasks. This
 /// observer is independent of request diagnostics and RPC lifetime.
 #[pin_project]
-struct FairSchedFuture<F> {
+struct ObserveSchedFuture<F> {
     #[pin]
     future: F,
-    recorder: KeyspaceFairnessRecorder,
+    recorder: Option<KeyspaceFairnessRecorder>,
+    metrics: Option<KeyspaceTaskObserver>,
 }
 
-impl<F: Future> Future for FairSchedFuture<F> {
+impl<F: Future> Future for ObserveSchedFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
         let cpu_start = ThreadTime::now();
         let wall_start = Instant::now();
-        this.recorder.precharge();
-        let slice = this.recorder.max_time_slice();
-        // Zero is the write-pool's queue-only policy. The read pool retains its
-        // existing semantics and always installs its configured slice.
-        let guard = (!slice.is_zero()).then(|| PollRescheduleContextGuard::new(wall_start, slice));
+        if let Some(metrics) = this.metrics.as_mut() {
+            metrics.on_poll_start();
+        }
+        if let Some(recorder) = this.recorder.as_ref() {
+            recorder.precharge();
+        }
+        // Observability alone must not enable cooperative checkpoints. Zero
+        // retains the write pool's queue-only fairness policy.
+        let guard = this
+            .recorder
+            .as_ref()
+            .map(KeyspaceFairnessRecorder::max_time_slice)
+            .filter(|slice| !slice.is_zero())
+            .map(|slice| PollRescheduleContextGuard::new(wall_start, slice));
         let result = this.future.poll(cx);
         drop(guard);
-        this.recorder
-            .observe_poll(cpu_start.elapsed(), wall_start.elapsed());
+        let cpu_time = cpu_start.elapsed();
+        let wall_time = wall_start.elapsed();
+        if let Some(recorder) = this.recorder.as_ref() {
+            recorder.observe_poll(cpu_time, wall_time);
+        }
+        if let Some(metrics) = this.metrics.as_ref() {
+            metrics.observe_poll(cpu_time, wall_time);
+        }
         result
     }
 }
@@ -135,6 +153,7 @@ impl SchedPool {
         feature_gate: FeatureGate,
         name_prefix: &str,
         fairness_config: SchedulerKeyspaceFairnessConfig,
+        enable_keyspace_metrics: bool,
     ) -> Self {
         let engine = Arc::new(Mutex::new(engine));
         // for low cpu quota env, set the max-thread-count as 4 to allow potential cases
@@ -143,12 +162,15 @@ impl SchedPool {
             pool_size,
             std::cmp::max(4, SysQuota::cpu_cores_quota() as usize),
         );
+        let keyspace_metrics =
+            enable_keyspace_metrics.then(|| yatp_pool::create_keyspace_metrics(name_prefix));
         let mut builder = YatpPoolBuilder::new(SchedTicker {
             reporter: reporter.clone(),
         });
         builder
             .thread_count(1, pool_size, max_pool_size)
             .name_prefix(name_prefix)
+            .keyspace_metrics(keyspace_metrics.clone())
             // Safety: by setting `after_start` and `before_stop`, `FuturePool` ensures
             // the tls_engine invariants.
             .after_start(move || {
@@ -176,6 +198,7 @@ impl SchedPool {
             pool,
             fair_queue,
             fairness_config,
+            keyspace_metrics,
         }
     }
 
@@ -289,11 +312,33 @@ impl SchedPool {
                 pool,
                 fair_queue,
                 fairness_config,
+                keyspace_metrics,
             } => {
-                let Some(queue) = fair_queue else {
+                if fair_queue.is_none() && keyspace_metrics.is_none() {
                     return pool.spawn(tracked_future);
+                }
+                let metrics = keyspace_metrics.as_ref().map(|metrics| {
+                    metrics.clear_inactive_keyspace_metrics_if_needed();
+                    KeyspaceTaskObserver::new(metrics.get_keyspace_metrics(keyspace_id))
+                });
+                let recorder = fair_queue.as_ref().map(|queue| {
+                    queue.maintain_queue_if_needed();
+                    KeyspaceFairnessRecorder::new(
+                        keyspace_id,
+                        queue.get_fairness_recorder(),
+                        fairness_config.use_wall_time,
+                        fairness_config.slice_precharge_us,
+                        Duration::from_micros(fairness_config.max_time_slice_us),
+                    )
+                });
+                let future = ObserveSchedFuture {
+                    future: tracked_future,
+                    recorder,
+                    metrics,
                 };
-                queue.maintain_queue_if_needed();
+                if fair_queue.is_none() {
+                    return pool.spawn(future);
+                }
                 // Priority orders tasks within the selected tenant. It does
                 // not bypass the outer keyspace virtual-time ordering.
                 let fixed_level = match priority {
@@ -309,16 +354,6 @@ impl SchedPool {
                         fair_cpu_admission: None,
                     },
                 );
-                let future = FairSchedFuture {
-                    future: tracked_future,
-                    recorder: KeyspaceFairnessRecorder::new(
-                        keyspace_id,
-                        queue.get_fairness_recorder(),
-                        fairness_config.use_wall_time,
-                        fairness_config.slice_precharge_us,
-                        Duration::from_micros(fairness_config.max_time_slice_us),
-                    ),
-                };
                 pool.spawn_with_extras(future, extras)
             }
             SchedPool::Tokio {
@@ -471,6 +506,7 @@ mod tests {
         SchedPool::Yatp {
             pool: FuturePool::from_pool(pool, name, 1, usize::MAX),
             fair_queue: Some(queue),
+            keyspace_metrics: None,
             fairness_config: SchedulerKeyspaceFairnessConfig {
                 enabled: true,
                 max_time_slice_us,
@@ -641,15 +677,16 @@ mod tests {
                     Poll::Ready(())
                 }
             });
-            let mut future = Box::pin(FairSchedFuture {
+            let mut future = Box::pin(ObserveSchedFuture {
+                metrics: None,
                 future,
-                recorder: KeyspaceFairnessRecorder::new(
+                recorder: Some(KeyspaceFairnessRecorder::new(
                     42,
                     charges.clone(),
                     true,
                     1_000_000_000,
                     Duration::from_micros(slice),
-                ),
+                )),
             });
             let waker = noop_waker();
             let mut cx = Context::from_waker(&waker);
@@ -662,6 +699,128 @@ mod tests {
                 *charges.0.lock().unwrap(),
                 vec![(42, true), (42, false), (42, true), (42, false)]
             );
+        }
+    }
+
+    fn keyspace_histogram(
+        name: &str,
+        pool: &str,
+        keyspace: &str,
+        phase: Option<&str>,
+    ) -> Option<prometheus::proto::Histogram> {
+        prometheus::gather()
+            .iter()
+            .find(|family| family.get_name() == name)?
+            .get_metric()
+            .iter()
+            .find(|metric| {
+                let labels = metric.get_label();
+                let has = |name: &str, value: &str| {
+                    labels
+                        .iter()
+                        .any(|label| label.get_name() == name && label.get_value() == value)
+                };
+                has("name", pool)
+                    && has("keyspace_id", keyspace)
+                    && phase.is_none_or(|phase| has("phase", phase))
+            })
+            .map(|metric| metric.get_histogram().clone())
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_metrics_cover_polls_after_response_with_and_without_fairness() {
+        const CPU: &str = "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds";
+        const WALL: &str = "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds";
+        const WAIT: &str = "tikv_yatp_pool_keyspace_task_schedule_wait_duration_seconds";
+        const QUEUE: &str = "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds";
+        for fairness in [false, true] {
+            for enabled in [false, true] {
+                let name = format!("sched-metrics-{fairness}-{enabled}");
+                let pool = SchedPool::new_yatp(
+                    TestEngineBuilder::new().build().unwrap(),
+                    1,
+                    TestReporter::default(),
+                    latest_feature_gate(),
+                    &name,
+                    SchedulerKeyspaceFairnessConfig {
+                        enabled: fairness,
+                        max_time_slice_us: 0,
+                        ..Default::default()
+                    },
+                    enabled,
+                );
+                let (early_tx, early_rx) = mpsc::channel();
+                let mut first_poll = true;
+                // An early response leaves the scheduler task pending on write
+                // completion; the following wake must remain attributed.
+                pool.spawn(
+                    poll_fn(move |cx| {
+                        assert!(!is_reschedule_context_active());
+                        if first_poll {
+                            first_poll = false;
+                            early_tx.send(cx.waker().clone()).unwrap();
+                            Poll::Pending
+                        } else {
+                            Poll::Ready(())
+                        }
+                    }),
+                    CommandPri::Normal,
+                    2,
+                    2,
+                )
+                .unwrap();
+                let waker = early_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                pool.spawn(async {}, CommandPri::Normal, 1, 1).unwrap();
+                let SchedPool::Yatp {
+                    pool: inner,
+                    keyspace_metrics,
+                    ..
+                } = &pool
+                else {
+                    unreachable!()
+                };
+                assert_eq!(keyspace_metrics.is_some(), enabled);
+                // Wait for both first polls to finish before emulating the
+                // durable-write callback, so immediate repoll cannot mask wake.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let first_polls_recorded = !enabled
+                        || keyspace_histogram(CPU, &name, "2", None)
+                            .is_some_and(|histogram| histogram.get_sample_count() == 1);
+                    if inner.get_running_task_count() == 1 && first_polls_recorded {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                waker.wake();
+                while inner.get_running_task_count() != 0 {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                inner.shutdown();
+                for (keyspace, polls, resumes) in [("1", 1, 0), ("2", 2, 1)] {
+                    for metric in [CPU, WALL] {
+                        let histogram = keyspace_histogram(metric, &name, keyspace, None);
+                        assert_eq!(
+                            histogram.as_ref().map(|h| h.get_sample_count()),
+                            enabled.then_some(polls)
+                        );
+                    }
+                    for (phase, count) in [("first_poll", 1), ("resume", resumes)] {
+                        let histogram = keyspace_histogram(WAIT, &name, keyspace, Some(phase));
+                        assert_eq!(
+                            histogram.as_ref().map(|h| h.get_sample_count()),
+                            enabled.then_some(count)
+                        );
+                    }
+                    let histogram = keyspace_histogram(QUEUE, &name, keyspace, None);
+                    assert_eq!(
+                        histogram.as_ref().map(|h| h.get_sample_count()),
+                        enabled.then_some(if fairness { polls } else { 0 })
+                    );
+                }
+            }
         }
     }
 

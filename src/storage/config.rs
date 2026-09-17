@@ -401,6 +401,11 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
+    /// Enables per-keyspace metrics for the separated YATP scheduler,
+    /// independently of fairness. Startup-only and off by default because
+    /// histogram cardinality scales with the number of active keyspaces.
+    #[online_config(skip)]
+    pub scheduler_enable_yatp_keyspace_metrics: bool,
     /// Runs the entire storage-side transactional KvGet task on the read pool.
     /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
@@ -479,6 +484,7 @@ impl Default for Config {
             // write latency and vice versa. See #3892.
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            scheduler_enable_yatp_keyspace_metrics: false,
             scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig::default(),
             enable_get_in_read_pool: false,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
@@ -575,6 +581,11 @@ impl Config {
             self.scheduler_low_priority_worker_pool_size = Some(pool_size);
         }
         self.flow_control.validate()?;
+        if self.scheduler_enable_yatp_keyspace_metrics
+            && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
+        {
+            return Err("storage.scheduler-enable-yatp-keyspace-metrics requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
+        }
         self.scheduler_keyspace_fairness.validate()?;
         if self.scheduler_keyspace_fairness.enabled
             && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
@@ -969,6 +980,23 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_scheduler_keyspace_metrics_are_opt_in_and_require_separated_yatp() {
+        assert!(!Config::default().scheduler_enable_yatp_keyspace_metrics);
+        for fairness in [false, true] {
+            for (separated, tokio) in [(false, false), (true, true), (true, false)] {
+                let mut config = Config::default();
+                config.use_separated_scheduler_pool = separated;
+                config.scheduler_use_tokio = tokio;
+                config.scheduler_keyspace_fairness.enabled = fairness;
+                config.scheduler_enable_yatp_keyspace_metrics = true;
+                assert_eq!(config.validate().is_ok(), separated && !tokio);
+                let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+                assert!(decoded.scheduler_enable_yatp_keyspace_metrics);
+            }
+        }
+    }
 
     #[test]
     fn test_scheduler_keyspace_fairness_requires_separated_yatp() {

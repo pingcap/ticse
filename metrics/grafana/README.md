@@ -9,3 +9,24 @@ To add or update panels on the dashboard, make your changes in
 `tikv_details.dashboard.py` and then run `./scripts/gen-tikv-details-dashboard`.
 
 Please avoid manually modifying `tikv_details.json`.
+
+## Keyspace scheduler panels
+
+The **Scheduler Keyspace Metrics** row in TiKV Details uses
+`name="sched-yatp-pool"` and preserves instance and keyspace attribution.
+Enable it with:
+
+```toml
+[storage]
+use-separated-scheduler-pool = true
+scheduler-use-tokio = false
+scheduler-enable-yatp-keyspace-metrics = true
+```
+
+This startup-only metrics switch is independent of scheduler fairness. Poll
+CPU/wall and first-poll/resume queue waits are available for ordinary YATP too;
+fair-queue metrics require `storage.scheduler-keyspace-fairness.enabled=true`.
+Queue-depth histograms sample before push; registered group counts include idle
+groups awaiting cleanup. Resume queue wait excludes suspended I/O time. Poll
+counts, dispatch counts, and RPC counts are different quantities. Keep the same
+metrics switch and instance/keyspace selection for off/on comparisons.
