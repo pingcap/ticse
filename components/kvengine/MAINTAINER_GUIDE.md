@@ -237,7 +237,8 @@ Why:
 - Shard pending operations track delayed actions such as delete prefixes,
   truncate_ts, trim_over_bound, manual major compaction, storage class changes,
   and GC of lock or extra CF files.
-- Pending ops are derived from shard properties and updated on apply.
+- Pending ops are derived from shard properties and updated on apply, except
+  the process-local schema-worker conversion flag used by status.
 - They drive compaction priority selection and background tasks.
 
 Why:
@@ -1037,6 +1038,12 @@ Why:
 - Schema updates arrive as UpdateSchemaMeta ChangeSets.
 - ShardData keeps `schema_version` and `restore_version`
   even if the schema file is temporarily unavailable.
+- Storage-class status reads the applied immediate tier and schema-worker
+  conversion flag under the same lock. Only the schema worker maintains this
+  flag from its pending/transiting entries; queued tasks and independent follower
+  apply work are not tracked. Future lifecycle rules do not block readiness.
+  Replicas retained during delayed destruction can postpone completion until
+  their dependent regions no longer need them for recovery.
 - `columnar_table_ids` tracks tables that have completed columnar major
   compaction, and influences conversion, vector index, and FTS scheduling.
 
@@ -1405,6 +1412,20 @@ Why:
   periodic data-size reporter loads one complete snapshot and is the sole
   runtime writer that performs those effects. Multiple updates before a report
   coalesce into the latest snapshot without a capacity-state mutex.
+- Manager options retain the original `IaCapacity`; creating the manager
+  resolves initial queue capacities and samples percentage disk limits after
+  creating the IA directories. The runtime snapshot retains only the raw disk
+  limit and last accepted physical capacity of the IA segment paths. Each cap
+  calculation resolves the limit from that snapshot, without a stored byte
+  limit to keep in sync. The existing rfstore storage-stats task samples the
+  IA paths and passes their physical total to the manager before reporting IA
+  data size. Online percentage updates use the cached total without filesystem
+  I/O and fail if no sample exists. Refresh and config publication retry against
+  the latest snapshot. Failed validation publishes nothing, and a completed
+  sample cannot restore
+  a replaced percentage setting. Absolute limits stay fixed; refresh still
+  caches their disk total for a later percentage update. Manual and memory-only
+  initialization does not opt into sampling.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
@@ -1495,15 +1516,34 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- S3-backed DFS also speaks the GCS XML API through the
+  `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
+  empty signing region to `auto`.
+- `DFS_GCS_AUTH_MODE=oauth` sends the process's own Google access token as a
+  bearer token and signs nothing; a static `DFS_S3_KEY_ID` still takes
+  precedence and is signed with SigV4. OAuth over an `http://` endpoint is
+  refused, because the token is a credential in plain text. AWS and OSS
+  credential selection is unchanged.
+- GCS logical deletion is the `x-goog-custom-time` stamp, read back by the
+  engine and matched by the bucket lifecycle rule; a rule cannot select on
+  metadata, which is why it is a timestamp and not a tag. `cse-ctl dfs-gc` only
+  marks, as on every other provider; the bucket rule reclaims. Undoing a marker
+  pins `x-goog-copy-source-generation` so the self-copy becomes a rewrite and
+  clears the stamp, which a plain metadata update cannot do; that read also
+  settles an attempt whose response was lost. `deleted` metadata from an earlier
+  version is still recognised. See [GCS operation](../../doc/features/gcs-s3.md).
 - `MultiPartUploader` owns DFS multipart upload state, bounds concurrent part
   uploads, and aborts unfinished uploads on drop. Multipart DFS primitives are
   async; the uploader keeps a synchronous buffering API for callers that only
   feed bytes and later hand off completion ownership.
 - S3 retry delays use one bounded exponential-backoff helper. It saturates
   defensively so malformed settings cannot overflow the retry calculation.
-- S3 multipart upload uses the same AWS CRC32 checksum representation as
-  single-object uploads. Uploaded part metadata carries the optional checksum
-  through to the complete request.
+- Object writes carry an integrity check the store verifies and rejects on
+  mismatch. AWS is sent CRC-32 as `x-amz-checksum-crc32` and GCS is sent CRC-32C
+  as `x-goog-hash`; the two are different polynomials, so `PutChecksum` records
+  which one a value was computed with and picks the header from that. Single
+  uploads and multipart parts use the same path. Only AWS repeats the checksum
+  in the complete request - GCS verifies each part as it arrives.
 
 ### 24.2 File Naming And Directories
 
@@ -1612,6 +1652,11 @@ Why:
   `0 <= miss <= lookup`.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the
+  common `is_err_retryable` predicate, using only bounded `error_class` labels.
+  It does not count multipart `NoSuchUpload` errors: multipart operations reject
+  those deterministic service errors through their stricter retry predicate,
+  while the common predicate classifies all service errors as retryable.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

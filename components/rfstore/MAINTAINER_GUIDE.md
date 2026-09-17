@@ -527,6 +527,25 @@ Callback management.
 - `PendingCmdQueue` keeps callbacks ordered by index and term.
 - Conf change callbacks are separated from normal callbacks.
 - Stale callbacks are notified when terms advance or roles change.
+- CDC apply-response fence: each committed-entry pass snapshots the CDC
+  observing bit once at pass entry. When the snapshot is active, matched
+  applied callbacks are retained in applied-entry order, the accumulated
+  observer batches are flushed once at the common tail of the pass, the
+  retained callbacks are invoked immediately after the flush returns, and
+  `finish_for` runs after all callback invocations. This preserves
+  `MultiBatch enqueue -> applied response -> commit ts allocation` so CDC
+  resolved-ts cannot advance past a lock it has not seen. When the
+  snapshot is inactive, matched callbacks are invoked immediately inside
+  the entry handler. The tradeoff is deliberate: every matched callback
+  variant in an active pass, not only prewrite-class successes, waits for
+  the terminal flush, while inactive-pass callbacks, stale callbacks, and
+  callbacks outside the committed-entry loop keep their immediate paths.
+  The snapshot must not be replaced by per-entry checks: individual
+  observe-handle changes and whole-applier registration replacements are
+  serialized with apply messages and cannot occur mid-pass, but the
+  installed handle's shared atomic observing bit can stop concurrently,
+  and a single snapshot prevents mixed callback policy and matched
+  callback reordering within one pass.
 
 ## Preprocess pipeline (metadata and ordering)
 Preprocess is a rfstore specific step performed on the raft thread.
@@ -1050,9 +1069,19 @@ Storage class update flow.
   storage-class change, the apply side schedules
   `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
   target spec, removes the transiting entry, and immediately drains pending
-  regions. The worker keeps a local transiting-region map, so duplicate tasks
-  for the same region are skipped. A low-frequency timer remains only as a
-  stuck-slot guard and removes entries when the configured wait timeout expires.
+  regions. An apply notification also reconciles a matching pending entry
+  before capacity gating, because a new leader may have completed that Region's
+  transition while this Store still had it queued. The worker keeps a local
+  transiting-region map, so duplicate tasks for the same region are skipped. A
+  low-frequency timer remains only as a stuck-slot guard and removes entries
+  when the configured wait timeout expires.
+- The schema worker mirrors pending/transiting membership into a per-shard
+  status flag and clears it when the entry finishes, fails, times out, or is
+  discarded. The flag remains set during pending-to-transiting handoff. Status
+  does not use `checked_schema_ver`, which remains an internal optimization.
+  Completion observes the applied tier and worker state; queued schema tasks,
+  follower apply, leadership changes and restart can race with it. Timeout
+  clears worker tracking without cancelling a proposal.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.
@@ -1271,9 +1300,9 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
-- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
-  core reserved for sidecar components before applying their original
-  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+- CPU-derived apply, auxiliary, and schema worker defaults use the shared
+  default-config CPU tier policy, which restores the core reserved for sidecars
+  before floor division. This preserves the intended 8/16/32-core sizing tiers
   without promoting arbitrary fractional CPU quotas to the next tier.
 - The flattened `apply-*` and `store-*` sections merge explicit values into
   rfstore's outer defaults. Omitting one of these keys must not fall back to the
@@ -1374,10 +1403,13 @@ Key rfstore specific metrics.
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
 - The storage-stats task runs once before the first store heartbeat and then
-  periodically. Its IA size report is the sole runtime path that reconciles
-  the desired IA cache configuration into live queue caps. Dynamic-capacity
-  mode uses the reported IA size and configured ratio; fixed-capacity mode
-  ignores both and reconciles to the configured memory and disk capacities.
+  periodically. It samples IA paths and passes their physical disk total to
+  the manager before reporting IA size, rather than the global capacity limited
+  by store configuration. A failed refresh retains the last valid capacity and
+  still reports IA size. This report is the sole runtime path that reconciles
+  desired IA cache settings into live queue caps. Dynamic-capacity mode uses
+  the reported IA size and configured ratio; fixed-capacity mode targets the
+  configured memory and disk capacities.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.
