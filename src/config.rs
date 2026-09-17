@@ -4383,6 +4383,10 @@ mod tests {
                 "100".to_owned(),
             ),
             ("raftstore.prevote".to_owned(), "false".to_owned()),
+            (
+                "raftstore.enable-cmek-auto-rotation".to_owned(),
+                "true".to_owned(),
+            ),
         ];
         for (name, value) in cases {
             let mut change = HashMap::new();
