@@ -640,19 +640,24 @@ Why:
 
 Approximate range half-split selection uses only current WRITE SST metadata.
 It first chooses the middle distinct SST start key strictly inside the requested
-range. If none exists, it reads the current index of the overlapping loaded SST
-with the largest `kv_size` and chooses the middle block start key in the range.
-The fallback revalidates the cached keyspace ID against both outer range bounds
-before converting an inner candidate back to an outer key; ranges spanning
-multiple keyspaces are skipped because inner keys do not retain their source
-keyspace.
-The index load is cache-neutral on a miss and validates the footer section order
-against the current SST segment before allocating. SST indexes also require
-strictly increasing block keys before binary search. Related unloaded SSTs,
-including multi-CF L0 files whose CF is not recorded separately, index errors,
-or a range without an internal boundary produce no candidate; row data is never
-scanned. Auto-IA validates the same footer bounds before reading a property from
-a standalone SST metadata file.
+range. If none exists, it reads current indexes of overlapping loaded WRITE SSTs
+in descending `kv_size` order and returns the first in-span block start. Bound
+keys are skipped. Index loads are capped at 8 files and 512KiB of current-index
+bytes (footer size, counted before the load; failed loads still consume the
+budget). Exhausting the budget is counted separately from index-load errors and
+returns no in-span key so last-resort bucket fallback can still run. A failed
+index load is counted once per check (`kv_engine_half_split_index_error`),
+logged once, and does not abort the search or last-resort bucket fallback. The path revalidates the cached keyspace
+ID against both outer range bounds before converting an inner candidate back to
+an outer key; ranges spanning multiple keyspaces are skipped because inner keys
+do not retain their source keyspace. Related unloaded WRITE/L0 SSTs make the
+result incomplete, so this returns no key. Row data is never scanned.
+When load split has no usable bucket fallback, it can request a Region-wide
+SST/block key as a last resort. Hot-span keys retain priority. Both ranges use
+one metadata pass and a shared index budget; a loaded index is searched for
+both ranges without reading it twice. A remembered Region SST start avoids
+index reads outside the hot span. Unloaded WRITE/L0 metadata outside the span
+disables only the Region-wide fallback, not the hot-span search.
 
 ### 10.4 File Types
 
