@@ -23,6 +23,7 @@ use grpcio::{
 use health_controller::HealthController;
 use kvproto::{
     coprocessor::*,
+    errorpb,
     kvrpcpb::*,
     mpp::{
         CancelTaskRequest, CancelTaskResponse, DispatchTaskRequest, DispatchTaskResponse,
@@ -73,6 +74,149 @@ use crate::server::{Error, Result as ServerResult};
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
 const UNIMPLEMENTED_MSG: &str = "not implemented";
+
+const TXN_PROTOCOL_WARNING_INTERVAL_SECS: u64 = 60;
+const TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS: u64 = u64::MAX;
+static LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+static LAST_TXN_PROTOCOL_INCOMPATIBLE_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+static LAST_INVALID_TXN_REQUEST_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+
+struct CallerInfo {
+    peer: String,
+}
+
+impl From<&RpcContext<'_>> for CallerInfo {
+    fn from(ctx: &RpcContext<'_>) -> Self {
+        Self { peer: ctx.peer() }
+    }
+}
+
+#[inline]
+fn should_log_txn_protocol_warning(last_warning_secs: &AtomicU64) -> bool {
+    let now_secs = Instant::now_coarse().second().max(0) as u64;
+    let mut last = last_warning_secs.load(Ordering::Relaxed);
+    loop {
+        if last != TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS
+            && now_secs.saturating_sub(last) < TXN_PROTOCOL_WARNING_INTERVAL_SECS
+        {
+            return false;
+        }
+        match last_warning_secs.compare_exchange_weak(
+            last,
+            now_secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
+}
+
+fn check_txn_protocol_admission(
+    ctx: &Context,
+    caller: &CallerInfo,
+    command: TxnRpcCommand,
+) -> Option<errorpb::Error> {
+    let declaration = ctx.get_txn_protocol_version();
+    if ctx.get_request_origin() == RequestOrigin::RequestOriginUnknown
+        && should_log_txn_protocol_warning(&LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS)
+    {
+        warn!(
+            "transaction RPC has an unknown request origin";
+            "command" => command.get_str(),
+            "region_id" => ctx.get_region_id(),
+            "peer" => caller.peer.as_str(),
+            "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+            "raw_request_origin" => ctx.get_request_origin() as i32,
+            "txn_protocol_version" => declaration,
+            "request_source" => ctx.get_request_source(),
+            "reason" => "unknown_request_origin",
+        );
+    }
+    match tikv::storage::txn_protocol::check_admission(ctx) {
+        Some(rejection) => {
+            record_txn_protocol_caller_audit(ctx, command, TxnRpcDeclarationState::out_of_range);
+            record_txn_protocol_incompatible_rejection(
+                ctx,
+                command,
+                "global_version",
+                "txn_protocol_version_out_of_range",
+            );
+            if should_log_txn_protocol_warning(&LAST_TXN_PROTOCOL_INCOMPATIBLE_WARNING_SECS) {
+                warn!(
+                    "transaction RPC protocol declaration is incompatible";
+                    "command" => command.get_str(),
+                    "region_id" => ctx.get_region_id(),
+                    "peer" => caller.peer.as_str(),
+                    "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+                    "raw_request_origin" => ctx.get_request_origin() as i32,
+                    "txn_protocol_version" => declaration,
+                    "request_source" => ctx.get_request_source(),
+                    "reason" => rejection.message,
+                    "min_txn_protocol_version" => rejection.min_compatible,
+                    "max_txn_protocol_version" => rejection.max_compatible,
+                );
+            }
+            Some(rejection.into_region_error())
+        }
+        None => {
+            let declaration_state =
+                if declaration == tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_LEGACY {
+                    TxnRpcDeclarationState::legacy_or_missing
+                } else {
+                    TxnRpcDeclarationState::valid
+                };
+            record_txn_protocol_caller_audit(ctx, command, declaration_state);
+            None
+        }
+    }
+}
+
+fn reject_invalid_txn_request(
+    ctx: &Context,
+    caller: &CallerInfo,
+    command: TxnRpcCommand,
+    reason: &'static str,
+) -> KeyError {
+    record_invalid_txn_request(ctx, command, reason);
+    if should_log_txn_protocol_warning(&LAST_INVALID_TXN_REQUEST_WARNING_SECS) {
+        warn!(
+            "transaction RPC request is invalid";
+            "command" => command.get_str(),
+            "region_id" => ctx.get_region_id(),
+            "peer" => caller.peer.as_str(),
+            "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+            "raw_request_origin" => ctx.get_request_origin() as i32,
+            "txn_protocol_version" => ctx.get_txn_protocol_version(),
+            "request_source" => ctx.get_request_source(),
+            "reason" => reason,
+        );
+    }
+    let mut error = KeyError::default();
+    error.set_abort(format!("invalid_txn_request:{reason}"));
+    error
+}
+
+fn validate_resolve_lock_req(req: &ResolveLockRequest) -> Option<&'static str> {
+    if req.get_txn_infos().iter().any(|info| info.get_txn() == 0) {
+        return Some("zero_txn_info");
+    }
+    if req.get_start_version() != 0 {
+        return None;
+    }
+
+    if !req.get_keys().is_empty() || req.get_is_txn_file() {
+        return Some("zero_start_version");
+    }
+    if req.get_txn_infos().is_empty() {
+        return Some("empty_resolve_lock");
+    }
+    None
+}
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -173,7 +317,8 @@ macro_rules! handle_request {
             let begin_instant = Instant::now_coarse();
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
-            let resp = $future_name(&self.storage, req);
+            let caller = CallerInfo::from(&ctx);
+            let resp = $future_name(&self.storage, req, &caller);
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
@@ -884,7 +1029,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
+        let caller = CallerInfo::from(ctx.as_ref());
         let storage = self.storage.clone();
         let copr = self.copr.clone();
         let pool_size = storage.get_normal_pool_size();
@@ -902,7 +1047,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let mut batcher = batch_builder.build(queue, request_ids.len());
             GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
             for (id, req) in request_ids.into_iter().zip(requests) {
-                handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
+                handle_batch_commands_request(&mut batcher, &storage, &copr, &caller, id, req, &tx);
                 if let Some(batch) = batcher.as_mut() {
                     batch.maybe_commit(&storage, &tx);
                 }
@@ -1317,7 +1462,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     batcher: &mut Option<ReqBatcher>,
     storage: &Storage<RaftKv, L, F>,
     copr: &Endpoint<RaftKv>,
-    peer: &str,
+    caller: &CallerInfo,
     id: u64,
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
@@ -1339,10 +1484,29 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 .as_mut()
                 .is_some_and(|req_batch| req_batch.can_batch_get(&req))
             {
-                batcher.as_mut().unwrap().add_get_request(req, id);
+                if let Some(err) =
+                    check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::get)
+                {
+                    let begin_instant = Instant::now();
+                    let mut get_resp = GetResponse::default();
+                    get_resp.set_region_error(err);
+                    let resp = future::ok(batch_commands_response::Response {
+                        cmd: Some(batch_commands_response::response::Cmd::Get(get_resp)),
+                        ..Default::default()
+                    });
+                    response_batch_commands_request(
+                        id,
+                        resp,
+                        tx.clone(),
+                        begin_instant,
+                        GrpcTypeKind::kv_get,
+                    );
+                } else {
+                    batcher.as_mut().unwrap().add_get_request(req, id);
+                }
             } else {
                 let begin_instant = Instant::now();
-                let resp = future_get(storage, req)
+                let resp = future_get(storage, req, caller)
                     .map_ok(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
                         ..Default::default()
@@ -1359,7 +1523,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_copr(copr, Some(peer.to_string()), req)
+            let resp = future_copr(copr, Some(caller.peer.clone()), req)
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Coprocessor(resp)),
@@ -1377,7 +1541,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Scan(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan(storage, req)
+            let resp = future_scan(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Scan(resp)),
                     ..Default::default()
@@ -1393,7 +1557,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Prewrite(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_prewrite(storage, req)
+            let resp = future_prewrite(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Prewrite(resp)),
                     ..Default::default()
@@ -1409,7 +1573,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Commit(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_commit(storage, req)
+            let resp = future_commit(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Commit(resp)),
                     ..Default::default()
@@ -1425,7 +1589,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Cleanup(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_cleanup(storage, req)
+            let resp = future_cleanup(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Cleanup(resp)),
                     ..Default::default()
@@ -1441,7 +1605,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchGet(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_get(storage, req)
+            let resp = future_batch_get(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchGet(resp)),
                     ..Default::default()
@@ -1457,7 +1621,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_rollback(storage, req)
+            let resp = future_batch_rollback(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchRollback(resp)),
                     ..Default::default()
@@ -1473,7 +1637,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::TxnHeartBeat(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_txn_heart_beat(storage, req)
+            let resp = future_txn_heart_beat(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::TxnHeartBeat(resp)),
                     ..Default::default()
@@ -1489,7 +1653,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckTxnStatus(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_txn_status(storage, req)
+            let resp = future_check_txn_status(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)),
                     ..Default::default()
@@ -1505,7 +1669,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckSecondaryLocks(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_secondary_locks(storage, req)
+            let resp = future_check_secondary_locks(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(
                         resp,
@@ -1523,7 +1687,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ScanLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan_lock(storage, req)
+            let resp = future_scan_lock(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ScanLock(resp)),
                     ..Default::default()
@@ -1539,7 +1703,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ResolveLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_resolve_lock(storage, req)
+            let resp = future_resolve_lock(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ResolveLock(resp)),
                     ..Default::default()
@@ -1571,7 +1735,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::DeleteRange(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_delete_range(storage, req)
+            let resp = future_delete_range(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::DeleteRange(resp)),
                     ..Default::default()
@@ -1717,7 +1881,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_acquire_pessimistic_lock(storage, req)
+            let resp = future_acquire_pessimistic_lock(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
                         resp,
@@ -1735,7 +1899,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_pessimistic_rollback(storage, req)
+            let resp = future_pessimistic_rollback(storage, req, caller)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticRollback(
                         resp,
@@ -1872,7 +2036,13 @@ async fn future_handle_empty(
 fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
+    caller: &CallerInfo,
 ) -> impl Future<Output = ServerResult<GetResponse>> {
+    if let Some(err) = check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::get) {
+        let mut resp = GetResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -1958,7 +2128,14 @@ fn set_time_detail(
 fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
+    caller: &CallerInfo,
 ) -> impl Future<Output = ServerResult<ScanResponse>> {
+    if let Some(err) = check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::scan)
+    {
+        let mut resp = ScanResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2035,7 +2212,15 @@ fn future_scan<L: LockManager, F: KvFormat>(
 fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
+    caller: &CallerInfo,
 ) -> impl Future<Output = ServerResult<BatchGetResponse>> {
+    if let Some(err) =
+        check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::batch_get)
+    {
+        let mut resp = BatchGetResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2105,7 +2290,15 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
 fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
+    caller: &CallerInfo,
 ) -> impl Future<Output = ServerResult<ScanLockResponse>> {
+    if let Some(err) =
+        check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::scan_lock)
+    {
+        let mut resp = ScanLockResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2165,7 +2358,15 @@ async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
 fn future_delete_range<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: DeleteRangeRequest,
+    caller: &CallerInfo,
 ) -> impl Future<Output = ServerResult<DeleteRangeResponse>> {
+    if let Some(err) =
+        check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::delete_range)
+    {
+        let mut resp = DeleteRangeResponse::default();
+        resp.set_region_error(err);
+        return future::ready(Ok(resp)).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2216,9 +2417,54 @@ fn future_copr<E: Engine>(
     async move { Ok(ret.await) }.boxed()
 }
 
+macro_rules! set_invalid_txn_request_error {
+    ($resp:ident, $error:expr,PrewriteResponse) => {
+        $resp.set_errors(vec![$error].into());
+    };
+    ($resp:ident, $error:expr,PessimisticLockResponse) => {
+        $resp.set_errors(vec![$error].into());
+    };
+    ($resp:ident, $error:expr,PessimisticRollbackResponse) => {
+        $resp.set_errors(vec![$error].into());
+    };
+    ($resp:ident, $error:expr,BatchRollbackResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,ResolveLockResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CommitResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CleanupResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,TxnHeartBeatResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CheckTxnStatusResponse) => {
+        $resp.set_error($error);
+    };
+    ($resp:ident, $error:expr,CheckSecondaryLocksResponse) => {
+        $resp.set_error($error);
+    };
+}
+
 macro_rules! txn_command_future {
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, ($req) {$($prelude)*}; ($v, $resp, $tracker) {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, validate_txn_req: |$validation_req:ident| $invalid_reason:expr; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {
+            if let Some(reason) = (|$validation_req: &$req_ty| $invalid_reason)(&req) {
+                let mut resp = $resp_ty::default();
+                let error = reject_invalid_txn_request(
+                    req.get_context(),
+                    caller,
+                    TxnRpcCommand::$command,
+                    reason,
+                );
+                set_invalid_txn_request_error!(resp, error, $resp_ty);
+                return future::ready(Ok(resp)).boxed();
+            }
+        }; ($v, $resp, $tracker) {
             $else_branch
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
@@ -2228,8 +2474,24 @@ macro_rules! txn_command_future {
         });
     };
 
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, $tracker) {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, validate_txn_req: |$validation_req:ident| $invalid_reason:expr; ($v: ident, $resp: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {
+            if let Some(reason) = (|$validation_req: &$req_ty| $invalid_reason)(&req) {
+                let mut resp = $resp_ty::default();
+                let error = reject_invalid_txn_request(
+                    req.get_context(),
+                    caller,
+                    TxnRpcCommand::$command,
+                    reason,
+                );
+                set_invalid_txn_request_error!(resp, error, $resp_ty);
+                return future::ready(Ok(resp)).boxed();
+            }
+        }; ($v, $resp, tracker) $else_branch);
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, ($req, caller) {$($prelude)*}; ($v, $resp, $tracker) {
             $else_branch
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
@@ -2239,17 +2501,42 @@ macro_rules! txn_command_future {
         });
     };
 
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, tracker) { $else_branch });
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, ($req, caller) {$($prelude)*}; ($v, $resp, tracker) { $else_branch });
     };
 
-    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {}; ($v, $resp, $tracker) {
+            $else_branch
+            GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
+                tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
+                tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
+                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
+            });
+        });
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $command, (req, caller) {}; ($v, $resp, tracker) { $else_branch });
+    };
+
+    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, $command: ident, ($req: ident, $caller: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
         fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
             storage: &Storage<E, L, F>,
             $req: $req_ty,
+            $caller: &CallerInfo,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
-            $($prelude)*
             let ctx = $req.get_context();
+            if let Some(err) = check_txn_protocol_admission(
+                ctx,
+                $caller,
+                TxnRpcCommand::$command,
+            ) {
+                let mut resp = $resp_ty::default();
+                resp.set_region_error(err);
+                return future::ready(Ok(resp)).boxed();
+            }
+            $($prelude)*
             set_tls_trace_ctx(TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags()));
             let $tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
                 $req.get_context(),
@@ -2283,14 +2570,18 @@ macro_rules! txn_command_future {
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp, tracker) {{
+txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, prewrite,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
         resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
     }
     resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
+txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, pessimistic_lock,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     match v {
         Ok(Ok(res)) => match res.try_into_legacy_values_and_not_founds() {
             Ok(legacy) => {
@@ -2302,20 +2593,28 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }
 });
-txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, pessimistic_rollback,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     resp.set_errors(extract_key_errors(v).into())
 });
-txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, batch_rollback,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp, tracker) {
+txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, resolve_lock,
+    validate_txn_req: |req| validate_resolve_lock_req(req);
+    (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, tracker) {
+txn_command_future!(future_commit, CommitRequest, CommitResponse, commit,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     match v {
         Ok(TxnStatus::Committed { commit_ts }) => {
             resp.set_commit_version(commit_ts.into_inner())
@@ -2324,7 +2623,9 @@ txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, trac
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
+txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, cleanup,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp) {
     if let Err(e) = v {
         if let Some(ts) = extract_committed(&e) {
             resp.set_commit_version(ts.into_inner());
@@ -2333,7 +2634,9 @@ txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
         }
     }
 });
-txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp, tracker) {
+txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, txn_heart_beat,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (v, resp, tracker) {
     match v {
         Ok(txn_status) => {
             if let TxnStatus::Uncommitted { lock, .. } = txn_status {
@@ -2345,7 +2648,8 @@ txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResp
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse,
+txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse, check_txn_status,
+    validate_txn_req: |req| (req.get_lock_ts() == 0).then_some("zero_lock_ts");
     (v, resp, tracker) {
         match v {
             Ok(txn_status) => match txn_status {
@@ -2369,7 +2673,9 @@ txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStat
             Err(e) => resp.set_error(extract_key_error(&e)),
         }
 });
-txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp, tracker) {
+txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, check_secondary_locks,
+    validate_txn_req: |req| (req.get_start_version() == 0).then_some("zero_start_version");
+    (status, resp, tracker) {
     match status {
         Ok(SecondaryLocksStatus::Locked(locks)) => {
             resp.set_locks(locks.into());
@@ -2381,13 +2687,13 @@ txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, Ch
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, mvcc_get_by_key, (v, resp) {
     match v {
         Ok(mvcc) => resp.set_info(mvcc.into_proto()),
         Err(e) => resp.set_error(format!("{}", e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, mvcc_get_by_start_ts, (v, resp) {
     match v {
         Ok(Some((k, vv))) => {
             resp.set_key(k.into_raw().unwrap());
@@ -2518,6 +2824,7 @@ mod tests {
     use std::thread;
 
     use futures::{channel::oneshot, executor::block_on};
+    use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_MAX;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -2544,6 +2851,99 @@ mod tests {
         poll_future_notify(task);
         signal_tx.send(()).unwrap();
         assert_eq!(block_on(rx1).unwrap(), 200);
+    }
+
+    #[test]
+    fn test_check_txn_protocol_admission() {
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_MAX + 1);
+        let caller = CallerInfo {
+            peer: "127.0.0.1:20160".to_owned(),
+        };
+
+        let error = check_txn_protocol_admission(&ctx, &caller, TxnRpcCommand::get).unwrap();
+        assert!(error.has_incompatible_request());
+        assert_eq!(
+            error
+                .get_incompatible_request()
+                .get_provided_txn_protocol_version(),
+            TXN_PROTOCOL_VERSION_MAX + 1
+        );
+    }
+
+    #[test]
+    fn test_txn_protocol_warning_is_rate_limited() {
+        let last_warning_secs = AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+        assert!(should_log_txn_protocol_warning(&last_warning_secs));
+        assert!(!should_log_txn_protocol_warning(&last_warning_secs));
+    }
+
+    #[test]
+    fn test_resolve_lock_request_validation() {
+        let req = ResolveLockRequest::default();
+        assert_eq!(validate_resolve_lock_req(&req), Some("empty_resolve_lock"));
+
+        let mut req = ResolveLockRequest::default();
+        req.mut_keys().push(b"key".to_vec());
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_start_version"));
+
+        let mut req = ResolveLockRequest::default();
+        req.mut_txn_infos().push(Default::default());
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        req.mut_txn_infos().push(Default::default());
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        let mut info = TxnInfo::default();
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        let mut info = TxnInfo::default();
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+
+        let mut req = ResolveLockRequest::default();
+        let mut info = TxnInfo::default();
+        info.set_txn(1);
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), None);
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        assert_eq!(validate_resolve_lock_req(&req), None);
+
+        let mut req = ResolveLockRequest::default();
+        req.set_start_version(1);
+        let mut info = TxnInfo::default();
+        info.set_txn(1);
+        info.set_is_txn_file(true);
+        req.mut_txn_infos().push(info);
+        assert_eq!(validate_resolve_lock_req(&req), None);
+    }
+
+    #[test]
+    fn test_reject_invalid_txn_request() {
+        let caller = CallerInfo {
+            peer: "127.0.0.1:20160".to_owned(),
+        };
+        assert_eq!(
+            reject_invalid_txn_request(
+                &Context::default(),
+                &caller,
+                TxnRpcCommand::prewrite,
+                "zero_start_version",
+            )
+            .get_abort(),
+            "invalid_txn_request:zero_start_version"
+        );
     }
 
     #[test]

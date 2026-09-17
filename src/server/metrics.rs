@@ -7,6 +7,7 @@ use std::{
 };
 
 use collections::HashMap;
+use kvproto::kvrpcpb::{Context, RequestOrigin};
 use lazy_static::lazy_static;
 use prometheus::{exponential_buckets, local::LocalIntCounter, *};
 use prometheus_static_metric::*;
@@ -112,6 +113,40 @@ make_auto_flush_static_metric! {
         receive_delay,
     }
 
+    pub label_enum TxnRpcCommand {
+        get,
+        scan,
+        batch_get,
+        scan_lock,
+        delete_range,
+        prewrite,
+        pessimistic_lock,
+        pessimistic_rollback,
+        batch_rollback,
+        resolve_lock,
+        commit,
+        cleanup,
+        txn_heart_beat,
+        check_txn_status,
+        check_secondary_locks,
+        mvcc_get_by_key,
+        mvcc_get_by_start_ts,
+    }
+
+    pub label_enum TxnRpcOrigin {
+        tidb,
+        ticdc,
+        br,
+        tiflash,
+        unknown,
+    }
+
+    pub label_enum TxnRpcDeclarationState {
+        legacy_or_missing,
+        valid,
+        out_of_range,
+    }
+
     pub struct GcCommandCounterVec: LocalIntCounter {
         "type" => GcCommandKind,
     }
@@ -155,6 +190,12 @@ make_auto_flush_static_metric! {
 
     pub struct RaftMessageDurationVec: LocalHistogram {
         "type" => RaftMessageDurationKind,
+    }
+
+    pub struct TxnRpcCallerAuditCounterVec: LocalIntCounter {
+        "command" => TxnRpcCommand,
+        "request_origin" => TxnRpcOrigin,
+        "declaration_state" => TxnRpcDeclarationState,
     }
 }
 
@@ -288,6 +329,24 @@ lazy_static! {
             &["source"]
         )
         .unwrap();
+    pub static ref TXN_PROTOCOL_CALLER_AUDIT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_txn_protocol_caller_audit_total",
+        "Transaction RPCs observed by protocol declaration and caller origin.",
+        &["command", "request_origin", "declaration_state"]
+    )
+    .unwrap();
+    pub static ref TXN_PROTOCOL_INCOMPATIBLE_REJECTION_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_txn_protocol_incompatible_rejection_total",
+        "Transaction RPCs rejected because their protocol declaration is incompatible.",
+        &["command", "request_origin", "required_semantic", "reason"]
+    )
+    .unwrap();
+    pub static ref TXN_PROTOCOL_INVALID_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_txn_protocol_invalid_request_total",
+        "Transaction RPCs rejected because their transaction parameters are invalid.",
+        &["command", "request_origin", "reason"]
+    )
+    .unwrap();
     pub static ref GRPC_COMPRESSION_TYPE_FOR_MSG: IntGauge = register_int_gauge!(
         "tikv_grpc_compression_type_for_msg",
         "Grpc compression type for sendind/recving msgs",
@@ -322,6 +381,10 @@ lazy_static! {
     pub static ref REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC: ReplicaReadLockCheckHistogramVec = auto_flush_from!(
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec
+    );
+    pub static ref TXN_PROTOCOL_CALLER_AUDIT_COUNTER: TxnRpcCallerAuditCounterVec = auto_flush_from!(
+        TXN_PROTOCOL_CALLER_AUDIT_COUNTER_VEC,
+        TxnRpcCallerAuditCounterVec
     );
     pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER_STATIC: SnapLimitTransportBytesVec = auto_flush_from!(
         SNAP_LIMIT_TRANSPORT_BYTES_COUNTER,
@@ -621,4 +684,49 @@ pub fn record_request_source_metrics(source: String, duration: Duration) {
             metrics.duration_us.flush();
         }
     });
+}
+
+/// Returns the normalized caller origin for a transaction RPC.
+pub fn get_txn_rpc_origin(ctx: &Context) -> TxnRpcOrigin {
+    match ctx.get_request_origin() {
+        RequestOrigin::RequestOriginTiDb => TxnRpcOrigin::tidb,
+        RequestOrigin::RequestOriginTiCdc => TxnRpcOrigin::ticdc,
+        RequestOrigin::RequestOriginBr => TxnRpcOrigin::br,
+        RequestOrigin::RequestOriginTiFlash => TxnRpcOrigin::tiflash,
+        RequestOrigin::RequestOriginUnknown => TxnRpcOrigin::unknown,
+    }
+}
+
+/// Records the declared transaction protocol and caller origin for one RPC.
+pub fn record_txn_protocol_caller_audit(
+    ctx: &Context,
+    command: TxnRpcCommand,
+    declaration_state: TxnRpcDeclarationState,
+) {
+    TXN_PROTOCOL_CALLER_AUDIT_COUNTER
+        .get(command)
+        .get(get_txn_rpc_origin(ctx))
+        .get(declaration_state)
+        .inc();
+}
+
+/// Records a transaction protocol compatibility rejection.
+pub fn record_txn_protocol_incompatible_rejection(
+    ctx: &Context,
+    command: TxnRpcCommand,
+    required_semantic: &'static str,
+    reason: &'static str,
+) {
+    let origin = get_txn_rpc_origin(ctx).get_str();
+    TXN_PROTOCOL_INCOMPATIBLE_REJECTION_COUNTER_VEC
+        .with_label_values(&[command.get_str(), origin, required_semantic, reason])
+        .inc();
+}
+
+/// Records a transaction request rejected before it reaches the scheduler.
+pub fn record_invalid_txn_request(ctx: &Context, command: TxnRpcCommand, reason: &'static str) {
+    let origin = get_txn_rpc_origin(ctx).get_str();
+    TXN_PROTOCOL_INVALID_REQUEST_COUNTER_VEC
+        .with_label_values(&[command.get_str(), origin, reason])
+        .inc();
 }
