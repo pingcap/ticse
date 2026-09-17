@@ -211,6 +211,9 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     /// bypass used when keyspace fairness is enabled.
     quota_limiter: Option<Arc<QuotaLimiter>>,
 
+    // Startup-only shared-lock declaration rollout policy.
+    txn_protocol_policy: txn_protocol::TxnProtocolPolicy,
+
     _phantom: PhantomData<F>,
 }
 
@@ -239,6 +242,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             resource_tag_factory: self.resource_tag_factory.clone(),
             sync_read_stats_reporter: self.sync_read_stats_reporter.clone(),
             quota_limiter: self.quota_limiter.clone(),
+            txn_protocol_policy: self.txn_protocol_policy,
             _phantom: PhantomData,
         }
     }
@@ -360,6 +364,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             resource_tag_factory,
             sync_read_stats_reporter,
             quota_limiter,
+            txn_protocol_policy: txn_protocol::TxnProtocolPolicy::new(
+                config.allow_legacy_shared_lock_declaration,
+            ),
             _phantom: PhantomData,
         })
     }
@@ -1756,6 +1763,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
+        let txn_protocol_guard = self.txn_protocol_policy.for_request(&ctx);
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
         let keyspace_id = ctx.get_keyspace_id();
@@ -1887,7 +1895,14 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         let raw_key = key.into_raw().map_err(txn::Error::from)?;
                         let lock_info = match lock_or_shared_locks {
                             Either::Left(lock) => lock.into_lock_info(raw_key),
-                            Either::Right(shared_locks) => shared_locks.into_lock_info(raw_key),
+                            Either::Right(shared_locks) => {
+                                txn_protocol_guard.require_shared_lock().map_err(|err| {
+                                    txn::Error::from(mvcc::Error::from(
+                                        mvcc::ErrorInner::IncompatibleRequest(err),
+                                    ))
+                                })?;
+                                shared_locks.into_lock_info(raw_key)
+                            }
                         };
                         locks.push(lock_info);
                     }
@@ -3181,6 +3196,7 @@ mod tests {
                     concurrency_manager: storage.concurrency_manager.clone(),
                     extra_op: ExtraOp::Noop,
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut Statistics::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -8906,6 +8922,8 @@ mod tests {
         let (tx, rx) = channel();
 
         let key = Key::from_raw(b"shared-k");
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK);
         storage
             .sched_txn_command(
                 commands::AcquirePessimisticLock::new(
@@ -8921,7 +8939,7 @@ mod tests {
                     false,
                     false,
                     false,
-                    Context::default(),
+                    ctx,
                 ),
                 expect_ok_callback(tx, 0),
             )

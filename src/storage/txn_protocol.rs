@@ -20,6 +20,55 @@ pub const TXN_PROTOCOL_VERSION_SHARED_LOCK: u32 =
 
 const LEGACY_INCOMPATIBLE_BUSY_REASON: &str = "txn_protocol_incompatible";
 
+/// Startup-fixed policy for transaction-protocol feature enforcement.
+#[derive(Clone, Copy, Debug)]
+pub struct TxnProtocolPolicy {
+    allow_legacy_shared_lock_declaration: bool,
+}
+
+impl TxnProtocolPolicy {
+    /// Builds the policy from the startup-only storage configuration.
+    pub fn new(allow_legacy_shared_lock_declaration: bool) -> Self {
+        Self {
+            allow_legacy_shared_lock_declaration,
+        }
+    }
+
+    /// Creates the strict policy used by direct command tests and callers
+    /// without a configured Storage instance.
+    pub const fn strict() -> Self {
+        Self {
+            allow_legacy_shared_lock_declaration: false,
+        }
+    }
+
+    /// Derives a request-scoped feature guard from the caller declaration.
+    pub fn for_request(&self, ctx: &Context) -> TxnProtocolGuard {
+        TxnProtocolGuard {
+            provided_version: ctx.get_txn_protocol_version(),
+            shared_lock_allowed: caller_supports_shared_lock(ctx.get_txn_protocol_version())
+                || (self.allow_legacy_shared_lock_declaration
+                    && ctx.get_txn_protocol_version() == TXN_PROTOCOL_VERSION_LEGACY),
+        }
+    }
+}
+
+/// Immutable feature guard for one transaction RPC execution.
+#[derive(Clone, Copy, Debug)]
+pub struct TxnProtocolGuard {
+    provided_version: u32,
+    shared_lock_allowed: bool,
+}
+
+impl TxnProtocolGuard {
+    /// Rejects a caller that cannot consume shared-lock protocol semantics.
+    pub fn require_shared_lock(&self) -> Result<(), IncompatibleRequest> {
+        self.shared_lock_allowed
+            .then_some(())
+            .ok_or_else(|| IncompatibleRequest::require_shared_lock(self.provided_version))
+    }
+}
+
 /// A transaction-protocol compatibility rejection with its inclusive accepted
 /// range.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,30 +147,13 @@ fn check_admission_in_range(
     })
 }
 
-/// Returns whether the caller actually supports shared-lock protocol semantics.
+/// Returns whether a declaration actually supports shared-lock protocol
+/// semantics.
 ///
 /// Callers must perform global admission separately before using this
 /// predicate.
-pub fn caller_supports_shared_lock(ctx: &Context) -> bool {
-    ctx.get_txn_protocol_version() >= TXN_PROTOCOL_VERSION_SHARED_LOCK
-}
-
-/// Validates that `ctx` can consume shared-lock semantics under the rollout
-/// policy.
-pub fn validate_shared_lock_declaration(
-    ctx: &Context,
-    allow_legacy_declaration: bool,
-) -> Result<(), IncompatibleRequest> {
-    if caller_supports_shared_lock(ctx)
-        || (allow_legacy_declaration
-            && ctx.get_txn_protocol_version() == TXN_PROTOCOL_VERSION_LEGACY)
-    {
-        Ok(())
-    } else {
-        Err(IncompatibleRequest::require_shared_lock(
-            ctx.get_txn_protocol_version(),
-        ))
-    }
+pub fn caller_supports_shared_lock(txn_protocol_version: u32) -> bool {
+    txn_protocol_version >= TXN_PROTOCOL_VERSION_SHARED_LOCK
 }
 
 /// Creates the Store metadata range used for PD registration.
@@ -206,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn test_shared_lock_declaration_validation_only_exempts_legacy() {
+    fn test_policy_guard_only_exempts_legacy() {
         for (version, allow_legacy_declaration, rejected) in [
             (TXN_PROTOCOL_VERSION_LEGACY, false, true),
             (TXN_PROTOCOL_VERSION_LEGACY, true, false),
@@ -218,18 +250,23 @@ mod tests {
             let mut ctx = Context::default();
             ctx.set_txn_protocol_version(version);
             assert_eq!(
-                validate_shared_lock_declaration(&ctx, allow_legacy_declaration).is_err(),
+                TxnProtocolPolicy::new(allow_legacy_declaration)
+                    .for_request(&ctx)
+                    .require_shared_lock()
+                    .is_err(),
                 rejected
             );
             assert_eq!(
-                caller_supports_shared_lock(&ctx),
+                caller_supports_shared_lock(version),
                 version >= TXN_PROTOCOL_VERSION_SHARED_LOCK
             );
         }
 
         let mut ctx = Context::default();
         ctx.set_txn_protocol_version(1);
-        let err = validate_shared_lock_declaration(&ctx, true)
+        let err = TxnProtocolPolicy::new(true)
+            .for_request(&ctx)
+            .require_shared_lock()
             .unwrap_err()
             .into_region_error();
         assert_incompatible_error(
@@ -238,6 +275,31 @@ mod tests {
             TXN_PROTOCOL_VERSION_SHARED_LOCK,
             TXN_PROTOCOL_VERSION_MAX,
             false,
+        );
+    }
+
+    #[test]
+    fn test_policy_instances_keep_legacy_exemption_isolated() {
+        let mut legacy_ctx = Context::default();
+        legacy_ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_LEGACY);
+
+        let strict = TxnProtocolPolicy::strict();
+        let exempt = TxnProtocolPolicy::new(true);
+        assert!(
+            strict
+                .for_request(&legacy_ctx)
+                .require_shared_lock()
+                .is_err()
+        );
+        exempt
+            .for_request(&legacy_ctx)
+            .require_shared_lock()
+            .unwrap();
+        assert!(
+            strict
+                .for_request(&legacy_ctx)
+                .require_shared_lock()
+                .is_err()
         );
     }
 

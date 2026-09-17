@@ -57,7 +57,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
         // TxnHeartBeat never remove locks. No need to wake up waiters.
         let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                self.start_ts,
+                snapshot,
+                &self.ctx,
+                context.txn_protocol_policy,
+            ),
             context.statistics,
         );
         fail_point!("txn_heart_beat", |err| Err(
@@ -86,6 +91,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
                 lock
             }
             Some(Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.start_ts) => {
+                reader.validate_shared_lock_declaration()?;
                 return Err(MvccError::from(MvccErrorInner::PrimaryMismatch(
                     shared_locks.into_lock_info(self.primary_key.into_raw()?),
                 ))
@@ -143,6 +149,7 @@ pub mod tests {
             commands::WriteCommand, scheduler::DEFAULT_EXECUTION_DURATION_LIMIT, tests::*,
             txn_status_cache::TxnStatusCache,
         },
+        txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK,
     };
 
     #[cfg(test)]
@@ -181,8 +188,10 @@ pub mod tests {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let start_ts = start_ts.into();
         let cm = ConcurrencyManager::new(start_ts);
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
         let command = crate::storage::txn::commands::TxnHeartBeat {
-            ctx: Context::default(),
+            ctx,
             primary_key: Key::from_raw(primary_key),
             start_ts,
             advise_ttl,
@@ -196,6 +205,7 @@ pub mod tests {
                 concurrency_manager: cm,
                 extra_op: Default::default(),
                 extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                 statistics: &mut Default::default(),
                 async_apply_prewrite: false,
                 txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -233,6 +243,7 @@ pub mod tests {
                     concurrency_manager: cm,
                     extra_op: Default::default(),
                     extra_cf_scan_mode: Default::default(),
+                    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                     statistics: &mut Default::default(),
                     async_apply_prewrite: false,
                     txn_status_cache: &TxnStatusCache::new_for_test(),
@@ -281,6 +292,8 @@ pub mod tests {
                         concurrency_manager: cm,
                         extra_op: Default::default(),
                         extra_cf_scan_mode: Default::default(),
+                        txn_protocol_policy:
+                            crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                         statistics: &mut Default::default(),
                         async_apply_prewrite: false,
                         txn_status_cache: &TxnStatusCache::new_for_test(),

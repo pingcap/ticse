@@ -52,7 +52,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
         let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                self.start_ts,
+                snapshot,
+                &self.ctx,
+                context.txn_protocol_policy,
+            ),
             context.statistics,
         );
 
@@ -61,6 +66,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
         // necessary to control the write_size as ResolveLock.
         let mut released_locks = ReleasedLocks::new();
         for (index, key) in self.resolve_keys.into_iter().enumerate() {
+            if matches!(reader.load_lock(&key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.start_ts))
+            {
+                reader.validate_shared_lock_declaration()?;
+            }
             released_locks.push(if !self.commit_ts.is_zero() {
                 commit(&mut txn, &mut reader, key, self.commit_ts).await?
             } else {

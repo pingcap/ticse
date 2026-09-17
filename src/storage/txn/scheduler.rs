@@ -105,8 +105,8 @@ use crate::{
                 AsyncResolveLockTask, BatchAsyncResolveWorker, duration_to_micros,
             },
             commands::{
-                self, Command, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy, WriteContext,
-                WriteResult, WriteResultLockInfo, txn_file,
+                self, Command, ReadContext, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy,
+                WriteContext, WriteResult, WriteResultLockInfo, txn_file,
                 txn_file::{TxnFileCommand, TxnFileCommandContext},
             },
             flow_controller::{FlowControlHelper, FlowController},
@@ -410,6 +410,7 @@ struct SchedulerInner<L: LockManager> {
 
     async_resolve_lock_task_tx: mpsc::Sender<AsyncResolveLockTask>,
     async_resolve_lock_batch_interval_us: Arc<AtomicU64>,
+    txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy,
 }
 
 #[inline]
@@ -721,6 +722,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
             async_resolve_lock_task_tx,
             async_resolve_lock_batch_interval_us,
+            txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::new(
+                config.allow_legacy_shared_lock_declaration,
+            ),
         });
 
         slow_log!(
@@ -1768,7 +1772,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let begin_instant = Instant::now();
         let cmd = task.cmd;
-        let pr = command_process_read!(cmd, snapshot, statistics)
+        let context = ReadContext {
+            statistics,
+            txn_protocol_policy: self.inner.txn_protocol_policy,
+        };
+        let pr = command_process_read!(cmd, snapshot, context)
             .unwrap_or_else(|e| ProcessResult::Failed { err: e.into() });
         SCHED_PROCESSING_READ_HISTOGRAM_STATIC
             .get(tag)
@@ -1807,6 +1815,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 concurrency_manager,
                 extra_op: task.extra_op,
                 extra_cf_scan_mode: self.extra_cf_scan_mode(),
+                txn_protocol_policy: self.inner.txn_protocol_policy,
                 statistics,
                 async_apply_prewrite: self.inner.enable_async_apply_prewrite,
                 txn_status_cache: &self.inner.txn_status_cache,

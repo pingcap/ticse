@@ -24,6 +24,7 @@ use crate::storage::{
             cloud_reader::{CloudReader, InMemoryLockContext},
         },
     },
+    txn_protocol::{TxnProtocolGuard, TxnProtocolPolicy},
 };
 
 /// Read from an MVCC snapshot, i.e., a logical view of the database at a
@@ -47,6 +48,7 @@ pub struct SnapshotReader<S> {
     txn_ext: Option<Arc<TxnExt>>,
     term: u64,
     version: u64,
+    txn_protocol_guard: Option<TxnProtocolGuard>,
     _phantom: PhantomData<S>,
 }
 
@@ -62,12 +64,29 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             txn_ext,
             term,
             version: 0,
+            txn_protocol_guard: None,
             _phantom: PhantomData,
         }
     }
 
     pub fn new_with_ctx(start_ts: TimeStamp, snapshot: S, ctx: &Context) -> Self {
-        Self::new_with_ctx_and_scan_mode(start_ts, snapshot, ctx, ExtraCfScanMode::default())
+        Self::new_with_ctx_and_policy(start_ts, snapshot, ctx, TxnProtocolPolicy::strict())
+    }
+
+    /// Creates a reader for an RPC caller under an explicit execution policy.
+    pub fn new_with_ctx_and_policy(
+        start_ts: TimeStamp,
+        snapshot: S,
+        ctx: &Context,
+        txn_protocol_policy: TxnProtocolPolicy,
+    ) -> Self {
+        Self::new_with_ctx_and_scan_mode_and_guard(
+            start_ts,
+            snapshot,
+            ctx,
+            ExtraCfScanMode::default(),
+            txn_protocol_policy.for_request(ctx),
+        )
     }
 
     /// Creates a reader with an explicitly owned EXTRA_CF scan mode.
@@ -79,6 +98,24 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         snapshot: S,
         ctx: &Context,
         extra_cf_scan_mode: ExtraCfScanMode,
+    ) -> Self {
+        Self::new_with_ctx_and_scan_mode_and_guard(
+            start_ts,
+            snapshot,
+            ctx,
+            extra_cf_scan_mode,
+            TxnProtocolPolicy::strict().for_request(ctx),
+        )
+    }
+
+    /// Creates a reader for an RPC caller with an already-derived feature
+    /// guard.
+    pub fn new_with_ctx_and_scan_mode_and_guard(
+        start_ts: TimeStamp,
+        snapshot: S,
+        ctx: &Context,
+        extra_cf_scan_mode: ExtraCfScanMode,
+        txn_protocol_guard: TxnProtocolGuard,
     ) -> Self {
         let txn_ext = snapshot.ext().get_txn_ext().cloned();
         let term = snapshot.ext().get_term().map_or(0, NonZeroU64::get);
@@ -94,8 +131,19 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
             txn_ext,
             term,
             version: ctx.get_region_epoch().get_version(),
+            txn_protocol_guard: Some(txn_protocol_guard),
             _phantom: PhantomData,
         }
+    }
+
+    /// Rejects callers that cannot consume shared-lock protocol semantics.
+    pub fn validate_shared_lock_declaration(&self) -> Result<()> {
+        let Some(txn_protocol_guard) = self.txn_protocol_guard else {
+            return Ok(());
+        };
+        txn_protocol_guard
+            .require_shared_lock()
+            .map_err(|err| crate::storage::mvcc::ErrorInner::IncompatibleRequest(err).into())
     }
 
     #[maybe_async::both]

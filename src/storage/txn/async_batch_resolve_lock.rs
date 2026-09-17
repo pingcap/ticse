@@ -12,7 +12,7 @@ use std::{
 
 use collections::HashMap;
 use kvproto::{
-    kvrpcpb::{ApiVersion, Context},
+    kvrpcpb::{ApiVersion, Context, RequestOrigin},
     metapb::RegionEpoch,
 };
 use tikv_util::deadline::Deadline;
@@ -39,7 +39,8 @@ use crate::{
 /// Stable key for batching async resolve lock signals.
 ///
 /// Region id alone is not enough because requests for different API versions,
-/// keyspaces, stores, or local peers must not share a resolve-lock context.
+/// keyspaces, stores, local peers, protocol declarations, or normalized caller
+/// origins must not share a resolve-lock context.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct AsyncResolveLockBatchKey {
     api_version: ApiVersion,
@@ -47,6 +48,8 @@ pub struct AsyncResolveLockBatchKey {
     store_id: u64,
     region_id: u64,
     peer_id: u64,
+    txn_protocol_version: u32,
+    request_origin: RequestOrigin,
 }
 
 impl AsyncResolveLockBatchKey {
@@ -59,6 +62,8 @@ impl AsyncResolveLockBatchKey {
             store_id: peer.get_store_id(),
             region_id: ctx.get_region_id(),
             peer_id: peer.get_id(),
+            txn_protocol_version: ctx.get_txn_protocol_version(),
+            request_origin: ctx.get_request_origin(),
         }
     }
 
@@ -94,7 +99,7 @@ impl AsyncResolveLockBatchKey {
 }
 
 /// Pending async resolve batch for one API version, keyspace, store, region,
-/// and peer.
+/// peer, protocol declaration, and caller origin.
 pub struct AsyncResolveLockBatch {
     /// Context reused when the batch is eventually converted to
     /// `ResolveLockReadPhase`.
@@ -176,6 +181,8 @@ impl AsyncResolveLockBatch {
         batch_ctx.set_keyspace_id(ctx.get_keyspace_id());
         batch_ctx.set_keyspace_name(ctx.get_keyspace_name().to_owned());
         batch_ctx.set_cluster_id(ctx.get_cluster_id());
+        batch_ctx.set_txn_protocol_version(ctx.get_txn_protocol_version());
+        batch_ctx.set_request_origin(ctx.get_request_origin());
         batch_ctx.set_not_fill_cache(ctx.get_not_fill_cache());
         batch_ctx.set_request_source(Self::REQUEST_SOURCE.to_owned());
         batch_ctx
@@ -1309,8 +1316,27 @@ mod tests {
     }
 
     #[test]
+    fn test_batch_key_isolates_txn_protocol_declaration_and_origin() {
+        let ctx = new_test_req_ctx(2002);
+
+        let mut different_declaration = ctx.clone();
+        different_declaration.set_txn_protocol_version(2);
+        assert_ne!(
+            AsyncResolveLockBatchKey::from_context(&ctx),
+            AsyncResolveLockBatchKey::from_context(&different_declaration),
+        );
+
+        let mut different_origin = ctx.clone();
+        different_origin.set_request_origin(RequestOrigin::RequestOriginTiDb);
+        assert_ne!(
+            AsyncResolveLockBatchKey::from_context(&ctx),
+            AsyncResolveLockBatchKey::from_context(&different_origin),
+        );
+    }
+
+    #[test]
     fn test_batch_context_keeps_required_fields_and_normalizes_background_fields() {
-        let ctx = Context {
+        let mut ctx = Context {
             api_version: ApiVersion::V2,
             keyspace: Some(Context_oneof_keyspace::KeyspaceId(42)),
             keyspace_name: "ks42".to_owned(),
@@ -1324,6 +1350,8 @@ mod tests {
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
         };
+        ctx.set_txn_protocol_version(2);
+        ctx.set_request_origin(RequestOrigin::RequestOriginTiDb);
 
         let first_seen = Instant::now();
         let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), first_seen);
@@ -1341,6 +1369,14 @@ mod tests {
         assert_eq!(batch_ctx.get_keyspace_id(), 42);
         assert_eq!(batch_ctx.get_keyspace_name(), "ks42");
         assert_eq!(batch_ctx.get_cluster_id(), 666);
+        assert_eq!(
+            batch_ctx.get_txn_protocol_version(),
+            ctx.get_txn_protocol_version()
+        );
+        assert_eq!(
+            batch_ctx.get_request_origin(),
+            RequestOrigin::RequestOriginTiDb
+        );
 
         assert!(batch_ctx.get_not_fill_cache());
         assert_eq!(

@@ -55,7 +55,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Cleanup {
 
         let mut txn = MvccTxn::new(self.start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(self.start_ts, snapshot, &self.ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                self.start_ts,
+                snapshot,
+                &self.ctx,
+                context.txn_protocol_policy,
+            ),
             context.statistics,
         );
 

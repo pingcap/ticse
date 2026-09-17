@@ -78,6 +78,7 @@ impl CommandExt for AcquirePessimisticLock {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessimisticLock {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        let txn_protocol_guard = context.txn_protocol_policy.for_request(&self.ctx);
         if self.allow_lock_with_conflict {
             // Fair locking (allow_lock_with_conflict) is not supported on cloud-engine.
             return Err(Error::from(ErrorInner::Other(box_err!(
@@ -85,14 +86,23 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             ))));
         }
 
+        if self
+            .keys
+            .iter()
+            .any(|(_, _, is_shared_lock)| *is_shared_lock)
+        {
+            crate::storage::txn::commands::validate_shared_lock_declaration(txn_protocol_guard)?;
+        }
+
         let (start_ts, ctx, keys) = (self.start_ts, self.ctx, self.keys);
         let mut txn = MvccTxn::new(start_ts, context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx_and_scan_mode(
+            SnapshotReader::new_with_ctx_and_scan_mode_and_guard(
                 start_ts,
                 snapshot,
                 &ctx,
                 context.extra_cf_scan_mode,
+                txn_protocol_guard,
             ),
             context.statistics,
         );
@@ -292,6 +302,7 @@ mod tests {
             tests::{must_commit, must_prewrite_put},
             txn_status_cache::TxnStatusCache,
         },
+        txn_protocol::{TXN_PROTOCOL_VERSION_LEGACY, TXN_PROTOCOL_VERSION_SHARED_LOCK},
     };
 
     fn process_acquire_pessimistic_lock_with_options(
@@ -332,6 +343,8 @@ mod tests {
         let lock_mgr = MockLockManager::new();
         let txn_status_cache = TxnStatusCache::new_for_test();
         let mut statistics = Statistics::default();
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
         AcquirePessimisticLock::new(
             vec![(Key::from_raw(key), false, is_shared_lock)],
             primary.to_vec(),
@@ -345,7 +358,7 @@ mod tests {
             check_existence,
             false,
             allow_lock_with_conflict,
-            Context::default(),
+            ctx,
         )
         .cmd
         .process_write(
@@ -355,6 +368,7 @@ mod tests {
                 concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
                 extra_op: ExtraOp::Noop,
                 extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
                 statistics: &mut statistics,
                 async_apply_prewrite: false,
                 txn_status_cache: &txn_status_cache,
@@ -397,6 +411,61 @@ mod tests {
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k2", 6, false, false).unwrap();
         assert!(!result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_explicit_shared_lock_rejects_incompatible_declaration_before_conflict() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let conflict_key = b"conflict";
+        must_prewrite_put(&mut engine, conflict_key, b"v", conflict_key, 5);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_mgr = MockLockManager::new();
+        let txn_status_cache = TxnStatusCache::new_for_test();
+        let mut statistics = Statistics::default();
+        let mut ctx = Context::default();
+        ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_LEGACY + 1);
+        let result = AcquirePessimisticLock::new(
+            vec![
+                (Key::from_raw(conflict_key), false, false),
+                (Key::from_raw(b"shared"), false, true),
+            ],
+            b"primary".to_vec(),
+            10.into(),
+            1000,
+            false,
+            10.into(),
+            Some(WaitTimeout::Default),
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            ctx,
+        )
+        .cmd
+        .process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &lock_mgr,
+                concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
+                extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
+                txn_protocol_policy: crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &txn_status_cache,
+            },
+        );
+        let err = match result {
+            Err(err) => err,
+            Ok(_) => panic!("expected incompatible declaration to be rejected"),
+        };
+
+        assert!(matches!(
+            err,
+            Error(box ErrorInner::Mvcc(MvccError(box MvccErrorInner::IncompatibleRequest(_))))
+        ));
     }
 
     #[test]

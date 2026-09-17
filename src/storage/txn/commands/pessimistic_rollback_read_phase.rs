@@ -4,12 +4,14 @@
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
-    Snapshot, Statistics,
+    Snapshot,
     mvcc::SnapshotReader,
     txn,
     txn::{
         ProcessResult, RESOLVE_LOCK_BATCH_SIZE, Result, StorageResult,
-        commands::{Command, CommandExt, PessimisticRollback, ReadCommand, TypedCommand},
+        commands::{
+            Command, CommandExt, PessimisticRollback, ReadCommand, ReadContext, TypedCommand,
+        },
         sched_pool::tls_collect_keyread_histogram_vec,
     },
 };
@@ -40,7 +42,7 @@ impl CommandExt for PessimisticRollbackReadPhase {
 #[maybe_async::async_trait]
 impl<S: Snapshot + 'static> ReadCommand<S> for PessimisticRollbackReadPhase {
     #[maybe_async]
-    async fn process_read(self, snapshot: S, statistics: &mut Statistics) -> Result<ProcessResult> {
+    async fn process_read(self, snapshot: S, context: ReadContext<'_>) -> Result<ProcessResult> {
         let tag = self.tag();
         let mut reader = SnapshotReader::new_with_ctx(TimeStamp::default(), snapshot, &self.ctx);
         let res = reader
@@ -56,7 +58,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for PessimisticRollbackReadPhase {
             )
             .await
             .map_err(txn::Error::from);
-        statistics.add(&reader.take_statistics());
+        context.statistics.add(&reader.take_statistics());
         let (locks, has_remain) = res?;
         tls_collect_keyread_histogram_vec(tag.get_str(), locks.len() as f64);
 

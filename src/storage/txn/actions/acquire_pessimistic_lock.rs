@@ -62,6 +62,9 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));
+    if is_shared_lock_req {
+        reader.validate_shared_lock_declaration()?;
+    }
     if is_shared_lock_req && key.is_encoded_from(primary) {
         return Err(ErrorInner::Other(box_err!(
             "shared pessimistic lock must not be used as transaction primary"
@@ -126,6 +129,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             }
             // Shared request hits the SharedLocks
             Either::Right(shared_locks) if is_shared_lock_req => {
+                reader.validate_shared_lock_declaration()?;
                 if shared_locks.contains_start_ts(reader.start_ts) {
                     return handle_existing_shared_lock(
                         txn,
@@ -152,6 +156,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             }
             // Exclusive request hits the SharedLocks (non-upgrade)
             Either::Right(shared_locks) if !shared_locks.contains_start_ts(reader.start_ts) => {
+                reader.validate_shared_lock_declaration()?;
                 if shared_locks.is_shrink_only() {
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());
@@ -164,6 +169,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             }
             // Upgrading request hits the sole-holder SharedLocks
             Either::Right(mut shared_locks) if shared_locks.len() == 1 => {
+                reader.validate_shared_lock_declaration()?;
                 let sub_lock = shared_locks
                     .get_lock(&reader.start_ts)
                     .map_err(crate::storage::mvcc::Error::from)?
@@ -181,6 +187,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
             }
             // Upgrading request hits the multi-holders SharedLocks
             Either::Right(shared_locks) => {
+                reader.validate_shared_lock_declaration()?;
                 if shared_locks.is_shrink_only() {
                     let lock_info = shared_locks.into_lock_info(key.into_raw()?);
                     return Err(ErrorInner::KeyIsLocked(lock_info).into());

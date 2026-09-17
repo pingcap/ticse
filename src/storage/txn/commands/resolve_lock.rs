@@ -95,11 +95,17 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         context: WriteContext<'_, L>,
     ) -> Result<WriteResult> {
         let is_background = self.is_background;
+        let txn_protocol_policy = context.txn_protocol_policy;
         let (ctx, txn_status, key_locks) = (self.ctx, self.txn_status, self.key_locks);
 
         let mut txn = MvccTxn::new(TimeStamp::zero(), context.concurrency_manager);
         let mut reader = ReaderWithStats::new(
-            SnapshotReader::new_with_ctx(TimeStamp::zero(), snapshot, &ctx),
+            SnapshotReader::new_with_ctx_and_policy(
+                TimeStamp::zero(),
+                snapshot,
+                &ctx,
+                txn_protocol_policy,
+            ),
             context.statistics,
         );
 
@@ -113,6 +119,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             let commit_ts = *txn_status
                 .get(&current_lock.ts)
                 .expect("txn status not found");
+
+            if matches!(reader.load_lock(&current_key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(current_lock.ts))
+            {
+                reader.validate_shared_lock_declaration()?;
+            }
 
             let released = if commit_ts.is_zero() {
                 tikv_util::txn_info!(trace_event::types::Category::WriteDetails,

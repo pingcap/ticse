@@ -61,6 +61,11 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
+    if config.allow_legacy_shared_lock_declaration {
+        warn!(
+            "legacy shared-lock declaration exemption is enabled; this node does not fully protect callers that declare transaction protocol version 0"
+        );
+    }
     let store = Storage::from_engine_with_quota(
         engine,
         config,
