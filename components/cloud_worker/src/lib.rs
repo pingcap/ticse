@@ -1375,11 +1375,13 @@ report-wru = false
         cfg.validate().unwrap();
 
         let mut cfg = config_with_ia("no-cache", "15%", "0%");
-        assert!(cfg.validate().is_err());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("must be 0 unless"), "unexpected error: {err}");
         let mut cfg = config_with_ia("no-cache", "0%", "0%");
         cfg.validate().unwrap();
         let mut cfg = config_with_ia("disabled", "0%", "70%");
-        assert!(cfg.validate().is_err());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("must be 0 unless"), "unexpected error: {err}");
     }
 
     #[test]
@@ -1456,7 +1458,8 @@ report-wru = false
         cfg.validate().unwrap();
         let mut cfg: Config =
             toml::from_str("[compaction-limiter]\nprefetch-segments = 17\n").unwrap();
-        assert!(cfg.validate().is_err());
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("prefetch segments"), "unexpected error: {err}");
     }
 
     #[test]
