@@ -56,10 +56,12 @@ TiKV 分发一次 Prepare，Worker 尝试完成一次转换并返回完整结果
 | 永久 403（1 轮） | 错误类型明确，不被错误地当作临时失败自动重做；无新安装、资源收敛。 |
 | Worker 切换（1 轮） | 第一个真实 Worker 的失败满足现有切换条件；后续 Prepare 由另一真实 Worker 完成，不能仅改代理标签。 |
 | Store 成功响应丢失（3 轮） | 重发同一逻辑任务仍受已有 Raft/ShardMeta 去重约束，三 peer 无重复安装或重复物理 MVCC。 |
-| 重试预算耗尽（受控定向） | 复用现有受控测试验证 96 次上限、停止分发、最终错误和无部分安装；不是实际云 I/O 连续失败 96 轮，不重跑全部 13 项 Store/Raft 定向。 |
+| 重试预算耗尽（受控定向） | 当前单次 RestoreRegion 最多 6 次 Prepare，含首次；Internal 只允许一次重试。按现有受控定向测试验证停止分发、最终错误和无部分安装，本批不调整次数；不是实际云 I/O 连续故障实验，不重跑全部 13 项 Store/Raft 定向。 |
 | 故障后复用（独立 1,000 行恢复） | 清除注入后完整恢复成功，running/waiting 归零、staging 为空；恢复正常注册、路由和进程配置。 |
 
 核心响应丢失时序按表执行三次独立重复；其余确定性回归通过后不无故重复。每个真实场景同时核对 task ID 稳定、新执行文件 ID 不重用、成功 Prepare 文件列表和三 peer 实际引用、物理 key/version 无重复、预期数据一致、资源收敛。对于预期失败场景，核对目标范围未安装，不能要求最终成功。代理必须记录真实上游响应与下游处理，注入只作用于目标输出，避免误伤源备份或后台任务而得到假阳性。
+
+预算以当前源码为准：[Prepare 循环](../../components/cloud_server/src/service/sst_service/restore_region.rs#L87)为 `1..=6`，[Internal 分支](../../components/cloud_server/src/service/sst_service/restore_region.rs#L215)最多允许一次重试。早期讨论中的 96 次不是当前实现，本批不将其写成既有能力或已验证结果。
 
 ## 验收结论规则
 
