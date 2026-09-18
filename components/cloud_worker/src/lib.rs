@@ -1471,7 +1471,7 @@ report-wru = false
         cfg.validate().unwrap();
         cfg.ia.dfs_concurrency = 0;
         let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("dfs-concurrency"), "{}", err);
+        assert!(err.contains("dfs-concurrency"), "unexpected error: {err}");
 
         // `cached` without caps builds no manager, so zero permits are harmless.
         let mut cfg = config_with_ia(IaMode::Cached, "0%", "0%");

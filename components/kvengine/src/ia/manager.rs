@@ -638,7 +638,7 @@ impl IaManagerCore {
     // TODO: take snapshot for queue & restore from it.
     fn init_segments(&self, keys: Vec<String>) -> Result<()> {
         // Only reached from `init()`, which `new_no_cache` does not call.
-        let fifo = self.expect_fifo("init_segments")?;
+        let fifo = self.fifo_or_err("init_segments")?;
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
@@ -652,7 +652,7 @@ impl IaManagerCore {
     /// The S3-FIFO handle, or an error naming the caller when this manager was
     /// built by `new_no_cache`. Every cached-path entry point goes through here
     /// rather than silently no-opping.
-    fn expect_fifo(&self, caller: &str) -> Result<&S3FifoHandle> {
+    fn fifo_or_err(&self, caller: &str) -> Result<&S3FifoHandle> {
         self.fifo.as_ref().ok_or_else(|| {
             Error::IaMgr(format!("{caller} is unavailable on a no-cache IA manager"))
         })
@@ -690,7 +690,7 @@ impl IaManagerCore {
     ) -> Result<()> {
         // `read_segment` is the cached path. Under no-cache the caller must use
         // `fetch_segment`: there is no cache to consult and no queue to notify.
-        self.expect_fifo("read_segment")?;
+        self.fifo_or_err("read_segment")?;
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
@@ -765,7 +765,7 @@ impl IaManagerCore {
         data: Bytes,
         memory_permit: OwnedSemaphorePermit,
     ) -> Result<()> {
-        let fifo = self.expect_fifo("admit_remote_segment")?;
+        let fifo = self.fifo_or_err("admit_remote_segment")?;
         self.segments
             .set_segment_data(ident, FileSegmentData::in_memory(data, memory_permit));
         if let Err(err) = fifo.read(ident, false) {
@@ -941,7 +941,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.expect_fifo("read_segment_from_cache")?
+            self.fifo_or_err("read_segment_from_cache")?
                 .read(ident, false)?;
         }
         Ok(res)
@@ -1464,7 +1464,7 @@ impl IaManager {
     pub async fn flush_tasks(&self, timeout: Duration) -> Result<()> {
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
-            let pending_tasks = self.expect_fifo("flush_tasks")?.flush_tasks().await?;
+            let pending_tasks = self.fifo_or_err("flush_tasks")?.flush_tasks().await?;
             if pending_tasks == 0 {
                 return Ok(());
             }
@@ -1486,7 +1486,7 @@ impl IaManager {
         for (ident, segment) in local_segments {
             // Safe: a no-cache manager has no local store, so it never gets here.
             let queue_item = self
-                .expect_fifo("get_local_segments")
+                .fifo_or_err("get_local_segments")
                 .unwrap()
                 .get_item(ident)
                 .await
