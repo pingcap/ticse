@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::Bytes;
@@ -10,6 +10,7 @@ use kvengine::dfs::{Dfs, FileType};
 use rfenginepb::{CommittedLogBackupMeta, RaftEntrySegmentDataFile};
 use rfstore::store::worker::raft_log_export::{
     RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, decode_segment_data_file,
+    segment_data_file_range,
 };
 
 use super::{
@@ -33,7 +34,22 @@ pub(super) fn read_entries(
     let cluster_id = meta.cluster_id;
     let keyspace_id =
         ApiV2::get_u32_keyspace_id_by_key(&meta.regions[0].start_key).unwrap_or_default();
-    segment_downloads(dfs, objects, cluster_id, keyspace_id, capacity).map(move |download| {
+    let region_ids = Arc::new(
+        meta.regions
+            .iter()
+            .map(|region| region.region_id)
+            .collect::<BTreeSet<_>>(),
+    );
+    let download_region_ids = region_ids.clone();
+    segment_downloads(
+        dfs,
+        objects,
+        cluster_id,
+        keyspace_id,
+        download_region_ids,
+        capacity,
+    )
+    .map(move |download| {
         let download = match download? {
             DownloadedSegment::SegmentStart(trace) => {
                 return Ok(ReplayInput::SegmentStart(trace));
@@ -41,13 +57,18 @@ pub(super) fn read_entries(
             DownloadedSegment::SegmentEnd => return Ok(ReplayInput::SegmentEnd),
             DownloadedSegment::DataFile(download) => download,
         };
-        let segment = decode_segment_data_file(&download.data, download.file.compression_type)
-            .map_err(|err| {
-                committed_log_error(format!(
-                    "invalid segment data file {}: {err}",
-                    download.file.id
-                ))
-            })?;
+        let segment = decode_segment_data_file(
+            &download.data,
+            &download.file,
+            download.range_start,
+            region_ids.as_ref(),
+        )
+        .map_err(|err| {
+            committed_log_error(format!(
+                "invalid segment data file {}: {err}",
+                download.file.id
+            ))
+        })?;
         if segment.cluster_id != cluster_id {
             return Err(committed_log_error(format!(
                 "invalid segment data file {} contents",
@@ -65,6 +86,7 @@ pub(super) fn read_entries(
 struct DownloadedSegmentData {
     file: RaftEntrySegmentDataFile,
     data: Bytes,
+    range_start: u64,
     trace: SegmentObjectTrace,
 }
 
@@ -74,6 +96,7 @@ enum SegmentDownload {
     DataFile {
         file: RaftEntrySegmentDataFile,
         segment: SegmentIdentity,
+        range: Range<u64>,
     },
     SegmentEnd,
 }
@@ -118,6 +141,7 @@ fn segment_downloads(
     objects: Vec<(u64, String)>,
     cluster_id: u64,
     keyspace_id: u32,
+    region_ids: Arc<BTreeSet<u64>>,
     capacity: usize,
 ) -> impl Stream<Item = Result<DownloadedSegment>> + Send + 'static {
     let capacity = capacity.max(1);
@@ -125,9 +149,10 @@ fn segment_downloads(
     let files = stream::iter(objects.into_iter().map(Ok::<_, Error>))
         .map_ok(move |(segment_id, key)| {
             let dfs = metadata_dfs.clone();
+            let region_ids = region_ids.clone();
             async move {
                 let trace = SegmentObjectTrace::segment(cluster_id, keyspace_id, segment_id, &key);
-                let data = read_object(dfs.as_ref(), key).await?;
+                let data = read_object(dfs.as_ref(), key, GetObjectOptions::default()).await?;
                 trace.download_finished(data.len());
                 let segment = decode_segment(&data)
                     .map_err(|err| committed_log_error(format!("invalid segment: {err}")))?;
@@ -138,16 +163,30 @@ fn segment_downloads(
                     )));
                 }
                 let identity = trace.segment;
-                let files = segment
+                let mut downloads = vec![SegmentDownload::SegmentStart(trace)];
+                for data in segment
                     .segment_data
                     .into_iter()
-                    .filter(move |data| data.keyspace_id == keyspace_id)
-                    .flat_map(|data| data.data_files.into_iter());
-                let mut downloads = vec![SegmentDownload::SegmentStart(trace)];
-                downloads.extend(files.map(|file| SegmentDownload::DataFile {
-                    file,
-                    segment: identity,
-                }));
+                    .filter(|data| data.keyspace_id == keyspace_id)
+                {
+                    for file in data.data_files.into_vec() {
+                        let Some(range) = segment_data_file_range(&file, region_ids.as_ref())
+                            .map_err(|err| {
+                                committed_log_error(format!(
+                                    "invalid segment data file {} index: {err}",
+                                    file.id
+                                ))
+                            })?
+                        else {
+                            continue;
+                        };
+                        downloads.push(SegmentDownload::DataFile {
+                            file,
+                            segment: identity,
+                            range,
+                        });
+                    }
+                }
                 downloads.push(SegmentDownload::SegmentEnd);
                 Ok(stream::iter(downloads.into_iter().map(Ok::<_, Error>)))
             }
@@ -158,20 +197,42 @@ fn segment_downloads(
         .map_ok(move |download| {
             let dfs = dfs.clone();
             async move {
-                let (file, segment) = match download {
+                let (file, segment, range) = match download {
                     SegmentDownload::SegmentStart(trace) => {
                         return Ok(DownloadedSegment::SegmentStart(trace));
                     }
                     SegmentDownload::SegmentEnd => return Ok(DownloadedSegment::SegmentEnd),
-                    SegmentDownload::DataFile { file, segment } => (file, segment),
+                    SegmentDownload::DataFile {
+                        file,
+                        segment,
+                        range,
+                    } => (file, segment, range),
                 };
                 let key = dfs.file_key(file.id, FileType::RaftLogSegmentData);
                 let trace = SegmentObjectTrace::data_file(segment, &file, &key);
-                let data = read_object(dfs.as_ref(), key).await?;
+                let data = read_object(
+                    dfs.as_ref(),
+                    key,
+                    GetObjectOptions {
+                        start_off: Some(range.start),
+                        end_off: Some(range.end),
+                    },
+                )
+                .await?;
+                let expected_length = range.end - range.start;
+                if data.len() as u64 != expected_length {
+                    return Err(committed_log_error(format!(
+                        "segment data file {} range length mismatch: expected {}, got {}",
+                        file.id,
+                        expected_length,
+                        data.len()
+                    )));
+                }
                 trace.download_finished(data.len());
                 Ok(DownloadedSegment::DataFile(DownloadedSegmentData {
                     file,
                     data,
+                    range_start: range.start,
                     trace,
                 }))
             }
@@ -235,10 +296,8 @@ fn prefetch<T: Send + 'static>(
     .flatten()
 }
 
-async fn read_object(dfs: &dyn Dfs, key: String) -> Result<Bytes> {
-    let data = dfs
-        .get_object(key.clone(), key, GetObjectOptions::default())
-        .await?;
+async fn read_object(dfs: &dyn Dfs, key: String, opts: GetObjectOptions) -> Result<Bytes> {
+    let data = dfs.get_object(key.clone(), key, opts).await?;
     NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES.observe(data.len() as f64);
     Ok(data)
 }

@@ -535,10 +535,24 @@ impl Dfs for InMemFs {
         &self,
         key: String,
         _file_name: String,
-        _opts: GetObjectOptions,
+        opts: GetObjectOptions,
     ) -> Result<Bytes> {
-        self.object(&key)
-            .ok_or_else(|| Error::Other(format!("missing object {key}")))
+        let data = self
+            .object(&key)
+            .ok_or_else(|| Error::Other(format!("missing object {key}")))?;
+        let length = data.len() as u64;
+        let (start, end) = match (opts.start_off, opts.end_off) {
+            (None, None) => return Ok(data),
+            (Some(start), None) => (start, length),
+            (Some(start), Some(end)) => (start, end),
+            (None, Some(suffix_length)) => (length.saturating_sub(suffix_length), length),
+        };
+        if start > end || end > length {
+            return Err(Error::Other(format!(
+                "invalid object range [{start}, {end}) for {key} with length {length}"
+            )));
+        }
+        Ok(data.slice(start as usize..end as usize))
     }
 
     async fn put_object(&self, key: String, data: Bytes, _file_name: String) -> Result<()> {
@@ -1063,6 +1077,52 @@ mod tests {
             retry_sleep_duration(31, Duration::from_secs(600)),
             MAX_RETRY_BACKOFF_DURATION
         );
+    }
+
+    #[test]
+    fn test_in_memory_object_ranges() {
+        let fs = InMemFs::new();
+        let key = "object".to_string();
+        fs.runtime
+            .block_on(fs.put_object(key.clone(), Bytes::from_static(b"abcdefgh"), key.clone()))
+            .unwrap();
+
+        let range = fs
+            .runtime
+            .block_on(fs.get_object(
+                key.clone(),
+                key.clone(),
+                GetObjectOptions {
+                    start_off: Some(2),
+                    end_off: Some(6),
+                },
+            ))
+            .unwrap();
+        assert_eq!(range, Bytes::from_static(b"cdef"));
+
+        let suffix = fs
+            .runtime
+            .block_on(fs.get_object(
+                key.clone(),
+                key.clone(),
+                GetObjectOptions {
+                    start_off: None,
+                    end_off: Some(3),
+                },
+            ))
+            .unwrap();
+        assert_eq!(suffix, Bytes::from_static(b"fgh"));
+
+        fs.runtime
+            .block_on(fs.get_object(
+                key.clone(),
+                key,
+                GetObjectOptions {
+                    start_off: Some(7),
+                    end_off: Some(9),
+                },
+            ))
+            .unwrap_err();
     }
 
     #[test]

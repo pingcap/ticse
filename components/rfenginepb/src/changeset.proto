@@ -143,6 +143,18 @@ message RaftEntrySegmentDataFile {
     uint64 id = 1;
     // Uses rfengine CompressionType values.
     uint32 compression_type = 2;
+    // Blocks are ordered by Region ID and stored contiguously in the object.
+    repeated RaftEntrySegmentRegionBlock region_blocks = 3;
+}
+
+message RaftEntrySegmentRegionBlock {
+    uint64 region_id = 1;
+    uint64 first_index = 2;
+    uint64 last_index = 3;
+    // Byte range of the independently compressed block in the data object.
+    uint64 compressed_offset = 4;
+    uint64 compressed_length = 5;
+    uint64 uncompressed_length = 6;
 }
 
 message RaftEntrySegmentData {

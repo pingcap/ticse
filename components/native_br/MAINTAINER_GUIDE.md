@@ -421,13 +421,15 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   baseline even though a baseline-free state is valid within the Raft group.
   Restore validates the manifest Region against the baseline snapshot before
   streaming any log segments.
-- Restore validates the embedded cluster identity and segment checksums while
-  streaming segments directly into KVEngine recovery. Entries-only data files
-  are decompressed according to their per-file metadata, including legacy
-  uncompressed files. For each Region, indexes below the next expected index
-  are duplicate delivery and are skipped, the exact next index is consumed,
-  and a greater selected index fails as a hole. Completion also verifies that
-  every Region reached its exported index.
+- Restore validates the embedded cluster identity and per-Region block checksums
+  while streaming segments directly into KVEngine recovery. Data files contain
+  independently compressed Region blocks ordered by Region ID. For each data
+  file, the source uses the metadata index to issue one byte-range request from
+  the first selected block through the last, then decodes only selected Regions.
+  For each Region, indexes below the next expected index are duplicate delivery
+  and are skipped, the exact next index is consumed, and a greater selected
+  index fails as a hole. Completion also verifies that every Region reached its
+  exported index.
 - Replay consumes a `Stream` of segment boundaries and entry batches, without
   DFS access or prefetch configuration. Before replay starts its pool,
   `src/committed_log/source.rs` lists the selected segment metadata object keys
@@ -443,12 +445,13 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   queues or completion events. All Region tasks for a file are joined before
   its lifecycle finishes and the next file's replay begins. Each pool thread
   reuses one thread-local `ApplyContext` over the restore's shared KVEngine.
-  Prefetch independently queues compressed files on the DFS runtime in archive
-  order. `RestoreConfig::committed_log_prefetch` bounds the completed queue and
-  each metadata/data download window; at most another window of data downloads
-  can be in flight or waiting to enter the queue. These are file-count, not byte
-  limits. Dropping the stream cancels its producer and pending reads via a
-  futures `RemoteHandle`. Ordered `try_buffered` streams and a bounded channel
+  Prefetch independently queues compressed byte ranges on the DFS runtime in
+  archive order. `RestoreConfig::committed_log_prefetch` bounds the completed
+  queue and each metadata/data download window; at most another window of data
+  downloads can be in flight or waiting to enter the queue. These are
+  file-count, not byte limits. Dropping the stream cancels its producer and
+  pending reads via a futures `RemoteHandle`. Ordered `try_buffered` streams and
+  a bounded channel
   implement prefetch within the source; replay planning and pool orchestration
   remain in `src/committed_log/replay.rs`. Segment and data-file traces move
   linearly through their parent futures. Unfinished traces log an aborted

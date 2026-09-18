@@ -1,11 +1,13 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
+    borrow::Cow,
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet, HashMap},
     convert::TryFrom,
     fmt::{Display, Formatter},
     io,
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
@@ -22,7 +24,7 @@ use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
     FileDependency, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
-    RaftEntrySegmentDataFile, RaftLogBaseline, RegionExportState,
+    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock, RaftLogBaseline, RegionExportState,
 };
 use slog_global::warn;
 use tikv_util::{
@@ -125,11 +127,16 @@ pub fn decode_segment(data: &[u8]) -> Result<RaftEntrySegment> {
     Ok(segment)
 }
 
-fn encode_segment_data_file(
-    segment: &mut RaftEntrySegment,
+#[derive(Debug)]
+struct EncodedSegmentDataFile {
+    data: Bytes,
+    region_blocks: Vec<RaftEntrySegmentRegionBlock>,
+}
+
+fn compress_segment_block(
+    data: Bytes,
     compression_type: rfengine::CompressionType,
 ) -> Result<Bytes> {
-    let data = encode_segment(segment)?;
     match compression_type {
         rfengine::CompressionType::NoCompression => Ok(data),
         rfengine::CompressionType::Lz4Compression => {
@@ -141,20 +148,332 @@ fn encode_segment_data_file(
     }
 }
 
-/// Decompresses, decodes, and validates a committed Raft log data file.
-pub fn decode_segment_data_file(data: &[u8], compression_type: u32) -> Result<RaftEntrySegment> {
-    if compression_type == rfengine::CompressionType::NoCompression.to() {
-        return decode_segment(data);
+fn validate_segment_records(records: &[RaftEntryRecord]) -> Result<()> {
+    if records.is_empty() {
+        return Err(box_err!("raft entry segment data file has no entries"));
     }
-    if compression_type != rfengine::CompressionType::Lz4Compression.to() {
+    if records
+        .iter()
+        .any(|record| record.region_id == 0 || record.index == 0)
+    {
+        return Err(box_err!(
+            "raft entry segment data file has an invalid region or index"
+        ));
+    }
+    for records in records.windows(2) {
+        let previous = &records[0];
+        let current = &records[1];
+        if previous.region_id > current.region_id {
+            return Err(box_err!(
+                "raft entry segment records are not ordered by region ID"
+            ));
+        }
+        if previous.region_id == current.region_id && previous.index >= current.index {
+            return Err(box_err!(
+                "raft entry segment records for region {} are not ordered by index",
+                current.region_id
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn encode_segment_data_file(
+    segment: &mut RaftEntrySegment,
+    compression_type: rfengine::CompressionType,
+) -> Result<EncodedSegmentDataFile> {
+    let records = std::mem::take(&mut segment.entries).into_vec();
+    let result = encode_segment_region_blocks(
+        segment.version,
+        segment.segment_id,
+        segment.cluster_id,
+        records,
+        compression_type,
+    );
+    segment.entries = result.1.into();
+    result.0
+}
+
+fn encode_segment_region_blocks(
+    version: u32,
+    segment_id: u64,
+    cluster_id: u64,
+    records: Vec<RaftEntryRecord>,
+    compression_type: rfengine::CompressionType,
+) -> (Result<EncodedSegmentDataFile>, Vec<RaftEntryRecord>) {
+    if let Err(err) = validate_segment_records(&records) {
+        return (Err(err), records);
+    }
+
+    let mut remaining = records.into_iter().peekable();
+    let mut restored = Vec::with_capacity(remaining.size_hint().0);
+    let mut data = Vec::new();
+    let mut region_blocks = Vec::new();
+    while let Some(first) = remaining.next() {
+        let region_id = first.region_id;
+        let mut region_records = vec![first];
+        while remaining
+            .peek()
+            .is_some_and(|record| record.region_id == region_id)
+        {
+            region_records.push(remaining.next().unwrap());
+        }
+
+        let first_index = region_records.first().unwrap().index;
+        let last_index = region_records.last().unwrap().index;
+        let mut block_segment = RaftEntrySegment::new();
+        block_segment.version = version;
+        block_segment.segment_id = segment_id;
+        block_segment.cluster_id = cluster_id;
+        block_segment.entries = region_records.into();
+        let encoded = encode_segment(&mut block_segment);
+        restored.extend(std::mem::take(&mut block_segment.entries).into_vec());
+        let encoded = match encoded {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                restored.extend(remaining);
+                return (Err(err), restored);
+            }
+        };
+        let uncompressed_length = encoded.len() as u64;
+        let compressed = match compress_segment_block(encoded, compression_type) {
+            Ok(compressed) => compressed,
+            Err(err) => {
+                restored.extend(remaining);
+                return (Err(err), restored);
+            }
+        };
+
+        let mut region_block = RaftEntrySegmentRegionBlock::new();
+        region_block.region_id = region_id;
+        region_block.first_index = first_index;
+        region_block.last_index = last_index;
+        region_block.compressed_offset = data.len() as u64;
+        region_block.compressed_length = compressed.len() as u64;
+        region_block.uncompressed_length = uncompressed_length;
+        data.extend_from_slice(&compressed);
+        region_blocks.push(region_block);
+    }
+
+    (
+        Ok(EncodedSegmentDataFile {
+            data: data.into(),
+            region_blocks,
+        }),
+        restored,
+    )
+}
+
+fn validate_data_file(file: &RaftEntrySegmentDataFile) -> Result<u64> {
+    if file.id == 0 {
+        return Err(box_err!("raft entry segment data file has no ID"));
+    }
+    if file.compression_type != rfengine::CompressionType::NoCompression.to()
+        && file.compression_type != rfengine::CompressionType::Lz4Compression.to()
+    {
         return Err(box_err!(
             "unsupported raft entry segment compression type {}",
-            compression_type
+            file.compression_type
         ));
+    }
+    if file.region_blocks.is_empty() {
+        return Err(box_err!(
+            "raft entry segment data file {} has no region blocks",
+            file.id
+        ));
+    }
+
+    let mut expected_offset = 0;
+    let mut previous_region_id = None;
+    for block in &file.region_blocks {
+        if block.region_id == 0 {
+            return Err(box_err!(
+                "raft entry segment data file {} has an invalid region ID",
+                file.id
+            ));
+        }
+        if previous_region_id.is_some_and(|previous| previous >= block.region_id) {
+            return Err(box_err!(
+                "raft entry segment data file {} region blocks are not ordered",
+                file.id
+            ));
+        }
+        if block.first_index == 0 || block.first_index > block.last_index {
+            return Err(box_err!(
+                "raft entry segment data file {} has invalid index bounds for region {}",
+                file.id,
+                block.region_id
+            ));
+        }
+        if block.compressed_offset != expected_offset
+            || block.compressed_length == 0
+            || block.uncompressed_length == 0
+        {
+            return Err(box_err!(
+                "raft entry segment data file {} has invalid block offsets for region {}",
+                file.id,
+                block.region_id
+            ));
+        }
+        expected_offset = expected_offset
+            .checked_add(block.compressed_length)
+            .ok_or_else(|| -> crate::Error {
+                box_err!("raft entry segment data file {} is too large", file.id)
+            })?;
+        previous_region_id = Some(block.region_id);
+    }
+    Ok(expected_offset)
+}
+
+/// Selects the single byte range containing every requested Region in a data
+/// file.
+///
+/// Blocks between the first and last requested Region are deliberately
+/// included, so each data file needs at most one object-store range request.
+pub fn segment_data_file_range(
+    file: &RaftEntrySegmentDataFile,
+    region_ids: &BTreeSet<u64>,
+) -> Result<Option<Range<u64>>> {
+    validate_data_file(file)?;
+    let mut selected = file
+        .region_blocks
+        .iter()
+        .filter(|block| region_ids.contains(&block.region_id));
+    let Some(first) = selected.next() else {
+        return Ok(None);
+    };
+    let last = selected.last().unwrap_or(first);
+    let end = last
+        .compressed_offset
+        .checked_add(last.compressed_length)
+        .ok_or_else(|| -> crate::Error {
+            box_err!("raft entry segment data file {} is too large", file.id)
+        })?;
+    Ok(Some(first.compressed_offset..end))
+}
+
+fn decompress_segment_block(data: &[u8], compression_type: u32) -> Result<Cow<'_, [u8]>> {
+    if compression_type == rfengine::CompressionType::NoCompression.to() {
+        return Ok(Cow::Borrowed(data));
     }
     let decompressed =
         rfengine::decompress_lz4(data).map_err(|err| -> crate::Error { box_err!(err) })?;
-    decode_segment(&decompressed)
+    Ok(Cow::Owned(decompressed))
+}
+
+/// Decodes and validates requested Region blocks from an indexed byte range.
+/// Blocks carried only because they fall inside the range envelope are not
+/// decompressed.
+pub fn decode_segment_data_file(
+    data: &[u8],
+    file: &RaftEntrySegmentDataFile,
+    range_start: u64,
+    region_ids: &BTreeSet<u64>,
+) -> Result<RaftEntrySegment> {
+    let file_length = validate_data_file(file)?;
+    let range_length = data.len() as u64;
+    let range_end = range_start
+        .checked_add(range_length)
+        .ok_or_else(|| -> crate::Error {
+            box_err!(
+                "raft entry segment data file {} range is too large",
+                file.id
+            )
+        })?;
+    if range_start >= file_length || range_end > file_length {
+        return Err(box_err!(
+            "raft entry segment data file {} range is out of bounds",
+            file.id
+        ));
+    }
+
+    let Some(first_block) = file
+        .region_blocks
+        .iter()
+        .position(|block| block.compressed_offset == range_start)
+    else {
+        return Err(box_err!(
+            "raft entry segment data file {} range does not start on a block boundary",
+            file.id
+        ));
+    };
+    let selected_blocks = file
+        .region_blocks
+        .iter()
+        .skip(first_block)
+        .take_while(|block| block.compressed_offset < range_end);
+    let mut decoded = RaftEntrySegment::new();
+    decoded.version = RAFT_ENTRY_SEGMENT_VERSION;
+    decoded.segment_id = file.id;
+    let mut decoded_end = range_start;
+    for block in selected_blocks {
+        let block_end = block.compressed_offset + block.compressed_length;
+        if block_end > range_end {
+            return Err(box_err!(
+                "raft entry segment data file {} range ends inside region {}",
+                file.id,
+                block.region_id
+            ));
+        }
+        decoded_end = block_end;
+        if !region_ids.contains(&block.region_id) {
+            continue;
+        }
+        let relative_start = (block.compressed_offset - range_start) as usize;
+        let relative_end = (block_end - range_start) as usize;
+        let uncompressed =
+            decompress_segment_block(&data[relative_start..relative_end], file.compression_type)?;
+        if uncompressed.len() as u64 != block.uncompressed_length {
+            return Err(box_err!(
+                "raft entry segment data file {} uncompressed length mismatch for region {}",
+                file.id,
+                block.region_id
+            ));
+        }
+        let mut block_segment = decode_segment(&uncompressed)?;
+        validate_segment_records(&block_segment.entries)?;
+        if block_segment.segment_id != file.id
+            || !block_segment.segment_data.is_empty()
+            || block_segment.entries.is_empty()
+            || block_segment
+                .entries
+                .iter()
+                .any(|record| record.region_id != block.region_id)
+            || block_segment.entries.first().unwrap().index != block.first_index
+            || block_segment.entries.last().unwrap().index != block.last_index
+        {
+            return Err(box_err!(
+                "raft entry segment data file {} contents mismatch for region {}",
+                file.id,
+                block.region_id
+            ));
+        }
+        if decoded.entries.is_empty() {
+            decoded.cluster_id = block_segment.cluster_id;
+        } else if decoded.cluster_id != block_segment.cluster_id {
+            return Err(box_err!(
+                "raft entry segment data file {} has inconsistent cluster IDs",
+                file.id
+            ));
+        }
+        append_repeated(
+            &mut decoded.entries,
+            std::mem::take(&mut block_segment.entries).into_vec(),
+        );
+    }
+    if decoded_end != range_end {
+        return Err(box_err!(
+            "raft entry segment data file {} range does not end on a block boundary",
+            file.id
+        ));
+    }
+    if decoded.entries.is_empty() {
+        return Err(box_err!(
+            "raft entry segment data file {} range has no requested regions",
+            file.id
+        ));
+    }
+    Ok(decoded)
 }
 
 fn record_entry(region_id: u64, entry: &Entry) -> RaftEntryRecord {
@@ -606,7 +925,11 @@ impl ProgressBuffer {
         let segment = new_segment();
         let mut entry_segments = BTreeMap::new();
         let mut states = HashMap::new();
-        for (region_id, buffered) in std::mem::take(&mut self.regions) {
+        let mut regions = std::mem::take(&mut self.regions)
+            .into_iter()
+            .collect::<Vec<_>>();
+        regions.sort_unstable_by_key(|(region_id, _)| *region_id);
+        for (region_id, buffered) in regions {
             if !buffered.entries.is_empty() {
                 let entry_segment = entry_segments
                     .entry(buffered.keyspace_id)
@@ -1339,16 +1662,19 @@ async fn publish_staged_segment(
         staged_segment.segment.segment_data.clear();
         for (keyspace_id, entry_segment) in &mut staged_segment.entry_segments {
             let compression_type = resources.compression_type;
-            let data_file_id = publish_segment_object(
+            let encoded = encode_segment_data_file(entry_segment, compression_type)?;
+            let data_file_id = entry_segment.segment_id;
+            publish_object(
                 &resources,
-                entry_segment,
+                data_file_id,
                 FileType::RaftLogSegmentData,
-                compression_type,
+                encoded.data,
             )
             .await?;
             let mut data_file = RaftEntrySegmentDataFile::new();
             data_file.id = data_file_id;
             data_file.compression_type = compression_type.to();
+            data_file.region_blocks = encoded.region_blocks.into();
             let mut segment_data = RaftEntrySegmentData::new();
             segment_data.keyspace_id = *keyspace_id;
             segment_data.data_files.push(data_file);
@@ -1358,7 +1684,6 @@ async fn publish_staged_segment(
             &resources,
             &mut staged_segment.segment,
             FileType::RaftLogSegment,
-            rfengine::CompressionType::NoCompression,
         )
         .await?;
 
@@ -1373,14 +1698,26 @@ async fn publish_segment_object(
     resources: &RaftLogExportResources,
     segment: &mut RaftEntrySegment,
     file_type: FileType,
-    compression_type: rfengine::CompressionType,
 ) -> Result<u64> {
     let segment_id = segment.segment_id;
     if segment_id == 0 {
         return Err(box_err!("raft log segment ID is not assigned"));
     }
-    let key = resources.dfs.file_key(segment_id, file_type);
-    let data = encode_segment_data_file(segment, compression_type)?;
+    let data = encode_segment(segment)?;
+    publish_object(resources, segment_id, file_type, data).await?;
+    Ok(segment_id)
+}
+
+async fn publish_object(
+    resources: &RaftLogExportResources,
+    object_id: u64,
+    file_type: FileType,
+    data: Bytes,
+) -> Result<()> {
+    if object_id == 0 {
+        return Err(box_err!("raft log segment object ID is not assigned"));
+    }
+    let key = resources.dfs.file_key(object_id, file_type);
     let physical_size = data.len();
     resources
         .dfs
@@ -1388,7 +1725,7 @@ async fn publish_segment_object(
         .await
         .map_err(|err| -> crate::Error { box_err!(err) })?;
     NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES.observe(physical_size as f64);
-    Ok(segment_id)
+    Ok(())
 }
 
 async fn assign_segment_ids(
@@ -1685,11 +2022,13 @@ mod tests {
         segment.version = RAFT_ENTRY_SEGMENT_VERSION;
         segment.segment_id = 42;
         segment.cluster_id = 7;
-        let mut entry = RaftEntryRecord::new();
-        entry.region_id = 1;
-        entry.index = 10;
-        entry.data = vec![7; 4096];
-        segment.entries.push(entry);
+        for (region_id, index) in [(1, 10), (3, 20), (3, 21), (7, 30)] {
+            let mut entry = RaftEntryRecord::new();
+            entry.region_id = region_id;
+            entry.index = index;
+            entry.data = vec![region_id as u8; 4096];
+            segment.entries.push(entry);
+        }
 
         let uncompressed =
             encode_segment_data_file(&mut segment, rfengine::CompressionType::NoCompression)
@@ -1697,17 +2036,80 @@ mod tests {
         let compressed =
             encode_segment_data_file(&mut segment, rfengine::CompressionType::Lz4Compression)
                 .unwrap();
-        assert!(compressed.len() < uncompressed.len());
+        assert!(compressed.data.len() < uncompressed.data.len());
+        assert_eq!(segment.entries.len(), 4);
 
-        for (data, compression_type) in [
+        for (encoded, compression_type) in [
             (uncompressed, rfengine::CompressionType::NoCompression),
             (compressed, rfengine::CompressionType::Lz4Compression),
         ] {
-            let decoded = decode_segment_data_file(&data, compression_type.to()).unwrap();
-            assert_eq!(decoded.entries.len(), 1);
-            assert_eq!(decoded.entries[0].data, vec![7; 4096]);
+            let mut file = RaftEntrySegmentDataFile::new();
+            file.id = segment.segment_id;
+            file.compression_type = compression_type.to();
+            file.region_blocks = encoded.region_blocks.into();
+            assert_eq!(
+                file.region_blocks
+                    .iter()
+                    .map(|block| block.region_id)
+                    .collect::<Vec<_>>(),
+                vec![1, 3, 7]
+            );
+
+            let requested = BTreeSet::from([3]);
+            let range = segment_data_file_range(&file, &requested).unwrap().unwrap();
+            let decoded = decode_segment_data_file(
+                &encoded.data[range.start as usize..range.end as usize],
+                &file,
+                range.start,
+                &requested,
+            )
+            .unwrap();
+            assert_eq!(decoded.cluster_id, 7);
+            assert_eq!(decoded.entries.len(), 2);
+            assert!(decoded.entries.iter().all(|entry| entry.region_id == 3));
+
+            let mut corrupted = encoded.data.to_vec();
+            corrupted[range.end as usize - 1] ^= 1;
+            decode_segment_data_file(
+                &corrupted[range.start as usize..range.end as usize],
+                &file,
+                range.start,
+                &requested,
+            )
+            .unwrap_err();
+
+            let envelope = segment_data_file_range(&file, &BTreeSet::from([1, 7]))
+                .unwrap()
+                .unwrap();
+            assert_eq!(envelope, 0..encoded.data.len() as u64);
+            assert_eq!(
+                decode_segment_data_file(&encoded.data, &file, 0, &BTreeSet::from([1, 7]))
+                    .unwrap()
+                    .entries
+                    .len(),
+                2
+            );
+
+            decode_segment_data_file(&encoded.data[1..], &file, 1, &BTreeSet::from([1, 3, 7]))
+                .unwrap_err();
         }
-        decode_segment_data_file(&[], 2).unwrap_err();
+    }
+
+    #[test]
+    fn test_segment_data_file_requires_region_order() {
+        let mut segment = RaftEntrySegment::new();
+        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
+        segment.segment_id = 42;
+        for region_id in [2, 1] {
+            let mut entry = RaftEntryRecord::new();
+            entry.region_id = region_id;
+            entry.index = 10;
+            segment.entries.push(entry);
+        }
+
+        encode_segment_data_file(&mut segment, rfengine::CompressionType::Lz4Compression)
+            .unwrap_err();
+        assert_eq!(segment.entries.len(), 2);
     }
 
     #[test]
@@ -1759,7 +2161,7 @@ mod tests {
         second_state.exported_index = second_entry.index;
         progress_buffer
             .regions
-            .insert(2, buffered_region(2, 22, second_state, 20));
+            .insert(2, buffered_region(2, 22, second_state, 10));
         progress_buffer.stage_entries(2, vec![second_record], second_entry.index, Vec::new());
 
         let mut baseline_only_state = RegionExportState::new();
@@ -1786,9 +2188,10 @@ mod tests {
 
         let frozen = progress_buffer.freeze();
         assert!(progress_buffer.regions.is_empty());
-        assert_eq!(frozen.entry_segments.len(), 2);
-        assert_eq!(frozen.entry_segments[&10].entries.len(), 1);
-        assert_eq!(frozen.entry_segments[&20].entries.len(), 1);
+        assert_eq!(frozen.entry_segments.len(), 1);
+        assert_eq!(frozen.entry_segments[&10].entries.len(), 2);
+        assert_eq!(frozen.entry_segments[&10].entries[0].region_id, 1);
+        assert_eq!(frozen.entry_segments[&10].entries[1].region_id, 2);
         let mut completed = frozen
             .complete_states(42)
             .into_iter()
