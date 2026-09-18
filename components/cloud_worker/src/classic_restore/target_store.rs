@@ -107,10 +107,6 @@ impl PrepareExecutionError {
             Self::Classified { reason, operation }
         }
     }
-
-    pub(super) fn source_or_build<T>(operation: &'static str, _source: T) -> Self {
-        Self::SourceOrBuild { operation }
-    }
 }
 
 #[derive(Debug, Error)]
@@ -729,8 +725,9 @@ mod tests {
         assert!(!display.contains("secret/key"));
         assert!(std::error::Error::source(&prepare_error).is_none());
 
-        let build_error =
-            PrepareExecutionError::source_or_build("convert source SST", SensitiveDependency);
+        let build_error = PrepareExecutionError::SourceOrBuild {
+            operation: "convert source SST",
+        };
         assert!(!format!("{build_error:?}").contains("secret/key"));
         assert!(!build_error.to_string().contains("secret/key"));
         assert!(std::error::Error::source(&build_error).is_none());
