@@ -1237,11 +1237,16 @@ impl Config {
         self.ia.mode
     }
 
-    /// True when this worker really builds the IA cache: `cached` mode with
-    /// non-zero caps and a data-dir to keep the segments in. Gates both the
-    /// manager creation and the cop-block-cache share of the memory limiter.
+    pub fn is_remote_cop_enabled(&self) -> bool {
+        !self.addr.is_empty() || !self.cop_addr.is_empty()
+    }
+
+    /// True when this worker really builds the IA cache: `cached` mode, a
+    /// server address, non-zero caps and a data-dir. Gates both the manager
+    /// creation and the cop-block-cache share of the memory limiter.
     pub fn is_ia_cache_enabled(&self) -> bool {
         self.ia.mode == IaMode::Cached
+            && self.is_remote_cop_enabled()
             && !self.ia.mem_cap.is_zero()
             && !self.ia.disk_cap.is_zero()
             && !self.data_dir.is_empty()
@@ -1400,6 +1405,11 @@ report-wru = false
         cfg.data_dir = "/tmp/worker".to_owned();
         assert!(!cfg.is_ia_cache_enabled());
         let cfg = config_with_ia(IaMode::NoCache, "0%", "0%");
+        assert!(!cfg.is_ia_cache_enabled());
+        let mut cfg = config_with_ia(IaMode::Cached, "15%", "70%");
+        cfg.data_dir = "/tmp/worker".to_owned();
+        cfg.addr = String::new();
+        cfg.cop_addr = String::new();
         assert!(!cfg.is_ia_cache_enabled());
     }
 
