@@ -1131,6 +1131,12 @@ Storage engine operations.
 - Restore shard (ChangeSet based).
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
+- `/kvengine/files` keeps its existing per-Region file-ID response and includes
+  pending apply, persisted shard metadata, active committed-log baseline and
+  dependency files, and external references in committed tails needed by
+  recovery or export. A complete response carries `x-cse-dfs-gc-roots: 1`;
+  collection errors return HTTP 500 so DFS GC cannot mistake partial roots for
+  a complete inventory.
 - Source-keyspace `RestoreShard` fence leases.
 - DFS file read and write helpers.
 - Columnar build and cleanup.

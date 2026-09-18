@@ -263,9 +263,9 @@ fail_release:
 dist_release:
 	make build_dist_release
 	@mkdir -p ${BIN_PATH}
-	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${BIN_PATH}/
+	@cp -f ${CARGO_TARGET_DIR}/release/cse-ctl ${CARGO_TARGET_DIR}/release/tikv-server ${CARGO_TARGET_DIR}/release/dfsgc-worker ${BIN_PATH}/
 ifeq ($(shell uname),Linux) # Macs binary isn't elf format
-	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/cse-ctl ${BIN_PATH}/tikv-server
+	@python scripts/check-bins.py --features "${ENABLE_FEATURES}" --check-release ${BIN_PATH}/cse-ctl ${BIN_PATH}/tikv-server ${BIN_PATH}/dfsgc-worker
 endif
 
 # Build with release flag as if it were for distribution, but without
@@ -282,6 +282,7 @@ ifeq ($(shell uname),Linux) # Macs don't have objcopy
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-server
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/cse-ctl
 	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/tikv-worker
+	objcopy --compress-debug-sections=zlib-gnu ${CARGO_TARGET_DIR}/release/dfsgc-worker
 endif
 
 # Distributable bins with SSE4.2 optimizations

@@ -577,9 +577,13 @@ Per-Region committed-log export.
   snapshot objects directly referenced by the embedded baseline. These two sources
   generally should not overlap. Dependency metadata retains the original
   cluster file IDs.
-- Dependencies will be exposed to the external GC service through an interface
-  that is not yet defined. The exporter may only record dependencies and must
-  never proactively archive any of these objects itself.
+- The existing `/kvengine/files` endpoint exposes DFS GC roots through
+  [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs): current and pending
+  files, persisted metadata, active baselines and dependencies, and external
+  references in committed suffixes required by recovery or export. Recovery
+  starts at `data_persisted_log_index()` to retain a merge parent's unflushed
+  tail. Incomplete collection fails closed. The exporter only records
+  dependencies and must never proactively archive those objects.
 - Raft-log GC is fenced at the exported index and writes the current export
   state in the same raft write batch as truncation, so persisted truncation
   never outruns it. Export-state delivery retries truncation that was waiting

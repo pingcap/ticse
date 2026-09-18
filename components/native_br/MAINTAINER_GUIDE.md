@@ -280,6 +280,18 @@ backups, packing disables online WAL fallback and aborts before publishing the
 manifest when DFS does not cover the backup offset. Archive-backed packing
 relies on the archive index's completeness invariant.
 
+### Durable SST roots for DFS GC
+
+`gc::RetainedRootCollector` treats every existing committed-log and packed
+manifest as retained. Committed-log roots include both embedded baseline SSTs
+and explicit replay dependencies. Packed roots retain their exact content
+bucket and object key; unpacked roots use the target cluster's rewritten IDs.
+Only unchanged nonempty ETags permit parsed-manifest cache reuse. Listing or
+metadata errors abort the collection, and a failed collection must block the
+namespace's deletion round. Existing lightweight manifests also block deletion:
+their complete file inventory requires WAL reconstruction, which this collector
+does not perform. Backup expiration remains the backup owner's responsibility.
+
 ## Full restore: store and PD recovery
 
 Full restore is less frequent but has strict correctness requirements.

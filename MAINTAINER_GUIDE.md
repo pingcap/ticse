@@ -821,6 +821,17 @@ Design rationale:
 Design rationale:
 - IA GC is only needed when IA tiering is active and remote cop is enabled.
 
+### Standalone DFS GC
+
+`dfsgc-worker` is a separate binary in `cmd/cse-ctl`. It combines the complete
+Store roots from the existing `/kvengine/files` endpoint with retained PITR and
+packed-backup roots. Candidate history is committed only after a complete scan;
+conditional deletion requires repeated absence and a multi-day grace period.
+Temporary worker tasks are covered by that operational grace assumption, not a
+new discovery or reference-reporting protocol. See
+[DFS GC worker](doc/features/dfsgc_worker.md) for configuration, migration limits,
+and the immutable-object contract.
+
 ## 13. Native backup and restore (native_br)
 
 native_br orchestrates backup and restore with a strong focus on correctness.

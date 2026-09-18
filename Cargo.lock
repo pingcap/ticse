@@ -2805,6 +2805,7 @@ dependencies = [
 name = "cse-ctl"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "atty",
@@ -2817,6 +2818,7 @@ dependencies = [
  "colored",
  "encryption_conf_change",
  "engine_traits",
+ "fs2",
  "futures 0.3.28",
  "hex 0.4.3",
  "http 0.2.9",
@@ -2850,6 +2852,7 @@ dependencies = [
  "toml",
  "txn_types",
  "url",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 
