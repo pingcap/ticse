@@ -4528,9 +4528,8 @@ mod tests {
         assert_eq!(decoded.snap_version, original.snap_version);
     }
 
-    /// The routing side and the accounting side share this predicate, so its
-    /// truth table is pinned here rather than derived from `can_use_ia`, which
-    /// admits file types compaction has no loader for.
+    // Pinned here rather than derived from `can_use_ia`, which admits file types
+    // compaction has no loader for.
     #[test]
     fn test_can_use_ia_for_compaction_admits_only_l1_plus_write_ssts_and_blobs() {
         let meta = |cf: usize, level: u8, file_type: FileType| FileMeta {

@@ -1407,10 +1407,6 @@ report-wru = false
         assert!(!cfg.is_ia_cache_enabled());
     }
 
-    /// The read path (`IaCtx`) and the compaction segment source must split
-    /// exactly by mode: `no-cache` keeps reads on `Disabled` while compaction
-    /// gets a manager, and a `cached` config without caps or data-dir builds
-    /// nothing at all.
     #[test]
     fn test_create_ia_ctx_mode_matrix() {
         let runtime = tokio::runtime::Runtime::new().unwrap();

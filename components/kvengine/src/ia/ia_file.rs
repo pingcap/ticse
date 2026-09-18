@@ -777,13 +777,10 @@ impl IaMmapSource {
     }
 }
 
-/// Reads an SST's index out of its meta tail and returns the file's segment
-/// boundaries. The new region's boundaries come first and end at
-/// `footer.data_len()`; the old region's follow when there is one. Shared with
-/// `compaction::prefetch` so there is one definition of a segment boundary.
-///
-/// `table_meta_off` is where the meta tail starts in the file; `meta` is that
-/// tail, addressed from 0.
+/// Returns an SST's segment boundaries, read from the index in its meta tail
+/// (`meta`, which starts at `table_meta_off` in the file). New-region
+/// boundaries come first and end at `footer.data_len()`, then the old
+/// region's. Shared with `compaction::prefetch`.
 pub(crate) fn sst_segment_offsets(
     meta: &dyn File,
     table_meta_off: u64,
@@ -1082,9 +1079,6 @@ mod tests {
         sstable::{SsTable, test_util::new_table_builder_for_test},
     };
 
-    /// Locks the shared segment-offset shape the IaFile read path and
-    /// compaction prefetch both rely on: offsets start at 0, are strictly
-    /// increasing, and carry the exact new/old region boundaries.
     #[test]
     fn test_sst_segment_offsets_cover_both_regions() {
         let mut builder = new_table_builder_for_test(1);

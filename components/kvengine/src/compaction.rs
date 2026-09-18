@@ -9324,9 +9324,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        metrics::COMPACTION_PREFETCH_META_SECONDS,
+        compaction::prefetch::{metrics_test_lock, new_no_cache_manager_for_test},
+        dfs::InMemFs,
+        metrics::ENGINE_COMPACTION_PREFETCH_META_SECONDS,
         table::{
-            Value,
+            LZ4_COMPRESSION, NO_COMPRESSION, Value,
             fts::{
                 IntPk, new_tracked_index_meta,
                 test_util::{SchemaBuilder, new_schema_file},
@@ -9706,17 +9708,6 @@ mod tests {
         }
     }
 
-    fn no_cache_source(fs: Arc<dyn dfs::Dfs>, rt: &tokio::runtime::Runtime) -> IaManager {
-        let opts = crate::ia::util::IaConfig {
-            mode: crate::ia::util::IaMode::NoCache,
-            segment_size: 4096,
-            ..Default::default()
-        }
-        .to_manager_options_no_cache()
-        .unwrap();
-        IaManager::new_no_cache(opts, fs, rt.handle().clone().into()).unwrap()
-    }
-
     fn compaction_ctx(
         req: CompactionRequest,
         fs: Arc<dyn dfs::Dfs>,
@@ -9766,8 +9757,6 @@ mod tests {
         req
     }
 
-    /// Whatever turns IA compaction off must also restore the whole-file
-    /// reservation, or admission and routing disagree about the same request.
     #[test]
     fn test_memory_size_falls_back_to_double_input_when_non_ia() {
         let input = ReadableSize::mb(256).0;
@@ -9811,34 +9800,25 @@ mod tests {
         out
     }
 
-    /// The bar for this whole change: reading an input by IA segment must not
-    /// change what the compaction produces.
-    ///
-    /// Compares entries rather than bytes. An SST's meta region is not
-    /// byte-reproducible — two runs of the *same* whole-file path disagree
-    /// inside the filter — so a byte comparison would fail with no IA read
-    /// involved at all.
+    // Compare entries, not bytes: an SST's filter is not byte-reproducible even
+    // across two runs of the same whole-file path.
     #[test]
     fn test_ia_compaction_produces_the_same_entries_as_non_ia() {
         ia_l1_plus_matches_non_ia(1, 1);
     }
 
-    /// Several files per level share one prefetch buffer: this walks the
-    /// cross-file handoff, where the cursor skips forward between files.
     #[test]
     fn test_ia_multi_file_level_produces_the_same_entries() {
         ia_l1_plus_matches_non_ia(2, 1);
     }
 
-    /// Two versions per key populate the SST old regions, so the IA run
-    /// reads through the old-region buffer as well.
     #[test]
     fn test_ia_old_region_produces_the_same_entries() {
         ia_l1_plus_matches_non_ia(1, 2);
     }
 
     fn ia_l1_plus_matches_non_ia(files_per_level: usize, versions: u64) {
-        let _serial = super::prefetch::metrics_test_lock();
+        let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
@@ -9846,8 +9826,8 @@ mod tests {
             .unwrap();
         // Owned by the test fn, not the async block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
             let non_ia_req = l1_plus_request_over(&non_ia_fs, files_per_level, versions).await;
             let ia_req = l1_plus_request_over(&ia_fs, files_per_level, versions).await;
@@ -9855,8 +9835,8 @@ mod tests {
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
                 .unwrap();
-            let meta_downloads_before = COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
-            let source = no_cache_source(ia_fs.clone(), &rt);
+            let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
+            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
@@ -9865,7 +9845,7 @@ mod tests {
             // files: a `FileMeta` that fails `can_use_ia` routes silently to
             // `InMemFile`, and the entries would of course match.
             assert!(
-                COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
+                ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
                 "the IA arm never downloaded a meta tail, so no IA read happened"
             );
 
@@ -9910,21 +9890,16 @@ mod tests {
         });
     }
 
-    /// An L0 compaction reads its L1 inputs through IA while the L0 inputs stay
-    /// whole-file, so one merge iterator walks sync and async tables together.
-    /// This is the smallest production shape with mixed inputs.
     #[test]
     fn test_ia_l0_compaction_with_mixed_inputs_matches_non_ia() {
-        let _serial = super::prefetch::metrics_test_lock();
+        let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
-        // and dropping one inside `block_on` panics.
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
             let non_ia_req = l0_request_over(&non_ia_fs).await;
             let ia_req = l0_request_over(&ia_fs).await;
@@ -9932,13 +9907,13 @@ mod tests {
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
                 .unwrap();
-            let meta_downloads_before = COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
-            let source = no_cache_source(ia_fs.clone(), &rt);
+            let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
+            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
             assert!(
-                COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
+                ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
                 "the IA arm never downloaded a meta tail, so no IA read happened"
             );
 
@@ -9958,36 +9933,30 @@ mod tests {
         });
     }
 
-    /// A major compaction with blob tables reads the blob tables through IA
-    /// too: every value is resolved through `read_blob_async` against a
-    /// `PrefetchedFile`, including blobs larger than one segment.
     #[test]
     fn test_ia_major_compaction_with_blob_tables_matches_non_ia() {
-        let _serial = super::prefetch::metrics_test_lock();
+        let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
-        // and dropping one inside `block_on` panics.
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let non_ia_req =
-                major_request_with_blobs(&non_ia_fs, crate::table::NO_COMPRESSION).await;
-            let ia_req = major_request_with_blobs(&ia_fs, crate::table::NO_COMPRESSION).await;
+            let non_ia_req = major_request_with_blobs(&non_ia_fs, NO_COMPRESSION).await;
+            let ia_req = major_request_with_blobs(&ia_fs, NO_COMPRESSION).await;
 
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
                 .unwrap();
-            let meta_downloads_before = COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
-            let source = no_cache_source(ia_fs.clone(), &rt);
+            let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
+            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
             assert!(
-                COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
+                ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
                 "the IA arm never downloaded a meta tail, so no IA read happened"
             );
 
@@ -10020,19 +9989,15 @@ mod tests {
         });
     }
 
-    /// A request that repeats an input id must not panic the worker. Whole-file
-    /// loading always returned the file once per position; both routes must.
     #[test]
     fn test_load_table_files_tolerates_a_repeated_id() {
-        let _serial = super::prefetch::metrics_test_lock();
+        let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
-        // and dropping one inside `block_on` panics.
-        let fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
             let req = l1_plus_request_over(&fs, 1, 1).await;
             let opts = dfs::Options::default();
@@ -10043,7 +10008,10 @@ mod tests {
             let whole_ids: Vec<u64> = whole.iter().map(|f| f.id()).collect();
             assert_eq!(whole_ids, vec![11, 12, 11]);
 
-            let prefetcher = Arc::new(Prefetcher::new(no_cache_source(fs.clone(), &rt), 2));
+            let prefetcher = Arc::new(Prefetcher::new(
+                new_no_cache_manager_for_test(fs.clone(), 4096, &rt),
+                2,
+            ));
             let ia = load_table_files_from_dfs(
                 &[11, 12, 11],
                 fs.clone(),
@@ -10057,31 +10025,26 @@ mod tests {
         });
     }
 
-    /// Inlining an LZ4 blob back into an SST: `read_blob_async` returns a
-    /// freshly decompressed buffer and `fill_in_blob` keeps only its
-    /// pointer, so the buffer must outlive `sst_builder.add`. Not a
-    /// deterministic reproducer: the freed block is usually still intact
-    /// when the builder copies it.
+    // Not a deterministic reproducer: the freed buffer is usually still intact
+    // when `sst_builder.add` copies it.
     #[test]
     fn test_inlined_lz4_blob_values_match_the_input() {
-        let _serial = super::prefetch::metrics_test_lock();
+        let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        // Owned by the test fn, not the async block: `InMemFs` owns a runtime
-        // and dropping one inside `block_on` panics.
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(crate::dfs::InMemFs::new());
+        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let lz4 = crate::table::LZ4_COMPRESSION;
+            let lz4 = LZ4_COMPRESSION;
             let non_ia_req = major_request_with_blobs(&non_ia_fs, lz4).await;
             let ia_req = major_request_with_blobs(&ia_fs, lz4).await;
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
                 .unwrap();
-            let source = no_cache_source(ia_fs.clone(), &rt);
+            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
@@ -10260,8 +10223,6 @@ mod tests {
         }
     }
 
-    /// Pins the reservation formula for every compaction shape that can use IA,
-    /// so a routing change that forgets the accounting side fails here.
     #[test]
     fn test_memory_size_covers_every_compaction_shape() {
         let seg = ReadableSize::mb(4).0;
@@ -10361,7 +10322,6 @@ mod tests {
         assert_eq!(req.memory_size(2, seg), input * 2);
     }
 
-    /// The send-time guard must accept every complete request shape...
     #[test]
     fn test_input_files_cover_check_accepts_complete_requests() {
         let meta = |level: u8| FileMeta {
@@ -10422,7 +10382,6 @@ mod tests {
         CompactionRequest::default().debug_assert_input_files_cover_inputs();
     }
 
-    /// ...and catch a missed `add_input_file` site in debug builds.
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "no FileMeta")]
