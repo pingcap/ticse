@@ -27,6 +27,7 @@ pub struct CloudStore<S: Snapshot> {
     value_cache: Option<kvengine::ValueCache>,
     start_ts: u64,
     bypass_locks: TsSet,
+    committed_locks: TsSet,
     fill_cache: bool,
     stats: Statistics,
     incremental_get_met_newer_ts_data: NewerTsCheckState,
@@ -49,6 +50,9 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "region_id" => self.snapshot.get_id()
         );
 
+        if let Some(value) = self.committed_value(user_key, statistics)? {
+            return Ok(value);
+        }
         // No need check newer ts data for normal get.
         let mut disable_newer_ts_check = NewerTsCheckState::Unknown;
         let item = Self::get_inner(
@@ -92,6 +96,15 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "region_id" => self.snapshot.get_id()
         );
 
+        // A committed secondary is timestamp-dependent and must not become
+        // a coprocessor-cache entry with an invented commit timestamp.
+        let mut lock_stats = Statistics::default();
+        let committed = self.committed_value(user_key, &mut lock_stats);
+        self.stats.add(&lock_stats);
+        if let Some(value) = committed? {
+            mark_met_newer_ts_data(&mut self.incremental_get_met_newer_ts_data);
+            return Ok(value);
+        }
         let stat = &mut self.stats;
         let item = Self::get_inner(
             user_key,
@@ -138,6 +151,15 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "load_commit_ts" => load_commit_ts
         );
 
+        if !load_commit_ts {
+            let mut lock_stats = Statistics::default();
+            let committed = self.committed_value(user_key, &mut lock_stats);
+            self.stats.add(&lock_stats);
+            if let Some(value) = committed? {
+                mark_met_newer_ts_data(&mut self.incremental_get_met_newer_ts_data);
+                return Ok(value.map(|value| ValueEntry::new(value, None)));
+            }
+        }
         let item = Self::get_inner(
             user_key,
             &self.snapshot,
@@ -218,7 +240,7 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
     async fn scanner(
         &mut self,
         desc: bool,
-        _key_only: bool,
+        key_only: bool,
         check_has_newer_ts_data: bool,
         load_commit_ts: bool,
         lower_bound: Option<Key>,
@@ -234,15 +256,18 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
             "upper_bound" => ?upper_bound
         );
 
-        self.scanner_inner(
-            desc,
-            lower_bound,
-            upper_bound,
-            false,
-            check_has_newer_ts_data,
-            load_commit_ts,
-        )
-        .await
+        let mut scanner = self
+            .scanner_inner(
+                desc,
+                lower_bound,
+                upper_bound,
+                false,
+                check_has_newer_ts_data,
+                load_commit_ts,
+            )
+            .await?;
+        scanner.key_only = key_only;
+        Ok(scanner)
     }
 
     fn get_kvengine_snap(&self) -> Option<kvengine::SnapAccess> {
@@ -283,6 +308,7 @@ impl<S: Snapshot> CloudStore<S> {
             value_cache: snapshot.get_value_cache().cloned(),
             start_ts,
             bypass_locks,
+            committed_locks: TsSet::Empty,
             fill_cache,
             stats: Statistics::default(),
             incremental_get_met_newer_ts_data: if check_has_newer_ts_data {
@@ -293,6 +319,48 @@ impl<S: Snapshot> CloudStore<S> {
             check_has_newer_ts_data,
             read_reschedule_options: ReadRescheduleOptions::default(),
         }
+    }
+
+    /// Supplies transactions whose primary commit is known to be visible at
+    /// this request's timestamp. Their secondary values remain in LOCK_CF.
+    pub fn with_committed_locks(mut self, committed_locks: TsSet) -> Self {
+        self.committed_locks = committed_locks;
+        self
+    }
+
+    fn committed_value(
+        &self,
+        user_key: &Key,
+        statistics: &mut Statistics,
+    ) -> Result<Option<Option<Value>>> {
+        if matches!(self.committed_locks, TsSet::Empty) {
+            return Ok(None);
+        }
+        let raw_key = user_key.to_raw()?;
+        let item = self.snapshot.get(
+            LOCK_CF,
+            &raw_key,
+            self.snapshot.get_mem_table_snap_version().into_inner(),
+        );
+        statistics.lock.get += 1;
+        statistics.lock.flow_stats.read_keys += 1;
+        statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
+        if item.value_len() == 0 {
+            return Ok(None);
+        }
+        statistics.lock.processed_keys += 1;
+        let committed = committed_lock_value(
+            item.get_value(),
+            user_key,
+            self.start_ts,
+            &self.bypass_locks,
+            &self.committed_locks,
+        )?;
+        statistics.total_size += raw_key.len() + item.value_len();
+        if let Some(Some(value)) = &committed {
+            statistics.processed_size += user_key.len() + value.len();
+        }
+        Ok(committed)
     }
 
     /// Applies a request-stable snapshot of the online read reschedule
@@ -516,7 +584,11 @@ impl<S: Snapshot> CloudStore<S> {
             load_commit_ts,
         )
         .await?;
-        Ok(scanner.with_read_reschedule_options(self.read_reschedule_options))
+        let mut scanner = scanner.with_read_reschedule_options(self.read_reschedule_options);
+        if !load_commit_ts && !output_delete {
+            scanner.committed_locks = self.committed_locks.clone();
+        }
+        Ok(scanner)
     }
 
     #[cfg(test)]
@@ -549,7 +621,14 @@ pub fn check_locks(
     met_newer_ts_data: &mut NewerTsCheckState,
 ) -> mvcc::Result<()> {
     while lock_iter.valid() {
-        check_current_lock(lock_iter, bypass_locks, start_ts, stats, met_newer_ts_data)?;
+        check_current_lock(
+            lock_iter,
+            bypass_locks,
+            &TsSet::Empty,
+            start_ts,
+            stats,
+            met_newer_ts_data,
+        )?;
         lock_iter.next();
         stats.lock.next_tombstone += lock_iter.take_skipped_tombstones();
     }
@@ -565,6 +644,7 @@ fn mark_met_newer_ts_data(met_newer_ts_data: &mut NewerTsCheckState) {
 fn check_current_lock(
     lock_iter: &mut read::Iterator,
     bypass_locks: &TsSet,
+    committed_locks: &TsSet,
     start_ts: u64,
     stats: &mut Statistics,
     met_newer_ts_data: &mut NewerTsCheckState,
@@ -576,20 +656,50 @@ fn check_current_lock(
     stats.lock.flow_stats.read_keys += 1;
     stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
     stats.lock.processed_keys += 1;
-    let lock_or_shared_locks = txn_types::parse_lock(val)?;
     // Scans check the whole requested lock range before returning rows. Any
     // observed lock is newer MVCC state that the response may depend on, so
     // it disables coprocessor caching even if `check_ts_conflict` lets this
     // specific read timestamp continue.
     mark_met_newer_ts_data(met_newer_ts_data);
-    txn_types::check_ts_conflict(
-        Cow::Borrowed(&lock_or_shared_locks),
-        &key,
+    committed_lock_value(val, &key, start_ts, bypass_locks, committed_locks)?;
+    Ok(())
+}
+
+/// Returns the value of a visible committed secondary (None for a delete),
+/// or no override for a lock that this snapshot can already bypass. Ordinary
+/// conflicts remain errors; a commit hint is not permission to read old data.
+fn committed_lock_value(
+    bytes: &[u8],
+    key: &Key,
+    start_ts: u64,
+    bypass_locks: &TsSet,
+    committed_locks: &TsSet,
+) -> mvcc::Result<Option<Option<Value>>> {
+    let parsed = txn_types::parse_lock(bytes)?;
+    let conflict = txn_types::check_ts_conflict(
+        Cow::Borrowed(&parsed),
+        key,
         start_ts.into(),
         bypass_locks,
         IsolationLevel::Si,
-    )?;
-    Ok(())
+    );
+    let Err(error) = conflict else {
+        return Ok(None);
+    };
+    if let Either::Left(mut lock) = parsed {
+        if committed_locks.contains(lock.ts) {
+            match lock.lock_type {
+                LockType::Put => {
+                    if let Some(value) = lock.short_value.take() {
+                        return Ok(Some(Some(value)));
+                    }
+                }
+                LockType::Delete => return Ok(Some(None)),
+                _ => {}
+            }
+        }
+    }
+    Err(error.into())
 }
 
 fn verify_range(
@@ -975,6 +1085,11 @@ impl super::TxnEntryScanner for CloudDeltaScanner {
 }
 
 pub struct CloudStoreScanner {
+    key_only: bool,
+    committed_locks: TsSet,
+    pending_write: Option<(Key, UserMeta, Value)>,
+    pending_lock: Option<(Key, Option<Value>)>,
+    write_exhausted: bool,
     snap: SnapAccess,
     lock_iter: kvengine::read::Iterator,
     bypass_locks: TsSet,
@@ -1011,6 +1126,11 @@ impl CloudStoreScanner {
             .await;
         let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
         Ok(Self {
+            key_only: false,
+            committed_locks: TsSet::Empty,
+            pending_write: None,
+            pending_lock: None,
+            write_exhausted: false,
             snap,
             lock_iter,
             bypass_locks,
@@ -1053,6 +1173,7 @@ impl CloudStoreScanner {
             check_current_lock(
                 &mut self.lock_iter,
                 &self.bypass_locks,
+                &self.committed_locks,
                 self.start_ts,
                 &mut self.stats,
                 &mut self.met_newer_ts_data,
@@ -1062,6 +1183,11 @@ impl CloudStoreScanner {
             if self.take_reschedule_checkpoint_due(checkpointed_entries) {
                 self.check_reschedule().await;
             }
+        }
+        if !matches!(self.committed_locks, TsSet::Empty) {
+            self.lock_iter
+                .set_range(self.lower_bound.clone(), self.upper_bound.clone());
+            self.stats.lock.seek += 1;
         }
         if self
             .iter
@@ -1130,9 +1256,6 @@ impl CloudStoreScanner {
             self.stats.write.flow_stats.read_keys += 1;
             self.stats.write.flow_stats.read_bytes += key_len + val.len();
             if !val.is_empty() || self.output_delete {
-                // Tick processed_key because it's visible to user.
-                self.stats.write.processed_keys += 1;
-                self.stats.processed_size += key_len + val.len();
                 return Ok(Some((key, user_meta, val.to_vec())));
             }
             self.stats.write.next_tombstone += 1;
@@ -1143,8 +1266,91 @@ impl CloudStoreScanner {
         }
     }
 
+    #[maybe_async::both]
+    async fn next_visible(&mut self) -> Result<Option<(Key, Option<UserMeta>, Value)>> {
+        if matches!(self.committed_locks, TsSet::Empty) {
+            let result = self.next_inner().await?;
+            if let Some((_, _, value)) = &result {
+                self.record_visible_write(value.len());
+            }
+            return Ok(result.map(|(key, meta, value)| (key, Some(meta), value)));
+        }
+        let mut checkpointed_entries = self.scanned_entries();
+        loop {
+            if self.pending_write.is_none() && !self.write_exhausted {
+                self.pending_write = self.next_inner().await?;
+                self.write_exhausted = self.pending_write.is_none();
+            }
+            while self.pending_lock.is_none() && self.lock_iter.valid() {
+                let key = Key::from_raw(self.lock_iter.key());
+                let value = committed_lock_value(
+                    self.lock_iter.val(),
+                    &key,
+                    self.start_ts,
+                    &self.bypass_locks,
+                    &self.committed_locks,
+                )?;
+                self.lock_iter.next();
+                self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
+                if self.take_reschedule_checkpoint_due(&mut checkpointed_entries) {
+                    self.check_reschedule().await;
+                }
+                if let Some(value) = value {
+                    self.pending_lock = Some((key, value));
+                }
+            }
+            let lock_first = match (&self.pending_lock, &self.pending_write) {
+                (None, _) => false,
+                (Some(_), None) => true,
+                (Some((lock_key, _)), Some((write_key, ..))) => {
+                    if self.iter.is_reverse() {
+                        lock_key >= write_key
+                    } else {
+                        lock_key <= write_key
+                    }
+                }
+            };
+            if lock_first {
+                let (key, value) = self.pending_lock.take().unwrap();
+                if self
+                    .pending_write
+                    .as_ref()
+                    .is_some_and(|(write_key, ..)| *write_key == key)
+                {
+                    self.pending_write = None;
+                }
+                if let Some(value) = value {
+                    self.stats.processed_size += key.len() + value.len();
+                    return Ok(Some((key, None, value)));
+                }
+                // A committed delete suppresses the older WRITE_CF row.
+                continue;
+            }
+            let result = self.pending_write.take();
+            if let Some((_, _, value)) = &result {
+                self.record_visible_write(value.len());
+            }
+            return Ok(result.map(|(key, meta, value)| (key, Some(meta), value)));
+        }
+    }
+
+    fn record_visible_write(&mut self, value_len: usize) {
+        self.stats.write.processed_keys += 1;
+        self.stats.processed_size += self.iter.key().len() + value_len;
+    }
+
     pub fn next_with_user_meta(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
-        self.next_inner()
+        if !matches!(self.committed_locks, TsSet::Empty) {
+            return Err(ErrorInner::Other(box_err!(
+                "commit timestamp unavailable for committed lock hint"
+            ))
+            .into());
+        }
+        let result = self.next_inner()?;
+        if let Some((_, _, value)) = &result {
+            self.record_visible_write(value.len());
+        }
+        Ok(result)
     }
 }
 
@@ -1153,9 +1359,9 @@ impl super::Scanner for CloudStoreScanner {
     #[maybe_async]
     async fn next(&mut self) -> Result<Option<(Key, Value)>> {
         let result = self
-            .next_inner()
+            .next_visible()
             .await?
-            .map(|(key, _user_meta, val)| (key, val));
+            .map(|(key, _user_meta, val)| (key, if self.key_only { Vec::new() } else { val }));
 
         txn_debug!(trace_event::types::Category::ReadDetails,
             "CloudStoreScanner::next";
@@ -1172,11 +1378,18 @@ impl super::Scanner for CloudStoreScanner {
 
     #[maybe_async]
     async fn next_entry(&mut self) -> Result<Option<(Key, ValueEntry)>> {
-        let result = self.next_inner().await?.map(|(key, user_meta, value)| {
-            let commit_ts = self
-                .load_commit_ts
-                .then(|| TimeStamp::new(user_meta.commit_ts));
-            (key, ValueEntry::new(value, commit_ts))
+        let result = self.next_visible().await?.map(|(key, user_meta, value)| {
+            let commit_ts = self.load_commit_ts.then(|| {
+                TimeStamp::new(
+                    user_meta
+                        .expect("commit-ts scanner must use physical writes")
+                        .commit_ts,
+                )
+            });
+            (
+                key,
+                ValueEntry::new(if self.key_only { Vec::new() } else { value }, commit_ts),
+            )
         });
 
         txn_debug!(trace_event::types::Category::ReadDetails,
@@ -1228,7 +1441,10 @@ impl super::Scanner for CloudStoreScanner {
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
     ) -> Result<bool> {
-        if self.iter.is_reverse() != desc {
+        if self.iter.is_reverse() != desc
+            || (self.load_commit_ts != load_commit_ts
+                && !matches!(self.committed_locks, TsSet::Empty))
+        {
             return Ok(false);
         }
         let (lower_bound, upper_bound) = verify_range(&self.snap, lower_bound, upper_bound)?;
@@ -1236,13 +1452,19 @@ impl super::Scanner for CloudStoreScanner {
         self.upper_bound = upper_bound;
         self.load_commit_ts = load_commit_ts;
         self.is_started = false;
+        self.pending_write = None;
+        self.pending_lock = None;
+        self.write_exhausted = false;
+        if load_commit_ts {
+            self.committed_locks = TsSet::Empty;
+        }
         Ok(true)
     }
 }
 
 impl super::TxnEntryScanner for CloudStoreScanner {
     fn next_entry(&mut self) -> Result<Option<TxnEntry>> {
-        Ok(self.next_inner()?.map(|(key, user_meta, val)| {
+        Ok(self.next_with_user_meta()?.map(|(key, user_meta, val)| {
             let write_key = key.append_ts(TimeStamp::new(user_meta.commit_ts));
             let write_type = if val.is_empty() {
                 WriteType::Delete
@@ -1546,6 +1768,108 @@ mod tests {
             false,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_committed_secondary_visibility_preserves_snapshot_and_metadata() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let updated = kb.i_to_outer_key(10);
+        let deleted = kb.i_to_outer_key(11);
+        let inserted = kb.i_to_outer_key(12);
+        let untouched = kb.i_to_outer_key(13);
+        for key in [&updated, &deleted, &untouched] {
+            write_value(&applier_tx, key, b"old", 100, 200);
+        }
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        for (key, kind, value) in [
+            (&updated, LockType::Put, Some(b"new".to_vec())),
+            (&deleted, LockType::Delete, None),
+            (&inserted, LockType::Put, Some(vec![b'x'; 1024])),
+        ] {
+            let lock = Lock::new(
+                kind,
+                kb.i_to_outer_key(9),
+                300.into(),
+                1000,
+                value,
+                0.into(),
+                3,
+                0.into(),
+            );
+            wb.put(LOCK_CF, key, &lock.to_bytes(), 0, &[], 0);
+        }
+        write_data(wb, &applier_tx);
+        let mut unproven = cloud_store(&engine, 500);
+        unproven
+            .incremental_get(&Key::from_raw(&updated))
+            .unwrap_err();
+        let mut old = cloud_store(&engine, 200).with_committed_locks(TsSet::from_u64s(vec![300]));
+        assert_eq!(
+            old.incremental_get(&Key::from_raw(&updated)).unwrap(),
+            Some(b"old".to_vec())
+        );
+        let mut store = cloud_store(&engine, 500).with_committed_locks(TsSet::from_u64s(vec![300]));
+        assert_eq!(
+            store.incremental_get(&Key::from_raw(&updated)).unwrap(),
+            Some(b"new".to_vec())
+        );
+        assert_eq!(
+            store.incremental_get(&Key::from_raw(&deleted)).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.incremental_get_met_newer_ts_data(),
+            NewerTsCheckState::Met
+        );
+        let entry = store
+            .incremental_get_entry(&Key::from_raw(&updated), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.value, b"new");
+        assert_eq!(entry.commit_ts, None);
+        // A proof contains a start timestamp, never the actual commit timestamp.
+        store
+            .incremental_get_entry(&Key::from_raw(&updated), true)
+            .unwrap_err();
+        for reverse in [false, true] {
+            let mut scanner = store
+                .scanner(
+                    reverse,
+                    false,
+                    true,
+                    false,
+                    Some(Key::from_raw(&updated)),
+                    Some(Key::from_raw(&kb.i_to_outer_key(14))),
+                )
+                .unwrap();
+            let mut actual = Vec::new();
+            while let Some(pair) = TxnScanner::next(&mut scanner).unwrap() {
+                actual.push(pair);
+                assert!(TxnScanner::take_statistics(&mut scanner).processed_size > 0);
+            }
+            let mut expected = vec![
+                (Key::from_raw(&updated), b"new".to_vec()),
+                (Key::from_raw(&inserted), vec![b'x'; 1024]),
+                (Key::from_raw(&untouched), b"old".to_vec()),
+            ];
+            if reverse {
+                expected.reverse();
+            }
+            assert_eq!(actual, expected);
+            assert_eq!(scanner.met_newer_ts_data(), NewerTsCheckState::Met);
+            assert!(
+                !TxnScanner::reset_range(
+                    &mut scanner,
+                    reverse,
+                    true,
+                    Some(Key::from_raw(&updated)),
+                    Some(Key::from_raw(&kb.i_to_outer_key(14)))
+                )
+                .unwrap()
+            );
+        }
     }
 
     #[test]
