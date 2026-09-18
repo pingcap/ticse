@@ -1071,7 +1071,7 @@ impl IaFile {
 mod tests {
     use super::*;
     use crate::table::{
-        InnerKey, Value,
+        InnerKey, NO_COMPRESSION, Value,
         blobtable::{
             blobtable::BlobTable,
             builder::{BlobFooter, BlobTableBuilder},
@@ -1115,8 +1115,6 @@ mod tests {
 
     #[test]
     fn test_blob_segment_offsets_end_at_the_meta_tail() {
-        use crate::table::NO_COMPRESSION;
-
         let mut builder = BlobTableBuilder::new(2, NO_COMPRESSION, 0, 0, 512, None);
         for i in 0..64 {
             let key = format!("{:08}", i);

@@ -775,12 +775,10 @@ impl CompactionRequest {
         );
     }
 
-    /// Bytes to reserve from the worker-wide memory limiter: the inputs plus an
-    /// output share. `prefetch_segments == 0` keeps the whole-file reservation
-    /// `input_size * 2`; IA compaction replaces the input term with the
-    /// prefetch windows and leaves the output term at `input_size`. The
-    /// buffer count is per level, not per file, so this walks
-    /// `compaction_tp`.
+    /// Bytes to reserve from the worker-wide memory limiter. With
+    /// `prefetch_segments == 0` it is the whole-file `input_size * 2`. IA
+    /// compaction swaps the input term for per-level prefetch windows and keeps
+    /// the `input_size` output term.
     pub fn memory_size(&self, prefetch_segments: usize, segment_size: u64) -> u64 {
         if prefetch_segments == 0 || self.input_files.is_empty() {
             return self.input_size * 2;
@@ -855,10 +853,6 @@ fn sst_input_file_meta(table: &SsTable, cf: usize, level: usize) -> FileMeta {
 
 fn l0_input_file_meta(table: &sstable::L0Table) -> FileMeta {
     FileMeta::from_l0_table(&table.to_l0_create())
-}
-
-fn blob_input_file_meta(table: &BlobTable) -> FileMeta {
-    FileMeta::from_blob_table(&table.to_blob_create())
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -3065,7 +3059,7 @@ impl Engine {
         }
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         for (&id, tbl) in data.blob_tbl_map.iter() {
-            req.add_input_file(id, blob_input_file_meta(tbl));
+            req.add_input_file(id, FileMeta::from_blob_table(&tbl.to_blob_create()));
         }
 
         let no_skip = (|| {
@@ -9694,14 +9688,12 @@ mod tests {
         req
     }
 
-    struct SeqIdAllocator(std::sync::atomic::AtomicU64);
+    struct SeqIdAllocator(AtomicU64);
 
     #[async_trait]
     impl IdAllocator for SeqIdAllocator {
         fn alloc_id(&self, count: usize) -> Result<Vec<u64>> {
-            let start = self
-                .0
-                .fetch_add(count as u64, std::sync::atomic::Ordering::SeqCst);
+            let start = self.0.fetch_add(count as u64, Ordering::SeqCst);
             Ok((start..start + count as u64).collect())
         }
         async fn alloc_id_async(&self, count: usize) -> Result<Vec<u64>> {
@@ -9720,7 +9712,7 @@ mod tests {
             dfs: fs,
             compression_lvl: 0,
             checksum_type: ChecksumType::default(),
-            id_allocator: Arc::new(SeqIdAllocator(std::sync::atomic::AtomicU64::new(5000))),
+            id_allocator: Arc::new(SeqIdAllocator(AtomicU64::new(5000))),
             encryption_key: None,
             local_dirs: vec![],
             for_restore: false,
@@ -10031,9 +10023,8 @@ mod tests {
         let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let lz4 = LZ4_COMPRESSION;
-            let non_ia_req = major_request_with_blobs(&non_ia_fs, lz4).await;
-            let ia_req = major_request_with_blobs(&ia_fs, lz4).await;
+            let non_ia_req = major_request_with_blobs(&non_ia_fs, LZ4_COMPRESSION).await;
+            let ia_req = major_request_with_blobs(&ia_fs, LZ4_COMPRESSION).await;
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
                 .unwrap();
@@ -10253,7 +10244,8 @@ mod tests {
         req.add_input_file(
             10,
             FileMeta {
-                cf: 1, // LOCK_CF never uses IA.
+                // LOCK_CF never uses IA.
+                cf: LOCK_CF as i8,
                 level: 1,
                 table_meta_off: 64,
                 ..Default::default()

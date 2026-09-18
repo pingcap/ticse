@@ -1934,6 +1934,8 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use tikv_util::config::ReadableSize;
+
     use super::*;
 
     #[test]
@@ -1942,8 +1944,8 @@ mod tests {
         let mut opts = Options::default();
         opts.local_dirs = vec![dir.path().to_path_buf()];
         opts.ia.mode = IaMode::Disabled;
-        opts.ia.mem_cap = tikv_util::config::ReadableSize::mb(64).into();
-        opts.ia.disk_cap = tikv_util::config::ReadableSize::mb(64).into();
+        opts.ia.mem_cap = ReadableSize::mb(64).into();
+        opts.ia.disk_cap = ReadableSize::mb(64).into();
         let fs: Arc<dyn dfs::Dfs> = Arc::new(dfs::InMemFs::new());
         let ctx = create_ia_ctx(Arc::new(opts), fs, FdCache::new(16));
         assert!(!ctx.is_enabled());

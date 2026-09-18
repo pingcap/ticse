@@ -13,6 +13,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use schema::schema::StorageClass;
+use tikv_util::time::Instant;
 use tokio::{sync::Mutex, task::JoinHandle};
 
 #[cfg(test)]
@@ -170,32 +171,7 @@ impl PrefetchBuffer {
                     self.segments[target_index], self.segments[cursor_index]
                 )));
             }
-            Some(cursor_index) => {
-                // Forward skips are normal: `ConcatIterator` abandons a table as
-                // soon as it is exhausted and the merge stops at its end key, so
-                // the tail of a level is often never read.
-                let ring_len = self.ring.len();
-                // Only [cursor_index, window_end) can be in the ring. The segment
-                // at `cursor_index` was read, so it is not waste, and segments
-                // past `window_end` were never fetched.
-                let window_end = (cursor_index + ring_len).min(self.segments.len());
-                let released_end = target_index.min(window_end);
-                for passed_index in cursor_index + 1..released_end {
-                    ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL
-                        .inc_by(self.segments[passed_index].size());
-                }
-                for passed_index in cursor_index..released_end {
-                    self.release_segment(passed_index);
-                }
-                // Top the window back up to [target_index, target_index + ring_len).
-                // Slots for [target_index, window_end) keep their segments, and
-                // `spawn_fetch` no-ops past the end of the level, so a far skip
-                // costs O(ring) instead of one spawn-and-abort per passed segment.
-                for index in target_index.max(window_end)..target_index + ring_len {
-                    self.spawn_fetch(index);
-                }
-                self.cursor = Some(target_index);
-            }
+            Some(cursor_index) => self.skip_forward(cursor_index, target_index),
         }
 
         let mut remaining_len = len;
@@ -231,6 +207,36 @@ impl PrefetchBuffer {
         }
     }
 
+    /// Moves the cursor from `cursor_index` forward to `target_index`,
+    /// releasing the passed segments and refilling the window ahead of the
+    /// new cursor.
+    fn skip_forward(&mut self, cursor_index: usize, target_index: usize) {
+        // Forward skips are normal: `ConcatIterator` abandons a table as
+        // soon as it is exhausted and the merge stops at its end key, so
+        // the tail of a level is often never read.
+        let ring_len = self.ring.len();
+        // Only [cursor_index, window_end) can be in the ring. The segment
+        // at `cursor_index` was read, so it is not waste, and segments
+        // past `window_end` were never fetched.
+        let window_end = (cursor_index + ring_len).min(self.segments.len());
+        let released_end = target_index.min(window_end);
+        for passed_index in cursor_index + 1..released_end {
+            ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL
+                .inc_by(self.segments[passed_index].size());
+        }
+        for passed_index in cursor_index..released_end {
+            self.release_segment(passed_index);
+        }
+        // Top the window back up to [target_index, target_index + ring_len).
+        // Slots for [target_index, window_end) keep their segments, and
+        // `spawn_fetch` no-ops past the end of the level, so a far skip
+        // costs O(ring) instead of one spawn-and-abort per passed segment.
+        for index in target_index.max(window_end)..target_index + ring_len {
+            self.spawn_fetch(index);
+        }
+        self.cursor = Some(target_index);
+    }
+
     /// Waits for the segment at `index` and leaves it in the ring, so a second
     /// read inside the same segment does not refetch it.
     async fn wait_for_segment(&mut self, index: usize) -> Result<Bytes> {
@@ -247,7 +253,7 @@ impl PrefetchBuffer {
                 if starved {
                     ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.inc();
                 }
-                let wait_start = tikv_util::time::Instant::now_coarse();
+                let wait_start = Instant::now_coarse();
                 // The slot is already Empty on the error paths, so `clear_slot`
                 // will never see this fetch: undo its gauge share here.
                 let data = match handle.await {
@@ -274,7 +280,7 @@ impl PrefetchBuffer {
                 ENGINE_COMPACTION_PREFETCH_INFLIGHT_BYTES.add(data.len() as i64);
                 data
             }
-            Slot::Empty => unreachable!("just spawned"),
+            Slot::Empty => unreachable!("an empty slot is refilled by spawn_fetch above"),
         };
         self.ring[slot] = Slot::Ready(data.clone());
         Ok(data)
@@ -298,7 +304,19 @@ impl Prefetcher {
         }
     }
 
-    fn add_buffer(&self, buffer: PrefetchBuffer) -> usize {
+    fn add_buffer(
+        &self,
+        segments: Vec<FileSegmentIdent>,
+        file_ranges: HashMap<u64, (usize, usize)>,
+        ftype: FileType,
+    ) -> usize {
+        let buffer = PrefetchBuffer::new(
+            segments,
+            file_ranges,
+            self.prefetch_segments,
+            ftype,
+            self.segment_source.clone(),
+        );
         let mut buffers = self.buffers.lock().unwrap();
         buffers.push(Arc::new(Mutex::new(buffer)));
         buffers.len() - 1
@@ -320,10 +338,13 @@ impl Prefetcher {
         // Without this a columnar input reaches `SstLayout::parse` and fails
         // with a footer mismatch, which reads like a corrupt file rather than
         // a routing bug.
-        if let Some((file_id, fm)) = files.iter().find(|(_, fm)| fm.file_type != FileType::Sst) {
+        if let Some((file_id, file_meta)) = files
+            .iter()
+            .find(|(_, meta)| meta.file_type != FileType::Sst)
+        {
             return Err(Error::IaMgr(format!(
                 "prefetch: IA compaction supports SST inputs only, but file {file_id} is {:?}",
-                fm.file_type
+                file_meta.file_type
             )));
         }
         let mut files = files.to_vec();
@@ -357,23 +378,10 @@ impl Prefetcher {
             ));
         }
 
-        let new_buffer = self.add_buffer(PrefetchBuffer::new(
-            new_segments,
-            new_ranges,
-            self.prefetch_segments,
-            FileType::Sst,
-            self.segment_source.clone(),
-        ));
+        let new_buffer = self.add_buffer(new_segments, new_ranges, FileType::Sst);
         // Skip the old-region buffer entirely when no input has an old region.
-        let old_buffer = (!old_segments.is_empty()).then(|| {
-            self.add_buffer(PrefetchBuffer::new(
-                old_segments,
-                old_ranges,
-                self.prefetch_segments,
-                FileType::Sst,
-                self.segment_source.clone(),
-            ))
-        });
+        let old_buffer = (!old_segments.is_empty())
+            .then(|| self.add_buffer(old_segments, old_ranges, FileType::Sst));
 
         Ok(opened
             .into_iter()
@@ -426,13 +434,7 @@ impl Prefetcher {
             let mut segments = vec![];
             let mut ranges = HashMap::new();
             push_segments(*file_id, &offsets, &mut segments, &mut ranges);
-            let buffer_id = self.add_buffer(PrefetchBuffer::new(
-                segments,
-                ranges,
-                self.prefetch_segments,
-                FileType::Blob,
-                self.segment_source.clone(),
-            ));
+            let buffer_id = self.add_buffer(segments, ranges, FileType::Blob);
             let size = meta_off + meta.len() as u64;
             opened.push(Arc::new(PrefetchedFile {
                 prefetcher: self.clone(),
@@ -508,7 +510,7 @@ async fn download_metas(
     opts: dfs::Options,
     dfs: &dyn Dfs,
 ) -> Result<Vec<Bytes>> {
-    let start = tikv_util::time::Instant::now_coarse();
+    let start = Instant::now_coarse();
     let reads = files.iter().map(|(file_id, file_meta)| {
         let opts = opts
             .with_type(ftype)
@@ -696,11 +698,16 @@ mod tests {
     }
 
     /// Four 16-byte segments over a 64-byte file.
-    fn buffer_with(prefetch_segments: usize, segment_source: IaManager) -> PrefetchBuffer {
+    fn four_segments() -> (Vec<FileSegmentIdent>, HashMap<u64, (usize, usize)>) {
         let offsets: Vec<u64> = (0..=4).map(|i| i * SEGMENT_SIZE as u64).collect();
         let mut segments = vec![];
         let mut ranges = HashMap::new();
         push_segments(FILE_ID, &offsets, &mut segments, &mut ranges);
+        (segments, ranges)
+    }
+
+    fn buffer_with(prefetch_segments: usize, segment_source: IaManager) -> PrefetchBuffer {
+        let (segments, ranges) = four_segments();
         PrefetchBuffer::new(
             segments,
             ranges,
@@ -785,7 +792,7 @@ mod tests {
             buffer.read(FILE_ID, 32, 4).await.unwrap();
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
-                format!("{err}").contains("backward read"),
+                err.to_string().contains("backward read"),
                 "unexpected error: {}",
                 err
             );
@@ -1019,7 +1026,7 @@ mod tests {
             handle.abort();
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
-                format!("{err}").contains("cancelled"),
+                err.to_string().contains("cancelled"),
                 "unexpected error: {}",
                 err
             );
@@ -1057,7 +1064,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(format!("{err}").contains("footer not match"), "{}", err);
+            assert!(err.to_string().contains("footer not match"), "{}", err);
 
             let err = prefetcher
                 .open_blob_tables(
@@ -1068,7 +1075,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(format!("{err}").contains("footer not match"), "{}", err);
+            assert!(err.to_string().contains("footer not match"), "{}", err);
         });
     }
 
@@ -1081,7 +1088,8 @@ mod tests {
             let prefetcher = Arc::new(Prefetcher::new(segment_source.clone(), 1));
             // The data region below `meta_off` routes through a buffer over the
             // whole 64-byte file; the meta tail is served from the copy.
-            let buffer_id = prefetcher.add_buffer(buffer_with(1, segment_source.clone()));
+            let (segments, ranges) = four_segments();
+            let buffer_id = prefetcher.add_buffer(segments, ranges, FileType::Sst);
             let file = Arc::new(PrefetchedFile {
                 prefetcher,
                 buffer_ids: vec![buffer_id],
@@ -1128,7 +1136,8 @@ mod tests {
             .block_on(segment_source.flush_tasks(std::time::Duration::from_secs(1)))
             .unwrap_err();
         assert!(
-            format!("{err}").contains("unavailable on a no-cache IA manager"),
+            err.to_string()
+                .contains("unavailable on a no-cache IA manager"),
             "{}",
             err
         );
@@ -1153,11 +1162,11 @@ mod tests {
             // and nothing else would notice, so it gets its own test. Sleep
             // rather than yield: the cancellation is delivered by a worker
             // thread, which yielding inside this task does not let run.
-            for _ in 0..50 {
+            for _ in 0..4 {
                 if abort_handle.is_finished() {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             assert!(
                 abort_handle.is_finished(),

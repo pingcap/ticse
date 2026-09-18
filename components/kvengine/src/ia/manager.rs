@@ -1484,6 +1484,7 @@ impl IaManager {
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
+            // Safe: a no-cache manager has no local store, so it never gets here.
             let queue_item = self
                 .fifo
                 .as_ref()

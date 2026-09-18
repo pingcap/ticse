@@ -271,10 +271,6 @@ impl BlobTable {
         Ok(entry_bytes.slice(BLOB_ENTRY_META_SIZE..))
     }
 
-    // If data is compressed and the caller want it to be decpressed, the buf will
-    // be used to store decompressed data, and the returned slice is a reference
-    // to the decompressed data. Otherwise, the returned slice is a reference to
-    // the original data.
     pub fn decompress(
         &self,
         meta_slice: &[u8],
@@ -526,6 +522,7 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
+    use futures::executor::block_on;
     use rand::{Rng, distributions::Alphanumeric, rngs::ThreadRng};
     use rstest::rstest;
     use test_util::init_log_for_test;
@@ -652,7 +649,7 @@ mod tests {
         let mut decrypt_buf = vec![];
 
         // Test retrieval from a preloaded table
-        let result = futures::executor::block_on(table.read_blob_async(
+        let result = block_on(table.read_blob_async(
             &blob_ref,
             true,
             &mut decompress_buf,
@@ -670,7 +667,7 @@ mod tests {
         );
 
         // Verify that buffer reuse works by using the same buffers again
-        let result2 = futures::executor::block_on(table.read_blob_async(
+        let result2 = block_on(table.read_blob_async(
             &blob_ref,
             true,
             &mut decompress_buf,
@@ -887,7 +884,7 @@ mod tests {
             let mut decompress_buf = vec![];
             let mut decrypt_buf = vec![];
 
-            let result = futures::executor::block_on(table.read_blob_async(
+            let result = block_on(table.read_blob_async(
                 &blob_ref,
                 compression_type != NO_COMPRESSION,
                 &mut decompress_buf,

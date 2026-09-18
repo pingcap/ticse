@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{iter::FromIterator, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -17,8 +17,6 @@ use test_cloud_server::{
 };
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
-
-use crate::alloc_node_id;
 
 /// Builds one WRITE_CF SST on the DFS and returns its IA metadata.
 async fn build_sst(
@@ -110,7 +108,7 @@ fn assert_ok_change_set(status: StatusCode, body: &[u8]) -> kvenginepb::ChangeSe
 fn test_remote_compaction_service_contract() {
     let (_base_dir, _oss, dfs_config) = prepare_dfs("test_remote_compaction_service");
 
-    let nodes = Vec::from_iter((0..1).map(|_| alloc_node_id()));
+    let nodes = alloc_node_id_vec(1);
     let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
     })

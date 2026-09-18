@@ -1218,12 +1218,8 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        // Reject a leftover cap under the two modes that keep nothing: a worker
-        // set to `no-cache` with a `mem-cap` copied from another config should
-        // fail loudly, not silently run without the cache it looks like it asked
-        // for. `cached` with zero caps is NOT an error — that is how IA has
-        // always been turned off, and rejecting it would fail every existing
-        // config that does so at startup.
+        // A leftover cap under a mode that keeps nothing must fail loudly.
+        // `cached` with zero caps stays valid: that is how IA is turned off.
         if self.ia.mode != IaMode::Cached
             && (!self.ia.mem_cap.is_zero() || !self.ia.disk_cap.is_zero())
         {
@@ -1468,8 +1464,8 @@ report-wru = false
         let mut cfg = config_with_ia(IaMode::NoCache, "0%", "0%");
         cfg.validate().unwrap();
         cfg.ia.dfs_concurrency = 0;
-        let err = cfg.validate().unwrap_err();
-        assert!(format!("{err}").contains("dfs-concurrency"), "{}", err);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dfs-concurrency"), "{}", err);
 
         // `cached` without caps builds no manager, so zero permits are harmless.
         let mut cfg = config_with_ia(IaMode::Cached, "0%", "0%");

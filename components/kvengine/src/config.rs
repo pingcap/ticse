@@ -413,12 +413,10 @@ impl Config {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
         }
+        // The tikv-server read path depends on the IA cache and it runs no
+        // compaction, so `no-cache` has no use here.
         if self.ia.mode == IaMode::NoCache {
-            return Err(
-                "kvengine.ia.mode must be `cached` or `disabled`: the tikv-server read path \
-                 depends on the IA cache and it runs no compaction"
-                    .into(),
-            );
+            return Err("ia.mode must be `cached` or `disabled`".into());
         }
         if self.ia.io_rate_limiter_refill_period.0.is_zero() {
             return Err("ia.io-rate-limiter-refill-period must be positive".into());
@@ -478,12 +476,8 @@ mod tests {
     fn test_validate_rejects_no_cache_ia_mode_on_tikv_server() {
         let mut cfg = Config::default();
         cfg.ia.mode = IaMode::NoCache;
-        let err = cfg.validate().unwrap_err();
-        assert!(
-            format!("{err}").contains("must be `cached` or `disabled`"),
-            "{}",
-            err
-        );
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("must be `cached` or `disabled`"), "{}", err);
     }
 
     #[test]
