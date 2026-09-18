@@ -1634,6 +1634,7 @@ pub fn new_test_config(
     config.security.master_key.vendor = "test".to_string();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
+    config.storage.io_capacity.enabled = false;
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
     config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));

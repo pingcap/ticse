@@ -42,6 +42,19 @@ lazy_static! {
             &["provider"]
         )
         .unwrap();
+    pub static ref IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS: IntGaugeVec =
+        register_int_gauge_vec!(
+            "tikv_io_capacity_last_attempt_timestamp_seconds",
+            "Unix timestamp of the last I/O capacity probe attempt",
+            &["provider"]
+        )
+        .unwrap();
+    pub static ref IO_CAPACITY_SNAPSHOT_COMPLETE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_io_capacity_snapshot_complete",
+        "Whether the latest I/O capacity snapshot is complete",
+        &["provider"]
+    )
+    .unwrap();
     pub static ref IO_CAPACITY_OBSERVE_ENABLED: IntGauge = register_int_gauge!(
         "tikv_io_capacity_observe_enabled",
         "Whether cloud I/O capacity discovery is enabled"

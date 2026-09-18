@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    time::{Duration, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cloud::{
@@ -15,8 +15,9 @@ use cloud::{
     LocalDeviceRole, discover_local_device,
     metrics::{
         IO_CAPACITY_BYTES_PER_SECOND, IO_CAPACITY_DEVICE_INFO, IO_CAPACITY_IOPS,
-        IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS, IO_CAPACITY_MODIFICATION_INFO,
-        IO_CAPACITY_OBSERVE_ENABLED, IO_CAPACITY_PROBE_TOTAL,
+        IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS, IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS,
+        IO_CAPACITY_MODIFICATION_INFO, IO_CAPACITY_OBSERVE_ENABLED, IO_CAPACITY_PROBE_TOTAL,
+        IO_CAPACITY_SNAPSHOT_COMPLETE,
     },
 };
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -150,6 +151,7 @@ pub fn spawn(
                 Ok(devices) => devices,
                 Err(error) => {
                     warn!("failed to resolve local I/O devices"; "error" => ?error);
+                    record_probe_failure(provider_name);
                     IO_CAPACITY_PROBE_TOTAL
                         .with_label_values(&[provider_name, "error", "device"])
                         .inc();
@@ -162,35 +164,51 @@ pub fn spawn(
             match detected {
                 Ok(Ok(snapshot)) => {
                     let modifying = snapshot.modification_in_progress();
-                    info!("I/O capacity discovery completed";
-                        "provider" => snapshot.provider.as_str(),
-                        "modification_in_progress" => modifying,
-                        "volume_count" => snapshot.volumes.len(),
-                        "device_count" => devices.len(),
-                        "issue_count" => snapshot.issues.len());
                     debug!("I/O capacity discovery details";
                         "snapshot" => ?snapshot, "devices" => ?devices);
-                    record_probe_issues(&snapshot);
-                    record_snapshot(&snapshot, &devices);
-                    IO_CAPACITY_PROBE_TOTAL
-                        .with_label_values(&[snapshot.provider.as_str(), "success", "round"])
-                        .inc();
-                    failure_interval = INITIAL_FAILURE_INTERVAL;
-                    if modifying {
-                        wait_for_next_round(MODIFYING_INTERVAL, Duration::from_secs(5)).await;
+                    if snapshot.issues.is_empty() {
+                        info!("I/O capacity discovery completed";
+                            "provider" => snapshot.provider.as_str(),
+                            "modification_in_progress" => modifying,
+                            "volume_count" => snapshot.volumes.len(),
+                            "device_count" => devices.len(),
+                            "issue_count" => snapshot.issues.len());
+                        record_snapshot(&snapshot, &devices);
+                        IO_CAPACITY_PROBE_TOTAL
+                            .with_label_values(&[snapshot.provider.as_str(), "success", "round"])
+                            .inc();
+                        failure_interval = INITIAL_FAILURE_INTERVAL;
+                        if modifying {
+                            wait_for_next_round(MODIFYING_INTERVAL, Duration::from_secs(5)).await;
+                        } else {
+                            wait_for_next_round(HEALTHY_INTERVAL, Duration::from_secs(60)).await;
+                        }
                     } else {
-                        wait_for_next_round(HEALTHY_INTERVAL, Duration::from_secs(60)).await;
+                        warn!("I/O capacity discovery completed with issues";
+                            "provider" => snapshot.provider.as_str(),
+                            "modification_in_progress" => modifying,
+                            "volume_count" => snapshot.volumes.len(),
+                            "device_count" => devices.len(),
+                            "issue_count" => snapshot.issues.len());
+                        record_probe_issues(&snapshot);
+                        record_partial_snapshot(&snapshot);
+                        IO_CAPACITY_PROBE_TOTAL
+                            .with_label_values(&[snapshot.provider.as_str(), "partial", "round"])
+                            .inc();
+                        wait_after_failure(&mut failure_interval).await;
                     }
                 }
                 Ok(Err(error)) => {
                     warn!("I/O capacity discovery failed";
                         "provider" => provider_name, "error" => ?error);
+                    record_probe_failure(provider_name);
                     IO_CAPACITY_PROBE_TOTAL
                         .with_label_values(&[provider_name, "error", "round"])
                         .inc();
                     wait_after_failure(&mut failure_interval).await;
                 }
                 Err(_) => {
+                    record_probe_failure(provider_name);
                     IO_CAPACITY_PROBE_TOTAL
                         .with_label_values(&[provider_name, "timeout", "round"])
                         .inc();
@@ -247,6 +265,38 @@ fn clear_current_snapshot() {
     IO_CAPACITY_IOPS.reset();
     IO_CAPACITY_DEVICE_INFO.reset();
     IO_CAPACITY_MODIFICATION_INFO.reset();
+}
+
+fn snapshot_timestamp(snapshot: &IoCapacitySnapshot) -> i64 {
+    snapshot
+        .observed_at
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
+fn record_probe_failure(provider: &str) {
+    IO_CAPACITY_SNAPSHOT_COMPLETE
+        .with_label_values(&[provider])
+        .set(0);
+    IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
+        .with_label_values(&[provider])
+        .set(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
+        );
+}
+
+fn record_partial_snapshot(snapshot: &IoCapacitySnapshot) {
+    let provider = snapshot.provider.as_str();
+    IO_CAPACITY_SNAPSHOT_COMPLETE
+        .with_label_values(&[provider])
+        .set(0);
+    IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
+        .with_label_values(&[provider])
+        .set(snapshot_timestamp(snapshot));
 }
 
 fn record_probe_issues(snapshot: &IoCapacitySnapshot) {
@@ -313,11 +363,13 @@ fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
                 .set(1);
         }
     }
-    let timestamp = snapshot
-        .observed_at
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+    let timestamp = snapshot_timestamp(snapshot);
+    IO_CAPACITY_SNAPSHOT_COMPLETE
+        .with_label_values(&[provider])
+        .set(1);
+    IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
+        .with_label_values(&[provider])
+        .set(timestamp);
     IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS
         .with_label_values(&[provider])
         .set(timestamp);
@@ -350,9 +402,15 @@ fn record_capacity(provider: &str, resource: &str, tier: &str, capacity: &IoCapa
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, time::SystemTime};
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
 
-    use cloud::{CapacityModificationState, IoDimension, VolumeCapacity, VolumeStorageKind};
+    use cloud::{
+        CapacityModificationState, CapacityProbeIssue, IoDimension, VolumeCapacity,
+        VolumeStorageKind,
+    };
     use tempfile::TempDir;
 
     use super::*;
@@ -457,6 +515,65 @@ mod tests {
                 ])
                 .get(),
             1
+        );
+    }
+
+    #[test]
+    fn partial_snapshot_preserves_last_complete_values() {
+        let provider = "test-provider-partial";
+        let complete = IoCapacitySnapshot {
+            provider: provider.to_owned(),
+            observed_at: UNIX_EPOCH + Duration::from_secs(100),
+            volumes: vec![VolumeCapacity {
+                st_dev: 1,
+                volume_id: "volume".to_owned(),
+                storage_kind: VolumeStorageKind::CloudBlock,
+                baseline: IoCapacity::default(),
+                sustained: IoCapacity {
+                    iops: IoDimension {
+                        aggregate: Some(8_000),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                burst: IoCapacity::default(),
+                modification: None,
+            }],
+            issues: Vec::new(),
+        };
+        record_snapshot(&complete, &[]);
+
+        let partial = IoCapacitySnapshot {
+            provider: provider.to_owned(),
+            observed_at: UNIX_EPOCH + Duration::from_secs(200),
+            volumes: Vec::new(),
+            issues: vec![CapacityProbeIssue::new("modification", "unavailable")],
+        };
+        record_partial_snapshot(&partial);
+
+        assert_eq!(
+            IO_CAPACITY_IOPS
+                .with_label_values(&[provider, "volume", "sustained", "aggregate"])
+                .get(),
+            8_000
+        );
+        assert_eq!(
+            IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS
+                .with_label_values(&[provider])
+                .get(),
+            100
+        );
+        assert_eq!(
+            IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
+                .with_label_values(&[provider])
+                .get(),
+            200
+        );
+        assert_eq!(
+            IO_CAPACITY_SNAPSHOT_COMPLETE
+                .with_label_values(&[provider])
+                .get(),
+            0
         );
     }
 
