@@ -52,12 +52,13 @@ struct PrefetchBuffer {
     /// Where each file's segments sit in `segments`, so a read can binary
     /// search within its own file. File ids are not ordered across the list.
     file_ranges: HashMap<u64, (usize, usize)>,
-    /// `depth + 1` slots. Segment `i` lives in `ring[i % ring.len()]`.
+    /// `prefetch_segments + 1` slots. Segment `i` lives in slot
+    /// `i % ring.len()`.
     ring: Vec<Slot>,
     /// Index into `segments`; `None` until the first read picks the start.
     cursor: Option<usize>,
     ftype: FileType,
-    source: IaManager,
+    segment_source: IaManager,
 }
 
 /// Empties a slot and undoes its share of both gauges. The forward-skip path
@@ -90,49 +91,49 @@ impl PrefetchBuffer {
     fn new(
         segments: Vec<FileSegmentIdent>,
         file_ranges: HashMap<u64, (usize, usize)>,
-        depth: usize,
+        prefetch_segments: usize,
         ftype: FileType,
-        source: IaManager,
+        segment_source: IaManager,
     ) -> Self {
-        let mut ring = Vec::with_capacity(depth + 1);
-        ring.resize_with(depth + 1, || Slot::Empty);
+        let mut ring = Vec::with_capacity(prefetch_segments + 1);
+        ring.resize_with(prefetch_segments + 1, || Slot::Empty);
         Self {
             segments,
             file_ranges,
             ring,
             cursor: None,
             ftype,
-            source,
+            segment_source,
         }
     }
 
-    fn slot_of(&self, index: usize) -> usize {
+    fn ring_slot_of(&self, index: usize) -> usize {
         index % self.ring.len()
     }
 
-    fn spawn(&mut self, index: usize) {
+    fn spawn_fetch(&mut self, index: usize) {
         if index >= self.segments.len() {
             return;
         }
-        let slot = self.slot_of(index);
+        let slot = self.ring_slot_of(index);
         let ident = self.segments[index];
         let ftype = self.ftype;
-        let source = self.source.clone();
+        let segment_source = self.segment_source.clone();
         self.ring[slot] = Slot::InFlight(tokio::spawn(async move {
-            source.fetch_segment(ident, ftype).await
+            segment_source.fetch_segment(ident, ftype).await
         }));
         COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
     }
 
     /// Releases the segment at `index` without reading it.
-    fn release(&mut self, index: usize) {
-        let slot = self.slot_of(index);
+    fn release_segment(&mut self, index: usize) {
+        let slot = self.ring_slot_of(index);
         clear_slot(&mut self.ring[slot]);
     }
 
     /// Index of the segment holding `off` in `file_id`, or an error when the
     /// file is not in this buffer or the offset is past its data region.
-    fn locate(&self, file_id: u64, off: u64) -> Result<usize> {
+    fn segment_index_of(&self, file_id: u64, off: u64) -> Result<usize> {
         let (start, end) = *self.file_ranges.get(&file_id).ok_or_else(|| {
             Error::IaMgr(format!("prefetch: file {file_id} is not in this buffer"))
         })?;
@@ -151,78 +152,77 @@ impl PrefetchBuffer {
     /// skipping over segments is normal and cheap, moving backwards is an
     /// error.
     async fn read(&mut self, file_id: u64, off: u64, len: usize) -> Result<Bytes> {
-        let target = self.locate(file_id, off)?;
+        let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
             None => {
                 // Start from the seek target rather than the head of the level:
                 // a merge that begins mid-level must not download what precedes
                 // it. This is why there is no separate seek hook.
-                self.cursor = Some(target);
+                self.cursor = Some(target_index);
                 for i in 0..self.ring.len() {
-                    self.spawn(target + i);
+                    self.spawn_fetch(target_index + i);
                 }
             }
-            Some(current) if target < current => {
+            Some(cursor_index) if target_index < cursor_index => {
                 COMPACTION_PREFETCH_BACKWARD_READ_TOTAL
                     .with_label_values(&[self.ftype.suffix()])
                     .inc();
                 return Err(Error::IaMgr(format!(
                     "prefetch: backward read on file {file_id}: offset {off} is in segment {:?} \
                      but the cursor is at {:?}",
-                    self.segments[target], self.segments[current]
+                    self.segments[target_index], self.segments[cursor_index]
                 )));
             }
-            Some(current) => {
+            Some(cursor_index) => {
                 // Forward skips are normal: `ConcatIterator` abandons a table as
                 // soon as it is exhausted and the merge stops at its end key, so
                 // the tail of a level is often never read.
                 let ring_len = self.ring.len();
-                // Only [current, window_end) can be in the ring. The segment at
-                // `current` was read, so it is not waste, and segments past
-                // `window_end` were never fetched.
-                let window_end = (current + ring_len).min(self.segments.len());
-                let released_end = target.min(window_end);
-                for passed in current + 1..released_end {
-                    COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.inc_by(self.segments[passed].size());
+                // Only [cursor_index, window_end) can be in the ring. The segment
+                // at `cursor_index` was read, so it is not waste, and segments
+                // past `window_end` were never fetched.
+                let window_end = (cursor_index + ring_len).min(self.segments.len());
+                let released_end = target_index.min(window_end);
+                for passed_index in cursor_index + 1..released_end {
+                    COMPACTION_PREFETCH_WASTED_BYTES_TOTAL
+                        .inc_by(self.segments[passed_index].size());
                 }
-                for passed in current..released_end {
-                    self.release(passed);
+                for passed_index in cursor_index..released_end {
+                    self.release_segment(passed_index);
                 }
-                // Top the window back up to [target, target + ring_len). Slots
-                // for [target, window_end) keep their segments, and `spawn`
-                // no-ops past the end of the level, so a far skip costs O(ring)
-                // instead of one spawn-and-abort per passed segment.
-                for index in target.max(window_end)..target + ring_len {
-                    self.spawn(index);
+                // Top the window back up to [target_index, target_index + ring_len).
+                // Slots for [target_index, window_end) keep their segments, and
+                // `spawn_fetch` no-ops past the end of the level, so a far skip
+                // costs O(ring) instead of one spawn-and-abort per passed segment.
+                for index in target_index.max(window_end)..target_index + ring_len {
+                    self.spawn_fetch(index);
                 }
-                self.cursor = Some(target);
+                self.cursor = Some(target_index);
             }
         }
 
-        let mut remaining = len;
-        let mut index = target;
+        let mut remaining_len = len;
+        let mut index = target_index;
         let mut read_off = off;
         let mut stitched: Option<BytesMut> = None;
         loop {
-            let data = self.take_ready(index).await?;
-            let seg_start = self.segments[index].start_off;
-            let begin = (read_off - seg_start) as usize;
-            let take = remaining.min(data.len() - begin);
-            remaining -= take;
-            if remaining == 0 && stitched.is_none() {
-                return Ok(data.slice(begin..begin + take));
+            let segment_data = self.wait_for_segment(index).await?;
+            let begin = (read_off - self.segments[index].start_off) as usize;
+            let take_len = remaining_len.min(segment_data.len() - begin);
+            remaining_len -= take_len;
+            if remaining_len == 0 && stitched.is_none() {
+                return Ok(segment_data.slice(begin..begin + take_len));
             }
-            stitched
-                .get_or_insert_with(|| BytesMut::with_capacity(len))
-                .extend_from_slice(&data[begin..begin + take]);
-            if remaining == 0 {
-                return Ok(stitched.take().unwrap().freeze());
+            let stitched_buf = stitched.get_or_insert_with(|| BytesMut::with_capacity(len));
+            stitched_buf.extend_from_slice(&segment_data[begin..begin + take_len]);
+            if remaining_len == 0 {
+                return Ok(stitched_buf.split().freeze());
             }
             // A blob value can be larger than one segment. Walk on, which also
             // advances the cursor, so the ring keeps its window ahead.
-            read_off += take as u64;
-            self.release(index);
-            self.spawn(index + self.ring.len());
+            read_off += take_len as u64;
+            self.release_segment(index);
+            self.spawn_fetch(index + self.ring.len());
             index += 1;
             self.cursor = Some(index);
             if index >= self.segments.len() {
@@ -236,10 +236,10 @@ impl PrefetchBuffer {
 
     /// Waits for the segment at `index` and leaves it in the ring, so a second
     /// read inside the same segment does not refetch it.
-    async fn take_ready(&mut self, index: usize) -> Result<Bytes> {
-        let slot = self.slot_of(index);
+    async fn wait_for_segment(&mut self, index: usize) -> Result<Bytes> {
+        let slot = self.ring_slot_of(index);
         if let Slot::Empty = self.ring[slot] {
-            self.spawn(index);
+            self.spawn_fetch(index);
         }
         let data = match std::mem::replace(&mut self.ring[slot], Slot::Empty) {
             Slot::Ready(data) => data,
@@ -288,16 +288,16 @@ impl PrefetchBuffer {
 /// aborts everything still in flight.
 pub struct Prefetcher {
     buffers: StdMutex<Vec<Arc<Mutex<PrefetchBuffer>>>>,
-    depth: usize,
-    source: IaManager,
+    prefetch_segments: usize,
+    segment_source: IaManager,
 }
 
 impl Prefetcher {
-    pub fn new(source: IaManager, depth: usize) -> Self {
+    pub fn new(segment_source: IaManager, prefetch_segments: usize) -> Self {
         Self {
             buffers: StdMutex::new(vec![]),
-            depth,
-            source,
+            prefetch_segments,
+            segment_source,
         }
     }
 
@@ -307,7 +307,7 @@ impl Prefetcher {
         buffers.len() - 1
     }
 
-    fn buffer(&self, id: usize) -> Arc<Mutex<PrefetchBuffer>> {
+    fn buffer_by_id(&self, id: usize) -> Arc<Mutex<PrefetchBuffer>> {
         self.buffers.lock().unwrap()[id].clone()
     }
 
@@ -333,7 +333,7 @@ impl Prefetcher {
         files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
         let metas = download_metas(&files, FileType::Sst, opts, dfs).await?;
 
-        let segment_size = self.source.segment_size() as u64;
+        let segment_size = self.segment_source.segment_size() as u64;
         let mut new_segments = vec![];
         let mut new_ranges = HashMap::new();
         let mut old_segments = vec![];
@@ -363,18 +363,18 @@ impl Prefetcher {
         let new_buffer = self.add_buffer(PrefetchBuffer::new(
             new_segments,
             new_ranges,
-            self.depth,
+            self.prefetch_segments,
             FileType::Sst,
-            self.source.clone(),
+            self.segment_source.clone(),
         ));
         // Skip the old-region buffer entirely when no input has an old region.
         let old_buffer = (!old_segments.is_empty()).then(|| {
             self.add_buffer(PrefetchBuffer::new(
                 old_segments,
                 old_ranges,
-                self.depth,
+                self.prefetch_segments,
                 FileType::Sst,
-                self.source.clone(),
+                self.segment_source.clone(),
             ))
         });
 
@@ -405,7 +405,7 @@ impl Prefetcher {
         dfs: &dyn Dfs,
     ) -> Result<Vec<Arc<dyn File>>> {
         let metas = download_metas(files, FileType::Blob, opts, dfs).await?;
-        let segment_size = self.source.segment_size() as u64;
+        let segment_size = self.segment_source.segment_size() as u64;
         let mut opened = Vec::with_capacity(files.len());
 
         for ((file_id, file_meta), meta) in files.iter().zip(metas) {
@@ -432,9 +432,9 @@ impl Prefetcher {
             let buffer_id = self.add_buffer(PrefetchBuffer::new(
                 segments,
                 ranges,
-                self.depth,
+                self.prefetch_segments,
                 FileType::Blob,
-                self.source.clone(),
+                self.segment_source.clone(),
             ));
             let size = meta_off + meta.len() as u64;
             opened.push(Arc::new(PrefetchedFile {
@@ -458,7 +458,7 @@ impl Prefetcher {
 /// so the split is exact.
 struct SstLayout {
     offsets: Vec<u64>,
-    split: usize,
+    new_region_offset_count: usize,
     new_region_end: u64,
     has_old_region: bool,
 }
@@ -485,7 +485,7 @@ impl SstLayout {
         let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
         let new_region_end = footer.data_len() as u64;
         Ok(Self {
-            split: offsets.partition_point(|&off| off <= new_region_end),
+            new_region_offset_count: offsets.partition_point(|&off| off <= new_region_end),
             offsets,
             new_region_end,
             has_old_region: footer.old_data_len() > 0,
@@ -493,12 +493,13 @@ impl SstLayout {
     }
 
     fn new_region(&self) -> &[u64] {
-        &self.offsets[..self.split]
+        &self.offsets[..self.new_region_offset_count]
     }
 
     fn old_region(&self) -> Option<&[u64]> {
         // Starts one back so the shared boundary opens the first old segment.
-        self.has_old_region.then(|| &self.offsets[self.split - 1..])
+        self.has_old_region
+            .then(|| &self.offsets[self.new_region_offset_count - 1..])
     }
 }
 
@@ -523,7 +524,7 @@ async fn download_metas(
 }
 
 /// Appends one file's segment boundaries as idents and records where they
-/// landed, so `locate` can binary search within this file only.
+/// landed, so `segment_index_of` can binary search within this file only.
 fn push_segments(
     file_id: u64,
     offsets: &[u64],
@@ -555,13 +556,13 @@ pub struct PrefetchedFile {
 }
 
 impl PrefetchedFile {
-    fn buffer_for(&self, off: u64) -> Arc<Mutex<PrefetchBuffer>> {
+    fn buffer_for_offset(&self, off: u64) -> Arc<Mutex<PrefetchBuffer>> {
         let id = if off < self.new_region_end || self.buffer_ids.len() == 1 {
             self.buffer_ids[0]
         } else {
             self.buffer_ids[1]
         };
-        self.prefetcher.buffer(id)
+        self.prefetcher.buffer_by_id(id)
     }
 }
 
@@ -614,7 +615,7 @@ impl File for PrefetchedFile {
         if off >= self.meta_off {
             return self.read_table_meta(off, length);
         }
-        let buffer = self.buffer_for(off);
+        let buffer = self.buffer_for_offset(off);
         let mut buffer = buffer.lock().await;
         buffer.read(self.file_id, off, length).await
     }
@@ -683,19 +684,25 @@ mod tests {
     }
 
     /// Four 16-byte segments over a 64-byte file.
-    fn buffer_with(depth: usize, source: IaManager) -> PrefetchBuffer {
+    fn buffer_with(prefetch_segments: usize, segment_source: IaManager) -> PrefetchBuffer {
         let offsets: Vec<u64> = (0..=4).map(|i| i * SEGMENT_SIZE as u64).collect();
         let mut segments = vec![];
         let mut ranges = HashMap::new();
         push_segments(FILE_ID, &offsets, &mut segments, &mut ranges);
-        PrefetchBuffer::new(segments, ranges, depth, FileType::Sst, source)
+        PrefetchBuffer::new(
+            segments,
+            ranges,
+            prefetch_segments,
+            FileType::Sst,
+            segment_source,
+        )
     }
 
     fn test_data() -> Bytes {
         Bytes::from((0u8..64).collect::<Vec<u8>>())
     }
 
-    fn occupied(buffer: &PrefetchBuffer) -> usize {
+    fn occupied_slot_count(buffer: &PrefetchBuffer) -> usize {
         buffer
             .ring
             .iter()
@@ -704,22 +711,22 @@ mod tests {
     }
 
     #[test]
-    fn test_ring_holds_at_most_depth_plus_one_segments() {
+    fn test_ring_holds_at_most_prefetch_segments_plus_one() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             let first = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&first[..], &[0, 1, 2, 3]);
             assert_eq!(buffer.ring.len(), 2);
-            assert!(occupied(&buffer) <= 2);
+            assert!(occupied_slot_count(&buffer) <= 2);
 
             // Stepping forward keeps the window the same size.
             buffer.read(FILE_ID, 16, 4).await.unwrap();
-            assert!(occupied(&buffer) <= 2);
+            assert!(occupied_slot_count(&buffer) <= 2);
             assert_eq!(buffer.cursor, Some(1));
         });
     }
@@ -730,9 +737,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(0, source.clone());
+            let mut buffer = buffer_with(0, segment_source.clone());
             let a = buffer.read(FILE_ID, 0, 4).await.unwrap();
             let b = buffer.read(FILE_ID, 8, 4).await.unwrap();
             assert_eq!(&a[..], &[0, 1, 2, 3]);
@@ -747,16 +754,16 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.read(FILE_ID, 0, 1).await.unwrap();
             // Jump two segments ahead in one read: normal when a seek lands past
             // the tables the merge already finished with.
             let skipped = buffer.read(FILE_ID, 48, 4).await.unwrap();
             assert_eq!(&skipped[..], &[48, 49, 50, 51]);
             assert_eq!(buffer.cursor, Some(3));
-            assert!(occupied(&buffer) <= 2);
+            assert!(occupied_slot_count(&buffer) <= 2);
         });
     }
 
@@ -766,9 +773,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.read(FILE_ID, 32, 4).await.unwrap();
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
@@ -785,9 +792,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(2, source.clone());
+            let mut buffer = buffer_with(2, segment_source.clone());
             // A blob value larger than one segment spans three here.
             let data = buffer.read(FILE_ID, 8, 40).await.unwrap();
             assert_eq!(data.len(), 40);
@@ -799,15 +806,15 @@ mod tests {
     fn test_starved_does_not_count_a_finished_fetch() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.cursor = Some(0);
-            buffer.spawn(0);
+            buffer.spawn_fetch(0);
             // Wait until the fetch has finished but is still unconsumed.
             loop {
                 let Slot::InFlight(handle) = &buffer.ring[0] else {
-                    panic!("expected an in-flight fetch");
+                    unreachable!("spawn_fetch(0) always fills slot 0");
                 };
                 if handle.is_finished() {
                     break;
@@ -829,10 +836,10 @@ mod tests {
     fn test_wasted_bytes_skips_read_and_never_fetched_segments() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
             // Ring of 2: window is {0, 1} after the first read.
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap();
             let before = COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
             // Stepping to the next segment skips nothing: segment 0 was read.
@@ -854,7 +861,7 @@ mod tests {
 
             // Ring of 1: jump from segment 0 straight to 3. Segments 1 and 2
             // were never fetched, segment 0 was read, so nothing is wasted.
-            let mut buffer = buffer_with(0, source.clone());
+            let mut buffer = buffer_with(0, segment_source.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap();
             let before = COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
             buffer.read(FILE_ID, 48, 4).await.unwrap();
@@ -871,10 +878,10 @@ mod tests {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // No file in the store, so every fetch fails.
-        let source = no_cache_manager_over(Arc::new(InMemFs::new()), &runtime);
+        let segment_source = no_cache_manager_over(Arc::new(InMemFs::new()), &runtime);
         runtime.block_on(async {
             let before = COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get();
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             drop(buffer);
             assert_eq!(
@@ -892,10 +899,10 @@ mod tests {
     fn test_prefetched_file_bad_reads_error_instead_of_panicking() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
             let file = PrefetchedFile {
-                prefetcher: Arc::new(Prefetcher::new(source.clone(), 1)),
+                prefetcher: Arc::new(Prefetcher::new(segment_source.clone(), 1)),
                 buffer_ids: vec![],
                 new_region_end: u64::MAX,
                 file_id: FILE_ID,
@@ -912,7 +919,7 @@ mod tests {
             assert_eq!(file.read_async(85, 5).await.unwrap().len(), 5);
 
             // A buffer rejects files it does not hold and offsets past the end.
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             assert!(buffer.read(FILE_ID + 1, 0, 4).await.is_err());
             assert!(buffer.read(FILE_ID, 64, 4).await.is_err());
             // A read running past the last segment is an error, not a panic.
@@ -960,10 +967,10 @@ mod tests {
         runtime
             .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
             .unwrap();
-        let source = no_cache_manager_over(fs.clone(), &runtime);
+        let segment_source = no_cache_manager_over(fs.clone(), &runtime);
 
         runtime.block_on(async {
-            let source = source.clone();
+            let segment_source = segment_source.clone();
             let file_meta = FileMeta {
                 cf: WRITE_CF as i8,
                 level: 2,
@@ -974,7 +981,7 @@ mod tests {
                 table_meta_off: res.meta_offset,
                 snap_version: None,
             };
-            let prefetcher = Arc::new(Prefetcher::new(source, 2));
+            let prefetcher = Arc::new(Prefetcher::new(segment_source, 2));
             let file = prefetcher
                 .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
                 .await
@@ -1003,9 +1010,9 @@ mod tests {
     fn test_read_refetches_an_empty_slot_on_demand() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             // Cursor parked on segment 0 with nothing spawned.
             buffer.cursor = Some(0);
             let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
@@ -1017,13 +1024,13 @@ mod tests {
     fn test_cancelled_fetch_surfaces_as_an_error_not_a_hang() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.cursor = Some(0);
-            buffer.spawn(0);
+            buffer.spawn_fetch(0);
             let Slot::InFlight(handle) = &buffer.ring[0] else {
-                panic!("expected an in-flight fetch");
+                unreachable!("spawn_fetch(0) always fills slot 0");
             };
             handle.abort();
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
@@ -1049,7 +1056,7 @@ mod tests {
                 dfs::Options::default(),
             ))
             .unwrap();
-        let source = no_cache_manager_over(fs.clone(), &runtime);
+        let segment_source = no_cache_manager_over(fs.clone(), &runtime);
         runtime.block_on(async {
             let file_meta = FileMeta {
                 cf: 0,
@@ -1058,7 +1065,7 @@ mod tests {
                 table_meta_off: 64,
                 ..Default::default()
             };
-            let prefetcher = Arc::new(Prefetcher::new(source.clone(), 1));
+            let prefetcher = Arc::new(Prefetcher::new(segment_source.clone(), 1));
             let err = prefetcher
                 .open_sst_level(
                     &[(FILE_ID, file_meta.clone())],
@@ -1089,12 +1096,12 @@ mod tests {
     fn test_prefetched_file_small_surface() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let prefetcher = Arc::new(Prefetcher::new(source.clone(), 1));
+            let prefetcher = Arc::new(Prefetcher::new(segment_source.clone(), 1));
             // The data region below `meta_off` routes through a buffer over the
             // whole 64-byte file; the meta tail is served from the copy.
-            let buffer_id = prefetcher.add_buffer(buffer_with(1, source.clone()));
+            let buffer_id = prefetcher.add_buffer(buffer_with(1, segment_source.clone()));
             let file = Arc::new(PrefetchedFile {
                 prefetcher,
                 buffer_ids: vec![buffer_id],
@@ -1138,9 +1145,9 @@ mod tests {
     fn test_no_cache_manager_rejects_cached_entry_points() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         let err = runtime
-            .block_on(source.flush_tasks(std::time::Duration::from_secs(1)))
+            .block_on(segment_source.flush_tasks(std::time::Duration::from_secs(1)))
             .unwrap_err();
         assert!(
             format!("{err}").contains("unavailable on a no-cache IA manager"),
@@ -1159,13 +1166,13 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let source = no_cache_manager(&runtime, test_data());
+        let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, source.clone());
+            let mut buffer = buffer_with(1, segment_source.clone());
             buffer.cursor = Some(0);
-            buffer.spawn(0);
+            buffer.spawn_fetch(0);
             let Slot::InFlight(handle) = &buffer.ring[0] else {
-                panic!("expected an in-flight fetch");
+                unreachable!("spawn_fetch(0) always fills slot 0");
             };
             let abort_handle = handle.abort_handle();
             drop(buffer);
@@ -1213,7 +1220,7 @@ mod tests {
         runtime
             .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
             .unwrap();
-        let source = no_cache_manager_over(fs.clone(), &runtime);
+        let segment_source = no_cache_manager_over(fs.clone(), &runtime);
         runtime.block_on(async {
             let file_meta = FileMeta {
                 cf: WRITE_CF as i8,
@@ -1222,7 +1229,7 @@ mod tests {
                 table_meta_off: res.meta_offset + 1,
                 ..Default::default()
             };
-            let prefetcher = Arc::new(Prefetcher::new(source, 2));
+            let prefetcher = Arc::new(Prefetcher::new(segment_source, 2));
             let err = prefetcher
                 .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
                 .await
@@ -1240,7 +1247,7 @@ mod tests {
     fn test_open_sst_level_rejects_non_sst_input() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
-        let source = no_cache_manager_over(fs.clone(), &runtime);
+        let segment_source = no_cache_manager_over(fs.clone(), &runtime);
         let file_meta = FileMeta {
             cf: crate::WRITE_CF as i8,
             level: 1,
@@ -1249,7 +1256,7 @@ mod tests {
             ..Default::default()
         };
         runtime.block_on(async {
-            let prefetcher = Arc::new(Prefetcher::new(source, 2));
+            let prefetcher = Arc::new(Prefetcher::new(segment_source, 2));
             let err = prefetcher
                 .open_sst_level(&[(51, file_meta)], dfs::Options::default(), fs.as_ref())
                 .await

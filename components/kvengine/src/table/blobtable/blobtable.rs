@@ -221,10 +221,11 @@ impl BlobTable {
                 preloaded.slice(blob_ref.offset as usize..blob_ref.offset as usize + entry_len)
             }
             None => {
+                // Safe: `from_bytes` sets `preloaded_data` and `new` sets `file`.
                 let file = self
                     .file
                     .as_ref()
-                    .unwrap_or_else(|| panic!("file is not set"));
+                    .expect("file-backed blob table has no file");
                 if file.is_sync() {
                     file.read(blob_ref.offset as u64, entry_len)?
                 } else {

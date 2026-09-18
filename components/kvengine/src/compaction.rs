@@ -501,7 +501,7 @@ impl CompactionClient {
             columnar_meta_cache: self.columnar_meta_cache.clone(),
             // The server-side local-compact fallback never uses IA compaction.
             segment_source: None,
-            prefetch_depth: 0,
+            prefetch_segments: 0,
         };
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
@@ -738,31 +738,31 @@ impl CompactionRequest {
 
     /// Every input id the compactor may read through IA must carry a
     /// `FileMeta`. A missed `add_input_file` at a request-building site costs
-    /// no error and
-    /// no test failure of its own — it just silently reads the file whole — so
-    /// this runs under every debug build that compacts anything.
+    /// no error and no test failure of its own — it just silently reads the
+    /// file whole — so this runs under every debug build that compacts
+    /// anything.
     fn debug_assert_input_files_cover_inputs(&self) {
         if !cfg!(debug_assertions) {
             return;
         }
-        let mut expected: Vec<u64> = vec![];
+        let mut expected_ids: Vec<u64> = vec![];
         match &self.compaction_tp {
             CompactionType::L0(c) => {
-                expected.extend(&c.l0_tables);
-                expected.extend(c.multi_cf_l1_tables.iter().flatten());
+                expected_ids.extend(&c.l0_tables);
+                expected_ids.extend(c.multi_cf_l1_tables.iter().flatten());
             }
             CompactionType::L1Plus(c) => {
-                expected.extend(&c.upper_level);
-                expected.extend(&c.lower_level);
+                expected_ids.extend(&c.upper_level);
+                expected_ids.extend(&c.lower_level);
             }
             CompactionType::Major(c) => {
-                expected.extend(&c.l0_tables);
-                expected.extend(&c.blob_tables);
-                expected.extend(c.ln_tables.values().flatten().flat_map(|(_, ids)| ids));
+                expected_ids.extend(&c.l0_tables);
+                expected_ids.extend(&c.blob_tables);
+                expected_ids.extend(c.ln_tables.values().flatten().flat_map(|(_, ids)| ids));
             }
             _ => return,
         }
-        let missing: Vec<u64> = expected
+        let missing: Vec<u64> = expected_ids
             .into_iter()
             .filter(|id| !self.input_files.contains_key(id))
             .collect();
@@ -776,60 +776,63 @@ impl CompactionRequest {
     }
 
     /// Bytes to reserve from the worker-wide memory limiter: the inputs plus an
-    /// output share. `prefetch_depth == 0` keeps the whole-file reservation
+    /// output share. `prefetch_segments == 0` keeps the whole-file reservation
     /// `input_size * 2`; IA compaction replaces the input term with the
     /// prefetch windows and leaves the output term at `input_size`. The
     /// buffer count is per level, not per file, so this walks
     /// `compaction_tp`.
-    pub fn memory_size(&self, prefetch_depth: usize, segment_size: u64) -> u64 {
-        if prefetch_depth == 0 || self.input_files.is_empty() {
+    pub fn memory_size(&self, prefetch_segments: usize, segment_size: u64) -> u64 {
+        if prefetch_segments == 0 || self.input_files.is_empty() {
             return self.input_size * 2;
         }
         let mut non_ia_input_size = self.input_size;
-        let mut buffers = 0u64;
-        let subtract_level = |ids: &[u64], out: &mut u64, buffers: &mut u64| {
-            let mut any = false;
-            for id in ids {
-                let Some(fm) = self.input_files.get(id) else {
-                    continue;
-                };
-                if !fm.can_use_ia_for_compaction() {
-                    continue;
+        let mut buffer_count = 0u64;
+        let subtract_ia_level =
+            |level_ids: &[u64], non_ia_input_size: &mut u64, buffer_count: &mut u64| {
+                let mut level_uses_ia = false;
+                for file_meta in level_ids.iter().filter_map(|id| self.input_files.get(id)) {
+                    if !file_meta.can_use_ia_for_compaction() {
+                        continue;
+                    }
+                    level_uses_ia = true;
+                    *non_ia_input_size = non_ia_input_size
+                        .saturating_sub(file_meta.size_hint_for_download().unwrap_or(0));
                 }
-                any = true;
-                *out = out.saturating_sub(fm.size_hint_for_download().unwrap_or(0));
-            }
-            // Two, not one: the worker cannot see `old_entries` from `FileMeta`,
-            // so it must assume the old-region buffer exists.
-            if any {
-                *buffers += 2;
-            }
-        };
+                // Two, not one: the worker cannot see `old_entries` from `FileMeta`,
+                // so it must assume the old-region buffer exists.
+                if level_uses_ia {
+                    *buffer_count += 2;
+                }
+            };
 
         match &self.compaction_tp {
             CompactionType::L0(c) => {
                 for l1 in &c.multi_cf_l1_tables {
-                    subtract_level(l1, &mut non_ia_input_size, &mut buffers);
+                    subtract_ia_level(l1, &mut non_ia_input_size, &mut buffer_count);
                 }
             }
             CompactionType::L1Plus(c) => {
-                subtract_level(&c.upper_level, &mut non_ia_input_size, &mut buffers);
-                subtract_level(&c.lower_level, &mut non_ia_input_size, &mut buffers);
+                subtract_ia_level(&c.upper_level, &mut non_ia_input_size, &mut buffer_count);
+                subtract_ia_level(&c.lower_level, &mut non_ia_input_size, &mut buffer_count);
             }
             CompactionType::Major(c) => {
-                for levels in c.ln_tables.values() {
-                    for (_, ids) in levels {
-                        subtract_level(ids, &mut non_ia_input_size, &mut buffers);
+                for cf_levels in c.ln_tables.values() {
+                    for (_, level_ids) in cf_levels {
+                        subtract_ia_level(level_ids, &mut non_ia_input_size, &mut buffer_count);
                     }
                 }
-                for id in &c.blob_tables {
-                    if let Some(fm) = self.input_files.get(id) {
-                        if fm.can_use_ia_for_compaction() {
-                            non_ia_input_size = non_ia_input_size
-                                .saturating_sub(fm.size_hint_for_download().unwrap_or(0));
-                            buffers += 1;
-                        }
+                // One buffer per blob table, since each is read on its own.
+                for file_meta in c
+                    .blob_tables
+                    .iter()
+                    .filter_map(|id| self.input_files.get(id))
+                {
+                    if !file_meta.can_use_ia_for_compaction() {
+                        continue;
                     }
+                    non_ia_input_size = non_ia_input_size
+                        .saturating_sub(file_meta.size_hint_for_download().unwrap_or(0));
+                    buffer_count += 1;
                 }
             }
             _ => return self.input_size * 2,
@@ -840,20 +843,22 @@ impl CompactionRequest {
         // a bound. Once uploads are capped at k in flight, replace it with
         // `min(input_size, (k + 2) * max_table_size)`. Staging worker PUT p99 is
         // 1.024 s for blob and 0.256 s for sst, which gives k = 3.
-        non_ia_input_size + buffers * (prefetch_depth as u64 + 1) * segment_size + self.input_size
+        non_ia_input_size
+            + buffer_count * (prefetch_segments as u64 + 1) * segment_size
+            + self.input_size
     }
 }
 
-fn sst_input_file_meta(t: &SsTable, cf: usize, level: usize) -> FileMeta {
-    FileMeta::from_table(&t.to_table_create(cf, level))
+fn sst_input_file_meta(table: &SsTable, cf: usize, level: usize) -> FileMeta {
+    FileMeta::from_table(&table.to_table_create(cf, level))
 }
 
-fn l0_input_file_meta(t: &sstable::L0Table) -> FileMeta {
-    FileMeta::from_l0_table(&t.to_l0_create())
+fn l0_input_file_meta(table: &sstable::L0Table) -> FileMeta {
+    FileMeta::from_l0_table(&table.to_l0_create())
 }
 
-fn blob_input_file_meta(t: &BlobTable) -> FileMeta {
-    FileMeta::from_blob_table(&t.to_blob_create())
+fn blob_input_file_meta(table: &BlobTable) -> FileMeta {
+    FileMeta::from_blob_table(&table.to_blob_create())
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -4637,19 +4642,19 @@ impl BoundedDataSet for KeyRange {
     }
 }
 
-/// `sst_level` is `Some` when `tbl_ids` form ONE SST level in key order, whose
-/// IA-eligible members then share one pair of prefetch buffers. `None` reads
-/// every id whole into an `InMemFile`.
+/// `ia_prefetch` is `Some` only when `tbl_ids` form ONE SST level in key order,
+/// whose IA-eligible members then share one pair of prefetch buffers. `None`
+/// reads every id whole into an `InMemFile`.
 async fn load_table_files(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
     local_dirs: &[PathBuf],
     for_restore: bool,
-    sst_level: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
+    ia_prefetch: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
 ) -> Result<Vec<Arc<dyn File>>> {
     if local_dirs.is_empty() {
-        return load_table_files_from_dfs(tbl_ids, fs, opts, sst_level).await;
+        return load_table_files_from_dfs(tbl_ids, fs, opts, ia_prefetch).await;
     }
 
     let (mut files_loaded, files_failed) =
@@ -4708,43 +4713,36 @@ async fn load_table_files_from_dfs(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
-    sst_level: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
+    ia_prefetch: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
 ) -> Result<Vec<Arc<dyn File>>> {
     // Route per id. An id goes through IA only when the caller declared this a
     // level AND the request carries IA-eligible metadata for it. Opened once per
     // id, since a repeated id would put its segments on the ring twice.
     let mut seen_ids = HashSet::new();
-    let ia_inputs: Vec<(u64, FileMeta)> = match sst_level {
+    let ia_input_metas: Vec<(u64, FileMeta)> = match ia_prefetch {
         Some((_, input_files)) => tbl_ids
             .iter()
             .filter(|id| seen_ids.insert(**id))
-            .filter_map(|id| input_files.get(id).map(|fm| (*id, fm.clone())))
-            .filter(|(_, fm)| fm.can_use_ia_for_compaction())
+            .filter_map(|id| {
+                input_files
+                    .get(id)
+                    .map(|file_meta| (*id, file_meta.clone()))
+            })
+            .filter(|(_, file_meta)| file_meta.can_use_ia_for_compaction())
             .collect(),
         None => vec![],
     };
-    let non_ia_inputs: Vec<u64> = tbl_ids
+    let whole_file_ids: Vec<u64> = tbl_ids
         .iter()
         .copied()
-        .filter(|id| !ia_inputs.iter().any(|(sid, _)| sid == id))
+        .filter(|id| !ia_input_metas.iter().any(|(ia_id, _)| ia_id == id))
         .collect();
-    if let Some((_, input_files)) = sst_level {
-        // The only signal that separates a missed request-building site from a
-        // legacy `table_meta_off == 0`: both degrade to a whole-file download
-        // with no error anywhere.
-        let no_meta: Vec<u64> = non_ia_inputs
-            .iter()
-            .copied()
-            .filter(|id| !input_files.contains_key(id))
-            .collect();
-        if !no_meta.is_empty() {
-            warn!("compaction level ids have no input file meta, reading them whole";
-                "ids" => ?no_meta);
-        }
+    if let Some((_, input_files)) = ia_prefetch {
+        warn_ids_without_input_meta(&whole_file_ids, input_files);
     }
 
-    let mut tasks = Vec::with_capacity(non_ia_inputs.len());
-    for &id in &non_ia_inputs {
+    let mut tasks = Vec::with_capacity(whole_file_ids.len());
+    for &id in &whole_file_ids {
         let afs = fs.clone();
         let task = fs.get_runtime().spawn(async move {
             afs.read_file(id, opts)
@@ -4760,26 +4758,40 @@ async fn load_table_files_from_dfs(
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
 
-    let mut by_id: HashMap<u64, Arc<dyn File>> = results
+    let mut file_by_id: HashMap<u64, Arc<dyn File>> = results
         .into_iter()
         .map(|(id, data)| (id, Arc::new(InMemFile::new(id, data)) as Arc<dyn File>))
         .collect();
-    if !ia_inputs.is_empty() {
-        let (prefetcher, _) = sst_level.unwrap();
+    if let Some((prefetcher, _)) = ia_prefetch.filter(|_| !ia_input_metas.is_empty()) {
         for file in prefetcher
-            .open_sst_level(&ia_inputs, opts, fs.as_ref())
+            .open_sst_level(&ia_input_metas, opts, fs.as_ref())
             .await?
         {
-            by_id.insert(file.id(), file);
+            file_by_id.insert(file.id(), file);
         }
     }
 
     // Reassemble in `tbl_ids` order: `files_to_tables` is positional. A repeated
     // id gets the same file again, as whole-file loading always did.
-    // Safe: every id went into `non_ia_inputs` or `ia_inputs`, and both insert it.
-    let files: Vec<Arc<dyn File>> = tbl_ids.iter().map(|id| by_id[id].clone()).collect();
+    // Safe: every id is in `whole_file_ids` or `ia_input_metas`, and both insert
+    // it.
+    let files: Vec<Arc<dyn File>> = tbl_ids.iter().map(|id| file_by_id[id].clone()).collect();
     debug_assert_eq!(files.len(), tbl_ids.len());
     Ok(files)
+}
+
+/// The only signal that separates a missed request-building site from a legacy
+/// `table_meta_off == 0`: both degrade to a whole-file download with no error.
+fn warn_ids_without_input_meta(whole_file_ids: &[u64], input_files: &HashMap<u64, FileMeta>) {
+    let ids_without_meta: Vec<u64> = whole_file_ids
+        .iter()
+        .copied()
+        .filter(|id| !input_files.contains_key(id))
+        .collect();
+    if !ids_without_meta.is_empty() {
+        warn!("compaction level ids have no input file meta, reading them whole";
+            "ids" => ?ids_without_meta);
+    }
 }
 
 fn files_to_l0_tables(
@@ -4824,23 +4836,26 @@ async fn load_blob_tables(
     fs: Arc<dyn dfs::Dfs>,
     blob_table_ids: &[u64],
     mut opts: dfs::Options,
-    prefetcher: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
+    ia_prefetch: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
 ) -> Result<HashMap<u64, BlobTable>> {
     opts.file_type = FileType::Blob;
-    let ia_inputs: Vec<(u64, FileMeta)> = match prefetcher {
+    let ia_input_metas: Vec<(u64, FileMeta)> = match ia_prefetch {
         Some((_, input_files)) => blob_table_ids
             .iter()
-            .filter_map(|id| input_files.get(id).map(|fm| (*id, fm.clone())))
-            .filter(|(_, fm)| fm.can_use_ia_for_compaction())
+            .filter_map(|id| {
+                input_files
+                    .get(id)
+                    .map(|file_meta| (*id, file_meta.clone()))
+            })
+            .filter(|(_, file_meta)| file_meta.can_use_ia_for_compaction())
             .collect(),
         None => vec![],
     };
 
     let mut blob_tables = HashMap::new();
-    if !ia_inputs.is_empty() {
-        let (prefetcher, _) = prefetcher.unwrap();
+    if let Some((prefetcher, _)) = ia_prefetch.filter(|_| !ia_input_metas.is_empty()) {
         for file in prefetcher
-            .open_blob_tables(&ia_inputs, opts, fs.as_ref())
+            .open_blob_tables(&ia_input_metas, opts, fs.as_ref())
             .await?
         {
             blob_tables.insert(file.id(), BlobTable::new(file)?);
@@ -4886,11 +4901,21 @@ pub struct CompactionCtx {
 
     /// Where compaction fetches input segments. `None` turns IA compaction off
     /// and every input is read whole into an `InMemFile`, exactly as before.
-    /// The worker sets it to `None` for a small input or a zero depth, so
-    /// kvengine carries no threshold of its own.
+    /// The worker sets it to `None` for a small input or `prefetch-segments =
+    /// 0`, so kvengine carries no threshold of its own.
     pub segment_source: Option<IaManager>,
     /// Segments kept in flight per buffer beyond the one being read.
-    pub prefetch_depth: usize,
+    pub prefetch_segments: usize,
+}
+
+impl CompactionCtx {
+    /// One `Prefetcher` per compaction: it must outlive every `PrefetchedFile`
+    /// it hands out, and the `Arc` is what guarantees that.
+    fn new_prefetcher(&self) -> Option<Arc<Prefetcher>> {
+        self.segment_source
+            .clone()
+            .map(|source| Arc::new(Prefetcher::new(source, self.prefetch_segments)))
+    }
 }
 
 fn merge_table_change(
@@ -6829,12 +6854,7 @@ async fn l0_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    // One `Prefetcher` per compaction: it must outlive every `PrefetchedFile`
-    // it hands out, and the `Arc` is what guarantees that.
-    let prefetcher = ctx
-        .segment_source
-        .clone()
-        .map(|source| Arc::new(Prefetcher::new(source, ctx.prefetch_depth)));
+    let prefetcher = ctx.new_prefetcher();
     let l0_files = load_table_files(
         &l0_compaction.l0_tables,
         fs.clone(),
@@ -6938,12 +6958,7 @@ async fn l1_plus_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    // One `Prefetcher` per compaction: it must outlive every `PrefetchedFile`
-    // it hands out, and the `Arc` is what guarantees that.
-    let prefetcher = ctx
-        .segment_source
-        .clone()
-        .map(|source| Arc::new(Prefetcher::new(source, ctx.prefetch_depth)));
+    let prefetcher = ctx.new_prefetcher();
     let upper_files = load_table_files(
         &l1_plus_compaction.upper_level,
         fs.clone(),
@@ -7018,12 +7033,7 @@ async fn major_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    // One `Prefetcher` per compaction: it must outlive every `PrefetchedFile`
-    // it hands out, and the `Arc` is what guarantees that.
-    let prefetcher = ctx
-        .segment_source
-        .clone()
-        .map(|source| Arc::new(Prefetcher::new(source, ctx.prefetch_depth)));
+    let prefetcher = ctx.new_prefetcher();
     let mut ret = pb::MajorCompaction::new();
     // Always load existing blob tables so we can dereference blob refs during
     // compaction. When `bt_config` is None (blob disabled), `compact_for_cf`
@@ -9711,7 +9721,7 @@ mod tests {
         req: CompactionRequest,
         fs: Arc<dyn dfs::Dfs>,
         segment_source: Option<IaManager>,
-        prefetch_depth: usize,
+        prefetch_segments: usize,
     ) -> CompactionCtx {
         CompactionCtx {
             req: Arc::new(req),
@@ -9724,7 +9734,7 @@ mod tests {
             for_restore: false,
             columnar_meta_cache: ColumnarMetaCache::new(0),
             segment_source,
-            prefetch_depth,
+            prefetch_segments,
         }
     }
 
@@ -9776,7 +9786,8 @@ mod tests {
             "an old server sending no input_files must reserve the whole-file amount"
         );
         // IA compaction replaces the input's share with a bounded prefetch window:
-        // two buffers of `depth + 1` segments, plus the unchanged output share.
+        // two buffers of `prefetch_segments + 1` segments, plus the unchanged output
+        // share.
         assert_eq!(
             ia.memory_size(2, segment_size),
             2 * 3 * segment_size + input
@@ -9868,20 +9879,25 @@ mod tests {
             );
 
             let mut total_entries = 0;
-            for (a, b) in non_ia_creates.iter().zip(ia_creates) {
-                assert_eq!(a.get_id(), b.get_id());
-                assert_eq!(a.get_level(), b.get_level());
-                assert_eq!(a.get_smallest(), b.get_smallest());
-                assert_eq!(a.get_biggest(), b.get_biggest());
-                let non_ia_entries = dump_sst(&non_ia_fs, a.get_id()).await;
-                let ia_entries = dump_sst(&ia_fs, b.get_id()).await;
+            for (non_ia_create, ia_create) in non_ia_creates.iter().zip(ia_creates) {
+                assert_eq!(non_ia_create.get_id(), ia_create.get_id());
+                assert_eq!(non_ia_create.get_level(), ia_create.get_level());
+                assert_eq!(non_ia_create.get_smallest(), ia_create.get_smallest());
+                assert_eq!(non_ia_create.get_biggest(), ia_create.get_biggest());
+                let non_ia_entries = dump_sst(&non_ia_fs, non_ia_create.get_id()).await;
+                let ia_entries = dump_sst(&ia_fs, ia_create.get_id()).await;
                 assert_eq!(
                     non_ia_entries.len(),
                     ia_entries.len(),
                     "sst {} entry count differs",
-                    a.get_id()
+                    non_ia_create.get_id()
                 );
-                assert_eq!(non_ia_entries, ia_entries, "sst {} differs", a.get_id());
+                assert_eq!(
+                    non_ia_entries,
+                    ia_entries,
+                    "sst {} differs",
+                    non_ia_create.get_id()
+                );
                 total_entries += non_ia_entries.len();
             }
             // Guard against the comparison passing because both sides read
@@ -9930,13 +9946,13 @@ mod tests {
             let ia_creates = ia_cs.get_compaction().get_table_creates();
             assert!(!non_ia_creates.is_empty(), "compaction produced no output");
             assert_eq!(non_ia_creates.len(), ia_creates.len());
-            for (a, b) in non_ia_creates.iter().zip(ia_creates) {
-                assert_eq!(a.get_id(), b.get_id());
+            for (non_ia_create, ia_create) in non_ia_creates.iter().zip(ia_creates) {
+                assert_eq!(non_ia_create.get_id(), ia_create.get_id());
                 assert_eq!(
-                    dump_sst(&non_ia_fs, a.get_id()).await,
-                    dump_sst(&ia_fs, b.get_id()).await,
+                    dump_sst(&non_ia_fs, non_ia_create.get_id()).await,
+                    dump_sst(&ia_fs, ia_create.get_id()).await,
                     "sst {} differs",
-                    a.get_id()
+                    non_ia_create.get_id()
                 );
             }
         });
@@ -9986,14 +10002,14 @@ mod tests {
             assert!(!non_ia_creates.is_empty(), "compaction produced no output");
             assert_eq!(non_ia_creates.len(), ia_creates.len());
             let mut total_entries = 0;
-            for (a, b) in non_ia_creates.iter().zip(ia_creates) {
-                assert_eq!(a.get_id(), b.get_id());
-                let non_ia_entries = dump_sst(&non_ia_fs, a.get_id()).await;
+            for (non_ia_create, ia_create) in non_ia_creates.iter().zip(ia_creates) {
+                assert_eq!(non_ia_create.get_id(), ia_create.get_id());
+                let non_ia_entries = dump_sst(&non_ia_fs, non_ia_create.get_id()).await;
                 assert_eq!(
                     non_ia_entries,
-                    dump_sst(&ia_fs, b.get_id()).await,
+                    dump_sst(&ia_fs, ia_create.get_id()).await,
                     "sst {} differs",
-                    a.get_id()
+                    non_ia_create.get_id()
                 );
                 total_entries += non_ia_entries.len();
             }
