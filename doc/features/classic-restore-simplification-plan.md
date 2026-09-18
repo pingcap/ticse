@@ -22,7 +22,7 @@
 
 ### A. 移除未使用的 SST verifier
 
-位置：[verifier.rs](../../components/kvengine/src/table/sstable/verifier.rs)、[专属测试](../../components/kvengine/src/table/sstable/verifier/tests.rs)、[模块声明](../../components/kvengine/src/table/sstable/mod.rs)。
+删除前位置（基线 `f6d96a1c7b`）：`components/kvengine/src/table/sstable/verifier.rs`、`components/kvengine/src/table/sstable/verifier/tests.rs`；[模块声明](../../components/kvengine/src/table/sstable/mod.rs)。
 
 当前 verifier 没有生产调用，引用限于自己的测试，模块显式允许 dead code。删除实现、专属测试及模块声明；若以后确有接入需求，另行提出独立改动。
 

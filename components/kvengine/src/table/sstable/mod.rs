@@ -5,10 +5,6 @@ pub mod builder;
 pub mod iterator;
 pub mod l0table;
 pub mod sstable;
-// The verifier is intentionally introduced before the restore-domain adapter
-// wires it into production in a later gate.
-#[allow(dead_code)]
-pub(crate) mod verifier;
 
 pub use builder::*;
 pub use iterator::*;
