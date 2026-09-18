@@ -126,11 +126,13 @@ fn new_resource_tag(
 
 #[test]
 fn test_kv_engine_block_cache_miss_is_reported_by_resource_tag() {
-    // Start the recorder and reporter with the default I/O collection settings.
+    // Start the recorder and reporter with detailed I/O attribution enabled.
     let config = Config {
         report_receiver_interval: ReadableDuration::millis(REPORT_INTERVAL_MS),
         max_resource_groups: 10,
         precision: ReadableDuration::millis(PRECISION_MS),
+        enable_network_io_collection: true,
+        enable_detailed_io_collection: true,
         ..Default::default()
     };
     let (_, collector_reg_handle, resource_tag_factory, mut recorder_worker) = init_recorder(
