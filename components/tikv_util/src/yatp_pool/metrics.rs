@@ -6,7 +6,7 @@ use std::sync::Arc;
 use lazy_static::lazy_static;
 use prometheus::*;
 
-use super::{KeyspaceInnerMetrics, KeyspaceMetrics, KeyspacePollMetrics};
+use super::{KeyspaceInnerMetrics, KeyspaceMetrics};
 
 lazy_static! {
     pub static ref FUTUREPOOL_RUNNING_TASK_VEC: IntGaugeVec = register_int_gauge_vec!(
@@ -54,14 +54,6 @@ lazy_static! {
             exponential_buckets(1.0, 2.0, 12).unwrap()
         )
         .unwrap();
-    pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC: HistogramVec =
-        register_histogram_vec!(
-            "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
-            "Histogram of per-keyspace task-slice wait duration from push to pop in the YATP keyspace fair pool.",
-            &["name", "keyspace_id"],
-            YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
-        )
-        .unwrap();
     pub static ref YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_yatp_pool_keyspace_fair_queue_task_slice_schedule_interval_seconds",
@@ -92,16 +84,16 @@ lazy_static! {
             &["name", "keyspace_id"]
         )
         .unwrap();
-    pub static ref YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds",
-        "Wall time spent inside one task poll, excluding suspended time.",
+    pub static ref YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_yatp_pool_keyspace_task_active_wall_duration_seconds",
+        "Total wall time inside all polls of a completed task, excluding queued and suspended time.",
         &["name", "keyspace_id"],
         YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
     ).unwrap();
-    pub static ref YATP_POOL_KEYSPACE_TASK_SCHEDULE_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
-        "tikv_yatp_pool_keyspace_task_schedule_wait_duration_seconds",
-        "Task submission to first poll, or subsequent enqueue to dispatch, observed once per dispatch.",
-        &["name", "keyspace_id", "phase"],
+    pub static ref YATP_POOL_KEYSPACE_TASK_DISPATCH_WAIT_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds",
+        "Queue enqueue to worker dispatch, including the first dispatch and excluding suspended time.",
+        &["name", "keyspace_id"],
         YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()
     ).unwrap();
 }
@@ -117,44 +109,29 @@ pub fn create_keyspace_metrics(pool_name: &str) -> Arc<KeyspaceMetrics> {
         move |keyspace_id| {
             let keyspace_id = keyspace_id.to_string();
             let labels = [create_pool_name.as_str(), keyspace_id.as_str()];
-            let mut metrics = KeyspaceInnerMetrics::new(
+            KeyspaceInnerMetrics::new(
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAITS_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC
-                    .with_label_values(&labels),
+                YATP_POOL_KEYSPACE_TASK_DISPATCH_WAIT_HISTOGRAM_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
                     .with_label_values(&labels),
                 YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC.with_label_values(&labels),
                 YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&labels),
-            );
-            metrics.poll_metrics = Some(KeyspacePollMetrics {
-                wall_duration: YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+                YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
                     .with_label_values(&labels),
-                first_poll_wait: YATP_POOL_KEYSPACE_TASK_SCHEDULE_WAIT_HISTOGRAM_VEC
-                    .with_label_values(&[&create_pool_name, &keyspace_id, "first_poll"]),
-                resume_wait: YATP_POOL_KEYSPACE_TASK_SCHEDULE_WAIT_HISTOGRAM_VEC
-                    .with_label_values(&[&create_pool_name, &keyspace_id, "resume"]),
-            });
-            metrics
+            )
         },
         move |keyspace_id| {
             let keyspace_id = keyspace_id.to_string();
-            let _ = YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
-                .remove_label_values(&[&remove_pool_name, &keyspace_id]);
-            for phase in ["first_poll", "resume"] {
-                let _ = YATP_POOL_KEYSPACE_TASK_SCHEDULE_WAIT_HISTOGRAM_VEC.remove_label_values(&[
-                    &remove_pool_name,
-                    &keyspace_id,
-                    phase,
-                ]);
-            }
             let labels = [remove_pool_name.as_str(), keyspace_id.as_str()];
+            let _ = YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
+                .remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_FAIR_QUEUE_LENGTH_HISTOGRAM_VEC.remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAITS_HISTOGRAM_VEC
                 .remove_label_values(&labels);
-            let _ = YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_WAIT_DURATION_HISTOGRAM_VEC
-                .remove_label_values(&labels);
+            let _ =
+                YATP_POOL_KEYSPACE_TASK_DISPATCH_WAIT_HISTOGRAM_VEC.remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_FAIR_QUEUE_TASK_SLICE_SCHEDULE_INTERVAL_HISTOGRAM_VEC
                 .remove_label_values(&labels);
             let _ = YATP_POOL_KEYSPACE_TASK_SLICE_CPU_DURATION_HISTOGRAM_VEC

@@ -3122,13 +3122,14 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
     labels = ["instance", "keyspace_id"]
     prefix = "tikv_yatp_pool_keyspace_"
 
-    def histogram(title, metric, description, extra_selectors=(), unit=UNITS.SECONDS):
+    def histogram(title, metric, description, unit=UNITS.SECONDS, fallback_metric=None):
         return graph_panel_histogram_quantiles(
             title=title,
             description=description,
             yaxes=yaxes(left_format=unit),
             metric=prefix + metric,
-            label_selectors=selectors + list(extra_selectors),
+            label_selectors=selectors,
+            fallback_metric=prefix + fallback_metric if fallback_metric else None,
             by_labels=labels,
             hide_p9999=True,
             hide_count=True,
@@ -3138,30 +3139,14 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
     layout.row(
         [
             histogram(
-                "Scheduler First Poll Wait",
-                "task_schedule_wait_duration_seconds",
-                "Submission to first poll, per task. Available with or without fairness.",
-                ['phase="first_poll"'],
-            ),
-            histogram(
-                "Scheduler Resume Queue Wait",
-                "task_schedule_wait_duration_seconds",
-                "Subsequent enqueue to dispatch, once per dispatch; excludes suspended I/O time and immediate repolls. Includes wakeups and cooperative rescheduling.",
-                ['phase="resume"'],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            histogram(
                 "Scheduler Poll CPU Duration",
                 "task_slice_cpu_duration_seconds",
                 "Thread CPU time inside each poll; includes work after an early RPC response.",
             ),
             histogram(
-                "Scheduler Poll Wall Duration",
-                "task_slice_wall_duration_seconds",
-                "Wall time inside each poll, excluding time suspended between polls. The cooperative time slice is a soft budget.",
+                "Scheduler Task Active Wall Duration",
+                "task_active_wall_duration_seconds",
+                "Total wall time inside all polls of a completed task, including work after an early RPC response. Excludes queued and suspended time. Cancelled tasks have no completion sample; older TiKV versions do not provide this distribution.",
             ),
         ]
     )
@@ -3185,9 +3170,10 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
                 ],
             ),
             histogram(
-                "Scheduler Fair Queue Wait",
-                "fair_queue_task_slice_wait_duration_seconds",
-                "Fairness only: enqueue to pop for each task slice. First enqueue and resumed slices are combined; slice counts are not RPC counts.",
+                "Scheduler Dispatch Queue Wait",
+                "task_dispatch_wait_duration_seconds",
+                "Enqueue to worker dispatch, including the first dispatch, wakeups and cooperative requeues. Excludes suspended time and immediate repolls; available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
+                fallback_metric="fair_queue_task_slice_wait_duration_seconds",
             ),
         ]
     )
@@ -3242,7 +3228,7 @@ def UnifiedReadPool() -> RowPanel:
     ]
     yatp_keyspace_by_labels = ["keyspace_id"]
 
-    def keyspace_task_time_per_slice_expr(metric: str):
+    def keyspace_task_time_per_dispatch_expr(metric: str):
         return expr_operator(
             expr_operator(
                 expr_sum_rate(
@@ -3252,7 +3238,8 @@ def UnifiedReadPool() -> RowPanel:
                 ),
                 "/",
                 expr_sum_rate(
-                    "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
+                    "tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count",
+                    fallback_metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count",
                     label_selectors=yatp_keyspace_label_selectors,
                     by_labels=yatp_keyspace_by_labels,
                 ),
@@ -3404,10 +3391,11 @@ def UnifiedReadPool() -> RowPanel:
                 ],
             ),
             graph_panel_histogram_quantiles(
-                title="Keyspace Fair Queue Slice Wait Duration",
-                description="Duration from pushing a task slice into the YATP keyspace fair queue to popping it for each keyspace.",
+                title="Keyspace Dispatch Queue Wait Duration",
+                description="Enqueue to worker dispatch, including the first dispatch; excludes suspended time and immediate repolls. Available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
+                metric="tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds",
+                fallback_metric="tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds",
                 label_selectors=yatp_keyspace_label_selectors,
                 by_labels=yatp_keyspace_by_labels,
                 hide_p9999=True,
@@ -3443,18 +3431,18 @@ def UnifiedReadPool() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Keyspace Avg Task CPU / Wall Time Per Slice",
-                description="Average CPU and wall time consumed by each popped YATP read-pool task slice for each keyspace.",
+                title="Keyspace Avg Task CPU / Wall Time Per Dispatch",
+                description="Average CPU and wall time per YATP read-pool dispatch for each keyspace. Older TiKV versions use fair-queue pops as the denominator.",
                 yaxes=yaxes(left_format=UNITS.MILLI_SECONDS),
                 targets=[
                     target(
-                        expr=keyspace_task_time_per_slice_expr(
+                        expr=keyspace_task_time_per_dispatch_expr(
                             "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum"
                         ),
                         legend_format="cpu-KSID-{{keyspace_id}}",
                     ),
                     target(
-                        expr=keyspace_task_time_per_slice_expr(
+                        expr=keyspace_task_time_per_dispatch_expr(
                             "tikv_yatp_pool_keyspace_task_wall_seconds_total"
                         ),
                         legend_format="wall-KSID-{{keyspace_id}}",

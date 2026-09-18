@@ -11,53 +11,57 @@ use std::{
 
 use super::{KeyspaceInnerMetricsHandle, YatpDispatchContext};
 
-/// Caches a task's metric handles and distinguishes submission from later
-/// dispatches. Immediate repolls within one dispatch do not add queue samples.
+/// Caches a task's metric handles and accumulates active wall time until it
+/// finishes. Immediate repolls within one dispatch do not add queue samples.
 pub struct KeyspaceTaskObserver {
     metrics: Arc<KeyspaceInnerMetricsHandle>,
-    submitted_at: Option<Instant>,
     last_dispatch: Option<Instant>,
+    active_wall_time: Duration,
 }
 
 impl KeyspaceTaskObserver {
-    /// Starts observation before submitting a task to the pool.
+    /// Starts observation for one task. Dropping an unfinished observer does
+    /// not add a completed-task sample; its poll usage remains in the counter.
     pub fn new(metrics: Arc<KeyspaceInnerMetricsHandle>) -> Self {
         Self {
             metrics,
-            submitted_at: Some(Instant::now()),
             last_dispatch: None,
+            active_wall_time: Duration::ZERO,
         }
     }
 
-    /// Records first-poll or enqueue-to-dispatch delay. Suspended time before
-    /// enqueue is excluded from resume samples, including I/O and latch waits.
+    /// Records enqueue-to-dispatch delay once for each dispatch, including the
+    /// first. Suspended time before enqueue is excluded, including I/O waits.
     pub fn on_poll_start(&mut self) {
         YatpDispatchContext::with_tls(|ctx| {
             self.record_dispatch(
-                Instant::now(),
                 ctx.map(YatpDispatchContext::dispatch_id),
                 ctx.and_then(YatpDispatchContext::ready_to_dispatch_duration),
             );
         });
     }
 
-    fn record_dispatch(&mut self, now: Instant, dispatch: Option<Instant>, wait: Option<Duration>) {
-        if let Some(submitted_at) = self.submitted_at.take() {
-            self.metrics
-                .observe_schedule_wait(true, now.saturating_duration_since(submitted_at));
-        } else if dispatch.is_some() && dispatch != self.last_dispatch {
+    fn record_dispatch(&mut self, dispatch: Option<Instant>, wait: Option<Duration>) {
+        if dispatch.is_some() && dispatch != self.last_dispatch {
             if let Some(wait) = wait {
-                self.metrics.observe_schedule_wait(false, wait);
+                self.metrics.observe_dispatch_wait(wait);
             }
         }
         self.last_dispatch = dispatch;
     }
 
-    /// Records the actual synchronous poll interval, including polls after an
-    /// early RPC response. Call exactly once for each completed poll.
-    pub fn observe_poll(&self, cpu_time: Duration, wall_time: Duration) {
+    /// Records one completed poll, including polls after an early RPC response.
+    /// Set `finished` only for `Poll::Ready`; queued and suspended intervals
+    /// must not be included in `wall_time`. Do not call after the task
+    /// finishes.
+    pub fn on_poll_end(&mut self, cpu_time: Duration, wall_time: Duration, finished: bool) {
         self.metrics.observe_task_slice_cpu_duration(cpu_time);
         self.metrics.observe_task_wall_time(wall_time);
+        self.active_wall_time += wall_time;
+        if finished {
+            self.metrics
+                .observe_task_active_wall_duration(self.active_wall_time);
+        }
     }
 }
 
@@ -87,29 +91,30 @@ mod tests {
     fn test_task_metrics_cleanup_preserves_pending_tasks_and_unregisters_all_series() {
         const NAME: &str = "task-metrics-cleanup";
         let registry = create_keyspace_metrics(NAME);
-        let pending = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(1));
-        pending.observe_poll(Duration::from_micros(1), Duration::from_micros(2));
+        let mut pending = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(1));
+        pending.on_poll_end(Duration::from_micros(1), Duration::from_micros(2), false);
         drop(KeyspaceTaskObserver::new(registry.get_keyspace_metrics(2)));
-        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
-        assert_eq!(exported_keyspace_series(NAME, "2"), 9);
+        assert_eq!(exported_keyspace_series(NAME, "1"), 7);
+        assert_eq!(exported_keyspace_series(NAME, "2"), 7);
         let now = crate::yatp_pool::now_coarse_secs() + 700;
         assert_eq!(registry.clear_inactive_keyspace_metrics(now, 600), 1);
-        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
+        assert_eq!(exported_keyspace_series(NAME, "1"), 7);
         assert_eq!(exported_keyspace_series(NAME, "2"), 0);
         drop(pending);
         assert_eq!(registry.clear_inactive_keyspace_metrics(now, 600), 1);
         assert_eq!(exported_keyspace_series(NAME, "1"), 0);
         let recreated = registry.get_keyspace_metrics(1);
-        assert_eq!(exported_keyspace_series(NAME, "1"), 9);
+        assert_eq!(exported_keyspace_series(NAME, "1"), 7);
         assert_eq!(
             YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC
                 .with_label_values(&[NAME, "1"])
                 .get(),
             0.0
         );
-        recreated.observe_task_wall_time(Duration::from_micros(1));
+        let mut completed = KeyspaceTaskObserver::new(recreated);
+        completed.on_poll_end(Duration::ZERO, Duration::from_micros(1), true);
         assert_eq!(
-            YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+            YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
                 .with_label_values(&[NAME, "1"])
                 .get_sample_count(),
             1
@@ -117,45 +122,64 @@ mod tests {
     }
 
     #[test]
-    fn test_task_metrics_distinguish_dispatch_from_poll_and_exclude_suspension() {
+    fn test_dispatch_wait_includes_first_dispatch_but_excludes_suspension_and_repolls() {
         const NAME: &str = "task-metrics-dispatch";
         let registry = create_keyspace_metrics(NAME);
         let mut observer = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(17));
-        let start = observer.submitted_at.unwrap();
-        let first = start + Duration::from_millis(2);
-        observer.record_dispatch(first, Some(first), Some(Duration::from_millis(1)));
-        observer.observe_poll(Duration::from_micros(30), Duration::from_micros(50));
+        let first = Instant::now();
+        observer.record_dispatch(Some(first), Some(Duration::from_millis(1)));
         // Several immediate repolls are still one dispatch.
-        observer.record_dispatch(
-            first + Duration::from_millis(1),
-            Some(first),
-            Some(Duration::from_millis(1)),
-        );
-        observer.observe_poll(Duration::from_micros(20), Duration::from_micros(40));
-        // A long I/O suspension must not appear in resume queue wait.
+        observer.record_dispatch(Some(first), Some(Duration::from_millis(1)));
+        // A long I/O suspension must not appear in queue wait after wakeup.
         let resumed = first + Duration::from_secs(10);
-        observer.record_dispatch(resumed, Some(resumed), Some(Duration::from_millis(3)));
-        observer.observe_poll(Duration::from_micros(10), Duration::from_micros(30));
-        let first_wait = YATP_POOL_KEYSPACE_TASK_SCHEDULE_WAIT_HISTOGRAM_VEC.with_label_values(&[
-            NAME,
-            "17",
-            "first_poll",
-        ]);
-        let resume_wait = YATP_POOL_KEYSPACE_TASK_SCHEDULE_WAIT_HISTOGRAM_VEC
-            .with_label_values(&[NAME, "17", "resume"]);
-        assert_eq!(first_wait.get_sample_count(), 1);
-        assert_eq!(first_wait.get_sample_sum(), 0.002);
-        assert_eq!(resume_wait.get_sample_count(), 1);
-        assert_eq!(resume_wait.get_sample_sum(), 0.003);
-        let wall = YATP_POOL_KEYSPACE_TASK_SLICE_WALL_DURATION_HISTOGRAM_VEC
+        observer.record_dispatch(Some(resumed), Some(Duration::from_millis(3)));
+        let wait =
+            YATP_POOL_KEYSPACE_TASK_DISPATCH_WAIT_HISTOGRAM_VEC.with_label_values(&[NAME, "17"]);
+        assert_eq!(wait.get_sample_count(), 2);
+        assert_eq!(wait.get_sample_sum(), 0.004);
+    }
+
+    #[test]
+    fn test_completed_task_wall_time_sums_polls_and_excludes_suspension() {
+        const NAME: &str = "task-metrics-active-wall";
+        let registry = create_keyspace_metrics(NAME);
+        let mut observer = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(17));
+        let wall = YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
             .with_label_values(&[NAME, "17"]);
-        assert_eq!(wall.get_sample_count(), 3);
+        let counter =
+            YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC.with_label_values(&[NAME, "17"]);
+        let first = Instant::now();
+        observer.record_dispatch(Some(first), Some(Duration::from_millis(1)));
+        observer.on_poll_end(Duration::from_micros(30), Duration::from_micros(50), false);
+        observer.on_poll_end(Duration::from_micros(20), Duration::from_micros(40), false);
+        assert_eq!(wall.get_sample_count(), 0);
+        assert!((counter.get() - 0.00009).abs() < 1e-12);
+        observer.record_dispatch(Some(first + Duration::from_secs(10)), Some(Duration::ZERO));
+        observer.on_poll_end(Duration::from_micros(10), Duration::from_micros(30), true);
+        drop(observer);
+        assert_eq!(wall.get_sample_count(), 1);
         assert!((wall.get_sample_sum() - 0.00012).abs() < 1e-12);
+        assert!((wall.get_sample_sum() - counter.get()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_cancelled_task_keeps_poll_usage_without_completed_task_sample() {
+        const NAME: &str = "task-metrics-cancelled";
+        let registry = create_keyspace_metrics(NAME);
+        let mut observer = KeyspaceTaskObserver::new(registry.get_keyspace_metrics(17));
+        observer.on_poll_end(Duration::from_micros(10), Duration::from_micros(30), false);
+        drop(observer);
         assert_eq!(
-            wall.get_sample_sum(),
+            YATP_POOL_KEYSPACE_TASK_ACTIVE_WALL_DURATION_HISTOGRAM_VEC
+                .with_label_values(&[NAME, "17"])
+                .get_sample_count(),
+            0
+        );
+        assert_eq!(
             YATP_POOL_KEYSPACE_TASK_WALL_TIME_COUNTER_VEC
                 .with_label_values(&[NAME, "17"])
-                .get()
+                .get(),
+            0.00003
         );
     }
 }

@@ -113,8 +113,8 @@ impl<F: Future> Future for ObserveSchedFuture<F> {
         if let Some(recorder) = this.recorder.as_ref() {
             recorder.observe_poll(cpu_time, wall_time);
         }
-        if let Some(metrics) = this.metrics.as_ref() {
-            metrics.observe_poll(cpu_time, wall_time);
+        if let Some(metrics) = this.metrics.as_mut() {
+            metrics.on_poll_end(cpu_time, wall_time, result.is_ready());
         }
         result
     }
@@ -707,7 +707,6 @@ mod tests {
         name: &str,
         pool: &str,
         keyspace: &str,
-        phase: Option<&str>,
     ) -> Option<prometheus::proto::Histogram> {
         prometheus::gather()
             .iter()
@@ -721,9 +720,7 @@ mod tests {
                         .iter()
                         .any(|label| label.get_name() == name && label.get_value() == value)
                 };
-                has("name", pool)
-                    && has("keyspace_id", keyspace)
-                    && phase.is_none_or(|phase| has("phase", phase))
+                has("name", pool) && has("keyspace_id", keyspace)
             })
             .map(|metric| metric.get_histogram().clone())
     }
@@ -731,9 +728,8 @@ mod tests {
     #[test]
     fn test_scheduler_keyspace_metrics_cover_polls_after_response_with_and_without_fairness() {
         const CPU: &str = "tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds";
-        const WALL: &str = "tikv_yatp_pool_keyspace_task_slice_wall_duration_seconds";
-        const WAIT: &str = "tikv_yatp_pool_keyspace_task_schedule_wait_duration_seconds";
-        const QUEUE: &str = "tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds";
+        const WALL: &str = "tikv_yatp_pool_keyspace_task_active_wall_duration_seconds";
+        const WAIT: &str = "tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds";
         for fairness in [false, true] {
             for enabled in [false, true] {
                 let name = format!("sched-metrics-{fairness}-{enabled}");
@@ -786,7 +782,7 @@ mod tests {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
                     let first_polls_recorded = !enabled
-                        || keyspace_histogram(CPU, &name, "2", None)
+                        || keyspace_histogram(CPU, &name, "2")
                             .is_some_and(|histogram| histogram.get_sample_count() == 1);
                     if inner.get_running_task_count() == 1 && first_polls_recorded {
                         break;
@@ -794,32 +790,25 @@ mod tests {
                     assert!(Instant::now() < deadline);
                     thread::sleep(Duration::from_millis(1));
                 }
+                assert_eq!(
+                    keyspace_histogram(WALL, &name, "2").map(|h| h.get_sample_count()),
+                    enabled.then_some(0),
+                );
                 waker.wake();
                 while inner.get_running_task_count() != 0 {
                     assert!(Instant::now() < deadline);
                     thread::sleep(Duration::from_millis(1));
                 }
                 inner.shutdown();
-                for (keyspace, polls, resumes) in [("1", 1, 0), ("2", 2, 1)] {
-                    for metric in [CPU, WALL] {
-                        let histogram = keyspace_histogram(metric, &name, keyspace, None);
+                for (keyspace, polls) in [("1", 1), ("2", 2)] {
+                    for (metric, samples) in [(CPU, polls), (WAIT, polls), (WALL, 1)] {
+                        let histogram = keyspace_histogram(metric, &name, keyspace);
                         assert_eq!(
                             histogram.as_ref().map(|h| h.get_sample_count()),
-                            enabled.then_some(polls)
+                            enabled.then_some(samples),
+                            "{name} {keyspace} {metric}",
                         );
                     }
-                    for (phase, count) in [("first_poll", 1), ("resume", resumes)] {
-                        let histogram = keyspace_histogram(WAIT, &name, keyspace, Some(phase));
-                        assert_eq!(
-                            histogram.as_ref().map(|h| h.get_sample_count()),
-                            enabled.then_some(count)
-                        );
-                    }
-                    let histogram = keyspace_histogram(QUEUE, &name, keyspace, None);
-                    assert_eq!(
-                        histogram.as_ref().map(|h| h.get_sample_count()),
-                        enabled.then_some(if fairness { polls } else { 0 })
-                    );
                 }
             }
         }
