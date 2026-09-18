@@ -528,6 +528,13 @@
 ## Store heartbeat tick interval for reporting to PD.
 # pd-store-heartbeat-tick-interval = "10s"
 
+## Enable background CMEK data-key auto rotation on this store. Requires restart.
+## Keep disabled for Starter; enable on all stores of Premium clusters that need it.
+## Keyspaces must also enable encryption and set a nonzero PD keyspace config
+## `encryption_meta_data_rotation_period`. When disabled, no auto-rotation tasks
+## or PD polling are started; manual encryption and rotation APIs remain available.
+# enable-cmek-auto-rotation = false
+
 ## The threshold of triggering Region split check.
 ## When Region size change exceeds this config, TiKV will check whether the Region should be split
 ## or not. To reduce the cost of scanning data in the checking process, you can set the value to

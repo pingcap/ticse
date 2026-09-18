@@ -13,7 +13,7 @@ use std::{
 
 use api_version::{
     ApiV2, KeyMode, KvFormat,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use collections::HashSet;
@@ -147,11 +147,11 @@ impl Engine {
             .map(|l0| l0.id())
             .collect();
         for new_shard in &new_shards {
-            if is_whole_keyspace_range(
+            if is_one_or_multi_whole_keyspace_range(
                 new_shard.range.outer_start.chunk(),
                 new_shard.range.outer_end.chunk(),
             ) {
-                // The newly split keyspace should be empty.
+                // Children spanning one or more whole keyspaces must start empty.
                 continue;
             }
             let (min_table_id, max_table_id) = get_table_id_from_data_bound(new_shard.data_bound());

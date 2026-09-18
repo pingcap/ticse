@@ -858,4 +858,14 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref HALF_SPLIT_INDEX_ERROR: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_error",
+        "Half-split checks that failed to load at least one WRITE SST current index. Replaces tikv_load_base_split_event{type=fallback_index_error} for this path. The check continues with other overlapping tables and may still return a key or Ok(None) for bucket fallback.",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_INDEX_BUDGET_EXHAUSTED: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_budget_exhausted",
+        "Half-split checks that hit the per-check file-load or byte budget. The file cap counts attempted index loads (cached and failed), not skipped oversized tables. Distinct from index-load errors. The check returns no in-span key so last-resort bucket fallback can still run.",
+    )
+    .unwrap();
 }

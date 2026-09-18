@@ -121,16 +121,16 @@ pub struct GenMetaArgs {
     /// Only valid for `rotate-data-key` mode.
     #[clap(long)]
     max_data_key_age: Option<u64>,
-    /// CMEK ID. Required for `enable-cmek` mode.
+    /// CMEK ID. Required for `enable-cmek` and `switch-cmek` modes.
     #[clap(long)]
     cmek_id: Option<String>,
-    /// KMS vendor. Required for `enable-cmek` mode.
+    /// KMS vendor. Required for `enable-cmek` and `switch-cmek` modes.
     #[clap(long)]
     vendor: Option<String>,
-    /// KMS region. Optional for `enable-cmek` mode.
+    /// KMS region. Optional for `enable-cmek` and `switch-cmek` modes.
     #[clap(long)]
     region: Option<String>,
-    /// KMS endpoint. Optional for `enable-cmek` mode.
+    /// KMS endpoint. Optional for `enable-cmek` and `switch-cmek` modes.
     #[clap(long)]
     endpoint: Option<String>,
     /// KMS encryption context as a JSON object of string->string, for example:
@@ -145,7 +145,7 @@ pub struct GenMetaArgs {
     /// If you are embedding the encryption config JSON inside another JSON
     /// payload (e.g. PD create-keyspace API where `config["encryption"]` is a
     /// JSON string), the inner quotes will be escaped by the outer JSON
-    /// encoder. Optional for `enable-cmek` mode.
+    /// encoder. Optional for `enable-cmek` and `switch-cmek` modes.
     #[clap(long)]
     encryption_context: Option<String>,
 }
@@ -188,6 +188,7 @@ enum SyncMetaMode {
 enum GenMetaMode {
     RotateDataKey,
     EnableCmek,
+    SwitchCmek,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -741,22 +742,40 @@ fn build_gen_meta_output(
         "owner_store_id": result.owner_store_id,
     });
 
-    if let EncryptionMetaGenMode::EnableCmek {
-        cmek_id,
-        vendor,
-        region,
-        endpoint,
-        encryption_context,
-    } = mode
-    {
-        output["encryption_config"] = serde_json::json!({
-            "enabled": true,
-            "cmek_id": cmek_id,
-            "vendor": vendor,
-            "region": region,
-            "endpoint": endpoint,
-            "encryption_context": (!encryption_context.is_empty()).then_some(encryption_context),
-        });
+    match mode {
+        EncryptionMetaGenMode::EnableCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => {
+            output["encryption_config"] = serde_json::json!({
+                "enabled": true,
+                "cmek_id": cmek_id,
+                "vendor": vendor,
+                "region": region,
+                "endpoint": endpoint,
+                "encryption_context": (!encryption_context.is_empty()).then_some(encryption_context),
+            });
+        }
+        EncryptionMetaGenMode::SwitchCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => {
+            output["encryption_config"] = serde_json::json!({
+                "enabled": true,
+                "cmek_id": cmek_id,
+                "vendor": vendor,
+                "region": region,
+                "endpoint": endpoint,
+                "encryption_context": (!encryption_context.is_empty()).then_some(encryption_context),
+            });
+        }
+        EncryptionMetaGenMode::RotateDataKey { .. } => {}
     }
 
     output
@@ -834,7 +853,7 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
             }
             if !invalid_flags.is_empty() {
                 return Err(format!(
-                    "{} can only be used with --mode enable-cmek",
+                    "{} can only be used with --mode enable-cmek or --mode switch-cmek",
                     invalid_flags.join(", ")
                 ));
             }
@@ -865,6 +884,28 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
                 encryption_context,
             })
         }
+        GenMetaMode::SwitchCmek => {
+            if args.max_data_key_age.is_some() {
+                return Err(
+                    "--max-data-key-age can only be used with --mode rotate-data-key".to_owned(),
+                );
+            }
+            let cmek_id = option_non_empty("cmek-id", &args.cmek_id)?
+                .ok_or_else(|| "--cmek-id is required when --mode switch-cmek".to_owned())?;
+            let vendor = option_non_empty("vendor", &args.vendor)?
+                .ok_or_else(|| "--vendor is required when --mode switch-cmek".to_owned())?;
+            let region = option_non_empty("region", &args.region)?;
+            let endpoint = option_non_empty("endpoint", &args.endpoint)?;
+            let encryption_context = parse_encryption_context_arg(&args.encryption_context)?;
+
+            Ok(EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            })
+        }
     }
 }
 
@@ -872,6 +913,7 @@ fn gen_meta_mode_name(mode: &EncryptionMetaGenMode) -> &'static str {
     match mode {
         EncryptionMetaGenMode::RotateDataKey { .. } => "rotate_data_key",
         EncryptionMetaGenMode::EnableCmek { .. } => "enable_cmek",
+        EncryptionMetaGenMode::SwitchCmek { .. } => "switch_cmek",
     }
 }
 
@@ -1080,7 +1122,9 @@ mod tests {
             EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
                 assert!(max_data_key_age.is_none());
             }
-            EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected enable-cmek mode"),
+            EncryptionMetaGenMode::EnableCmek { .. } | EncryptionMetaGenMode::SwitchCmek { .. } => {
+                panic!("unexpected CMEK mode")
+            }
         }
     }
 
@@ -1175,7 +1219,39 @@ mod tests {
                     ])
                 );
             }
-            EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected rotate mode"),
+            EncryptionMetaGenMode::RotateDataKey { .. }
+            | EncryptionMetaGenMode::SwitchCmek { .. } => panic!("unexpected mode"),
+        }
+    }
+
+    #[test]
+    fn test_build_gen_meta_mode_switch_success() {
+        let mut args = base_gen_meta_args();
+        args.mode = GenMetaMode::SwitchCmek;
+        args.cmek_id = Some("k2".to_owned());
+        args.vendor = Some("aws".to_owned());
+        args.region = Some("us-east-1".to_owned());
+        args.encryption_context = Some(r#"{"tenant":"acme"}"#.to_owned());
+
+        match build_gen_meta_mode(&args).unwrap() {
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                assert_eq!(cmek_id, "k2");
+                assert_eq!(vendor, "aws");
+                assert_eq!(region.as_deref(), Some("us-east-1"));
+                assert!(endpoint.is_none());
+                assert_eq!(
+                    encryption_context,
+                    BTreeMap::from([("tenant".to_owned(), "acme".to_owned())])
+                );
+            }
+            EncryptionMetaGenMode::RotateDataKey { .. }
+            | EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected mode"),
         }
     }
 

@@ -3259,6 +3259,26 @@ impl StatusServer {
                 )
                 .await
             }
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                encryption_meta::derive_switch_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_context,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
         };
 
         // Handle derive result
