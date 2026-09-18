@@ -23,8 +23,8 @@
 | --- | --- | --- |
 | 已有 E2E 与方案基线 | 已提交 | `f6d96a1c7b`；保存既有 8 个工作文件及本记录，排除 `Cargo.lock`；+1,528/-13 行 |
 | A：未使用 verifier | 已提交；代码审查及定向测试通过，整体门禁未完成 | `b0b8a29bd7`；删除 3 个文件中的 2,586 行；SST 120/120、legacy ingest 4/4 |
-| B/C：构建配置和目标存储 contract | 已实施，代码审查通过；编译测试待验收 | 4 个 Rust 文件 +193/-917，净减 724 行；保留实际启动配置及请求边界检查 |
-| D/E：旧入口与测试搭建 | 待实施 | 删除前记录独立断言迁移 |
+| B/C：构建配置和目标存储 contract | 已提交，代码审查通过；编译测试待验收 | `ea8e5add30`；4 个 Rust 文件 +193/-917，净减 724 行 |
+| D/E：旧入口与测试搭建 | 已实施，代码审查通过；编译测试待验收 | 5 个 Rust 文件 +178/-507，净减 329 行；独立断言迁移见下表 |
 | 第一批整体验收 | 未开始 | 需要定向回归、E2E、`make format` 和无 warning 的 `make clippy` |
 | B1/B2：上传确认流程 | 未实施 | 不计入第一批，B2 须另行评审 |
 
@@ -58,3 +58,25 @@
 | 构建尺寸 | 保留有效性检查，补充零 block size/target SST size 拒绝测试 |
 
 主代理已审查 B/C，确认 `publish_sst` 及其 helper 和 Prepare 主执行逻辑逐字节保持；未采用第二批上传语义改变。实现代理对上述 4 个文件运行 rustfmt，`git diff --check` 通过；提交前 SHA-256 与实现代理冻结版本逐项匹配。Cargo 编译、测试及仓库整体格式/Clippy 门禁尚待验收。
+
+## D/E：旧入口与断言迁移
+
+范围为 `components/cloud_worker/src/classic_restore/{cse_build,source_download,prepare_execution,fixture,mod}.rs`。删除两个旧回调式构建入口及导出、失去调用方的 `finish_with_cleanup`、唯一使用旧输出类型的 `read_cse_rows` helper；保留实际 pull stream、可取消下载及 Prepare 流程。两个存储 mock 对 write hint、allocator 和取消的观测边界不同，本批不强行合并。
+
+| 原断言 | 实际去向 |
+| --- | --- |
+| rewritten SST 的可读性、输出 ID、每文件 bounds/meta offset、完整物理行 | 原 `test_builds_readable_cse_ssts_from_rewritten_legacy_files` 直接调用 `table_stream` / `build_next`，复用 `read_regular_cse_rows` |
+| `table.id() == file.id` | 删除同值回读：`InMemFile::new` 保存调用方 ID，`SsTable::id` 直接读该值，不验证 SST 内嵌身份；独立的 expected output IDs 检查保留 |
+| 空 rewritten 输入 | `test_entry_owner_opens_pull_stream_once` 的 empty 分支 |
+| converter sticky error | `test_entry_owner_reports_sticky_error_after_pull_stream_eof` |
+| emit 错误优先于 converter sticky error | Prepare 新增 `test_upload_error_precedes_converter_sticky_error`，验证实际上传错误、分配/PUT 次数及清理 |
+| 本地 default-only 输入 | 直接调用 `RewrittenLegacyEntries::new`，保留具体错误断言 |
+| 外部正常/加密源的裁剪、转换、可读性、清理 | `test_prepare_task_returns_builder_metadata_and_max_ts_without_control_io` 对明文/密文双输入执行完整元信息、物理行、I/O 顺序及清理断言 |
+| 外部输入裁剪后为空 | 原 `test_zero_crop_returns_empty_result_without_allocating` |
+| 外部 converter 失败及部分完成输出 | 原 `test_conversion_error_cleans_source_after_publishing_completed_sst`，补充恰好一次 Allocate 和 PUT |
+| 外部 default-only 输入 | Prepare 新增 `test_default_only_source_is_rejected_and_cleaned_before_target_io`，验证错误分类/操作、零目标 I/O 及清理 |
+| wrong IV、checksum、rewrite、invalid CF/duplicate importer path、existing importer file | 保留原测试名称与具体错误/清理/不误删断言，直接验证下载边界 |
+
+三个测试模块的函数数量为 cse_build 7→4、source_download 18→13、prepare_execution 11→13，合计 36→30；正常 Prepare 测试额外执行加密输入，不能只按函数数衡量场景覆盖。
+
+主代理审查确认生产 Prepare、可取消下载、cleanup guard 和 publication 逻辑逐字节保持。实现代理的 5 个文件 rustfmt 与 `git diff --check` 通过，提交前逐文件 SHA-256 与冻结值匹配。编译、迁移后测试及 E2E 待验收；本批未修改原始 E2E 证据或引入上传流程第二批改动。

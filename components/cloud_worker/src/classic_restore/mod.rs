@@ -17,13 +17,10 @@ pub(crate) use task_spec::{ValidatedPrepareTask, adapt_prepare_task_request};
 #[cfg(test)]
 pub(crate) mod fixture;
 
-pub use cse_build::{RewrittenLegacySsts, build_cse_ssts_from_rewritten_legacy};
+pub use cse_build::RewrittenLegacySsts;
 pub(crate) use prepare_execution::prepare_task;
 pub use service::ClassicRestoreConfig;
-pub use source_download::{
-    LegacySourceContext, LegacySstDownloadInput, LegacySstDownloadPlan,
-    build_cse_ssts_from_external_legacy,
-};
+pub use source_download::{LegacySourceContext, LegacySstDownloadInput, LegacySstDownloadPlan};
 pub use target_store::{
     DfsWriteHint, KvengineTargetFileIdAllocator, PrepareExecutionError, TargetBuildContract,
     TargetFileIdAllocator, TargetRuntimeAccess,

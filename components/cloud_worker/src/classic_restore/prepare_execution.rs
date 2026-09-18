@@ -463,65 +463,71 @@ mod tests {
 
     #[test]
     fn test_prepare_task_returns_builder_metadata_and_max_ts_without_control_io() {
-        let source = ExternalLegacySstFixture::new();
-        let (plan, expected_rows) = source.download_plan();
-        let target = TargetFixture::new([1001, 1002, 1003]);
+        for encrypted in [false, true] {
+            let source = ExternalLegacySstFixture::new();
+            let (plan, expected_rows) = if encrypted {
+                source.encrypted_download_plan()
+            } else {
+                source.download_plan()
+            };
+            let target = TargetFixture::new([1001, 1002, 1003]);
 
-        let result = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap();
+            let result = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap();
 
-        source.assert_importer_clean(&plan);
-        result.validate().unwrap();
-        assert_eq!(result.outputs.len(), expected_rows.len());
-        assert_eq!(
-            result
+            source.assert_importer_clean(&plan);
+            result.validate().unwrap();
+            assert_eq!(result.outputs.len(), expected_rows.len());
+            assert_eq!(
+                result
+                    .outputs
+                    .iter()
+                    .map(|output| output.file_id)
+                    .collect::<Vec<_>>(),
+                [1001, 1002, 1003]
+            );
+            assert_eq!(
+                result.max_ts,
+                expected_rows.iter().map(|row| row.commit_ts).max().unwrap()
+            );
+            for (output, expected) in result.outputs.iter().zip(&expected_rows) {
+                assert_eq!(output.smallest, expected.key);
+                assert_eq!(output.biggest, expected.key);
+                assert!(output.meta_offset > 0);
+            }
+
+            let data = target.store.data();
+            let files = result
                 .outputs
                 .iter()
-                .map(|output| output.file_id)
-                .collect::<Vec<_>>(),
-            [1001, 1002, 1003]
-        );
-        assert_eq!(
-            result.max_ts,
-            expected_rows.iter().map(|row| row.commit_ts).max().unwrap()
-        );
-        for (output, expected) in result.outputs.iter().zip(&expected_rows) {
-            assert_eq!(output.smallest, expected.key);
-            assert_eq!(output.biggest, expected.key);
-            assert!(output.meta_offset > 0);
+                .map(|output| (output.file_id, data[&output.file_id].clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(read_regular_cse_rows(&files), expected_rows);
+
+            let ordered = target
+                .events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Allocate(file_id) => Some(("allocate", file_id)),
+                    Event::PutSst { file_id, .. } => Some(("put", file_id)),
+                    Event::SizeSst { file_id } => Some(("size", file_id)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ordered,
+                [
+                    ("allocate", 1001),
+                    ("put", 1001),
+                    ("size", 1001),
+                    ("allocate", 1002),
+                    ("put", 1002),
+                    ("size", 1002),
+                    ("allocate", 1003),
+                    ("put", 1003),
+                    ("size", 1003),
+                ]
+            );
         }
-
-        let data = target.store.data();
-        let files = result
-            .outputs
-            .iter()
-            .map(|output| (output.file_id, data[&output.file_id].clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(read_regular_cse_rows(&files), expected_rows);
-
-        let ordered = target
-            .events()
-            .into_iter()
-            .filter_map(|event| match event {
-                Event::Allocate(file_id) => Some(("allocate", file_id)),
-                Event::PutSst { file_id, .. } => Some(("put", file_id)),
-                Event::SizeSst { file_id } => Some(("size", file_id)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            ordered,
-            [
-                ("allocate", 1001),
-                ("put", 1001),
-                ("size", 1001),
-                ("allocate", 1002),
-                ("put", 1002),
-                ("size", 1002),
-                ("allocate", 1003),
-                ("put", 1003),
-                ("size", 1003),
-            ]
-        );
     }
 
     #[test]
@@ -593,7 +599,79 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(
+            target
+                .events()
+                .iter()
+                .filter(|event| matches!(event, Event::Allocate(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            target
+                .events()
+                .iter()
+                .filter(|event| matches!(event, Event::PutSst { .. }))
+                .count(),
+            1
+        );
         assert_eq!(target.store.data().len(), 1);
+        source.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_default_only_source_is_rejected_and_cleaned_before_target_io() {
+        let source = ExternalLegacySstFixture::new();
+        let plan = source.default_only_plan();
+        let target = TargetFixture::new([]);
+        let error = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap_err();
+        assert!(matches!(
+            error,
+            PrepareExecutionError::Classified {
+                reason: rfstore::store::classic_restore::worker_protocol::ErrorReason::Internal,
+                operation: "open rewritten legacy SST entries",
+            }
+        ));
+        assert!(target.events().is_empty());
+        source.assert_importer_clean(&plan);
+    }
+
+    #[test]
+    fn test_upload_error_precedes_converter_sticky_error() {
+        let source = ExternalLegacySstFixture::new();
+        // Building its first complete SST also encounters the missing Default
+        // entry and records a sticky converter error before publication.
+        let plan = source.missing_default_plan();
+        let target = TargetFixture::new([6001]);
+        target
+            .store
+            .push_put_sst_actions([PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]);
+
+        let error = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap_err();
+
+        assert!(matches!(
+            error,
+            PrepareExecutionError::Dependency {
+                operation: "confirm target SST PUT"
+            }
+        ));
+        assert_eq!(
+            target
+                .events()
+                .iter()
+                .filter(|event| matches!(event, Event::Allocate(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            target
+                .events()
+                .iter()
+                .filter(|event| matches!(event, Event::PutSst { .. }))
+                .count(),
+            2
+        );
+        assert!(target.store.data().is_empty());
         source.assert_importer_clean(&plan);
     }
 
