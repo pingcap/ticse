@@ -594,7 +594,10 @@ Every cross-keyspace restore synchronizes the target PD encryption config to
 the complete restored source mode, including legacy and plaintext, so future
 target files remain readable with the restored shard properties. In-place
 Normal/PITR restore keeps its established behavior of patching the target only
-for exported metadata encryption.
+for exported metadata encryption. This comparison uses the complete namespace/keyspace
+identity. API V3 config synchronization retains that identity through the PD
+lookup and namespace-scoped PATCH; it must never fall back to an unscoped ID
+or the API V2 endpoint.
 
 Before capture, online restore installs the target scheduling guard and then
 attempts once to align target voters with source voter Stores under both guards,

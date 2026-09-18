@@ -117,6 +117,53 @@ fn keyspace_not_found(keyspace_id: u32) -> Error {
     Error::KeyspaceNotFound(keyspace_id)
 }
 
+fn load_keyspace_identity_request(
+    header: pdpb::RequestHeader,
+    namespace_id: u32,
+    keyspace_id: u32,
+) -> keyspacepb::LoadKeyspaceByIdRequest {
+    let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
+    req.set_header(header);
+    if namespace_id == 0 {
+        req.set_id(keyspace_id);
+    } else {
+        let mut identity = apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(namespace_id);
+        identity.set_keyspace_id(keyspace_id);
+        req.set_keyspace_identity(identity);
+    }
+    req
+}
+
+fn keyspace_config_path(namespace_id: u32, name: &str) -> String {
+    if namespace_id == 0 {
+        format!("pd/api/v2/keyspaces/{name}/config")
+    } else {
+        format!("pd/api/v3/namespaces/{namespace_id}/keyspaces/{name}/config")
+    }
+}
+
+fn ensure_exact_keyspace_identity(
+    namespace_id: u32,
+    keyspace_id: u32,
+    meta: keyspacepb::KeyspaceMeta,
+) -> Result<keyspacepb::KeyspaceMeta> {
+    if namespace_id == 0 {
+        return ensure_exact_keyspace(keyspace_id, meta);
+    }
+    let identity = meta.get_keyspace_identity();
+    if identity.get_namespace_id() != namespace_id || identity.get_keyspace_id() != keyspace_id {
+        return Err(Error::Other(box_err!(
+            "PD returned keyspace {}/{} for requested keyspace {}/{}",
+            identity.get_namespace_id(),
+            identity.get_keyspace_id(),
+            namespace_id,
+            keyspace_id
+        )));
+    }
+    Ok(meta)
+}
+
 fn ensure_exact_keyspace_name(
     keyspace_name: &str,
     meta: kvproto::keyspacepb::KeyspaceMeta,
@@ -170,6 +217,79 @@ impl GetSecurityManager for RpcClient {
 }
 
 impl RpcClient {
+    fn patch_keyspace_config_inner(
+        &self,
+        namespace_id: u32,
+        keyspace_id: u32,
+        config: HashMap<String, Option<String>>,
+        preconditions: Option<HashMap<String, Option<String>>>,
+    ) -> PdFuture<()> {
+        let meta = if namespace_id == 0 {
+            self.load_keyspace_by_id(keyspace_id)
+        } else {
+            self.load_ready_keyspace_by_identity(namespace_id, keyspace_id)
+        };
+        let meta = match meta {
+            Ok(m) => {
+                if m.get_name().is_empty() {
+                    return Box::pin(async move {
+                        Err(Error::Other(box_err!(
+                            "keyspace name is empty for id {}",
+                            keyspace_id
+                        )))
+                    });
+                }
+                m
+            }
+            Err(e) => return Box::pin(async move { Err(e) }),
+        };
+
+        let name = meta.get_name().to_owned();
+        let path = keyspace_config_path(namespace_id, &name);
+
+        let endpoints: Vec<String> = self.get_leader().get_client_urls().to_vec();
+        let security_mgr = self.get_security_mgr();
+
+        Box::pin(async move {
+            let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
+                .map_err(|e| Error::Other(Box::new(e)))?;
+            let mut body_map = serde_json::Map::new();
+            body_map.insert(
+                "config".into(),
+                serde_json::to_value(&config).map_err(|e| Error::Other(Box::new(e)))?,
+            );
+            if let Some(ref preconditions) = preconditions {
+                if !preconditions.is_empty() {
+                    body_map.insert(
+                        "preconditions".into(),
+                        serde_json::to_value(preconditions)
+                            .map_err(|e| Error::Other(Box::new(e)))?,
+                    );
+                }
+            }
+            let body = serde_json::to_vec(&body_map).map_err(|e| Error::Other(Box::new(e)))?;
+            let (status, resp_body) = client
+                .request_with_status(path, Method::PATCH, Some(Bytes::from(body)))
+                .await
+                .map_err(|e| Error::Other(Box::new(e)))?;
+            if status == StatusCode::CONFLICT {
+                return Err(Error::Other(box_err!(
+                    "keyspace config precondition failed: {}",
+                    String::from_utf8_lossy(&resp_body)
+                )));
+            }
+            if !status.is_success() {
+                return Err(Error::Other(box_err!(
+                    "patch keyspace {} config failed: status={}, body={}",
+                    name,
+                    status,
+                    String::from_utf8_lossy(&resp_body)
+                )));
+            }
+            Ok(())
+        })
+    }
+
     pub fn new(
         cfg: &Config,
         shared_env: Option<Arc<Environment>>,
@@ -352,9 +472,15 @@ impl RpcClient {
         &self,
         keyspace_id: u32,
     ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
-        let mut req = keyspacepb::LoadKeyspaceByIdRequest::default();
-        req.set_header(self.header());
-        req.set_id(keyspace_id);
+        self.load_ready_keyspace_by_identity(0, keyspace_id)
+    }
+
+    fn load_ready_keyspace_by_identity(
+        &self,
+        namespace_id: u32,
+        keyspace_id: u32,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let req = load_keyspace_identity_request(self.header(), namespace_id, keyspace_id);
         let mut resp = sync_request_with_error_mapper(
             &self.pd_client,
             LEADER_CHANGE_RETRY,
@@ -370,7 +496,7 @@ impl RpcClient {
             return Err(keyspace_not_found(keyspace_id));
         }
         check_resp_header(resp.get_header())?;
-        ensure_exact_keyspace(keyspace_id, resp.take_keyspace())
+        ensure_exact_keyspace_identity(namespace_id, keyspace_id, resp.take_keyspace())
     }
 
     fn load_persisted_keyspace_by_id(
@@ -1838,69 +1964,16 @@ impl PdClient for RpcClient {
         config: HashMap<String, Option<String>>,
         preconditions: Option<HashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
-        let meta = self.load_keyspace_by_id(keyspace_id);
-        let meta = match meta {
-            Ok(m) => {
-                if m.get_name().is_empty() {
-                    return Box::pin(async move {
-                        Err(Error::Other(box_err!(
-                            "keyspace name is empty for id {}",
-                            keyspace_id
-                        )))
-                    });
-                }
-                m
-            }
-            Err(e) => return Box::pin(async move { Err(e) }),
-        };
+        self.patch_keyspace_config_inner(0, keyspace_id, config, preconditions)
+    }
 
-        let name = meta.get_name().to_owned();
-
-        let endpoints: Vec<String> = self.get_leader().get_client_urls().to_vec();
-        let security_mgr = self.get_security_mgr();
-
-        Box::pin(async move {
-            let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
-                .map_err(|e| Error::Other(Box::new(e)))?;
-            let mut body_map = serde_json::Map::new();
-            body_map.insert(
-                "config".into(),
-                serde_json::to_value(&config).map_err(|e| Error::Other(Box::new(e)))?,
-            );
-            if let Some(ref preconditions) = preconditions {
-                if !preconditions.is_empty() {
-                    body_map.insert(
-                        "preconditions".into(),
-                        serde_json::to_value(preconditions)
-                            .map_err(|e| Error::Other(Box::new(e)))?,
-                    );
-                }
-            }
-            let body = serde_json::to_vec(&body_map).map_err(|e| Error::Other(Box::new(e)))?;
-            let (status, resp_body) = client
-                .request_with_status(
-                    format!("pd/api/v2/keyspaces/{}/config", name),
-                    Method::PATCH,
-                    Some(Bytes::from(body)),
-                )
-                .await
-                .map_err(|e| Error::Other(Box::new(e)))?;
-            if status == StatusCode::CONFLICT {
-                return Err(Error::Other(box_err!(
-                    "keyspace config precondition failed: {}",
-                    String::from_utf8_lossy(&resp_body)
-                )));
-            }
-            if !status.is_success() {
-                return Err(Error::Other(box_err!(
-                    "patch keyspace {} config failed: status={}, body={}",
-                    name,
-                    status,
-                    String::from_utf8_lossy(&resp_body)
-                )));
-            }
-            Ok(())
-        })
+    fn patch_keyspace_config_by_identity(
+        &self,
+        namespace_id: u32,
+        keyspace_id: u32,
+        config: HashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
+        self.patch_keyspace_config_inner(namespace_id, keyspace_id, config, None)
     }
 
     /// Get buckets stat by region_id.
@@ -1972,6 +2045,33 @@ mod tests {
     use grpcio::{Error as GrpcError, RpcStatus, RpcStatusCode};
 
     use super::*;
+
+    #[test]
+    fn test_keyspace_config_keeps_namespace_across_lookup_and_patch() {
+        for namespace_id in [7, 19] {
+            let req =
+                load_keyspace_identity_request(pdpb::RequestHeader::default(), namespace_id, 42);
+            assert!(req.has_keyspace_identity());
+            assert_eq!(req.get_keyspace_identity().get_namespace_id(), namespace_id);
+            assert_eq!(req.get_keyspace_identity().get_keyspace_id(), 42);
+            assert_eq!(
+                keyspace_config_path(namespace_id, "branch"),
+                format!("pd/api/v3/namespaces/{namespace_id}/keyspaces/branch/config")
+            );
+            let mut meta = keyspacepb::KeyspaceMeta::default();
+            meta.set_keyspace_identity(req.get_keyspace_identity().clone());
+            ensure_exact_keyspace_identity(namespace_id, 42, meta.clone()).unwrap();
+            ensure_exact_keyspace_identity(namespace_id + 1, 42, meta.clone()).unwrap_err();
+            ensure_exact_keyspace_identity(namespace_id, 43, meta).unwrap_err();
+        }
+        let req = load_keyspace_identity_request(pdpb::RequestHeader::default(), 0, 42);
+        assert!(!req.has_keyspace_identity());
+        assert_eq!(req.get_id(), 42);
+        assert_eq!(
+            keyspace_config_path(0, "legacy"),
+            "pd/api/v2/keyspaces/legacy/config"
+        );
+    }
 
     #[test]
     fn test_set_region_heartbeat_stats_reports_ia_kv_size() {

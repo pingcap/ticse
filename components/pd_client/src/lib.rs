@@ -872,6 +872,21 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Patch config for an exact namespace-scoped keyspace. Legacy clients may
+    /// delegate namespace zero, but must never discard a nonzero namespace.
+    fn patch_keyspace_config_by_identity(
+        &self,
+        namespace_id: u32,
+        keyspace_id: u32,
+        config: HashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
+        if namespace_id == 0 {
+            self.patch_keyspace_config(keyspace_id, config, None)
+        } else {
+            Box::pin(async { Err(Error::Incompatible) })
+        }
+    }
+
     fn get_buckets(&self, _region_id: u64) -> Option<BucketStat> {
         unimplemented!();
     }

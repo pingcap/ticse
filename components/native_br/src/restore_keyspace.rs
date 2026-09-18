@@ -814,8 +814,8 @@ impl TargetEncryptionConfigSync {
 
 async fn patch_target_keyspace_encryption_config(
     pd_client: Arc<dyn PdClient>,
-    source_keyspace_id: u32,
-    target_keyspace_id: u32,
+    source_identity: RestoreKeyspaceIdentity,
+    target_identity: RestoreKeyspaceIdentity,
     exported_encryption_meta: Option<&[u8]>,
     has_exported_encryption_key: bool,
 ) -> Result<&'static str> {
@@ -826,12 +826,18 @@ async fn patch_target_keyspace_encryption_config(
     let mut config = std::collections::HashMap::new();
     config.insert(KEYSPACE_CONFIG_ENCRYPTION_KEY.to_owned(), encryption_config);
     pd_client
-        .patch_keyspace_config(target_keyspace_id, config, None)
+        .patch_keyspace_config_by_identity(
+            target_identity.namespace_id,
+            target_identity.keyspace_id,
+            config,
+        )
         .await?;
     info!(
         "patched target keyspace encryption config";
-        "source_keyspace_id" => source_keyspace_id,
-        "target_keyspace_id" => target_keyspace_id,
+        "source_namespace_id" => source_identity.namespace_id,
+        "source_keyspace_id" => source_identity.keyspace_id,
+        "target_namespace_id" => target_identity.namespace_id,
+        "target_keyspace_id" => target_identity.keyspace_id,
         "mode" => mode,
     );
     Ok(mode)
@@ -870,7 +876,7 @@ fn sync_target_keyspace_encryption_config(
     // the republished ENCRYPTION_META_KEY.
     let exported_encryption_meta = cluster.get_restore_encryption_meta();
     let is_in_place = cluster.source_cluster_id == pd_client.get_cluster_id()?
-        && cluster.keyspace_id == cluster.target_keyspace_id;
+        && cluster.keyspace_identity == cluster.target_keyspace_identity;
     let sync_policy = TargetEncryptionConfigSync::for_restore(is_in_place);
     if !sync_policy.should_patch(exported_encryption_meta.as_deref()) {
         info!(
@@ -883,8 +889,8 @@ fn sync_target_keyspace_encryption_config(
     let has_exported_encryption_key = cluster.get_keyspace_exported_encryption_key().is_some();
     let mode = runtime.block_on(patch_target_keyspace_encryption_config(
         pd_client,
-        cluster.keyspace_id,
-        cluster.target_keyspace_id,
+        cluster.keyspace_identity,
+        cluster.target_keyspace_identity,
         exported_encryption_meta.as_deref(),
         has_exported_encryption_key,
     ))?;
@@ -6838,6 +6844,45 @@ mod tests {
     use tikv_util::codec::{bytes::encode_bytes, number::NumberEncoder};
 
     use super::*;
+
+    #[derive(Default)]
+    struct RecordingConfigPdClient {
+        calls: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl GetSecurityManager for RecordingConfigPdClient {}
+
+    impl PdClient for RecordingConfigPdClient {
+        fn patch_keyspace_config_by_identity(
+            &self,
+            namespace_id: u32,
+            keyspace_id: u32,
+            config: std::collections::HashMap<String, Option<String>>,
+        ) -> pd_client::PdFuture<()> {
+            assert_eq!(config.get(KEYSPACE_CONFIG_ENCRYPTION_KEY), Some(&None));
+            self.calls.lock().unwrap().push((namespace_id, keyspace_id));
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn test_restore_encryption_config_preserves_target_namespace() {
+        let pd = Arc::new(RecordingConfigPdClient::default());
+        let runtime = Runtime::new().unwrap();
+        for namespace_id in [0, 7, 19] {
+            let mode = runtime
+                .block_on(patch_target_keyspace_encryption_config(
+                    pd.clone(),
+                    RestoreKeyspaceIdentity::new(namespace_id, 41).unwrap(),
+                    RestoreKeyspaceIdentity::new(namespace_id, 42).unwrap(),
+                    None,
+                    false,
+                ))
+                .unwrap();
+            assert_eq!(mode, "disabled");
+        }
+        assert_eq!(*pd.calls.lock().unwrap(), vec![(0, 42), (7, 42), (19, 42)]);
+    }
 
     struct MockPdClient;
 
