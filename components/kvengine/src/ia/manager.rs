@@ -688,8 +688,7 @@ impl IaManagerCore {
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
     ) -> Result<()> {
-        // `read_segment` is the cached path. Under no-cache the caller must use
-        // `fetch_segment`: there is no cache to consult and no queue to notify.
+        // Under no-cache, compaction calls `fetch_segment` instead.
         self.fifo_or_err("read_segment")?;
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
@@ -1317,6 +1316,7 @@ impl IaManagerCore {
 
         if old_main_cap != main_cap || old_small_cap != small_cap {
             if main_cap < old_main_cap || small_cap < old_small_cap {
+                // A no-cache manager has no queues to trim.
                 if let Some(Err(err)) = self.fifo.as_ref().map(|fifo| fifo.trim_to_capacity()) {
                     error!("schedule queue capacity trim failed"; "err" => ?err);
                 }

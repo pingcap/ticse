@@ -782,38 +782,37 @@ impl CompactionRequest {
         }
         let mut non_ia_input_size = self.input_size;
         let mut buffer_count = 0u64;
-        let subtract_ia_level =
-            |level_ids: &[u64], non_ia_input_size: &mut u64, buffer_count: &mut u64| {
-                let mut level_uses_ia = false;
-                for file_meta in level_ids.iter().filter_map(|id| self.input_files.get(id)) {
-                    if !file_meta.can_use_ia_for_compaction() {
-                        continue;
-                    }
-                    level_uses_ia = true;
-                    *non_ia_input_size = non_ia_input_size
-                        .saturating_sub(file_meta.size_hint_for_download().unwrap_or(0));
+        let mut subtract_ia_level = |level_ids: &[u64]| {
+            let mut level_uses_ia = false;
+            for file_meta in level_ids.iter().filter_map(|id| self.input_files.get(id)) {
+                if !file_meta.can_use_ia_for_compaction() {
+                    continue;
                 }
-                // Two, not one: the worker cannot see `old_entries` from `FileMeta`,
-                // so it must assume the old-region buffer exists.
-                if level_uses_ia {
-                    *buffer_count += 2;
-                }
-            };
+                level_uses_ia = true;
+                non_ia_input_size = non_ia_input_size
+                    .saturating_sub(file_meta.size_hint_for_download().unwrap_or(0));
+            }
+            // Two, not one: the worker cannot see `old_entries` from `FileMeta`,
+            // so it must assume the old-region buffer exists.
+            if level_uses_ia {
+                buffer_count += 2;
+            }
+        };
 
         match &self.compaction_tp {
             CompactionType::L0(c) => {
                 for l1 in &c.multi_cf_l1_tables {
-                    subtract_ia_level(l1, &mut non_ia_input_size, &mut buffer_count);
+                    subtract_ia_level(l1);
                 }
             }
             CompactionType::L1Plus(c) => {
-                subtract_ia_level(&c.upper_level, &mut non_ia_input_size, &mut buffer_count);
-                subtract_ia_level(&c.lower_level, &mut non_ia_input_size, &mut buffer_count);
+                subtract_ia_level(&c.upper_level);
+                subtract_ia_level(&c.lower_level);
             }
             CompactionType::Major(c) => {
                 for cf_levels in c.ln_tables.values() {
                     for (_, level_ids) in cf_levels {
-                        subtract_ia_level(level_ids, &mut non_ia_input_size, &mut buffer_count);
+                        subtract_ia_level(level_ids);
                     }
                 }
                 // One buffer per blob table, since each is read on its own.
@@ -4723,10 +4722,11 @@ async fn load_table_files_from_dfs(
             .collect(),
         None => vec![],
     };
+    let ia_ids: HashSet<u64> = ia_input_metas.iter().map(|(id, _)| *id).collect();
     let whole_file_ids: Vec<u64> = tbl_ids
         .iter()
         .copied()
-        .filter(|id| !ia_input_metas.iter().any(|(ia_id, _)| ia_id == id))
+        .filter(|id| !ia_ids.contains(id))
         .collect();
     if let Some((_, input_files)) = ia_prefetch {
         warn_ids_without_input_meta(&whole_file_ids, input_files);
@@ -6842,6 +6842,7 @@ async fn l0_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let prefetcher = ctx.new_prefetcher();
+    let ia_prefetch = prefetcher.as_ref().map(|p| (p, &ctx.req.input_files));
     let l0_files = load_table_files(
         &l0_compaction.l0_tables,
         fs.clone(),
@@ -6883,7 +6884,7 @@ async fn l0_compact(
             opts,
             ctx.local_dirs.as_ref(),
             ctx.for_restore,
-            prefetcher.as_ref().map(|p| (p, &ctx.req.input_files)),
+            ia_prefetch,
         )
         .await?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
@@ -6946,13 +6947,14 @@ async fn l1_plus_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let prefetcher = ctx.new_prefetcher();
+    let ia_prefetch = prefetcher.as_ref().map(|p| (p, &ctx.req.input_files));
     let upper_files = load_table_files(
         &l1_plus_compaction.upper_level,
         fs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
-        prefetcher.as_ref().map(|p| (p, &ctx.req.input_files)),
+        ia_prefetch,
     )
     .await?;
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
@@ -6963,7 +6965,7 @@ async fn l1_plus_compact(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
-        prefetcher.as_ref().map(|p| (p, &ctx.req.input_files)),
+        ia_prefetch,
     )
     .await?;
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
@@ -7021,6 +7023,7 @@ async fn major_compact(
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let prefetcher = ctx.new_prefetcher();
+    let ia_prefetch = prefetcher.as_ref().map(|p| (p, &ctx.req.input_files));
     let mut ret = pb::MajorCompaction::new();
     // Always load existing blob tables so we can dereference blob refs during
     // compaction. When `bt_config` is None (blob disabled), `compact_for_cf`
@@ -7028,13 +7031,8 @@ async fn major_compact(
     // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
-    let blob_tables = load_blob_tables(
-        fs.clone(),
-        &major_compaction.blob_tables,
-        opts,
-        prefetcher.as_ref().map(|p| (p, &ctx.req.input_files)),
-    )
-    .await?;
+    let blob_tables =
+        load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts, ia_prefetch).await?;
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
@@ -7087,7 +7085,7 @@ async fn major_compact(
                     opts,
                     ctx.local_dirs.as_ref(),
                     ctx.for_restore,
-                    prefetcher.as_ref().map(|p| (p, &ctx.req.input_files)),
+                    ia_prefetch,
                 )
                 .await?;
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());

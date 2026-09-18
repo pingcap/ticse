@@ -8,6 +8,7 @@
 
 use std::{
     collections::HashMap,
+    ops::Range,
     sync::{Arc, Mutex as StdMutex},
 };
 
@@ -50,7 +51,7 @@ struct PrefetchBuffer {
     segments: Vec<FileSegmentIdent>,
     /// Where each file's segments sit in `segments`, so a read can binary
     /// search within its own file. File ids are not ordered across the list.
-    file_ranges: HashMap<u64, (usize, usize)>,
+    file_ranges: HashMap<u64, Range<usize>>,
     /// `prefetch_segments + 1` slots. Segment `i` lives in slot
     /// `i % ring.len()`.
     ring: Vec<Slot>,
@@ -89,7 +90,7 @@ impl Drop for PrefetchBuffer {
 impl PrefetchBuffer {
     fn new(
         segments: Vec<FileSegmentIdent>,
-        file_ranges: HashMap<u64, (usize, usize)>,
+        file_ranges: HashMap<u64, Range<usize>>,
         prefetch_segments: usize,
         ftype: FileType,
         segment_source: IaManager,
@@ -133,17 +134,17 @@ impl PrefetchBuffer {
     /// Index of the segment holding `off` in `file_id`, or an error when the
     /// file is not in this buffer or the offset is past its data region.
     fn segment_index_of(&self, file_id: u64, off: u64) -> Result<usize> {
-        let (start, end) = *self.file_ranges.get(&file_id).ok_or_else(|| {
+        let range = self.file_ranges.get(&file_id).cloned().ok_or_else(|| {
             Error::IaMgr(format!("prefetch: file {file_id} is not in this buffer"))
         })?;
-        let slice = &self.segments[start..end];
+        let slice = &self.segments[range.clone()];
         let pos = search(slice.len(), |i| off < slice[i].end_off);
         if pos == slice.len() {
             return Err(Error::IaMgr(format!(
                 "prefetch: file {file_id} offset {off} is past its last segment"
             )));
         }
-        Ok(start + pos)
+        Ok(range.start + pos)
     }
 
     /// Reads `[off, off + len)` of `file_id`, stitching across segments when
@@ -183,12 +184,14 @@ impl PrefetchBuffer {
             let segment_data = self.wait_for_segment(index).await?;
             let begin = (read_off - self.segments[index].start_off) as usize;
             let take_len = remaining_len.min(segment_data.len() - begin);
+            let chunk = segment_data.slice(begin..begin + take_len);
             remaining_len -= take_len;
+            // Common case: the whole range sits in one segment, so no copy.
             if remaining_len == 0 && stitched.is_none() {
-                return Ok(segment_data.slice(begin..begin + take_len));
+                return Ok(chunk);
             }
             let stitched_buf = stitched.get_or_insert_with(|| BytesMut::with_capacity(len));
-            stitched_buf.extend_from_slice(&segment_data[begin..begin + take_len]);
+            stitched_buf.extend_from_slice(&chunk);
             if remaining_len == 0 {
                 return Ok(stitched_buf.split().freeze());
             }
@@ -221,11 +224,11 @@ impl PrefetchBuffer {
         // past `window_end` were never fetched.
         let window_end = (cursor_index + ring_len).min(self.segments.len());
         let released_end = target_index.min(window_end);
-        for passed_index in cursor_index + 1..released_end {
-            ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL
-                .inc_by(self.segments[passed_index].size());
-        }
         for passed_index in cursor_index..released_end {
+            if passed_index > cursor_index {
+                ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL
+                    .inc_by(self.segments[passed_index].size());
+            }
             self.release_segment(passed_index);
         }
         // Top the window back up to [target_index, target_index + ring_len).
@@ -255,8 +258,8 @@ impl PrefetchBuffer {
                     ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.inc();
                 }
                 let wait_start = Instant::now_coarse();
-                // The slot is already Empty on the error paths, so `clear_slot`
-                // will never see this fetch: undo its gauge share here.
+                // `mem::replace` above already emptied the slot, so `clear_slot`
+                // never sees this fetch: undo its gauge share on the error paths.
                 let data = match handle.await {
                     Ok(Ok(data)) => data,
                     Ok(Err(err)) => {
@@ -308,7 +311,7 @@ impl Prefetcher {
     fn add_buffer(
         &self,
         segments: Vec<FileSegmentIdent>,
-        file_ranges: HashMap<u64, (usize, usize)>,
+        file_ranges: HashMap<u64, Range<usize>>,
         ftype: FileType,
     ) -> usize {
         let buffer = PrefetchBuffer::new(
@@ -371,12 +374,7 @@ impl Prefetcher {
             if let Some(old_region) = layout.old_region() {
                 push_segments(*file_id, old_region, &mut old_segments, &mut old_ranges);
             }
-            opened.push((
-                *file_id,
-                meta_off + meta.len() as u64,
-                meta,
-                layout.new_region_end,
-            ));
+            opened.push((*file_id, meta_off, meta, layout.new_region_end));
         }
 
         let new_buffer = self.add_buffer(new_segments, new_ranges, FileType::Sst);
@@ -386,7 +384,7 @@ impl Prefetcher {
 
         Ok(opened
             .into_iter()
-            .map(|(file_id, size, meta, new_region_end)| {
+            .map(|(file_id, meta_off, meta, new_region_end)| {
                 let mut buffer_ids = vec![new_buffer];
                 buffer_ids.extend(old_buffer);
                 Arc::new(PrefetchedFile {
@@ -394,8 +392,8 @@ impl Prefetcher {
                     buffer_ids,
                     new_region_end,
                     file_id,
-                    size,
-                    meta_off: size - meta.len() as u64,
+                    size: meta_off + meta.len() as u64,
+                    meta_off,
                     meta,
                 }) as Arc<dyn File>
             })
@@ -498,7 +496,8 @@ impl SstLayout {
     }
 
     fn old_region(&self) -> Option<&[u64]> {
-        // Starts one back so the shared boundary opens the first old segment.
+        // Starts one back so the shared boundary opens the first old segment. The
+        // new region always holds at least its start offset, so `- 1` is safe.
         self.has_old_region
             .then(|| &self.offsets[self.new_region_offset_count - 1..])
     }
@@ -530,13 +529,13 @@ fn push_segments(
     file_id: u64,
     offsets: &[u64],
     segments: &mut Vec<FileSegmentIdent>,
-    ranges: &mut HashMap<u64, (usize, usize)>,
+    ranges: &mut HashMap<u64, Range<usize>>,
 ) {
     let start = segments.len();
     for pair in offsets.windows(2) {
         segments.push(FileSegmentIdent::new(file_id, pair[0], pair[1]));
     }
-    ranges.insert(file_id, (start, segments.len()));
+    ranges.insert(file_id, start..segments.len());
 }
 
 /// One IA compaction input. The data region comes from the prefetch
@@ -558,10 +557,9 @@ pub struct PrefetchedFile {
 
 impl PrefetchedFile {
     fn buffer_for_offset(&self, off: u64) -> Arc<Mutex<PrefetchBuffer>> {
-        let id = if off < self.new_region_end || self.buffer_ids.len() == 1 {
-            self.buffer_ids[0]
-        } else {
-            self.buffer_ids[1]
+        let id = match self.buffer_ids[..] {
+            [_, old_region] if off >= self.new_region_end => old_region,
+            _ => self.buffer_ids[0],
         };
         self.prefetcher.buffer_by_id(id)
     }
@@ -706,7 +704,7 @@ mod tests {
     }
 
     /// Four 16-byte segments over a 64-byte file.
-    fn four_segments() -> (Vec<FileSegmentIdent>, HashMap<u64, (usize, usize)>) {
+    fn four_segments() -> (Vec<FileSegmentIdent>, HashMap<u64, Range<usize>>) {
         let offsets: Vec<u64> = (0..=4).map(|i| i * SEGMENT_SIZE as u64).collect();
         let mut segments = vec![];
         let mut ranges = HashMap::new();

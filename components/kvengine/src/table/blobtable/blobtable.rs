@@ -265,6 +265,7 @@ impl BlobTable {
         {
             return Ok(Bytes::copy_from_slice(decompressed_buf));
         }
+        // Decrypted bytes live in `decryption_buf`, not in `entry_bytes`.
         if encryption_key.is_some() {
             return Ok(Bytes::copy_from_slice(data_slice));
         }
