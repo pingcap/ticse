@@ -1,10 +1,5 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! Contract tests for the remote compaction service. The `/compact` endpoint
-//! must keep serving old-format requests, answer a failing IA request with an
-//! error instead of dying, and reject malformed bodies — whatever the worker's
-//! IA config says.
-
 use std::{iter::FromIterator, sync::Arc, time::Duration};
 
 use bytes::Bytes;
@@ -12,13 +7,13 @@ use http::{Method, StatusCode};
 use hyper::{Body, Client, Request};
 use kvengine::{
     CompactionRequest, FileMeta, WRITE_CF,
-    dfs::{DFSConfig, Dfs, FileType, Options as DfsOptions},
+    dfs::{Dfs, FileType, Options as DfsOptions},
     ia::util::IaMode,
     l1_plus_compaction_for_test,
     table::{ChecksumType, InnerKey, NO_COMPRESSION, Value, sstable::Builder},
 };
 use test_cloud_server::{
-    ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec, oss::ObjectStorageService,
+    ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec, oss::prepare_dfs,
 };
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
@@ -113,23 +108,7 @@ fn assert_ok_change_set(status: StatusCode, body: &[u8]) -> kvenginepb::ChangeSe
 
 #[test]
 fn test_remote_compaction_service_contract() {
-    let base_dir = tempfile::Builder::new()
-        .prefix("test_remote_compaction_service")
-        .tempdir()
-        .unwrap();
-    let oss_dir = base_dir.path().join("oss");
-    let mut oss = ObjectStorageService::new(oss_dir);
-    oss.start_server();
-    let dfs_config = DFSConfig {
-        prefix: "test_remote_compaction_service".to_string(),
-        s3_endpoint: format!("http://127.0.0.1:{}", oss.port()),
-        s3_key_id: "admin".to_string(),
-        s3_secret_key: "admin".to_string(),
-        s3_bucket: "test_remote_compaction_service".to_string(),
-        s3_region: "local".to_string(),
-        zstd_compression_level: "3".to_string(),
-        ..Default::default()
-    };
+    let (_base_dir, _oss, dfs_config) = prepare_dfs("test_remote_compaction_service");
 
     let nodes = Vec::from_iter((0..1).map(|_| alloc_node_id()));
     let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {

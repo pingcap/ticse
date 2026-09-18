@@ -673,8 +673,8 @@ pub struct CompactionRequest {
     pub input_size: u64,
 
     /// Per-input-file metadata the worker uses to route each id between an IA
-    /// `PrefetchedFile` and a whole-file `InMemFile`. Empty from a
-    /// server older than this change, which degrades to whole-file reads.
+    /// `PrefetchedFile` and a whole-file `InMemFile`. Empty from a server that
+    /// does not send it, which degrades to whole-file reads.
     pub input_files: HashMap<u64, FileMeta>,
 }
 
@@ -9319,6 +9319,7 @@ mod tests {
         FtsFieldLayout, FullTextAnalyzerType, FullTextIndexDef, FullTextIndexFieldDef,
     };
     use protobuf::Message;
+    use rstest::rstest;
     use tidb_query_datatype::FieldTypeTp;
     use tikv_util::config::ReadableSize;
 
@@ -9802,22 +9803,14 @@ mod tests {
 
     // Compare entries, not bytes: an SST's filter is not byte-reproducible even
     // across two runs of the same whole-file path.
-    #[test]
-    fn test_ia_compaction_produces_the_same_entries_as_non_ia() {
-        ia_l1_plus_matches_non_ia(1, 1);
-    }
-
-    #[test]
-    fn test_ia_multi_file_level_produces_the_same_entries() {
-        ia_l1_plus_matches_non_ia(2, 1);
-    }
-
-    #[test]
-    fn test_ia_old_region_produces_the_same_entries() {
-        ia_l1_plus_matches_non_ia(1, 2);
-    }
-
-    fn ia_l1_plus_matches_non_ia(files_per_level: usize, versions: u64) {
+    #[rstest]
+    #[case::one_file_per_level(1, 1)]
+    #[case::multi_file_level(2, 1)]
+    #[case::old_region(1, 2)]
+    fn test_ia_l1_plus_compaction_matches_non_ia(
+        #[case] files_per_level: usize,
+        #[case] versions: u64,
+    ) {
         let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)

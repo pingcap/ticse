@@ -578,7 +578,7 @@ impl IaManagerOptionsBuilder {
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum IaMode {
-    /// S3-FIFO cache, local store, GC. Today's behavior.
+    /// S3-FIFO cache, local store, GC.
     #[default]
     Cached,
     /// Segment fetch only: concurrency and throttle, nothing retained. Still

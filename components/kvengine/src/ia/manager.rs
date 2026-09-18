@@ -666,7 +666,7 @@ impl IaManagerCore {
         let _permit = self.acquire_concurrency_permit(None).await;
         // Compaction reads share the remote-read throttle with tenant reads. The
         // default is 500 MiB/s, which a fast blob compaction can exceed; the
-        // whole-file path does not go through this throttle yet.
+        // whole-file path does not go through this throttle.
         let charge = self.io_limiter.throttle_remote_read(ident.size()).await;
         let opts = dfs::Options::default()
             .with_type(ftype)

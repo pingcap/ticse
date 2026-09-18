@@ -392,8 +392,7 @@ async fn execute_remote_compaction(
 
     // One predicate decides both the admitted size and whether the compaction
     // uses IA, so the two can never disagree. With `prefetch-segments = 0` this
-    // is `None` throughout: no meta tail is downloaded, no buffer is created,
-    // and every input is an `InMemFile` — byte-for-byte the pre-change path.
+    // is `None`: every input is read whole into an `InMemFile`.
     let segment_source = ia_compaction_segment_source(&comp_req, &ctx);
     let prefetch_segments = if segment_source.is_some() {
         ctx.config.compaction_limiter.prefetch_segments
