@@ -1067,7 +1067,12 @@ mod fairness_tests {
                 let snapshot = snapshot.clone();
                 let mut future = Box::pin(async {
                     let mut statistics = Default::default();
-                    command_process_read!(cmd, snapshot, &mut statistics)
+                    let context = super::ReadContext {
+                        statistics: &mut statistics,
+                        txn_protocol_policy:
+                            crate::storage::txn_protocol::TxnProtocolPolicy::strict(),
+                    };
+                    command_process_read!(cmd, snapshot, context)
                 });
                 let waker = noop_waker();
                 let mut cx = Context::from_waker(&waker);

@@ -7,6 +7,7 @@ use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, PrewriteExt, TxnMutations},
 };
+use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK;
 use tikv_util::time::Instant;
 use txn_types::{LockType, TimeStamp, WriteType};
 
@@ -154,6 +155,7 @@ fn test_check_txn_status_rejects_shared_secondary_lock() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 

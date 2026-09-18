@@ -12,6 +12,7 @@ use test_cloud_server::{
     client::{ClusterClient, PrewriteExt, TxnMutations},
     util::Mutation,
 };
+use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK;
 use tikv_util::{config::ReadableDuration, time::Instant};
 use txn_types::{TimeStamp, WriteType};
 
@@ -99,6 +100,7 @@ fn prewrite_shared_holder(
     primary: &[u8],
     key: &[u8],
 ) -> (TimeStamp, TimeStamp) {
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let start_ts = client.get_ts();
     let for_update_ts = client.get_ts();
     let (_, primary_errors) = client
@@ -201,6 +203,7 @@ fn test_resolve_lock_batch_handles_upgrade_hint_before_final_release() {
     });
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
@@ -344,6 +347,7 @@ fn test_resolve_lock_mixed_put_primary_and_shared_secondary() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
@@ -422,6 +426,7 @@ fn test_resolve_lock_mixed_delete_primary_and_shared_secondary() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
 
