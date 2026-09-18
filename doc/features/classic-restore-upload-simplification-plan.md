@@ -1,6 +1,6 @@
 # Classic Restore 上传简化执行计划
 
-日期：2026-09-18。状态：已授权实施，基线已保护，主代理已审核上传契约与范围；实现和本批验收尚未完成。由子代理实施、构建和执行测试，主代理只负责监督、代码审查与独立证据核验。本计划承接[简化方案](classic-restore-simplification-plan.md)第二批；第一批历史结果见[验收报告](classic-restore-simplification-validation.md)，不以旧结果替代本批验证。
+日期：2026-09-18。状态：产品及最小 warning 修复已提交，最终冻结版 `3a526e7396025a991566c662c7e5f43c007cc4ba`；实现与约定行为验证完成，严格 Clippy/clock 门禁未清，结果见[执行与验收记录](classic-restore-upload-simplification-progress.md)。由子代理实施、构建和执行测试，主代理只负责监督、代码审查与独立证据核验。本计划承接[简化方案](classic-restore-simplification-plan.md)第二批；第一批历史结果见[验收报告](classic-restore-simplification-validation.md)，不以旧结果替代本批验证。
 
 ## 目标与边界
 

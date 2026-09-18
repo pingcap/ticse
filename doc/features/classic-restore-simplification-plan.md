@@ -74,7 +74,7 @@
 
 位置：`target_store.rs::publish_sst`。本批不作为第一批完成的前提。用户已授权实施 B2 保守版本；具体阶段、版本保护和验收矩阵见[执行计划](classic-restore-upload-simplification-plan.md)。
 
-当前流程：先计算 SHA-256；PUT 成功后查大小；非永久失败时有界读回并检查大小与 SHA-256；对象不存在时，用相同 ID 和相同 bytes 再 PUT 一次。
+本批实施前流程：先计算 SHA-256；PUT 成功后查大小；非永久失败时有界读回并检查大小与 SHA-256；对象不存在时，用相同 ID 和相同 bytes 再 PUT 一次。实施与验收状态见[第二批记录](classic-restore-upload-simplification-progress.md)。
 
 **B1 不再单独实施。** 原“延迟计算 SHA-256”优化随 B2 删除该散列流程一并完成。
 

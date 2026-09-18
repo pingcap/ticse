@@ -772,7 +772,8 @@ Consequently, a response loss or a later attempt failure may leave unreferenced
 SSTs. Production DFS GC must eventually reclaim such objects without racing an
 active restore; GC policy is outside this pipeline. Publication requires immutable
 file IDs, whole-object publication and read-after-write visibility for size checks.
-A failed DFS create ends Prepare; Store retries Prepare, DFS retains I/O retries.
+A failed DFS create ends Prepare; Store decides whether to retry Prepare, while
+DFS retains its own I/O retries.
 
 Shutdown closes admission and requests cooperative cancellation before waiting
 on an independent timer runtime. Importer staging may be swept only after a
