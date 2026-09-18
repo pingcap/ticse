@@ -8,7 +8,7 @@ usage() {
     printf '%s\n' \
         'Usage: run-classic-restore-region-smoke.sh [--include-known-issues]' \
         '' \
-        'Default: verify normal restore, rewrite/bounds, three leaders and zero output.' \
+        'Default: normal restore, bounds, three leaders, zero output and stable-ID retries.' \
         '--include-known-issues  Also run the known-failing duplicate-restore regression.' \
         '                        Its nonzero exit status is propagated unchanged.' \
         '-h, --help              Show this help without checking the environment.'
@@ -46,6 +46,10 @@ for tool in cargo curl docker python3 timeout; do
 done
 
 compose() {
+    if [[ -n "${COMPOSE_FILE:-}" ]]; then
+        docker compose "$@"
+        return
+    fi
     docker compose -f "$script_dir/docker-compose.yml" \
         -f "$script_dir/docker-compose.classic-restore.yml" \
         -f "$script_dir/docker-compose.restore-region.yml" \
@@ -76,6 +80,7 @@ compose exec -T tikv-worker sh -ec '
 '
 worker_ip="$(compose exec -T tikv-worker hostname -i)"
 worker_ip="${worker_ip%% *}"
+expected_workers="${CLASSIC_RESTORE_COMPOSE_EXPECTED_WORKERS_JSON:-[\"http://$worker_ip:19000/compact\"]}"
 export CLASSIC_RESTORE_COMPOSE_PD_ADDR="${CLASSIC_RESTORE_COMPOSE_PD_ADDR:-127.0.0.1:2379}"
 export CLASSIC_RESTORE_COMPOSE_PD_URL="${CLASSIC_RESTORE_COMPOSE_PD_URL:-http://127.0.0.1:2379}"
 export CLASSIC_RESTORE_COMPOSE_MINIO_ENDPOINT="${CLASSIC_RESTORE_COMPOSE_MINIO_ENDPOINT:-http://127.0.0.1:9000}"
@@ -96,24 +101,27 @@ CLASSIC_RESTORE_COMPOSE_KEYSPACE_ID="$(curl -fsS --max-time 10 "$CLASSIC_RESTORE
 export CLASSIC_RESTORE_COMPOSE_KEYSPACE_ID
 curl -fsS --max-time 10 "$CLASSIC_RESTORE_COMPOSE_MINIO_ENDPOINT/minio/health/live" >/dev/null
 
-# Verify all Stores see exactly the one real, restore-enabled registered Worker.
+# Verify the exact expected registered Worker set on every Store.
+# Isolated two-Worker/HTTP-proxy runs pass an explicit JSON list.
 # Waiting on the registry avoids an arbitrary startup sleep or static fallback.
-for port in 20181 20182 20183; do
+for status_url in "${CLASSIC_RESTORE_COMPOSE_STORE_1_STATUS_URL:-http://127.0.0.1:20181}" \
+                  "${CLASSIC_RESTORE_COMPOSE_STORE_2_STATUS_URL:-http://127.0.0.1:20182}" \
+                  "${CLASSIC_RESTORE_COMPOSE_STORE_3_STATUS_URL:-http://127.0.0.1:20183}"; do
     ready=0
     for _ in {1..120}; do
-        if curl -fsS --max-time 2 "http://127.0.0.1:$port/kvengine/compactor" |
-            python3 -c 'import json,sys; assert json.load(sys.stdin) == [sys.argv[1]]' "http://$worker_ip:19000/compact" 2>/dev/null; then
+        if curl -fsS --max-time 2 "$status_url/kvengine/compactor" |
+            python3 -c 'import json,sys; assert sorted(json.load(sys.stdin)) == sorted(json.loads(sys.argv[1]))' "$expected_workers" 2>/dev/null; then
             ready=1
             break
         fi
         sleep 1
     done
-    ((ready == 1)) || { echo "Worker registration missing/unexpected on status port $port" >&2; exit 1; }
+    ((ready == 1)) || { echo "Worker registration missing/unexpected at $status_url" >&2; exit 1; }
 done
 
 cd "$repo_root"
 test_prefix=classic_restore_region::test_classic_restore_region_compose_
-scenarios=(normal_and_empty)
+scenarios=(normal_and_empty stable_retry stable_concurrent)
 if ((include_known_issues)); then
     scenarios+=(retry)
     echo 'Including known-failing duplicate restore; failures will return nonzero.' >&2
