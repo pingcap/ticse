@@ -84,7 +84,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
                 has_stale_pessimistic_lock_cleanup = true;
             }
             released_locks.push(released_lock);
-            super::check_write_batch_reschedule(index + 1).await;
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let pr = ProcessResult::TxnStatus {

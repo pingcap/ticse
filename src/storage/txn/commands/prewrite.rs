@@ -744,7 +744,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 }
                 Err(e) => return Err(Error::from(e)),
             }
-            super::check_write_batch_reschedule(index + 1).await;
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         if let Some(e) = assertion_failure {
