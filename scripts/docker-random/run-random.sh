@@ -93,6 +93,7 @@ USE_REMOTE_COP=1
 
 TPC_WORKLOAD=1
 TPCC_TXNS_THRESHOLD=100
+TPCC_COMMAND_TIMEOUT="30s"
 
 JEPSEN_WORKLOAD=1
 JEPSEN_TXN_FILE=1
@@ -163,6 +164,10 @@ while [ $# -gt 0 ]; do
         ;;
     --tpcc-txns-threshold)
         TPCC_TXNS_THRESHOLD="$2"
+        shift
+        ;;
+    --tpcc-command-timeout)
+        TPCC_COMMAND_TIMEOUT="$2"
         shift
         ;;
     --no-jepsen)
@@ -283,6 +288,7 @@ export USE_REMOTE_COP
 
 export TPC_WORKLOAD
 export TPCC_TXNS_THRESHOLD
+export TPCC_COMMAND_TIMEOUT
 
 export JEPSEN_WORKLOAD
 export JEPSEN_TXN_FILE
