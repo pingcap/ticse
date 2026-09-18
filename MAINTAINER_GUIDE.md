@@ -434,9 +434,10 @@ Why this design exists:
 - Preserve keyspace/priority/task metadata at every spawn. Charge every poll
   independently of request diagnostics and RPC lifetime. High-priority
   internal work must remain accepted; its priority applies within a keyspace.
-- Lock/prewrite/commit batch checkpoints require asynchronous execution even
-  for local snapshots. They run between completed keys, outside short-lived
-  lock guards. A zero write-pool time slice disables the cooperative context
+- Batch-command and MVCC-scan checkpoints require asynchronous execution of
+  both read and write commands, including local snapshots. They run between
+  completed keys or iterator operations, outside short-lived lock guards.
+  A zero write-pool time slice disables the cooperative context
   for queue-only comparisons; it does not change read-pool slice semantics.
 - See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
 

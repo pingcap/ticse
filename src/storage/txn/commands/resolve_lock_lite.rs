@@ -60,12 +60,13 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
         // ti-client guarantees the size of resolve_keys will not too large, so no
         // necessary to control the write_size as ResolveLock.
         let mut released_locks = ReleasedLocks::new();
-        for key in self.resolve_keys {
+        for (index, key) in self.resolve_keys.into_iter().enumerate() {
             released_locks.push(if !self.commit_ts.is_zero() {
                 commit(&mut txn, &mut reader, key, self.commit_ts).await?
             } else {
                 cleanup(&mut txn, &mut reader, key, TimeStamp::zero(), false).await?
             });
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let known_txn_status = if !self.commit_ts.is_zero() {

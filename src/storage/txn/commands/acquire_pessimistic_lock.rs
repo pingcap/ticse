@@ -170,7 +170,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 }
                 Err(e) => return Err(Error::from(e)),
             }
-            super::check_write_batch_reschedule(index + 1).await;
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let new_acquired_locks = txn.take_new_locks();
