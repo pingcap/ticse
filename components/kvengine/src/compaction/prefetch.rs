@@ -201,13 +201,13 @@ impl PrefetchBuffer {
             self.release_segment(index);
             self.spawn_fetch(index + self.ring.len());
             index += 1;
-            self.cursor = Some(index);
             if index >= self.segments.len() {
                 return Err(Error::IaMgr(format!(
                     "prefetch: file {file_id} read of {len} bytes at {off} ran past the last \
                      segment"
                 )));
             }
+            self.cursor = Some(index);
         }
     }
 
@@ -747,11 +747,11 @@ mod tests {
             let first = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&first[..], &[0, 1, 2, 3]);
             assert_eq!(buffer.ring.len(), 2);
-            assert!(occupied_slot_count(&buffer) <= 2);
+            assert_eq!(occupied_slot_count(&buffer), 2);
 
             // Stepping forward keeps the window the same size.
             buffer.read(FILE_ID, 16, 4).await.unwrap();
-            assert!(occupied_slot_count(&buffer) <= 2);
+            assert_eq!(occupied_slot_count(&buffer), 2);
             assert_eq!(buffer.cursor, Some(1));
         });
     }
@@ -784,7 +784,8 @@ mod tests {
             let skipped = buffer.read(FILE_ID, 48, 4).await.unwrap();
             assert_eq!(&skipped[..], &[48, 49, 50, 51]);
             assert_eq!(buffer.cursor, Some(3));
-            assert!(occupied_slot_count(&buffer) <= 2);
+            // Segments 0 and 1 were released; segment 4 is past the end of the level.
+            assert_eq!(occupied_slot_count(&buffer), 1);
         });
     }
 
@@ -910,11 +911,12 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetched_file_bad_reads_error_instead_of_panicking() {
+    fn test_out_of_range_reads_error_instead_of_panicking() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
+            // `size` is `meta_off + meta.len()`, the same rule `open_sst_level` uses.
             let file = PrefetchedFile {
                 prefetcher: Arc::new(Prefetcher::new(segment_source.clone(), 1)),
                 buffer_ids: vec![],
@@ -1089,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetched_file_small_surface() {
+    fn test_prefetched_file_remaining_file_trait_methods() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let segment_source = no_cache_manager(&runtime, test_data());

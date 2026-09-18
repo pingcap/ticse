@@ -1317,8 +1317,10 @@ impl IaManagerCore {
         if old_main_cap != main_cap || old_small_cap != small_cap {
             if main_cap < old_main_cap || small_cap < old_small_cap {
                 // A no-cache manager has no queues to trim.
-                if let Some(Err(err)) = self.fifo.as_ref().map(|fifo| fifo.trim_to_capacity()) {
-                    error!("schedule queue capacity trim failed"; "err" => ?err);
+                if let Some(fifo) = &self.fifo {
+                    if let Err(err) = fifo.trim_to_capacity() {
+                        error!("schedule queue capacity trim failed"; "err" => ?err);
+                    }
                 }
             }
             ENGINE_IA_MAIN_QUEUE_CAPACITY.set(main_cap);

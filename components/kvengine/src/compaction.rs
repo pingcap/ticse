@@ -782,7 +782,7 @@ impl CompactionRequest {
         }
         let mut non_ia_input_size = self.input_size;
         let mut buffer_count = 0u64;
-        let mut subtract_ia_level = |level_ids: &[u64]| {
+        let mut account_ia_level = |level_ids: &[u64]| {
             let mut level_uses_ia = false;
             for file_meta in level_ids.iter().filter_map(|id| self.input_files.get(id)) {
                 if !file_meta.can_use_ia_for_compaction() {
@@ -802,17 +802,17 @@ impl CompactionRequest {
         match &self.compaction_tp {
             CompactionType::L0(c) => {
                 for l1 in &c.multi_cf_l1_tables {
-                    subtract_ia_level(l1);
+                    account_ia_level(l1);
                 }
             }
             CompactionType::L1Plus(c) => {
-                subtract_ia_level(&c.upper_level);
-                subtract_ia_level(&c.lower_level);
+                account_ia_level(&c.upper_level);
+                account_ia_level(&c.lower_level);
             }
             CompactionType::Major(c) => {
                 for cf_levels in c.ln_tables.values() {
                     for (_, level_ids) in cf_levels {
-                        subtract_ia_level(level_ids);
+                        account_ia_level(level_ids);
                     }
                 }
                 // One buffer per blob table, since each is read on its own.
@@ -832,14 +832,13 @@ impl CompactionRequest {
             _ => return self.input_size * 2,
         }
 
+        let prefetch_buffer_size = (prefetch_segments as u64 + 1) * segment_size;
         // TODO(hhwyt): the `+ input_size` output term is a worst case that only
         // binds when S3 uploads stall, because `persist_sst` spawns them without
         // a bound. Once uploads are capped at k in flight, replace it with
         // `min(input_size, (k + 2) * max_table_size)`. Staging worker PUT p99 is
         // 1.024 s for blob and 0.256 s for sst, which gives k = 3.
-        non_ia_input_size
-            + buffer_count * (prefetch_segments as u64 + 1) * segment_size
-            + self.input_size
+        non_ia_input_size + buffer_count * prefetch_buffer_size + self.input_size
     }
 }
 
@@ -9587,7 +9586,7 @@ mod tests {
     }
 
     /// Builds one WRITE_CF SST on `fs` and attaches it to `req`. Keys are
-    /// `(key_range.start + i) * 2 + key_base` over 2000 rows, several blocks
+    /// `(first_row + i) * 2 + key_base` for i in 0..2000, several blocks
     /// worth, so an IA read crosses segment boundaries. `versions > 1`
     /// adds older versions per key, which populates the old region.
     async fn build_sst_input(
@@ -9646,24 +9645,14 @@ mod tests {
         let mut upper = vec![];
         let mut lower = vec![];
         for file_index in 0..files_per_level {
-            for (level, key_base) in [(1usize, 0usize), (2, 1)] {
-                let file_id = 10 + level as u64 + file_index as u64 * 2;
-                build_sst_input(
-                    &mut req,
-                    fs,
-                    file_id,
-                    level,
-                    key_base,
-                    file_index * 2000,
-                    versions,
-                )
-                .await;
-                if level == 1 {
-                    upper.push(file_id);
-                } else {
-                    lower.push(file_id);
-                }
-            }
+            let first_row = file_index * 2000;
+            // L1 holds even keys and L2 odd keys, so the two levels interleave.
+            let upper_id = 11 + file_index as u64 * 2;
+            let lower_id = upper_id + 1;
+            build_sst_input(&mut req, fs, upper_id, 1, 0, first_row, versions).await;
+            build_sst_input(&mut req, fs, lower_id, 2, 1, first_row, versions).await;
+            upper.push(upper_id);
+            lower.push(lower_id);
         }
 
         req.compaction_tp = CompactionType::L1Plus(L1PlusCompaction {
@@ -10223,11 +10212,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        req.add_input_file(2, sst_meta(1, ReadableSize::mb(32).0));
-        assert_eq!(
-            req.memory_size(2, seg),
-            (input - ReadableSize::mb(32).0) + 2 * 3 * seg + input
-        );
+        let l1_size = ReadableSize::mb(32).0;
+        req.add_input_file(2, sst_meta(1, l1_size));
+        let expected_l0 = (input - l1_size) + 2 * 3 * seg + input;
+        assert_eq!(req.memory_size(2, seg), expected_l0);
         // Ids without metadata and IA-ineligible metas subtract nothing.
         if let CompactionType::L0(c) = &mut req.compaction_tp {
             c.multi_cf_l1_tables[0].push(9);
@@ -10243,10 +10231,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(
-            req.memory_size(2, seg),
-            (input - ReadableSize::mb(32).0) + 2 * 3 * seg + input
-        );
+        assert_eq!(req.memory_size(2, seg), expected_l0);
 
         // Major: ln levels and blob tables use IA, l0 stays whole.
         let mut req = CompactionRequest {
@@ -10271,6 +10256,8 @@ mod tests {
                 ..Default::default()
             },
         );
+        // 24 MiB is the 16 MiB ln table plus the 8 MiB blob; 3 buffers are 2 for
+        // the ln level plus 1 for the blob table.
         assert_eq!(
             req.memory_size(2, seg),
             (input - ReadableSize::mb(24).0) + 3 * 3 * seg + input

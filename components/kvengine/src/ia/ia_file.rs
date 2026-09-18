@@ -818,6 +818,7 @@ pub(crate) fn blob_segment_offsets(
     footer: &blobtable::builder::BlobFooter,
     segment_size: u64,
 ) -> Result<Vec<u64>> {
+    // A blob table's meta tail starts at its index, so the index is at offset 0.
     let index_data = meta.read(0, footer.index_len())?;
     let index = Index::new_for_blob(index_data)?;
     let mut builder = SegmentOffsetsBuilder::new(segment_size);
