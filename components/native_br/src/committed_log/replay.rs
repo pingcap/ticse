@@ -251,7 +251,7 @@ impl SegmentReplay {
                 region_entries
                     .entry(record.region_id)
                     .or_default()
-                    .push(restore_entry(&record));
+                    .push(restore_entry(record));
             }
         }
         let mut tasks = Vec::with_capacity(region_entries.len());

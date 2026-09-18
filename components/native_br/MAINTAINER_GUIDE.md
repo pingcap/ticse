@@ -424,8 +424,8 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
 - Restore validates the embedded cluster identity and per-Region block checksums
   while streaming segments directly into KVEngine recovery. Data files contain
   independently compressed Region blocks ordered by Region ID. For each data
-  file, the source uses the metadata index to issue one byte-range request from
-  the first selected block through the last, then decodes only selected Regions.
+  file, the source uses the minimum and maximum selected block offsets to issue
+  one byte-range request, then decodes only selected Regions.
   For each Region, indexes below the next expected index are duplicate delivery
   and are skipped, the exact next index is consumed, and a greater selected
   index fails as a hole. Completion also verifies that every Region reached its

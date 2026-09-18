@@ -16,6 +16,8 @@ syntax = "proto3";
 
 package rfpb;
 
+import "rustproto.proto";
+
 message ChangeSet {
     uint32 epoch_id = 1;
     uint32 delayed_epoches = 3;
@@ -136,7 +138,7 @@ message RaftEntryRecord {
     uint64 term = 3;
     uint32 entry_type = 4;
     uint32 proposal_context = 5;
-    bytes data = 6;
+    bytes data = 6 [(rustproto.carllerche_bytes_for_bytes_field) = true];
 }
 
 message RaftEntrySegmentDataFile {
@@ -149,12 +151,9 @@ message RaftEntrySegmentDataFile {
 
 message RaftEntrySegmentRegionBlock {
     uint64 region_id = 1;
-    uint64 first_index = 2;
-    uint64 last_index = 3;
     // Byte range of the independently compressed block in the data object.
-    uint64 compressed_offset = 4;
-    uint64 compressed_length = 5;
-    uint64 uncompressed_length = 6;
+    uint64 compressed_offset = 2;
+    uint64 compressed_length = 3;
 }
 
 message RaftEntrySegmentData {

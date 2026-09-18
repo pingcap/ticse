@@ -507,10 +507,10 @@ Per-Region committed-log export.
   orders staged Regions by ID and writes one data file per populated keyspace.
   Each Region is an independently checksummed and compressed entries-only
   `RaftEntrySegment` block. The main segment indexes every block's Region ID,
-  Raft index bounds, compressed offset and lengths. This lets a reader fetch one
-  byte-range envelope for a contiguous set of Region IDs and decode only its
-  assigned blocks. A baseline-only state does not create an empty segment
-  object. A publish freezes only that group while
+  compressed offset, and length. This lets a reader fetch the byte-range
+  envelope covering its assigned Regions and decode only those blocks. A
+  baseline-only state does not create an empty segment object. A publish freezes
+  only that group while
   later `Advance` tasks stage the next one. A full group publishes automatically;
   committed-log backup explicitly publishes the current partial group.
 - A committed-log backup request names Regions by ID and range version;
