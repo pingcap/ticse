@@ -73,8 +73,8 @@ fn l1_plus_request(
         input_size,
         ..Default::default()
     };
-    req.add_input_file(upper.0, upper.1.clone());
-    req.add_input_file(lower.0, lower.1.clone());
+    req.input_files.insert(upper.0, upper.1.clone());
+    req.input_files.insert(lower.0, lower.1.clone());
     req
 }
 

@@ -107,15 +107,11 @@ impl PrefetchBuffer {
         }
     }
 
-    fn ring_slot_of(&self, index: usize) -> usize {
-        index % self.ring.len()
-    }
-
     fn spawn_fetch(&mut self, index: usize) {
         if index >= self.segments.len() {
             return;
         }
-        let slot = self.ring_slot_of(index);
+        let slot = index % self.ring.len();
         let ident = self.segments[index];
         let ftype = self.ftype;
         let segment_source = self.segment_source.clone();
@@ -127,7 +123,7 @@ impl PrefetchBuffer {
 
     /// Releases the segment at `index` without reading it.
     fn release_segment(&mut self, index: usize) {
-        let slot = self.ring_slot_of(index);
+        let slot = index % self.ring.len();
         clear_slot(&mut self.ring[slot]);
     }
 
@@ -244,7 +240,7 @@ impl PrefetchBuffer {
     /// Waits for the segment at `index` and leaves it in the ring, so a second
     /// read inside the same segment does not refetch it.
     async fn wait_for_segment(&mut self, index: usize) -> Result<Bytes> {
-        let slot = self.ring_slot_of(index);
+        let slot = index % self.ring.len();
         if let Slot::Empty = self.ring[slot] {
             self.spawn_fetch(index);
         }

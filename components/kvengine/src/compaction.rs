@@ -467,6 +467,7 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
+        #[cfg(debug_assertions)]
         req.debug_assert_input_files_cover_inputs();
         let encryption_key = if !req.exported_encryption_meta.is_empty() {
             Some(
@@ -729,19 +730,12 @@ impl CompactionRequest {
         ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default()
     }
 
-    pub fn add_input_file(&mut self, file_id: u64, file_meta: FileMeta) {
-        self.input_files.insert(file_id, file_meta);
-    }
-
     /// Every input id the compactor may read through IA must carry a
-    /// `FileMeta`. A missed `add_input_file` at a request-building site costs
-    /// no error and no test failure of its own — it just silently reads the
-    /// file whole — so this runs under every debug build that compacts
-    /// anything.
+    /// `FileMeta`. A request-building site that misses its `input_files` entry
+    /// costs no error and no test failure of its own — it just silently reads
+    /// the file whole — so this runs under every debug build that compacts.
+    #[cfg(debug_assertions)]
     fn debug_assert_input_files_cover_inputs(&self) {
-        if !cfg!(debug_assertions) {
-            return;
-        }
         let mut expected_ids: Vec<u64> = vec![];
         match &self.compaction_tp {
             CompactionType::L0(c) => {
@@ -763,10 +757,10 @@ impl CompactionRequest {
             .into_iter()
             .filter(|id| !self.input_files.contains_key(id))
             .collect();
-        debug_assert!(
+        assert!(
             missing.is_empty(),
             "{} compaction inputs have no FileMeta: {:?}. A request-building site is \
-             missing an add_input_file call.",
+             missing its input_files entry.",
             self.get_tag(),
             missing
         );
@@ -2502,7 +2496,7 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            req.add_input_file(l0.id(), l0_input_file_meta(l0));
+            req.input_files.insert(l0.id(), l0_input_file_meta(l0));
             if l0.size() > l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64 {
                 estimated_blob_size += l0.size()
                     - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
@@ -2529,7 +2523,8 @@ impl Engine {
                     continue;
                 }
                 l1_tbls.push(tbl.id());
-                req.add_input_file(tbl.id(), sst_input_file_meta(tbl, cf, 1));
+                req.input_files
+                    .insert(tbl.id(), sst_input_file_meta(tbl, cf, 1));
                 total_size += tbl.size();
                 if tbl.size()
                     > tbl.entries as u64 * self.opts.blob_table_build_options.min_blob_size as u64
@@ -2776,10 +2771,12 @@ impl Engine {
         // wire slot an id goes into, so `FileMeta.level` must stay the table's real
         // level, which is what `can_use_ia()` tests.
         for tbl in &upper_level_candidates[upper_left_idx..upper_right_idx] {
-            req.add_input_file(tbl.id(), sst_input_file_meta(tbl, cf as usize, level - 1));
+            req.input_files
+                .insert(tbl.id(), sst_input_file_meta(tbl, cf as usize, level - 1));
         }
         for tbl in &lower_tables[lower_left_idx..lower_right_idx] {
-            req.add_input_file(tbl.id(), sst_input_file_meta(tbl, cf as usize, level));
+            req.input_files
+                .insert(tbl.id(), sst_input_file_meta(tbl, cf as usize, level));
         }
         let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
@@ -3043,18 +3040,20 @@ impl Engine {
                 ssts_for_cf.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
                 total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
                 for tbl in lh.tables.as_slice() {
-                    req.add_input_file(tbl.id(), sst_input_file_meta(tbl, cf, lh.level));
+                    req.input_files
+                        .insert(tbl.id(), sst_input_file_meta(tbl, cf, lh.level));
                 }
             }
             ln_tables.insert(cf, ssts_for_cf);
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         for l0 in data.l0_tbls.iter() {
-            req.add_input_file(l0.id(), l0_input_file_meta(l0));
+            req.input_files.insert(l0.id(), l0_input_file_meta(l0));
         }
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         for (&id, tbl) in data.blob_tbl_map.iter() {
-            req.add_input_file(id, FileMeta::from_blob_table(&tbl.to_blob_create()));
+            req.input_files
+                .insert(id, FileMeta::from_blob_table(&tbl.to_blob_create()));
         }
 
         let no_skip = (|| {
@@ -9619,7 +9618,7 @@ mod tests {
         fs.create(file_id, data, dfs::Options::default())
             .await
             .unwrap();
-        req.add_input_file(
+        req.input_files.insert(
             file_id,
             FileMeta {
                 cf: WRITE_CF as i8,
@@ -9718,7 +9717,7 @@ mod tests {
             ..Default::default()
         };
         if with_meta {
-            req.add_input_file(
+            req.input_files.insert(
                 1,
                 FileMeta {
                     cf: WRITE_CF as i8,
@@ -10085,7 +10084,7 @@ mod tests {
         fs.create(blob_id, blob_data, dfs::Options::default())
             .await
             .unwrap();
-        req.add_input_file(
+        req.input_files.insert(
             blob_id,
             FileMeta {
                 cf: -1,
@@ -10106,7 +10105,7 @@ mod tests {
         fs.create(sst_id, data, dfs::Options::default())
             .await
             .unwrap();
-        req.add_input_file(
+        req.input_files.insert(
             sst_id,
             FileMeta {
                 cf: WRITE_CF as i8,
@@ -10157,7 +10156,8 @@ mod tests {
         fs.create(l0_id, data, dfs::Options::default())
             .await
             .unwrap();
-        req.add_input_file(l0_id, FileMeta::from_l0_table(&l0_create));
+        req.input_files
+            .insert(l0_id, FileMeta::from_l0_table(&l0_create));
 
         req.compaction_tp = CompactionType::L0(L0Compaction {
             gc_safe_point: 0,
@@ -10213,7 +10213,7 @@ mod tests {
             ..Default::default()
         };
         let l1_size = ReadableSize::mb(32).0;
-        req.add_input_file(2, sst_meta(1, l1_size));
+        req.input_files.insert(2, sst_meta(1, l1_size));
         let expected_l0 = (input - l1_size) + 2 * 3 * seg + input;
         assert_eq!(req.memory_size(2, seg), expected_l0);
         // Ids without metadata and IA-ineligible metas subtract nothing.
@@ -10221,7 +10221,7 @@ mod tests {
             c.multi_cf_l1_tables[0].push(9);
             c.multi_cf_l1_tables[1].push(10);
         }
-        req.add_input_file(
+        req.input_files.insert(
             10,
             FileMeta {
                 // LOCK_CF never uses IA.
@@ -10246,8 +10246,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        req.add_input_file(3, sst_meta(2, ReadableSize::mb(16).0));
-        req.add_input_file(
+        req.input_files
+            .insert(3, sst_meta(2, ReadableSize::mb(16).0));
+        req.input_files.insert(
             4,
             FileMeta {
                 cf: -1,
@@ -10273,7 +10274,8 @@ mod tests {
             )),
             ..Default::default()
         };
-        req.add_input_file(5, sst_meta(1, ReadableSize::mb(32).0));
+        req.input_files
+            .insert(5, sst_meta(1, ReadableSize::mb(32).0));
         assert_eq!(req.memory_size(2, seg), input * 2);
 
         // A shape the walk does not know falls back to the whole-file amount.
@@ -10282,10 +10284,12 @@ mod tests {
             compaction_tp: CompactionType::Unknown,
             ..Default::default()
         };
-        req.add_input_file(5, sst_meta(1, ReadableSize::mb(32).0));
+        req.input_files
+            .insert(5, sst_meta(1, ReadableSize::mb(32).0));
         assert_eq!(req.memory_size(2, seg), input * 2);
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn test_input_files_cover_check_accepts_complete_requests() {
         let meta = |level: u8| FileMeta {
@@ -10307,8 +10311,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        req.add_input_file(1, meta(1));
-        req.add_input_file(2, meta(2));
+        req.input_files.insert(1, meta(1));
+        req.input_files.insert(2, meta(2));
         req.debug_assert_input_files_cover_inputs();
 
         let mut req = CompactionRequest {
@@ -10322,8 +10326,8 @@ mod tests {
             }),
             ..Default::default()
         };
-        req.add_input_file(3, FileMeta::default());
-        req.add_input_file(4, meta(1));
+        req.input_files.insert(3, FileMeta::default());
+        req.input_files.insert(4, meta(1));
         req.debug_assert_input_files_cover_inputs();
 
         let mut req = CompactionRequest {
@@ -10337,9 +10341,9 @@ mod tests {
             }),
             ..Default::default()
         };
-        req.add_input_file(5, FileMeta::default());
-        req.add_input_file(6, meta(2));
-        req.add_input_file(8, FileMeta::default());
+        req.input_files.insert(5, FileMeta::default());
+        req.input_files.insert(6, meta(2));
+        req.input_files.insert(8, FileMeta::default());
         req.debug_assert_input_files_cover_inputs();
 
         // Shapes with no attach sites are exempt.
@@ -10372,7 +10376,7 @@ mod tests {
         assert!(req.input_files.is_empty());
 
         let mut req = CompactionRequest::default();
-        req.add_input_file(
+        req.input_files.insert(
             7,
             FileMeta {
                 cf: WRITE_CF as i8,

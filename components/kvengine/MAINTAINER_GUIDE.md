@@ -983,7 +983,7 @@ the memory limiter admits work it cannot hold.
 
 How it fits together:
 
-- The tikv-server attaches a `FileMeta` per input (`add_input_file`) at the L0,
+- The tikv-server attaches a `FileMeta` per input (`input_files`) at the L0,
   L1Plus and Major request-building sites; the in-place sites attach nothing.
   `debug_assert_input_files_cover_inputs` catches a missed site in debug
   builds, a `warn!` catches it at runtime.
