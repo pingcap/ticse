@@ -1,15 +1,18 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{path::PathBuf, str::FromStr, sync::atomic::Ordering, time::Duration};
+use std::{future::Future, path::PathBuf, str::FromStr, sync::atomic::Ordering, time::Duration};
 
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, tpc::Tpc};
-use tikv_util::{info, time::Instant};
+use tikv_util::{config::ReadableDuration, info, time::Instant};
 
 use crate::{Running, TPCC_COUNTER, env_param};
 
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
+pub(crate) const TPCC_COMMAND_TIMEOUT_ENV_KEY: &str = "TPCC_COMMAND_TIMEOUT";
+const FINAL_CHECK_RETRY_LIMIT: usize = 30;
+const FINAL_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 pub(crate) const TPCC_TABLES: &[&str] = &[
     "customer",
@@ -57,7 +60,8 @@ pub(crate) async fn prepare_tpcc(
                     .password(&params.password)
                     .db(&db)
                     .warehouses(TPCC_WAREHOUSES)
-                    .max_procs(TPCC_MAX_PROCS);
+                    .max_procs(TPCC_MAX_PROCS)
+                    .command_timeout(tpcc_command_timeout());
 
                 let conn_string = params.conn_string("test");
                 let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
@@ -74,7 +78,7 @@ pub(crate) async fn prepare_tpcc(
                 }
 
                 tpc.prepare(TPCC_THREADS).await.unwrap();
-                tpc.check().await.unwrap();
+                tpc.check(false).await.unwrap();
 
                 // Use txn file during preparation only. As using optimistic transaction for
                 // TPC-C will meet lots of write conflicts.
@@ -137,22 +141,99 @@ pub(crate) fn spawn_tpcc(
                     .password(&params.password)
                     .db(&db)
                     .warehouses(TPCC_WAREHOUSES)
-                    .max_procs(TPCC_MAX_PROCS);
+                    .max_procs(TPCC_MAX_PROCS)
+                    .command_timeout(tpcc_command_timeout());
 
                 let txns = tpc
                     .run(TPCC_THREADS, false, true, run_duration)
                     .await
                     .unwrap();
                 TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-                tpc.check().await.unwrap();
+                tpc.check(true).await.unwrap();
             }
         }
         info!("tpcc workload exit"; "dur" => ?start_time.saturating_elapsed());
     })
 }
 
+pub(crate) async fn final_check_tpcc(
+    tc: &TidbCluster,
+    keyspace_manager: &KeyspaceManager,
+    tpc_bin: &str,
+    concurrency: usize,
+) {
+    let tpc_bin = PathBuf::from_str(tpc_bin).unwrap();
+    let keyspace_ids = keyspace_manager.get_all_keyspaces();
+    for (tpc_idx, keyspace_id) in final_check_targets(&keyspace_ids, concurrency) {
+        let db = db_name_by_tpc_idx(tpc_idx);
+        let keyspace_name = keyspace_manager
+            .get_keyspace_meta(keyspace_id)
+            .unwrap()
+            .name();
+        let tag = format!("tpcc-final-{}[{}]-{}", keyspace_id, keyspace_name, tpc_idx);
+        let tidb_idx = TidbCluster::get_idx_by_keyspace_name(&keyspace_name);
+        let params = tc.tidb.conn_params(tidb_idx);
+        let mut tpc = Tpc::new(tag.clone(), tpc_bin.clone());
+        tpc.tpcc()
+            .host(&params.host)
+            .port(params.port)
+            .user(&params.user)
+            .password(&params.password)
+            .db(&db)
+            .warehouses(TPCC_WAREHOUSES)
+            .max_procs(TPCC_MAX_PROCS)
+            .command_timeout(tpcc_command_timeout());
+
+        retry_final_check(&tag, || tpc.check(false)).await;
+    }
+}
+
+fn final_check_targets(
+    keyspace_ids: &[u32],
+    concurrency: usize,
+) -> impl Iterator<Item = (usize, u32)> + '_ {
+    (0..concurrency).flat_map(move |tpc_idx| {
+        keyspace_ids
+            .iter()
+            .copied()
+            .map(move |keyspace_id| (tpc_idx, keyspace_id))
+    })
+}
+
+async fn retry_final_check<F, Fut, E>(tag: &str, mut check: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+    E: std::fmt::Debug,
+{
+    let mut retry = 0;
+    while retry <= FINAL_CHECK_RETRY_LIMIT {
+        retry += 1;
+        match check().await {
+            Ok(()) => return,
+            Err(err) => {
+                info!("{} final check failed, retry", tag; "err" => ?err);
+                tokio::time::sleep(FINAL_CHECK_RETRY_INTERVAL).await;
+            }
+        }
+    }
+    panic!("tpcc: final check retry limit exceeded");
+}
+
 pub(crate) fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
     format!("tpcc_{tpc_idx}")
+}
+
+/// Returns the timeout of TPC-C commands (prepare/run/check).
+///
+/// The timeout can be overridden by the `TPCC_COMMAND_TIMEOUT` env (a readable
+/// duration, e.g. "600s"); otherwise 300 seconds is used.
+pub(crate) fn tpcc_command_timeout() -> Duration {
+    std::env::var(TPCC_COMMAND_TIMEOUT_ENV_KEY)
+        .ok()
+        .map(|value| value.parse::<ReadableDuration>().unwrap())
+        .unwrap_or(ReadableDuration::secs(300))
+        .0
 }
 
 pub(crate) fn check_tpc_binary(tpc_bin: &str) {
