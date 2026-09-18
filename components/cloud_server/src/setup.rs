@@ -314,6 +314,7 @@ fn configured_memory_usage_throttling_level(
     configured_memory_usage_limit: Option<ReadableSize>,
 ) -> u64 {
     let total_mem_quota = configured_memory_usage_limit
+        .filter(|limit| limit.0 != 0)
         .map(|limit| limit.0)
         .unwrap_or_else(SysQuota::memory_limit_in_bytes);
     (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64
@@ -733,6 +734,14 @@ mod tests {
         assert_eq!(
             memory_usage_over_throttling_level().unwrap().1,
             expected_throttling_level
+        );
+    }
+
+    #[test]
+    fn test_zero_memory_usage_limit_uses_default_throttling_level() {
+        assert_eq!(
+            configured_memory_usage_throttling_level(Some(ReadableSize(0))),
+            configured_memory_usage_throttling_level(None)
         );
     }
 

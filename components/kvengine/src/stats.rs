@@ -220,7 +220,8 @@ pub struct ColumnarStatusResp {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct StorageClassStatusResp {
-    /// Local replicas whose applied storage class matches the requested target.
+    /// Local replicas whose applied immediate tier matches the requested
+    /// target and have no pending or transiting entry in the schema worker.
     pub ready: u64,
     /// Local replicas that overlap the physical table range.
     pub total: u64,
@@ -534,12 +535,15 @@ impl super::Engine {
         }
     }
 
-    /// Collects the storage class status of the given local replicas.
+    /// Collects the immediate storage class tier of the given local replicas.
+    ///
+    /// Lifecycle transition rules do not affect readiness because they control
+    /// future file transitions rather than the currently applied default tier.
     pub fn collect_storage_class_status(
         &self,
         keyspace_id: u32,
         table_id: i64,
-        target: StorageClassSpec,
+        target: StorageClass,
         shard_ids: Vec<u64>,
     ) -> StorageClassStatusResp {
         let prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -551,17 +555,22 @@ impl super::Engine {
             InnerKey::from_outer_end_key(&table_upper_key),
             false,
         );
+        let target = normalized_storage_class_tier(target);
         let mut resp = StorageClassStatusResp::default();
         for shard_id in shard_ids {
             if let Some(shard) = self.get_shard(shard_id) {
-                if !shard.is_active()
-                    || shard.keyspace_id != keyspace_id
-                    || !shard.overlap_bound(table_bound)
-                {
+                // `active` controls leader-only background work. Followers
+                // still contribute their applied tier.
+                if shard.keyspace_id != keyspace_id || !shard.overlap_bound(table_bound) {
                     continue;
                 }
                 resp.total += 1;
-                if shard.get_storage_class_spec() == target {
+                let pending_ops = shard.pending_ops.read().unwrap();
+                if pending_ops.storage_class_transition_pending {
+                    continue;
+                }
+                let applied_tier = pending_ops.storage_class_spec.default_tier;
+                if normalized_storage_class_tier(applied_tier) == target {
                     resp.ready += 1;
                 }
             }
@@ -595,6 +604,13 @@ impl super::Engine {
                 .then(a.index_id.cmp(&b.index_id))
         });
         Ok(res_vec)
+    }
+}
+
+fn normalized_storage_class_tier(tier: StorageClass) -> StorageClass {
+    match tier {
+        StorageClass::Standard => StorageClass::Unspecified,
+        tier => tier,
     }
 }
 
@@ -1402,6 +1418,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use schema::schema::StorageClassTransitRule;
+
     use super::*;
     use crate::{
         LOCK_CF, STORAGE_CLASS_KEY,
@@ -1552,59 +1572,72 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_storage_class_status() {
+    fn test_collect_storage_class_status_uses_worker_state_and_immediate_tier() {
         let (engine, _) = new_test_engine_api_v2();
         let table_id = 42;
-        let ia_target = StorageClassSpec::from(StorageClass::Ia);
-
-        let status =
-            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
-        assert_eq!(status.ready, 0);
-        assert_eq!(status.total, 1);
-
+        let ia_spec = StorageClassSpec::from(StorageClass::Ia);
         let shard = engine.get_shard(1).unwrap();
-        shard.set_property(STORAGE_CLASS_KEY, &ia_target.marshal());
-        let status =
-            engine.collect_storage_class_status(KEYSPACE_ID, table_id, ia_target.clone(), vec![1]);
+        let collect =
+            |target| engine.collect_storage_class_status(KEYSPACE_ID, table_id, target, vec![1]);
+
+        // Followers can report their applied tier without a schema-worker check.
+        assert_eq!(shard.get_checked_schema_ver(), 0);
+        let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 1);
         assert_eq!(status.total, 1);
 
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClassSpec::default(),
-            vec![1],
-        );
+        // An old matching tier is not ready while the worker tracks a conversion.
+        shard.set_storage_class_transition_pending(true);
+        let status = collect(StorageClass::Standard);
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
-        shard.set_property(STORAGE_CLASS_KEY, &StorageClassSpec::default().marshal());
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClassSpec::default(),
-            vec![1],
-        );
+        // Applying the target still waits for the worker to observe completion.
+        shard.set_property(STORAGE_CLASS_KEY, &ia_spec.marshal());
+        let status = collect(StorageClass::Ia);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        shard.set_storage_class_transition_pending(false);
+        let status = collect(StorageClass::Ia);
         assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+        let json = serde_json::to_value(&status).unwrap();
+        assert_eq!(json, serde_json::json!({ "ready": 1, "total": 1 }));
+
+        let status = collect(StorageClass::Standard);
+        assert_eq!(status.ready, 0);
+        assert_eq!(status.total, 1);
+
+        // Future lifecycle transitions do not block the immediate STANDARD tier.
+        let standard_with_ia_rule = StorageClassSpec {
+            default_tier: StorageClass::Unspecified,
+            transit_rules: vec![StorageClassTransitRule {
+                tier: StorageClass::Ia,
+                transit_after: Duration::from_secs(86400),
+            }],
+        };
+        shard.set_property(STORAGE_CLASS_KEY, &standard_with_ia_rule.marshal());
+        let status = collect(StorageClass::Standard);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
+
+        let status = collect(StorageClass::Ia);
+        assert_eq!(status.ready, 0);
         assert_eq!(status.total, 1);
 
         let status = engine.collect_storage_class_status(
             KEYSPACE_ID + 1,
             table_id,
-            StorageClassSpec::default(),
+            StorageClass::Standard,
             vec![1],
         );
         assert_eq!(status.ready, 0);
         assert_eq!(status.total, 0);
 
         shard.set_active(false);
-        let status = engine.collect_storage_class_status(
-            KEYSPACE_ID,
-            table_id,
-            StorageClassSpec::default(),
-            vec![1],
-        );
-        assert_eq!(status.ready, 0);
-        assert_eq!(status.total, 0);
+        let status = collect(StorageClass::Standard);
+        assert_eq!(status.ready, 1);
+        assert_eq!(status.total, 1);
     }
 }
