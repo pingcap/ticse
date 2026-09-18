@@ -92,15 +92,21 @@ mod linux {
         fn disk_stat(dev: &Self::DiskID) -> Result<Option<DiskStat>, String> {
             let path = "/proc/diskstats";
             let lines = read_to_string(path).map_err(|e| format!("open({}): {}", path, e))?;
-            for line in lines.split('\n').map(|x| x.trim()) {
-                let stat = procfs::DiskStat::from_line(line)
-                    .map_err(|e| format!("parse disk stat: {}", e))?;
-                if stat.major as u32 == dev.0 && stat.minor as u32 == dev.1 {
-                    return Ok(Some(stat.into()));
-                }
-            }
-            Err(format!("disk stat for {}:{} not found", dev.0, dev.1))
+            parse_disk_stat(&lines, dev)
         }
+    }
+
+    fn parse_disk_stat(contents: &str, dev: &(u32, u32)) -> Result<Option<DiskStat>, String> {
+        // A trailing newline is not a disk record. In particular, a device
+        // absent from procfs must reach the not-found result below.
+        for line in contents.lines() {
+            let stat =
+                procfs::DiskStat::from_line(line).map_err(|e| format!("parse disk stat: {}", e))?;
+            if stat.major as u32 == dev.0 && stat.minor as u32 == dev.1 {
+                return Ok(Some(stat.into()));
+            }
+        }
+        Err(format!("disk stat for {}:{} not found", dev.0, dev.1))
     }
 
     pub fn self_thread_inspector() -> Result<Impl, String> {
@@ -122,6 +128,45 @@ mod linux {
                 return Err(format!("fstat errno: {}", errno));
             }
             Ok((libc::major(stat.st_dev), libc::minor(stat.st_dev)))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::parse_disk_stat;
+
+        const DISK_STATS: &str = "   8 0 sda 10 2 30 40 50 6 70 80 0 100 110\n\
+                                    8 16 sdb 20 3 40 50 60 7 80 90 0 110 120\n";
+
+        #[test]
+        fn test_disk_stat_parses_matching_device() {
+            let stat = parse_disk_stat(DISK_STATS, &(8, 16)).unwrap().unwrap();
+            assert_eq!(stat.reads, 20);
+            assert_eq!(stat.time_reading, 50);
+            assert_eq!(stat.writes, 60);
+            assert_eq!(stat.time_writing, 90);
+            assert_eq!(stat.sectors_read, 40);
+            assert_eq!(stat.sectors_write, 80);
+        }
+
+        #[test]
+        fn test_disk_stat_missing_device_handles_trailing_newline() {
+            for contents in [DISK_STATS, DISK_STATS.trim_end(), ""] {
+                assert_eq!(
+                    parse_disk_stat(contents, &(0, 42)).unwrap_err(),
+                    "disk stat for 0:42 not found",
+                );
+            }
+        }
+
+        #[test]
+        fn test_disk_stat_rejects_malformed_record() {
+            let contents = format!("{}invalid disk record\n", DISK_STATS);
+            assert!(
+                parse_disk_stat(&contents, &(0, 42))
+                    .unwrap_err()
+                    .starts_with("parse disk stat:"),
+            );
         }
     }
 }
@@ -171,7 +216,12 @@ mod tests {
 
     #[test]
     fn test_thread_inspector_disk_stat() {
-        let device = ThreadInspectorImpl::get_device(".").unwrap().unwrap();
-        assert!(ThreadInspectorImpl::disk_stat(&device).unwrap().is_some());
+        // A container's working directory may be on overlayfs or tmpfs, whose
+        // st_dev is absent from diskstats. Query a device actually exported by
+        // procfs; an empty device list is valid in a restricted namespace.
+        if let Some(disk) = procfs::diskstats().unwrap().first() {
+            let device = (disk.major as u32, disk.minor as u32);
+            assert!(ThreadInspectorImpl::disk_stat(&device).unwrap().is_some());
+        }
     }
 }
