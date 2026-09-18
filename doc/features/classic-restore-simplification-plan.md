@@ -1,6 +1,6 @@
 # Classic Restore 简化方案
 
-日期：2026-09-18。状态：待实施；本文只制定方案，不代表代码已删除或回归已通过。
+日期：2026-09-18。状态：第一批 A～E 实现与本轮验证执行完成，数据/时序检查通过；严格 Clippy 为 **NOT_CLEAN**，部分故障日志为 **NEEDS_REVIEW**，未完整放行。B1/B2 未实施。实际版本和断言迁移见[执行记录](classic-restore-simplification-progress.md)，分层验证结论及证据见[本轮验收报告](classic-restore-simplification-validation.md)。
 
 代码基线：CSE `d24de9c42b565de9966541b719cf0f88a5372118`。行为依据为[精简前 E2E 验收报告](classic-restore-e2e-acceptance-report.md)，测试方法见[E2E 方案](classic-restore-e2e-before-simplification.md)。实施时记录实际起点及已有工作区修改，保留测试工具、用户的依赖覆盖和冻结证据。
 
