@@ -175,7 +175,6 @@ fn pipeline_error_category(error: &PrepareExecutionError) -> &'static str {
         PrepareExecutionError::InvalidInput { .. } => "invalid-input",
         PrepareExecutionError::TargetMismatch { .. } => "target-mismatch",
         PrepareExecutionError::Unsupported { .. } => "unsupported",
-        PrepareExecutionError::Conflict { .. } => "conflict",
         PrepareExecutionError::Corruption { .. } => "corruption",
         PrepareExecutionError::Cancelled => "cancelled",
         PrepareExecutionError::ResultTooLarge => "result-too-large",

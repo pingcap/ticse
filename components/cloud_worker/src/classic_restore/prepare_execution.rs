@@ -161,8 +161,7 @@ async fn build_and_publish_outputs_with_limit(
             meta_offset: file.meta_offset,
         };
         let file_max_ts = file.max_ts;
-        // `Bytes::from(Vec<u8>)` takes ownership without copying. Every clone in
-        // `publish_sst` therefore shares this same immutable backing allocation.
+        // Transfer the completed SST to DFS without copying its bytes.
         let data = Bytes::from(file.data);
         append_and_publish_output(&mut result, target, output, file_max_ts, data).await?;
         output_count += 1;
@@ -247,7 +246,6 @@ mod tests {
     enum Event {
         Allocate(u64),
         PutSst { file_id: u64, data: Bytes },
-        ReadSst { file_id: u64 },
         SizeSst { file_id: u64 },
     }
 
@@ -255,6 +253,7 @@ mod tests {
     enum PutAction {
         Success,
         FailBeforeCommit,
+        CommitThenFail,
     }
 
     #[derive(Clone, Copy)]
@@ -327,24 +326,13 @@ mod tests {
                     Ok(())
                 }
                 PutAction::FailBeforeCommit => Err(TargetStoreError::Dependency),
+                PutAction::CommitThenFail => {
+                    state.data.insert(file_id, data);
+                    Err(TargetStoreError::Classified(
+                        rfstore::store::classic_restore::worker_protocol::ErrorReason::DependencyUnavailable,
+                    ))
+                }
             }
-        }
-
-        async fn read_sst(
-            &self,
-            file_id: u64,
-            max_bytes: u64,
-            _hint: DfsWriteHint,
-        ) -> Result<Bytes, TargetStoreError> {
-            self.events.lock().unwrap().push(Event::ReadSst { file_id });
-            let state = self.state.lock().unwrap();
-            let data = state
-                .data
-                .get(&file_id)
-                .cloned()
-                .ok_or(TargetStoreError::NotFound)?;
-            let end = std::cmp::min(data.len() as u64, max_bytes) as usize;
-            Ok(data.slice(..end))
         }
 
         async fn size_sst(
@@ -506,11 +494,10 @@ mod tests {
             let ordered = target
                 .events()
                 .into_iter()
-                .filter_map(|event| match event {
-                    Event::Allocate(file_id) => Some(("allocate", file_id)),
-                    Event::PutSst { file_id, .. } => Some(("put", file_id)),
-                    Event::SizeSst { file_id } => Some(("size", file_id)),
-                    _ => None,
+                .map(|event| match event {
+                    Event::Allocate(file_id) => ("allocate", file_id),
+                    Event::PutSst { file_id, .. } => ("put", file_id),
+                    Event::SizeSst { file_id } => ("size", file_id),
                 })
                 .collect::<Vec<_>>();
             assert_eq!(
@@ -645,14 +632,14 @@ mod tests {
         let target = TargetFixture::new([6001]);
         target
             .store
-            .push_put_sst_actions([PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]);
+            .push_put_sst_actions([PutAction::FailBeforeCommit]);
 
         let error = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap_err();
 
         assert!(matches!(
             error,
             PrepareExecutionError::Dependency {
-                operation: "confirm target SST PUT"
+                operation: "publish target SST"
             }
         ));
         assert_eq!(
@@ -669,26 +656,51 @@ mod tests {
                 .iter()
                 .filter(|event| matches!(event, Event::PutSst { .. }))
                 .count(),
-            2
+            1
         );
         assert!(target.store.data().is_empty());
         source.assert_importer_clean(&plan);
     }
 
     #[test]
-    fn test_upload_failure_cleans_source_without_returning_result() {
-        let source = ExternalLegacySstFixture::new();
-        let (plan, _) = source.download_plan();
-        let target = TargetFixture::new([7001]);
-        target
-            .store
-            .push_put_sst_actions([PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]);
+    fn test_upload_failure_after_partial_publication_cleans_source_without_result() {
+        for commit_before_error in [false, true] {
+            let source = ExternalLegacySstFixture::new();
+            let (plan, _) = source.download_plan();
+            let target = TargetFixture::new([7001, 7002]);
+            target.store.push_put_sst_actions([
+                PutAction::Success,
+                if commit_before_error {
+                    PutAction::CommitThenFail
+                } else {
+                    PutAction::FailBeforeCommit
+                },
+            ]);
 
-        let error = run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap_err();
+            let error =
+                run_prepare(&source, &plan, &target, &CancellationToken::new()).unwrap_err();
 
-        assert!(matches!(error, PrepareExecutionError::Dependency { .. }));
-        assert!(target.store.data().is_empty());
-        source.assert_importer_clean(&plan);
+            if commit_before_error {
+                assert!(matches!(error, PrepareExecutionError::Classified {
+                    reason: rfstore::store::classic_restore::worker_protocol::ErrorReason::DependencyUnavailable,
+                    ..
+                }));
+            } else {
+                assert!(matches!(error, PrepareExecutionError::Dependency { .. }));
+            }
+            let events = target.events();
+            assert_eq!(events.len(), 5);
+            assert!(matches!(events[0], Event::Allocate(7001)));
+            assert!(matches!(events[1], Event::PutSst { file_id: 7001, .. }));
+            assert!(matches!(events[2], Event::SizeSst { file_id: 7001 }));
+            assert!(matches!(events[3], Event::Allocate(7002)));
+            assert!(matches!(events[4], Event::PutSst { file_id: 7002, .. }));
+            let data = target.store.data();
+            assert!(data.contains_key(&7001));
+            assert_eq!(data.contains_key(&7002), commit_before_error);
+            assert_eq!(data.len(), if commit_before_error { 2 } else { 1 });
+            source.assert_importer_clean(&plan);
+        }
     }
 
     #[test]

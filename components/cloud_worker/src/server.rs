@@ -521,11 +521,6 @@ fn prepare_pipeline_error_response(error: &PrepareExecutionError) -> Response<Bo
             PrepareRequestMetricResult::Unsupported,
             "unsupported classic restore prepare execution",
         ),
-        PrepareExecutionError::Conflict { .. } => (
-            ErrorReason::OutputConflict,
-            PrepareRequestMetricResult::Conflict,
-            "classic restore prepare output conflicts with an existing object",
-        ),
         PrepareExecutionError::Corruption { .. } => (
             ErrorReason::Corruption,
             PrepareRequestMetricResult::Corruption,
@@ -622,7 +617,6 @@ enum PrepareRequestMetricResult {
     Busy,
     ExecutionFailed,
     Cancelled,
-    Conflict,
     Corruption,
     Internal,
     TargetMismatch,
@@ -676,9 +670,6 @@ fn record_prepare_request_result(result: PrepareRequestMetricResult) {
             .inc(),
         PrepareRequestMetricResult::Cancelled => {
             CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.cancelled.inc()
-        }
-        PrepareRequestMetricResult::Conflict => {
-            CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.conflict.inc()
         }
         PrepareRequestMetricResult::Corruption => {
             CLASSIC_RESTORE_PREPARE_REQUESTS_TOTAL.corruption.inc()
@@ -1915,12 +1906,6 @@ mod tests {
                     feature: "test marker must not be returned",
                 }),
                 StatusCode::UNPROCESSABLE_ENTITY,
-            ),
-            (
-                ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Conflict {
-                    object: "test marker must not be returned",
-                }),
-                StatusCode::CONFLICT,
             ),
             (
                 ClassicRestoreServiceError::Pipeline(PrepareExecutionError::Corruption {
