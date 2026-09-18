@@ -36,7 +36,7 @@ impl Tpc {
             path,
             arguments: HashMap::new(),
             workload: "tpcc".to_owned(),
-            command_timeout: Duration::from_secs(60),
+            command_timeout: Duration::from_secs(30),
         }
     }
 
@@ -263,13 +263,26 @@ async fn output_with_deadline(mut cmd: Command, deadline: Duration) -> Result<pr
     let status = match tokio::time::timeout(deadline, collect_output).await {
         Ok(result) => result?,
         Err(_) => {
-            if let Err(err) = child.start_kill() {
-                if child.try_wait()?.is_none() {
-                    return Err(err.into());
-                }
+            let cleanup_error = match child.start_kill() {
+                Ok(()) => child
+                    .wait()
+                    .await
+                    .err()
+                    .map(|err| format!("failed to reap go-tpc: {err}")),
+                Err(kill_err) => match child.try_wait() {
+                    Ok(Some(_)) => None,
+                    Ok(None) => Some(format!("failed to kill go-tpc: {kill_err}")),
+                    Err(wait_err) => Some(format!(
+                        "failed to kill go-tpc: {kill_err}; failed to inspect go-tpc: {wait_err}"
+                    )),
+                },
+            };
+            let mut message = format!("go-tpc timed out after {:?}", deadline);
+            if let Some(cleanup_error) = cleanup_error {
+                message.push_str("; ");
+                message.push_str(&cleanup_error);
             }
-            child.wait().await?;
-            return Err(box_err!("go-tpc timed out after {:?}", deadline));
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message).into());
         }
     };
     Ok(process::Output {
@@ -279,15 +292,18 @@ async fn output_with_deadline(mut cmd: Command, deadline: Duration) -> Result<pr
     })
 }
 
-// Filter the warning "maxprocs: Leaving GOMAXPROCS=xx: CPU quota undefined".
+// Filter known automaxprocs warnings, optionally prefixed by a Go log
+// timestamp.
 fn partition_tpc_stderr(stderr: &str) -> (Vec<&str>, Vec<&str>) {
+    lazy_static! {
+        static ref MAXPROCS_WARNING_RE: Regex = Regex::new(
+            r"^(?:\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} )?maxprocs: (?:Leaving GOMAXPROCS=\d+: CPU quota undefined|Updating GOMAXPROCS=\d+: determined from CPU quota)$"
+        )
+        .unwrap();
+    }
     stderr
         .lines()
-        .filter(|line| {
-            let is_known_maxprocs_warning = line.starts_with("maxprocs: Leaving GOMAXPROCS=")
-                && line.ends_with(": CPU quota undefined");
-            !line.is_empty() && !is_known_maxprocs_warning
-        })
+        .filter(|line| !line.is_empty() && !MAXPROCS_WARNING_RE.is_match(line))
         .partition(|line| line.starts_with("[mysql]"))
 }
 
@@ -357,8 +373,14 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
     }
 
     #[test]
+    fn test_command_timeout_defaults_to_30_seconds() {
+        let tpc = Tpc::new("test".to_owned(), PathBuf::new());
+        assert_eq!(tpc.command_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
     fn test_partition_tpc_stderr() {
-        let cases: [(&str, &[&str], &[&str]); 4] = [
+        let cases: [(&str, &[&str], &[&str]); 8] = [
             (
                 "[mysql] 2026/09/02 packets.go:58 unexpected EOF\n",
                 &["[mysql] 2026/09/02 packets.go:58 unexpected EOF"],
@@ -378,6 +400,26 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
                 "maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\nfatal: maxprocs configuration invalid\n",
                 &[],
                 &["fatal: maxprocs configuration invalid"],
+            ),
+            (
+                "2026/09/18 09:21:35 maxprocs: Leaving GOMAXPROCS=72: CPU quota undefined\n",
+                &[],
+                &[],
+            ),
+            (
+                "2026/09/18 09:22:24 maxprocs: Updating GOMAXPROCS=4: determined from CPU quota\n",
+                &[],
+                &[],
+            ),
+            (
+                "fatal: maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n",
+                &[],
+                &["fatal: maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined"],
+            ),
+            (
+                "maxprocs: Leaving GOMAXPROCS=4 unexpectedly: CPU quota undefined\n",
+                &[],
+                &["maxprocs: Leaving GOMAXPROCS=4 unexpectedly: CPU quota undefined"],
             ),
         ];
         for (stderr, expected_mysql_logs, expected_errors) in cases {
@@ -445,11 +487,17 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         tpc.command_timeout(Duration::from_millis(200));
 
         let started_at = Instant::now();
-        tpc.check(false)
+        let err = tpc
+            .check(false)
             .await
             .expect_err("sleeping check should exceed its deadline");
 
         assert!(started_at.elapsed() < Duration::from_secs(1));
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut)
+        );
         let pid = fs::read_to_string(pid_path).unwrap();
         assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
     }
