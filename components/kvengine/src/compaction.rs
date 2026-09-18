@@ -4963,12 +4963,8 @@ impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
 /// In-place compaction: rewrite row SSTs, columnar tables, and FTS files
 /// to filter out data matching the operation spec (destroy range, truncate
 /// timestamp, or trim over-bound). Each file is opened, filtered entry by
-/// entry, and written back at the same level — no cross-file merging.
-///
-/// None of the three reads through IA. Only LN files were ever eligible
-/// (`can_use_ia_for_compaction` requires `level > 0`); destroy range and trim
-/// over-bound rewrite only the LN files a bound cuts through, and truncate ts
-/// grows as `truncate_ts` moves back but has not hurt memory.
+/// entry, and written back at the same level — no cross-file merging. Inputs
+/// are read whole, never through IA.
 async fn inplace_compact(
     ctx: &CompactionCtx,
     inplace: &InPlaceCompactionCtx,

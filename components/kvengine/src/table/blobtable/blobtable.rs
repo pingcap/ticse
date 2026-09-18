@@ -225,7 +225,7 @@ impl BlobTable {
                 let file = self
                     .file
                     .as_ref()
-                    .expect("file-backed blob table has no file");
+                    .unwrap_or_else(|| panic!("file is not set"));
                 if file.is_sync() {
                     file.read(blob_ref.offset as u64, entry_len)?
                 } else {

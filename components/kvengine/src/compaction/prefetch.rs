@@ -427,7 +427,8 @@ impl Prefetcher {
             }
             if meta_off != footer.index_offset as u64 {
                 return Err(Error::IaMgr(format!(
-                    "prefetch: blob table {file_id} meta offset {meta_off} does not match footer {}",
+                    "prefetch: blob table {file_id} meta offset {meta_off} does not match \
+                     footer {}",
                     footer.index_offset
                 )));
             }
@@ -800,8 +801,7 @@ mod tests {
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
                 err.to_string().contains("backward read"),
-                "unexpected error: {}",
-                err
+                "unexpected error: {err}"
             );
         });
     }
@@ -969,7 +969,6 @@ mod tests {
         let segment_source = new_no_cache_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
 
         runtime.block_on(async {
-            let segment_source = segment_source.clone();
             let file_meta = FileMeta {
                 cf: WRITE_CF as i8,
                 level: 2,
@@ -1034,8 +1033,7 @@ mod tests {
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
                 err.to_string().contains("cancelled"),
-                "unexpected error: {}",
-                err
+                "unexpected error: {err}"
             );
         });
     }
@@ -1071,7 +1069,10 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(err.to_string().contains("footer not match"), "{}", err);
+            assert!(
+                err.to_string().contains("footer not match"),
+                "unexpected error: {err}"
+            );
 
             let err = prefetcher
                 .open_blob_tables(
@@ -1082,7 +1083,10 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert!(err.to_string().contains("footer not match"), "{}", err);
+            assert!(
+                err.to_string().contains("footer not match"),
+                "unexpected error: {err}"
+            );
         });
     }
 
@@ -1134,8 +1138,7 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("unavailable on a no-cache IA manager"),
-            "{}",
-            err
+            "unexpected error: {err}"
         );
     }
 

@@ -1380,7 +1380,6 @@ report-wru = false
         let mut cfg = config_with_ia(IaMode::Cached, "15%", "70%");
         cfg.validate().unwrap();
 
-        // A leftover cap under a mode that keeps nothing must fail loudly.
         let mut cfg = config_with_ia(IaMode::NoCache, "15%", "0%");
         assert!(cfg.validate().is_err());
         let mut cfg = config_with_ia(IaMode::NoCache, "0%", "0%");

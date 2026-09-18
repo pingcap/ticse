@@ -91,7 +91,6 @@ pub struct CompactionLimiterConfig {
     /// ~5% latency on L1+ merges). Raise to 4 if
     /// `kv_engine_compaction_prefetch_starved_total` is not flat at zero.
     pub prefetch_segments: usize,
-
     /// Compaction inputs below this never use IA compaction. Default 128 MiB,
     /// the smallest size that clears both the prefetch window and the fixed
     /// cost of downloading every input's meta tail before the merge starts.
@@ -124,7 +123,7 @@ impl CompactionLimiterConfig {
         // A 64 MiB blob table is 16 segments, so a deeper ring holds the whole
         // file and saves no memory; the cap also bounds `prefetch_segments + 1`.
         if self.prefetch_segments > 16 {
-            return Err("prefetch-segments must be at most 16".into());
+            return Err("prefetch segments must be at most 16".into());
         }
         Ok(())
     }
