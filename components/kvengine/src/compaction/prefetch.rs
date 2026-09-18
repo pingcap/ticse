@@ -923,20 +923,20 @@ mod tests {
                 meta: Bytes::from(vec![0u8; 20]),
                 meta_off: 80,
             };
-            assert!(file.read(0, 4).is_err());
-            assert!(file.read_at(&mut [0u8; 4], 0).is_err());
+            file.read(0, 4).unwrap_err();
+            file.read_at(&mut [0u8; 4], 0).unwrap_err();
             // Below the meta tail and past the end of the file.
-            assert!(file.read_table_meta(79, 2).is_err());
-            assert!(file.read_table_meta(95, 10).is_err());
+            file.read_table_meta(79, 2).unwrap_err();
+            file.read_table_meta(95, 10).unwrap_err();
             assert_eq!(file.read_table_meta(80, 20).unwrap().len(), 20);
             assert_eq!(file.read_async(85, 5).await.unwrap().len(), 5);
 
             // A buffer rejects files it does not hold and offsets past the end.
             let mut buffer = buffer_with(1, segment_source.clone());
-            assert!(buffer.read(FILE_ID + 1, 0, 4).await.is_err());
-            assert!(buffer.read(FILE_ID, 64, 4).await.is_err());
+            buffer.read(FILE_ID + 1, 0, 4).await.unwrap_err();
+            buffer.read(FILE_ID, 64, 4).await.unwrap_err();
             // A read running past the last segment is an error, not a panic.
-            assert!(buffer.read(FILE_ID, 56, 32).await.is_err());
+            buffer.read(FILE_ID, 56, 32).await.unwrap_err();
         });
     }
 
@@ -1117,7 +1117,7 @@ mod tests {
             let any = file.clone().as_any();
             assert!(any.downcast_ref::<PrefetchedFile>().is_some());
             assert!(catch_unwind(AssertUnwindSafe(|| file.mmap().ok())).is_err());
-            assert!(catch_unwind(AssertUnwindSafe(|| file.mmap2().ok())).is_err());
+            catch_unwind(AssertUnwindSafe(|| file.mmap2().ok())).unwrap_err();
             assert!(
                 AssertUnwindSafe(file.mmap_range(0, 1))
                     .catch_unwind()

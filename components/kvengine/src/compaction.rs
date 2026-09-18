@@ -10022,7 +10022,7 @@ mod tests {
                 for create in creates {
                     for (key, _, value) in dump_sst(fs, create.get_id()).await {
                         let i: usize = std::str::from_utf8(&key).unwrap().parse().unwrap();
-                        let len = if i % 100 == 0 { 6000 } else { 120 };
+                        let len = if i.is_multiple_of(100) { 6000 } else { 120 };
                         assert_eq!(value, vec![(i % 251) as u8; len], "key {i}");
                         total_entries += 1;
                     }
