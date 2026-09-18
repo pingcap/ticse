@@ -992,9 +992,9 @@ How it fits together:
   (`IaManager::new_no_cache`, `fetch_segment`). The snapshot read path stays
   `IaCtx::Disabled`; only compaction sees the manager.
 - `Prefetcher` owns one `PrefetchBuffer` per SST-level region (new/old) and
-  per blob table. A buffer is a `prefetch_segments + 1` slot ring over an ordered segment
-  list; the cursor only moves forward, and a backward read is an error
-  (`kv_engine_compaction_prefetch_backward_read_total`).
+  per blob table. A buffer is a `prefetch_segments + 1` slot ring over an
+  ordered segment list; the cursor only moves forward, and a backward read is
+  an error (`kv_engine_compaction_prefetch_backward_read_total`).
 - `PrefetchedFile` serves the data region from the ring and the meta tail
   from a copy downloaded at open, so footer/index/filter reads stay sync.
 - Mixed inputs are normal: an L0 compaction merges whole-file L0 tables and
@@ -1002,8 +1002,8 @@ How it fits together:
   handled at the block-load layer (`load_block_by_addr_len_async` routes
   sync-backed tables to the sync load), so async seek/rewind work on both.
 - Back-out: `[compaction-limiter] prefetch-segments = 0`, or per input via
-  `ia-min-input-size`. Both feed `ia_compaction_segment_source` in cloud_worker, the one
-  place that decides admission and routing together.
+  `ia-min-input-size`. Both feed `ia_compaction_segment_source` in
+  cloud_worker, the one place that decides admission and routing together.
 
 ## 17. Columnar Pipeline And Schema Files
 

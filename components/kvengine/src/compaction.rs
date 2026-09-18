@@ -108,9 +108,6 @@ use crate::{
     *,
 };
 
-// `compaction.rs` stays a file rather than becoming `compaction/mod.rs`: many
-// in-flight PRs edit it, and a move would conflict with every one of them
-// across the whole file. Legal on edition 2018.
 pub mod prefetch;
 
 const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
@@ -4765,8 +4762,8 @@ async fn load_table_files_from_dfs(
         }
     }
 
-    // Reassemble in `tbl_ids` order: `files_to_tables` is positional. A repeated
-    // id gets the same file again, as whole-file loading always did.
+    // Reassemble in `tbl_ids` order: `files_to_tables` is positional, so a
+    // repeated id gets the same file again.
     // Safe: every id is in `whole_file_ids` or `ia_input_metas`, and both insert
     // it.
     let files: Vec<Arc<dyn File>> = tbl_ids.iter().map(|id| file_by_id[id].clone()).collect();
@@ -4894,9 +4891,9 @@ pub struct CompactionCtx {
     pub columnar_meta_cache: ColumnarMetaCache,
 
     /// Where compaction fetches input segments. `None` turns IA compaction off
-    /// and every input is read whole into an `InMemFile`, exactly as before.
-    /// The worker sets it to `None` for a small input or `prefetch-segments =
-    /// 0`, so kvengine carries no threshold of its own.
+    /// and every input is read whole into an `InMemFile`. The worker sets it to
+    /// `None` for a small input or a zero `prefetch-segments`, so kvengine
+    /// carries no threshold of its own.
     pub segment_source: Option<IaManager>,
     /// Segments kept in flight per buffer beyond the one being read.
     pub prefetch_segments: usize,
@@ -9712,6 +9709,7 @@ mod tests {
             dfs: fs,
             compression_lvl: 0,
             checksum_type: ChecksumType::default(),
+            // Output ids start above every input id the tests use.
             id_allocator: Arc::new(SeqIdAllocator(AtomicU64::new(5000))),
             encryption_key: None,
             local_dirs: vec![],

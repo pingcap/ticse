@@ -1,17 +1,19 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::Range, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use hyper::{Body, Client, Request};
 use kvengine::{
-    CompactionRequest, FileMeta, WRITE_CF,
+    CURRENT_COMPACTOR_VERSION, CompactionRequest, FileMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
     dfs::{Dfs, FileType, Options as DfsOptions},
     ia::util::IaMode,
     l1_plus_compaction_for_test,
     table::{ChecksumType, InnerKey, NO_COMPRESSION, Value, sstable::Builder},
 };
+use kvenginepb::ChangeSet;
+use protobuf::Message;
 use test_cloud_server::{
     ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec, oss::prepare_dfs,
 };
@@ -25,6 +27,7 @@ async fn build_sst(
     level: u8,
     key_base: usize,
 ) -> (FileMeta, u64) {
+    // 2000 keys in 4 KiB blocks make an SST larger than one 32 KiB test IA segment.
     let mut builder = Builder::new(file_id, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
     for i in 0..2000 {
         let key = format!("{:08}", i * 2 + key_base);
@@ -57,14 +60,14 @@ fn l1_plus_request(
     upper: (u64, &FileMeta),
     lower: (u64, &FileMeta),
     input_size: u64,
-    output_ids: std::ops::Range<u64>,
+    output_ids: Range<u64>,
 ) -> CompactionRequest {
     let mut req = CompactionRequest {
         engine_id: 1,
         shard_id: 1,
         shard_ver: 1,
-        compactor_version: kvengine::CURRENT_COMPACTOR_VERSION,
-        outer_end: kvengine::GLOBAL_SHARD_END_KEY.to_vec(),
+        compactor_version: CURRENT_COMPACTOR_VERSION,
+        outer_end: GLOBAL_SHARD_END_KEY.to_vec(),
         file_ids: output_ids.collect(),
         compaction_tp: l1_plus_compaction_for_test(vec![upper.0], vec![lower.0], 2),
         input_size,
@@ -88,15 +91,15 @@ async fn post_compact(url: &str, body: String) -> (StatusCode, Vec<u8>) {
     (status, body.to_vec())
 }
 
-fn assert_ok_change_set(status: StatusCode, body: &[u8]) -> kvenginepb::ChangeSet {
+fn assert_ok_change_set(status: StatusCode, body: &[u8]) -> ChangeSet {
     assert_eq!(
         status,
         StatusCode::OK,
         "body: {}",
         String::from_utf8_lossy(body)
     );
-    let mut cs = kvenginepb::ChangeSet::new();
-    protobuf::Message::merge_from_bytes(&mut cs, body).unwrap();
+    let mut cs = ChangeSet::new();
+    cs.merge_from_bytes(body).unwrap();
     assert!(
         !cs.get_compaction().get_table_creates().is_empty(),
         "compaction produced no output"

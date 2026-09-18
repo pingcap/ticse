@@ -262,8 +262,6 @@ mod tests {
 
     #[test]
     fn test_ia_io_rate_limiter_uncommitted_bytes_are_refunded() {
-        // These assert absolute values of process-global IA IO metrics, which
-        // IA-compaction tests also move; serialize with them.
         let _serial = metrics_test_lock();
         let limiter = IaIoRateLimiter::new(
             ReadableSize::gb(1),

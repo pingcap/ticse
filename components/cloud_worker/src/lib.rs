@@ -373,7 +373,7 @@ fn start_server_impl(
     };
     info!(
         "memory limiter cap derived";
-        "ia_mode" => ?config.ia_mode(),
+        "ia_mode" => ?config.ia.mode,
         "memory_upper_threshold" => memory_upper_threshold,
         "cop_block_cache_size" => cop_block_cache_size,
         "memory_limiter_cap" => memory_limiter_cap,
@@ -628,7 +628,7 @@ fn create_ia_ctx(
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<(IaCtx, Option<IaManager>), String> {
-    match config.ia_mode() {
+    match config.ia.mode {
         // Zero caps or an empty data-dir have always been how a worker turns IA
         // off, and `mode` defaults to `cached`, so honouring them here is what
         // keeps every existing config starting unchanged.
@@ -1233,10 +1233,6 @@ impl Config {
         Ok(())
     }
 
-    pub fn ia_mode(&self) -> IaMode {
-        self.ia.mode
-    }
-
     pub fn is_remote_cop_enabled(&self) -> bool {
         !self.addr.is_empty() || !self.cop_addr.is_empty()
     }
@@ -1270,6 +1266,7 @@ impl<T: fmt::Display + Send + 'static> Stop for LazyWorker<T> {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::dfs::InMemFs;
     use tikv_util::sys::SysQuota;
 
     use super::*;
@@ -1417,7 +1414,7 @@ report-wru = false
     fn test_create_ia_ctx_mode_matrix() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let case = |cfg: Config| {
-            let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+            let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
             create_ia_ctx(&cfg, dfs, runtime.handle()).unwrap()
         };
 

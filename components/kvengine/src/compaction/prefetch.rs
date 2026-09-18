@@ -12,6 +12,7 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
+use futures::future::try_join_all;
 use schema::schema::StorageClass;
 use tikv_util::time::Instant;
 use tokio::{sync::Mutex, task::JoinHandle};
@@ -517,7 +518,7 @@ async fn download_metas(
             .with_start_off(file_meta.table_meta_off as u64);
         dfs.read_file(*file_id, opts)
     });
-    let metas = futures::future::try_join_all(reads).await?;
+    let metas = try_join_all(reads).await?;
     ENGINE_COMPACTION_PREFETCH_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
     Ok(metas)
 }
@@ -673,7 +674,13 @@ pub(crate) fn metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        time::Duration,
+    };
+
     use cloud_encryption::EncryptionState;
+    use futures::FutureExt;
 
     use super::*;
     use crate::{
@@ -757,10 +764,10 @@ mod tests {
         let segment_source = no_cache_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(0, segment_source.clone());
-            let a = buffer.read(FILE_ID, 0, 4).await.unwrap();
-            let b = buffer.read(FILE_ID, 8, 4).await.unwrap();
-            assert_eq!(&a[..], &[0, 1, 2, 3]);
-            assert_eq!(&b[..], &[8, 9, 10, 11]);
+            let first_read = buffer.read(FILE_ID, 0, 4).await.unwrap();
+            let second_read = buffer.read(FILE_ID, 8, 4).await.unwrap();
+            assert_eq!(&first_read[..], &[0, 1, 2, 3]);
+            assert_eq!(&second_read[..], &[8, 9, 10, 11]);
             assert_eq!(buffer.cursor, Some(0));
         });
     }
@@ -1105,24 +1112,13 @@ mod tests {
             assert!(matches!(file.storage_class(), StorageClass::Ia));
             let any = file.clone().as_any();
             assert!(any.downcast_ref::<PrefetchedFile>().is_some());
+            assert!(catch_unwind(AssertUnwindSafe(|| file.mmap().ok())).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| file.mmap2().ok())).is_err());
             assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    file.mmap().ok();
-                }))
-                .is_err()
-            );
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    file.mmap2().ok();
-                }))
-                .is_err()
-            );
-            assert!(
-                futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
-                    file.mmap_range(0, 1)
-                ))
-                .await
-                .is_err()
+                AssertUnwindSafe(file.mmap_range(0, 1))
+                    .catch_unwind()
+                    .await
+                    .is_err()
             );
         });
     }
@@ -1133,7 +1129,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let segment_source = no_cache_manager(&runtime, test_data());
         let err = runtime
-            .block_on(segment_source.flush_tasks(std::time::Duration::from_secs(1)))
+            .block_on(segment_source.flush_tasks(Duration::from_secs(1)))
             .unwrap_err();
         assert!(
             err.to_string()
@@ -1141,7 +1137,6 @@ mod tests {
             "{}",
             err
         );
-        assert_eq!(IaConfig::disabled().mode, IaMode::Disabled);
     }
 
     #[test]
@@ -1166,7 +1161,7 @@ mod tests {
                 if abort_handle.is_finished() {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
             }
             assert!(
                 abort_handle.is_finished(),

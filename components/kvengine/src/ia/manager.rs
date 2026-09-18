@@ -1317,7 +1317,7 @@ impl IaManagerCore {
 
         if old_main_cap != main_cap || old_small_cap != small_cap {
             if main_cap < old_main_cap || small_cap < old_small_cap {
-                if let Some(Err(err)) = self.fifo.as_ref().map(|f| f.trim_to_capacity()) {
+                if let Some(Err(err)) = self.fifo.as_ref().map(|fifo| fifo.trim_to_capacity()) {
                     error!("schedule queue capacity trim failed"; "err" => ?err);
                 }
             }
@@ -1486,9 +1486,8 @@ impl IaManager {
         for (ident, segment) in local_segments {
             // Safe: a no-cache manager has no local store, so it never gets here.
             let queue_item = self
-                .fifo
-                .as_ref()
-                .expect("get_local_segments is unavailable on a no-cache IA manager")
+                .expect_fifo("get_local_segments")
+                .unwrap()
                 .get_item(ident)
                 .await
                 .unwrap();

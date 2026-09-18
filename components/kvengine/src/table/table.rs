@@ -97,10 +97,8 @@ macro_rules! next_version_async {
     }};
 }
 
-/// Async `next_all_version`, expanded inline. Prefer this over
-/// `Iterator::next_all_version_async` in hot merge loops: the trait method is
-/// boxed by `#[maybe_async::async_trait]`, so every step would allocate, while
-/// this expands the sync check and allocates nothing inside a loaded block.
+// Inline async `next_all_version`: the boxed trait method allocates on every
+// step.
 #[macro_export]
 macro_rules! next_all_version_async {
     ($expr:expr) => {{

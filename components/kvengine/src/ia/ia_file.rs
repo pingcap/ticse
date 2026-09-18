@@ -780,7 +780,7 @@ impl IaMmapSource {
 /// Returns an SST's segment boundaries, read from the index in its meta tail
 /// (`meta`, which starts at `table_meta_off` in the file). New-region
 /// boundaries come first and end at `footer.data_len()`, then the old
-/// region's. Shared with `compaction::prefetch`.
+/// region's.
 pub(crate) fn sst_segment_offsets(
     meta: &dyn File,
     table_meta_off: u64,
@@ -811,7 +811,7 @@ pub(crate) fn sst_segment_offsets(
 }
 
 /// Reads a blob table's index out of its meta tail and returns the file's
-/// segment boundaries. Shared with `compaction::prefetch`.
+/// segment boundaries.
 pub(crate) fn blob_segment_offsets(
     meta: &dyn File,
     table_meta_off: u64,
