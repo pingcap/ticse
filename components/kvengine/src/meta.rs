@@ -4559,16 +4559,17 @@ mod tests {
             let fm = meta(WRITE_CF, 1, file_type);
             assert!(
                 fm.can_use_ia(),
-                "{file_type:?} should still pass can_use_ia"
+                "{:?} should still pass can_use_ia",
+                file_type
             );
-            assert!(!fm.can_use_ia_for_compaction(), "{file_type:?}");
+            assert!(!fm.can_use_ia_for_compaction(), "{:?}", file_type);
         }
 
         // Legacy metadata with no meta offset is never eligible.
         for file_type in [FileType::Sst, FileType::Blob] {
             let mut fm = meta(WRITE_CF, 1, file_type);
             fm.table_meta_off = 0;
-            assert!(!fm.can_use_ia_for_compaction(), "{file_type:?}");
+            assert!(!fm.can_use_ia_for_compaction(), "{:?}", file_type);
         }
     }
 

@@ -796,7 +796,8 @@ mod tests {
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
                 err.to_string().contains("backward read"),
-                "unexpected error: {err}"
+                "unexpected error: {}",
+                err
             );
         });
     }
@@ -1029,7 +1030,8 @@ mod tests {
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
                 err.to_string().contains("cancelled"),
-                "unexpected error: {err}"
+                "unexpected error: {}",
+                err
             );
         });
     }
@@ -1067,7 +1069,8 @@ mod tests {
                 .unwrap();
             assert!(
                 err.to_string().contains("footer not match"),
-                "unexpected error: {err}"
+                "unexpected error: {}",
+                err
             );
 
             let err = prefetcher
@@ -1081,7 +1084,8 @@ mod tests {
                 .unwrap();
             assert!(
                 err.to_string().contains("footer not match"),
-                "unexpected error: {err}"
+                "unexpected error: {}",
+                err
             );
         });
     }
@@ -1134,7 +1138,8 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("unavailable on a no-cache IA manager"),
-            "unexpected error: {err}"
+            "unexpected error: {}",
+            err
         );
     }
 
@@ -1208,7 +1213,8 @@ mod tests {
                 .err();
             assert!(
                 matches!(&err, Some(Error::IaMgr(msg)) if msg.contains("does not match footer")),
-                "unexpected result: {err:?}"
+                "unexpected result: {:?}",
+                err
             );
         });
     }
@@ -1234,7 +1240,8 @@ mod tests {
             assert!(
                 matches!(&err, Some(Error::IaMgr(msg))
                     if msg.contains("SST inputs only") && msg.contains("Columnar")),
-                "unexpected result: {err:?}"
+                "unexpected result: {:?}",
+                err
             );
         });
     }

@@ -1376,12 +1376,20 @@ report-wru = false
 
         let mut cfg = config_with_ia("no-cache", "15%", "0%");
         let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("must be 0 unless"), "unexpected error: {err}");
+        assert!(
+            err.contains("must be 0 unless"),
+            "unexpected error: {}",
+            err
+        );
         let mut cfg = config_with_ia("no-cache", "0%", "0%");
         cfg.validate().unwrap();
         let mut cfg = config_with_ia("disabled", "0%", "70%");
         let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("must be 0 unless"), "unexpected error: {err}");
+        assert!(
+            err.contains("must be 0 unless"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[test]
@@ -1459,7 +1467,11 @@ report-wru = false
         let mut cfg: Config =
             toml::from_str("[compaction-limiter]\nprefetch-segments = 17\n").unwrap();
         let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("prefetch segments"), "unexpected error: {err}");
+        assert!(
+            err.contains("prefetch segments"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[test]
@@ -1468,7 +1480,7 @@ report-wru = false
         cfg.validate().unwrap();
         cfg.ia.dfs_concurrency = 0;
         let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("dfs-concurrency"), "unexpected error: {err}");
+        assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
         // `cached` without caps builds no manager, so zero permits are harmless.
         let mut cfg = config_with_ia("cached", "0%", "0%");
