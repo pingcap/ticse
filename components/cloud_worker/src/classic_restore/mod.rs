@@ -25,9 +25,6 @@ pub use source_download::{
     build_cse_ssts_from_external_legacy,
 };
 pub use target_store::{
-    BuilderCompatibility, CompressionProfile, CseTableFormat, CseValueFormat, DfsWriteHint,
-    InternalChecksum, KvengineTargetFileIdAllocator, PrepareExecutionError,
-    RegularTableBuildProfile, SegmentationAlgorithm, TARGET_NAMESPACE_LAYOUT_REVISION_V1,
-    TargetBackend, TargetBuildContract, TargetEncryptionProfile, TargetFileIdAllocator,
-    TargetNamespaceDescriptor, TargetRuntimeAccess,
+    DfsWriteHint, KvengineTargetFileIdAllocator, PrepareExecutionError, TargetBuildContract,
+    TargetFileIdAllocator, TargetRuntimeAccess,
 };

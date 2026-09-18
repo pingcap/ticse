@@ -17,13 +17,6 @@ use kvengine::{
 use rfstore::store::classic_restore::worker_protocol::ErrorReason;
 use thiserror::Error;
 
-const TARGET_NAMESPACE_FINGERPRINT_DOMAIN: &[u8] =
-    b"tikv/classic-restore/target-dfs-namespace/v1\0";
-const MAX_NAMESPACE_COMPONENT_BYTES: usize = 4 * 1024;
-
-/// File-ID layout implemented by the initial Prepare pipeline.
-pub const TARGET_NAMESPACE_LAYOUT_REVISION_V1: u64 = 1;
-
 /// Stable error categories for the transport-independent prepare pipeline.
 ///
 /// The error messages intentionally identify only the failed boundary. They do
@@ -134,187 +127,6 @@ impl PrepareExecutionError {
 #[error("target file ID allocator returned an invalid response")]
 struct InvalidFileIdAllocation;
 
-/// Backend families supported by the Stage 5 target namespace contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetBackend {
-    /// An S3 or S3-compatible target namespace.
-    S3,
-    /// An Azure Blob Storage target namespace.
-    Azure,
-}
-
-impl TargetBackend {
-    fn canonical_name(self) -> &'static str {
-        match self {
-            Self::S3 => "s3",
-            Self::Azure => "azure",
-        }
-    }
-}
-
-impl TryFrom<&str> for TargetBackend {
-    type Error = PrepareExecutionError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        match value {
-            "s3" => Ok(Self::S3),
-            "azure" => Ok(Self::Azure),
-            _ => Err(PrepareExecutionError::Unsupported {
-                feature: "target DFS backend",
-            }),
-        }
-    }
-}
-
-/// Secret-free identity of one target DFS namespace and file layout.
-///
-/// `endpoint_identity` is an opaque, already-normalized value supplied by the
-/// Stage 6 configuration factory. This layer neither derives it from secrets
-/// nor rewrites it. The descriptor is deliberately not printable because an
-/// endpoint can still be operationally sensitive even when it contains no
-/// credential.
-#[derive(Clone, PartialEq, Eq)]
-pub struct TargetNamespaceDescriptor {
-    backend: TargetBackend,
-    endpoint_identity: String,
-    storage_name: String,
-    effective_prefix: String,
-    layout_revision: u64,
-    fingerprint: [u8; 32],
-}
-
-impl fmt::Debug for TargetNamespaceDescriptor {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TargetNamespaceDescriptor")
-            .field("backend", &self.backend)
-            .field("endpoint_identity", &"<redacted>")
-            .field("storage_name", &"<redacted>")
-            .field("effective_prefix", &"<redacted>")
-            .field("layout_revision", &self.layout_revision)
-            .field("fingerprint", &hex::encode(self.fingerprint))
-            .finish()
-    }
-}
-
-impl TargetNamespaceDescriptor {
-    /// Creates a descriptor from normalized, secret-free runtime identity.
-    ///
-    /// An empty configured prefix has the same effective value (`default`) as
-    /// the existing S3 and Azure constructors. Non-empty prefixes are accepted
-    /// verbatim and must not have a leading or trailing slash.
-    pub fn new(
-        backend: TargetBackend,
-        endpoint_identity: String,
-        storage_name: String,
-        configured_prefix: String,
-        layout_revision: u64,
-    ) -> Result<Self, PrepareExecutionError> {
-        validate_namespace_component(&endpoint_identity, "target endpoint identity is invalid")?;
-        validate_namespace_component(&storage_name, "target storage name is invalid")?;
-        if layout_revision != TARGET_NAMESPACE_LAYOUT_REVISION_V1 {
-            return Err(PrepareExecutionError::Unsupported {
-                feature: "target DFS namespace layout revision",
-            });
-        }
-
-        let effective_prefix = if configured_prefix.is_empty() {
-            "default".to_owned()
-        } else {
-            if configured_prefix.starts_with('/') || configured_prefix.ends_with('/') {
-                return Err(PrepareExecutionError::invalid(
-                    "target DFS prefix must not have a leading or trailing slash",
-                ));
-            }
-            validate_namespace_component(&configured_prefix, "target DFS prefix is invalid")?;
-            configured_prefix
-        };
-
-        let fingerprint = namespace_fingerprint(
-            backend,
-            &endpoint_identity,
-            &storage_name,
-            &effective_prefix,
-            layout_revision,
-        )?;
-        Ok(Self {
-            backend,
-            endpoint_identity,
-            storage_name,
-            effective_prefix,
-            layout_revision,
-            fingerprint,
-        })
-    }
-
-    /// Returns the exact allowlisted backend family.
-    pub fn backend(&self) -> TargetBackend {
-        self.backend
-    }
-
-    /// Returns the exact prefix used by file-ID I/O.
-    pub fn effective_prefix(&self) -> &str {
-        &self.effective_prefix
-    }
-
-    /// Returns the version of the file-ID-to-object-key layout.
-    pub fn layout_revision(&self) -> u64 {
-        self.layout_revision
-    }
-
-    /// Returns the canonical secret-free namespace digest.
-    pub fn fingerprint(&self) -> [u8; 32] {
-        self.fingerprint
-    }
-}
-
-fn validate_namespace_component(
-    value: &str,
-    reason: &'static str,
-) -> Result<(), PrepareExecutionError> {
-    if value.is_empty() || value.len() > MAX_NAMESPACE_COMPONENT_BYTES {
-        return Err(PrepareExecutionError::invalid(reason));
-    }
-    Ok(())
-}
-
-fn namespace_fingerprint(
-    backend: TargetBackend,
-    endpoint_identity: &str,
-    storage_name: &str,
-    effective_prefix: &str,
-    layout_revision: u64,
-) -> Result<[u8; 32], PrepareExecutionError> {
-    let mut input = Vec::with_capacity(
-        TARGET_NAMESPACE_FINGERPRINT_DOMAIN.len()
-            + endpoint_identity.len()
-            + storage_name.len()
-            + effective_prefix.len()
-            + 32,
-    );
-    input.extend_from_slice(TARGET_NAMESPACE_FINGERPRINT_DOMAIN);
-    append_length_prefixed(&mut input, backend.canonical_name().as_bytes())?;
-    append_length_prefixed(&mut input, endpoint_identity.as_bytes())?;
-    append_length_prefixed(&mut input, storage_name.as_bytes())?;
-    append_length_prefixed(&mut input, effective_prefix.as_bytes())?;
-    input.extend_from_slice(&layout_revision.to_be_bytes());
-
-    let hash = file_system::sha256(&input).map_err(|error| {
-        PrepareExecutionError::source_or_build("compute target namespace fingerprint", error)
-    })?;
-    hash.try_into().map_err(|_| {
-        PrepareExecutionError::invalid("target namespace fingerprint has an invalid length")
-    })
-}
-
-fn append_length_prefixed(output: &mut Vec<u8>, value: &[u8]) -> Result<(), PrepareExecutionError> {
-    let len = u32::try_from(value.len())
-        .map_err(|_| PrepareExecutionError::invalid("namespace component is too large"))?;
-    output.extend_from_slice(&len.to_be_bytes());
-    output.extend_from_slice(value);
-    Ok(())
-}
-
 /// Region metadata used only to route an existing DFS file-ID write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DfsWriteHint {
@@ -347,244 +159,57 @@ impl DfsWriteHint {
     }
 }
 
-/// Versioned compatibility boundary for the regular CSE table builder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BuilderCompatibility {
-    /// Initial classic-restore offload builder contract.
-    V1,
-}
-
-/// Physical regular-table format understood by the future TiKV commit path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CseTableFormat {
-    /// Current regular CSE SST format without an L0 footer.
-    RegularV1,
-}
-
-/// Value representation written into one regular CSE table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CseValueFormat {
-    /// Current CSE transactional value representation.
-    TxnV1,
-}
-
-/// Deterministic logical output-segmentation algorithm.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SegmentationAlgorithm {
-    /// Split after the first complete entry that exceeds the target size.
-    TargetSizeV1,
-}
-
-/// Compression algorithm and producer input used for regular tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompressionProfile {
-    /// Zstd compression. The underlying builder validates the requested level;
-    /// a library-level rejection remains a `SourceOrBuild` failure.
-    Zstd {
-        /// Zstd compression level passed unchanged to the existing builder.
-        level: i32,
-    },
-}
-
-/// Per-block checksum embedded in the CSE SST.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InternalChecksum {
-    /// Do not embed a block checksum.
-    None,
-    /// Embed CRC32C checksums.
-    Crc32c,
-    /// Embed CRC32 checksums.
-    Crc32,
-}
-
-impl From<InternalChecksum> for ChecksumType {
-    fn from(value: InternalChecksum) -> Self {
-        match value {
-            InternalChecksum::None => Self::None,
-            InternalChecksum::Crc32c => Self::Crc32c,
-            InternalChecksum::Crc32 => Self::Crc32,
-        }
-    }
-}
-
-/// Stable format and logical-segmentation inputs for regular CSE SSTs.
+/// Creates the regular-table options once, from trusted Worker configuration.
 ///
-/// The current CSE builder may use randomized auxiliary structures, so this
-/// profile does not promise byte-identical files across prepare executions.
-/// Each execution therefore allocates fresh file IDs. Publication uses
-/// SHA-256 only to confirm the bytes after an ambiguous target-store PUT.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RegularTableBuildProfile {
-    builder_compatibility: BuilderCompatibility,
-    table_format: CseTableFormat,
-    value_format: CseValueFormat,
+/// Each physical Prepare still allocates fresh IDs: the builder does not
+/// promise byte-identical output across executions.
+pub(super) fn regular_table_build_options(
     block_size: u64,
-    segmentation_algorithm: SegmentationAlgorithm,
     target_sst_size: u64,
-    compression: CompressionProfile,
-    internal_checksum: InternalChecksum,
+    compression_level: i32,
+    checksum_type: ChecksumType,
+) -> Result<LegacyIngestFileBuildOptions, PrepareExecutionError> {
+    if block_size == 0 || target_sst_size == 0 {
+        return Err(PrepareExecutionError::invalid(
+            "CSE block size and target SST size must be nonzero",
+        ));
+    }
+    let block_size = usize::try_from(block_size)
+        .map_err(|_| PrepareExecutionError::invalid("CSE block size does not fit this Worker"))?;
+    let target_sst_size = usize::try_from(target_sst_size).map_err(|_| {
+        PrepareExecutionError::invalid("target CSE SST size does not fit this Worker")
+    })?;
+    Ok(LegacyIngestFileBuildOptions::new(
+        block_size,
+        target_sst_size,
+        compression_level,
+        checksum_type,
+        None,
+    ))
 }
 
-impl RegularTableBuildProfile {
-    /// Creates a fully explicit V1 regular-table build profile.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        builder_compatibility: BuilderCompatibility,
-        table_format: CseTableFormat,
-        value_format: CseValueFormat,
-        block_size: u64,
-        segmentation_algorithm: SegmentationAlgorithm,
-        target_sst_size: u64,
-        compression: CompressionProfile,
-        internal_checksum: InternalChecksum,
-    ) -> Result<Self, PrepareExecutionError> {
-        let profile = Self {
-            builder_compatibility,
-            table_format,
-            value_format,
-            block_size,
-            segmentation_algorithm,
-            target_sst_size,
-            compression,
-            internal_checksum,
-        };
-        profile.validate()?;
-        Ok(profile)
-    }
-
-    fn validate(&self) -> Result<(), PrepareExecutionError> {
-        if self.builder_compatibility != BuilderCompatibility::V1
-            || self.table_format != CseTableFormat::RegularV1
-            || self.value_format != CseValueFormat::TxnV1
-            || self.segmentation_algorithm != SegmentationAlgorithm::TargetSizeV1
-        {
-            return Err(PrepareExecutionError::Unsupported {
-                feature: "regular CSE build profile",
-            });
-        }
-        if self.block_size == 0 || self.target_sst_size == 0 {
-            return Err(PrepareExecutionError::invalid(
-                "CSE block size and target SST size must be nonzero",
-            ));
-        }
-        usize::try_from(self.block_size).map_err(|_| {
-            PrepareExecutionError::invalid("CSE block size does not fit this Worker")
-        })?;
-        usize::try_from(self.target_sst_size).map_err(|_| {
-            PrepareExecutionError::invalid("target CSE SST size does not fit this Worker")
-        })?;
-        Ok(())
-    }
-
-    fn build_options(&self) -> Result<LegacyIngestFileBuildOptions, PrepareExecutionError> {
-        self.validate()?;
-        let block_size = usize::try_from(self.block_size)
-            .map_err(|_| PrepareExecutionError::invalid("CSE block size is too large"))?;
-        let target_sst_size = usize::try_from(self.target_sst_size)
-            .map_err(|_| PrepareExecutionError::invalid("target CSE SST size is too large"))?;
-        let CompressionProfile::Zstd { level } = self.compression;
-        Ok(LegacyIngestFileBuildOptions::new(
-            block_size,
-            target_sst_size,
-            level,
-            self.internal_checksum.into(),
-            None,
-        ))
-    }
-}
-
-/// Target-side encryption profile supported by the application contract.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TargetEncryptionProfile {
-    /// Produce plaintext CSE SSTs, the only Stage 5 profile.
-    Disabled,
-    /// Reserved request shape rejected before any side effect in Stage 5.
-    Enabled,
-}
-
-/// Stable target ownership and byte-build requirements selected by TaskSpec.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Request-derived target cluster and Region routing information.
+#[derive(Clone, Copy, Debug)]
 pub struct TargetBuildContract {
     expected_cluster_id: u64,
-    expected_namespace_fingerprint: [u8; 32],
-    expected_namespace_revision: u64,
     dfs_write_hint: DfsWriteHint,
-    regular_table_build_profile: RegularTableBuildProfile,
-    target_encryption_profile: TargetEncryptionProfile,
 }
 
 impl TargetBuildContract {
-    /// Creates the stable target contract derived from a validated TaskSpec.
+    /// Binds one request to a nonzero target cluster and Region.
     pub fn new(
         expected_cluster_id: u64,
-        expected_namespace_fingerprint: [u8; 32],
-        expected_namespace_revision: u64,
         dfs_write_hint: DfsWriteHint,
-        regular_table_build_profile: RegularTableBuildProfile,
-        target_encryption_profile: TargetEncryptionProfile,
     ) -> Result<Self, PrepareExecutionError> {
         if expected_cluster_id == 0 {
             return Err(PrepareExecutionError::invalid(
                 "target cluster ID must be nonzero",
             ));
         }
-        if expected_namespace_revision != TARGET_NAMESPACE_LAYOUT_REVISION_V1 {
-            return Err(PrepareExecutionError::Unsupported {
-                feature: "target DFS namespace layout revision",
-            });
-        }
-        regular_table_build_profile.validate()?;
         Ok(Self {
             expected_cluster_id,
-            expected_namespace_fingerprint,
-            expected_namespace_revision,
             dfs_write_hint,
-            regular_table_build_profile,
-            target_encryption_profile,
         })
-    }
-}
-
-/// Explicit backend properties required by the Prepare publisher.
-///
-/// This is a capability token, not a property inferred from `dyn Dfs`. The
-/// trusted Stage 6 configuration factory may grant it only after binding a
-/// supported S3/Azure client to its normalized namespace. It must withhold the
-/// token from builtin, in-memory, and otherwise unverified DFS clients.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TargetStoreCapabilities {
-    sst_file_id_io: bool,
-    bounded_sst_read: bool,
-    atomic_whole_object_visibility: bool,
-    strong_read_after_write: bool,
-}
-
-impl TargetStoreCapabilities {
-    /// Records capabilities proven by the Stage 6 target configuration factory.
-    pub(super) fn new(
-        sst_file_id_io: bool,
-        bounded_sst_read: bool,
-        atomic_whole_object_visibility: bool,
-        strong_read_after_write: bool,
-    ) -> Self {
-        Self {
-            sst_file_id_io,
-            bounded_sst_read,
-            atomic_whole_object_visibility,
-            strong_read_after_write,
-        }
-    }
-
-    /// Returns the complete capability set required by Prepare SST publication.
-    pub(super) fn prepare_v1() -> Self {
-        Self::new(true, true, true, true)
-    }
-
-    fn supports_prepare_v1(self) -> bool {
-        self.sst_file_id_io
-            && self.bounded_sst_read
-            && self.atomic_whole_object_visibility
-            && self.strong_read_after_write
     }
 }
 
@@ -757,58 +382,41 @@ impl TargetFileIdAllocator for KvengineTargetFileIdAllocator {
     }
 }
 
-/// Runtime-resolved target DFS namespace and output implementation.
+/// Target output client bound to the trusted startup configuration.
 pub struct TargetDfsAccess {
-    namespace: TargetNamespaceDescriptor,
-    capabilities: TargetStoreCapabilities,
     output_store: Arc<dyn TargetOutputStore>,
 }
 
 impl TargetDfsAccess {
-    /// Creates access from a namespace binding and capabilities already proven
-    /// by the Stage 6 configuration factory.
-    pub(super) fn new(
-        namespace: TargetNamespaceDescriptor,
-        capabilities: TargetStoreCapabilities,
-        output_store: Arc<dyn TargetOutputStore>,
-    ) -> Self {
-        Self {
-            namespace,
-            capabilities,
-            output_store,
-        }
+    #[cfg(test)]
+    pub(super) fn new(output_store: Arc<dyn TargetOutputStore>) -> Self {
+        Self { output_store }
     }
 
-    /// Wraps an existing DFS after checking the externally verified namespace
-    /// binding against the client values visible through `Dfs`.
-    ///
-    /// Backend identity and consistency capabilities are supplied by the Stage
-    /// 6 configuration factory. They are not inferred from the trait object.
+    /// Checks the actual client's namespace against the validated startup
+    /// configuration before exposing any file-ID operations.
     pub(super) fn from_dfs(
-        namespace: TargetNamespaceDescriptor,
-        capabilities: TargetStoreCapabilities,
+        storage_name: &str,
+        effective_prefix: &str,
         dfs: Arc<dyn Dfs>,
     ) -> Result<Self, PrepareExecutionError> {
-        if dfs.get_prefix().as_str() != namespace.effective_prefix.as_str()
-            || dfs.get_storage_name().as_str() != namespace.storage_name.as_str()
-        {
+        if dfs.get_prefix() != effective_prefix || dfs.get_storage_name() != storage_name {
             return Err(PrepareExecutionError::TargetMismatch {
                 target: "target DFS namespace",
             });
         }
-        Ok(Self::new(
-            namespace,
-            capabilities,
-            Arc::new(DfsTargetOutputStore::new(dfs)),
-        ))
+        Ok(Self {
+            output_store: Arc::new(DfsTargetOutputStore::new(dfs)),
+        })
     }
 }
 
-/// Process-local target handles resolved by the future Stage 6 service layer.
+/// Process-local target handles and build options resolved at startup.
 pub struct TargetRuntimeAccess {
     actual_cluster_id: u64,
     file_id_allocator: Arc<dyn TargetFileIdAllocator>,
     dfs: TargetDfsAccess,
+    build_options: LegacyIngestFileBuildOptions,
 }
 
 impl TargetRuntimeAccess {
@@ -817,6 +425,7 @@ impl TargetRuntimeAccess {
         actual_cluster_id: u64,
         file_id_allocator: Arc<dyn TargetFileIdAllocator>,
         dfs: TargetDfsAccess,
+        build_options: LegacyIngestFileBuildOptions,
     ) -> Result<Self, PrepareExecutionError> {
         if actual_cluster_id == 0 {
             return Err(PrepareExecutionError::invalid(
@@ -827,16 +436,17 @@ impl TargetRuntimeAccess {
             actual_cluster_id,
             file_id_allocator,
             dfs,
+            build_options,
         })
     }
 }
 
-/// Capability-checked target access. Only `preflight_target` can construct it.
+/// Request-checked target access. Only `preflight_target` can construct it.
 pub struct ValidatedTargetRuntime<'a> {
     file_id_allocator: &'a dyn TargetFileIdAllocator,
     dfs: &'a TargetDfsAccess,
     dfs_write_hint: DfsWriteHint,
-    build_options: LegacyIngestFileBuildOptions,
+    build_options: &'a LegacyIngestFileBuildOptions,
 }
 
 impl fmt::Debug for ValidatedTargetRuntime<'_> {
@@ -854,9 +464,9 @@ impl<'a> ValidatedTargetRuntime<'a> {
         self.file_id_allocator.allocate_file_id().await
     }
 
-    /// Returns the exact CSE builder inputs validated by preflight.
+    /// Returns the exact CSE builder inputs validated at startup.
     pub fn build_options(&self) -> &LegacyIngestFileBuildOptions {
-        &self.build_options
+        self.build_options
     }
 }
 
@@ -865,35 +475,16 @@ pub fn preflight_target<'a>(
     contract: &TargetBuildContract,
     runtime: &'a TargetRuntimeAccess,
 ) -> Result<ValidatedTargetRuntime<'a>, PrepareExecutionError> {
-    if contract.target_encryption_profile != TargetEncryptionProfile::Disabled {
-        return Err(PrepareExecutionError::Unsupported {
-            feature: "target CSE encryption",
-        });
-    }
     if contract.expected_cluster_id != runtime.actual_cluster_id {
         return Err(PrepareExecutionError::TargetMismatch {
             target: "target PD cluster ID",
         });
     }
-    if contract.expected_namespace_fingerprint != runtime.dfs.namespace.fingerprint
-        || contract.expected_namespace_revision != runtime.dfs.namespace.layout_revision
-    {
-        return Err(PrepareExecutionError::TargetMismatch {
-            target: "target DFS namespace",
-        });
-    }
-    if !runtime.dfs.capabilities.supports_prepare_v1() {
-        return Err(PrepareExecutionError::Unsupported {
-            feature: "target DFS publication capability",
-        });
-    }
-
-    let build_options = contract.regular_table_build_profile.build_options()?;
     Ok(ValidatedTargetRuntime {
         file_id_allocator: runtime.file_id_allocator.as_ref(),
         dfs: &runtime.dfs,
         dfs_write_hint: contract.dfs_write_hint,
-        build_options,
+        build_options: &runtime.build_options,
     })
 }
 
@@ -1274,103 +865,32 @@ mod tests {
         }
     }
 
-    fn namespace(prefix: &str) -> TargetNamespaceDescriptor {
-        TargetNamespaceDescriptor::new(
-            TargetBackend::S3,
-            "https://s3.example.invalid".to_owned(),
-            "target-bucket".to_owned(),
-            prefix.to_owned(),
-            1,
-        )
-        .unwrap()
-    }
-
-    fn build_profile() -> RegularTableBuildProfile {
-        RegularTableBuildProfile::new(
-            BuilderCompatibility::V1,
-            CseTableFormat::RegularV1,
-            CseValueFormat::TxnV1,
-            4 * 1024,
-            SegmentationAlgorithm::TargetSizeV1,
-            8 * 1024 * 1024,
-            CompressionProfile::Zstd { level: 1 },
-            InternalChecksum::Crc32c,
-        )
-        .unwrap()
-    }
-
-    fn contract(
-        namespace: &TargetNamespaceDescriptor,
-        cluster_id: u64,
-        encryption: TargetEncryptionProfile,
-    ) -> TargetBuildContract {
-        TargetBuildContract::new(
-            cluster_id,
-            namespace.fingerprint(),
-            namespace.layout_revision(),
-            DfsWriteHint::new(42, 7).unwrap(),
-            build_profile(),
-            encryption,
-        )
-        .unwrap()
+    fn contract(cluster_id: u64) -> TargetBuildContract {
+        TargetBuildContract::new(cluster_id, DfsWriteHint::new(42, 7).unwrap()).unwrap()
     }
 
     fn runtime(
-        namespace: TargetNamespaceDescriptor,
         cluster_id: u64,
-        capabilities: TargetStoreCapabilities,
         store: Arc<ScriptedStore>,
         allocator: Arc<ScriptedAllocator>,
     ) -> TargetRuntimeAccess {
         TargetRuntimeAccess::new(
             cluster_id,
             allocator,
-            TargetDfsAccess::new(namespace, capabilities, store),
+            TargetDfsAccess::new(store),
+            regular_table_build_options(4096, 8 * 1024 * 1024, 1, ChecksumType::Crc32c).unwrap(),
         )
         .unwrap()
     }
 
     #[test]
-    fn test_namespace_descriptor_uses_exact_backend_and_effective_prefix() {
-        let implicit_default = namespace("");
-        let explicit_default = namespace("default");
-        assert_eq!(implicit_default.backend(), TargetBackend::S3);
-        assert_eq!(implicit_default.effective_prefix(), "default");
-        assert_eq!(
-            implicit_default.fingerprint(),
-            explicit_default.fingerprint()
-        );
-        assert_eq!(
-            hex::encode(implicit_default.fingerprint()),
-            "c7abf8b7fc9bcabef2444ed797d5a708c13d82d8b39c4291c139086b47ffbe2e"
-        );
-
-        let changed_prefix = namespace("another-prefix");
-        assert_ne!(implicit_default.fingerprint(), changed_prefix.fingerprint());
-        TargetBackend::try_from("S3").unwrap_err();
-        TargetBackend::try_from("local").unwrap_err();
-        TargetNamespaceDescriptor::new(
-            TargetBackend::S3,
-            "endpoint-secret-free".to_owned(),
-            "bucket".to_owned(),
-            "/bad".to_owned(),
-            1,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            TargetNamespaceDescriptor::new(
-                TargetBackend::S3,
-                "endpoint-secret-free".to_owned(),
-                "bucket".to_owned(),
-                "prefix".to_owned(),
-                2,
-            ),
-            Err(PrepareExecutionError::Unsupported { .. })
-        ));
-
-        let debug = format!("{implicit_default:?}");
-        assert!(!debug.contains("s3.example.invalid"));
-        assert!(!debug.contains("target-bucket"));
+    fn test_build_options_reject_zero_sizes() {
+        for (block_size, target_size) in [(0, 1), (1, 0)] {
+            assert!(matches!(
+                regular_table_build_options(block_size, target_size, 1, ChecksumType::Crc32c),
+                Err(PrepareExecutionError::InvalidInput { .. })
+            ));
+        }
     }
 
     #[test]
@@ -1412,105 +932,23 @@ mod tests {
             assert_eq!(allocator.calls(), 0);
         }
 
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         let allocator = Arc::new(ScriptedAllocator::new([101]));
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            allocator.clone(),
-        );
-        let error = preflight_target(
-            &contract(&ns, 7, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap_err();
+        let target_runtime = runtime(8, store.clone(), allocator.clone());
+        let error = preflight_target(&contract(7), &target_runtime).unwrap_err();
         assert!(matches!(
             error,
             PrepareExecutionError::TargetMismatch { .. }
         ));
         assert_untouched(&store, &allocator);
-
-        let error = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Enabled),
-            &target_runtime,
-        )
-        .unwrap_err();
-        assert!(matches!(error, PrepareExecutionError::Unsupported { .. }));
-        assert_untouched(&store, &allocator);
-
-        let other_ns = namespace("other-target");
-        let error = preflight_target(
-            &contract(&other_ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error,
-            PrepareExecutionError::TargetMismatch { .. }
-        ));
-        assert_untouched(&store, &allocator);
-
-        let unsupported_store = Arc::new(ScriptedStore::default());
-        let unsupported_allocator = Arc::new(ScriptedAllocator::new([102]));
-        let unsupported_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::new(true, false, true, true),
-            unsupported_store.clone(),
-            unsupported_allocator.clone(),
-        );
-        let error = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &unsupported_runtime,
-        )
-        .unwrap_err();
-        assert!(matches!(error, PrepareExecutionError::Unsupported { .. }));
-        assert_untouched(&unsupported_store, &unsupported_allocator);
-    }
-
-    #[test]
-    fn test_preflight_rejects_store_when_factory_withholds_capability_token() {
-        let ns = namespace("restore-target");
-        let store = Arc::new(ScriptedStore::default());
-        let allocator = Arc::new(ScriptedAllocator::new([101]));
-
-        // The publisher intentionally does not guess a concrete `dyn Dfs`
-        // type. A trusted factory must represent builtin/InMem or any other
-        // unverified client by withholding the capability token.
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::new(false, false, false, false),
-            store.clone(),
-            allocator.clone(),
-        );
-        let error = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap_err();
-
-        assert!(matches!(error, PrepareExecutionError::Unsupported { .. }));
-        assert!(store.events().is_empty());
-        assert_eq!(allocator.calls(), 0);
     }
 
     #[tokio::test]
     async fn test_publish_permission_denied_stops_without_readback_or_reupload() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         store.push_sst_put_actions([PutAction::PermissionDenied]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let binding = contract(&ns, 8, TargetEncryptionProfile::Disabled);
+        let target_runtime = runtime(8, store.clone(), Arc::new(ScriptedAllocator::new([101])));
+        let binding = contract(8);
         let target = preflight_target(&binding, &target_runtime).unwrap();
         let error = publish_sst(&target, 7001, Bytes::from_static(b"sst"))
             .await
@@ -1527,21 +965,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_sst_explicit_success_only_verifies_size() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         let allocator = Arc::new(ScriptedAllocator::new([101]));
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            allocator,
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        let target_runtime = runtime(8, store.clone(), allocator);
+        let target = preflight_target(&contract(8), &target_runtime).unwrap();
         let data = Bytes::from_static(b"regular-cse-sst");
 
         publish_sst(&target, 7001, data.clone()).await.unwrap();
@@ -1563,21 +990,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_sst_accepts_matching_commit_then_error_readback() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         store.push_sst_put_actions([PutAction::CommitThenFail]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        let target_runtime = runtime(8, store.clone(), Arc::new(ScriptedAllocator::new([101])));
+        let target = preflight_target(&contract(8), &target_runtime).unwrap();
         let data = Bytes::from_static(b"regular-cse-sst");
 
         publish_sst(&target, 7001, data.clone()).await.unwrap();
@@ -1601,21 +1017,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_sst_retries_same_id_and_bytes_once_after_not_found() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         store.push_sst_put_actions([PutAction::FailBeforeCommit, PutAction::Success]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        let target_runtime = runtime(8, store.clone(), Arc::new(ScriptedAllocator::new([101])));
+        let target = preflight_target(&contract(8), &target_runtime).unwrap();
         let data = Bytes::from_static(b"regular-cse-sst");
 
         publish_sst(&target, 7001, data.clone()).await.unwrap();
@@ -1640,25 +1045,14 @@ mod tests {
     #[tokio::test]
     async fn test_publish_sst_fails_closed_after_two_unconfirmed_puts() {
         for unavailable in [false, true] {
-            let ns = namespace("restore-target");
             let store = Arc::new(ScriptedStore::default());
             store.push_sst_put_actions(if unavailable {
                 [PutAction::Unavailable, PutAction::Unavailable]
             } else {
                 [PutAction::FailBeforeCommit, PutAction::FailBeforeCommit]
             });
-            let target_runtime = runtime(
-                ns.clone(),
-                8,
-                TargetStoreCapabilities::prepare_v1(),
-                store.clone(),
-                Arc::new(ScriptedAllocator::new([101])),
-            );
-            let target = preflight_target(
-                &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-                &target_runtime,
-            )
-            .unwrap();
+            let target_runtime = runtime(8, store.clone(), Arc::new(ScriptedAllocator::new([101])));
+            let target = preflight_target(&contract(8), &target_runtime).unwrap();
 
             let error = publish_sst(&target, 7001, Bytes::from_static(b"regular-cse-sst"))
                 .await
@@ -1689,22 +1083,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_sst_rejects_conflict_and_wrong_size() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         store.seed_sst(7001, Bytes::from_static(b"conflict"));
         store.push_sst_put_actions([PutAction::FailBeforeCommit]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        let target_runtime = runtime(8, store.clone(), Arc::new(ScriptedAllocator::new([101])));
+        let target = preflight_target(&contract(8), &target_runtime).unwrap();
         let error = publish_sst(&target, 7001, Bytes::from_static(b"expected"))
             .await
             .unwrap_err();
@@ -1712,18 +1095,9 @@ mod tests {
 
         let wrong_size_store = Arc::new(ScriptedStore::default());
         wrong_size_store.push_sst_size_actions([SizeAction::Value(999)]);
-        let wrong_size_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            wrong_size_store,
-            Arc::new(ScriptedAllocator::new([102])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &wrong_size_runtime,
-        )
-        .unwrap();
+        let wrong_size_runtime =
+            runtime(8, wrong_size_store, Arc::new(ScriptedAllocator::new([102])));
+        let target = preflight_target(&contract(8), &wrong_size_runtime).unwrap();
         let error = publish_sst(&target, 7002, Bytes::from_static(b"expected"))
             .await
             .unwrap_err();
@@ -1732,22 +1106,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_publish_sst_bounds_oversized_conflict_readback_to_expected_plus_one() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         store.seed_sst(7001, Bytes::from_static(b"oversized-object"));
         store.push_sst_put_actions([PutAction::FailBeforeCommit]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store.clone(),
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        let target_runtime = runtime(8, store.clone(), Arc::new(ScriptedAllocator::new([101])));
+        let target = preflight_target(&contract(8), &target_runtime).unwrap();
         let expected = Bytes::from_static(b"expected");
 
         let error = publish_sst(&target, 7001, expected.clone())
@@ -1904,16 +1267,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_dfs_adapter_uses_only_canonical_sst_api() {
-        let ns = namespace("restore-target");
         let dfs = Arc::new(RecordingDfs {
-            prefix: ns.effective_prefix().to_owned(),
+            prefix: "restore-target".to_owned(),
             storage_name: "target-bucket".to_owned(),
             sst_data: Bytes::from_static(b"sst"),
             events: Mutex::new(Vec::new()),
         });
         let access =
-            TargetDfsAccess::from_dfs(ns, TargetStoreCapabilities::prepare_v1(), dfs.clone())
-                .unwrap();
+            TargetDfsAccess::from_dfs("target-bucket", "restore-target", dfs.clone()).unwrap();
         let hint = DfsWriteHint::new(42, 7).unwrap();
         access
             .output_store
@@ -1958,16 +1319,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_dfs_adapter_caps_oversized_sst_read_at_the_requested_bound() {
-        let ns = namespace("restore-target");
         let dfs = Arc::new(RecordingDfs {
-            prefix: ns.effective_prefix().to_owned(),
+            prefix: "restore-target".to_owned(),
             storage_name: "target-bucket".to_owned(),
             sst_data: Bytes::from_static(b"oversized-object"),
             events: Mutex::new(Vec::new()),
         });
         let access =
-            TargetDfsAccess::from_dfs(ns, TargetStoreCapabilities::prepare_v1(), dfs.clone())
-                .unwrap();
+            TargetDfsAccess::from_dfs("target-bucket", "restore-target", dfs.clone()).unwrap();
         let hint = DfsWriteHint::new(42, 7).unwrap();
 
         let bytes = access.output_store.read_sst(77, 9, hint).await.unwrap();
@@ -1988,36 +1347,30 @@ mod tests {
 
     #[test]
     fn test_dfs_access_rejects_prefix_or_storage_binding_mismatch() {
-        let ns = namespace("restore-target");
-        let dfs = Arc::new(RecordingDfs {
-            prefix: "wrong-prefix".to_owned(),
-            storage_name: "target-bucket".to_owned(),
-            sst_data: Bytes::from_static(b"sst"),
-            events: Mutex::new(Vec::new()),
-        });
-        assert!(matches!(
-            TargetDfsAccess::from_dfs(ns, TargetStoreCapabilities::prepare_v1(), dfs),
-            Err(PrepareExecutionError::TargetMismatch { .. })
-        ));
+        for (prefix, storage_name) in [
+            ("wrong-prefix", "target-bucket"),
+            ("restore-target", "wrong-bucket"),
+        ] {
+            let dfs = Arc::new(RecordingDfs {
+                prefix: prefix.to_owned(),
+                storage_name: storage_name.to_owned(),
+                sst_data: Bytes::from_static(b"sst"),
+                events: Mutex::new(Vec::new()),
+            });
+            assert!(matches!(
+                TargetDfsAccess::from_dfs("target-bucket", "restore-target", dfs.clone()),
+                Err(PrepareExecutionError::TargetMismatch { .. })
+            ));
+            assert!(dfs.events.lock().unwrap().is_empty());
+        }
     }
 
     #[tokio::test]
     async fn test_size_dependency_errors_keep_their_typed_category() {
-        let ns = namespace("restore-target");
         let store = Arc::new(ScriptedStore::default());
         store.push_sst_size_actions([SizeAction::Dependency]);
-        let target_runtime = runtime(
-            ns.clone(),
-            8,
-            TargetStoreCapabilities::prepare_v1(),
-            store,
-            Arc::new(ScriptedAllocator::new([101])),
-        );
-        let target = preflight_target(
-            &contract(&ns, 8, TargetEncryptionProfile::Disabled),
-            &target_runtime,
-        )
-        .unwrap();
+        let target_runtime = runtime(8, store, Arc::new(ScriptedAllocator::new([101])));
+        let target = preflight_target(&contract(8), &target_runtime).unwrap();
         let error = publish_sst(&target, 7001, Bytes::from_static(b"regular-cse-sst"))
             .await
             .unwrap_err();

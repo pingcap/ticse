@@ -236,11 +236,8 @@ mod tests {
     use crate::classic_restore::{
         fixture::{ExternalLegacySstFixture, LegacySstFixture, read_regular_cse_rows},
         target_store::{
-            BuilderCompatibility, CompressionProfile, CseTableFormat, CseValueFormat, DfsWriteHint,
-            InternalChecksum, RegularTableBuildProfile, SegmentationAlgorithm, TargetBackend,
-            TargetDfsAccess, TargetEncryptionProfile, TargetFileIdAllocator,
-            TargetNamespaceDescriptor, TargetOutputStore, TargetStoreCapabilities,
-            TargetStoreError,
+            DfsWriteHint, TargetDfsAccess, TargetFileIdAllocator, TargetOutputStore,
+            TargetStoreError, regular_table_build_options,
         },
     };
 
@@ -408,45 +405,18 @@ mod tests {
 
     impl TargetFixture {
         fn new(ids: impl IntoIterator<Item = u64>) -> Self {
-            let namespace = TargetNamespaceDescriptor::new(
-                TargetBackend::S3,
-                "https://target.example.invalid".to_owned(),
-                "target-bucket".to_owned(),
-                "restore-prefix".to_owned(),
-                1,
-            )
-            .unwrap();
-            let profile = RegularTableBuildProfile::new(
-                BuilderCompatibility::V1,
-                CseTableFormat::RegularV1,
-                CseValueFormat::TxnV1,
-                4 * 1024,
-                SegmentationAlgorithm::TargetSizeV1,
-                1,
-                CompressionProfile::Zstd { level: 1 },
-                InternalChecksum::Crc32c,
-            )
-            .unwrap();
-            let contract = TargetBuildContract::new(
-                TARGET_CLUSTER_ID,
-                namespace.fingerprint(),
-                namespace.layout_revision(),
-                DfsWriteHint::new(42, 6).unwrap(),
-                profile,
-                TargetEncryptionProfile::Disabled,
-            )
-            .unwrap();
+            let contract =
+                TargetBuildContract::new(TARGET_CLUSTER_ID, DfsWriteHint::new(42, 6).unwrap())
+                    .unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
             let allocator = Arc::new(ScriptedAllocator::new(ids, events.clone()));
             let store = Arc::new(ScriptedStore::new(events.clone()));
             let runtime = TargetRuntimeAccess::new(
                 TARGET_CLUSTER_ID,
                 allocator,
-                TargetDfsAccess::new(
-                    namespace.clone(),
-                    TargetStoreCapabilities::prepare_v1(),
-                    store.clone(),
-                ),
+                TargetDfsAccess::new(store.clone()),
+                regular_table_build_options(4096, 1, 1, kvengine::table::ChecksumType::Crc32c)
+                    .unwrap(),
             )
             .unwrap();
             Self {

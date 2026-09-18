@@ -26,15 +26,13 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{
-    BuilderCompatibility, CompressionProfile, CseTableFormat, CseValueFormat, InternalChecksum,
-    KvengineTargetFileIdAllocator, PrepareExecutionError, RegularTableBuildProfile,
-    SegmentationAlgorithm, TargetBackend, TargetBuildContract, TargetEncryptionProfile,
-    TargetNamespaceDescriptor, TargetRuntimeAccess, ValidatedPrepareTask, prepare_task,
+    KvengineTargetFileIdAllocator, PrepareExecutionError, TargetBuildContract, TargetRuntimeAccess,
+    ValidatedPrepareTask, prepare_task,
     service::{
         ClassicRestoreConfig, ClassicRestoreService, ClassicRestoreServiceError,
         ClassicRestoreShutdownOutcome, PrepareTaskRunner,
     },
-    target_store::{TargetDfsAccess, TargetStoreCapabilities, preflight_target},
+    target_store::{TargetDfsAccess, preflight_target, regular_table_build_options},
 };
 use crate::metrics::CLASSIC_RESTORE_STAGING_CLEANUP_TOTAL;
 
@@ -98,7 +96,7 @@ impl std::error::Error for ClassicRestoreRuntimeInitError {}
 /// Narrow process-lifecycle owner for the Classic Restore Prepare service.
 ///
 /// The Worker startup layer sees only this bundle; importer selection, target
-/// capabilities, and the runner trait remain private to `classic_restore`.
+/// handles, and the runner trait remain private to `classic_restore`.
 /// Field order is intentional: the service releases its runner clone before
 /// this bundle releases the final process-owned clone.
 pub(crate) struct ClassicRestoreRuntime {
@@ -384,15 +382,9 @@ fn set_owner_only(_path: &Path) -> Result<(), ClassicRestoreRuntimeInitError> {
     Ok(())
 }
 
-struct TargetRuntimeFactory {
-    namespace: TargetNamespaceDescriptor,
-    runtime: TargetRuntimeAccess,
-    build_profile: RegularTableBuildProfile,
-}
-
-impl TargetRuntimeFactory {
+impl TargetRuntimeAccess {
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn from_worker_config(
         cluster_id: u64,
         pd: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
@@ -405,65 +397,36 @@ impl TargetRuntimeFactory {
         let pd_cluster_id = pd
             .get_cluster_id()
             .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
-        if cluster_id == 0 || pd_cluster_id != cluster_id || dfs_config.read_only {
+        if cluster_id == 0 || pd_cluster_id != cluster_id {
             return Err(ClassicRestoreRuntimeInitError::invalid_config());
         }
 
-        let namespace = target_namespace_from_config(dfs_config)?;
-        let build_profile = RegularTableBuildProfile::new(
-            BuilderCompatibility::V1,
-            CseTableFormat::RegularV1,
-            CseValueFormat::TxnV1,
+        let (storage_name, prefix) = target_namespace_from_config(dfs_config)?;
+        let build_options = regular_table_build_options(
             block_size,
-            SegmentationAlgorithm::TargetSizeV1,
             target_sst_size,
-            CompressionProfile::Zstd {
-                level: compression_level,
-            },
-            internal_checksum(checksum_type),
+            compression_level,
+            checksum_type,
         )
         .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
-
-        // Capability is granted only after the configured backend was
-        // allowlisted and its secret-free identity was validated above.
-        let target_dfs = TargetDfsAccess::from_dfs(
-            namespace.clone(),
-            TargetStoreCapabilities::prepare_v1(),
-            dfs,
-        )
-        .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
+        let target_dfs = TargetDfsAccess::from_dfs(storage_name, prefix, dfs)
+            .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
         let allocator = Arc::new(KvengineTargetFileIdAllocator::new(Arc::new(
             PdIdAllocator::new(pd),
         )));
-        let runtime = TargetRuntimeAccess::new(cluster_id, allocator, target_dfs)
-            .map_err(|_| ClassicRestoreRuntimeInitError::target())?;
-        Ok(Self {
-            namespace,
-            runtime,
-            build_profile,
-        })
-    }
-
-    fn contract_for(
-        &self,
-        task: &ValidatedPrepareTask,
-    ) -> Result<TargetBuildContract, PrepareExecutionError> {
-        TargetBuildContract::new(
-            task.target_cluster_id(),
-            self.namespace.fingerprint(),
-            self.namespace.layout_revision(),
-            task.dfs_write_hint(),
-            self.build_profile.clone(),
-            TargetEncryptionProfile::Disabled,
-        )
+        Self::new(cluster_id, allocator, target_dfs, build_options)
+            .map_err(|_| ClassicRestoreRuntimeInitError::target())
     }
 }
 
 fn target_namespace_from_config(
     config: &DFSConfig,
-) -> Result<TargetNamespaceDescriptor, ClassicRestoreRuntimeInitError> {
+) -> Result<(&str, &str), ClassicRestoreRuntimeInitError> {
     let backend = config.backend.to_ascii_lowercase();
-    let (backend, endpoint_identity, storage_name) = match backend.as_str() {
+    if config.read_only {
+        return Err(ClassicRestoreRuntimeInitError::invalid_config());
+    }
+    let storage_name = match backend.as_str() {
         "s3" => {
             if config.allow_fallback_local
                 || !valid_identity_component(&config.s3_bucket)
@@ -475,12 +438,12 @@ fn target_namespace_from_config(
             // HTTP AWS URL. Require an explicit, validated endpoint rather
             // than granting Stage 5 write capability to that plaintext
             // fallback.
-            let endpoint_identity = normalize_http_endpoint(&config.s3_endpoint)?;
-            (
-                TargetBackend::S3,
-                endpoint_identity,
-                config.s3_bucket.clone(),
-            )
+            if normalize_http_endpoint(&config.s3_endpoint)?.len()
+                > MAX_TARGET_IDENTITY_COMPONENT_BYTES
+            {
+                return Err(ClassicRestoreRuntimeInitError::invalid_config());
+            }
+            config.s3_bucket.as_str()
         }
         "azure" => {
             let azure = &config.azure;
@@ -490,32 +453,34 @@ fn target_namespace_from_config(
             {
                 return Err(ClassicRestoreRuntimeInitError::invalid_config());
             }
-            let endpoint_identity = if azure.endpoint.is_empty() {
-                format!("azure-public/{}", azure.account_name)
+            // Preserve the startup limit on the combined endpoint/account identity.
+            let identity_len = if azure.endpoint.is_empty() {
+                "azure-public/".len() + azure.account_name.len()
             } else {
-                format!(
-                    "azure-custom/{}/{}",
-                    normalize_http_endpoint(&azure.endpoint)?,
-                    azure.account_name
-                )
+                "azure-custom//".len()
+                    + normalize_http_endpoint(&azure.endpoint)?.len()
+                    + azure.account_name.len()
             };
-            (
-                TargetBackend::Azure,
-                endpoint_identity,
-                azure.container.clone(),
-            )
+            if identity_len > MAX_TARGET_IDENTITY_COMPONENT_BYTES {
+                return Err(ClassicRestoreRuntimeInitError::invalid_config());
+            }
+            azure.container.as_str()
         }
         _ => return Err(ClassicRestoreRuntimeInitError::invalid_config()),
     };
 
-    TargetNamespaceDescriptor::new(
-        backend,
-        endpoint_identity,
-        storage_name,
-        config.prefix.clone(),
-        super::TARGET_NAMESPACE_LAYOUT_REVISION_V1,
-    )
-    .map_err(|_| ClassicRestoreRuntimeInitError::target())
+    let prefix = if config.prefix.is_empty() {
+        "default"
+    } else {
+        &config.prefix
+    };
+    if prefix.len() > MAX_TARGET_IDENTITY_COMPONENT_BYTES
+        || prefix.starts_with('/')
+        || prefix.ends_with('/')
+    {
+        return Err(ClassicRestoreRuntimeInitError::invalid_config());
+    }
+    Ok((storage_name, prefix))
 }
 
 fn valid_identity_component(value: &str) -> bool {
@@ -556,18 +521,10 @@ fn normalize_http_endpoint(raw: &str) -> Result<String, ClassicRestoreRuntimeIni
     Ok(normalized)
 }
 
-fn internal_checksum(checksum_type: ChecksumType) -> InternalChecksum {
-    match checksum_type {
-        ChecksumType::None => InternalChecksum::None,
-        ChecksumType::Crc32c => InternalChecksum::Crc32c,
-        ChecksumType::Crc32 => InternalChecksum::Crc32,
-    }
-}
-
 /// Production adapter from validated TaskSpec values to the Stage 5 pipeline.
 pub(super) struct ProductionPrepareTaskRunner {
     importers: ClassicRestoreImporterSet,
-    target: TargetRuntimeFactory,
+    target: TargetRuntimeAccess,
     source_limiter: Limiter,
     source_capability: PrepareRequestDecodePolicy,
     staging: OwnedStagingDirectories,
@@ -595,7 +552,7 @@ impl ProductionPrepareTaskRunner {
         // Validate every trusted target input before the first destructive
         // staging operation. A target mismatch must leave stale staging intact
         // for diagnosis or a later valid startup sweep.
-        let target = TargetRuntimeFactory::new(
+        let target = TargetRuntimeAccess::from_worker_config(
             cluster_id,
             pd,
             dfs,
@@ -635,7 +592,7 @@ impl ProductionPrepareTaskRunner {
         &self,
         task: &ValidatedPrepareTask,
     ) -> Result<TargetBuildContract, PrepareExecutionError> {
-        self.target.contract_for(task)
+        TargetBuildContract::new(task.target_cluster_id(), task.dfs_write_hint())
     }
 }
 
@@ -643,7 +600,7 @@ impl ProductionPrepareTaskRunner {
 impl PrepareTaskRunner for ProductionPrepareTaskRunner {
     fn preflight(&self, task: &ValidatedPrepareTask) -> Result<(), PrepareExecutionError> {
         let contract = self.contract_for(task)?;
-        preflight_target(&contract, &self.target.runtime).map(|_| ())
+        preflight_target(&contract, &self.target).map(|_| ())
     }
 
     async fn run(
@@ -658,7 +615,7 @@ impl PrepareTaskRunner for ProductionPrepareTaskRunner {
             task.download_plan(),
             self.source_limiter.clone(),
             &contract,
-            &self.target.runtime,
+            &self.target,
             &cancellation,
         )
         .await
@@ -669,12 +626,12 @@ impl PrepareTaskRunner for ProductionPrepareTaskRunner {
 mod tests {
     use std::{fs, sync::Arc};
 
-    use kvengine::{dfs::DFSConfig, table::ChecksumType};
+    use kvengine::dfs::DFSConfig;
     use kvproto::kvrpcpb::ApiVersion;
 
     use super::{
-        ClassicRestoreImporterSet, OwnedStagingDirectories, internal_checksum,
-        normalize_http_endpoint, target_namespace_from_config,
+        ClassicRestoreImporterSet, OwnedStagingDirectories, normalize_http_endpoint,
+        target_namespace_from_config,
     };
 
     #[test]
@@ -839,24 +796,31 @@ mod tests {
 
     #[test]
     fn test_s3_target_namespace_is_normalized_and_fail_closed() {
-        let expected = target_namespace_from_config(&s3_config()).unwrap();
+        let config = s3_config();
+        let expected = target_namespace_from_config(&config).unwrap();
         let mut equivalent = s3_config();
         equivalent.s3_endpoint = "http://MINIO.EXAMPLE:9000/".to_owned();
         let actual = target_namespace_from_config(&equivalent).unwrap();
-        assert_eq!(actual.fingerprint(), expected.fingerprint());
+        assert_eq!(actual, expected);
 
+        for mutate in [
+            |config: &mut DFSConfig| config.allow_fallback_local = true,
+            |config: &mut DFSConfig| config.read_only = true,
+            |config: &mut DFSConfig| config.backend = "builtin".to_owned(),
+            |config: &mut DFSConfig| config.backend = "s3-typo".to_owned(),
+            |config: &mut DFSConfig| config.s3_bucket.clear(),
+            |config: &mut DFSConfig| config.s3_endpoint.clear(),
+            |config: &mut DFSConfig| config.prefix = "/bad".to_owned(),
+            |config: &mut DFSConfig| config.prefix = "bad/".to_owned(),
+            |config: &mut DFSConfig| config.prefix = "x".repeat(4097),
+        ] {
+            let mut config = s3_config();
+            mutate(&mut config);
+            target_namespace_from_config(&config).unwrap_err();
+        }
         let mut config = s3_config();
-        config.allow_fallback_local = true;
-        target_namespace_from_config(&config).unwrap_err();
-        let mut config = s3_config();
-        config.backend = "s3-typo".to_owned();
-        target_namespace_from_config(&config).unwrap_err();
-        let mut config = s3_config();
-        config.s3_bucket.clear();
-        target_namespace_from_config(&config).unwrap_err();
-        let mut config = s3_config();
-        config.s3_endpoint.clear();
-        target_namespace_from_config(&config).unwrap_err();
+        config.prefix.clear();
+        assert_eq!(target_namespace_from_config(&config).unwrap().1, "default");
     }
 
     #[test]
@@ -872,22 +836,14 @@ mod tests {
         target_namespace_from_config(&config).unwrap_err();
 
         config.azure.endpoint = "https://target-account.example".to_owned();
+        assert_eq!(
+            target_namespace_from_config(&config).unwrap(),
+            ("target-container", "target-prefix")
+        );
+        config.azure.connection_string.clear();
+        config.azure.endpoint.clear();
         target_namespace_from_config(&config).unwrap();
-    }
-
-    #[test]
-    fn test_internal_checksum_mapping_is_exact() {
-        assert_eq!(
-            internal_checksum(ChecksumType::None),
-            super::InternalChecksum::None
-        );
-        assert_eq!(
-            internal_checksum(ChecksumType::Crc32c),
-            super::InternalChecksum::Crc32c
-        );
-        assert_eq!(
-            internal_checksum(ChecksumType::Crc32),
-            super::InternalChecksum::Crc32
-        );
+        config.read_only = true;
+        target_namespace_from_config(&config).unwrap_err();
     }
 }
