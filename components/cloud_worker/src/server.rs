@@ -23,7 +23,7 @@ use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
-    ia::{manager::IaManager, util::IaMode},
+    ia::manager::IaManager,
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
@@ -331,18 +331,7 @@ fn ia_compaction_segment_source(comp_req: &CompactionRequest, ctx: &Context) -> 
     {
         return None;
     }
-    let segment_source = ctx.segment_source.clone();
-    // Compaction is expected on `no-cache` workers only; reading through the
-    // cached manager means the remote-compaction routing sent it to a
-    // cop-worker. It works (fetches bypass the cache), but make it visible.
-    if segment_source.is_some() && ctx.config.ia_mode() == IaMode::Cached {
-        warn!(
-            "IA compaction reading inputs through the cached IA manager; check remote \
-             compaction routing";
-            "tag" => comp_req.get_tag(),
-        );
-    }
-    segment_source
+    ctx.segment_source.clone()
 }
 
 /// Execute a remote compaction request submitted by a tikv node.
