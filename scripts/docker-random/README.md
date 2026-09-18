@@ -84,7 +84,7 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
         Versions list can be found in [hub.pingcap.net/keyspace/pd](https://hub.pingcap.net/harbor/projects/116/repositories/pd).
 
-    - `--tpcc-command-timeout`: Set the TPC-C command (prepare/run/check) timeout as a human-readable duration. The default is `300s`.
+    - `--tpcc-command-timeout`: Set the TPC-C command (prepare/run/check) timeout as a human-readable duration. The default is `30s`.
 
         ```shell
         ./docker-run-random.sh --test with_tidb --tpcc-command-timeout 600s
