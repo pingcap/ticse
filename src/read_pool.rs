@@ -1023,7 +1023,7 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
         if let Some(metrics) = this.keyspace_inner_metrics.as_mut() {
             metrics.on_poll_start();
         }
-        let keyspace_inner_metrics = this.keyspace_inner_metrics.as_ref();
+        let keyspace_inner_metrics = this.keyspace_inner_metrics.as_mut();
 
         // Measure the delegate poll once, then feed the same execution interval
         // to request diagnostics, for example, slow query.
@@ -1046,9 +1046,9 @@ impl<F: Future> Future for ObserveReadPoolTaskFuture<F> {
             move |req_tracker_observer, finished, profile| {
                 fairness_recorder.inspect(|r| r.observe_poll(profile.cpu_time, profile.wall_time));
                 poll_cpu_recorder.inspect(|r| r.observe_poll_cpu_time(profile.cpu_time));
-                keyspace_inner_metrics.inspect(|h| {
-                    h.observe_poll(profile.cpu_time, profile.wall_time);
-                });
+                if let Some(metrics) = keyspace_inner_metrics {
+                    metrics.on_poll_end(profile.cpu_time, profile.wall_time, finished);
+                }
                 if req_tracker_observer.enabled() {
                     req_tracker_observer.on_poll_end(finished, &profile);
                 }
@@ -3675,6 +3675,68 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn test_read_task_active_wall_metric_is_recorded_only_on_completion() {
+        use tikv_util::yatp_pool::create_keyspace_metrics;
+
+        const NAME: &str = "read-task-active-wall";
+        let metrics = create_keyspace_metrics(NAME);
+        let mut first_poll = true;
+        let mut future = ObserveReadPoolTaskFuture::new(
+            futures::future::poll_fn(move |_| {
+                if std::mem::take(&mut first_poll) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }),
+            1,
+        );
+        future.set_keyspace_inner_metrics(Some(metrics.get_keyspace_metrics(1)));
+        let mut future = Box::pin(future);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let sample = |suffix: &str| {
+            prometheus::gather()
+                .into_iter()
+                .find(|family| family.get_name() == format!("tikv_yatp_pool_keyspace_{suffix}"))
+                .unwrap()
+                .get_metric()
+                .iter()
+                .find(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.get_name() == "name" && label.get_value() == NAME)
+                })
+                .unwrap()
+                .clone()
+        };
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            sample("task_active_wall_duration_seconds")
+                .get_histogram()
+                .get_sample_count(),
+            0
+        );
+        assert!(sample("task_wall_seconds_total").get_counter().get_value() > 0.0);
+        assert!(future.as_mut().poll(&mut cx).is_ready());
+        drop(future);
+        let wall = sample("task_active_wall_duration_seconds");
+        let counter = sample("task_wall_seconds_total");
+        assert_eq!(wall.get_histogram().get_sample_count(), 1);
+        assert!(
+            (wall.get_histogram().get_sample_sum() - counter.get_counter().get_value()).abs()
+                < 1e-12
+        );
+        assert_eq!(
+            sample("task_slice_cpu_duration_seconds")
+                .get_histogram()
+                .get_sample_count(),
+            2
+        );
     }
 
     #[test]
