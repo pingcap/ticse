@@ -1406,7 +1406,7 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc, Barrier, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
@@ -1704,15 +1704,10 @@ mod tests {
     struct TestChargingAdmissionController {
         first_dispatch_cpu_us: Arc<AtomicU64>,
         admission_count: AtomicUsize,
-        first_precheck_barrier: Arc<Barrier>,
-        block_first_precheck: AtomicBool,
     }
 
     impl FairQueueAdmissionController for TestChargingAdmissionController {
         fn precheck(&self) -> FairQueueAdmissionResult {
-            if self.block_first_precheck.swap(false, Ordering::SeqCst) {
-                self.first_precheck_barrier.wait();
-            }
             FairQueueAdmissionResult::Ready
         }
 
@@ -1790,17 +1785,18 @@ mod tests {
     #[test]
     fn test_wall_reschedule_reconciles_dispatch_cpu() {
         let first_dispatch_cpu_us = Arc::new(AtomicU64::new(0));
-        let first_precheck_barrier = Arc::new(Barrier::new(2));
         let controller = Arc::new(TestChargingAdmissionController {
             first_dispatch_cpu_us: first_dispatch_cpu_us.clone(),
             admission_count: AtomicUsize::new(0),
-            first_precheck_barrier: first_precheck_barrier.clone(),
-            block_first_precheck: AtomicBool::new(true),
         });
+        let (start_tx, start_rx) = crate::mpsc::bounded(1);
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
         builder
             .name_prefix("test-wall-reschedule-tail-charge")
-            .thread_count(1, 1, 1);
+            .thread_count(1, 1, 1)
+            // Queue both tasks before the worker starts polling. Blocking in
+            // precheck can hold YATP's parking lock and deadlock pool.spawn.
+            .after_start(move || start_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         let (pool, _queue) = builder.build_keyspace_fair_pool(Some(controller));
         let (tx, rx) = mpsc::channel();
 
@@ -1865,7 +1861,7 @@ mod tests {
             },
             competitor_extras,
         ));
-        first_precheck_barrier.wait();
+        start_tx.send(()).unwrap();
 
         assert!(
             !competitor_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
