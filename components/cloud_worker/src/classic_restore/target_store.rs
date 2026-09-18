@@ -896,6 +896,7 @@ mod tests {
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum DfsEvent {
+        Read,
         Create {
             file_id: u64,
             data: Bytes,
@@ -935,7 +936,8 @@ mod tests {
         }
 
         async fn read_file(&self, _file_id: u64, _opts: Options) -> dfs::Result<Bytes> {
-            panic!("SST publication must not read back the object")
+            self.events.lock().unwrap().push(DfsEvent::Read);
+            Err(dfs::Error::Other("unexpected SST readback".to_owned()))
         }
 
         async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
