@@ -84,6 +84,7 @@ static LAST_TXN_PROTOCOL_INCOMPATIBLE_WARNING_SECS: AtomicU64 =
 static LAST_INVALID_TXN_REQUEST_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
 
+#[derive(Clone)]
 struct CallerInfo {
     peer: String,
 }
@@ -212,9 +213,8 @@ fn validate_resolve_lock_req(req: &ResolveLockRequest) -> Option<&'static str> {
     if !req.get_keys().is_empty() || req.get_is_txn_file() {
         return Some("zero_start_version");
     }
-    if req.get_txn_infos().is_empty() {
-        return Some("empty_resolve_lock");
-    }
+    // GC's BatchResolveLocks resolves pessimistic locks individually, then can
+    // issue this empty region-level request as a successful no-op.
     None
 }
 
@@ -484,7 +484,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(&self.copr, Some(ctx.peer()), req);
+        let future = future_copr(&self.copr, CallerInfo::from(&ctx), req);
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
@@ -740,6 +740,36 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: ServerStreamingSink<Response>,
     ) {
         let begin_instant = Instant::now_coarse();
+
+        let caller = CallerInfo::from(&ctx);
+        if let Some(error) =
+            check_txn_protocol_admission(req.get_context(), &caller, TxnRpcCommand::coprocessor)
+        {
+            let mut response = Response::default();
+            response.set_region_error(error);
+            let future = async move {
+                match sink
+                    .send((response, WriteFlags::default().buffer_hint(true)))
+                    .await
+                {
+                    Ok(()) => {
+                        GRPC_MSG_HISTOGRAM_STATIC
+                            .coprocessor_stream
+                            .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                        let _ = sink.close().await;
+                    }
+                    Err(e) => {
+                        debug!("kv rpc failed";
+                            "request" => "coprocessor_stream",
+                            "err" => ?e
+                        );
+                        GRPC_MSG_FAIL_COUNTER.coprocessor_stream.inc();
+                    }
+                }
+            };
+            ctx.spawn(future);
+            return;
+        }
 
         let mut stream = self
             .copr
@@ -1523,7 +1553,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_copr(copr, Some(caller.peer.clone()), req)
+            let resp = future_copr(copr, caller.clone(), req)
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Coprocessor(resp)),
@@ -2402,9 +2432,16 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
 
 fn future_copr<E: Engine>(
     copr: &Endpoint<E>,
-    peer: Option<String>,
+    caller: CallerInfo,
     req: Request,
 ) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
+    if let Some(error) =
+        check_txn_protocol_admission(req.get_context(), &caller, TxnRpcCommand::coprocessor)
+    {
+        let mut response = Response::default();
+        response.set_region_error(error);
+        return future::ready(Ok(response.into())).boxed();
+    }
     if recovery::check_request_rejected(req.get_context().get_keyspace_id()) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2413,7 +2450,7 @@ fn future_copr<E: Engine>(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
-    let ret = copr.parse_and_handle_unary_request(req, peer);
+    let ret = copr.parse_and_handle_unary_request(req, Some(caller.peer));
     async move { Ok(ret.await) }.boxed()
 }
 
@@ -2861,7 +2898,8 @@ mod tests {
             peer: "127.0.0.1:20160".to_owned(),
         };
 
-        let error = check_txn_protocol_admission(&ctx, &caller, TxnRpcCommand::get).unwrap();
+        let error =
+            check_txn_protocol_admission(&ctx, &caller, TxnRpcCommand::coprocessor).unwrap();
         assert!(error.has_incompatible_request());
         assert_eq!(
             error
@@ -2881,7 +2919,7 @@ mod tests {
     #[test]
     fn test_resolve_lock_request_validation() {
         let req = ResolveLockRequest::default();
-        assert_eq!(validate_resolve_lock_req(&req), Some("empty_resolve_lock"));
+        assert_eq!(validate_resolve_lock_req(&req), None);
 
         let mut req = ResolveLockRequest::default();
         req.mut_keys().push(b"key".to_vec());

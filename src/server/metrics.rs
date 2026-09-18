@@ -131,6 +131,7 @@ make_auto_flush_static_metric! {
         check_secondary_locks,
         mvcc_get_by_key,
         mvcc_get_by_start_ts,
+        coprocessor,
     }
 
     pub label_enum TxnRpcOrigin {
