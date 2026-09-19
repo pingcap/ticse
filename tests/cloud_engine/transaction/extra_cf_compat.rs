@@ -15,7 +15,10 @@ use kvengine::{
 use kvenginepb::{ChangeSet as PbChangeSet, Properties, Snapshot};
 use security::SecurityManager;
 use tempfile::TempDir;
-use tikv::storage::mvcc::{CloudReader, TxnCommitRecord};
+use tikv::storage::{
+    config::ExtraCfScanMode,
+    mvcc::{CloudReader, TxnCommitRecord},
+};
 use txn_types::{Key, TimeStamp, WriteType};
 
 struct EmptyMetaIter {
@@ -238,4 +241,117 @@ fn test_extra_cf_get_extra_backward_compatible_rollback() {
     assert_eq!(ts.into_inner(), start_ts);
     assert_eq!(write.write_type, WriteType::Rollback);
     assert_eq!(write.start_ts.into_inner(), start_ts);
+}
+
+#[test]
+fn test_extra_cf_prefix_related_keys_do_not_hide_conflicts_or_rollbacks() {
+    // Exercise both timestamp encodings and both unified/two-step scans.
+    // Legacy always uses the unified scan; Both also checks the pruned result.
+    for legacy_encoding in [false, true] {
+        for max_allowed_write in [101, TimeStamp::compose(2001, 0).into_inner()] {
+            let (engine, _tmp_dir) = open_test_engine();
+            engine
+                .ingest(
+                    kvengine::ChangeSet::new(make_single_shard_changeset(1, 1)),
+                    true,
+                )
+                .unwrap();
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.set_sequence(engine.get_shard(1).unwrap().get_write_sequence() + 1);
+            let mut put_extra = |raw_key: &[u8], start_ts: u64, commit_ts: u64| {
+                let key = if legacy_encoding {
+                    kvengine::encode_extra_txn_status_key_revbits(raw_key, start_ts)
+                } else {
+                    kvengine::encode_extra_txn_status_key_desc(raw_key, start_ts)
+                };
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                wb.put(
+                    EXTRA_CF,
+                    key.as_ref(),
+                    &[0],
+                    0,
+                    &user_meta,
+                    if commit_ts == 0 { start_ts } else { commit_ts },
+                );
+            };
+            let raw_keys: [&[u8]; 3] = [
+                b"d_\0\0\0\0\0\0\0\x01_sys_relname_public.documents",
+                b"d_\0\0\0\0\0\0\0\x01_sys_relname_public.conflict",
+                b"d_\0\0\0\0\0\0\0\x01_sys_relname_public.rollback",
+            ];
+            for raw_key in raw_keys {
+                // Prefix extensions sort before, between, and after this key's
+                // records. None of their writes or rollbacks belong to it.
+                for suffix in [b"\0".as_slice(), b"_id_seq", &[0xff; 8]] {
+                    let mut neighbor = raw_key.to_vec();
+                    neighbor.extend_from_slice(suffix);
+                    put_extra(&neighbor, 101, 0);
+                    put_extra(&neighbor, 103, max_allowed_write + 100);
+                }
+            }
+            put_extra(raw_keys[1], 100, 100);
+            put_extra(raw_keys[1], 103, max_allowed_write + 100);
+            put_extra(raw_keys[2], 100, 100);
+            put_extra(raw_keys[2], 101, 0);
+            engine.write(&mut wb, &[]);
+
+            for mode in [
+                ExtraCfScanMode::Legacy,
+                ExtraCfScanMode::Pruned,
+                ExtraCfScanMode::Both,
+            ] {
+                let mut reader = CloudReader::new_with_scan_mode(
+                    engine.get_snap_access(1).unwrap(),
+                    false,
+                    mode,
+                );
+                for (index, raw_key) in raw_keys.iter().enumerate() {
+                    let record = reader
+                        .find_extra_cf_conflict_record_with_raw_key(
+                            raw_key,
+                            101.into(),
+                            max_allowed_write.into(),
+                        )
+                        .unwrap();
+                    match index {
+                        0 => assert!(record.is_none(), "neighbor must not cause a conflict"),
+                        1 => {
+                            let record = record.expect("own write conflict must not be skipped");
+                            assert_eq!(record.start_ts, 103);
+                            assert_eq!(record.commit_ts, max_allowed_write + 100);
+                        }
+                        2 => {
+                            let record = record.expect("own rollback must not be skipped");
+                            assert_eq!(record.start_ts, 101);
+                            assert!(record.is_rollback());
+                        }
+                        _ => unreachable!(),
+                    }
+                    let mut extras = reader.get_extras(&Key::from_raw(raw_key)).unwrap();
+                    extras.sort_by_key(|(_, write)| write.start_ts);
+                    let expected = match index {
+                        0 => vec![],
+                        1 => vec![
+                            (100, 100, WriteType::Lock),
+                            (max_allowed_write + 100, 103, WriteType::Lock),
+                        ],
+                        2 => vec![(100, 100, WriteType::Lock), (101, 101, WriteType::Rollback)],
+                        _ => unreachable!(),
+                    };
+                    let actual: Vec<_> = extras
+                        .into_iter()
+                        .map(|(ts, write)| {
+                            (
+                                ts.into_inner(),
+                                write.start_ts.into_inner(),
+                                write.write_type,
+                            )
+                        })
+                        .collect();
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 }

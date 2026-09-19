@@ -13,7 +13,7 @@ use crate::storage::{
     config::{ExtraCfScanMode, ReadRescheduleOptions},
     kv::Error as KvError,
     mvcc::{
-        ErrorInner, Result, TxnCommitRecord,
+        Result, TxnCommitRecord,
         metrics::{
             EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
             EXTRA_CF_SCAN_EXAMINED_ENTRIES, ExtraCfConflictOutcomeKind, ExtraCfScanModeKind,
@@ -43,20 +43,10 @@ async fn check_lock_scan_reschedule_async() {
     tikv_util::cooperative_checkpoint().await;
 }
 
-fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
-    if extra_key.len() == raw_key.len() + 8 {
-        return Ok(());
-    }
-
-    Err(ErrorInner::Other(box_err!(
-        "key prefix violation implies possible interleaving in EXTRA CF: expected raw_key({} bytes) + timestamp(8 bytes) = {} bytes, found {} bytes, raw_key: {}, found key: {}",
-        raw_key.len(),
-        raw_key.len() + 8,
-        extra_key.len(),
-        log_wrappers::Value::key(raw_key),
-        log_wrappers::Value::value(extra_key)
-    ))
-    .into())
+fn extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> bool {
+    // Both timestamp encodings append exactly eight bytes. Raw keys need not
+    // be prefix-free, so a prefix match alone can belong to another user key.
+    extra_key.len() == raw_key.len() + 8 && extra_key.starts_with(raw_key)
 }
 
 /// Parameters for EXTRA_CF conflict scanning.
@@ -566,15 +556,14 @@ impl CloudReader {
 
         let mut iterations = 0usize;
         let mut result = None;
-        // Raw keys can interleave in the EXTRA CF.
-        // This loop handles it well by checking the prefix and the length match.
-        // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
-        // property that all TiDB keys are mem-comparable, i.e. their order won't change
-        // when appending a ts. In other words, no key can be a prefix of
-        // another key.
+        // Other raw keys may interleave with this key's timestamped records.
+        // Skip them without ending the scan: a later record may still conflict.
         while extra_iter.valid() && extra_iter.key().starts_with(raw_key) {
             iterations += 1;
-            validate_extra_key_matches_raw_key(raw_key, extra_iter.key())?;
+            if !extra_key_matches_raw_key(raw_key, extra_iter.key()) {
+                extra_iter.next();
+                continue;
+            }
 
             if kvengine::table::is_deleted(extra_iter.meta()) {
                 extra_iter.next();
@@ -625,13 +614,14 @@ impl CloudReader {
         }
 
         let mut iterations = 0usize;
-        // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
-        // property that all TiDB keys are mem-comparable, i.e. their order
-        // won't change when appending a ts. In other words, no key can be a
-        // prefix of another key.
+        // Dataset pruning does not exclude records for prefix-related keys.
+        // Keep scanning past them to find this key's conflicts and rollbacks.
         while extra_iter.valid() && extra_iter.key().starts_with(raw_inner_key.deref()) {
             iterations += 1;
-            validate_extra_key_matches_raw_key(raw_inner_key.deref(), extra_iter.key().deref())?;
+            if !extra_key_matches_raw_key(raw_inner_key.deref(), extra_iter.key().deref()) {
+                extra_iter.next();
+                continue;
+            }
 
             if extra_iter.value().is_deleted() {
                 extra_iter.next();
@@ -1130,7 +1120,10 @@ impl CloudReader {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }
-            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
+            if !extra_key_matches_raw_key(&raw_key, extra_iter.key()) {
+                extra_iter.next();
+                continue;
+            }
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
             let (ts, write_type) = if um.is_rollback() {

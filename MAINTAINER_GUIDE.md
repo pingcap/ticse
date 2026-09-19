@@ -720,6 +720,9 @@ Key design choices:
 
 Row store and columnar store:
 - Row store is the default MVCC path.
+- EXTRA_CF records append an eight-byte timestamp to the raw user key. Raw
+  keys can share prefixes; conflict and history scans must match the complete
+  raw key and continue past interleaved records belonging to other keys.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
 
