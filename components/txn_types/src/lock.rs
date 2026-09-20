@@ -13,7 +13,7 @@ use tikv_util::{
         bytes::{self, BytesEncoder},
         number::{self, MAX_VAR_I64_LEN, MAX_VAR_U64_LEN, NumberEncoder},
     },
-    error,
+    error, warn,
 };
 
 use crate::{
@@ -840,7 +840,7 @@ pub fn check_lock_for_read(
                         // A normal CSE Put lock always embeds its full value. Missing
                         // it is an invariant violation, so preserve the original
                         // conflict as if `access_locks` had not been supplied.
-                        error!(
+                        warn!(
                             "cannot read through a committed Put lock without its value";
                             "key" => log_wrappers::Value::key(key.as_encoded()),
                             "read_ts" => ts,
@@ -2086,17 +2086,22 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(status, CheckTsConflictStatus::CommittedLock));
-            assert!(
-                Lock::check_ts_conflict(
-                    Cow::Borrowed(&lock),
-                    &key,
-                    TimeStamp::max(),
-                    &TsSet::Empty,
-                    &TsSet::Empty,
-                    IsolationLevel::Si,
-                )
-                .is_err()
-            );
+            let err = Lock::check_ts_conflict(
+                Cow::Borrowed(&lock),
+                &key,
+                TimeStamp::max(),
+                &TsSet::Empty,
+                &TsSet::Empty,
+                IsolationLevel::Si,
+            )
+            .unwrap_err();
+            match err.0.as_ref() {
+                ErrorInner::KeyIsLocked(info) => {
+                    assert_eq!(info.get_key(), b"primary");
+                    assert_eq!(info.get_lock_version(), 10);
+                }
+                other => panic!("expected KeyIsLocked, got {:?}", other),
+            }
         }
     }
 
