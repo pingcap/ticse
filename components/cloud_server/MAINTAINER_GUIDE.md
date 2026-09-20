@@ -623,6 +623,7 @@ Key behaviors.
 - The request may include key ranges and a read index start_ts.
 - Stale reads set a special flag and include start_ts in flag_data.
 - The response may contain either a snapshot or an error response.
+- API V3 的实际 shard 范围必须完全位于请求 keyspace 内，才能返回快照或提交写入。PD 异步启用后、分裂物化前仍跨 keyspace 的父 shard 返回已有的 `RegionNotInitialized`，由客户端退避重试；不能向共享父 shard 写入已去掉 keyspace 前缀的 inner key。
 
 Why it is async.
 - Snapshot acquisition can be slow and should not block threads.

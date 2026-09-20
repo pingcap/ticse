@@ -95,6 +95,27 @@ pub enum Error {
     Timeout(Duration),
 }
 
+// An enabled API V3 keyspace may still share an unsplit parent region.
+// Inner keys omit the keyspace prefix, so serving that parent can alias data
+// across keyspaces. Use the applied shard bounds, not PD's enable state.
+fn check_keyspace_region_range(
+    keyspace_id: Option<u32>,
+    region_id: u64,
+    start: &[u8],
+    end: &[u8],
+) -> Result<()> {
+    let Some(keyspace_id) = keyspace_id else {
+        return Ok(());
+    };
+    let identity = api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+        .map_err(|err| Error::InvalidRequest(err.to_string()))?;
+    let (keyspace_start, keyspace_end) = api_version::ActiveLayout::keyspace_range(identity);
+    if start < keyspace_start.as_slice() || end.is_empty() || end > keyspace_end.as_slice() {
+        return Err(RaftServerError::RegionNotInitialized(region_id).into());
+    }
+    Ok(())
+}
+
 fn get_status_kind_from_engine_error(e: &kv::Error) -> RequestStatusKind {
     match *e {
         KvError(box KvErrorInner::Request(ref header)) => {
@@ -418,6 +439,20 @@ impl Engine for RaftKv {
             if batch.modifies.is_empty() && batch.txn_file.is_none() {
                 return Err(KvError::from(KvErrorInner::EmptyRequest));
             }
+            if ctx.get_api_version() == kvproto::kvrpcpb::ApiVersion::V3 {
+                let shard = self
+                    .kv_engine
+                    .get_shard(ctx.get_region_id())
+                    .ok_or_else(|| {
+                        KvError::from(RaftServerError::RegionNotFound(ctx.get_region_id(), None))
+                    })?;
+                check_keyspace_region_range(
+                    Some(ctx.get_keyspace_identity().get_keyspace_id()),
+                    ctx.get_region_id(),
+                    &shard.range.outer_start,
+                    &shard.range.outer_end,
+                )?;
+            }
             Ok(())
         })();
 
@@ -606,12 +641,27 @@ impl Engine for RaftKv {
         cmd.set_header(header);
         cmd.set_requests(vec![req].into());
         let tracker = get_tls_tracker_token();
+        let requested_keyspace = (ctx.pb_ctx.get_api_version() == kvproto::kvrpcpb::ApiVersion::V3)
+            .then(|| ctx.pb_ctx.get_keyspace_identity().get_keyspace_id());
+        let region_id = cmd.get_header().get_region_id();
         if res.is_ok() {
             self.reader.read(
                 ctx.read_id,
                 cmd,
                 StoreCallback::read(Box::new(move |resp| {
-                    let res = on_read_result(resp).map_err(Error::into);
+                    let res = on_read_result(resp)
+                        .and_then(|res| {
+                            if let CmdRes::Snap(snapshot) = &res {
+                                check_keyspace_region_range(
+                                    requested_keyspace,
+                                    region_id,
+                                    snapshot.get_start_key(),
+                                    snapshot.get_end_key(),
+                                )?;
+                            }
+                            Ok(res)
+                        })
+                        .map_err(Error::into);
                     if res.is_ok() {
                         let elapse = begin_instant.saturating_elapsed_secs();
                         GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
@@ -1292,6 +1342,102 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn test_keyspace_region_range_waits_for_physical_split() {
+        use api_version::{ActiveLayout, KeyspaceIdentity};
+
+        let identity = KeyspaceIdentity::from_keyspace_id(2).unwrap();
+        let (start, end) = ActiveLayout::keyspace_range(identity);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"middle");
+        let (_, next_end) =
+            ActiveLayout::keyspace_range(KeyspaceIdentity::from_keyspace_id(3).unwrap());
+        for (lower, upper) in [
+            (&[][..], &[][..]),
+            (&[][..], end.as_slice()),
+            (start.as_slice(), &[][..]),
+            (start.as_slice(), next_end.as_slice()),
+        ] {
+            let err: KvError = check_keyspace_region_range(Some(2), 42, lower, upper)
+                .unwrap_err()
+                .into();
+            match err {
+                KvError(box KvErrorInner::Request(header)) => {
+                    assert!(header.has_region_not_initialized());
+                    assert_eq!(header.get_region_not_initialized().get_region_id(), 42);
+                }
+                other => panic!("expected retryable region error, got {:?}", other),
+            }
+        }
+        for (lower, upper) in [
+            (start.as_slice(), end.as_slice()),
+            (start.as_slice(), middle.as_slice()),
+            (middle.as_slice(), end.as_slice()),
+        ] {
+            check_keyspace_region_range(Some(2), 42, lower, upper).unwrap();
+        }
+        // Internal and older API requests retain their existing routing behavior.
+        check_keyspace_region_range(None, 42, &[], &[]).unwrap();
+        // The highest keyspace has an exclusive boundary in the next key mode.
+        let last = KeyspaceIdentity::from_keyspace_id((1 << 24) - 1).unwrap();
+        let (start, end) = ActiveLayout::keyspace_range(last);
+        check_keyspace_region_range(Some(last.keyspace_id().get()), 42, &start, &end).unwrap();
+    }
+
+    #[cfg(feature = "testexport")]
+    #[test]
+    fn test_keyspace_region_range_allows_isolated_materialized_shards() {
+        use api_version::{ActiveLayout, KeyspaceIdentity};
+        use kvengine::{IdVer, SnapAccess, UserMeta, WRITE_CF, WriteBatch, test_engine};
+
+        let (engine, applier_tx) = test_engine::new_test_engine();
+        let (start, end) =
+            ActiveLayout::keyspace_range(KeyspaceIdentity::from_keyspace_id(2).unwrap());
+        let (_, next_end) =
+            ActiveLayout::keyspace_range(KeyspaceIdentity::from_keyspace_id(3).unwrap());
+        let mut splitter =
+            test_engine::Splitter::new(Vec::new(), IdVer::new(1, 1), 10, applier_tx.clone());
+        splitter.split(start.clone(), vec![11, 1]);
+        let pending = engine.get_snap_access(1).unwrap();
+        assert!(matches!(
+            check_keyspace_region_range(Some(2), 1, pending.get_start_key(), pending.get_end_key()),
+            Err(Error::Server(RaftServerError::RegionNotInitialized(1))),
+        ));
+        // No user write is admitted to the parent. Materialize each keyspace
+        // before its first write, preserving the existing empty-split contract.
+        splitter.split(end.clone(), vec![12, 1]);
+        splitter.split(next_end, vec![13, 1]);
+        let first = SnapAccess::new(&engine.get_shard(12).unwrap());
+        let second = SnapAccess::new(&engine.get_shard(13).unwrap());
+        check_keyspace_region_range(Some(2), 12, first.get_start_key(), first.get_end_key())
+            .unwrap();
+        check_keyspace_region_range(Some(3), 13, second.get_start_key(), second.get_end_key())
+            .unwrap();
+        let mut first_key = start;
+        first_key.extend_from_slice(b"format-marker");
+        let mut second_key = end;
+        second_key.extend_from_slice(b"format-marker");
+        let mut wb = WriteBatch::default();
+        wb.reset(12);
+        wb.put(
+            WRITE_CF,
+            &first_key,
+            b"first-keyspace-format",
+            0,
+            &UserMeta::new(1, 2).to_array(),
+            2,
+        );
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        applier_tx
+            .send(test_engine::ApplyTask::new_wb(wb, tx))
+            .unwrap();
+        rx.recv().unwrap().unwrap();
+        let first = engine.get_snap_access(12).unwrap();
+        let second = engine.get_snap_access(13).unwrap();
+        assert!(first.get(WRITE_CF, &first_key, u64::MAX).exists());
+        assert!(!second.get(WRITE_CF, &second_key, u64::MAX).exists());
+    }
 
     // This test ensures `ReplicaReadLockChecker` won't change UUID context of read
     // index.

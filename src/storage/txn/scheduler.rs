@@ -259,7 +259,12 @@ impl TaskContext {
         let tag = task.cmd.tag();
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
         let lock = prepared_latches.unwrap_or_else(|| task.cmd.gen_lock());
-        task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id); // keyspace_id may be fixed in `Lock::new`.
+        // The legacy keyspace ID and V3 identity share a protobuf oneof.
+        // Updating the legacy field would erase the validated V3 identity.
+        if task.cmd.ctx().get_api_version() != kvrpcpb::ApiVersion::V3 {
+            // `Lock::new` may fix a legacy client's keyspace ID.
+            task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id);
+        }
 
         // The initial locks should be either all acquired or all not acquired.
         assert!(lock.owned_count == 0 || lock.owned_count == lock.required_hashes.len());

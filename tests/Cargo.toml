@@ -65,6 +65,7 @@ harness = false
 path = "benches/memory/mod.rs"
 
 [features]
+api-v3-only = ["cloud_server/api-v3-only"]
 default = ["failpoints", "testexport", "cloud-aws", "cloud-gcp", "cloud-azure"]
 failpoints = [
     "fail/failpoints",
