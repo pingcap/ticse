@@ -21,6 +21,7 @@ worker-min-storage-gb = 20
 worker-max-cores = 4
 expire-seconds = 600
 worker-count-limit = 1024
+max-tasks-per-keyspace-per-scaler = 0
 shared-pool-enabled = false
 shared-pool-name = "ldw-shared"
 shared-min-replicas = 0
@@ -52,6 +53,7 @@ shared-idle-pod-expire-sec = 600
 - The `worker-max-cores` specifies the maximum cores for the `load-data-worker` pod.
 - The `expire-seconds` specifies the expiration time for the `load-data-worker` pod, if the pod is not used for `expire-seconds`, we will delete the pod.
 - The `worker-count-limit` limits the max running `load-data-worker` pods.
+- The `max-tasks-per-keyspace-per-scaler` limits the number of scaler-assigned load data tasks per keyspace in one worker scaler process. The default `0` disables this limit. The legacy key `max-tasks-per-keyspace` is accepted as a compatibility alias. The keyspace id is parsed as a `u32` from the task id prefix (`{keyspace-id}-{lightning-task-id}-{table-id}-{engine-id}`); invalid task ids are rejected when the limit is enabled.
 - The `shared-pool-enabled` toggles the shared load-data worker pool for small tasks.
 - The `shared-pool-name` sets the StatefulSet and Service name for the shared pool.
 - The `shared-min-replicas` and `shared-max-replicas` bound the shared pool size. The
@@ -74,12 +76,14 @@ The pod's cpu, memory and storage is set based on the `data_size` of the task.
 For small tasks, the worker scaler schedules the task onto a shared pool of StatefulSet pods (`shared-pool-name`).
 The pool keeps `shared-min-replicas` ready and scales based on total running tasks and `shared-max-tasks-per-pod`.
 With the default `shared-min-replicas = 0`, the pool can stay at zero replicas until a small task arrives.
+When `max-tasks-per-keyspace-per-scaler` is non-zero, the scaler counts dedicated worker tasks, shared-pool assignments, and in-flight scaler reservations known by the current worker scaler process before assigning a new task. Existing task retries are not counted as new creations. After assignment succeeds, formal tracking moves to the dedicated-worker or shared-pool task map; if assignment fails, the in-flight reservation is released.
 
 When the load-data-worker pod is running, we return the pod's address to the client and the client will send the load_data
 request to the new pod.
 
 The worker-scaler periodically checks the per-task `load-data-worker` pods, if the pod is not used for `expire-seconds`, we will
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
+If task-specific worker creation observes existing Kubernetes resources, stale cleanup is only attempted after the worker pod waits until the ready timeout; a transient pod query error only clears local assignment state.
 
 ### Shared pool scaling behavior
 
