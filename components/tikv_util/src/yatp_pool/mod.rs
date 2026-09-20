@@ -1160,6 +1160,10 @@ impl KeyspaceInnerMetricsHandle {
 }
 
 fn now_coarse_secs() -> u64 {
+    fail_point!("yatp_keyspace_now_secs", |now| now
+        .unwrap()
+        .parse()
+        .unwrap());
     #[cfg(test)]
     if let Some(now_secs) = MOCK_NOW_COARSE_SECS.get() {
         return now_secs;

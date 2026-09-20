@@ -422,6 +422,8 @@ Key metrics:
 - `tikv_worker_remote_cop_request_duration_seconds`
 - Request and failure metrics use bounded top-level request types and
   stage-oriented reasons; pre-admission classification only reads `Request::tp`.
+- Fair-execution cancellation uses failure reason `cancelled`, separate from
+  `process_error`. It still contributes to the terminal failure total.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
 

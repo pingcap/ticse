@@ -676,6 +676,10 @@ fn coprocessor_execution_error_response(
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
             StatusCode::INTERNAL_SERVER_ERROR
         }
+        ExecutionError::Cancelled => {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.cancelled.inc();
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => {
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
             StatusCode::SERVICE_UNAVAILABLE
@@ -1145,7 +1149,7 @@ mod tests {
             ),
             (
                 ExecutionError::Cancelled,
-                &REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error,
+                &REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.cancelled,
             ),
             (
                 ExecutionError::Pool(tikv::read_pool::ReadPoolError::UnifiedReadPoolFull),
@@ -1154,6 +1158,8 @@ mod tests {
         ] {
             let failures = REMOTE_COPR_REQUESTS_COUNTER_VEC.unknown.failure.get();
             let errors = counter.get();
+            let process_errors = REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.get();
+            let cancelled = matches!(err, ExecutionError::Cancelled);
             let message = err.to_string();
             let response =
                 coprocessor_execution_error_response(err, RemoteCopRequestType::Unknown).unwrap();
@@ -1166,6 +1172,12 @@ mod tests {
                 failures + 1
             );
             assert_eq!(counter.get(), errors + 1);
+            if cancelled {
+                assert_eq!(
+                    REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.get(),
+                    process_errors
+                );
+            }
         }
     }
 

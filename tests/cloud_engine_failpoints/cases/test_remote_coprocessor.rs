@@ -700,6 +700,40 @@ fn worker_gauge(name: &str) -> f64 {
         .sum()
 }
 
+fn remote_cop_failures(reason: &str) -> f64 {
+    prometheus::gather()
+        .iter()
+        .filter(|family| family.get_name() == "tikv_worker_remote_cop_failed_requests_counter")
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|label| label.get_name() == "type" && label.get_value() == reason)
+        })
+        .map(|metric| metric.get_counter().get_value())
+        .sum()
+}
+
+#[test]
+fn test_http_worker_idle_pool_runs_queue_maintenance() {
+    let _clock = FailpointGuard::new().cfg("yatp_keyspace_now_secs", "return(100)");
+    let fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Memtable, 4);
+    fixture.finish(fixture.send(1));
+    let groups = "tikv_yatp_pool_keyspace_fair_queue_group_count";
+    assert_eq!(worker_gauge(groups), 0.0);
+    assert_eq!(worker_gauge("tikv_unified_read_pool_running_tasks"), 0.0);
+
+    // Advancing the queue clock avoids the 10 s maintenance interval. No new
+    // submissions drive this update: it must come from the worker's own thread.
+    fail::cfg("yatp_keyspace_now_secs", "return(111)").unwrap();
+    must_wait(
+        || worker_gauge(groups) == 1.0,
+        5,
+        || "idle worker did not maintain its fair queue".to_owned(),
+    );
+}
+
 #[test]
 fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
     use std::sync::mpsc;
@@ -820,12 +854,27 @@ fn test_http_worker_permits_cover_response_encoding() {
 
 #[test]
 fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
+    check_http_worker_cancel_during_ia_read(false);
+}
+
+#[test]
+fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
+    check_http_worker_cancel_during_ia_read(true);
+}
+
+fn check_http_worker_cancel_during_ia_read(deadline: bool) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
-    let fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Ia, 2);
+    let mut fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Ia, 2);
+    if deadline {
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(3000);
+    }
     let executing = Arc::new(AtomicBool::new(false));
     let in_execution = executing.clone();
     let gate = OperationGate::new();
@@ -845,21 +894,49 @@ fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
         .cfg_callback("worker_cop_http_waiter_dropped", move || {
             let _ = disconnected.send(());
         });
-    let request = fixture.connect(1);
+    let cancelled = remote_cop_failures("cancelled");
+    let process_errors = remote_cop_failures("process_error");
+    let timeouts = remote_cop_failures("process_timeout");
+    let request = (!deadline).then(|| fixture.connect(1));
+    let response = deadline.then(|| fixture.send(1));
     reading_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(worker_gauge("tikv_unified_read_pool_running_tasks"), 1.0);
     assert!(worker_gauge("tikv_worker_memory_limiter_current_used") > 0.0);
-    drop(request);
-    disconnected_rx
-        .recv_timeout(Duration::from_secs(5))
-        .unwrap();
+    if let Some(response) = response {
+        let (status, body) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), response)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
+        assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+    } else {
+        drop(request);
+        disconnected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        must_wait(
+            || remote_cop_failures("cancelled") == cancelled + 1.0,
+            5,
+            || "disconnect was not counted as cancellation".to_owned(),
+        );
+    }
     must_wait(
         || worker_gauge("tikv_unified_read_pool_running_tasks") == 0.0,
         5,
         || "cancelled IA execution did not drain".to_owned(),
     );
+    // This gauge tracks worker snapshot accounting. It does not establish
+    // whether the outstanding IA download retains its own admission.
     assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    assert_eq!(remote_cop_failures("process_error"), process_errors);
     gate.release();
+    fixture.requests[0]
+        .0
+        .mut_context()
+        .set_max_execution_duration_ms(30_000);
     // Retrying the same files must not hang on a cancelled loading-segment
     // owner. Analyze's scan details prove that real IA reads completed.
     let response = fixture.finish(fixture.send(1));
