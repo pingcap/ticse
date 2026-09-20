@@ -499,20 +499,23 @@ Per-Region committed-log export.
   scheduling. The exporter retains only an exported-index cursor scoped by peer,
   generation and baseline range version, plus the entries and new dependencies
   belonging to its current work. It never reloads installed export states.
-  State helpers and publication descriptors live in `src/store/export_state.rs`.
+  Each `PeerFsm` owns an `ExportContext` for pending requests and scheduling;
+  `RaftContext` collects an `ExportBatch`. Export policy and state operations live
+  in `src/store/export_state.rs`, with thin hooks at Raft processing boundaries.
 - Only durable commit boundaries are scheduled for automatic export. Activation
   seeds the cursor from recovered state, and leadership changes resend the last
   durable boundary. Advances are dispatched after the batch's state notifications.
-  A missing cursor for the current range requires a new self-contained baseline;
-  initial flush must have completed before that baseline can be generated.
+  After Ready processing, rfstore prepares each advance from current metadata.
+  A missing baseline for the current generation/range requires a new baseline;
+  initial flush and the metadata's commit must be durable before it is generated.
 - The exporter retains fetched Raft `Entry` objects until freezing them into
   immutable compressed data-file bytes. Each Region is an independently
   checksummed entries-only block, sorted by Region ID within its keyspace.
   Publication fixes object IDs once, writes data files, then writes the main
   segment containing Region IDs, offsets and lengths. Retries reuse immutable
   bytes and IDs. The index permits one range read covering assigned Regions.
-- Publication sends `NewBase { new_base_state }` or
-  `Published { segment_id, exported_index, new_file_deps }` to rfstore.
+- Publication sends `Published { segment_id, exported_index, new_file_deps }`
+  to rfstore; rfstore creates and installs baselines itself.
   Rfstore applies the delta to its current state, retaining the segment-ID
   envelope and dependency union needed by that state. The publisher has no
   per-Peer installation callback or backup callbacks; its async completion only
@@ -551,8 +554,8 @@ Per-Region committed-log export.
   must not proactively archive dependencies or collect exported objects.
 - `raft_log_export_segment_size` is restart-only and defaults to 200 MiB.
   Full buffers publish automatically; backup scheduling requests partial flush.
-  Preparation and encoding run on the exporter, while PUTs run on the async DFS
-  runtime. Neither blocks the Raft loop.
+  Entry fetching and encoding run on the exporter, while PUTs run on the async
+  DFS runtime. Neither blocks the Raft loop.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.

@@ -43,7 +43,7 @@ use txn_types::{Lock, LockType, TimeStamp};
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, *},
+    store::{export_state::load_export_state, initial_region, *},
 };
 
 #[derive(Default)]
@@ -143,37 +143,40 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     )
     .to_vec();
     state.set_baseline(baseline);
-    assert!(
-        fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, state.clone())
-    );
+    assert!(fsm.export.broadcast_raft_log_export_state(
+        &mut fsm.peer,
+        &mut raft_ctx,
+        state.clone()
+    ));
     assert_eq!(sent_messages.lock().unwrap().len(), 2);
 
     let mut lower = state.clone();
     lower.exported_index -= 1;
     assert!(
-        !fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, lower)
+        !fsm.export
+            .broadcast_raft_log_export_state(&mut fsm.peer, &mut raft_ctx, lower)
     );
     assert_eq!(sent_messages.lock().unwrap().len(), 2);
 
     let mut advanced_old_baseline = state.clone();
     advanced_old_baseline.mut_baseline().index -= 1;
     advanced_old_baseline.exported_index += 1;
-    assert!(
-        fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, advanced_old_baseline.clone())
-    );
+    assert!(fsm.export.broadcast_raft_log_export_state(
+        &mut fsm.peer,
+        &mut raft_ctx,
+        advanced_old_baseline.clone()
+    ));
     assert_eq!(sent_messages.lock().unwrap().len(), 4);
 
     let mut newer_baseline = advanced_old_baseline.clone();
     newer_baseline.mut_baseline().index += 1;
     newer_baseline.base_segment_id = 11;
     newer_baseline.end_segment_id = 11;
-    assert!(
-        fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, newer_baseline.clone())
-    );
+    assert!(fsm.export.broadcast_raft_log_export_state(
+        &mut fsm.peer,
+        &mut raft_ctx,
+        newer_baseline.clone()
+    ));
     assert_eq!(sent_messages.lock().unwrap().len(), 6);
     assert_eq!(
         load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
@@ -194,7 +197,8 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     message.set_from_peer(new_peer(3, 3));
     message.set_to_peer(fsm.peer.peer.clone());
     message.set_extra_ctx(extra_ctx);
-    fsm.peer.on_raft_log_export_state(&mut raft_ctx, &message);
+    fsm.export
+        .on_raft_log_export_state(&mut fsm.peer, &mut raft_ctx, &message);
     assert_eq!(
         load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id()).unwrap(),
         higher
@@ -203,8 +207,8 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     let mut invalidation = rfenginepb::RegionExportState::new();
     invalidation.exported_index = higher.exported_index + 1;
     assert!(
-        fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, invalidation)
+        fsm.export
+            .broadcast_raft_log_export_state(&mut fsm.peer, &mut raft_ctx, invalidation)
     );
     assert!(
         !load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
@@ -221,10 +225,11 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
         .as_mut()
         .unwrap()
         .set_property(export_control::EXPORT_CONTROL_KEY, &control.encode());
-    assert!(
-        !fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, late.clone())
-    );
+    assert!(!fsm.export.broadcast_raft_log_export_state(
+        &mut fsm.peer,
+        &mut raft_ctx,
+        late.clone()
+    ));
     let control = control.transition(true, 21);
     fsm.peer
         .mut_store()
@@ -232,14 +237,15 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
         .as_mut()
         .unwrap()
         .set_property(export_control::EXPORT_CONTROL_KEY, &control.encode());
-    assert!(
-        !fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, late.clone())
-    );
+    assert!(!fsm.export.broadcast_raft_log_export_state(
+        &mut fsm.peer,
+        &mut raft_ctx,
+        late.clone()
+    ));
     late.generation = control.generation;
     assert!(
-        fsm.peer
-            .broadcast_raft_log_export_state(&mut raft_ctx, late)
+        fsm.export
+            .broadcast_raft_log_export_state(&mut fsm.peer, &mut raft_ctx, late)
     );
     mark_shutdown();
 }
@@ -3196,12 +3202,12 @@ fn test_preprocess_restore_shard_respects_scene() {
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
-        let mut export_state_changes = Default::default();
+        let mut export_batch = Default::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
-                export_state_changes: &mut export_state_changes,
+                export_batch: &mut export_batch,
             },
             "restore" => PreprocessScene::Restore,
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
@@ -3363,12 +3369,12 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
-        let mut export_state_changes = Default::default();
+        let mut export_batch = Default::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
-                export_state_changes: &mut export_state_changes,
+                export_batch: &mut export_batch,
             },
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
             "merged_engine_with_router" => PreprocessScene::MergedEngine {

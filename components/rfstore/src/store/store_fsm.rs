@@ -79,8 +79,8 @@ use crate::{
         config_manager::RfstoreConfigManager,
         metrics::*,
         worker::{
-            DiskCheckRunner, DiskCheckTask, ExportAdvance, RaftLogExportRunner,
-            RaftLogExportScheduler, RaftLogExportTask, ReadRunner,
+            DiskCheckRunner, DiskCheckTask, RaftLogExportRunner, RaftLogExportScheduler,
+            RaftLogExportTask, ReadRunner,
         },
     },
 };
@@ -1492,9 +1492,7 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    /// Export work is sent after the batch's state notifications.
-    pub(crate) pending_export_advances: Vec<ExportAdvance>,
-    pub(crate) export_state_changes: super::export_state::ExportStateChanges,
+    pub(crate) export_batch: super::export_state::ExportBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1615,22 +1613,6 @@ impl DerefMut for StoreContext {
 }
 
 impl RaftContext {
-    /// Called after all rfengine writes in this batch are visible.
-    pub(crate) fn notify_exporter(&mut self) {
-        let scheduler = &self.global.raft_log_export_scheduler;
-        if !self.export_state_changes.is_empty() {
-            let changes = std::mem::take(&mut self.export_state_changes);
-            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::StatesUpdated(changes)) {
-                error!("failed to notify export state changes"; "err" => ?err);
-            }
-        }
-        for advance in self.pending_export_advances.drain(..) {
-            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance)) {
-                error!("failed to schedule raft log export"; "err" => ?err);
-            }
-        }
-    }
-
     pub(crate) fn new(global: GlobalContext, worker_type: WorkerType) -> Self {
         let cfg = global.cfg.value().clone();
         let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
@@ -1640,8 +1622,7 @@ impl RaftContext {
             persist_readies: vec![],
             raft_wb: rfengine::WriteBatch::new(),
             raft_wb_entry_trackers: vec![],
-            pending_export_advances: vec![],
-            export_state_changes: Default::default(),
+            export_batch: Default::default(),
             remove_dependents: vec![],
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
@@ -3181,9 +3162,7 @@ impl<'a> StoreMsgHandler<'a> {
             // Speed up snapshot instead of waiting another heartbeat.
             peer_fsm.peer.ping();
         }
-        peer_fsm
-            .peer
-            .handle_raft_ready(&mut self.ctx.raft_ctx, None);
+        peer_fsm.handle_raft_ready(&mut self.ctx.raft_ctx, None);
         if remove_self {
             drop(peer_fsm);
             self.on_destroy_peer(region_id, None);
@@ -3299,14 +3278,7 @@ impl<'a> StoreMsgHandler<'a> {
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
         }
-        self.ctx
-            .export_state_changes
-            .progress
-            .push((region_id, peer_fsm.peer_id(), None));
-        peer_fsm.peer.fail_log_export(
-            &mut self.ctx.raft_ctx,
-            crate::Error::RegionNotFound(region_id, None),
-        );
+        peer_fsm.destroy_export(&mut self.ctx.raft_ctx);
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
         // router.
@@ -3327,9 +3299,7 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         {
             let mut store_meta = self.ctx.store_meta.lock().unwrap();
-            peer_fsm
-                .peer
-                .handle_raft_ready(raft_ctx, Some(&mut *store_meta));
+            peer_fsm.handle_raft_ready(raft_ctx, Some(&mut *store_meta));
         }
         self.maybe_apply(region_id)
     }
@@ -3461,9 +3431,7 @@ impl<'a> StoreMsgHandler<'a> {
             }
         }
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
-        peer_fsm
-            .peer
-            .handle_raft_ready(&mut self.ctx.raft_ctx, None);
+        peer_fsm.handle_raft_ready(&mut self.ctx.raft_ctx, None);
         self.maybe_apply(region_id)
     }
 

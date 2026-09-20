@@ -21,7 +21,7 @@ use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
     FileDependency, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
-    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock, RaftLogBaseline, RegionExportState,
+    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
 };
 use tikv_util::{
     box_err,
@@ -34,13 +34,9 @@ use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
         CasualMessage, PeerTag, ProposalContext, RegionIdVer,
-        export_control::ExportControl,
-        export_state::{ExportCursor, ExportStateChanges, ExportStateUpdate},
-        metrics::{
-            NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER,
-            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
-        },
-        peer_storage::{encode_snap_data, load_engine_meta},
+        export_state::{ExportCursor, ExportStateChanges, Published},
+        metrics::NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
+        peer_storage::load_engine_meta,
         rlog, util,
     },
 };
@@ -58,6 +54,7 @@ pub(crate) struct ExportAdvance {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
     pub(crate) commit_index: u64,
+    pub(crate) cursor: ExportCursor,
     pub(crate) flush: bool,
 }
 
@@ -599,7 +596,7 @@ impl PreparedPublication {
                 CasualMessage::RaftLogExportState {
                     peer_id: progress.peer_id,
                     generation: progress.generation,
-                    update: ExportStateUpdate::Published {
+                    update: Published {
                         segment_id: if progress.has_staged_entries {
                             segment_id
                         } else {
@@ -735,23 +732,20 @@ impl RaftLogExportRunner {
     }
 
     fn prepare_export(&mut self, advance: ExportAdvance) -> Result<()> {
-        let shard_meta = load_export_shard_meta(&self.resources.raft, advance)?;
-        let control = ExportControl::from_meta(&shard_meta);
-        if !control.is_running() {
-            self.progress_buffer.remove_region(advance.region_id);
-            return Err(crate::Error::ExportNotReady {
-                region_id: advance.region_id,
-                peer_id: advance.peer_id,
-                message: "export is stopped".to_owned(),
-            });
-        }
+        let Some(shard_meta) = load_engine_meta(
+            &self.resources.raft,
+            self.resources.raft.get_engine_id(),
+            advance.peer_id,
+        ) else {
+            return Err(crate::Error::RegionNotFound(advance.region_id, None));
+        };
         let region = region_from_shard_meta(&shard_meta);
         let buffered = self.progress_buffer.regions.get(&advance.region_id);
         if buffered.is_some_and(|buffered| {
             let progress = &buffered.progress;
             progress.peer_id != advance.peer_id
-                || progress.generation != control.generation
-                || progress.epoch_version != shard_meta.ver
+                || progress.generation != advance.cursor.generation
+                || progress.epoch_version != advance.cursor.epoch_version
         }) {
             self.progress_buffer.remove_region(advance.region_id);
         }
@@ -760,45 +754,24 @@ impl RaftLogExportRunner {
             .regions
             .contains_key(&advance.region_id)
         {
-            let cursor = self
+            let exported_index = self
                 .exported_indexes
                 .get(&advance.peer_id)
                 .filter(|cursor| {
-                    cursor.generation == control.generation
-                        && cursor.epoch_version == shard_meta.ver
+                    cursor.generation == advance.cursor.generation
+                        && cursor.epoch_version == advance.cursor.epoch_version
+                })
+                .map_or(advance.cursor.exported_index, |cursor| {
+                    cursor.exported_index.max(advance.cursor.exported_index)
                 });
-            let exported_index = match cursor {
-                Some(cursor) => cursor.exported_index,
-                None => {
-                    let mut baseline = RaftLogBaseline::new();
-                    baseline.index = shard_meta.data_sequence;
-                    baseline.snapshot_data =
-                        encode_snap_data(&region, &shard_meta.to_change_set()).to_vec();
-                    let mut new_base_state = RegionExportState::new();
-                    new_base_state.exported_index = baseline.index;
-                    new_base_state.generation = control.generation;
-                    new_base_state.set_baseline(baseline);
-                    let index = new_base_state.exported_index;
-                    NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
-                    self.router.send_casual_msg(
-                        advance.region_id,
-                        CasualMessage::RaftLogExportState {
-                            peer_id: advance.peer_id,
-                            generation: control.generation,
-                            update: ExportStateUpdate::NewBase { new_base_state },
-                        },
-                    );
-                    index
-                }
-            };
             self.progress_buffer.regions.insert(
                 advance.region_id,
                 BufferedRegion::new(
                     RegionExportProgress {
                         region_id: advance.region_id,
                         peer_id: advance.peer_id,
-                        generation: control.generation,
-                        epoch_version: shard_meta.ver,
+                        generation: advance.cursor.generation,
+                        epoch_version: advance.cursor.epoch_version,
                         exported_index,
                         dependencies: BTreeSet::new(),
                         has_staged_entries: false,
@@ -948,40 +921,6 @@ fn region_from_shard_meta(shard_meta: &ShardMeta) -> kvproto::metapb::Region {
         region.end_key = encode_bytes(&shard_meta.range.outer_end);
     }
     region
-}
-
-fn load_export_shard_meta(raft: &rfengine::RfEngine, advance: ExportAdvance) -> Result<ShardMeta> {
-    let Some(shard_meta) = load_engine_meta(raft, raft.get_engine_id(), advance.peer_id) else {
-        return Err(crate::Error::ExportNotReady {
-            region_id: advance.region_id,
-            peer_id: advance.peer_id,
-            message: "raft log export shard metadata is missing".to_owned(),
-        });
-    };
-
-    // RfEngine exposes a write batch in memory before its I/O worker persists
-    // it. Wait for the Advance that makes every referenced file durable.
-    let initial_flushed = shard_meta.initial_flushed();
-    let reason = if !initial_flushed {
-        Some("not_initial_flushed")
-    } else if shard_meta.seq > advance.commit_index {
-        Some("shard_meta_seq_ahead_of_commit")
-    } else if shard_meta.data_sequence > advance.commit_index {
-        Some("data_sequence_ahead_of_commit")
-    } else {
-        None
-    };
-    if let Some(reason) = reason {
-        return Err(crate::Error::ExportNotReady {
-            region_id: advance.region_id,
-            peer_id: advance.peer_id,
-            message: format!(
-                "raft log export shard metadata is not ready: {reason}, meta seq {}, data sequence {}, captured commit index {}",
-                shard_meta.seq, shard_meta.data_sequence, advance.commit_index
-            ),
-        });
-    }
-    Ok(shard_meta)
 }
 
 async fn publish_prepared(

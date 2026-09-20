@@ -31,7 +31,6 @@ use rfengine::{
     RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, raft_state_key,
     region_state_key,
 };
-use rfenginepb::RegionExportState;
 use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
 
 use crate::{
@@ -39,7 +38,8 @@ use crate::{
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
         SLOW_LOG_DURATION, TERM_KEY,
-        worker::{ReadTask, join_export_states, load_export_state, write_export_state},
+        export_state::{current_export_state, restore_export_state},
+        worker::ReadTask,
     },
 };
 
@@ -817,7 +817,6 @@ impl PeerStorage {
         let snap = ready.snapshot();
         let (region, change_set) = decode_snap_data(snap.get_data())?;
         let shard_meta = ShardMeta::new(self.store_id, &change_set);
-        let control = super::export_control::ExportControl::from_meta(&shard_meta);
         if region.get_id() != self.get_region_id() {
             return Err(box_err!(
                 "mismatch region id {} != {}",
@@ -825,19 +824,7 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
-        let previous_export_state = if control.is_running() {
-            if let Some(state) = ctx
-                .raft_wb
-                .get_state(self.peer_id, RAFT_LOG_EXPORT_STATE_KEY)
-            {
-                protobuf::parse_from_bytes::<RegionExportState>(state).ok()
-            } else {
-                load_export_state(&ctx.global.engines.raft, self.peer_id)
-            }
-        } else {
-            None
-        }
-        .filter(|state| control.accepts(state));
+        let previous_export_state = current_export_state(ctx, self.peer_id);
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the
         // dependent, so we avoid adding dependent when splitting regions by
@@ -857,29 +844,14 @@ impl PeerStorage {
             None,
         );
         let last_index = snap.get_metadata().get_index();
-        if control.is_running() {
-            let state = join_snapshot_raft_log_export_state(
-                &mut ctx.raft_wb,
-                self.peer_id,
-                &region,
-                last_index,
-                control.generation,
-                previous_export_state.as_ref(),
-            );
-            ctx.export_state_changes
-                .record(region.id, self.peer_id, &state);
-        } else {
-            ctx.raft_wb.set_state(
-                self.peer_id,
-                region.id,
-                self.keyspace_id,
-                RAFT_LOG_EXPORT_STATE_KEY,
-                &[],
-            );
-            ctx.export_state_changes
-                .progress
-                .push((region.id, self.peer_id, None));
-        }
+        restore_export_state(
+            ctx,
+            self.peer_id,
+            &region,
+            &shard_meta,
+            last_index,
+            previous_export_state,
+        );
         let last_term = snap.get_metadata().get_term();
         self.raft_state.last_index = last_index;
         self.raft_state.commit = last_index;
@@ -983,28 +955,6 @@ impl PeerStorage {
             }
         }
     }
-}
-
-fn join_snapshot_raft_log_export_state(
-    wb: &mut rfengine::WriteBatch,
-    peer_id: u64,
-    region: &metapb::Region,
-    snapshot_index: u64,
-    generation: u64,
-    previous: Option<&RegionExportState>,
-) -> RegionExportState {
-    let mut candidate = RegionExportState::new();
-    candidate.exported_index = snapshot_index;
-    candidate.generation = generation;
-
-    let joined = match previous {
-        Some(previous) if previous.generation == generation => {
-            join_export_states(previous, &candidate)
-        }
-        _ => candidate,
-    };
-    write_export_state(wb, peer_id, region, &joined);
-    joined
 }
 
 fn init_raft_state(

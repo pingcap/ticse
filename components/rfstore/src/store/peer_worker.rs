@@ -176,21 +176,12 @@ impl PeerInbox {
         let msg_type = self.msgs[0].type_code();
         let was_cold = peer_fsm.peer.is_cold();
         let was_leader = peer_fsm.peer.is_leader();
-        let export_control = peer_fsm.peer.export_control();
         PeerMsgHandler::new(&mut peer_fsm, ctx).handle_msgs(&mut self.msgs);
         let tick_flag = peer_fsm.ticker.tick_flag;
         peer_fsm.ticker.tick_flag = 0;
         let handle_ready_start = tikv_util::time::Instant::now_coarse();
         let handle_msgs_duration = handle_ready_start.saturating_duration_since(start);
-        peer_fsm.peer.handle_raft_ready(ctx, None);
-        if export_control != peer_fsm.peer.export_control() {
-            let error = crate::Error::ExportNotReady {
-                region_id,
-                peer_id: peer_fsm.peer.peer_id(),
-                message: "export control changed".to_owned(),
-            };
-            peer_fsm.peer.fail_log_export(ctx, error);
-        }
+        peer_fsm.handle_raft_ready(ctx, None);
         if peer_fsm.peer.is_cold() || was_leader != peer_fsm.peer.is_leader() {
             peer_fsm.refresh_cold_state(ctx);
         }
@@ -1031,7 +1022,8 @@ impl RaftAuxWorker {
 
 fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>>) {
     if ctx.persist_readies.is_empty() && ctx.raft_wb.is_empty() {
-        ctx.notify_exporter();
+        ctx.export_batch
+            .notify(&ctx.global.raft_log_export_scheduler);
         return;
     }
     let raft_wb = mem::take(&mut ctx.raft_wb);
@@ -1047,7 +1039,8 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         send_time: Instant::now(),
     };
     io_sender.send(Some(IoWorkerTask::IoTask(io_task))).unwrap();
-    ctx.notify_exporter();
+    ctx.export_batch
+        .notify(&ctx.global.raft_log_export_scheduler);
 }
 
 fn for_each_raft_wb_entry_tracker(
@@ -1574,7 +1567,9 @@ impl RaftIdleWorker {
                 &mut self.ctx.raft_wb_entry_trackers,
                 &mut self.metrics,
             );
-            self.ctx.notify_exporter();
+            self.ctx
+                .export_batch
+                .notify(&self.ctx.global.raft_log_export_scheduler);
             let process_duration = loop_start.saturating_elapsed();
             if self.ctx.global.trans_idle.need_flush() {
                 self.ctx.global.trans_idle.flush();

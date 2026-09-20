@@ -77,7 +77,7 @@ use crate::{
         Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
-        load_last_peer_state, load_ready_export_state,
+        load_last_peer_state,
         metrics::{
             COLD_CAMPAIGN_EVENT_COUNTER_VEC, INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER,
             INGEST_TRIGGER_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
@@ -303,6 +303,7 @@ fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,
+    pub(crate) export: super::export_state::ExportContext,
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
     pub(crate) startup_state: Arc<StartupPeerState>,
@@ -341,6 +342,7 @@ impl PeerFsm {
         );
         Ok(PeerFsm {
             peer,
+            export: Default::default(),
             stopped: false,
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
@@ -376,6 +378,7 @@ impl PeerFsm {
         );
         Ok(PeerFsm {
             peer,
+            export: Default::default(),
             stopped: false,
             reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
@@ -854,9 +857,12 @@ impl<'a> PeerMsgHandler<'a> {
                 requested,
                 callback,
             } => {
-                self.fsm
-                    .peer
-                    .request_log_export(self.ctx, requested, callback);
+                self.fsm.export.request_log_export(
+                    &mut self.fsm.peer,
+                    self.ctx,
+                    requested,
+                    callback,
+                );
             }
             CasualMessage::RaftLogExportState {
                 peer_id,
@@ -864,14 +870,19 @@ impl<'a> PeerMsgHandler<'a> {
                 update,
             } => {
                 if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm
-                        .peer
-                        .apply_export_update(self.ctx, generation, update);
+                    self.fsm.export.apply_export_update(
+                        &mut self.fsm.peer,
+                        self.ctx,
+                        generation,
+                        update,
+                    );
                 }
             }
             CasualMessage::RaftLogExportFailed { peer_id, error } => {
                 if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm.peer.fail_log_export(self.ctx, *error);
+                    self.fsm
+                        .export
+                        .fail_log_export(&self.fsm.peer, self.ctx, *error);
                 }
             }
         }
@@ -1097,12 +1108,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn start(&mut self) {
-        if let Some(state) = super::export_state::load_export_state(
-            &self.ctx.global.engines.raft,
-            self.fsm.peer.peer_id(),
-        ) {
-            self.fsm.peer.notify_export_progress(self.ctx, &state);
-        }
+        self.fsm.export.start(&mut self.fsm.peer, self.ctx);
         let region_id = self.region_id();
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker
@@ -1432,7 +1438,9 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         } else {
-            self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+            self.fsm
+                .peer
+                .execute_transfer_leader(self.ctx, msg, &mut self.fsm.export);
         }
     }
 
@@ -1633,7 +1641,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         if msg.extra_ctx.starts_with(RAFT_LOG_EXPORT_STATE_PREFIX) {
-            self.fsm.peer.on_raft_log_export_state(self.ctx, &msg);
+            self.fsm
+                .export
+                .on_raft_log_export_state(&mut self.fsm.peer, self.ctx, &msg);
             return Ok(());
         }
 
@@ -3427,15 +3437,10 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        let commit_advanced = ready.commit_index > self.fsm.peer.durable_commit_index;
-        self.fsm.peer.durable_commit_index =
-            self.fsm.peer.durable_commit_index.max(ready.commit_index);
+        self.fsm
+            .export
+            .on_persisted(&mut self.fsm.peer, ready.commit_index);
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
-        if (self.fsm.peer.is_leader() || !self.fsm.peer.export_waiters.is_empty())
-            && commit_advanced
-        {
-            self.fsm.peer.schedule_export_advance(self.ctx);
-        }
     }
 
     pub(crate) fn on_prepared_change_set(
@@ -3621,16 +3626,8 @@ impl<'a> PeerMsgHandler<'a> {
         let applied_idx = self.peer.get_store().applied_index();
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
-        // Export must reach an index before normal GC is allowed to remove it. With
-        // export enabled, an absent or invalid state fences GC at the current
-        // truncated index until a self-contained baseline has been published.
         let truncated_idx = self.peer.get_store().truncated_index();
-        let export_fence = if self.peer.export_control().is_running() {
-            load_ready_export_state(&engines.raft, peer_id, truncated_idx)
-                .map_or(truncated_idx, |state| state.exported_index)
-        } else {
-            u64::MAX
-        };
+        let export_fence = self.peer.export_fence(&engines.raft);
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
