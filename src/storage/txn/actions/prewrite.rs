@@ -3113,6 +3113,7 @@ pub mod tests {
                     &TsSet::Empty,
                     crate::storage::IsolationLevel::Si,
                 )
+                .map(|_| ())
             });
             assert!(res.is_err());
         }

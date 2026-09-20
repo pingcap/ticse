@@ -2499,6 +2499,7 @@ fn check_memory_locks_for_ranges(
                         &req_ctx.bypass_locks,
                         req_ctx.context.get_isolation_level(),
                     )
+                    .map(|_| ())
                 })
                 .map_err(|e| {
                     MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC

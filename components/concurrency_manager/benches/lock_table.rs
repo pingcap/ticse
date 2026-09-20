@@ -68,6 +68,7 @@ fn bench_point_check(c: &mut Criterion) {
                     &ts_set,
                     IsolationLevel::Si,
                 )
+                .map(|_| ())
             });
         })
     });
@@ -100,6 +101,7 @@ fn bench_range_check(c: &mut Criterion) {
                     &ts_set,
                     IsolationLevel::Si,
                 )
+                .map(|_| ())
             });
         })
     });

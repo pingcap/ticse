@@ -292,6 +292,7 @@ impl BackupRange {
                         &Default::default(),
                         IsolationLevel::Si,
                     )
+                    .map(|_| ())
                 },
             )
             .map_err(MvccError::from)

@@ -1565,6 +1565,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 &bypass_locks,
                                 ctx.get_isolation_level(),
                             )
+                            .map(|_| ())
                         })
                         .map_err(|e| {
                             CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC
@@ -2124,6 +2125,7 @@ fn prepare_snap_ctx<'a>(
                         bypass_locks,
                         isolation_level,
                     )
+                    .map(|_| ())
                 })
                 .map_err(|e| {
                     CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC
@@ -7599,7 +7601,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "CSE incompatibility; see #6158"]
     fn test_read_access_locks() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()

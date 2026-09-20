@@ -456,22 +456,22 @@ impl Lock {
         key: &Key,
         ts: TimeStamp,
         bypass_locks: &TsSet,
-    ) -> Result<()> {
+    ) -> Result<BypassLock> {
         if lock.ts > ts
             || lock.lock_type == LockType::Lock
             || lock.lock_type == LockType::Pessimistic
         {
             // Ignore lock when lock.ts > ts or lock's type is Lock or Pessimistic
-            return Ok(());
+            return Ok(BypassLock { by_resolved: false });
         }
 
         if lock.min_commit_ts > ts {
             // Ignore lock when min_commit_ts > ts
-            return Ok(());
+            return Ok(BypassLock { by_resolved: false });
         }
 
         if bypass_locks.contains(lock.ts) {
-            return Ok(());
+            return Ok(BypassLock { by_resolved: true });
         }
 
         let raw_key = key.to_raw()?;
@@ -484,7 +484,7 @@ impl Lock {
             // When `ts == TimeStamp::max()` (which means to get latest committed version
             // for primary key), and current key is the primary key, we ignore
             // this lock.
-            return Ok(());
+            return Ok(BypassLock { by_resolved: false });
         }
 
         // There is a pending lock. Client should wait or clean it.
@@ -499,15 +499,15 @@ impl Lock {
         key: &Key,
         ts: TimeStamp,
         bypass_locks: &TsSet,
-    ) -> Result<()> {
+    ) -> Result<BypassLock> {
         if lock.lock_type == LockType::Lock || lock.lock_type == LockType::Pessimistic {
             // Ignore lock when the lock's type is Lock or Pessimistic.
-            return Ok(());
+            return Ok(BypassLock { by_resolved: false });
         }
 
         // The lock is resolved already.
         if bypass_locks.contains(lock.ts) {
-            return Ok(());
+            return Ok(BypassLock { by_resolved: true });
         }
 
         // Return conflict error.
@@ -521,19 +521,20 @@ impl Lock {
         }))
     }
 
+    /// Checks for a read conflict, returning the bypass reason on success.
     pub fn check_ts_conflict(
         lock: Cow<'_, Self>,
         key: &Key,
         ts: TimeStamp,
         bypass_locks: &TsSet,
         iso_level: IsolationLevel,
-    ) -> Result<()> {
+    ) -> Result<BypassLock> {
         match iso_level {
             IsolationLevel::Si => Lock::check_ts_conflict_si(lock, key, ts, bypass_locks),
             IsolationLevel::RcCheckTs => {
                 Lock::check_ts_conflict_rc_check_ts(lock, key, ts, bypass_locks)
             }
-            _ => Ok(()),
+            _ => Ok(BypassLock { by_resolved: false }),
         }
     }
 
@@ -650,11 +651,19 @@ pub fn parse_non_shared_lock(b: &[u8]) -> Result<Lock> {
     }
 }
 
+/// A successful lock conflict check that allows reading past the lock.
+#[derive(Debug)]
+pub struct BypassLock {
+    /// Whether a resolved-lock hint was used to bypass the lock, rather
+    /// than the lock passing the ordinary non-conflict checks.
+    pub by_resolved: bool,
+}
+
 /// Describes how a read should handle a lock that does not block the request.
 #[derive(Debug)]
 pub enum ReadLockAction {
     /// The lock does not block this read and its value should not be observed.
-    Bypass,
+    Bypass(BypassLock),
     /// The lock is known to be committed and its value should be read through.
     /// An empty value represents a committed Delete.
     ReadThrough(ValueEntry),
@@ -677,7 +686,7 @@ pub fn check_lock_for_read(
     iso_level: IsolationLevel,
 ) -> Result<ReadLockAction> {
     let Either::Left(mut lock) = lock_or_shared_locks else {
-        return Ok(ReadLockAction::Bypass);
+        return Ok(ReadLockAction::Bypass(BypassLock { by_resolved: false }));
     };
 
     // `LockInfo` does not contain the lock value. Keep it outside the lock so
@@ -685,7 +694,7 @@ pub fn check_lock_for_read(
     // prewrite value.
     let lock_value = lock.short_value.take();
     match Lock::check_ts_conflict(Cow::Borrowed(&lock), key, ts, bypass_locks, iso_level) {
-        Ok(()) => Ok(ReadLockAction::Bypass),
+        Ok(bypass) => Ok(ReadLockAction::Bypass(bypass)),
         Err(conflict_error)
             if iso_level == IsolationLevel::Si
                 && access_locks.contains(lock.ts)
@@ -1542,7 +1551,7 @@ mod tests {
         let empty = Default::default();
 
         // Ignore the lock if read ts is less than the lock version
-        Lock::check_ts_conflict(
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             50.into(),
@@ -1550,6 +1559,7 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
+        assert!(!bypass.by_resolved);
 
         // Returns the lock if read ts >= lock version
         Lock::check_ts_conflict(
@@ -1578,7 +1588,7 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap_err();
-        Lock::check_ts_conflict(
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             110.into(),
@@ -1586,7 +1596,8 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
-        Lock::check_ts_conflict(
+        assert!(bypass.by_resolved);
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             110.into(),
@@ -1594,10 +1605,11 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
+        assert!(bypass.by_resolved);
 
         // Ignore the lock if it is Lock or Pessimistic.
         lock.lock_type = LockType::Lock;
-        Lock::check_ts_conflict(
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             110.into(),
@@ -1605,8 +1617,9 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
+        assert!(!bypass.by_resolved);
         lock.lock_type = LockType::Pessimistic;
-        Lock::check_ts_conflict(
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             110.into(),
@@ -1614,12 +1627,13 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
+        assert!(!bypass.by_resolved);
 
         // Ignore the primary lock when reading the latest committed version by setting
         // u64::MAX as ts
         lock.lock_type = LockType::Put;
         lock.primary = b"foo".to_vec();
-        Lock::check_ts_conflict(
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             TimeStamp::max(),
@@ -1627,6 +1641,7 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
+        assert!(!bypass.by_resolved);
 
         // Should not ignore the primary lock of an async commit transaction even if
         // setting u64::MAX as ts
@@ -1653,7 +1668,7 @@ mod tests {
 
         // Ignore the lock if read ts is less than min_commit_ts
         lock.min_commit_ts = 150.into();
-        Lock::check_ts_conflict(
+        let bypass = Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
             140.into(),
@@ -1661,6 +1676,7 @@ mod tests {
             IsolationLevel::Si,
         )
         .unwrap();
+        assert!(!bypass.by_resolved);
         Lock::check_ts_conflict(
             Cow::Borrowed(&lock),
             &key,
@@ -1729,8 +1745,50 @@ mod tests {
                     assert_eq!(entry.value, expected_value);
                     assert_eq!(entry.commit_ts, None);
                 }
-                ReadLockAction::Bypass => panic!("expected read-through for {:?}", lock_type),
+                ReadLockAction::Bypass(_) => {
+                    panic!("expected read-through for {:?}", lock_type)
+                }
             }
+
+            // Resolved hints take precedence over committed hints. Locks
+            // already excluded by timestamp/type checks must not count as
+            // resolved-hint bypasses even when the hint matches.
+            for (read_ts, min_commit_ts, expected_resolved) in
+                [(20, 0, true), (5, 0, false), (20, 30, false)]
+            {
+                let mut lock = lock_for_read_test(lock_type, Some(b"value".to_vec()));
+                lock.min_commit_ts = min_commit_ts.into();
+                let action = check_lock_for_read(
+                    Either::Left(lock),
+                    &key,
+                    read_ts.into(),
+                    &access_locks,
+                    &access_locks,
+                    true,
+                    IsolationLevel::Si,
+                )
+                .unwrap();
+                assert!(matches!(
+                    action,
+                    ReadLockAction::Bypass(bypass) if bypass.by_resolved == expected_resolved
+                ));
+            }
+        }
+        for lock_type in [LockType::Lock, LockType::Pessimistic] {
+            let action = check_lock_for_read(
+                Either::Left(lock_for_read_test(lock_type, None)),
+                &key,
+                20.into(),
+                &access_locks,
+                &access_locks,
+                false,
+                IsolationLevel::Si,
+            )
+            .unwrap();
+            assert!(matches!(
+                action,
+                ReadLockAction::Bypass(BypassLock { by_resolved: false })
+            ));
         }
     }
 
@@ -1801,12 +1859,12 @@ mod tests {
                 Either::Right(shared_locks),
                 &key,
                 20.into(),
-                &TsSet::Empty,
+                &TsSet::from_u64s(vec![10]),
                 &TsSet::from_u64s(vec![10]),
                 false,
                 IsolationLevel::Si,
             ),
-            Ok(ReadLockAction::Bypass)
+            Ok(ReadLockAction::Bypass(BypassLock { by_resolved: false }))
         ));
     }
 
@@ -1827,7 +1885,7 @@ mod tests {
         let empty = Default::default();
 
         // Ignore locks that occurs in the `bypass_locks` set.
-        Lock::check_ts_conflict_rc_check_ts(
+        let bypass = Lock::check_ts_conflict_rc_check_ts(
             Cow::Borrowed(&lock),
             &k1,
             50.into(),
@@ -1835,11 +1893,19 @@ mod tests {
         )
         .unwrap();
 
+        assert!(bypass.by_resolved);
+
         // Ignore locks if the lock type are Pessimistic or Lock.
         lock.lock_type = LockType::Pessimistic;
-        Lock::check_ts_conflict_rc_check_ts(Cow::Borrowed(&lock), &k1, 50.into(), &empty).unwrap();
+        let bypass =
+            Lock::check_ts_conflict_rc_check_ts(Cow::Borrowed(&lock), &k1, 50.into(), &empty)
+                .unwrap();
+        assert!(!bypass.by_resolved);
         lock.lock_type = LockType::Lock;
-        Lock::check_ts_conflict_rc_check_ts(Cow::Borrowed(&lock), &k1, 50.into(), &empty).unwrap();
+        let bypass =
+            Lock::check_ts_conflict_rc_check_ts(Cow::Borrowed(&lock), &k1, 50.into(), &empty)
+                .unwrap();
+        assert!(!bypass.by_resolved);
 
         // Report error even if read ts is less than the lock version.
         lock.lock_type = LockType::Put;
