@@ -126,6 +126,123 @@ fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
 }
 
 #[rstest]
+#[case::off_without_ia(false, false)]
+#[case::on_without_ia(true, false)]
+#[case::off_with_ia(false, true)]
+#[case::on_with_ia(true, true)]
+fn test_http_worker_fairness_request_routes(#[case] fairness: bool, #[case] ia: bool) {
+    let product = ProductTable::new();
+    let mut options = TikvWorkerOptions {
+        threads_cnt: 1,
+        ..Default::default()
+    };
+    options.coprocessor_fairness.enabled = fairness;
+    options.ia_segment_size = IA_SEGMENT_SIZE;
+    if !ia {
+        options.disable_ia();
+    }
+    let mut test = DagTest::with_worker_options(&product, options);
+    test.insert_rows(1000);
+    test.perform_major_compaction();
+    let start_ts = test.get_ts();
+    let ranges = vec![test.get_key_range(10, 20)];
+    let region_id = test
+        .fetch_snapshot(start_ts.into_inner(), ranges.clone())
+        .ctx
+        .region_id;
+    if ia {
+        // Analyze does not run DAG prefetch. Cold IA reads below therefore occur
+        // during fair execution, exercising the actual DFS/IA async IO path.
+        let node = test.cluster.get_nodes()[0];
+        let shard = test
+            .cluster
+            .get_kvengine(node)
+            .get_shard(region_id)
+            .unwrap();
+        let storage_class: StorageClassSpec = StorageClass::Ia.into();
+        shard.set_property(STORAGE_CLASS_KEY, &storage_class.marshal());
+    }
+    let snapshot = test.fetch_snapshot(start_ts.into_inner(), ranges.clone());
+    let mut columns = tipb::AnalyzeColumnsReq::default();
+    columns.set_columns_info(product.columns_info().into());
+    let mut analyze = tipb::AnalyzeReq::default();
+    analyze.set_tp(tipb::AnalyzeType::TypeColumn);
+    analyze.set_col_req(columns);
+    let dag = DagSelect::from(&product)
+        .key_ranges(ranges.clone())
+        .start_ts(start_ts)
+        .build();
+    for (tp, data) in [
+        (REQ_TYPE_ANALYZE, analyze.write_to_bytes().unwrap()),
+        (
+            REQ_TYPE_CHECKSUM,
+            tipb::ChecksumRequest::default().write_to_bytes().unwrap(),
+        ),
+        (REQ_TYPE_DAG, dag.get_data().to_vec()),
+    ] {
+        let mut req = Request::default();
+        req.set_tp(tp);
+        req.set_data(data);
+        req.set_start_ts(start_ts.into_inner());
+        req.set_ranges(ranges.clone().into());
+        let (status, _, body) = test.execute_http(&snapshot, req, true);
+        assert_eq!(
+            status,
+            http::StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        let mut response = coppb::Response::default();
+        response.merge_from_bytes(&body).unwrap();
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+        assert!(!response.get_data().is_empty());
+        let details = response.get_exec_details_v2();
+        assert_eq!(details.has_read_pool_task_details(), fairness);
+        if ia && tp == REQ_TYPE_ANALYZE {
+            assert!(
+                details
+                    .get_scan_detail_v2()
+                    .get_ia_remote_read_segment_count()
+                    > 0
+            );
+            assert!(
+                details
+                    .get_scan_detail_v2()
+                    .get_ia_remote_read_segment_bytes()
+                    > 0
+            );
+        }
+        if tp == REQ_TYPE_DAG {
+            let mut select = tipb::SelectResponse::default();
+            select.merge_from_bytes(response.get_data()).unwrap();
+            assert_eq!(
+                DagChunkSpliter::new(select.take_chunks().into(), 3).count(),
+                11
+            );
+        }
+    }
+    // Invalid request types retain both protobuf and plain-text error mappings.
+    let mut invalid = Request::default();
+    invalid.set_tp(-1);
+    for accept_pb in [false, true] {
+        let (status, headers, body) = test.execute_http(&snapshot, invalid.clone(), accept_pb);
+        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        if accept_pb {
+            assert_eq!(
+                headers[http::header::CONTENT_TYPE],
+                tikv_util::http::CONTENT_TYPE_PROTOBUF
+            );
+            let mut response = coppb::Response::default();
+            response.merge_from_bytes(&body).unwrap();
+            assert!(response.get_other_error().contains("unsupported tp"));
+        } else {
+            assert!(String::from_utf8_lossy(&body).contains("unsupported tp"));
+        }
+    }
+}
+
+#[rstest]
 #[case(false)]
 #[case::ia(true)]
 fn test_basic(#[case] enable_ia: bool) {
@@ -2519,6 +2636,10 @@ pub(crate) struct DagTest<'a> {
 
 impl<'a> DagTest<'a> {
     pub fn new(table: &'a ProductTable) -> Self {
+        Self::with_worker_options(table, TikvWorkerOptions::default())
+    }
+
+    fn with_worker_options(table: &'a ProductTable, worker_options: TikvWorkerOptions) -> Self {
         let node_id = alloc_node_id();
 
         let (ctx, dfs_cfg) = DagTestContext::new();
@@ -2533,7 +2654,7 @@ impl<'a> DagTest<'a> {
         })
         .pd(pd)
         .build();
-        cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+        cluster.start_tikv_workers(alloc_node_id_vec(1), worker_options);
 
         let mut client = cluster.new_client_opt(ClusterClientOptions {
             txn_file_max_chunk_size: Some(1024),
@@ -2759,6 +2880,49 @@ impl<'a> DagTest<'a> {
         let mut resp = tipb::SelectResponse::default();
         resp.merge_from_bytes(cop_resp.get_data()).unwrap();
         resp
+    }
+
+    // Reusable HTTP fixture: the supplied request and serialized snapshot run
+    // through CloudWorker's actual limiter, snapshot and execution boundaries.
+    fn execute_http(
+        &self,
+        snapshot: &DagTestSnapshot,
+        mut req: Request,
+        accept_protobuf: bool,
+    ) -> (http::StatusCode, http::HeaderMap, bytes::Bytes) {
+        req.set_context(snapshot.ctx.clone());
+        // The legacy snapshot fixture returns only routing metadata. Real HTTP
+        // remote requests also carry the request tenant explicitly.
+        req.mut_context().set_keyspace_id(KEYSPACE_ID);
+        req.mut_context().set_api_version(ApiVersion::V2);
+        req.mut_context().set_max_execution_duration_ms(30_000);
+        req.mut_context()
+            .set_resource_group_tag(b"worker-fairness-test".to_vec());
+        let body = tikv::coprocessor::remote_dispatcher::encode_remote_cop_request(
+            &req.write_to_bytes().unwrap(),
+            &snapshot.memtable_rows,
+            &snapshot.cs,
+        );
+        self.ctx.rt.block_on(async {
+            let mut builder = http::Request::post(format!(
+                "http://{}/coprocessor",
+                self.cluster.tikv_worker_endpoints()[0]
+            ));
+            if accept_protobuf {
+                builder =
+                    builder.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);
+            }
+            let response = hyper::Client::new()
+                .request(builder.body(hyper::Body::from(body)).unwrap())
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            (
+                parts.status,
+                parts.headers,
+                hyper::body::to_bytes(body).await.unwrap(),
+            )
+        })
     }
 
     pub fn execute(

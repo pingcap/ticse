@@ -155,6 +155,7 @@ native_br = { workspace = true }
 online_config = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
+prometheus = { workspace = true }
 protobuf = { workspace = true }
 raft = { workspace = true }
 raft-proto = { workspace = true }

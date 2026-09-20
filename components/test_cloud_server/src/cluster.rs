@@ -1015,6 +1015,7 @@ impl ServerCluster {
                 },
                 txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
+                coprocessor_fairness: opts.coprocessor_fairness,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
                 cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1713,6 +1714,7 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 
 #[derive(Clone)]
 pub struct TikvWorkerOptions {
+    pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub threads_cnt: usize,
     pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
@@ -1733,6 +1735,7 @@ pub struct TikvWorkerOptions {
 impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
+            coprocessor_fairness: Default::default(),
             threads_cnt: 2,
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),

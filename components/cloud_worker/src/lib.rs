@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
+mod coprocessor_pool;
 mod encryption;
 mod error;
 mod load_data;
@@ -152,6 +153,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         config,
         config_file_path,
         thread_pool.clone(),
+        worker_threads as usize,
         hyper_runtime.clone(),
         pd,
         &running_ctl,
@@ -188,6 +190,7 @@ fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
@@ -198,6 +201,7 @@ fn start_server(
             config,
             config_file_path,
             thread_pool,
+            threads_cnt,
             hyper_runtime,
             pd,
             running_ctl,
@@ -210,11 +214,19 @@ fn start_server_impl(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    let coprocessor_pool = config.coprocessor_fairness.enabled.then(|| {
+        coprocessor_pool::CoprocessorPool::new(
+            config.coprocessor_fairness,
+            threads_cnt,
+            thread_pool.handle().clone(),
+        )
+    });
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
@@ -455,6 +467,7 @@ fn start_server_impl(
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
+        coprocessor_pool: coprocessor_pool.as_ref().map(|pool| pool.handle()),
         dfs: dfs.clone(),
         pd: pd.clone(),
         load_manager: load_manager.clone(),
@@ -550,6 +563,7 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        coprocessor_pool,
         rep_handle,
         resource_metering_workers: vec![recorder_worker, reporter_worker],
     };
@@ -557,6 +571,8 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    // Drain cop tasks while Tokio IO and resource metering are still available.
+    drop(svc_handles.coprocessor_pool);
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
         if force {
@@ -655,6 +671,7 @@ pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
 
@@ -697,6 +714,7 @@ impl CloudWorker {
             config,
             config_file_path,
             thread_pool,
+            threads_cnt,
             hyper_runtime,
             pd,
             server_handle: None,
@@ -720,6 +738,7 @@ impl CloudWorker {
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
+            self.threads_cnt,
             self.hyper_runtime.clone(),
             self.pd.clone(),
             &self.running_ctl,
@@ -1056,6 +1075,9 @@ pub struct Config {
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
     pub worker_scaler: WorkerScalerConfig,
+    /// Startup-only HTTP coprocessor scheduling. No worker CPU cap is
+    /// supported.
+    pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
@@ -1104,6 +1126,7 @@ impl Default for Config {
             worker_scaler: WorkerScalerConfig::default(),
             checksum_type: ChecksumType::Crc32,
             report_wru: None,
+            coprocessor_fairness: Default::default(),
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
@@ -1175,6 +1198,7 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        coprocessor_pool::pool_config(self.coprocessor_fairness, 1)?;
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
@@ -1195,6 +1219,7 @@ impl Config {
 }
 
 struct ServiceHandles {
+    coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
     rep_handle: Option<thread::JoinHandle<()>>,
     resource_metering_workers: Vec<Box<dyn Stop>>,
 }
