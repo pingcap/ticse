@@ -36,7 +36,6 @@ futures = { workspace = true }
 futures-util = { workspace = true }
 grpcio = { workspace = true }
 health_controller = { workspace = true }
-itertools = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }

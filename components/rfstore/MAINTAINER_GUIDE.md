@@ -503,8 +503,10 @@ Per-Region committed-log export.
 - Only commit indexes confirmed by `Persisted` are exported; leader activation
   resends the last durable boundary so restart and leadership changes resume.
 - The worker-owned Region progress keeps the current baseline directly in
-  `RegionExportState` and stages entries in per-keyspace data segments. A publish
-  orders staged Regions by ID and writes one data file per populated keyspace.
+  `RegionExportState` and stages the fetched Raft `Entry` objects in per-keyspace
+  data segments. Archive records are materialized only while encoding each
+  Region block. A publish orders staged Regions by ID and writes one data file
+  per populated keyspace.
   Each Region is an independently checksummed and compressed entries-only
   `RaftEntrySegment` block. The main segment indexes every block's Region ID,
   compressed offset, and length. This lets a reader fetch the byte-range
@@ -515,24 +517,18 @@ Per-Region committed-log export.
   committed-log backup explicitly publishes the current partial group.
 - A committed-log backup request names Regions by ID and range version;
   membership-only epoch changes do not invalidate it. `ExportCommittedLogs`
-  resolves every matching local Peer and rejects the request immediately with
-  per-Region errors if any Peer or commit index cannot be resolved. Otherwise,
-  it captures one Raft commit index after the coordinator obtained `backup_ts`
-  and prepares export through that captured index before publishing the partial
-  segment. Preparation stops at the first failure and returns that Region's
-  error without publishing the request. The publish callback carries its requested
-  Regions. Snapshot construction uses this publication's frozen state for its
-  participants and previously installed RfEngine export state for other requested
-  Regions. Region identity comes from the same state's baseline, not live shard
-  metadata. RfEngine contains joined installed progress, not buffered entries;
-  ordinary state installation uses in-memory `apply`, not a WAL write.
-  Publish failures return errors for the request's Regions. Advances and target
-  indexes belong to preparation; publish takes only Region/peer identities.
-  The request callback checks its captured indexes against that snapshot without
-  reading RfEngine again. Backup metadata stores the Region
-  ID, range version, range, and export state together. Region identity is not
-  part of `RegionExportState`. It must not read a newer commit index after export
-  or require the Region log to become idle.
+  resolves each matching local Peer and captures its Raft commit index after the
+  coordinator obtained `backup_ts`. Resolution and preparation failures are
+  returned per Region without preventing other Regions from publishing. After
+  immutable objects are published, the worker waits for every Peer installation
+  callback, then loads each successful Region's installed state from RfEngine.
+  Region identity comes from that state's baseline, not live shard metadata.
+  The request callback checks the loaded state against its captured index;
+  farther joined progress is acceptable. RfEngine contains joined installed
+  progress, not buffered entries, and ordinary state installation uses in-memory
+  `apply`, not a WAL write. Publish failures return errors for every participating
+  Region. Backup metadata stores the Region ID, range version, range, and export
+  state together. Region identity is not part of `RegionExportState`.
   Adding another completion condition requires explicit approval from a
   non-agent developer.
 - Region preparation runs serially on the export worker. Segment and data-file

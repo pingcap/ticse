@@ -1800,20 +1800,19 @@ impl<'a> StoreMsgHandler<'a> {
                 let scheduler = &self.ctx.global.raft_log_export_scheduler;
                 let (advances, errors) =
                     committed_log_export_advances(&self.ctx.global.engines.raft, &regions);
-                if !errors.is_empty() {
-                    callback(Ok(errors));
-                    return None;
-                }
-                // The request owns its captured indexes; publish only supplies a snapshot.
+                // The request owns its captured indexes. Successful Regions are
+                // loaded from RfEngine after the publication installation barrier.
                 let targets: std::collections::HashMap<_, _> = advances
                     .iter()
                     .map(|a| (a.region_id, (a.peer_id, a.commit_index)))
                     .collect();
-                let callback = Box::new(move |result: crate::Result<CommittedLogBackupResults>| {
+                let callback: tikv_util::callback::Callback<
+                    crate::Result<CommittedLogBackupResults>,
+                > = Box::new(move |result: crate::Result<CommittedLogBackupResults>| {
                     callback(result.map(|states| {
-                        states
-                            .into_iter()
-                            .map(|(region_id, result)| {
+                            errors
+                                .into_iter()
+                                .chain(states.into_iter().map(|(region_id, result)| {
                                 let result = result.and_then(|state| {
                                     let (peer_id, index) = targets[&region_id];
                                     if super::worker::raft_log_export::export_state_is_ready(
@@ -1825,26 +1824,42 @@ impl<'a> StoreMsgHandler<'a> {
                                         region_id,
                                         peer_id,
                                         message: format!(
-                                            "publish snapshot does not cover captured commit index {index}"
+                                            "installed export state does not cover captured commit index {index}"
                                         ),
                                     })
                                 });
                                 (region_id, result)
-                            })
-                            .collect()
-                    }));
+                            }))
+                                .collect()
+                        }));
                 });
+                if advances.is_empty() {
+                    callback(Ok(Vec::new()));
+                    return None;
+                }
                 let task = RaftLogExportTask::ExportCommittedLogs(advances, callback);
                 if let Err(err) = scheduler.schedule_force(task) {
                     let message = err.to_string();
-                    let RaftLogExportTask::ExportCommittedLogs(_, callback) = err.into_inner()
+                    let RaftLogExportTask::ExportCommittedLogs(advances, callback) =
+                        err.into_inner()
                     else {
                         unreachable!();
                     };
-                    callback(Err(box_err!(
-                        "failed to schedule committed log export: {}",
-                        message
-                    )));
+                    callback(Ok(advances
+                        .into_iter()
+                        .map(|advance| {
+                            (
+                                advance.region_id,
+                                Err(crate::Error::ExportNotReady {
+                                    region_id: advance.region_id,
+                                    peer_id: advance.peer_id,
+                                    message: format!(
+                                        "failed to schedule committed log export: {message}"
+                                    ),
+                                }),
+                            )
+                        })
+                        .collect()));
                 }
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {

@@ -16,8 +16,6 @@ syntax = "proto3";
 
 package rfpb;
 
-import "rustproto.proto";
-
 message ChangeSet {
     uint32 epoch_id = 1;
     uint32 delayed_epoches = 3;
@@ -138,7 +136,7 @@ message RaftEntryRecord {
     uint64 term = 3;
     uint32 entry_type = 4;
     uint32 proposal_context = 5;
-    bytes data = 6 [(rustproto.carllerche_bytes_for_bytes_field) = true];
+    bytes data = 6;
 }
 
 message RaftEntrySegmentDataFile {

@@ -8415,7 +8415,6 @@ dependencies = [
 name = "rfenginepb"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "protobuf 2.8.0",
  "protobuf-codegen-pure",
  "workspace-hack",
@@ -8451,7 +8450,6 @@ dependencies = [
  "futures-util",
  "grpcio",
  "health_controller",
- "itertools 0.10.5",
  "keys",
  "kvengine",
  "kvenginepb",
