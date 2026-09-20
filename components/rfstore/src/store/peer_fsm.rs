@@ -857,12 +857,9 @@ impl<'a> PeerMsgHandler<'a> {
                 requested,
                 callback,
             } => {
-                self.fsm.export.request_log_export(
-                    &mut self.fsm.peer,
-                    self.ctx,
-                    requested,
-                    callback,
-                );
+                self.fsm
+                    .export
+                    .request_log_export(&self.fsm.peer, self.ctx, requested, callback);
             }
             CasualMessage::RaftLogExportState {
                 peer_id,
@@ -870,19 +867,21 @@ impl<'a> PeerMsgHandler<'a> {
                 update,
             } => {
                 if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm.export.apply_export_update(
-                        &mut self.fsm.peer,
+                    self.fsm.peer.apply_export_update(
                         self.ctx,
                         generation,
                         update,
+                        &mut self.fsm.export,
                     );
                 }
             }
             CasualMessage::RaftLogExportFailed { peer_id, error } => {
                 if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm
-                        .export
-                        .fail_log_export(&self.fsm.peer, self.ctx, *error);
+                    self.fsm.export.fail_log_export(
+                        &self.fsm.peer,
+                        &mut self.ctx.export_batch,
+                        *error,
+                    );
                 }
             }
         }
@@ -1108,7 +1107,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn start(&mut self) {
-        self.fsm.export.start(&mut self.fsm.peer, self.ctx);
         let region_id = self.region_id();
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker
@@ -1642,8 +1640,8 @@ impl<'a> PeerMsgHandler<'a> {
 
         if msg.extra_ctx.starts_with(RAFT_LOG_EXPORT_STATE_PREFIX) {
             self.fsm
-                .export
-                .on_raft_log_export_state(&mut self.fsm.peer, self.ctx, &msg);
+                .peer
+                .on_raft_log_export_state(self.ctx, &msg.extra_ctx, &mut self.fsm.export);
             return Ok(());
         }
 
@@ -3437,9 +3435,10 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.fsm
-            .export
-            .on_persisted(&mut self.fsm.peer, ready.commit_index);
+        if ready.commit_index > self.fsm.peer.durable_commit_index {
+            self.fsm.peer.durable_commit_index = ready.commit_index;
+            self.fsm.export.schedule();
+        }
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
     }
 
@@ -3627,7 +3626,8 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         let truncated_idx = self.peer.get_store().truncated_index();
-        let export_fence = self.peer.export_fence(&engines.raft);
+        let export_state = super::export_state::current_export_state(self.ctx, peer_id);
+        let export_fence = self.peer.export_fence(export_state.as_ref());
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
         // Shouldn't truncate unpersisted logs.
@@ -3691,6 +3691,14 @@ impl<'a> PeerMsgHandler<'a> {
 
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
+            if let Some(state) = &export_state {
+                super::export_state::write_export_state(
+                    &mut self.ctx.raft_wb,
+                    peer_id,
+                    self.fsm.peer.region(),
+                    state,
+                );
+            }
             // mem::take and mem::replace is a workaround for borrow checker.
             let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
             self.peer.mut_store().truncate_raft_log(

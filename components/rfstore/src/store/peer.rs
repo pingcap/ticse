@@ -82,12 +82,13 @@ use crate::{
     RaftRouter,
     errors::*,
     store::{
-        export_state::ExportContext,
+        export_state::{ExportContext, current_export_state, write_export_state},
         metrics::{
             COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
             ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
+        worker::RAFT_LOG_EXPORT_STATE_PREFIX,
     },
 };
 
@@ -2026,7 +2027,7 @@ impl Peer {
                 }
                 _ => {}
             }
-            export.on_role_changed(self, ctx, ss.raft_state);
+            export.schedule();
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
                 self.pending_encryption_meta_change = None;
@@ -2444,7 +2445,10 @@ impl Peer {
             self.raft_group.advance_append_async(ready);
             self.on_persist_ready(ctx, ready_number);
             let commit_index = self.get_store().commit_index();
-            export.on_persisted(self, commit_index);
+            if commit_index > self.durable_commit_index {
+                self.durable_commit_index = commit_index;
+                export.schedule();
+            }
             return;
         }
         ctx.persist_readies.push(PersistReady {
@@ -3551,11 +3555,17 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
-        let export_index = self.export_fence(&ctx.global.engines.raft);
-        self.truncate_raft_log_to(ctx, applied_index.min(export_index));
+        let state = current_export_state(ctx, self.peer_id());
+        let export_index = self.export_fence(state.as_ref());
+        self.truncate_raft_log_to(ctx, applied_index.min(export_index), state.as_ref());
     }
 
-    pub(crate) fn truncate_raft_log_to(&mut self, ctx: &mut RaftContext, max_truncate_index: u64) {
+    pub(crate) fn truncate_raft_log_to(
+        &mut self,
+        ctx: &mut RaftContext,
+        max_truncate_index: u64,
+        export_state: Option<&rfenginepb::RegionExportState>,
+    ) {
         if self.pending_truncate.is_none() {
             return;
         }
@@ -3575,6 +3585,9 @@ impl Peer {
             return;
         }
 
+        if let Some(state) = export_state {
+            write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state);
+        }
         self.mut_store()
             .truncate_raft_log(&mut ctx.raft_wb, idx, term);
         self.pending_truncate = None;
@@ -4954,7 +4967,10 @@ impl Peer {
             return;
         }
 
-        if !export.accept_transfer(self, ctx, msg.get_context()) {
+        if self.export_control().is_running()
+            && msg.get_context().starts_with(RAFT_LOG_EXPORT_STATE_PREFIX)
+            && !self.on_raft_log_export_state(ctx, msg.get_context(), export)
+        {
             return;
         }
 

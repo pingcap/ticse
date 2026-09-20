@@ -588,26 +588,6 @@ impl PeerStorage {
         index: u64,
         term: u64,
     ) {
-        // Persist the export fence together with truncation. Preserve pending
-        // updates, including explicit state removal.
-        if wb
-            .get_state(self.peer_id, RAFT_LOG_EXPORT_STATE_KEY)
-            .is_none()
-        {
-            if let Some(state) = self
-                .engines
-                .raft
-                .get_state(self.peer_id, RAFT_LOG_EXPORT_STATE_KEY)
-            {
-                wb.set_state(
-                    self.peer_id,
-                    self.get_region_id(),
-                    self.keyspace_id,
-                    RAFT_LOG_EXPORT_STATE_KEY,
-                    &state,
-                );
-            }
-        }
         self.truncated_state.truncated_index = index;
         self.truncated_state.truncated_index_term = term;
         wb.truncate_raft_log(self.peer_id, self.get_region_id(), self.keyspace_id, index);

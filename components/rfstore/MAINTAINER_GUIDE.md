@@ -499,13 +499,14 @@ Per-Region committed-log export.
   scheduling. The exporter retains only an exported-index cursor scoped by peer,
   generation and baseline range version, plus the entries and new dependencies
   belonging to its current work. It never reloads installed export states.
-  Each `PeerFsm` owns an `ExportContext` for pending requests and scheduling;
-  `RaftContext` collects an `ExportBatch`. Export policy and state operations live
-  in `src/store/export_state.rs`, with thin hooks at Raft processing boundaries.
-- Only durable commit boundaries are scheduled for automatic export. Activation
-  seeds the cursor from recovered state, and leadership changes resend the last
-  durable boundary. Advances are dispatched after the batch's state notifications.
-  After Ready processing, rfstore prepares each advance from current metadata.
+  Each `PeerFsm` owns an `ExportContext` for backup targets and export scheduling;
+  it reads Peer metadata but does not mutate the Peer. Peer installs and propagates
+  selected states without rereading them. Both live in `src/store/export_state.rs`;
+  `RaftContext` collects their post-write output in an `ExportBatch`.
+- Only durable commit boundaries are scheduled for automatic export. After Ready
+  processing, rfstore prepares advances from current metadata and recovered export
+  state, without a separate startup protocol. Leadership changes reconsider the
+  last durable boundary. Advances follow the batch's state notifications.
   A missing baseline for the current generation/range requires a new baseline;
   initial flush and the metadata's commit must be durable before it is generated.
 - The exporter retains fetched Raft `Entry` objects until freezing them into

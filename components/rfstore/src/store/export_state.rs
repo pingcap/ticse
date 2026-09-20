@@ -4,9 +4,8 @@
 
 use api_version::ApiV2;
 use kvengine::ShardMeta;
-use kvproto::raft_serverpb::{ExtraMessage, ExtraMessageType, RaftMessage};
+use kvproto::raft_serverpb::{ExtraMessage, ExtraMessageType};
 use protobuf::Message;
-use raft::StateRole;
 use rfenginepb::{FileDependency, RaftLogBaseline, RegionExportState};
 use tikv_util::{callback::Callback, error};
 
@@ -25,8 +24,9 @@ use super::{
 };
 use crate::Result;
 
-/// Per-Peer export scheduling and backup requests, without a copy of the
-/// persisted export state or Peer metadata.
+/// Per-Peer export scheduling and backup targets. Reads Peer metadata to
+/// prepare work, but neither mutates the Peer nor installs or propagates export
+/// state.
 #[derive(Default)]
 pub(crate) struct ExportContext {
     waiters: Vec<(u64, Callback<Result<()>>)>,
@@ -34,84 +34,53 @@ pub(crate) struct ExportContext {
 }
 
 impl ExportContext {
-    pub(crate) fn start(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
-        if let Some(state) = load_export_state(&ctx.global.engines.raft, peer.peer_id()) {
-            self.notify_export_progress(peer, ctx, &state);
-        }
-    }
-
-    pub(crate) fn on_role_changed(&mut self, peer: &Peer, ctx: &mut RaftContext, role: StateRole) {
-        self.pending_advance = role == StateRole::Leader || !self.waiters.is_empty();
-        if role != StateRole::Leader {
-            ctx.export_batch
-                .advances
-                .retain(|advance| advance.peer_id != peer.peer_id());
-        }
-    }
-
-    pub(crate) fn on_persisted(&mut self, peer: &mut Peer, commit_index: u64) {
-        if commit_index <= peer.durable_commit_index {
-            return;
-        }
-        peer.durable_commit_index = commit_index;
-        self.pending_advance |= peer.is_leader() || !self.waiters.is_empty();
+    /// Reconsider export after Raft progress or a role change.
+    pub fn schedule(&mut self) {
+        self.pending_advance = true;
     }
 
     /// Prepare work after Ready processing, using the current preprocessed
-    /// metadata and only a durable commit boundary.
-    fn advance(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
+    /// metadata and only a durable commit boundary. Return a new baseline, if
+    /// needed, for the Peer to install before this batch is delivered.
+    fn advance(&mut self, peer: &Peer, ctx: &mut RaftContext) -> Option<RegionExportState> {
         let pending_advance = std::mem::take(&mut self.pending_advance);
-        if !pending_advance && self.waiters.is_empty() {
-            return;
+        if self.waiters.is_empty() && (!pending_advance || !peer.is_leader()) {
+            return None;
         }
         let control = peer.export_control();
         if !control.is_running() {
-            if self.waiters.is_empty() {
-                return;
-            }
-            self.fail_log_export(
-                peer,
-                ctx,
-                crate::Error::ExportNotReady {
-                    region_id: peer.region_id,
-                    peer_id: peer.peer_id(),
-                    message: "export is stopped".to_owned(),
-                },
-            );
-            return;
+            self.fail_log_export(peer, &mut ctx.export_batch, "export is stopped");
+            return None;
         }
         if !pending_advance {
-            return;
+            return None;
         }
-        let Some(meta) = peer.get_store().shard_meta.as_ref() else {
-            return;
-        };
-        let commit_index = peer.durable_commit_index;
-        if !meta.initial_flushed() || meta.seq > commit_index || meta.data_sequence > commit_index {
-            self.fail_log_export(
-                peer,
-                ctx,
-                crate::Error::ExportNotReady {
-                    region_id: peer.region_id,
-                    peer_id: peer.peer_id(),
-                    message: "export baseline metadata is not durable and initial-flushed"
-                        .to_owned(),
-                },
-            );
-            return;
-        }
-        let generation = control.generation;
         let current = current_export_state(ctx, peer.peer_id());
+        if let Some(state) = &current {
+            self.on_progress(&mut ctx.export_batch, state);
+        }
+        let meta = peer.get_store().shard_meta.as_ref()?;
+        let commit_index = peer.durable_commit_index;
+        let generation = control.generation;
+        let mut new_base = None;
         let cursor = current
             .as_ref()
             .and_then(ExportCursor::from_state)
             .filter(|cursor| cursor.generation == generation && cursor.epoch_version == meta.ver);
         let cursor = match cursor {
-            Some(cursor) => {
-                self.notify_export_progress(peer, ctx, current.as_ref().unwrap());
-                cursor
-            }
+            Some(cursor) => cursor,
             None => {
+                if !meta.initial_flushed()
+                    || meta.seq > commit_index
+                    || meta.data_sequence > commit_index
+                {
+                    self.fail_log_export(
+                        peer,
+                        &mut ctx.export_batch,
+                        "export baseline metadata is not durable and initial-flushed",
+                    );
+                    return None;
+                }
                 let mut baseline = RaftLogBaseline::new();
                 baseline.index = meta.data_sequence;
                 baseline.snapshot_data =
@@ -127,10 +96,19 @@ impl ExportContext {
                     exported_index: state.exported_index,
                 };
                 NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
-                self.broadcast_raft_log_export_state(peer, ctx, state);
+                if current.as_ref().is_none_or(|current| {
+                    export_state_position(current) < export_state_position(&state)
+                }) {
+                    new_base = Some(state);
+                }
                 cursor
             }
         };
+        if let Some(state) = current.as_ref().filter(|_| new_base.is_none()) {
+            ctx.export_batch
+                .changes
+                .record(peer.region_id, peer.peer_id(), state);
+        }
         ctx.export_batch.advances.push(ExportAdvance {
             region_id: peer.region_id,
             peer_id: peer.peer_id(),
@@ -138,13 +116,14 @@ impl ExportContext {
             commit_index,
             flush: !self.waiters.is_empty(),
         });
+        new_base
     }
 
     /// Register a backup target on rfstore. Only the post-write notification
     /// executes its completion callback.
     pub(crate) fn request_log_export(
         &mut self,
-        peer: &mut Peer,
+        peer: &Peer,
         ctx: &mut RaftContext,
         requested: CommittedLogBackupRegion,
         callback: Callback<Result<rfenginepb::RegionExport>>,
@@ -179,53 +158,28 @@ impl ExportContext {
             ctx.export_batch.complete(callback, Err(error));
             return;
         }
-        if !peer.export_control().is_running() {
-            let error = crate::Error::ExportNotReady {
-                region_id: peer.region_id,
-                peer_id,
-                message: "export is stopped".to_owned(),
-            };
-            ctx.export_batch.complete(callback, Err(error));
-            return;
-        }
         let index = peer.get_store().commit_index();
         self.waiters.push((index, callback));
-        if let Some(state) = current_export_state(ctx, peer_id) {
-            self.notify_export_progress(peer, ctx, &state);
-        }
-        if !self.waiters.is_empty() {
-            self.pending_advance = true;
-        }
+        self.schedule();
     }
 
-    fn notify_export_progress(
-        &mut self,
-        peer: &mut Peer,
-        ctx: &mut RaftContext,
-        state: &RegionExportState,
-    ) {
-        ctx.export_batch
-            .changes
-            .record(peer.region_id, peer.peer_id(), state);
+    fn on_progress(&mut self, batch: &mut ExportBatch, state: &RegionExportState) {
         if !state.has_baseline() {
             return;
         }
-        let mut waiting = Vec::new();
-        for (index, callback) in self.waiters.drain(..) {
-            if index <= state.exported_index {
-                ctx.export_batch.complete(callback, Ok(()));
-            } else {
-                waiting.push((index, callback));
-            }
+        for (_, callback) in self
+            .waiters
+            .extract_if(.., |(index, _)| *index <= state.exported_index)
+        {
+            batch.complete(callback, Ok(()));
         }
-        self.waiters = waiting;
     }
 
     pub(crate) fn fail_log_export(
         &mut self,
         peer: &Peer,
-        ctx: &mut RaftContext,
-        error: crate::Error,
+        batch: &mut ExportBatch,
+        error: impl ToString,
     ) {
         let message = error.to_string();
         for (_, callback) in self.waiters.drain(..) {
@@ -234,115 +188,105 @@ impl ExportContext {
                 peer_id: peer.peer.id,
                 message: message.clone(),
             };
-            ctx.export_batch.complete(callback, Err(error));
+            batch.complete(callback, Err(error));
         }
     }
+}
 
+impl Peer {
     /// Apply only the new files and progress reported by the publisher.
     pub(crate) fn apply_export_update(
         &mut self,
-        peer: &mut Peer,
         ctx: &mut RaftContext,
         generation: u64,
         update: Published,
+        export: &mut ExportContext,
     ) {
-        let control = peer.export_control();
+        let control = self.export_control();
         if !control.is_running() || control.generation != generation {
             return;
         }
-        let mut state = current_export_state(ctx, peer.peer_id()).unwrap_or_default();
-        if update.exported_index > state.exported_index {
-            state.generation = generation;
-            state.exported_index = update.exported_index;
-            if update.segment_id != 0 {
-                state.base_segment_id = if state.base_segment_id == 0 {
-                    update.segment_id
-                } else {
-                    state.base_segment_id.min(update.segment_id)
-                };
-                state.end_segment_id = state.end_segment_id.max(update.segment_id);
-            }
-            let mut deps: std::collections::BTreeSet<_> = state
-                .dependency_objects
-                .iter()
-                .map(|dep| (dep.file_type, dep.file_id))
-                .collect();
-            for dep in update.new_file_deps {
-                if deps.insert((dep.file_type, dep.file_id)) {
-                    state.dependency_objects.push(dep);
-                }
+        let mut state = current_export_state(ctx, self.peer_id()).unwrap_or_default();
+        if update.exported_index <= state.exported_index {
+            return;
+        }
+        state.generation = generation;
+        state.exported_index = update.exported_index;
+        if update.segment_id != 0 {
+            state.base_segment_id = if state.base_segment_id == 0 {
+                update.segment_id
+            } else {
+                state.base_segment_id.min(update.segment_id)
+            };
+            state.end_segment_id = state.end_segment_id.max(update.segment_id);
+        }
+        let mut deps: std::collections::BTreeSet<_> = state
+            .dependency_objects
+            .iter()
+            .map(|dep| (dep.file_type, dep.file_id))
+            .collect();
+        for dep in update.new_file_deps {
+            if deps.insert((dep.file_type, dep.file_id)) {
+                state.dependency_objects.push(dep);
             }
         }
-        self.broadcast_raft_log_export_state(peer, ctx, state);
+        self.install_export_state(ctx, &state, export);
+        self.broadcast_export_state(ctx, &state);
     }
 
-    fn install_raft_log_export_state(
+    /// Install an already selected state. Selection and publication delta
+    /// application read the previous state once, before reaching this method.
+    fn install_export_state(
         &mut self,
-        peer: &mut Peer,
         ctx: &mut RaftContext,
-        state: RegionExportState,
-    ) -> Option<(RegionExportState, bool)> {
-        let control = peer.export_control();
-        if !control.accepts(&state) {
-            return None;
-        }
-
-        let has_pending = ctx
-            .raft_wb
-            .get_state(peer.peer_id(), RAFT_LOG_EXPORT_STATE_KEY)
-            .is_some();
-        let current =
-            current_export_state(ctx, peer.peer_id()).filter(|state| control.accepts(state));
-        let joined = current.as_ref().map_or_else(
-            || state.clone(),
-            |current| join_export_states(current, &state),
+        state: &RegionExportState,
+        export: &mut ExportContext,
+    ) {
+        apply_export_state(
+            &ctx.global.engines.raft,
+            self.peer_id(),
+            self.region(),
+            state,
         );
-        let incoming_won = joined == state;
-        if current.as_ref() != Some(&joined) {
-            apply_export_state(
-                &ctx.global.engines.raft,
-                peer.peer_id(),
-                peer.region(),
-                &joined,
-            );
-            if has_pending {
-                write_export_state(&mut ctx.raft_wb, peer.peer_id(), peer.region(), &joined);
-            }
+        if ctx
+            .raft_wb
+            .get_state(self.peer_id(), RAFT_LOG_EXPORT_STATE_KEY)
+            .is_some()
+        {
+            write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state);
         }
-        self.notify_export_progress(peer, ctx, &joined);
+        ctx.export_batch
+            .changes
+            .record(self.region_id, self.peer_id(), state);
+        export.on_progress(&mut ctx.export_batch, state);
         // Export can finish after apply stopped at a GC fence. Retry using the
         // joined state, without waiting for another entry or reading it back.
-        let export_index = if joined.has_baseline() {
-            joined.exported_index
+        let export_index = if state.has_baseline() {
+            state.exported_index
         } else {
-            peer.get_store().truncated_index()
+            self.get_store().truncated_index()
         };
-        peer.truncate_raft_log_to(ctx, peer.get_store().applied_index().min(export_index));
-        Some((joined, incoming_won))
+        self.truncate_raft_log_to(
+            ctx,
+            self.get_store().applied_index().min(export_index),
+            Some(state),
+        );
     }
 
-    pub(crate) fn broadcast_raft_log_export_state(
-        &mut self,
-        peer: &mut Peer,
-        ctx: &mut RaftContext,
-        state: RegionExportState,
-    ) -> bool {
-        let Some((state, true)) = self.install_raft_log_export_state(peer, ctx, state) else {
-            return false;
-        };
-        let data = encode_raft_log_export_state(&state);
+    fn broadcast_export_state(&self, ctx: &mut RaftContext, state: &RegionExportState) {
+        let data = encode_raft_log_export_state(state);
         let trans = if ctx.worker_type == WorkerType::Idle {
             &mut ctx.global.trans_idle
         } else {
             &mut ctx.global.trans
         };
-        for target in peer
+        for target in self
             .region()
             .get_peers()
             .iter()
-            .filter(|target| target.id != peer.peer_id())
+            .filter(|target| target.id != self.peer_id())
         {
-            let mut msg = peer.prepare_raft_message();
+            let mut msg = self.prepare_raft_message();
             msg.set_to_peer(target.clone());
             // Make old nodes drop this as an extra message instead of stepping the
             // empty inner message as MsgHup and starting an election.
@@ -354,42 +298,33 @@ impl ExportContext {
                 Ok(()) => NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER.inc(),
                 Err(err) => {
                     error!("failed to propagate raft log export state";
-                        "tag" => peer.tag(), "target" => ?target, "err" => ?err);
+                        "tag" => self.tag(), "target" => ?target, "err" => ?err);
                 }
             }
         }
-        true
     }
 
+    /// Join progress received from another replica, including leader transfer.
     pub(crate) fn on_raft_log_export_state(
         &mut self,
-        peer: &mut Peer,
-        ctx: &mut RaftContext,
-        msg: &RaftMessage,
-    ) {
-        let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
-            &msg.extra_ctx[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
-        ) else {
-            return;
-        };
-        self.install_raft_log_export_state(peer, ctx, state);
-    }
-
-    pub(crate) fn accept_transfer(
-        &mut self,
-        peer: &mut Peer,
         ctx: &mut RaftContext,
         data: &[u8],
+        export: &mut ExportContext,
     ) -> bool {
-        if !peer.export_control().is_running() || !data.starts_with(RAFT_LOG_EXPORT_STATE_PREFIX) {
-            return true;
-        }
-        let Ok(state) = protobuf::parse_from_bytes(&data[RAFT_LOG_EXPORT_STATE_PREFIX.len()..])
-        else {
+        let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
+            &data[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
+        ) else {
             return false;
         };
-        self.install_raft_log_export_state(peer, ctx, state)
-            .is_some()
+        if !self.export_control().accepts(&state) {
+            return false;
+        }
+        if current_export_state(ctx, self.peer_id())
+            .is_none_or(|current| export_state_position(&current) < export_state_position(&state))
+        {
+            self.install_export_state(ctx, &state, export);
+        }
+        true
     }
 }
 
@@ -401,7 +336,11 @@ impl PeerFsm {
     ) {
         self.peer
             .handle_raft_ready(ctx, store_meta, &mut self.export);
-        self.export.advance(&mut self.peer, ctx);
+        if let Some(state) = self.export.advance(&self.peer, ctx) {
+            self.peer
+                .install_export_state(ctx, &state, &mut self.export);
+            self.peer.broadcast_export_state(ctx, &state);
+        }
     }
 
     pub(crate) fn destroy_export(&mut self, ctx: &mut RaftContext) {
@@ -409,7 +348,7 @@ impl PeerFsm {
             .clear(self.peer.region_id, self.peer.peer_id());
         self.export.fail_log_export(
             &self.peer,
-            ctx,
+            &mut ctx.export_batch,
             crate::Error::RegionNotFound(self.peer.region_id, None),
         );
     }
@@ -425,12 +364,13 @@ impl Peer {
             .unwrap_or_default()
     }
 
-    pub(crate) fn export_fence(&self, raft: &rfengine::RfEngine) -> u64 {
+    pub(crate) fn export_fence(&self, state: Option<&RegionExportState>) -> u64 {
         if !self.export_control().is_running() {
             return u64::MAX;
         }
         let truncated_index = self.get_store().truncated_index();
-        load_ready_export_state(raft, self.peer_id(), truncated_index)
+        state
+            .filter(|state| state.has_baseline())
             .map_or(truncated_index, |state| state.exported_index)
     }
 
@@ -484,7 +424,7 @@ pub(crate) fn restore_export_state(
     state.exported_index = index;
     state.generation = control.generation;
     if let Some(previous) = previous.filter(|state| control.accepts(state)) {
-        state = join_export_states(&previous, &state);
+        state = std::cmp::max_by_key(state, previous, export_state_position);
     }
     write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
     ctx.export_batch.changes.record(region.id, peer_id, &state);
@@ -607,18 +547,13 @@ pub fn load_ready_export_state(
     })
 }
 
-/// Joins two replicas of the same Raft group's committed-log export state.
-fn join_export_states(left: &RegionExportState, right: &RegionExportState) -> RegionExportState {
-    let left_position = (left.exported_index, left.get_baseline().index);
-    let right_position = (right.exported_index, right.get_baseline().index);
-    if left_position < right_position {
-        right.clone()
-    } else {
-        left.clone()
-    }
+fn export_state_position(state: &RegionExportState) -> (u64, u64) {
+    (state.exported_index, state.get_baseline().index)
 }
 
-fn write_export_state(
+/// Save the selected state in a Raft batch, including the batch that truncates
+/// the logs covered by it.
+pub(crate) fn write_export_state(
     wb: &mut rfengine::WriteBatch,
     peer_id: u64,
     region: &kvproto::metapb::Region,

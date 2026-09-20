@@ -1,14 +1,36 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::future::Future;
+
 use rfenginepb::{RaftEntryRecord, RaftEntrySegmentDataFile};
 use slog_global::info;
 use tikv_util::time::Instant;
 
-/// Archive-order replay input with explicit segment boundaries.
-pub(super) enum ReplayInput {
+use crate::error::Result;
+
+/// Archive-order items with segment boundaries preserved across
+/// transformations.
+pub(super) enum SegmentItem<T> {
     SegmentStart(SegmentObjectTrace),
-    Entries(ReplayBatch),
+    Entries(T),
     SegmentEnd,
+}
+
+/// Decoded input consumed by replay.
+pub(super) type ReplayInput = SegmentItem<ReplayBatch>;
+
+impl<T> SegmentItem<T> {
+    /// Transforms only the payload, transferring segment boundaries unchanged.
+    pub async fn try_map<U, F>(self, f: impl FnOnce(T) -> F) -> Result<SegmentItem<U>>
+    where
+        F: Future<Output = Result<U>>,
+    {
+        match self {
+            Self::SegmentStart(trace) => Ok(SegmentItem::SegmentStart(trace)),
+            Self::Entries(item) => f(item).await.map(SegmentItem::Entries),
+            Self::SegmentEnd => Ok(SegmentItem::SegmentEnd),
+        }
+    }
 }
 
 /// Decoded entries and exclusive ownership of their data-file trace.
