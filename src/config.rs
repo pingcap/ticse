@@ -3985,7 +3985,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::ServerConfigManager;
+    use crate::server::config::{ServerConfigManager, TxnProtocolAdmissionConfig};
 
     #[test]
     fn test_case_macro() {
@@ -4860,11 +4860,14 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                txn_protocol_admission.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4894,6 +4897,13 @@ mod tests {
         check_cfg(&cfg);
 
         cfg_controller
+            .update_config("server.enable-txn-protocol-admission", "false")
+            .unwrap();
+        cfg.server.enable_txn_protocol_admission = false;
+        assert!(!txn_protocol_admission.is_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
@@ -4915,6 +4925,8 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4923,6 +4935,7 @@ mod tests {
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                txn_protocol_admission,
                 Box::new(cop_manager),
             )),
         );

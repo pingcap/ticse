@@ -342,6 +342,12 @@ lazy_static! {
         &["command", "request_origin", "required_semantic", "reason"]
     )
     .unwrap();
+    pub static ref TXN_PROTOCOL_ADMISSION_BYPASS_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_txn_protocol_admission_bypass_total",
+        "Transaction RPCs allowed despite an incompatible protocol declaration.",
+        &["command", "request_origin", "reason"]
+    )
+    .unwrap();
     pub static ref TXN_PROTOCOL_INVALID_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_txn_protocol_invalid_request_total",
         "Transaction RPCs rejected because their transaction parameters are invalid.",
@@ -721,6 +727,18 @@ pub fn record_txn_protocol_incompatible_rejection(
     let origin = get_txn_rpc_origin(ctx).get_str();
     TXN_PROTOCOL_INCOMPATIBLE_REJECTION_COUNTER_VEC
         .with_label_values(&[command.get_str(), origin, required_semantic, reason])
+        .inc();
+}
+
+/// Records a transaction RPC allowed by the emergency admission bypass.
+pub fn record_txn_protocol_admission_bypass(
+    ctx: &Context,
+    command: TxnRpcCommand,
+    reason: &'static str,
+) {
+    let origin = get_txn_rpc_origin(ctx).get_str();
+    TXN_PROTOCOL_ADMISSION_BYPASS_COUNTER_VEC
+        .with_label_values(&[command.get_str(), origin, reason])
         .inc();
 }
 

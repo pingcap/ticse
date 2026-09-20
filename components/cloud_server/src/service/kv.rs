@@ -43,7 +43,9 @@ use rfstore::{
 use tikv::{
     coprocessor::Endpoint,
     forward_duplex, forward_unary,
-    server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
+    server::{
+        Proxy, config::TxnProtocolAdmissionConfig, load_statistics::ThreadLoadPool, metrics::*,
+    },
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
@@ -80,6 +82,8 @@ const TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS: u64 = u64::MAX;
 static LAST_UNKNOWN_TXN_PROTOCOL_ORIGIN_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
 static LAST_TXN_PROTOCOL_INCOMPATIBLE_WARNING_SECS: AtomicU64 =
+    AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
+static LAST_TXN_PROTOCOL_ADMISSION_BYPASS_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
 static LAST_INVALID_TXN_REQUEST_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
@@ -121,6 +125,7 @@ fn check_txn_protocol_admission(
     ctx: &Context,
     caller: &CallerInfo,
     command: TxnRpcCommand,
+    admission_config: &TxnProtocolAdmissionConfig,
 ) -> Option<errorpb::Error> {
     let declaration = ctx.get_txn_protocol_version();
     if ctx.get_request_origin() == RequestOrigin::RequestOriginUnknown
@@ -141,6 +146,30 @@ fn check_txn_protocol_admission(
     match tikv::storage::txn_protocol::check_admission(ctx) {
         Some(rejection) => {
             record_txn_protocol_caller_audit(ctx, command, TxnRpcDeclarationState::out_of_range);
+            if !admission_config.is_enabled() {
+                record_txn_protocol_admission_bypass(
+                    ctx,
+                    command,
+                    "txn_protocol_version_out_of_range",
+                );
+                if should_log_txn_protocol_warning(&LAST_TXN_PROTOCOL_ADMISSION_BYPASS_WARNING_SECS)
+                {
+                    warn!(
+                        "transaction RPC protocol admission is bypassed";
+                        "command" => command.get_str(),
+                        "region_id" => ctx.get_region_id(),
+                        "peer" => caller.peer.as_str(),
+                        "request_origin" => get_txn_rpc_origin(ctx).get_str(),
+                        "raw_request_origin" => ctx.get_request_origin() as i32,
+                        "txn_protocol_version" => declaration,
+                        "request_source" => ctx.get_request_source(),
+                        "reason" => rejection.message,
+                        "min_txn_protocol_version" => rejection.min_compatible,
+                        "max_txn_protocol_version" => rejection.max_compatible,
+                    );
+                }
+                return None;
+            }
             record_txn_protocol_incompatible_rejection(
                 ctx,
                 command,
@@ -251,6 +280,7 @@ pub struct Service<T: RaftStoreRouter, L: LockManager, F: KvFormat> {
     health_controller: HealthController,
     health_feedback_interval: Option<Duration>,
     health_feedback_seq: Arc<AtomicU64>,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
 }
 
 impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat + Clone> Clone
@@ -269,6 +299,7 @@ impl<T: RaftStoreRouter + Clone + 'static, L: LockManager + Clone, F: KvFormat +
             health_controller: self.health_controller.clone(),
             health_feedback_seq: self.health_feedback_seq.clone(),
             health_feedback_interval: self.health_feedback_interval,
+            txn_protocol_admission: self.txn_protocol_admission.clone(),
         }
     }
 }
@@ -286,6 +317,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
         health_controller: HealthController,
         health_feedback_interval: Option<Duration>,
+        txn_protocol_admission: TxnProtocolAdmissionConfig,
     ) -> Self {
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -303,6 +335,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             health_controller,
             health_feedback_interval,
             health_feedback_seq: Arc::new(AtomicU64::new(now_unix)),
+            txn_protocol_admission,
         }
     }
 }
@@ -318,7 +351,12 @@ macro_rules! handle_request {
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
             let caller = CallerInfo::from(&ctx);
-            let resp = $future_name(&self.storage, req, &caller);
+            let resp = $future_name(
+                &self.storage,
+                req,
+                &caller,
+                &self.txn_protocol_admission,
+            );
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
@@ -484,7 +522,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(&self.copr, CallerInfo::from(&ctx), req);
+        let future = future_copr(
+            &self.copr,
+            CallerInfo::from(&ctx),
+            req,
+            &self.txn_protocol_admission,
+        );
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
@@ -742,9 +785,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let begin_instant = Instant::now_coarse();
 
         let caller = CallerInfo::from(&ctx);
-        if let Some(error) =
-            check_txn_protocol_admission(req.get_context(), &caller, TxnRpcCommand::coprocessor)
-        {
+        if let Some(error) = check_txn_protocol_admission(
+            req.get_context(),
+            &caller,
+            TxnRpcCommand::coprocessor,
+            &self.txn_protocol_admission,
+        ) {
             let mut response = Response::default();
             response.set_region_error(error);
             let future = async move {
@@ -1060,6 +1106,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
 
         let ctx = Arc::new(ctx);
         let caller = CallerInfo::from(ctx.as_ref());
+        let txn_protocol_admission = self.txn_protocol_admission.clone();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
         let pool_size = storage.get_normal_pool_size();
@@ -1077,7 +1124,16 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let mut batcher = batch_builder.build(queue, request_ids.len());
             GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
             for (id, req) in request_ids.into_iter().zip(requests) {
-                handle_batch_commands_request(&mut batcher, &storage, &copr, &caller, id, req, &tx);
+                handle_batch_commands_request(
+                    &mut batcher,
+                    &storage,
+                    &copr,
+                    &caller,
+                    &txn_protocol_admission,
+                    id,
+                    req,
+                    &tx,
+                );
                 if let Some(batch) = batcher.as_mut() {
                     batch.maybe_commit(&storage, &tx);
                 }
@@ -1493,6 +1549,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     copr: &Endpoint<RaftKv>,
     caller: &CallerInfo,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
     id: u64,
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
@@ -1514,9 +1571,12 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 .as_mut()
                 .is_some_and(|req_batch| req_batch.can_batch_get(&req))
             {
-                if let Some(err) =
-                    check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::get)
-                {
+                if let Some(err) = check_txn_protocol_admission(
+                    req.get_context(),
+                    caller,
+                    TxnRpcCommand::get,
+                    txn_protocol_admission,
+                ) {
                     let begin_instant = Instant::now();
                     let mut get_resp = GetResponse::default();
                     get_resp.set_region_error(err);
@@ -1536,7 +1596,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                 }
             } else {
                 let begin_instant = Instant::now();
-                let resp = future_get(storage, req, caller)
+                let resp = future_get(storage, req, caller, txn_protocol_admission)
                     .map_ok(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Get(resp)),
                         ..Default::default()
@@ -1553,7 +1613,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_copr(copr, caller.clone(), req)
+            let resp = future_copr(copr, caller.clone(), req, txn_protocol_admission)
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Coprocessor(resp)),
@@ -1571,7 +1631,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Scan(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan(storage, req, caller)
+            let resp = future_scan(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Scan(resp)),
                     ..Default::default()
@@ -1587,7 +1647,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Prewrite(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_prewrite(storage, req, caller)
+            let resp = future_prewrite(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Prewrite(resp)),
                     ..Default::default()
@@ -1603,7 +1663,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Commit(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_commit(storage, req, caller)
+            let resp = future_commit(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Commit(resp)),
                     ..Default::default()
@@ -1619,7 +1679,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Cleanup(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_cleanup(storage, req, caller)
+            let resp = future_cleanup(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::Cleanup(resp)),
                     ..Default::default()
@@ -1635,7 +1695,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchGet(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_get(storage, req, caller)
+            let resp = future_batch_get(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchGet(resp)),
                     ..Default::default()
@@ -1651,7 +1711,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::BatchRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_batch_rollback(storage, req, caller)
+            let resp = future_batch_rollback(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::BatchRollback(resp)),
                     ..Default::default()
@@ -1667,7 +1727,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::TxnHeartBeat(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_txn_heart_beat(storage, req, caller)
+            let resp = future_txn_heart_beat(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::TxnHeartBeat(resp)),
                     ..Default::default()
@@ -1683,7 +1743,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckTxnStatus(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_txn_status(storage, req, caller)
+            let resp = future_check_txn_status(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckTxnStatus(resp)),
                     ..Default::default()
@@ -1699,7 +1759,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::CheckSecondaryLocks(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_check_secondary_locks(storage, req, caller)
+            let resp = future_check_secondary_locks(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::CheckSecondaryLocks(
                         resp,
@@ -1717,7 +1777,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ScanLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_scan_lock(storage, req, caller)
+            let resp = future_scan_lock(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ScanLock(resp)),
                     ..Default::default()
@@ -1733,7 +1793,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::ResolveLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_resolve_lock(storage, req, caller)
+            let resp = future_resolve_lock(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::ResolveLock(resp)),
                     ..Default::default()
@@ -1765,7 +1825,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::DeleteRange(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_delete_range(storage, req, caller)
+            let resp = future_delete_range(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::DeleteRange(resp)),
                     ..Default::default()
@@ -1911,14 +1971,15 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticLock(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_acquire_pessimistic_lock(storage, req, caller)
-                .map_ok(|resp| batch_commands_response::Response {
-                    cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
-                        resp,
-                    )),
-                    ..Default::default()
-                })
-                .map_err(|_| GRPC_MSG_FAIL_COUNTER.kv_pessimistic_lock.inc());
+            let resp =
+                future_acquire_pessimistic_lock(storage, req, caller, txn_protocol_admission)
+                    .map_ok(|resp| batch_commands_response::Response {
+                        cmd: Some(batch_commands_response::response::Cmd::PessimisticLock(
+                            resp,
+                        )),
+                        ..Default::default()
+                    })
+                    .map_err(|_| GRPC_MSG_FAIL_COUNTER.kv_pessimistic_lock.inc());
             response_batch_commands_request(
                 id,
                 resp,
@@ -1929,7 +1990,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::PessimisticRollback(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_pessimistic_rollback(storage, req, caller)
+            let resp = future_pessimistic_rollback(storage, req, caller, txn_protocol_admission)
                 .map_ok(|resp| batch_commands_response::Response {
                     cmd: Some(batch_commands_response::response::Cmd::PessimisticRollback(
                         resp,
@@ -2067,8 +2128,14 @@ fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
     caller: &CallerInfo,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
 ) -> impl Future<Output = ServerResult<GetResponse>> {
-    if let Some(err) = check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::get) {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::get,
+        txn_protocol_admission,
+    ) {
         let mut resp = GetResponse::default();
         resp.set_region_error(err);
         return future::ready(Ok(resp)).boxed();
@@ -2159,9 +2226,14 @@ fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
     caller: &CallerInfo,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
 ) -> impl Future<Output = ServerResult<ScanResponse>> {
-    if let Some(err) = check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::scan)
-    {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::scan,
+        txn_protocol_admission,
+    ) {
         let mut resp = ScanResponse::default();
         resp.set_region_error(err);
         return future::ready(Ok(resp)).boxed();
@@ -2243,10 +2315,14 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
     caller: &CallerInfo,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
 ) -> impl Future<Output = ServerResult<BatchGetResponse>> {
-    if let Some(err) =
-        check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::batch_get)
-    {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::batch_get,
+        txn_protocol_admission,
+    ) {
         let mut resp = BatchGetResponse::default();
         resp.set_region_error(err);
         return future::ready(Ok(resp)).boxed();
@@ -2321,10 +2397,14 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
     caller: &CallerInfo,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
 ) -> impl Future<Output = ServerResult<ScanLockResponse>> {
-    if let Some(err) =
-        check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::scan_lock)
-    {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::scan_lock,
+        txn_protocol_admission,
+    ) {
         let mut resp = ScanLockResponse::default();
         resp.set_region_error(err);
         return future::ready(Ok(resp)).boxed();
@@ -2389,10 +2469,14 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: DeleteRangeRequest,
     caller: &CallerInfo,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
 ) -> impl Future<Output = ServerResult<DeleteRangeResponse>> {
-    if let Some(err) =
-        check_txn_protocol_admission(req.get_context(), caller, TxnRpcCommand::delete_range)
-    {
+    if let Some(err) = check_txn_protocol_admission(
+        req.get_context(),
+        caller,
+        TxnRpcCommand::delete_range,
+        txn_protocol_admission,
+    ) {
         let mut resp = DeleteRangeResponse::default();
         resp.set_region_error(err);
         return future::ready(Ok(resp)).boxed();
@@ -2434,10 +2518,14 @@ fn future_copr<E: Engine>(
     copr: &Endpoint<E>,
     caller: CallerInfo,
     req: Request,
+    txn_protocol_admission: &TxnProtocolAdmissionConfig,
 ) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
-    if let Some(error) =
-        check_txn_protocol_admission(req.get_context(), &caller, TxnRpcCommand::coprocessor)
-    {
+    if let Some(error) = check_txn_protocol_admission(
+        req.get_context(),
+        &caller,
+        TxnRpcCommand::coprocessor,
+        txn_protocol_admission,
+    ) {
         let mut response = Response::default();
         response.set_region_error(error);
         return future::ready(Ok(response.into())).boxed();
@@ -2562,12 +2650,14 @@ macro_rules! txn_command_future {
             storage: &Storage<E, L, F>,
             $req: $req_ty,
             $caller: &CallerInfo,
+            txn_protocol_admission: &TxnProtocolAdmissionConfig,
         ) -> impl Future<Output = ServerResult<$resp_ty>> {
             let ctx = $req.get_context();
             if let Some(err) = check_txn_protocol_admission(
                 ctx,
                 $caller,
                 TxnRpcCommand::$command,
+                txn_protocol_admission,
             ) {
                 let mut resp = $resp_ty::default();
                 resp.set_region_error(err);
@@ -2897,15 +2987,32 @@ mod tests {
         let caller = CallerInfo {
             peer: "127.0.0.1:20160".to_owned(),
         };
+        let admission_config = TxnProtocolAdmissionConfig::new(true);
 
-        let error =
-            check_txn_protocol_admission(&ctx, &caller, TxnRpcCommand::coprocessor).unwrap();
+        let error = check_txn_protocol_admission(
+            &ctx,
+            &caller,
+            TxnRpcCommand::coprocessor,
+            &admission_config,
+        )
+        .unwrap();
         assert!(error.has_incompatible_request());
         assert_eq!(
             error
                 .get_incompatible_request()
                 .get_provided_txn_protocol_version(),
             TXN_PROTOCOL_VERSION_MAX + 1
+        );
+
+        admission_config.set_enabled(false);
+        assert!(
+            check_txn_protocol_admission(
+                &ctx,
+                &caller,
+                TxnRpcCommand::coprocessor,
+                &admission_config,
+            )
+            .is_none()
         );
     }
 
