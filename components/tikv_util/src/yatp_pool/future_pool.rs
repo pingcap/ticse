@@ -15,7 +15,7 @@ use fail::fail_point;
 use futures::channel::oneshot::{self, Canceled};
 use prometheus::{IntCounter, IntGauge};
 use tracker::TrackedFuture;
-use yatp::task::future;
+use yatp::{queue::Extras, task::future};
 
 pub type ThreadPool = yatp::ThreadPool<future::TaskCell>;
 
@@ -82,7 +82,16 @@ impl FuturePool {
     where
         F: Future + Send + 'static,
     {
-        self.inner.spawn(TrackedFuture::new(future))
+        self.inner.spawn(TrackedFuture::new(future), None)
+    }
+
+    /// Spawns a task with explicit queue metadata, preserving the pool's task
+    /// tracking, admission and task-local initialization.
+    pub fn spawn_with_extras<F>(&self, future: F, extras: Extras) -> Result<(), Full>
+    where
+        F: Future + Send + 'static,
+    {
+        self.inner.spawn(TrackedFuture::new(future), Some(extras))
     }
 
     pub fn spawn_untracked<F>(&self, future: F) -> Result<(), Full>
@@ -160,7 +169,7 @@ impl PoolInner {
         }
     }
 
-    fn spawn<F>(&self, future: F) -> Result<(), Full>
+    fn spawn<F>(&self, future: F, extras: Option<Extras>) -> Result<(), Full>
     where
         F: Future + Send + 'static,
     {
@@ -171,11 +180,15 @@ impl PoolInner {
 
         metrics_running_task_count.inc();
 
-        self.pool.spawn(async move {
+        let future = async move {
             let _ = crate::init_task_local(future).await;
             metrics_handled_task_count.inc();
             metrics_running_task_count.dec();
-        });
+        };
+        match extras {
+            Some(extras) => self.pool.spawn(future::TaskCell::new(future, extras)),
+            None => self.pool.spawn(future),
+        }
         Ok(())
     }
 

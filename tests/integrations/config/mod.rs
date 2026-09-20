@@ -674,6 +674,8 @@ fn test_serde_custom_tikv_config() {
         scheduler_pending_write_threshold: ReadableSize::kb(123),
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: false,
+        scheduler_enable_yatp_keyspace_metrics: true,
+        scheduler_keyspace_fairness: Default::default(),
         enable_get_in_read_pool: true,
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),

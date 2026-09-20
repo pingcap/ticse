@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -53,6 +54,87 @@ def setUpModule() -> None:
 
 
 class DashboardContractsTest(unittest.TestCase):
+    def test_scheduler_metrics_keep_pool_tenant_instance_boundaries(self):
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            row = find_row(load_dashboard(path), "Scheduler Keyspace Metrics")
+            expressions = row_expressions(row)
+            self.assertTrue(expressions)
+            for expression in expressions:
+                self.assertIn('name="sched-yatp-pool"', expression)
+                self.assertIn("instance", expression)
+                self.assertNotIn("unified-read", expression)
+                if "fair_queue_group_count" not in expression:
+                    self.assertIn("keyspace_id", expression)
+            wait_panel = find_graph_panel(row, "Scheduler Dispatch Queue Wait")
+            for expression in target_expressions(wait_panel):
+                self.assertNotIn("phase=", expression)
+                self.assertIn("task_dispatch_wait_duration_seconds", expression)
+                self.assertIn("fair_queue_task_slice_wait_duration_seconds", expression)
+                self.assertIn(" or ", expression)
+            wall_panel = find_graph_panel(row, "Scheduler Task Active Wall Duration")
+            for expression in target_expressions(wall_panel):
+                self.assertIn("task_active_wall_duration_seconds", expression)
+                self.assertNotIn("task_slice_wall_duration_seconds", expression)
+                self.assertNotIn(" or ", expression)
+
+    def test_all_legacy_queue_wait_consumers_prefer_dispatch_metrics(self):
+        def expressions(panel):
+            yield from target_expressions(panel)
+            for child in panel.get("panels", []):
+                yield from expressions(child)
+
+        for path in (
+            DETAILS_JSON,
+            SERVERLESS_DETAILS_JSON,
+            ROOT / "shared_resource_diagnosis.json",
+        ):
+            queries = list(expressions(load_dashboard(path)))
+            legacy_queries = [
+                q for q in queries if "fair_queue_task_slice_wait_duration_seconds" in q
+            ]
+            self.assertTrue(legacy_queries, path)
+            for query in legacy_queries:
+                self.assertIn("task_dispatch_wait_duration_seconds", query)
+                self.assertIn(" or ", query)
+                self.assertLess(
+                    query.index("task_dispatch_wait_duration_seconds"),
+                    query.index("fair_queue_task_slice_wait_duration_seconds"),
+                )
+            self.assertFalse(
+                any(
+                    "task_schedule_wait_duration_seconds" in q
+                    or "task_slice_wall_duration_seconds" in q
+                    for q in queries
+                )
+            )
+
+    def test_wait_fallback_selects_original_series_before_aggregation(self):
+        # Aggregating each metric before `or` would discard old-store samples
+        # when any new store exists in the same keyspace.
+        for path in (DETAILS_JSON, SERVERLESS_DETAILS_JSON):
+            for row_title, panel_title in (
+                ("Scheduler Keyspace Metrics", "Scheduler Dispatch Queue Wait"),
+                ("Unified Read Pool", "Keyspace Dispatch Queue Wait Duration"),
+            ):
+                row = find_row(load_dashboard(path), row_title)
+                queries = target_expressions(find_graph_panel(row, panel_title))
+                for query in queries:
+                    # Each aggregation contains one new/old rate pair; no
+                    # aggregation or grouping is allowed between those rates.
+                    pairs = re.findall(
+                        r"task_dispatch_wait_duration_seconds_(bucket|sum|count)(.*?)"
+                        r"fair_queue_task_slice_wait_duration_seconds_\1",
+                        query,
+                        re.S,
+                    )
+                    self.assertTrue(pairs, query)
+                    for _, between in pairs:
+                        self.assertIn(" or ", between)
+                        self.assertNotIn(" by ", between)
+                        self.assertNotIn("sum(", between)
+                        self.assertIn("instance", between)
+                        self.assertIn("keyspace_id", between)
+
     def test_thread_cpu_pair_selectors_use_sanitized_thread_names(self):
         selectors = thread_cpu_selectors(DETAILS_SOURCE)
         self.assertTrue(selectors)
