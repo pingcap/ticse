@@ -528,7 +528,7 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let val = lock_iter.val();
-        let lock = txn_types::parse_lock(val)
+        let lock = txn_types::LockWithValueRef::parse(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         txn_types::check_lock_for_read(
             lock,

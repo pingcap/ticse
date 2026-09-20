@@ -403,7 +403,7 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.lock.processed_keys += 1;
         let has_lock = item.value_len() > 0;
         if has_lock {
-            let lock_or_shared_locks = txn_types::parse_lock(item.get_value())?;
+            let lock = txn_types::LockWithValueRef::parse(item.get_value())?;
             // A lock makes the response timestamp-dependent even when the
             // current read timestamp can bypass it. TiDB's coprocessor cache
             // key intentionally ignores the read timestamp, so a later request
@@ -413,7 +413,7 @@ impl<S: Snapshot> CloudStore<S> {
             // newer MVCC state was hidden by this read timestamp.
             mark_met_newer_ts_data(met_newer_ts_data);
             match txn_types::check_lock_for_read(
-                lock_or_shared_locks,
+                lock,
                 user_key,
                 TimeStamp::new(start_ts),
                 bypass_locks,
@@ -656,14 +656,14 @@ fn check_current_lock(
     stats.lock.flow_stats.read_keys += 1;
     stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
     stats.lock.processed_keys += 1;
-    let lock_or_shared_locks = txn_types::parse_lock(val)?;
+    let lock = txn_types::LockWithValueRef::parse(val)?;
     // Scans check the whole requested lock range before returning rows. Any
     // observed lock is newer MVCC state that the response may depend on, so
-    // it disables coprocessor caching even if `check_lock_for_read` lets this
+    // it disables coprocessor caching even if the lock check lets this
     // specific read timestamp continue.
     mark_met_newer_ts_data(met_newer_ts_data);
     let action = txn_types::check_lock_for_read(
-        lock_or_shared_locks,
+        lock,
         &key,
         TimeStamp::new(start_ts),
         bypass_locks,
@@ -1280,8 +1280,9 @@ impl LockReadThroughIter {
 /// conflicts while caching read-through entries up to a soft byte limit. An
 /// entry larger than the per-value limit keeps only its key and is loaded from
 /// the same snapshot when consumed. Once the total cache limit is exceeded, the
-/// rest of the read-through entries are revisited through the iterator. `stop`
-/// clears this state; a later `begin_scan` may start a different range.
+/// iterator is positioned on the uncached suffix only when its first entry is
+/// consumed. `stop` clears this state; a later `begin_scan` may start a
+/// different range.
 struct LockScanner {
     snap: SnapAccess,
     // Limits are fields so tests can exercise cache boundaries with small values.
@@ -1290,8 +1291,11 @@ struct LockScanner {
     // A cached prefix in scan order. `None` retains only the key for an
     // oversized value; `Some` may contain an empty value for a committed Delete.
     cached_read_through_locks: VecDeque<(Vec<u8>, Option<ValueEntry>)>,
-    // Positioned on the first uncached entry if the total cache limit was hit;
-    // otherwise invalid after `begin_scan` finishes scanning the lock range.
+    // First and last uncached read-through keys in scan order. The first key
+    // participates in merging before the suffix iterator is positioned.
+    pending_uncached_range: Option<(Vec<u8>, Vec<u8>)>,
+    // Invalid after validation. Positioned lazily when the first uncached
+    // entry is consumed, then reused for the rest of the suffix.
     remain_read_through_locks: LockReadThroughIter,
 }
 
@@ -1313,6 +1317,7 @@ impl LockScanner {
             max_read_through_lock_cache_bytes: MAX_READ_THROUGH_LOCK_CACHE_BYTES,
             max_cached_read_through_value_bytes: MAX_CACHED_READ_THROUGH_VALUE_BYTES,
             cached_read_through_locks: VecDeque::new(),
+            pending_uncached_range: None,
             remain_read_through_locks: LockReadThroughIter::new(
                 snap,
                 desc,
@@ -1377,27 +1382,14 @@ impl LockScanner {
                 raw_key.len() + cached_entry.as_ref().map_or(0, |entry| entry.value.len());
             cached_read_through_locks.push_back((raw_key, cached_entry));
             // Keep the entry that crosses the soft limit. The next entry starts
-            // the uncached suffix, which is revisited after validation ends.
+            // the uncached suffix, which is revisited only when consumed.
             if iter.valid() && total_cached_size > self.max_read_through_lock_cache_bytes {
                 let key = iter.key().to_vec();
                 uncached_range = Some((key.clone(), key));
             }
         }
 
-        if let Some((mut first_key, mut last_key)) = uncached_range {
-            let (lower, upper) = if iter.is_reverse() {
-                // The upper bound is exclusive; appending 0x00 includes `first_key`.
-                first_key.push(0);
-                (Bytes::from(last_key), Bytes::from(first_key))
-            } else {
-                // The upper bound is exclusive; appending 0x00 includes `last_key`.
-                last_key.push(0);
-                (Bytes::from(first_key), Bytes::from(last_key))
-            };
-            iter.is_revisit = true;
-            iter.begin_scan(load_commit_ts, lower, upper, statistics, met_newer_ts_data)
-                .await?;
-        }
+        self.pending_uncached_range = uncached_range;
         self.cached_read_through_locks = cached_read_through_locks;
         Ok(())
     }
@@ -1405,7 +1397,9 @@ impl LockScanner {
     /// Whether a cached or uncached read-through entry is available.
     #[inline]
     pub fn valid(&self) -> bool {
-        !self.cached_read_through_locks.is_empty() || self.remain_read_through_locks.valid()
+        !self.cached_read_through_locks.is_empty()
+            || self.pending_uncached_range.is_some()
+            || self.remain_read_through_locks.valid()
     }
 
     /// Returns the current key, or an empty slice when invalid.
@@ -1413,6 +1407,8 @@ impl LockScanner {
     pub fn key(&self) -> &[u8] {
         if let Some((key, _)) = self.cached_read_through_locks.front() {
             key
+        } else if let Some((first_key, _)) = &self.pending_uncached_range {
+            first_key
         } else {
             self.remain_read_through_locks.key()
         }
@@ -1420,6 +1416,7 @@ impl LockScanner {
 
     /// Consumes and returns the current entry, then advances to the next one.
     /// Oversized cached values are loaded from the same snapshot on demand.
+    /// The uncached suffix is positioned only when its first entry is consumed.
     #[maybe_async::both]
     pub async fn next_read_through_with_take_current(
         &mut self,
@@ -1439,13 +1436,35 @@ impl LockScanner {
             return Ok((key, entry));
         }
 
+        if let Some((mut first_key, mut last_key)) = self.pending_uncached_range.take() {
+            let iter = &mut self.remain_read_through_locks;
+            let (lower, upper) = if iter.is_reverse() {
+                // The upper bound is exclusive; appending 0x00 includes `first_key`.
+                first_key.push(0);
+                (Bytes::from(last_key), Bytes::from(first_key))
+            } else {
+                // The upper bound is exclusive; appending 0x00 includes `last_key`.
+                last_key.push(0);
+                (Bytes::from(first_key), Bytes::from(last_key))
+            };
+            iter.is_revisit = true;
+            iter.begin_scan(
+                iter.load_commit_ts,
+                lower,
+                upper,
+                statistics,
+                met_newer_ts_data,
+            )
+            .await?;
+        }
+
         let key = self.remain_read_through_locks.key().to_vec();
         let entry = self
             .remain_read_through_locks
             .next_with_take_current_value(statistics, met_newer_ts_data)
             .await?;
         // Count only the consumed entry, not the next lock read ahead by the
-        // iterator or the suffix positioning performed during `begin_scan`.
+        // iterator or the initial suffix positioning.
         statistics.lock.readthrough_used += 1;
         statistics.lock.readthrough_reread += 1;
         Ok((key, entry))
@@ -1504,6 +1523,7 @@ impl LockScanner {
     #[inline]
     pub fn stop(&mut self) {
         self.cached_read_through_locks.clear();
+        self.pending_uncached_range = None;
         self.remain_read_through_locks.stop();
     }
 
@@ -2686,14 +2706,17 @@ mod tests {
             assert!(entry.value.is_empty());
             assert!(!scanner.valid());
 
+            scanner.max_read_through_lock_cache_bytes = 0;
             scanner
                 .begin_scan(false, lower, upper, &mut stats, &mut newer)
                 .unwrap();
             assert!(scanner.valid());
+            assert!(scanner.pending_uncached_range.is_some());
             scanner.stop();
             assert!(!scanner.valid());
             assert_eq!(scanner.key(), b"");
             assert!(scanner.cached_read_through_locks.is_empty());
+            assert!(scanner.pending_uncached_range.is_none());
             assert_invalid_lock_read(
                 scanner
                     .next_read_through_with_take_current(&mut stats, &mut newer)
@@ -2863,8 +2886,9 @@ mod tests {
                 .begin_scan(false, lower.clone(), upper.clone(), &mut stats, &mut newer)
                 .unwrap();
             assert_eq!(scanner.cached_read_through_locks.len(), 2);
-            assert!(scanner.remain_read_through_locks.valid());
-            assert_eq!(stats.lock.processed_keys, 8);
+            assert!(scanner.pending_uncached_range.is_some());
+            assert!(!scanner.remain_read_through_locks.valid());
+            assert_eq!(stats.lock.processed_keys, 7);
             // Hint counts cover the entire initial check, even before any row
             // is consumed, but must exclude internal rechecks.
             assert_eq!(stats.lock.readthrough, 6);
@@ -2872,12 +2896,11 @@ mod tests {
             assert_eq!(stats.lock.readthrough_used, 0);
             assert_eq!(stats.lock.readthrough_reread, 0);
             assert_eq!(newer, NewerTsCheckState::Met);
-            // set_range repositions the iterator without clearing its stats:
-            // seven checks in the first pass plus one in the revisited suffix.
-            assert_eq!(scanner.scanned_entries(), 8);
+            // Only the full initial pass has run; the suffix is not positioned.
+            assert_eq!(scanner.scanned_entries(), 7);
             let size = scanner.iter_total_size();
             assert!(size > 0);
-            assert_eq!(scanner.take_iter_stats(), (8, size));
+            assert_eq!(scanner.take_iter_stats(), (7, size));
             assert_eq!(scanner.scanned_entries(), 0);
             assert_eq!(scanner.iter_total_size(), 0);
             assert!(scanner.valid());
@@ -2903,10 +2926,21 @@ mod tests {
                 // as it is consumed, even though the iterator reads ahead.
                 assert_eq!(stats.lock.readthrough_used, index + 1);
                 assert_eq!(stats.lock.readthrough_reread, (index + 1).saturating_sub(2));
+                if index < 2 {
+                    // Even returning the last cached entry must not seek the suffix.
+                    assert!(scanner.pending_uncached_range.is_some());
+                    assert!(!scanner.remain_read_through_locks.valid());
+                    assert_eq!(stats.lock.processed_keys, 0);
+                    assert_eq!(stats.lock.seek, 0);
+                    assert_eq!(scanner.scanned_entries(), 0);
+                    assert_eq!(scanner.iter_total_size(), 0);
+                } else {
+                    assert!(scanner.pending_uncached_range.is_none());
+                }
             }
             assert!(!scanner.valid());
             assert_eq!(scanner.key(), b"");
-            assert_eq!(stats.lock.processed_keys, 4);
+            assert_eq!(stats.lock.processed_keys, 5);
             assert_eq!(stats.lock.readthrough, 0);
             assert_eq!(stats.lock.bypass_resolved, 0);
             first_stats.add(&stats);
@@ -2916,7 +2950,7 @@ mod tests {
             assert_eq!(stats.lock.bypass_resolved, 1);
             assert_eq!(stats.lock.readthrough_used, 6);
             assert_eq!(stats.lock.readthrough_reread, 4);
-            assert_eq!(scanner.scanned_entries(), 4);
+            assert_eq!(scanner.scanned_entries(), 5);
             assert_eq!(newer, NewerTsCheckState::Met);
 
             scanner.max_read_through_lock_cache_bytes = usize::MAX;
@@ -2924,6 +2958,7 @@ mod tests {
                 .begin_scan(false, lower, upper, &mut stats, &mut newer)
                 .unwrap();
             assert_eq!(scanner.cached_read_through_locks.len(), 6);
+            assert!(scanner.pending_uncached_range.is_none());
             assert!(!scanner.remain_read_through_locks.valid());
             // Starting another scan must re-enable hint counting.
             assert_eq!(stats.lock.readthrough, 12);
@@ -2982,8 +3017,9 @@ mod tests {
             // The extra Lock at its exclusive end is checked only in the
             // initial pass, not in the iterator's second pass.
             assert_eq!(scanner.cached_read_through_locks.len(), 1);
-            assert_eq!(scanner.remain_read_through_locks.key(), uncached_key);
-            assert_eq!(stats.lock.processed_keys, 4);
+            assert!(scanner.pending_uncached_range.is_some());
+            assert!(!scanner.remain_read_through_locks.valid());
+            assert_eq!(stats.lock.processed_keys, 3);
             assert_eq!(newer, NewerTsCheckState::Met);
 
             let cached_key = if desc { &keys[1] } else { &keys[0] };
@@ -2994,6 +3030,9 @@ mod tests {
             assert_eq!(&key, cached_key);
             assert_eq!(entry.value, b"value");
             assert_eq!(scanner.key(), uncached_key);
+            assert!(scanner.valid());
+            assert!(!scanner.remain_read_through_locks.valid());
+            assert_eq!(stats.lock.processed_keys, 3);
             let (key, entry) = scanner
                 .next_read_through_with_take_current(&mut stats, &mut newer)
                 .unwrap();
@@ -3070,7 +3109,8 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(scanner.cached_read_through_locks.len(), 1);
-            assert!(scanner.remain_read_through_locks.valid());
+            assert!(scanner.pending_uncached_range.is_some());
+            assert!(!scanner.remain_read_through_locks.valid());
             assert_eq!(newer, NewerTsCheckState::Met);
 
             let expected = if desc {
@@ -3180,6 +3220,82 @@ mod tests {
         assert_eq!(stats.lock.readthrough_reread, 1);
         assert!(!scanner.valid());
         assert_eq!(newer, NewerTsCheckState::Met);
+    }
+
+    #[test]
+    fn test_lock_scanner_oversized_cached_value_keeps_suffix_unpositioned() {
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let keys = [kb.i_to_outer_key(213), kb.i_to_outer_key(214)];
+        install_lock_cf_test_table(
+            &engine,
+            1000,
+            &[
+                (213, lock_bytes(&keys[0], 10)),
+                (214, lock_bytes(&keys[1], 10)),
+            ],
+        );
+
+        for desc in [false, true] {
+            let (cached_key, uncached_key) = if desc {
+                (&keys[1], &keys[0])
+            } else {
+                (&keys[0], &keys[1])
+            };
+            let mut scanner = lock_scanner(
+                &engine,
+                desc,
+                TsSet::Empty,
+                TsSet::from_u64s(vec![10]),
+                IterRescheduler::new(0),
+            );
+            scanner.max_cached_read_through_value_bytes = b"value".len() - 1;
+            scanner.max_read_through_lock_cache_bytes = 0;
+            let mut stats = Statistics::default();
+            let mut newer = NewerTsCheckState::NotMetYet;
+            let (lower, upper) = lock_range(&engine, 213, 215);
+            scanner
+                .begin_scan(false, lower, upper, &mut stats, &mut newer)
+                .unwrap();
+            assert_eq!(scanner.cached_read_through_locks.len(), 1);
+            assert!(scanner.cached_read_through_locks[0].1.is_none());
+            assert!(scanner.pending_uncached_range.is_some());
+            assert_eq!(stats.lock.processed_keys, 2);
+            let initial_seeks = stats.lock.seek;
+
+            // Reload the oversized cached value without seeking the suffix.
+            let (key, entry) = scanner
+                .next_read_through_with_take_current(&mut stats, &mut newer)
+                .unwrap();
+            assert_eq!(&key, cached_key);
+            assert_eq!(entry.value, b"value");
+            assert!(scanner.cached_read_through_locks.is_empty());
+            assert!(scanner.valid());
+            assert_eq!(scanner.key(), uncached_key);
+            assert!(scanner.pending_uncached_range.is_some());
+            assert!(!scanner.remain_read_through_locks.valid());
+            assert_eq!(scanner.scanned_entries(), 2);
+            assert_eq!(stats.lock.seek, initial_seeks);
+            assert_eq!(stats.lock.get, 1);
+            assert_eq!(stats.lock.processed_keys, 3);
+            assert_eq!(stats.lock.readthrough, 2);
+            assert_eq!(stats.lock.readthrough_used, 1);
+            assert_eq!(stats.lock.readthrough_reread, 1);
+
+            // Only consuming the next entry positions and rereads the suffix.
+            let (key, entry) = scanner
+                .next_read_through_with_take_current(&mut stats, &mut newer)
+                .unwrap();
+            assert_eq!(&key, uncached_key);
+            assert_eq!(entry.value, b"value");
+            assert!(!scanner.valid());
+            assert!(scanner.pending_uncached_range.is_none());
+            assert_eq!(stats.lock.get, 1);
+            assert_eq!(stats.lock.processed_keys, 4);
+            assert_eq!(stats.lock.readthrough, 2);
+            assert_eq!(stats.lock.readthrough_used, 2);
+            assert_eq!(stats.lock.readthrough_reread, 2);
+        }
     }
 
     #[test]
@@ -3540,6 +3656,160 @@ mod tests {
     }
 
     #[test]
+    fn test_cloud_store_scanner_defers_uncached_suffix_until_consumed() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let keys = (420..425)
+            .map(|index| kb.i_to_outer_key(index))
+            .collect::<Vec<_>>();
+        for (index, key) in keys.iter().enumerate() {
+            let value = if index % 2 == 0 {
+                b"old".as_slice()
+            } else {
+                b"write"
+            };
+            write_value(&applier_tx, key, value, 4, 5);
+        }
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        for (index, lock_type) in [
+            (0, LockType::Put),
+            (2, LockType::Delete),
+            (4, LockType::Put),
+        ] {
+            wb.put(
+                LOCK_CF,
+                &keys[index],
+                &lock_bytes_with_type(&keys[index], 10, lock_type),
+                0,
+                &[],
+                0,
+            );
+        }
+        write_data(wb, &applier_tx);
+
+        for desc in [false, true] {
+            for output_delete in [false, true] {
+                let snap = engine.get_shard(1).unwrap().new_snap_access();
+                let mut scanner = CloudStoreScanner::new(
+                    snap,
+                    desc,
+                    false,
+                    TsSet::Empty,
+                    TsSet::from_u64s(vec![10]),
+                    20,
+                    Some(Key::from_raw(&keys[0])),
+                    Some(Key::from_raw(&kb.i_to_outer_key(425))),
+                    output_delete,
+                    true,
+                    false,
+                    0,
+                )
+                .unwrap();
+                scanner.lock_scanner.max_read_through_lock_cache_bytes = 0;
+                let order = if desc {
+                    [4, 3, 2, 1, 0]
+                } else {
+                    [0, 1, 2, 3, 4]
+                };
+
+                // LIMIT may stop at the last cached lock or the write before
+                // the uncached Delete. Neither needs to position the suffix.
+                for (index, expected_value) in [(order[0], b"value"), (order[1], b"write")] {
+                    let (key, value) = scanner.next().unwrap().unwrap();
+                    assert_eq!(key.into_raw().unwrap(), keys[index]);
+                    assert_eq!(value, expected_value);
+                    assert_eq!(scanner.stats.lock.processed_keys, 3);
+                    assert_eq!(scanner.stats.lock.readthrough, 3);
+                    assert_eq!(scanner.stats.lock.readthrough_used, 1);
+                    assert_eq!(scanner.stats.lock.readthrough_reread, 0);
+                    assert!(scanner.lock_scanner.valid());
+                    assert_eq!(scanner.lock_scanner.key(), keys[2]);
+                    assert!(scanner.lock_scanner.pending_uncached_range.is_some());
+                    assert!(!scanner.lock_scanner.remain_read_through_locks.valid());
+                }
+
+                // Consuming the suffix must still hide the Delete's old write
+                // and merge the remaining write and lock in scan order.
+                let mut actual = Vec::new();
+                while let Some((key, value)) = scanner.next().unwrap() {
+                    actual.push((key.into_raw().unwrap(), value));
+                }
+                let mut expected = Vec::new();
+                if output_delete {
+                    expected.push((keys[2].clone(), Vec::new()));
+                }
+                expected.push((keys[order[3]].clone(), b"write".to_vec()));
+                expected.push((keys[order[4]].clone(), b"value".to_vec()));
+                assert_eq!(
+                    actual, expected,
+                    "desc={desc}, output_delete={output_delete}"
+                );
+                assert!(scanner.lock_scanner.pending_uncached_range.is_none());
+                assert!(!scanner.lock_scanner.valid());
+                assert_eq!(scanner.stats.lock.processed_keys, 5);
+                assert_eq!(scanner.stats.lock.readthrough, 3);
+                assert_eq!(scanner.stats.lock.readthrough_used, 3);
+                assert_eq!(scanner.stats.lock.readthrough_reread, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn test_cloud_store_scanner_cache_overflow_still_reports_later_conflict() {
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let keys = (430..435)
+            .map(|index| kb.i_to_outer_key(index))
+            .collect::<Vec<_>>();
+        write_value(&applier_tx, &keys[1], b"old", 4, 5);
+        write_value(&applier_tx, &keys[3], b"old", 4, 5);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        for (index, key) in keys.iter().enumerate() {
+            let start_ts = if index == 0 || index == 4 { 11 } else { 10 };
+            wb.put(LOCK_CF, key, &lock_bytes(key, start_ts), 0, &[], 0);
+        }
+        write_data(wb, &applier_tx);
+
+        for desc in [false, true] {
+            // Each range has three readable locks before its last, conflicting
+            // lock. The cache overflows before validation reaches the conflict.
+            let (lower, upper, conflict_index) = if desc { (430, 434, 0) } else { (431, 435, 4) };
+            let snap = engine.get_shard(1).unwrap().new_snap_access();
+            let mut scanner = CloudStoreScanner::new(
+                snap,
+                desc,
+                false,
+                TsSet::Empty,
+                TsSet::from_u64s(vec![10]),
+                20,
+                Some(Key::from_raw(&kb.i_to_outer_key(lower))),
+                Some(Key::from_raw(&kb.i_to_outer_key(upper))),
+                false,
+                true,
+                false,
+                0,
+            )
+            .unwrap();
+            scanner.lock_scanner.max_read_through_lock_cache_bytes = 0;
+
+            // Even a caller requesting only the first row must see the error.
+            let err = scanner.next().unwrap_err();
+            assert_scan_key_is_locked(err, &keys[conflict_index], 11);
+            assert!(!scanner.lock_scanner.valid());
+            assert!(scanner.lock_scanner.cached_read_through_locks.is_empty());
+            assert!(scanner.lock_scanner.pending_uncached_range.is_none());
+            assert_eq!(scanner.lock_scanner.key(), b"");
+            assert_eq!(scanner.stats.lock.processed_keys, 4);
+            assert_eq!(scanner.stats.lock.readthrough, 3);
+            assert_eq!(scanner.stats.lock.readthrough_used, 0);
+            assert_eq!(scanner.stats.lock.readthrough_reread, 0);
+            assert_eq!(scanner.stats.write.flow_stats.read_keys, 0);
+        }
+    }
+
+    #[test]
     fn test_cloud_store_get_lock_hint_statistics() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let key = engine.key_builder().i_to_outer_key(410);
@@ -3810,11 +4080,13 @@ mod tests {
                 0,
             )
             .unwrap();
+            scanner.lock_scanner.max_read_through_lock_cache_bytes = 0;
             let (key, value) = scanner.next().unwrap().unwrap();
             assert_eq!(key.into_raw().unwrap(), keys[if desc { 3 } else { 0 }]);
             assert_eq!(value, if desc { b"value".as_slice() } else { b"first" });
+            assert!(scanner.lock_scanner.pending_uncached_range.is_some());
 
-            // Reset while a cached lock or a deferred write is still current.
+            // Reset with a pending suffix and a cached lock or deferred write.
             // The old range's entries must not leak into the new range.
             assert!(
                 TxnScanner::reset_range(
@@ -3826,6 +4098,7 @@ mod tests {
                 )
                 .unwrap()
             );
+            assert!(scanner.lock_scanner.pending_uncached_range.is_none());
             let mut actual = Vec::new();
             while let Some((key, value)) = scanner.next().unwrap() {
                 actual.push((key.into_raw().unwrap(), value));

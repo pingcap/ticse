@@ -584,7 +584,7 @@ pub mod tests {
     ) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
             if let Err(e) = txn_types::check_lock_for_read(
-                lock,
+                lock.into(),
                 key,
                 ts,
                 &Default::default(),

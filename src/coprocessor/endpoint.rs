@@ -2509,6 +2509,9 @@ fn check_memory_locks_for_ranges(
                         key,
                         start_ts,
                         &req_ctx.bypass_locks,
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &TsSet::Empty,
                         req_ctx.context.get_isolation_level(),
                     )
                     .map(|_| ())

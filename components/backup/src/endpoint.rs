@@ -290,6 +290,9 @@ impl BackupRange {
                         key,
                         backup_ts,
                         &Default::default(),
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &Default::default(),
                         IsolationLevel::Si,
                     )
                     .map(|_| ())

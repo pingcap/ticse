@@ -1569,6 +1569,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 key,
                                 start_ts,
                                 &bypass_locks,
+                                // Committed locks cannot be in the memory lock table,
+                                // so no committed_locks hints are needed.
+                                &TsSet::Empty,
                                 ctx.get_isolation_level(),
                             )
                             .map(|_| ())
@@ -2122,13 +2125,14 @@ fn prepare_snap_ctx<'a>(
         for key in keys.clone() {
             concurrency_manager
                 .read_key_check(key, |lock| {
-                    // No need to check access_locks because they are committed which means they
-                    // can't be in memory lock table.
                     Lock::check_ts_conflict(
                         Cow::Borrowed(lock),
                         key,
                         start_ts,
                         bypass_locks,
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &TsSet::Empty,
                         isolation_level,
                     )
                     .map(|_| ())
