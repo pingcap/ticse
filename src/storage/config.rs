@@ -28,6 +28,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
+use super::lock_hints::{LockHintConfig, LockHintPolicy};
 use crate::config::BLOCK_CACHE_RATE;
 
 pub const DEFAULT_DATA_DIR: &str = "./";
@@ -203,6 +204,7 @@ impl Default for ReadRescheduleConfig {
 pub struct StorageRuntimeConfig {
     read_reschedule: ReadRescheduleConfig,
     enable_get_in_read_pool: Arc<AtomicBool>,
+    lock_hints: LockHintConfig,
 }
 
 impl StorageRuntimeConfig {
@@ -211,12 +213,23 @@ impl StorageRuntimeConfig {
         Self {
             read_reschedule: ReadRescheduleConfig::new(config),
             enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+            lock_hints: LockHintConfig::new(
+                &config.committed_locks_allowed_origins,
+                &config.resolved_locks_allowed_origins,
+            )
+            .expect("storage lock hint policies must be validated"),
         }
     }
 
     /// Returns the shared online read-reschedule configuration.
     pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
         &self.read_reschedule
+    }
+
+    /// Returns the lock-hint policy shared with coprocessor and the config
+    /// manager.
+    pub fn lock_hints(&self) -> &LockHintConfig {
+        &self.lock_hints
     }
 
     /// Whether a transactional point get should run entirely on the read pool
@@ -352,6 +365,12 @@ pub struct Config {
     /// Runs the entire storage-side transactional KvGet task on the read pool.
     /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
+    /// Comma-separated request origins allowed to use committed-lock hints.
+    /// Supports exact origin names and *; ! excludes an origin and always wins.
+    /// Empty denies all; a deny-only list implicitly allows other origins.
+    pub committed_locks_allowed_origins: String,
+    /// Origin policy for resolved-lock hints, with the same syntax as above.
+    pub resolved_locks_allowed_origins: String,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -417,6 +436,8 @@ impl Default for Config {
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
             enable_get_in_read_pool: false,
+            committed_locks_allowed_origins: "tidb".to_owned(),
+            resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -486,6 +507,10 @@ impl Config {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
+        LockHintPolicy::parse(
+            &self.committed_locks_allowed_origins,
+            &self.resolved_locks_allowed_origins,
+        )?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."

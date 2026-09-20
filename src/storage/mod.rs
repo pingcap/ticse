@@ -51,6 +51,7 @@ pub mod config;
 pub mod config_manager;
 pub mod errors;
 pub mod kv;
+pub mod lock_hints;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
@@ -649,6 +650,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key: Key,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
+        self.runtime_config.lock_hints().filter(&mut ctx);
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::get entry";
             "key" => %key,
@@ -984,6 +986,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         begin_instant: Instant,
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
+        let lock_hint_policy = self.runtime_config.lock_hints().snapshot();
         let first_ctx = requests[0].get_context();
         let priority = first_ctx.get_priority();
         assert!(
@@ -1042,6 +1045,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
                     set_tls_tracker_token(tracker);
                     let mut ctx = req.take_context();
+                    lock_hint_policy.filter(&mut ctx);
                     let source = ctx.take_request_source();
                     let region_id = ctx.get_region_id();
 
@@ -1214,6 +1218,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         keys: Vec<Key>,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
+        self.runtime_config.lock_hints().filter(&mut ctx);
         let keys_count = keys.len();
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::batch_get entry";
@@ -1463,6 +1468,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key_only: bool,
         reverse_scan: bool,
     ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
+        self.runtime_config.lock_hints().filter(&mut ctx);
         let start_key_clone = start_key.clone();
         let end_key_clone = end_key.clone();
         txn_debug!(trace_event::types::Category::ReqResp,
@@ -7598,6 +7604,28 @@ mod tests {
         res[0].as_ref().unwrap();
         res[1].as_ref().unwrap();
         req2.mut_context().take_resolved_locks();
+
+        // An online denial must apply before memory-lock checks on every API.
+        storage
+            .runtime_config
+            .lock_hints()
+            .update(None, Some("*,!unknown"))
+            .unwrap();
+        let mut denied = Context::default();
+        denied.set_resolved_locks(vec![10]);
+        block_on(storage.get(denied.clone(), key.clone(), 100.into())).unwrap_err();
+        batch_get(denied.clone()).unwrap_err();
+        scan(denied.clone(), Key::from_raw(b"a"), None, false).unwrap_err();
+        req2.set_context(denied.clone());
+        batch_get_command(req2.clone())[1].as_ref().unwrap_err();
+
+        // Removing the exclusion restores bypass without rebuilding Storage.
+        storage
+            .runtime_config
+            .lock_hints()
+            .update(None, Some("*"))
+            .unwrap();
+        block_on(storage.get(denied, key, 100.into())).unwrap();
     }
 
     #[test]
@@ -7627,6 +7655,73 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_isolation_level(IsolationLevel::Si);
         ctx.set_committed_locks(vec![100]);
+        ctx.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+        let mut unknown = ctx.clone();
+        unknown.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginUnknown);
+        block_on(storage.get(unknown.clone(), Key::from_raw(&k1), 110.into())).unwrap_err();
+        let rejected =
+            block_on(storage.batch_get(unknown.clone(), vec![Key::from_raw(&k1)], 110.into()))
+                .unwrap()
+                .0;
+        rejected[0].as_ref().unwrap_err();
+        block_on(storage.scan(
+            unknown.clone(),
+            Key::from_raw(b"\x00"),
+            None,
+            10,
+            0,
+            110.into(),
+            false,
+            false,
+        ))
+        .unwrap_err();
+
+        // A batch uses one policy snapshot, but each request's own origin.
+        let mut known_req = GetRequest::default();
+        known_req.set_context(ctx.clone());
+        known_req.set_key(k1.clone());
+        known_req.set_version(110);
+        let mut unknown_req = known_req.clone();
+        unknown_req.set_context(unknown.clone());
+        let consumer = GetConsumer::new();
+        block_on(storage.batch_get_command(
+            ctx.get_keyspace_id(),
+            vec![known_req, unknown_req],
+            vec![1, 2],
+            vec![INVALID_TRACKER_TOKEN; 2],
+            consumer.clone(),
+            Instant::now(),
+        ))
+        .unwrap();
+        let result = consumer.take_data();
+        assert_eq!(result[0].as_ref().unwrap(), &Some(v1.clone()));
+        result[1].as_ref().unwrap_err();
+
+        // The request is filtered when it enters Storage, not when polled.
+        let pending = storage.get(ctx.clone(), Key::from_raw(&k1), 110.into());
+        storage
+            .runtime_config
+            .lock_hints()
+            .update(Some(""), None)
+            .unwrap();
+        assert_eq!(block_on(pending).unwrap().0, Some(v1.clone()));
+        block_on(storage.get(ctx.clone(), Key::from_raw(&k1), 110.into())).unwrap_err();
+        storage
+            .runtime_config
+            .lock_hints()
+            .update(Some("*"), None)
+            .unwrap();
+        assert_eq!(
+            block_on(storage.get(unknown, Key::from_raw(&k1), 110.into()))
+                .unwrap()
+                .0,
+            Some(v1.clone())
+        );
+        storage
+            .runtime_config
+            .lock_hints()
+            .update(Some("tidb"), None)
+            .unwrap();
         // get
         assert_eq!(
             block_on(storage.get(ctx.clone(), Key::from_raw(&k1), 110.into()))

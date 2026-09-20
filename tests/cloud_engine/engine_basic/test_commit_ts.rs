@@ -713,6 +713,7 @@ fn test_table_scan_commit_ts_with_committed_lock_requires_write_cf() {
     request_context.set_api_version(ApiVersion::V2);
     request_context.set_keyspace_id(KEYSPACE_ID);
     request_context.set_committed_locks(vec![start_ts.into_inner()]);
+    request_context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
     let store_id = request_context.get_peer().get_store_id();
     request.set_context(request_context);
 
@@ -836,6 +837,7 @@ fn test_coprocessor_range_scan_with_committed_lock_and_commit_ts() {
     context.set_api_version(ApiVersion::V2);
     context.set_keyspace_id(KEYSPACE_ID);
     context.set_committed_locks(vec![start_ts.into_inner()]);
+    context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
     let store_id = context.get_peer().get_store_id();
     let read_ts = dag_test.get_ts().into_inner();
 
