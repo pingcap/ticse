@@ -5,6 +5,7 @@ mod test_blob_store;
 mod test_commit_ts;
 mod test_engine_seek_region;
 mod test_engine_snapshot;
+mod test_key_only_scan;
 mod test_remote_coprocessor;
 mod test_stats;
 mod test_store;
