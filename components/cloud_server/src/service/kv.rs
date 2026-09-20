@@ -12,7 +12,7 @@ use std::{
 use api_version::{KvFormat, api_v2::DEFAULT_KEYSPACE_ID};
 use futures::{
     compat::Future01CompatExt,
-    future::{self, Future, FutureExt, TryFutureExt},
+    future::{self, BoxFuture, Future, FutureExt, TryFutureExt},
     sink::SinkExt,
     stream::{StreamExt, TryStreamExt},
 };
@@ -88,14 +88,43 @@ static LAST_TXN_PROTOCOL_ADMISSION_BYPASS_WARNING_SECS: AtomicU64 =
 static LAST_INVALID_TXN_REQUEST_WARNING_SECS: AtomicU64 =
     AtomicU64::new(TXN_PROTOCOL_WARNING_UNINITIALIZED_SECS);
 
-#[derive(Clone)]
-struct CallerInfo {
-    peer: String,
+/// Identifies the caller of a transaction RPC for rate-limited diagnostics.
+///
+/// `RpcContext::peer()` copies a C-allocated address, so the unary form keeps
+/// the call context borrowed and reads the address only when a diagnostic is
+/// actually emitted.
+#[derive(Clone, Copy)]
+enum CallerInfo<'a> {
+    /// Unary RPCs: fetch the caller address from the gRPC call context on
+    /// demand.
+    Rpc(&'a RpcContext<'a>),
+    /// `BatchCommands`: the batch resolved one address that all sub-requests
+    /// reuse, so borrow it instead of copying it per sub-request.
+    Resolved(&'a str),
 }
 
-impl From<&RpcContext<'_>> for CallerInfo {
-    fn from(ctx: &RpcContext<'_>) -> Self {
-        Self { peer: ctx.peer() }
+impl std::fmt::Display for CallerInfo<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Rendered as `{peer:"1.2.3.4:20160"}` so that more fields can be added
+        // to the caller description without changing the log consumers.
+        f.write_str("{peer:")?;
+        match self {
+            CallerInfo::Rpc(ctx) => write!(f, "{:?}", ctx.peer())?,
+            CallerInfo::Resolved(peer) => write!(f, "{:?}", peer)?,
+        }
+        f.write_str("}")
+    }
+}
+
+impl<'a> From<&'a RpcContext<'a>> for CallerInfo<'a> {
+    fn from(ctx: &'a RpcContext<'a>) -> Self {
+        CallerInfo::Rpc(ctx)
+    }
+}
+
+impl<'a> From<&'a str> for CallerInfo<'a> {
+    fn from(peer: &'a str) -> Self {
+        CallerInfo::Resolved(peer)
     }
 }
 
@@ -123,7 +152,7 @@ fn should_log_txn_protocol_warning(last_warning_secs: &AtomicU64) -> bool {
 
 fn check_txn_protocol_admission(
     ctx: &Context,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     command: TxnRpcCommand,
     admission_config: &TxnProtocolAdmissionConfig,
 ) -> Option<errorpb::Error> {
@@ -135,7 +164,7 @@ fn check_txn_protocol_admission(
             "transaction RPC has an unknown request origin";
             "command" => command.get_str(),
             "region_id" => ctx.get_region_id(),
-            "peer" => caller.peer.as_str(),
+            "caller" => %caller,
             "request_origin" => get_txn_rpc_origin(ctx).get_str(),
             "raw_request_origin" => ctx.get_request_origin() as i32,
             "txn_protocol_version" => declaration,
@@ -158,7 +187,7 @@ fn check_txn_protocol_admission(
                         "transaction RPC protocol admission is bypassed";
                         "command" => command.get_str(),
                         "region_id" => ctx.get_region_id(),
-                        "peer" => caller.peer.as_str(),
+                        "caller" => %caller,
                         "request_origin" => get_txn_rpc_origin(ctx).get_str(),
                         "raw_request_origin" => ctx.get_request_origin() as i32,
                         "txn_protocol_version" => declaration,
@@ -181,7 +210,7 @@ fn check_txn_protocol_admission(
                     "transaction RPC protocol declaration is incompatible";
                     "command" => command.get_str(),
                     "region_id" => ctx.get_region_id(),
-                    "peer" => caller.peer.as_str(),
+                    "caller" => %caller,
                     "request_origin" => get_txn_rpc_origin(ctx).get_str(),
                     "raw_request_origin" => ctx.get_request_origin() as i32,
                     "txn_protocol_version" => declaration,
@@ -208,7 +237,7 @@ fn check_txn_protocol_admission(
 
 fn reject_invalid_txn_request(
     ctx: &Context,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     command: TxnRpcCommand,
     reason: &'static str,
 ) -> KeyError {
@@ -218,7 +247,7 @@ fn reject_invalid_txn_request(
             "transaction RPC request is invalid";
             "command" => command.get_str(),
             "region_id" => ctx.get_region_id(),
-            "peer" => caller.peer.as_str(),
+            "caller" => %caller,
             "request_origin" => get_txn_rpc_origin(ctx).get_str(),
             "raw_request_origin" => ctx.get_request_origin() as i32,
             "txn_protocol_version" => ctx.get_txn_protocol_version(),
@@ -356,12 +385,7 @@ macro_rules! handle_request {
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
             let caller = CallerInfo::from(&ctx);
-            let resp = $future_name(
-                &self.storage,
-                req,
-                &caller,
-                &self.txn_protocol_admission,
-            );
+            let resp = $future_name(&self.storage, req, caller, &self.txn_protocol_admission);
             let task = async move {
                 let resp = resp.await?;
                 let elapsed = begin_instant.saturating_elapsed();
@@ -527,12 +551,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(
-            &self.copr,
-            CallerInfo::from(&ctx),
-            req,
-            &self.txn_protocol_admission,
-        );
+        let future = future_copr(&self.copr, ctx.peer(), req, &self.txn_protocol_admission);
         let task = async move {
             let resp = future.await?.consume();
             sink.success(resp).await?;
@@ -792,7 +811,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let caller = CallerInfo::from(&ctx);
         if let Some(error) = check_txn_protocol_admission(
             req.get_context(),
-            &caller,
+            caller,
             TxnRpcCommand::coprocessor,
             &self.txn_protocol_admission,
         ) {
@@ -1110,7 +1129,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
-        let caller = CallerInfo::from(ctx.as_ref());
+        let peer = ctx.peer();
         let txn_protocol_admission = self.txn_protocol_admission.clone();
         let storage = self.storage.clone();
         let copr = self.copr.clone();
@@ -1133,7 +1152,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     &mut batcher,
                     &storage,
                     &copr,
-                    &caller,
+                    peer.as_str(),
                     &txn_protocol_admission,
                     id,
                     req,
@@ -1553,12 +1572,13 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
     batcher: &mut Option<ReqBatcher>,
     storage: &Storage<RaftKv, L, F>,
     copr: &Endpoint<RaftKv>,
-    caller: &CallerInfo,
+    peer: &str,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
     id: u64,
     req: batch_commands_request::Request,
     tx: &Sender<MeasuredSingleResponse>,
 ) {
+    let caller = CallerInfo::from(peer);
     match req.cmd {
         None => {
             let begin_instant = Instant::now();
@@ -1618,7 +1638,7 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
         }
         Some(batch_commands_request::request::Cmd::Coprocessor(req)) => {
             let begin_instant = Instant::now();
-            let resp = future_copr(copr, caller.clone(), req, txn_protocol_admission)
+            let resp = future_copr(copr, peer.to_owned(), req, txn_protocol_admission)
                 .map_ok(|resp| {
                     resp.map(|resp| batch_commands_response::Response {
                         cmd: Some(batch_commands_response::response::Cmd::Coprocessor(resp)),
@@ -2132,9 +2152,9 @@ async fn future_handle_empty(
 fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
-) -> impl Future<Output = ServerResult<GetResponse>> {
+) -> BoxFuture<'static, ServerResult<GetResponse>> {
     if let Some(err) = check_txn_protocol_admission(
         req.get_context(),
         caller,
@@ -2230,9 +2250,9 @@ fn set_time_detail(
 fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
-) -> impl Future<Output = ServerResult<ScanResponse>> {
+) -> BoxFuture<'static, ServerResult<ScanResponse>> {
     if let Some(err) = check_txn_protocol_admission(
         req.get_context(),
         caller,
@@ -2319,9 +2339,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
 fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
-) -> impl Future<Output = ServerResult<BatchGetResponse>> {
+) -> BoxFuture<'static, ServerResult<BatchGetResponse>> {
     if let Some(err) = check_txn_protocol_admission(
         req.get_context(),
         caller,
@@ -2401,9 +2421,9 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
 fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
-) -> impl Future<Output = ServerResult<ScanLockResponse>> {
+) -> BoxFuture<'static, ServerResult<ScanLockResponse>> {
     if let Some(err) = check_txn_protocol_admission(
         req.get_context(),
         caller,
@@ -2473,9 +2493,9 @@ async fn future_gc(_: GcRequest) -> ServerResult<GcResponse> {
 fn future_delete_range<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: DeleteRangeRequest,
-    caller: &CallerInfo,
+    caller: CallerInfo<'_>,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
-) -> impl Future<Output = ServerResult<DeleteRangeResponse>> {
+) -> BoxFuture<'static, ServerResult<DeleteRangeResponse>> {
     if let Some(err) = check_txn_protocol_admission(
         req.get_context(),
         caller,
@@ -2521,13 +2541,13 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
 
 fn future_copr<E: Engine>(
     copr: &Endpoint<E>,
-    caller: CallerInfo,
+    peer: String,
     req: Request,
     txn_protocol_admission: &TxnProtocolAdmissionConfig,
-) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
+) -> BoxFuture<'static, ServerResult<MemoryTraceGuard<Response>>> {
     if let Some(error) = check_txn_protocol_admission(
         req.get_context(),
-        &caller,
+        CallerInfo::from(peer.as_str()),
         TxnRpcCommand::coprocessor,
         txn_protocol_admission,
     ) {
@@ -2543,7 +2563,7 @@ fn future_copr<E: Engine>(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
-    let ret = copr.parse_and_handle_unary_request(req, Some(caller.peer));
+    let ret = copr.parse_and_handle_unary_request(req, Some(peer));
     async move { Ok(ret.await) }.boxed()
 }
 
@@ -2654,9 +2674,9 @@ macro_rules! txn_command_future {
         fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
             storage: &Storage<E, L, F>,
             $req: $req_ty,
-            $caller: &CallerInfo,
+            $caller: CallerInfo<'_>,
             txn_protocol_admission: &TxnProtocolAdmissionConfig,
-        ) -> impl Future<Output = ServerResult<$resp_ty>> {
+        ) -> BoxFuture<'static, ServerResult<$resp_ty>> {
             let ctx = $req.get_context();
             if let Some(err) = check_txn_protocol_admission(
                 ctx,
@@ -2956,6 +2976,7 @@ mod tests {
     use std::thread;
 
     use futures::{channel::oneshot, executor::block_on};
+    use slog::slog_warn;
     use tikv::storage::txn_protocol::TXN_PROTOCOL_VERSION_MAX;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
@@ -2989,14 +3010,12 @@ mod tests {
     fn test_check_txn_protocol_admission() {
         let mut ctx = Context::default();
         ctx.set_txn_protocol_version(TXN_PROTOCOL_VERSION_MAX + 1);
-        let caller = CallerInfo {
-            peer: "127.0.0.1:20160".to_owned(),
-        };
+        let caller = CallerInfo::from("127.0.0.1:20160");
         let admission_config = TxnProtocolAdmissionConfig::new(true);
 
         let error = check_txn_protocol_admission(
             &ctx,
-            &caller,
+            caller,
             TxnRpcCommand::coprocessor,
             &admission_config,
         )
@@ -3013,7 +3032,7 @@ mod tests {
         assert!(
             check_txn_protocol_admission(
                 &ctx,
-                &caller,
+                caller,
                 TxnRpcCommand::coprocessor,
                 &admission_config,
             )
@@ -3080,14 +3099,32 @@ mod tests {
     }
 
     #[test]
+    fn test_caller_info_renders_the_caller_description() {
+        let caller = CallerInfo::from("127.0.0.1:20160");
+        assert_eq!(caller.to_string(), r#"{peer:"127.0.0.1:20160"}"#);
+
+        // The rendered value is only produced when the log record is
+        // constructed, so a resolved caller costs nothing on the fast path.
+        let buffer = log_wrappers::test_util::SyncLoggerBuffer::new();
+        let logger = buffer.build_logger();
+        slog_warn!(logger, "transaction RPC protocol declaration is incompatible";
+            "caller" => %caller,
+        );
+        assert_eq!(
+            buffer.as_string(),
+            format!(
+                "TIME WARN transaction RPC protocol declaration is incompatible, caller: {caller}\n"
+            )
+        );
+    }
+
+    #[test]
     fn test_reject_invalid_txn_request() {
-        let caller = CallerInfo {
-            peer: "127.0.0.1:20160".to_owned(),
-        };
+        let caller = CallerInfo::from("127.0.0.1:20160");
         assert_eq!(
             reject_invalid_txn_request(
                 &Context::default(),
-                &caller,
+                caller,
                 TxnRpcCommand::prewrite,
                 "zero_start_version",
             )
