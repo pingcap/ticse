@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves the HTTP cop
+execution stage to a worker-owned keyspace-fair YATP pool with the same effective
+thread count. It keeps preparation and response IO on Tokio and adds no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -531,8 +536,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
+  do not. The optional HTTP worker fair pool installs the same reschedule context
+  without attaching a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that

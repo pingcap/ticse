@@ -28,7 +28,7 @@ const TABLE_ID: i64 = 101;
 // Runs one DAG coprocessor request through the full remote path: tikv-server
 // offloads it to a tikv worker (IA on by default), whose prefetch step hits
 // the active `prefetch_ia_remote_segments_err` failpoint.
-fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response {
+fn remote_cop_request_with_prefetch_failure(fairness: bool) -> kvproto::coprocessor::Response {
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let node_id = alloc_node_id();
@@ -44,7 +44,9 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
     })
     .pd(pd_wrapper)
     .build();
-    cluster.start_tikv_workers(worker_ids, TikvWorkerOptions::default());
+    let mut options = TikvWorkerOptions::default();
+    options.coprocessor_fairness.enabled = fairness;
+    cluster.start_tikv_workers(worker_ids, options);
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
@@ -122,7 +124,7 @@ fn remote_cop_request_with_prefetch_failure() -> kvproto::coprocessor::Response 
 #[test]
 fn test_remote_cop_prefetch_timeout_returns_server_is_busy() {
     let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(deadline)");
-    let resp = remote_cop_request_with_prefetch_failure();
+    let resp = remote_cop_request_with_prefetch_failure(false);
     assert!(
         resp.get_region_error().has_server_is_busy(),
         "expected server_is_busy region error, got {:?}",
@@ -136,7 +138,7 @@ fn test_remote_cop_prefetch_timeout_returns_server_is_busy() {
 #[test]
 fn test_remote_cop_prefetch_failure_returns_error_detail() {
     let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(other)");
-    let resp = remote_cop_request_with_prefetch_failure();
+    let resp = remote_cop_request_with_prefetch_failure(false);
     assert!(!resp.has_region_error(), "{:?}", resp);
     assert!(
         resp.get_other_error()
@@ -144,4 +146,255 @@ fn test_remote_cop_prefetch_failure_returns_error_detail() {
         "expected the injected error detail, got {:?}",
         resp
     );
+}
+
+#[test]
+fn test_remote_cop_fairness_prefetch_timeout_returns_server_is_busy() {
+    let _guard = FailpointGuard::new().cfg("prefetch_ia_remote_segments_err", "return(deadline)");
+    let response = remote_cop_request_with_prefetch_failure(true);
+    assert!(
+        response.get_region_error().has_server_is_busy(),
+        "{:?}",
+        response
+    );
+}
+
+#[test]
+fn test_http_worker_fairness_saturation_and_queued_expiry() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    use http::{
+        StatusCode,
+        header::{ACCEPT, CONTENT_TYPE},
+    };
+    use kvproto::kvrpcpb::ApiVersion;
+    use tikv::coprocessor::remote_dispatcher::encode_remote_cop_request;
+    use tikv_util::http::CONTENT_TYPE_PROTOBUF;
+
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("worker-fair-queue");
+    let pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(vec![alloc_node_id()], |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd)
+    .build();
+    let mut options = TikvWorkerOptions {
+        threads_cnt: 1,
+        ..Default::default()
+    };
+    options.coprocessor_fairness.enabled = true;
+    options.coprocessor_fairness.max_tasks_per_keyspace = 2;
+    cluster.start_tikv_workers(alloc_node_id_vec(1), options);
+    let mut client = cluster.new_client();
+    client.split_keyspace(KEYSPACE_ID);
+    let schema = build_schema(&format!(
+        "create table t{} (c1 int, c2 varchar, c3 int, c4 varchar, pk(c1))",
+        TABLE_ID
+    ));
+    let eval = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..20,
+        |i| build_row_key(KEYSPACE_ID, &schema, &mut eval.lock().unwrap(), i),
+        |i| build_row_val(&schema, &mut eval.lock().unwrap(), i),
+    );
+    let mut start = ApiV2::get_txn_keyspace_prefix(KEYSPACE_ID);
+    let mut end = start.clone();
+    start.extend_from_slice(&encode_row_key(TABLE_ID, 0));
+    end.extend_from_slice(&encode_row_key(TABLE_ID, 20));
+    let mut range = KeyRange::new();
+    range.set_start(start);
+    range.set_end(end);
+    let ts = client.get_ts().into_inner();
+    let (mem, snap, context) = client
+        .get_memtable_snapshot(None, ts, vec![range.clone()])
+        .unwrap();
+    let mut request = kvproto::coprocessor::Request::new();
+    request.set_context(context);
+    request.mut_context().set_keyspace_id(KEYSPACE_ID);
+    request.mut_context().set_api_version(ApiVersion::V2);
+    request.set_tp(REQ_TYPE_DAG);
+    request.set_start_ts(ts);
+    request.set_ranges(vec![range].into());
+    request.set_data(
+        build_dag(
+            &format!("select c1, c2, c3, c4 from t{}", TABLE_ID),
+            &schema,
+        )
+        .write_to_bytes()
+        .unwrap(),
+    );
+    let url = format!("http://{}/coprocessor", cluster.tikv_worker_endpoints()[0]);
+    let send = |timeout_ms| {
+        let mut request = request.clone();
+        request
+            .mut_context()
+            .set_max_execution_duration_ms(timeout_ms);
+        let body = encode_remote_cop_request(&request.write_to_bytes().unwrap(), &mem, &snap);
+        let url = url.clone();
+        async move {
+            let response = hyper::Client::new()
+                .request(
+                    http::Request::post(url)
+                        .header(ACCEPT, CONTENT_TYPE_PROTOBUF)
+                        .body(hyper::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let (parts, body) = response.into_parts();
+            (parts, hyper::body::to_bytes(body).await.unwrap())
+        }
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    let polls = Arc::new(AtomicUsize::new(0));
+    let observed_polls = polls.clone();
+    let _guard = FailpointGuard::new().cfg_callback("worker_cop_before_execute", move || {
+        assert!(
+            std::thread::current()
+                .name()
+                .unwrap()
+                .starts_with("cop-worker")
+        );
+        assert_ne!(
+            tracker::get_tls_tracker_token(),
+            tracker::INVALID_TRACKER_TOKEN
+        );
+        tokio::runtime::Handle::current();
+        if observed_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+            started_tx.send(()).unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+        }
+    });
+    let first = runtime.spawn(send(30_000));
+    started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let queued = runtime.spawn(send(100));
+    let running = || {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.get_name() == "tikv_unified_read_pool_running_tasks")
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.get_name() == "name" && label.get_value() == "cop-worker")
+            })
+            .map(|metric| metric.get_gauge().get_value() as usize)
+            .sum::<usize>()
+    };
+    must_wait(
+        || running() == 2,
+        5,
+        || format!("expected two fair tasks, got {}", running()),
+    );
+    // A full keyspace returns retryable HTTP 503 without entering execution.
+    let (parts, body) = runtime.block_on(send(30_000));
+    assert_eq!(
+        parts.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    sleep(Duration::from_millis(150));
+    release_tx.send(()).unwrap();
+    assert_eq!(runtime.block_on(first).unwrap().0.status, StatusCode::OK);
+    let (parts, body) = runtime.block_on(queued).unwrap();
+    assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(parts.headers[CONTENT_TYPE], CONTENT_TYPE_PROTOBUF);
+    let mut response = kvproto::coprocessor::Response::default();
+    response.merge_from_bytes(&body).unwrap();
+    assert!(
+        response.get_region_error().has_server_is_busy(),
+        "{:?}",
+        response
+    );
+    assert_eq!(
+        polls.load(Ordering::SeqCst),
+        1,
+        "expired request must not execute"
+    );
+    must_wait(
+        || running() == 0,
+        5,
+        || format!("fair tasks did not drain: {}", running()),
+    );
+    assert_eq!(runtime.block_on(send(30_000)).0.status, StatusCode::OK);
+
+    // Disconnect a real HTTP client while execution is inside a poll. The
+    // handler is cancelled first, but the snapshot stays accounted until the
+    // poll returns and the fair task can observe cancellation.
+    drop(_guard);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let resume_rx = Mutex::new(Some(resume_rx));
+    let _disconnect_guard =
+        FailpointGuard::new().cfg_callback("worker_cop_before_execute", move || {
+            let receiver = resume_rx.lock().unwrap().take();
+            if let Some(receiver) = receiver {
+                entered_tx.send(()).unwrap();
+                receiver.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        });
+    let gauge = |name: &str| {
+        prometheus::gather()
+            .iter()
+            .filter(|family| family.get_name() == name)
+            .flat_map(|family| family.get_metric())
+            .map(|metric| metric.get_gauge().get_value())
+            .sum::<f64>()
+    };
+    let mut disconnect_request = request.clone();
+    disconnect_request
+        .mut_context()
+        .set_max_execution_duration_ms(30_000);
+    let body =
+        encode_remote_cop_request(&disconnect_request.write_to_bytes().unwrap(), &mem, &snap);
+    let stream = runtime.block_on(async {
+        use tokio::io::AsyncWriteExt;
+        let address = &cluster.tikv_worker_endpoints()[0];
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let headers = format!(
+            "POST /coprocessor HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\n\r\n",
+            address,
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream
+    });
+    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    let memory_held = gauge("tikv_worker_memory_limiter_current_used");
+    assert!(memory_held > 0.0);
+    drop(stream);
+    must_wait(
+        || gauge("tikv_worker_remote_cop_processing_requests_counter") == 0.0,
+        5,
+        || "HTTP disconnect did not cancel the handler".to_string(),
+    );
+    assert_eq!(running(), 1);
+    assert_eq!(
+        gauge("tikv_worker_memory_limiter_current_used"),
+        memory_held
+    );
+    resume_tx.send(()).unwrap();
+    must_wait(
+        || running() == 0,
+        5,
+        || "cancelled fair task did not drain".to_string(),
+    );
+    assert_eq!(gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    assert_eq!(runtime.block_on(send(30_000)).0.status, StatusCode::OK);
+    cluster.stop();
 }

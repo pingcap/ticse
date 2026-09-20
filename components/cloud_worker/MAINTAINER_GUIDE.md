@@ -310,7 +310,44 @@ based on size or policy.
 - The worker reads data from DFS/S3 and can use a remote DFS cache
   to avoid repeated network reads.
 - Timeouts at multiple stages prevent worker overload.
-- Per-keyspace permits ensure fairness.
+- Per-keyspace permits bound concurrency.
+
+### Optional keyspace fair execution
+
+`coprocessor-fairness.enabled` is a startup-only switch, default off. When on,
+only `parse_request_and_handle_remote_cop` runs on the worker-owned `cop-worker`
+YATP pool. Decode, blacklist, limiter waits, snapshot construction, IA prefetch
+and response encoding stay on Tokio. This includes every request type supported
+by that shared HTTP function (DAG, Analyze and checksum). The separate gRPC
+delegate path keeps its existing execution policy.
+
+The pool reuses the effective Tokio execution-thread count, including explicit
+`CloudWorker::new` test counts. Production derives that count from CPU quota times
+`thread-pool-size-factor`, with the existing clamp and integer conversion. The
+pool uses the shared 10 MiB read-pool stack default, fixed concurrency, Normal
+priority, equal keyspace weights and per-keyspace task admission. It has no
+global admission controller or per-keyspace CPU cap. The existing coprocessor
+limiter still bounds in-flight requests and memory.
+
+Each execution poll enters the worker Tokio runtime and scopes tracker and
+resource-metering TLS to that poll. This supports Tokio timers and DFS/IA IO
+without keeping thread-local guards across migration. The execution future owns
+its snapshot memory guard, limiter permit and tracker reference, including while
+queued. Dropping the HTTP waiter cancels the Tokio stage and then the fair task
+at its next poll. The original deadline includes preparation and fair queue wait.
+Pool saturation returns HTTP 503. Deadline errors retain the existing protobuf
+`server_is_busy` mapping when protobuf was requested.
+
+The service owner closes admission, cancels and drains tasks, stops the periodic
+maintenance thread, and joins YATP before Tokio and resource metering shut down.
+Idle maintenance uses the existing shared queue/metric cleanup intervals without
+TiKV's automatic scaling manager. Request handles cannot submit after owner
+shutdown.
+
+The Cloud Worker Service dashboard selects `name="cop-worker"` and the worker
+instance/keyspace. Queue length is an enqueue-sampled histogram, not an
+instantaneous gauge. Group count includes idle groups until cleanup. CPU and wall
+time measure execution polls, excluding queue and asynchronous IO wait.
 
 ### Timeouts, response size, and DFS cache
 

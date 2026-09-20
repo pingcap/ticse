@@ -63,12 +63,13 @@ use tikv_util::{
 use tipb::DagRequest;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token,
 };
 
 use crate::{
     Config,
+    coprocessor_pool::{CoprocessorPoolHandle, ExecutionError},
     encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
@@ -76,7 +77,7 @@ use crate::{
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::WorkerLimiter,
+    worker_limiter::{Permit, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
@@ -88,6 +89,7 @@ pub(crate) struct Context {
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
+    pub coprocessor_pool: Option<CoprocessorPoolHandle>,
     pub dfs: Arc<dyn Dfs>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
@@ -484,17 +486,36 @@ async fn execute_remote_compaction(
     }
 }
 
+struct AbortTaskOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortTaskOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
     let body = hyper::body::to_bytes(body).await?;
-    spawn_and_await(
-        ctx.thread_pool.clone(),
-        handle_remote_coprocessor(ctx, parts, body),
-    )
-    .await
+    if ctx.coprocessor_pool.is_some() {
+        let mut task = AbortTaskOnDrop(ctx.thread_pool.spawn(tikv_util::init_task_local(
+            handle_remote_coprocessor(ctx.clone(), parts, body),
+        )));
+        // A disconnected HTTP client cancels the Tokio stages and, transitively,
+        // the fair task. Other worker handlers retain their existing policy.
+        (&mut task.0)
+            .await
+            .expect("remote coprocessor Tokio task failed")
+    } else {
+        spawn_and_await(
+            ctx.thread_pool.clone(),
+            handle_remote_coprocessor(ctx, parts, body),
+        )
+        .await
+    }
 }
 
 async fn handle_load_data(
@@ -611,7 +632,7 @@ async fn handle_remote_coprocessor(
     let res =
         tokio::time::timeout(timeout, ctx.coprocessor_limiter.acquire_permit(keyspace_id)).await;
     match res {
-        Ok(Some(_permit)) => {
+        Ok(Some(permit)) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
             handle_remote_coprocessor_internal(
                 ctx,
@@ -626,6 +647,7 @@ async fn handle_remote_coprocessor(
                 tag,
                 accept_pb,
                 request_type,
+                permit,
             )
             .in_resource_metering_tag(resource_tag)
             .await
@@ -648,6 +670,14 @@ async fn handle_remote_coprocessor(
     }
 }
 
+struct RemoteCopTracker(TrackerToken);
+
+impl Drop for RemoteCopTracker {
+    fn drop(&mut self) {
+        GLOBAL_TRACKERS.remove(self.0);
+    }
+}
+
 async fn handle_remote_coprocessor_internal(
     ctx: Arc<Context>,
     mut cop_req: kvproto::coprocessor::Request,
@@ -661,6 +691,7 @@ async fn handle_remote_coprocessor_internal(
     tag: String,
     accept_pb: bool,
     request_type: RemoteCopRequestType,
+    permit: Permit,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
     defer! {
@@ -701,17 +732,17 @@ async fn handle_remote_coprocessor_internal(
     }
     let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
 
-    let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
-        cop_req.get_context(),
-        RequestType::Unknown,
-        cop_req.start_ts,
+    let tracker = Arc::new(RemoteCopTracker(GLOBAL_TRACKERS.insert(
+        tracker::Tracker::new(RequestInfo::new(
+            cop_req.get_context(),
+            RequestType::Unknown,
+            cop_req.start_ts,
+        )),
     )));
-    set_tls_tracker_token(tracker);
-    defer! {{
-        clear_tls_tracker_token();
-        GLOBAL_TRACKERS.remove(tracker);
-    }};
-    TrackedFuture::new(async move {
+    let previous_tracker = get_tls_tracker_token();
+    set_tls_tracker_token(tracker.0);
+    let mut permit = Some(permit);
+    let tracked = TrackedFuture::new(async move {
         let prefetch_start = Instant::now_coarse();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
             let prefetch_result = tikv::coprocessor::prefetch_ia_remote_segments(
@@ -786,15 +817,82 @@ async fn handle_remote_coprocessor_internal(
                     .unwrap());
             }
         };
-        let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
-            cop_req,
-            None,
-            remaining_duration,
-            ctx.config.cop_max_resp_size.0,
-            snap,
-        )
-        .await;
-        drop(mem_limiter_guard);
+        let result = if let Some(pool) = &ctx.coprocessor_pool {
+            let keyspace_id = cop_req.get_context().get_keyspace_id();
+            let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
+            let max_resp_size = ctx.config.cop_max_resp_size.0;
+            let execution_tracker = tracker.clone();
+            let permit = permit.take();
+            let execution = async move {
+                // These owners outlive queueing, polling and cancellation. A
+                // dropped result receiver cannot unaccount a live snapshot.
+                let _tracker = execution_tracker;
+                let _permit = permit;
+                let _memory = mem_limiter_guard;
+                fail::fail_point!("worker_cop_before_execute");
+                let remaining = deadline
+                    .check()
+                    .map_err(|_| tikv::coprocessor::Error::DeadlineExceeded)?;
+                tikv::coprocessor::parse_request_and_handle_remote_cop(
+                    cop_req,
+                    None,
+                    remaining,
+                    max_resp_size,
+                    snap,
+                )
+                .await
+            }
+            .in_resource_metering_tag(resource_tag);
+            match pool.execute(keyspace_id, deadline, execution).await {
+                Ok(Ok(mut result)) => {
+                    // spawn_handle finalizes the last poll before publishing
+                    // its result. The remote endpoint built this response while
+                    // that poll was still running, so refresh its pool details.
+                    tracker::with_tls_tracker(|tracker| {
+                        if let Some(details) = tracker.read_pool_task_details() {
+                            result
+                                .response
+                                .mut_exec_details_v2()
+                                .set_read_pool_task_details(details);
+                        }
+                    });
+                    Ok(result)
+                }
+                Ok(Err(err)) => Err(err),
+                Err(ExecutionError::Deadline) => Err(tikv::coprocessor::Error::DeadlineExceeded),
+                Err(err) => {
+                    let status = match err {
+                        ExecutionError::Pool(
+                            tikv::read_pool::ReadPoolError::UnifiedReadPoolFull,
+                        ) => {
+                            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.inc();
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                        ExecutionError::Panicked | ExecutionError::Pool(_) => {
+                            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                        _ => {
+                            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.process_error.inc();
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    };
+                    record_remote_cop_outcome(request_type, RemoteCopRequestOutcome::failure);
+                    return http_response!(status, err.to_string());
+                }
+            }
+        } else {
+            let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
+                cop_req,
+                None,
+                remaining_duration,
+                ctx.config.cop_max_resp_size.0,
+                snap,
+            )
+            .await;
+            drop(mem_limiter_guard);
+            result
+        };
         if let Err(err) = result {
             // Strict-file-memory-quota wait timeouts surface as
             // `Error::Other(String)` after passing through the coprocessor /
@@ -898,8 +996,11 @@ async fn handle_remote_coprocessor_internal(
                 )
             }
         }
-    })
-    .await
+    });
+    // TrackedFuture restores the previous token on every poll. Do not leave
+    // request TLS installed on a Tokio thread while this handler is suspended.
+    set_tls_tracker_token(previous_tracker);
+    tracked.await
 }
 
 /// Applies the compatibility TopN paging policy to remote requests from TiKV
