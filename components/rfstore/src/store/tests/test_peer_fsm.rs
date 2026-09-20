@@ -132,6 +132,16 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     state.exported_index = RAFT_INIT_LOG_INDEX + 2;
     let mut baseline = rfenginepb::RaftLogBaseline::new();
     baseline.index = RAFT_INIT_LOG_INDEX;
+    baseline.snapshot_data = encode_snap_data(
+        &region,
+        &fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .to_change_set(),
+    )
+    .to_vec();
     state.set_baseline(baseline);
     assert!(
         fsm.peer
@@ -168,7 +178,6 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     assert_eq!(
         load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
             .unwrap()
-            .unwrap()
             .base_segment_id,
         11
     );
@@ -187,9 +196,7 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     message.set_extra_ctx(extra_ctx);
     fsm.peer.on_raft_log_export_state(&mut raft_ctx, &message);
     assert_eq!(
-        load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
-            .unwrap()
-            .unwrap(),
+        load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id()).unwrap(),
         higher
     );
 
@@ -201,7 +208,6 @@ fn test_follower_installs_and_broadcasts_monotonic_export_state() {
     );
     assert!(
         !load_export_state(&raft_ctx.global.engines.raft, fsm.peer.peer_id())
-            .unwrap()
             .unwrap()
             .has_baseline()
     );
@@ -3190,10 +3196,12 @@ fn test_preprocess_restore_shard_respects_scene() {
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
+        let mut export_state_changes = Default::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
+                export_state_changes: &mut export_state_changes,
             },
             "restore" => PreprocessScene::Restore,
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
@@ -3355,10 +3363,12 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
+        let mut export_state_changes = Default::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
+                export_state_changes: &mut export_state_changes,
             },
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
             "merged_engine_with_router" => PreprocessScene::MergedEngine {

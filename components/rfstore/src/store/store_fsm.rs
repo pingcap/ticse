@@ -1492,8 +1492,9 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    /// Durable export notifications produced by the synchronous idle worker.
+    /// Export work is sent after the batch's state notifications.
     pub(crate) pending_export_advances: Vec<ExportAdvance>,
+    pub(crate) export_state_changes: super::export_state::ExportStateChanges,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1614,6 +1615,22 @@ impl DerefMut for StoreContext {
 }
 
 impl RaftContext {
+    /// Called after all rfengine writes in this batch are visible.
+    pub(crate) fn notify_exporter(&mut self) {
+        let scheduler = &self.global.raft_log_export_scheduler;
+        if !self.export_state_changes.is_empty() {
+            let changes = std::mem::take(&mut self.export_state_changes);
+            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::StatesUpdated(changes)) {
+                error!("failed to notify export state changes"; "err" => ?err);
+            }
+        }
+        for advance in self.pending_export_advances.drain(..) {
+            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance)) {
+                error!("failed to schedule raft log export"; "err" => ?err);
+            }
+        }
+    }
+
     pub(crate) fn new(global: GlobalContext, worker_type: WorkerType) -> Self {
         let cfg = global.cfg.value().clone();
         let cfg_tracker = global.cfg.clone().tracker("raft-context".to_string());
@@ -1624,6 +1641,7 @@ impl RaftContext {
             raft_wb: rfengine::WriteBatch::new(),
             raft_wb_entry_trackers: vec![],
             pending_export_advances: vec![],
+            export_state_changes: Default::default(),
             remove_dependents: vec![],
             current_time: None,
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
@@ -1795,72 +1813,6 @@ impl<'a> StoreMsgHandler<'a> {
                 callback,
             } => {
                 self.on_get_region_by_id(region_id, callback);
-            }
-            StoreMsg::ExportCommittedLogs { regions, callback } => {
-                let scheduler = &self.ctx.global.raft_log_export_scheduler;
-                let (advances, errors) =
-                    committed_log_export_advances(&self.ctx.global.engines.raft, &regions);
-                // The request owns its captured indexes. Successful Regions are
-                // loaded from RfEngine after the publication installation barrier.
-                let targets: std::collections::HashMap<_, _> = advances
-                    .iter()
-                    .map(|a| (a.region_id, (a.peer_id, a.commit_index)))
-                    .collect();
-                let callback: tikv_util::callback::Callback<
-                    crate::Result<CommittedLogBackupResults>,
-                > = Box::new(move |result: crate::Result<CommittedLogBackupResults>| {
-                    callback(result.map(|states| {
-                            errors
-                                .into_iter()
-                                .chain(states.into_iter().map(|(region_id, result)| {
-                                let result = result.and_then(|state| {
-                                    let (peer_id, index) = targets[&region_id];
-                                    if super::worker::raft_log_export::export_state_is_ready(
-                                        state.get_state(), index,
-                                    ) {
-                                        return Ok(state);
-                                    }
-                                    Err(crate::Error::ExportNotReady {
-                                        region_id,
-                                        peer_id,
-                                        message: format!(
-                                            "installed export state does not cover captured commit index {index}"
-                                        ),
-                                    })
-                                });
-                                (region_id, result)
-                            }))
-                                .collect()
-                        }));
-                });
-                if advances.is_empty() {
-                    callback(Ok(Vec::new()));
-                    return None;
-                }
-                let task = RaftLogExportTask::ExportCommittedLogs(advances, callback);
-                if let Err(err) = scheduler.schedule_force(task) {
-                    let message = err.to_string();
-                    let RaftLogExportTask::ExportCommittedLogs(advances, callback) =
-                        err.into_inner()
-                    else {
-                        unreachable!();
-                    };
-                    callback(Ok(advances
-                        .into_iter()
-                        .map(|advance| {
-                            (
-                                advance.region_id,
-                                Err(crate::Error::ExportNotReady {
-                                    region_id: advance.region_id,
-                                    peer_id: advance.peer_id,
-                                    message: format!(
-                                        "failed to schedule committed log export: {message}"
-                                    ),
-                                }),
-                            )
-                        })
-                        .collect()));
-                }
             }
             StoreMsg::ApplyResult { region_id, peer_id } => {
                 tikv_util::set_current_region_thread_local(region_id);
@@ -3347,6 +3299,14 @@ impl<'a> StoreMsgHandler<'a> {
             // data too.
             panic!("{} destroy err {:?}", peer_fsm.peer.tag(), e);
         }
+        self.ctx
+            .export_state_changes
+            .progress
+            .push((region_id, peer_fsm.peer_id(), None));
+        peer_fsm.peer.fail_log_export(
+            &mut self.ctx.raft_ctx,
+            crate::Error::RegionNotFound(region_id, None),
+        );
         // Some places use `force_send().unwrap()` if the StoreMeta lock is held.
         // So in here, it's necessary to held the StoreMeta lock when closing the
         // router.

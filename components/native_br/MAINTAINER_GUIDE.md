@@ -416,9 +416,9 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   exact, gap-free Region tree.
 - Restore reads only that committed-log meta. Each `RegionExport` stores Region
   ID, range version, and range beside its selected `RegionExportState`; Region
-  identity is not a field of the CvRDT state or baseline envelope, and the
-  snapshot payload remains opaque to the CvRDT. A backup position must have a
-  baseline even though a baseline-free state is valid within the Raft group.
+  identity is not a field of the export state or baseline envelope, and the
+  snapshot payload remains opaque to the state join. A backup position must
+  have a baseline.
   Restore validates the manifest Region against the baseline snapshot before
   streaming any log segments.
 - Restore validates the embedded cluster identity and per-Region block checksums

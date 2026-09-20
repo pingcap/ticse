@@ -833,8 +833,6 @@ impl PeerStorage {
                 protobuf::parse_from_bytes::<RegionExportState>(state).ok()
             } else {
                 load_export_state(&ctx.global.engines.raft, self.peer_id)
-                    .ok()
-                    .flatten()
             }
         } else {
             None
@@ -860,17 +858,16 @@ impl PeerStorage {
         );
         let last_index = snap.get_metadata().get_index();
         if control.is_running() {
-            // Export state is a Raft-group-wide summary of an immutable committed-log
-            // prefix. Join a baseline-free invalidation at the received index instead
-            // of overwriting a farther prefix exported by another Peer.
-            join_snapshot_raft_log_export_state(
+            let state = join_snapshot_raft_log_export_state(
                 &mut ctx.raft_wb,
                 self.peer_id,
                 &region,
                 last_index,
                 control.generation,
                 previous_export_state.as_ref(),
-            )?;
+            );
+            ctx.export_state_changes
+                .record(region.id, self.peer_id, &state);
         } else {
             ctx.raft_wb.set_state(
                 self.peer_id,
@@ -879,6 +876,9 @@ impl PeerStorage {
                 RAFT_LOG_EXPORT_STATE_KEY,
                 &[],
             );
+            ctx.export_state_changes
+                .progress
+                .push((region.id, self.peer_id, None));
         }
         let last_term = snap.get_metadata().get_term();
         self.raft_state.last_index = last_index;
@@ -992,18 +992,19 @@ fn join_snapshot_raft_log_export_state(
     snapshot_index: u64,
     generation: u64,
     previous: Option<&RegionExportState>,
-) -> Result<()> {
+) -> RegionExportState {
     let mut candidate = RegionExportState::new();
     candidate.exported_index = snapshot_index;
     candidate.generation = generation;
 
     let joined = match previous {
         Some(previous) if previous.generation == generation => {
-            join_export_states(previous, &candidate)?
+            join_export_states(previous, &candidate)
         }
         _ => candidate,
     };
-    write_export_state(wb, peer_id, region, &joined)
+    write_export_state(wb, peer_id, region, &joined);
+    joined
 }
 
 fn init_raft_state(
@@ -1528,80 +1529,4 @@ fn validate_states(
             "commit" => commit_index);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod committed_log_tests {
-    use rfenginepb::RaftLogBaseline;
-
-    use super::*;
-    use crate::store::worker::raft_log_export::load_export_state;
-
-    #[test]
-    fn test_snapshot_joins_export_invalidation() {
-        let dir = tempfile::tempdir().unwrap();
-        let engine = rfengine::RfEngine::open(
-            dir.path(),
-            &rfengine::RfEngineConfig::default(),
-            Some(dir.path()),
-            None,
-        )
-        .unwrap();
-        let peer_id = 11;
-        let keyspace_id = 42;
-        let mut region = metapb::Region::default();
-        region.id = 7;
-        region.mut_region_epoch().version = 9;
-
-        let mut old_state = RegionExportState::new();
-        old_state.base_segment_id = 101;
-        old_state.end_segment_id = 101;
-        old_state.exported_index = 120;
-        let mut old_baseline = RaftLogBaseline::new();
-        old_baseline.index = 100;
-        old_state.set_baseline(old_baseline);
-        let mut wb = rfengine::WriteBatch::new();
-        write_peer_state(&mut wb, peer_id, &region, PeerState::Normal, None);
-        wb.set_state(
-            peer_id,
-            region.id,
-            keyspace_id,
-            RAFT_LOG_EXPORT_STATE_KEY,
-            &old_state.write_to_bytes().unwrap(),
-        );
-        engine.write(wb).unwrap();
-        assert_eq!(
-            load_export_state(&engine, peer_id).unwrap(),
-            Some(old_state.clone())
-        );
-
-        let mut wb = rfengine::WriteBatch::new();
-        join_snapshot_raft_log_export_state(&mut wb, peer_id, &region, 110, 0, Some(&old_state))
-            .unwrap();
-        engine.write(wb).unwrap();
-        assert_eq!(
-            load_export_state(&engine, peer_id).unwrap(),
-            Some(old_state.clone())
-        );
-
-        let mut wb = rfengine::WriteBatch::new();
-        join_snapshot_raft_log_export_state(&mut wb, peer_id, &region, 120, 0, Some(&old_state))
-            .unwrap();
-        engine.write(wb).unwrap();
-
-        let joined = load_export_state(&engine, peer_id).unwrap().unwrap();
-        assert!(!joined.has_baseline());
-        assert_eq!(joined.exported_index, 120);
-        assert_eq!(joined.base_segment_id, 0);
-        assert_eq!(joined.end_segment_id, 101);
-        let mut wb = rfengine::WriteBatch::new();
-        join_snapshot_raft_log_export_state(&mut wb, peer_id, &region, 110, 42, Some(&old_state))
-            .unwrap();
-        engine.write(wb).unwrap();
-        let joined = load_export_state(&engine, peer_id).unwrap().unwrap();
-        assert_eq!(joined.generation, 42);
-        assert_eq!(joined.exported_index, 110);
-        assert!(!joined.has_baseline());
-        assert_eq!(joined.end_segment_id, 0);
-    }
 }

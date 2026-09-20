@@ -489,97 +489,70 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 Per-Region committed-log export.
-- One store-level worker serves Regions enabled through Raft. Control lives in
+- One store-level worker exports Regions enabled through Raft. Control lives in
   the `raft-log-export-control` shard property; missing control means Stopped.
-  The TiKV worker allocates one PD TSO as an opaque generation for a complete
-  keyspace control operation and reuses it across Store batches and retries.
-  Apply decides repeated-mode Nops and otherwise uses the requested generation,
-  clearing opaque progress in the same persisted batch. Metadata and KV replay
-  use change-set sequence, not generation ordering, to preserve recovered state.
-  Progress captures the generation at creation; join, backup, and GC require a
-  matching Running lifecycle. Split preserves mode and generation but gives new
-  Region IDs empty progress; a mixed-mode merge stops with context from both
-  Raft inputs and retains the target generation.
-- Only commit indexes confirmed by `Persisted` are exported; leader activation
-  resends the last durable boundary so restart and leadership changes resume.
-- The worker-owned Region progress keeps the current baseline directly in
-  `RegionExportState` and stages the fetched Raft `Entry` objects in per-keyspace
-  data segments. Archive records are materialized only while encoding each
-  Region block. A publish orders staged Regions by ID and writes one data file
-  per populated keyspace.
-  Each Region is an independently checksummed and compressed entries-only
-  `RaftEntrySegment` block. The main segment indexes every block's Region ID,
-  compressed offset, and length. This lets a reader fetch the byte-range
-  envelope covering its assigned Regions and decode only those blocks. A
-  baseline-only state does not create an empty segment object. A publish freezes
-  only that group while
-  later `Advance` tasks stage the next one. A full group publishes automatically;
-  committed-log backup explicitly publishes the current partial group.
-- A committed-log backup request names Regions by ID and range version;
-  membership-only epoch changes do not invalidate it. `ExportCommittedLogs`
-  resolves each matching local Peer and captures its Raft commit index after the
-  coordinator obtained `backup_ts`. Resolution and preparation failures are
-  returned per Region without preventing other Regions from publishing. After
-  immutable objects are published, the worker waits for every Peer installation
-  callback, then loads each successful Region's installed state from RfEngine.
-  Region identity comes from that state's baseline, not live shard metadata.
-  The request callback checks the loaded state against its captured index;
-  farther joined progress is acceptable. RfEngine contains joined installed
-  progress, not buffered entries, and ordinary state installation uses in-memory
-  `apply`, not a WAL write. Publish failures return errors for every participating
-  Region. Backup metadata stores the Region ID, range version, range, and export
-  state together. Region identity is not part of `RegionExportState`.
-  Adding another completion condition requires explicit approval from a
-  non-agent developer.
-- Region preparation runs serially on the export worker. Segment and data-file
-  PUTs run as an async DFS job, so neither path blocks the Raft loop.
-- Segment objects are garbage-collected by an external service. The exporter
-  does not own their GC lifecycle.
+  The TiKV worker allocates one opaque generation for a keyspace control
+  operation and reuses it across Store batches and retries. A mode change clears
+  progress in the same persisted batch. Metadata replay uses change-set sequence,
+  not generation ordering.
+- Rfstore owns the full `RegionExportState`, its join, gossip, and backup request
+  scheduling. The exporter retains only an exported-index cursor scoped by peer,
+  generation and baseline range version, plus the entries and new dependencies
+  belonging to its current work. It never reloads installed export states.
+  State helpers and publication descriptors live in `src/store/export_state.rs`.
+- Only durable commit boundaries are scheduled for automatic export. Activation
+  seeds the cursor from recovered state, and leadership changes resend the last
+  durable boundary. Advances are dispatched after the batch's state notifications.
+  A missing cursor for the current range requires a new self-contained baseline;
+  initial flush must have completed before that baseline can be generated.
+- The exporter retains fetched Raft `Entry` objects until freezing them into
+  immutable compressed data-file bytes. Each Region is an independently
+  checksummed entries-only block, sorted by Region ID within its keyspace.
+  Publication fixes object IDs once, writes data files, then writes the main
+  segment containing Region IDs, offsets and lengths. Retries reuse immutable
+  bytes and IDs. The index permits one range read covering assigned Regions.
+- Publication sends `NewBase { new_base_state }` or
+  `Published { segment_id, exported_index, new_file_deps }` to rfstore.
+  Rfstore applies the delta to its current state, retaining the segment-ID
+  envelope and dependency union needed by that state. The publisher has no
+  per-Peer installation callback or backup callbacks; its async completion only
+  controls upload cleanup and retries. Baseline-only work needs no segment object.
+- Rfstore collects cursor updates and small completion callbacks while handling
+  Peers. After all rfengine writes for a raft-worker batch are visible, it sends
+  one `StatesUpdated` message to the exporter. The exporter first updates cursors,
+  then invokes the callbacks. Main/aux and idle workers use the same notification
+  path; callbacks also run when the batch has no actual writes. Snapshot and
+  control changes use this path too, without a separate lifecycle-event protocol.
+- Backup requests are routed to local Peers. Each Peer captures its commit index
+  after the coordinator obtained `backup_ts`, schedules export/partial flush,
+  and retains its backup targets independently of publication batches. The
+  post-write callbacks collect successful states from rfengine and return errors
+  per Region. The backup identity comes from the selected baseline. A farther
+  installed state is sufficient; a request need not win a particular publication
+  or wait for the Region to become idle. Membership-only changes do not invalidate
+  the requested range version.
+- Ordinary export-state installation uses rfengine's in-memory `apply`, without
+  an independent WAL sync. Raft-log GC saves the export state with truncation,
+  preserving pending updates or removal. Thus a crash may cause repeated export
+  but cannot recover truncation ahead of its export progress. Updating export
+  state also retries truncation waiting on that fence, using the already computed
+  state rather than reading it back.
+- States within a Running generation are ordered by
+  `(exported_index, baseline.index)`; join retains every field of the winner.
+  The body contains no Region ID, epoch or range: its Raft-group namespace comes
+  from routing and storage. A baseline is opaque to the join except for its index.
+  Snapshot restore joins a baseline-free state at the received index.
+- Any local Peer, including a follower, may install and broadcast state.
+  Leadership selects automatic export work, not ownership of export state.
+  Planned leader transfer also joins progress before acknowledging the transfer.
+- The complete dependency set is the union of incremental `dependency_objects`
+  and files referenced by the baseline snapshot. File IDs retain their original
+  cluster identity. External services own object retention and GC; the exporter
+  must not proactively archive dependencies or collect exported objects.
 - `raft_log_export_segment_size` is restart-only and defaults to 200 MiB.
-  After the immutable PUT succeeds, the worker sends each completed
-  `RegionExportState` to the exact Peer and waits for its reply. The Peer owns
-  lifecycle and monotonicity checks, then stores the state as opaque rfengine
-  bytes. Rfengine does not parse or interpret export state. Raft-log GC derives
-  its index fence from installed export progress and saves those opaque bytes
-  in the truncation batch, preserving pending updates or removal. This prevents
-  restart from recovering export progress older than the persisted truncation.
-- A baseline is eligible only after initial flush produced a self-contained
-  `ShardMeta`. A state without a baseline is valid CvRDT state, but it is not a
-  usable backup position or Raft-log GC fence. Restoring a snapshot joins a
-  baseline-free invalidation at the received index, so a snapshot beyond the
-  exported prefix cannot leave an unusable older baseline active.
-- `RegionExportState` is a CvRDT gossiped within one Running lifecycle of its Raft group. Its state body
-  contains no Region ID, epoch, or range; the Raft group, Peer, router, and
-  persistence slot provide that namespace. A baseline is also opaque to the
-  CvRDT except for its index. State bodies are ordered first by `exported_index`.
-  At the same exported index, a missing baseline invalidates older baselines,
-  while a baseline exactly at that index supersedes the invalidation. Equivalent
-  bodies use a deterministic artifact tie-breaker. Join selects the greater body
-  and independently takes the maximum `end_segment_id`, which is only an
-  upper-bound filter. The other persisted fields describe the selected
-  `(baseline, exported_index)` pair. This join is commutative, associative, and
-  idempotent.
-- Any local Peer, including a follower, may update and broadcast export state,
-  and receivers accept valid propagation from any member. Leadership currently
-  decides where automatic export work is scheduled, but it is not an ownership
-  or ordering rule for the CvRDT. Do not reject an update merely because its
-  source or receiver is a follower. Planned leader transfer also carries export
-  state in the pre-transfer request, and the target joins it before acknowledging
-  the transfer.
-- The rfstore backup interface owns the store request type, underlying engine
-  backup, committed-log export, and export-state collection. The rfengine backup
-  task has no committed-log mode or export-state knowledge.
-- The complete dependency set is the union of `dependency_objects` and the
-  snapshot objects directly referenced by the embedded baseline. These two sources
-  generally should not overlap. Dependency metadata retains the original
-  cluster file IDs.
-- Dependencies will be exposed to the external GC service through an interface
-  that is not yet defined. The exporter may only record dependencies and must
-  never proactively archive any of these objects itself.
-- Raft-log GC is fenced at the exported index and writes the current export
-  state in the same raft write batch as truncation, so persisted truncation
-  never outruns it. Export-state delivery retries truncation that was waiting
-  on this fence.
+  Full buffers publish automatically; backup scheduling requests partial flush.
+  Preparation and encoding run on the exporter, while PUTs run on the async DFS
+  runtime. Neither blocks the Raft loop.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.

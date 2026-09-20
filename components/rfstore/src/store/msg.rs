@@ -290,10 +290,6 @@ pub enum StoreMsg {
         region_id: u64,
         callback: Box<dyn FnOnce(Option<metapb::Region>) + Send>,
     },
-    ExportCommittedLogs {
-        regions: Vec<super::CommittedLogBackupRegion>,
-        callback: Box<dyn FnOnce(crate::Result<super::CommittedLogBackupResults>) + Send>,
-    },
     ApplyResult {
         region_id: u64,
         peer_id: u64,
@@ -796,10 +792,18 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
+    ExportCommittedLogs {
+        requested: super::CommittedLogBackupRegion,
+        callback: tikv_util::callback::Callback<crate::Result<rfenginepb::RegionExport>>,
+    },
     RaftLogExportState {
         peer_id: u64,
-        state: rfenginepb::RegionExportState,
-        callback: Box<dyn FnOnce(bool) + Send>,
+        generation: u64,
+        update: super::export_state::ExportStateUpdate,
+    },
+    RaftLogExportFailed {
+        peer_id: u64,
+        error: Box<crate::Error>,
     },
 }
 
@@ -870,12 +874,14 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
             }
-            CasualMessage::RaftLogExportState { peer_id, state, .. } => {
-                write!(
-                    fmt,
-                    "propagate raft log export state through {} for peer {}",
-                    state.exported_index, peer_id
-                )
+            CasualMessage::ExportCommittedLogs { requested, .. } => {
+                write!(fmt, "export committed logs for {}", requested.region_id)
+            }
+            CasualMessage::RaftLogExportState { peer_id, .. } => {
+                write!(fmt, "update raft log export state for peer {peer_id}")
+            }
+            CasualMessage::RaftLogExportFailed { peer_id, .. } => {
+                write!(fmt, "raft log export failed for peer {peer_id}")
             }
         }
     }

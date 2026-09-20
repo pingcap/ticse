@@ -850,17 +850,29 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
-            CasualMessage::RaftLogExportState {
-                peer_id,
-                state,
+            CasualMessage::ExportCommittedLogs {
+                requested,
                 callback,
             } => {
-                let applied = peer_id == self.fsm.peer.peer_id()
-                    && self
-                        .fsm
+                self.fsm
+                    .peer
+                    .request_log_export(self.ctx, requested, callback);
+            }
+            CasualMessage::RaftLogExportState {
+                peer_id,
+                generation,
+                update,
+            } => {
+                if peer_id == self.fsm.peer.peer_id() {
+                    self.fsm
                         .peer
-                        .broadcast_raft_log_export_state(self.ctx, state);
-                callback(applied);
+                        .apply_export_update(self.ctx, generation, update);
+                }
+            }
+            CasualMessage::RaftLogExportFailed { peer_id, error } => {
+                if peer_id == self.fsm.peer.peer_id() {
+                    self.fsm.peer.fail_log_export(self.ctx, *error);
+                }
             }
         }
     }
@@ -1085,6 +1097,12 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn start(&mut self) {
+        if let Some(state) = super::export_state::load_export_state(
+            &self.ctx.global.engines.raft,
+            self.fsm.peer.peer_id(),
+        ) {
+            self.fsm.peer.notify_export_progress(self.ctx, &state);
+        }
         let region_id = self.region_id();
         self.ticker.schedule(PEER_TICK_RAFT);
         self.ticker
@@ -3413,7 +3431,9 @@ impl<'a> PeerMsgHandler<'a> {
         self.fsm.peer.durable_commit_index =
             self.fsm.peer.durable_commit_index.max(ready.commit_index);
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
-        if self.fsm.peer.is_leader() && commit_advanced {
+        if (self.fsm.peer.is_leader() || !self.fsm.peer.export_waiters.is_empty())
+            && commit_advanced
+        {
             self.fsm.peer.schedule_export_advance(self.ctx);
         }
     }

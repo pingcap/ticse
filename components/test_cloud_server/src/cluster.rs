@@ -48,7 +48,7 @@ use rfstore::{
     RaftStoreRouter,
     store::{
         Callback, CustomBuilder, StoreMsg, cmd_resp::message_error,
-        worker::raft_log_export::load_ready_export_state,
+        export_state::load_ready_export_state,
     },
 };
 use security::{SecurityConfig, SecurityManager};

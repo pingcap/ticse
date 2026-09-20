@@ -111,7 +111,7 @@ message FileDependency {
     uint64 file_id = 2;
 }
 
-// Raft-group-scoped CvRDT state. Its storage or message envelope supplies the
+// Raft-group-scoped export state. Its storage or message envelope supplies the
 // Region identity.
 message RegionExportState {
     RaftLogBaseline baseline = 1;
