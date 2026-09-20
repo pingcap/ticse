@@ -571,6 +571,7 @@ make_auto_flush_static_metric! {
         err_region_not_found,
         err_key_not_in_region,
         err_epoch_not_match,
+        err_txn_protocol_incompatible,
         err_server_is_busy,
         err_stale_command,
         err_store_not_match,
@@ -610,6 +611,9 @@ impl From<ErrorHeaderKind> for RequestStatusKind {
             ErrorHeaderKind::RegionNotFound => RequestStatusKind::err_region_not_found,
             ErrorHeaderKind::KeyNotInRegion => RequestStatusKind::err_key_not_in_region,
             ErrorHeaderKind::EpochNotMatch => RequestStatusKind::err_epoch_not_match,
+            ErrorHeaderKind::TxnProtocolIncompatible => {
+                RequestStatusKind::err_txn_protocol_incompatible
+            }
             ErrorHeaderKind::ServerIsBusy => RequestStatusKind::err_server_is_busy,
             ErrorHeaderKind::StaleCommand => RequestStatusKind::err_stale_command,
             ErrorHeaderKind::StoreNotMatch => RequestStatusKind::err_store_not_match,

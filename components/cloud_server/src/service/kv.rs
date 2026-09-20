@@ -232,10 +232,15 @@ fn reject_invalid_txn_request(
 }
 
 fn validate_resolve_lock_req(req: &ResolveLockRequest) -> Option<&'static str> {
-    if req.get_txn_infos().iter().any(|info| info.get_txn() == 0) {
+    let start_version = req.get_start_version();
+    if req
+        .get_txn_infos()
+        .iter()
+        .any(|info| info.get_txn() == 0 && (start_version == 0 || info.get_is_txn_file()))
+    {
         return Some("zero_txn_info");
     }
-    if req.get_start_version() != 0 {
+    if start_version != 0 {
         return None;
     }
 
@@ -3039,7 +3044,7 @@ mod tests {
         let mut req = ResolveLockRequest::default();
         req.set_start_version(1);
         req.mut_txn_infos().push(Default::default());
-        assert_eq!(validate_resolve_lock_req(&req), Some("zero_txn_info"));
+        assert_eq!(validate_resolve_lock_req(&req), None);
 
         let mut req = ResolveLockRequest::default();
         req.set_start_version(1);
