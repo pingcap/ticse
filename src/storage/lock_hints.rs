@@ -8,12 +8,23 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use kvproto::kvrpcpb::{Context, RequestOrigin};
 
+const CONFIGURABLE_ORIGINS: &[(&str, RequestOrigin)] = &[
+    ("unknown", RequestOrigin::RequestOriginUnknown),
+    ("tidb", RequestOrigin::RequestOriginTiDb),
+];
+
+fn parse_origin(name: &str) -> Option<RequestOrigin> {
+    CONFIGURABLE_ORIGINS
+        .iter()
+        .find_map(|(configured_name, origin)| (*configured_name == name).then_some(*origin))
+}
+
 #[derive(Clone, Debug, Default)]
 struct AllowedOrigins {
     allow_all: bool,
     deny_all: bool,
-    allowed: Vec<String>,
-    denied: Vec<String>,
+    allowed: Vec<RequestOrigin>,
+    denied: Vec<RequestOrigin>,
 }
 
 impl AllowedOrigins {
@@ -29,25 +40,25 @@ impl AllowedOrigins {
                 Some(name) => (true, name),
                 None => (false, rule),
             };
-            if name.is_empty()
-                || name.contains('!')
-                || name.chars().any(char::is_whitespace)
-                || (name != "*" && name.contains('*'))
-            {
-                return Err(format!("invalid lock hint origin rule {rule:?}"));
-            }
-            if excluded {
-                if name == "*" {
+            if name == "*" {
+                if excluded {
                     policy.deny_all = true;
-                } else if !policy.denied.iter().any(|origin| origin == name) {
-                    policy.denied.push(name.to_owned());
+                } else {
+                    has_allow = true;
+                    policy.allow_all = true;
+                }
+                continue;
+            }
+            let origin = parse_origin(name)
+                .ok_or_else(|| format!("invalid lock hint origin rule {rule:?}"))?;
+            if excluded {
+                if !policy.denied.contains(&origin) {
+                    policy.denied.push(origin);
                 }
             } else {
                 has_allow = true;
-                if name == "*" {
-                    policy.allow_all = true;
-                } else if !policy.allowed.iter().any(|origin| origin == name) {
-                    policy.allowed.push(name.to_owned());
+                if !policy.allowed.contains(&origin) {
+                    policy.allowed.push(origin);
                 }
             }
         }
@@ -58,10 +69,10 @@ impl AllowedOrigins {
         Ok(policy)
     }
 
-    fn allows(&self, origin: &str) -> bool {
+    fn allows(&self, origin: RequestOrigin) -> bool {
         !self.deny_all
-            && !self.denied.iter().any(|name| name == origin)
-            && (self.allow_all || self.allowed.iter().any(|name| name == origin))
+            && !self.denied.contains(&origin)
+            && (self.allow_all || self.allowed.contains(&origin))
     }
 }
 
@@ -89,12 +100,7 @@ impl LockHintPolicy {
     /// locks. Origin is client-provided metadata, not an authentication
     /// mechanism.
     pub fn filter(&self, context: &mut Context) {
-        // The wire protocol currently exposes an enum, not request_source's
-        // free-form string. Keep policy names extensible independently of it.
-        let origin = match context.get_request_origin() {
-            RequestOrigin::RequestOriginTiDb => "tidb",
-            _ => "unknown",
-        };
+        let origin = context.get_request_origin();
         if !self.committed.allows(origin) {
             context.mut_committed_locks().clear();
         }
@@ -158,7 +164,22 @@ impl Default for LockHintConfig {
 
 #[cfg(test)]
 mod tests {
+    use protobuf::ProtobufEnum;
+
     use super::*;
+
+    #[test]
+    fn test_all_request_origins_have_config_names() {
+        let configured_origins = CONFIGURABLE_ORIGINS
+            .iter()
+            .map(|(_, origin)| *origin)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            RequestOrigin::values(),
+            configured_origins.as_slice(),
+            "update CONFIGURABLE_ORIGINS when RequestOrigin changes"
+        );
+    }
 
     #[test]
     fn test_origin_rules_deny_overrides_allow() {
@@ -180,38 +201,51 @@ mod tests {
             (" tidb , unknown , !unknown ", true, false),
         ] {
             let policy = AllowedOrigins::parse(rules).unwrap();
-            assert_eq!(policy.allows("tidb"), tidb, "{rules}");
-            assert_eq!(policy.allows("unknown"), unknown, "{rules}");
-        }
-        for rules in ["tidb,", ",", "!", "!!tidb", "ti db", "tidb*"] {
-            AllowedOrigins::parse(rules).unwrap_err();
-        }
-        for (rules, origin, expected) in [
-            ("*", "custom-client", true),
-            ("*,!ticdc", "ticdc", false),
-            ("*,!ticdc", "custom-client", true),
-            ("tidb,tiflash", "tiflash", true),
-            ("tidb,tiflash", "custom-client", false),
-            ("!custom-client,*,custom-client", "custom-client", false),
-            ("custom-client", "custom-client", true),
-            ("custom-client", "Custom-Client", false),
-        ] {
             assert_eq!(
-                AllowedOrigins::parse(rules).unwrap().allows(origin),
-                expected
+                policy.allows(RequestOrigin::RequestOriginTiDb),
+                tidb,
+                "{rules}"
             );
+            assert_eq!(
+                policy.allows(RequestOrigin::RequestOriginUnknown),
+                unknown,
+                "{rules}"
+            );
+        }
+        for rules in [
+            "tidb,",
+            ",",
+            "!",
+            "!!tidb",
+            "ti db",
+            "tidb*",
+            "ticdc",
+            "*,!tiflash",
+        ] {
+            AllowedOrigins::parse(rules).unwrap_err();
         }
     }
 
     #[test]
     fn test_origin_rules_deduplicate_names() {
         let policy =
-            AllowedOrigins::parse("tidb,unknown,tidb,!unknown,!custom,!unknown,unknown").unwrap();
-        assert_eq!(policy.allowed, ["tidb", "unknown"]);
-        assert_eq!(policy.denied, ["unknown", "custom"]);
-        assert!(policy.allows("tidb"));
-        assert!(!policy.allows("unknown"));
-        assert!(!policy.allows("custom"));
+            AllowedOrigins::parse("tidb,unknown,tidb,!unknown,!tidb,!unknown,unknown").unwrap();
+        assert_eq!(
+            policy.allowed,
+            [
+                RequestOrigin::RequestOriginTiDb,
+                RequestOrigin::RequestOriginUnknown
+            ]
+        );
+        assert_eq!(
+            policy.denied,
+            [
+                RequestOrigin::RequestOriginUnknown,
+                RequestOrigin::RequestOriginTiDb
+            ]
+        );
+        assert!(!policy.allows(RequestOrigin::RequestOriginTiDb));
+        assert!(!policy.allows(RequestOrigin::RequestOriginUnknown));
     }
 
     #[test]
@@ -221,15 +255,34 @@ mod tests {
         let old = config.snapshot();
         config.update(Some("*"), Some("")).unwrap();
         let current = shared.snapshot();
-        assert!(!old.committed.allows("unknown"));
-        assert!(old.resolved.allows("unknown"));
-        assert!(current.committed.allows("unknown"));
-        assert!(!current.resolved.allows("unknown"));
+        assert!(!old.committed.allows(RequestOrigin::RequestOriginUnknown));
+        assert!(old.resolved.allows(RequestOrigin::RequestOriginUnknown));
+        assert!(
+            current
+                .committed
+                .allows(RequestOrigin::RequestOriginUnknown)
+        );
+        assert!(!current.resolved.allows(RequestOrigin::RequestOriginUnknown));
         config.update(Some(""), Some("!")).unwrap_err();
-        assert!(shared.snapshot().committed.allows("unknown"));
+        assert!(
+            shared
+                .snapshot()
+                .committed
+                .allows(RequestOrigin::RequestOriginUnknown)
+        );
         config.update(None, Some("tidb")).unwrap();
-        assert!(shared.snapshot().committed.allows("unknown"));
-        assert!(shared.snapshot().resolved.allows("tidb"));
+        assert!(
+            shared
+                .snapshot()
+                .committed
+                .allows(RequestOrigin::RequestOriginUnknown)
+        );
+        assert!(
+            shared
+                .snapshot()
+                .resolved
+                .allows(RequestOrigin::RequestOriginTiDb)
+        );
     }
 
     #[test]

@@ -466,8 +466,10 @@ responses.
 Storage and coprocessor share one atomically replaced, immutable lock-hint
 origin policy. Filter committed/resolved hints before memory-lock checks and
 remote request serialization; each request keeps one decision across later
-snapshot reads. See `src/storage/lock_hints.rs` for rule precedence. Declared
-origins are client metadata, not an authentication boundary.
+snapshot reads. Configuration names are parsed into the protocol's
+`RequestOrigin` enum before publication; extending that enum requires updating
+the explicit name mapping. See `src/storage/lock_hints.rs` for rule precedence.
+Declared origins are client metadata, not an authentication boundary.
 
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio

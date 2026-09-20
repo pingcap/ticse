@@ -357,11 +357,11 @@
 # enable-get-in-read-pool = false
 
 ## Online origin policies for read lock hints, evaluated before memory and persisted lock checks.
-## Rules: comma-separated, case-sensitive origin names or *; prefix ! to deny. Denials override allows,
-## regardless of order. A nonempty deny-only list implicitly allows all other origins.
+## Rules: comma-separated `tidb`, `unknown`, or *; prefix ! to deny. Denials override allows,
+## regardless of order. Unsupported names are rejected. A nonempty deny-only list implicitly allows
+## all other origins.
 ## "" denies all; "*" includes unset/unknown origins; "*,!unknown" excludes them.
-## Names are stored verbatim. The current protocol maps TiDB to "tidb" and Unknown to "unknown";
-## other names require corresponding protocol support. Origin is client metadata, not authentication.
+## Origin is client metadata, not authentication.
 ## Updates apply to new requests; in-flight requests retain their original policy.
 # committed-locks-allowed-origins = "tidb"
 # resolved-locks-allowed-origins = "*"
