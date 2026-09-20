@@ -160,7 +160,9 @@ impl SchedulerPool {
     {
         match self {
             SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
-            SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
+            SchedulerPool::Separated(pool) => pool
+                .spawn(future, priority, keyspace_id, cid)
+                .map_err(ReadPoolError::from),
         }
     }
 
@@ -169,7 +171,9 @@ impl SchedulerPool {
             SchedulerPool::Separated(SchedPool::Tokio { handle, .. }) => {
                 handle.scale_pool_size(new_size)
             }
-            SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
+            SchedulerPool::Separated(SchedPool::Yatp { pool, .. }) => {
+                pool.scale_pool_size(new_size)
+            }
             SchedulerPool::Merged(_) => {
                 warn!("cannot scale merged scheduler pool size, ignored.");
             }
@@ -3202,6 +3206,8 @@ mod tests {
             DummyReporter,
             latest_feature_gate(),
             "scripted-upgrade-hint",
+            config.scheduler_keyspace_fairness,
+            false,
         ));
         let scheduler = Scheduler::new(
             engine,
