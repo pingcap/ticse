@@ -226,6 +226,7 @@ fn start_server_impl(
         coprocessor_pool::CoprocessorPool::new(
             config.coprocessor_fairness,
             threads_cnt,
+            config.coprocessor_keyspace_metrics,
             thread_pool.handle().clone(),
         )
     });
@@ -1084,6 +1085,10 @@ pub struct Config {
     /// raise this.
     pub strict_file_memory_quota_wait_timeout: ReadableDuration,
 
+    /// Collect per-keyspace fair-pool metrics. Startup-only and disabled by
+    /// default because each active worker/keyspace pair adds histogram series.
+    pub coprocessor_keyspace_metrics: bool,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1145,6 +1150,7 @@ impl Default for Config {
             checksum_type: ChecksumType::Crc32,
             report_wru: None,
             coprocessor_fairness: Default::default(),
+            coprocessor_keyspace_metrics: false,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
@@ -1227,7 +1233,11 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        coprocessor_pool::pool_config(self.coprocessor_fairness, 1)?;
+        coprocessor_pool::pool_config(
+            self.coprocessor_fairness,
+            1,
+            self.coprocessor_keyspace_metrics,
+        )?;
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;

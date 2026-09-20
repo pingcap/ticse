@@ -1041,6 +1041,7 @@ impl ServerCluster {
                 txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
                 coprocessor_fairness: opts.coprocessor_fairness,
+                coprocessor_keyspace_metrics: opts.coprocessor_keyspace_metrics,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
                 cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1070,6 +1071,14 @@ impl ServerCluster {
                 memory_upper_threshold,
                 ..Default::default()
             };
+            if let Some((global, keyspace)) = opts.coprocessor_concurrency_factors {
+                tikv_worker_conf
+                    .coprocessor_limiter
+                    .global_concurrency_factor = global;
+                tikv_worker_conf
+                    .coprocessor_limiter
+                    .keyspace_concurrency_factor = keyspace;
+            }
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1773,6 +1782,9 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 #[derive(Clone)]
 pub struct TikvWorkerOptions {
     pub coprocessor_fairness: tikv::config::FairnessConfig,
+    pub coprocessor_keyspace_metrics: bool,
+    /// Override request limits for admission and resource-lifetime tests.
+    pub coprocessor_concurrency_factors: Option<(f64, f64)>,
     pub threads_cnt: usize,
     pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
@@ -1799,6 +1811,8 @@ impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
             coprocessor_fairness: Default::default(),
+            coprocessor_keyspace_metrics: false,
+            coprocessor_concurrency_factors: None,
             threads_cnt: 2,
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),

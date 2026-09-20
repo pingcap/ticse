@@ -325,16 +325,22 @@ The pool reuses the effective Tokio execution-thread count, including explicit
 `CloudWorker::new` test counts. Production derives that count from CPU quota times
 `thread-pool-size-factor`, with the existing clamp and integer conversion. The
 pool uses the shared 10 MiB read-pool stack default, fixed concurrency, Normal
-priority, equal keyspace weights and per-keyspace task admission. It has no
-global admission controller or per-keyspace CPU cap. The existing coprocessor
-limiter still bounds in-flight requests and memory.
+priority, equal keyspace weights and per-keyspace task admission. Scheduling IDs
+use the same start timestamp and request task ID as TiKV's read pool, so cop tasks
+from one query share multilevel execution history. Cancellation registrations
+remain independent. There is no global admission controller or per-keyspace CPU
+cap. The existing coprocessor limiter still bounds in-flight requests and memory.
 
 Each execution poll enters the worker Tokio runtime and scopes tracker and
 resource-metering TLS to that poll. This supports Tokio timers and DFS/IA IO
-without keeping thread-local guards across migration. The execution future owns
-its snapshot memory guard, limiter permit and tracker reference, including while
-queued. Dropping the HTTP waiter cancels the Tokio stage and then the fair task
-at its next poll. The original deadline includes preparation and fair queue wait.
+without keeping thread-local guards across migration. Execution futures are also
+destroyed inside that runtime context on cancellation. Snapshot construction and
+prefetch retain their owners after an HTTP disconnect because they can start
+independent downloads. Cancellation is observed when entering or waiting for fair
+execution. The execution future owns its snapshot accounting and tracker while
+queued or polling. It shares the limiter permit with the handler, retaining
+admission until both execution and response encoding finish. The original
+deadline includes preparation and fair queue wait.
 Pool saturation returns HTTP 503. Deadline errors retain the existing protobuf
 `server_is_busy` mapping when protobuf was requested.
 
@@ -344,10 +350,14 @@ Idle maintenance uses the existing shared queue/metric cleanup intervals without
 TiKV's automatic scaling manager. Request handles cannot submit after owner
 shutdown.
 
-The Cloud Worker Service dashboard selects `name="cop-worker"` and the worker
-instance/keyspace. Queue length is an enqueue-sampled histogram, not an
-instantaneous gauge. Group count includes idle groups until cleanup. CPU and wall
-time measure execution polls, excluding queue and asynchronous IO wait.
+`coprocessor-keyspace-metrics` is a separate startup-only switch, default false.
+Enable it for the Cloud Worker Service fairness panels, which select
+`name="cop-worker"` and the worker instance/keyspace. Cardinality grows with the
+active worker/keyspace pairs. The scraper must retain `tikv_yatp_.*` and
+`tikv_unified_read_pool_.*`. Queue length is sampled on enqueue and group count
+includes idle groups until cleanup. Finished logs report cumulative queue wait,
+poll wall and poll CPU durations separately. `process_duration` remains stage
+wall time, including queue and asynchronous IO waits.
 
 ### Timeouts, response size, and DFS cache
 

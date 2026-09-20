@@ -25,9 +25,26 @@ use tikv_util::{config::ReadableSize, deadline::Deadline, sys::thread::StdThread
 const POOL_NAME: &str = "cop-worker";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
 
+fn start_maintenance(
+    interval: Duration,
+    mut maintain: impl FnMut() + Send + 'static,
+) -> (mpsc::Sender<()>, JoinHandle<()>) {
+    let (stop, receiver) = mpsc::channel();
+    let thread = thread::Builder::new()
+        .name("cop-worker-maintenance".into())
+        .spawn_wrapper(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) = receiver.recv_timeout(interval) {
+                maintain();
+            }
+        })
+        .unwrap();
+    (stop, thread)
+}
+
 pub(crate) fn pool_config(
     fairness: FairnessConfig,
     threads: usize,
+    enable_keyspace_metrics: bool,
 ) -> Result<UnifiedReadPoolConfig, Box<dyn std::error::Error>> {
     fairness.validate_scheduling("coprocessor-fairness")?;
     if fairness.max_read_cpu_ratio != 0.0 {
@@ -44,7 +61,7 @@ pub(crate) fn pool_config(
     let config = UnifiedReadPoolConfig {
         min_thread_count: threads,
         max_thread_count: threads,
-        enable_yatp_keyspace_metrics: true,
+        enable_yatp_keyspace_metrics: enable_keyspace_metrics,
         keyspace_fairness: fairness,
         ..Default::default()
     };
@@ -95,19 +112,31 @@ pub(crate) struct CoprocessorPoolHandle {
 }
 
 impl CoprocessorPool {
-    pub fn new(fairness: FairnessConfig, threads: usize, runtime: tokio::runtime::Handle) -> Self {
-        Self::with_name(POOL_NAME, fairness, threads, runtime)
+    pub fn new(
+        fairness: FairnessConfig,
+        threads: usize,
+        enable_keyspace_metrics: bool,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        Self::with_name(
+            POOL_NAME,
+            fairness,
+            threads,
+            enable_keyspace_metrics,
+            runtime,
+        )
     }
 
     fn with_name(
         name: &str,
         fairness: FairnessConfig,
         threads: usize,
+        enable_keyspace_metrics: bool,
         runtime: tokio::runtime::Handle,
     ) -> Self {
         // Reuse the effective count used to construct the Tokio runtime.
-        let config =
-            pool_config(fairness, threads).expect("invalid coprocessor fairness configuration");
+        let config = pool_config(fairness, threads, enable_keyspace_metrics)
+            .expect("invalid coprocessor fairness configuration");
         let pool = build_keyspace_fair_read_pool(name, &config);
         let read_handle = pool.handle();
         let handle = CoprocessorPoolHandle {
@@ -121,17 +150,9 @@ impl CoprocessorPool {
             }),
             runtime,
         };
-        let (stop_maintenance, stop_rx) = mpsc::channel();
-        let maintenance = thread::Builder::new()
-            .name("cop-worker-maintenance".into())
-            .spawn_wrapper(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    stop_rx.recv_timeout(MAINTENANCE_INTERVAL)
-                {
-                    read_handle.maintain_keyspaces_if_needed();
-                }
-            })
-            .unwrap();
+        let (stop_maintenance, maintenance) = start_maintenance(MAINTENANCE_INTERVAL, move || {
+            read_handle.maintain_keyspaces_if_needed();
+        });
         Self {
             pool,
             handle,
@@ -192,9 +213,12 @@ impl CoprocessorPoolHandle {
     /// The submitted future must own snapshot accounting and request permits.
     /// Dropping this waiter cancels at the next poll, without releasing those
     /// resources on the caller thread while execution still uses them.
+    /// Scheduling IDs can be shared by tasks in a query; cancellation always
+    /// uses a separate per-submission registration.
     pub async fn execute<F, T>(
         &self,
         keyspace_id: u32,
+        task_id: u64,
         deadline: Deadline,
         future: F,
     ) -> Result<T, ExecutionError>
@@ -241,16 +265,22 @@ impl CoprocessorPoolHandle {
                 .await
                 .map_err(|_| ExecutionError::Deadline)?
         };
-        let mut execution =
-            Box::pin(AssertUnwindSafe(Abortable::new(execution, registration)).catch_unwind());
-        let task_id = completion.id;
+        let mut execution = Some(Box::pin(
+            AssertUnwindSafe(Abortable::new(execution, registration)).catch_unwind(),
+        ));
         let task = async move {
             let _completion = completion;
             poll_fn(move |cx| {
                 // This thread-local guard ends after each poll, before a task
                 // can resume on another YATP thread. DFS/IA can use Tokio IO.
                 let _runtime = runtime.enter();
-                execution.as_mut().poll(cx)
+                let result = execution.as_mut().unwrap().as_mut().poll(cx);
+                if result.is_ready() {
+                    // Abortable retains its inner future when cancelled. Drop
+                    // it with the same Tokio context used for execution polls.
+                    execution.take();
+                }
+                result
             })
             .await
             .map_err(|_| ExecutionError::Panicked)?
@@ -293,6 +323,7 @@ mod tests {
                 ..Default::default()
             },
             threads,
+            true,
             runtime.handle().clone(),
         )
     }
@@ -314,6 +345,21 @@ mod tests {
         }
     }
 
+    fn wait_admitted_tasks(handle: &CoprocessorPoolHandle, count: i64) {
+        let running = match handle.shared.state.lock().unwrap().handle.as_ref().unwrap() {
+            ReadPoolHandle::Yatp { running_tasks, .. } => running_tasks.clone(),
+            _ => unreachable!(),
+        };
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while running.get() != count {
+            assert!(
+                std::time::Instant::now() < until,
+                "admission did not complete"
+            );
+            thread::yield_now();
+        }
+    }
+
     struct Dropped(mpsc::Sender<()>);
     impl Drop for Dropped {
         fn drop(&mut self) {
@@ -326,11 +372,13 @@ mod tests {
         let mut config = crate::Config::default();
         config.validate().unwrap();
         assert!(!config.coprocessor_fairness.enabled);
+        assert!(!config.coprocessor_keyspace_metrics);
         assert_eq!(config.coprocessor_fairness, FairnessConfig::default());
         assert_eq!(config.coprocessor_fairness.max_tasks_per_keyspace, 65536);
         assert_eq!(config.coprocessor_fairness.max_time_slice_us, 1000);
         assert!(config.coprocessor_fairness.use_wall_time);
         config.coprocessor_fairness.enabled = true;
+        config.coprocessor_keyspace_metrics = true;
         let serialized = toml::to_string(&config).unwrap();
         assert!(serialized.contains("[coprocessor-fairness]"));
         assert_eq!(
@@ -354,13 +402,21 @@ mod tests {
         }
         config.coprocessor_fairness.slice_precharge_us = 1_000_001;
         assert!(config.validate().is_err());
-        pool_config(FairnessConfig::default(), 0).unwrap_err();
+        pool_config(FairnessConfig::default(), 0, false).unwrap_err();
         assert_eq!(
-            pool_config(FairnessConfig::default(), 17)
+            pool_config(FairnessConfig::default(), 17, false)
                 .unwrap()
                 .max_thread_count,
             17
         );
+        for enabled in [false, true] {
+            assert_eq!(
+                pool_config(FairnessConfig::default(), 1, enabled)
+                    .unwrap()
+                    .enable_yatp_keyspace_metrics,
+                enabled
+            );
+        }
     }
 
     #[test]
@@ -400,7 +456,7 @@ mod tests {
         set_tls_tracker_token(token);
         let future = tracker::TrackedFuture::new(async move {
             handle
-                .execute(41, deadline(), async move {
+                .execute(41, 0, deadline(), async move {
                     assert_eq!(get_tls_tracker_token(), token);
                     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
                     stream.write_all(b"ping").await.unwrap();
@@ -421,6 +477,45 @@ mod tests {
     }
 
     #[test]
+    fn test_keyspace_metrics_can_be_disabled_without_disabling_fairness() {
+        let runtime = runtime(1);
+        for enabled in [false, true] {
+            let name = format!("cop-worker-metrics-{enabled}");
+            let pool = CoprocessorPool::with_name(
+                &name,
+                FairnessConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                1,
+                enabled,
+                runtime.handle().clone(),
+            );
+            assert_eq!(
+                runtime
+                    .block_on(pool.handle().execute(1, 7, deadline(), async { 42 }))
+                    .unwrap(),
+                42
+            );
+            let exported = prometheus::gather()
+                .iter()
+                .filter(|family| {
+                    family.get_name()
+                        == "tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds"
+                })
+                .flat_map(|family| family.get_metric())
+                .any(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.get_name() == "name" && label.get_value() == name)
+                        && metric.get_histogram().get_sample_count() > 0
+                });
+            assert_eq!(exported, enabled);
+        }
+    }
+
+    #[test]
     fn test_queued_deadline_does_not_poll_request() {
         let runtime = runtime(1);
         let pool = pool(&runtime, 1);
@@ -430,7 +525,7 @@ mod tests {
         let blocker_handle = handle.clone();
         let blocker = runtime.spawn(async move {
             blocker_handle
-                .execute(1, deadline(), async move {
+                .execute(1, 0, deadline(), async move {
                     started_tx.send(()).unwrap();
                     release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 })
@@ -443,6 +538,7 @@ mod tests {
             handle
                 .execute(
                     2,
+                    0,
                     Deadline::from_now(Duration::from_millis(10)),
                     async move {
                         let _owned = owned;
@@ -487,7 +583,7 @@ mod tests {
         let owned = Dropped(dropped_tx);
         let task = runtime.spawn(async move {
             handle
-                .execute(1, deadline(), async move {
+                .execute(1, 0, deadline(), async move {
                     let _memory = memory;
                     let _permit = permit;
                     let _owned = owned;
@@ -532,6 +628,7 @@ mod tests {
         let memory = limiter.acquire(1024).unwrap();
         let result = runtime.block_on(pool.handle().execute(
             1,
+            0,
             Deadline::from_now(Duration::from_millis(20)),
             async move {
                 let _memory = memory;
@@ -541,6 +638,90 @@ mod tests {
         assert!(matches!(result, Err(ExecutionError::Deadline)));
         assert_eq!(limiter.used(), 0);
         drop(pool);
+    }
+
+    struct CheckDropContext(mpsc::Sender<bool>);
+
+    impl Drop for CheckDropContext {
+        fn drop(&mut self) {
+            let _ = self.0.send(tokio::runtime::Handle::try_current().is_ok());
+        }
+    }
+
+    #[test]
+    fn test_cancellation_drops_pending_future_in_runtime_context() {
+        let runtime = runtime(1);
+        let pool = pool(&runtime, 1);
+        let handle = pool.handle();
+        let (started, started_rx) = mpsc::channel();
+        let (dropped, dropped_rx) = mpsc::channel();
+        let owned = CheckDropContext(dropped);
+        let task = runtime.spawn(async move {
+            handle
+                .execute(1, 7, deadline(), async move {
+                    let _owned = owned;
+                    started.send(()).unwrap();
+                    futures::future::pending::<()>().await;
+                })
+                .await
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        task.abort();
+        assert!(runtime.block_on(task).unwrap_err().is_cancelled());
+        assert!(dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        wait_tasks(&pool.handle(), 0);
+    }
+
+    #[test]
+    fn test_cancelled_queued_task_releases_resources_without_polling() {
+        let runtime = runtime(1);
+        let pool = pool(&runtime, 1);
+        let handle = pool.handle();
+        let (started, started_rx) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel();
+        let blocker_handle = handle.clone();
+        let blocker = runtime.spawn(async move {
+            blocker_handle
+                .execute(1, 7, deadline(), async move {
+                    started.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                })
+                .await
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let memory = MemoryLimiter::new(1024, None);
+        let guard = memory.acquire(1024).unwrap();
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = runtime.block_on(permits.clone().acquire_owned()).unwrap();
+        let (dropped, dropped_rx) = mpsc::channel();
+        let owned = CheckDropContext(dropped);
+        let queued = runtime.spawn(async move {
+            // Reusing a query's scheduling ID must not overwrite its sibling's
+            // independent cancellation registration.
+            handle
+                .execute(1, 7, deadline(), async move {
+                    let _owned = owned;
+                    let _memory = guard;
+                    let _permit = permit;
+                    panic!("cancelled queued execution must never be polled");
+                })
+                .await
+        });
+        wait_admitted_tasks(&pool.handle(), 2);
+        queued.abort();
+        assert!(runtime.block_on(queued).unwrap_err().is_cancelled());
+        assert_eq!(memory.used(), 1024);
+        assert_eq!(permits.available_permits(), 0);
+        assert_eq!(
+            dropped_rx.try_recv().unwrap_err(),
+            mpsc::TryRecvError::Empty
+        );
+        release.send(()).unwrap();
+        runtime.block_on(blocker).unwrap().unwrap();
+        assert!(dropped_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        wait_tasks(&pool.handle(), 0);
+        assert_eq!(memory.used(), 0);
+        assert_eq!(permits.available_permits(), 1);
     }
 
     #[test]
@@ -553,17 +734,18 @@ mod tests {
             let handle = handle.clone();
             tasks.push(runtime.spawn(async move {
                 handle
-                    .execute(1, deadline(), futures::future::pending::<()>())
+                    .execute(1, 0, deadline(), futures::future::pending::<()>())
                     .await
             }));
         }
-        wait_tasks(&handle, 2);
-        // Admission has completed once both task futures have had a first poll.
+        // Registry insertion precedes admission. Wait for the read-pool gauge,
+        // which is incremented only after the per-keyspace permit is acquired.
+        wait_admitted_tasks(&handle, 2);
         runtime
-            .block_on(handle.execute(2, deadline(), async {}))
+            .block_on(handle.execute(2, 0, deadline(), async {}))
             .unwrap();
         assert!(matches!(
-            runtime.block_on(handle.execute(1, deadline(), async {})),
+            runtime.block_on(handle.execute(1, 0, deadline(), async {})),
             Err(ExecutionError::Pool(ReadPoolError::UnifiedReadPoolFull))
         ));
         drop(pool);
@@ -574,7 +756,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            block_on(handle.execute(2, deadline(), async {})),
+            block_on(handle.execute(2, 0, deadline(), async {})),
             Err(ExecutionError::Stopped)
         ));
         wait_tasks(&handle, 0);
@@ -586,12 +768,12 @@ mod tests {
         let pool = pool(&runtime, 1);
         let handle = pool.handle();
         assert!(matches!(
-            runtime.block_on(handle.execute(1, deadline(), async { panic!("test panic") })),
+            runtime.block_on(handle.execute(1, 0, deadline(), async { panic!("test panic") })),
             Err(ExecutionError::Panicked)
         ));
         assert_eq!(
             runtime
-                .block_on(handle.execute(1, deadline(), async { 42 }))
+                .block_on(handle.execute(1, 0, deadline(), async { 42 }))
                 .unwrap(),
             42
         );
@@ -610,7 +792,8 @@ mod tests {
         }
         let runtime = runtime(1);
         let pool = pool(&runtime, 1);
-        let (_, registration, factory, recorder) = resource_metering::init_recorder(10, false);
+        let (_, registration, factory, recorder) =
+            resource_metering::init_recorder(10, false, false);
         let (records_tx, records_rx) = mpsc::channel();
         let _collector = registration.register(Box::new(Records(records_tx)), false);
         let mut context = kvproto::kvrpcpb::Context::default();
@@ -621,6 +804,7 @@ mod tests {
             handle
                 .execute(
                     1,
+                    0,
                     deadline(),
                     async move {
                         loop {
@@ -653,6 +837,7 @@ mod tests {
         runtime
             .block_on(pool.handle().execute(
                 2,
+                0,
                 deadline(),
                 async {}.in_resource_metering_tag(factory.new_tag(&Default::default())),
             ))
@@ -663,38 +848,21 @@ mod tests {
     }
 
     #[test]
-    fn test_idle_pool_runs_periodic_maintenance() {
-        let runtime = runtime(1);
-        let pool = pool(&runtime, 1);
-        let name = match &pool.pool {
-            ReadPool::Yatp { pool_name, .. } => pool_name.clone(),
-            _ => unreachable!(),
-        };
-        runtime
-            .block_on(pool.handle().execute(73, deadline(), async {}))
-            .unwrap();
-        let until = std::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            let maintained = prometheus::gather()
-                .iter()
-                .filter(|family| {
-                    family.get_name() == "tikv_yatp_pool_keyspace_fair_queue_group_count"
-                })
-                .flat_map(|family| family.get_metric())
-                .any(|metric| {
-                    metric.get_label().iter().any(|label| {
-                        label.get_name() == "name" && label.get_value() == name.as_ref()
-                    }) && metric.get_gauge().get_value() == 1.0
-                });
-            if maintained {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < until,
-                "idle pool maintenance did not refresh group count"
-            );
-            thread::sleep(Duration::from_millis(50));
+    fn test_periodic_maintenance_runs_and_stops_while_idle() {
+        let (tick, ticks) = mpsc::channel();
+        let (stop, thread) = start_maintenance(Duration::from_millis(10), move || {
+            tick.send(()).unwrap();
+        });
+        // No submissions are needed to drive periodic maintenance.
+        for _ in 0..2 {
+            ticks.recv_timeout(Duration::from_secs(5)).unwrap();
         }
-        drop(pool);
+        stop.send(()).unwrap();
+        thread.join().unwrap();
+        while ticks.try_recv().is_ok() {}
+        assert!(matches!(
+            ticks.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
     }
 }
