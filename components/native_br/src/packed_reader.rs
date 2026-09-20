@@ -64,11 +64,13 @@ impl PackedBackupReader {
     /// Construct a reader from an already decoded manifest and the object
     /// store that contains every `content_file_refs` object. The legacy master
     /// key is used only for shards carrying the legacy exported-key property;
-    /// CMEK shards resolve their keys from the manifest metadata.
+    /// CMEK shards resolve their keys from the manifest metadata. `snapshot_ts`
+    /// defaults to `backup_ts` and must be in `[safe_ts, backup_ts]`.
     pub fn new(
         packed: &PackedBackup,
         object_dfs: Arc<dyn Dfs>,
         legacy_master_key: MasterKey,
+        snapshot_ts: Option<u64>,
     ) -> Result<Self> {
         if packed.shards.is_empty() {
             return Err(invalid_data("packed backup contains no shards"));
@@ -76,6 +78,14 @@ impl PackedBackupReader {
         if packed.unpacked {
             return Err(invalid_data(
                 "unpacked backup metadata is unsupported by the packed reader",
+            ));
+        }
+        let read_ts = snapshot_ts.unwrap_or(packed.backup_ts);
+        if read_ts < packed.safe_ts || read_ts > packed.backup_ts {
+            return Err(Error::PitrTsError(
+                read_ts,
+                packed.safe_ts,
+                packed.backup_ts,
             ));
         }
         let mut file_keys = HashMap::with_capacity(packed.content_file_refs.len());
@@ -128,7 +138,7 @@ impl PackedBackupReader {
         let keyspace_id = packed.keyspace_id;
         Ok(Self {
             keyspace_id,
-            read_ts: TimeStamp::new(packed.backup_ts),
+            read_ts: TimeStamp::new(read_ts),
             keyspace_prefix: ApiV2::get_keyspace_prefix_by_id(keyspace_id),
             io: Arc::new(PackedContentDfs::new(object_dfs, file_keys)),
             txn_chunk_manager: Arc::new(OnceLock::new()),
@@ -139,7 +149,7 @@ impl PackedBackupReader {
         })
     }
 
-    /// Return the fixed MVCC timestamp from the packed backup manifest.
+    /// Return the MVCC timestamp selected for this reader.
     pub fn read_ts(&self) -> u64 {
         self.read_ts.into_inner()
     }
@@ -607,7 +617,7 @@ mod tests {
     }
 
     fn reader_error(packed: &PackedBackup) -> String {
-        match PackedBackupReader::new(packed, Arc::new(InMemFs::new()), MasterKey::new(&[])) {
+        match PackedBackupReader::new(packed, Arc::new(InMemFs::new()), MasterKey::new(&[]), None) {
             Ok(_) => panic!("malformed packed backup was accepted"),
             Err(err) => err.to_string(),
         }
@@ -652,6 +662,28 @@ mod tests {
         rows: &[(&[u8], &[u8])],
         encryption_key: Option<cloud_encryption::EncryptionKey>,
     ) -> (ChangeSet, FileRef, String, Vec<u8>) {
+        let rows = rows
+            .iter()
+            .map(|&(key, value)| (key, 10, value))
+            .collect::<Vec<_>>();
+        packed_shard_with_versions(
+            shard_id,
+            file_id,
+            inner_key_off,
+            outer_range,
+            &rows,
+            encryption_key,
+        )
+    }
+
+    fn packed_shard_with_versions(
+        shard_id: u64,
+        file_id: u64,
+        inner_key_off: usize,
+        outer_range: Range<Vec<u8>>,
+        rows: &[(&[u8], u64, &[u8])],
+        encryption_key: Option<cloud_encryption::EncryptionKey>,
+    ) -> (ChangeSet, FileRef, String, Vec<u8>) {
         let mut builder = L0Builder::new(
             file_id,
             4096,
@@ -659,8 +691,8 @@ mod tests {
             ChecksumType::Crc32,
             encryption_key.clone(),
         );
-        for &(key, value) in rows {
-            let encoded = Value::encode_buf(0, &[], 10, value);
+        for &(key, version, value) in rows {
+            let encoded = Value::encode_buf(0, &[], version, value);
             builder
                 .add(
                     WRITE_CF,
@@ -701,6 +733,73 @@ mod tests {
             ..Default::default()
         };
         (change_set, file_ref, object_key, data.to_vec())
+    }
+
+    #[test]
+    fn test_reader_uses_requested_snapshot_ts() {
+        let keyspace_id = 2;
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let (shard, file_ref, object_key, data) = packed_shard_with_versions(
+            1,
+            101,
+            keyspace_prefix.len(),
+            outer_range(&keyspace_prefix, b"a", b"b"),
+            &[(b"a1", 20, b"new"), (b"a1", 10, b"old")],
+            None,
+        );
+        let mut packed = PackedBackup::default();
+        packed.keyspace_id = keyspace_id;
+        packed.safe_ts = 10;
+        packed.backup_ts = 20;
+        packed.shards.push(shard);
+        packed.content_file_refs.push(file_ref);
+
+        let object_dfs = Arc::new(TrackingObjectDfs {
+            runtime: InMemFs::new(),
+            objects: HashMap::from([(object_key, data)]),
+            tracker: Arc::new(FileLoadTracker::default()),
+            read_barrier: None,
+            barrier_reads: 0,
+        });
+        for (snapshot_ts, expected_ts, expected_value) in [
+            (None, 20, b"new".as_slice()),
+            (Some(20), 20, b"new".as_slice()),
+            (Some(15), 15, b"old".as_slice()),
+            (Some(10), 10, b"old".as_slice()),
+        ] {
+            let reader = PackedBackupReader::new(
+                &packed,
+                object_dfs.clone(),
+                MasterKey::new(&[]),
+                snapshot_ts,
+            )
+            .unwrap();
+            assert_eq!(reader.read_ts(), expected_ts);
+
+            let mut rows = Vec::new();
+            object_dfs
+                .get_runtime()
+                .block_on(collect_scan(&reader, b"a", b"b", |key, value| {
+                    rows.push((key.to_vec(), value.to_vec()));
+                    Ok(())
+                }))
+                .unwrap();
+            assert_eq!(rows, vec![(b"a1".to_vec(), expected_value.to_vec())]);
+        }
+
+        for snapshot_ts in [9, 21] {
+            let error = PackedBackupReader::new(
+                &packed,
+                object_dfs.clone(),
+                MasterKey::new(&[]),
+                Some(snapshot_ts),
+            )
+            .err()
+            .expect("out-of-range snapshot timestamp must be rejected");
+            assert!(error.to_string().contains(&format!(
+                "PiTR ts {snapshot_ts} is out of safe ts 10 and backup ts 20"
+            )));
+        }
     }
 
     #[test]
@@ -747,7 +846,8 @@ mod tests {
             read_barrier: Some(Arc::new(Barrier::new(2))),
             barrier_reads: 2,
         });
-        let reader = PackedBackupReader::new(&packed, object_dfs.clone(), master_key).unwrap();
+        let reader =
+            PackedBackupReader::new(&packed, object_dfs.clone(), master_key, None).unwrap();
         assert_eq!(
             reader.sample_range(b"b", b"d5").unwrap(),
             vec![
@@ -861,7 +961,8 @@ mod tests {
             barrier_reads: 0,
         });
         let reader =
-            PackedBackupReader::new(&packed, object_dfs.clone(), MasterKey::new(&[])).unwrap();
+            PackedBackupReader::new(&packed, object_dfs.clone(), MasterKey::new(&[]), None)
+                .unwrap();
         let mut rows = Vec::new();
         object_dfs
             .get_runtime()
@@ -917,6 +1018,7 @@ mod tests {
             &manifest_covering_range(b"a", b"b"),
             dfs.clone(),
             MasterKey::new(&[]),
+            None,
         )
         .unwrap();
         for (start, end) in [
@@ -947,7 +1049,8 @@ mod tests {
             size: 1,
             ..Default::default()
         });
-        let reader = PackedBackupReader::new(&packed, dfs.clone(), MasterKey::new(&[])).unwrap();
+        let reader =
+            PackedBackupReader::new(&packed, dfs.clone(), MasterKey::new(&[]), None).unwrap();
         let err = dfs
             .get_runtime()
             .block_on(collect_scan(&reader, b"a", b"b", |_, _| Ok(())))

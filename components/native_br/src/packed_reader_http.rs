@@ -345,7 +345,7 @@ mod tests {
         packed.shards.push(shard);
         packed.shards.push(next_shard);
         let reader =
-            PackedBackupReader::new(&packed, Arc::new(InMemFs::new()), MasterKey::new(&[]))
+            PackedBackupReader::new(&packed, Arc::new(InMemFs::new()), MasterKey::new(&[]), None)
                 .unwrap();
         Arc::new(PackedReaderHttpServer::new(reader, 2).unwrap())
     }

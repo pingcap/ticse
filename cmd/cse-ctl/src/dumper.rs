@@ -37,6 +37,11 @@ pub struct DumperArgs {
     #[clap(long)]
     pub legacy_encryption: bool,
 
+    /// MVCC timestamp to export. It must be between the packed backup's
+    /// `safe_ts` and `backup_ts`, inclusive. Defaults to `backup_ts`.
+    #[clap(long)]
+    pub snapshot: Option<u64>,
+
     /// Number of worker threads in the dedicated scan runtime.
     /// This limits parallel execution, not the number of live snapshots.
     #[clap(long, default_value_t = DEFAULT_PACKED_SCAN_CONCURRENCY)]
@@ -84,7 +89,7 @@ fn initialize_server(args: &DumperArgs) -> Result<PackedReaderHttpServer> {
     let metadata_key = metadata_object_key(&args.metadata_url, &dfs.get_storage_name())?;
     let packed = load_manifest(dfs.as_ref(), metadata_key)?;
     let legacy_master_key = load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)?;
-    let reader = PackedBackupReader::new(&packed, dfs, legacy_master_key)?;
+    let reader = PackedBackupReader::new(&packed, dfs, legacy_master_key, args.snapshot)?;
     Ok(PackedReaderHttpServer::new(reader, args.scan_concurrency)?)
 }
 
@@ -217,6 +222,7 @@ mod tests {
             metadata_url: "bucket/backup.meta".to_owned(),
             unix_socket: PathBuf::from("/tmp/cse-packed-test.sock"),
             legacy_encryption: false,
+            snapshot: None,
             scan_concurrency: 0,
         })
         .unwrap_err();

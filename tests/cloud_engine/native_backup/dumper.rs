@@ -96,7 +96,7 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
     let (_, packed) = runtime.block_on(pack.execute(&backup_path)).unwrap();
 
     // Serve the packed backup through the same native_br HTTP server as cse-ctl.
-    let reader = PackedBackupReader::new(&packed, content_dfs, MasterKey::new(&[])).unwrap();
+    let reader = PackedBackupReader::new(&packed, content_dfs, MasterKey::new(&[]), None).unwrap();
     let server = PackedReaderHttpServer::new(reader, 2).unwrap();
     let socket_dir = TempDir::new().unwrap();
     let socket_path = socket_dir.path().join("packed.sock");

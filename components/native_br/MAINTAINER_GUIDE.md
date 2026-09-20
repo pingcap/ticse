@@ -151,8 +151,9 @@ beyond their interactions with complex flows.
 `PackedBackupReader` is the narrow storage boundary used by offline tools.
 It accepts one half-open TiDB inner-key range, adds the API V2 keyspace prefix
 recorded in the packed manifest, and streams visible raw key-value pairs at
-`backup_ts`. Emitted keys have the prefix removed again. The reader does not
-parse TiDB schema, table IDs, or row values.
+`backup_ts` by default. Callers may select a timestamp in the inclusive
+`[safe_ts, backup_ts]` range. Emitted keys have the prefix removed again. The
+reader does not parse TiDB schema, table IDs, or row values.
 
 The caller supplies the process-wide legacy master key when constructing the
 reader. Shards carrying the legacy exported-key property use that key, while
@@ -176,7 +177,9 @@ Its worker-thread count limits parallel execution across requests, not the
 number of snapshots retained by tasks waiting on I/O or HTTP backpressure.
 
 `cse-ctl dumper` loads one fixed metadata path, manifest, legacy master key, and
-reader before starting native_br's `PackedReaderHttpServer`. The metadata path
+reader before starting native_br's `PackedReaderHttpServer`. Its optional
+`--snapshot` argument selects a timestamp in the manifest's inclusive
+`[safe_ts, backup_ts]` range. The metadata path
 uses the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
 copy-packed and restore-packed APIs. Its storage name must match the DFS
 environment configuration; the object key includes any DFS prefix. The DFS

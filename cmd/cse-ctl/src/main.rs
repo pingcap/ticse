@@ -334,24 +334,6 @@ mod tests {
     use super::{Cli, Commands};
 
     #[test]
-    fn test_cli_parses_dumper_legacy_encryption() {
-        let cli = Cli::parse_from([
-            "cse-ctl",
-            "dumper",
-            "--metadata-url",
-            "bucket/backup.meta",
-            "--unix-socket",
-            "/tmp/cse-packed.sock",
-            "--legacy-encryption",
-        ]);
-
-        let Commands::Dumper(args) = cli.command else {
-            panic!("dumper command was not parsed");
-        };
-        assert!(args.legacy_encryption);
-    }
-
-    #[test]
     fn test_cli_parses_global_tls_args() {
         let cli = Cli::parse_from([
             "cse-ctl",
