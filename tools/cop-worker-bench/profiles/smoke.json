@@ -1,0 +1,13 @@
+{
+  "threads": 2,
+  "victim_rows": 1000,
+  "offender_rows": 10000,
+  "victim_qps": 2.0,
+  "offender_qps": 8.0,
+  "steady_secs": 3.0,
+  "burst_secs": 3.0,
+  "recovery_secs": 3.0,
+  "drain_secs": 5.0,
+  "timeout_ms": 3000,
+  "on_slice_us": 1000
+}
