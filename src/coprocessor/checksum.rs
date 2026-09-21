@@ -73,10 +73,11 @@ impl<S: Snapshot> ChecksumContext<S> {
             snap,
             start_ts,
             req_ctx.bypass_locks.clone(),
+            req_ctx.access_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
             false,
-        )
-        .with_read_reschedule_options(read_reschedule_options);
+            read_reschedule_options,
+        );
         info!("checksum ranges"; "ranges" => ?ranges);
         let scanner = RangesScanner::new(RangesScannerOptions {
             storage: TikvStorage::new(store, false),

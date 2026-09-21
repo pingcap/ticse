@@ -66,8 +66,12 @@ fn bench_point_check(c: &mut Criterion) {
                     &key,
                     1.into(),
                     &ts_set,
+                    // Committed locks cannot be in the memory lock table,
+                    // so no committed_locks hints are needed.
+                    &TsSet::Empty,
                     IsolationLevel::Si,
                 )
+                .map(|_| ())
             });
         })
     });
@@ -98,8 +102,12 @@ fn bench_range_check(c: &mut Criterion) {
                     key,
                     1.into(),
                     &ts_set,
+                    // Committed locks cannot be in the memory lock table,
+                    // so no committed_locks hints are needed.
+                    &TsSet::Empty,
                     IsolationLevel::Si,
                 )
+                .map(|_| ())
             });
         })
     });
