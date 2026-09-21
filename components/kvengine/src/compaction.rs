@@ -63,6 +63,7 @@ use crate::{
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
+    engine::GcStatesSource,
     metrics::{
         ENGINE_COMPACTION_PROCESS_BYTES_TOTAL, ENGINE_COMPACTION_PROCESS_ROWS_TOTAL,
         ENGINE_COMPACTION_RESULT_COUNTER, ENGINE_COMPACTION_TASK_HANDLED_BYTES_THROUGHPUT,
@@ -1212,13 +1213,21 @@ macro_rules! try_set_alloc_ids_for_request {
 const MAX_COMPACTION_EXPAND_SIZE: u64 = 256 * 1024 * 1024;
 
 impl Engine {
+    /// Selects Legacy or Snapshot for the polling-only path, returning whether
+    /// Legacy was previously selected.
     pub fn set_fallback_to_legacy_gc_api(&self, fallback: bool) -> bool {
         let mut cache = self.cluster_gc_states.write().unwrap();
-        std::mem::replace(&mut cache.legacy, fallback)
+        let was_legacy = cache.source == GcStatesSource::Legacy;
+        cache.source = if fallback {
+            GcStatesSource::Legacy
+        } else {
+            GcStatesSource::Snapshot
+        };
+        was_legacy
     }
 
     pub fn fallback_to_legacy_gc_api(&self) -> bool {
-        self.cluster_gc_states.read().unwrap().legacy
+        self.cluster_gc_states.read().unwrap().source == GcStatesSource::Legacy
     }
 
     #[deprecated(note = "Legacy code kept for fallback.")]
@@ -1325,6 +1334,9 @@ impl Engine {
         let old = {
             let mut cache = self.cluster_gc_states.write().unwrap();
             cache.generation += 1;
+            if cache.source != GcStatesSource::Legacy {
+                cache.source = GcStatesSource::Snapshot;
+            }
             std::mem::replace(&mut cache.states, gc_states.keyspace_gc_states)
         };
         drop(old);
@@ -1339,9 +1351,10 @@ impl Engine {
     }
 
     /// Applies ordered changes for the current writer. A new subscription
-    /// replaces the old view with its first batch; later batches update
-    /// only changed scopes. Returns false if another writer or shutdown has
-    /// invalidated this generation.
+    /// replaces the old view and selects Watch with its first chunk; later
+    /// batches update only changed scopes. Missing default remains unknown
+    /// throughout the subscription. Returns false if another writer or shutdown
+    /// has invalidated this generation.
     pub fn apply_gc_states_changes(
         &self,
         generation: u64,
@@ -1376,7 +1389,7 @@ impl Engine {
             }
             let old = reset.then(|| std::mem::take(&mut cache.states));
             reset = false;
-            cache.legacy = false;
+            cache.source = GcStatesSource::Watch;
             for change in changes.by_ref().take(256) {
                 match change {
                     txn_types::GcStateChange::Upsert(state) => {
@@ -1402,7 +1415,7 @@ impl Engine {
             if cache.generation != generation {
                 return false;
             }
-            cache.legacy = false;
+            cache.source = GcStatesSource::Snapshot;
             std::mem::replace(&mut cache.states, states.keyspace_gc_states)
         };
         drop(old);
@@ -1416,7 +1429,7 @@ impl Engine {
         if cache.generation != generation {
             return false;
         }
-        cache.legacy = true;
+        cache.source = GcStatesSource::Legacy;
         true
     }
 
@@ -1454,7 +1467,7 @@ impl Engine {
     /// Publishes a legacy polling result while its owner is still active.
     pub fn update_legacy_gc_safe_point(&self, generation: u64, ts: u64) -> bool {
         let cache = self.cluster_gc_states.read().unwrap();
-        if cache.generation != generation || !cache.legacy {
+        if cache.generation != generation || cache.source != GcStatesSource::Legacy {
             return false;
         }
         #[allow(deprecated)]
@@ -1465,7 +1478,7 @@ impl Engine {
     /// Resolves the effective GC boundary from one coherent source view.
     pub fn get_gc_safe_point(&self, keyspace_id: u32) -> TimeStamp {
         let cache = self.cluster_gc_states.read().unwrap();
-        if cache.legacy {
+        if cache.source == GcStatesSource::Legacy {
             #[allow(deprecated)]
             return self.get_keyspace_gc_safepoint_v2(keyspace_id).into();
         }
@@ -1482,7 +1495,11 @@ impl Engine {
                 }
             })
             .or_else(|| {
-                if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID {
+                // Watch can deliver null before an independently managed default.
+                // Only a complete snapshot permits the default-missing fallback.
+                if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID
+                    && cache.source == GcStatesSource::Snapshot
+                {
                     null_keyspace_gc_state.map(|gc_state| gc_state.gc_safe_point)
                 } else {
                     None

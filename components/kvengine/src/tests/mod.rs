@@ -329,6 +329,129 @@ fn test_destroy_range() {
     wait_for_destroying_range();
 }
 
+fn gc_state(id: u32, independent: bool, ts: u64) -> GcState {
+    GcState::new(
+        id,
+        independent,
+        ts.into(),
+        ts.into(),
+        vec![],
+        Instant::now(),
+    )
+}
+
+#[test]
+fn test_gc_watch_default_requires_its_own_state() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    let (engine, _) = new_test_engine();
+    let generation = engine.new_gc_states_generation();
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        true,
+        vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+
+    // Further responses cannot prove that default uses unified GC.
+    assert!(
+        engine.apply_gc_states_changes(generation, false, vec![Upsert(gc_state(1, true, 40))],)
+    );
+    assert!(engine.apply_gc_states_changes(generation, false, vec![]));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        false,
+        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    assert!(engine.apply_gc_states_changes(generation, false, vec![Removed(DEFAULT_KEYSPACE_ID)],));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        false,
+        vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 110))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+
+    // Known unified scopes retain their own value when null is absent.
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        false,
+        vec![
+            Removed(NULL_KEYSPACE_ID),
+            Upsert(gc_state(DEFAULT_KEYSPACE_ID, false, 10)),
+            Upsert(gc_state(2, false, 20)),
+        ],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 20);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+}
+
+#[test]
+fn test_gc_watch_default_waits_for_its_state_after_reconnect() {
+    use txn_types::GcStateChange::Upsert;
+
+    let (engine, _) = new_test_engine();
+    let generation = engine.new_gc_states_generation();
+    assert!(engine.apply_gc_states_changes(
+        generation,
+        true,
+        vec![
+            Upsert(gc_state(NULL_KEYSPACE_ID, false, 90)),
+            Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10)),
+        ],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+
+    let next = engine.advance_gc_states_generation(generation).unwrap();
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+    assert!(engine.apply_gc_states_changes(
+        next,
+        true,
+        vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert!(engine.apply_gc_states_changes(
+        next,
+        false,
+        vec![Upsert(gc_state(DEFAULT_KEYSPACE_ID, true, 10))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+}
+
 #[test]
 fn test_gc_watch_changes_preserve_order_and_fence_old_generations() {
     use txn_types::GcStateChange::{Removed, Upsert};
@@ -358,7 +481,7 @@ fn test_gc_watch_changes_preserve_order_and_fence_old_generations() {
     assert_eq!(engine.get_gc_safe_point(2).into_inner(), 30);
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
-        30
+        0
     );
     assert_eq!(engine.get_gc_safe_point(3).into_inner(), 0);
 
@@ -385,6 +508,81 @@ fn test_gc_watch_changes_preserve_order_and_fence_old_generations() {
     ));
     assert!(!engine.use_legacy_gc_states(generation));
     assert_eq!(engine.get_gc_safe_point(2).into_inner(), 40);
+}
+
+#[test]
+fn test_gc_states_publication_fences_default_read_policy() {
+    use txn_types::GcStateChange::{Removed, Upsert};
+
+    let (engine, _) = new_test_engine();
+    let snapshot = || {
+        ClusterGcStates::new(
+            std::iter::once((NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, false, 90))).collect(),
+            Instant::now(),
+        )
+    };
+    let polling = engine.new_gc_states_generation();
+    assert!(engine.replace_gc_states_cache(polling, snapshot()));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    // A candidate subscription keeps the published snapshot's read policy.
+    let watch = engine.advance_gc_states_generation(polling).unwrap();
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+    assert!(!engine.apply_gc_states_changes(polling, true, vec![]));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+    assert!(engine.apply_gc_states_changes(
+        watch,
+        true,
+        vec![Upsert(gc_state(NULL_KEYSPACE_ID, false, 100))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert!(!engine.replace_gc_states_cache(polling, snapshot()));
+    assert!(!engine.use_legacy_gc_states(polling));
+    assert!(!engine.update_legacy_gc_safe_point(polling, 200));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+
+    // Reserving a polling generation also leaves the Watch view intact.
+    let polling = engine.new_gc_states_generation();
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert!(!engine.apply_gc_states_changes(watch, false, vec![Removed(NULL_KEYSPACE_ID)]));
+    assert!(engine.replace_gc_states_cache(polling, snapshot()));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+    assert!(!engine.apply_gc_states_changes(watch, true, vec![]));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    // The polling-only full-cache helper also publishes a complete snapshot.
+    let watch = engine.new_gc_states_generation();
+    assert!(engine.apply_gc_states_changes(watch, true, vec![]));
+    engine.update_cluster_gc_states_cache(snapshot());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
 }
 
 #[test]
@@ -601,6 +799,65 @@ fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 90);
     assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
     assert_eq!(engine.get_gc_safe_point(8).into_inner(), 90);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    let snapshot = || {
+        ClusterGcStates::new(
+            std::iter::once((NULL_KEYSPACE_ID, gc_state(NULL_KEYSPACE_ID, false, 100))).collect(),
+            Instant::now(),
+        )
+    };
+    engine.update_cluster_gc_states_cache(snapshot());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
+    assert!(engine.set_fallback_to_legacy_gc_api(false));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
+
+    assert!(!engine.set_fallback_to_legacy_gc_api(true));
+    let generation = engine.new_gc_states_generation();
+    assert!(engine.replace_gc_states_cache(generation, snapshot()));
+    assert!(!engine.fallback_to_legacy_gc_api());
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    assert!(!engine.update_legacy_gc_safe_point(generation, 200));
+
+    // Watch takeover hides both legacy v1 and v2 caches in the same publication.
+    assert!(engine.use_legacy_gc_states(generation));
+    assert!(engine.update_legacy_gc_safe_point(generation, 110));
+    let watch = engine.advance_gc_states_generation(generation).unwrap();
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        110
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
+    assert!(engine.apply_gc_states_changes(
+        watch,
+        true,
+        vec![txn_types::GcStateChange::Upsert(gc_state(
+            NULL_KEYSPACE_ID,
+            false,
+            120
+        ))],
+    ));
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
+    assert!(!engine.update_legacy_gc_safe_point(generation, 200));
+    assert!(!engine.fallback_to_legacy_gc_api());
 }
 
 #[test]

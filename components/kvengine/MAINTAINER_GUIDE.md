@@ -957,12 +957,15 @@ Why:
 
 ### 15.4 Safe Point Integration
 
-- Compaction resolves effective safe points through `get_gc_safe_point`; unknown
-  ordinary keyspaces return zero, while unified/default scopes retain null-scope
-  resolution. Keyspace id comes from the shard range prefix.
-- The shared cache fences writers by generation under its read/write lock. Watch
-  applies ordered changes in bounded chunks; accepting a new subscription resets
-  the view with its first valid batch. Replaced maps are destroyed outside locks.
+- Compaction resolves effective safe points through `get_gc_safe_point`. Watch
+  returns zero for missing keyspaces, including default, throughout a subscription
+  and after removal. Known unified scopes resolve through null; a complete
+  Snapshot retains the default-missing fallback to null. Keyspace id comes from
+  the shard range prefix.
+- The shared cache publishes its source/read policy and data under one lock,
+  fenced by generation. Reserving a generation preserves the readable view.
+  Watch resets the view and selects Watch with its first valid chunk; full
+  polling publication selects Snapshot. Replaced maps are destroyed outside locks.
 - Legacy cache updates affect GC only while the source selector enables legacy.
   Raw scope snapshots are for metrics; they are not effective GC boundaries.
 

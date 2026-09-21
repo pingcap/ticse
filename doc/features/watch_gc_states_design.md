@@ -12,7 +12,7 @@
 
 - 改造前，CSE 的 `rfstore::PdRunner` 周期调用 `GetAllKeyspacesGCStates`，将整个 `ClusterGcStates` 交给 kvengine；默认更新周期为 60 秒。开关关闭时保留该路径。参见 [PD worker](../../components/rfstore/src/store/worker/pd.rs) 与 [缓存读写](../../components/kvengine/src/compaction.rs)。
 - 改造前，kvengine 使用 `RollingRetriever<Arc<ClusterGcStates>>` 保存全量状态。GC 决策读取 `gc_safe_point` 和 `is_keyspace_level_gc`，未使用解析得到的 txn safe point 或 barrier 列表。
-- 当前缺失普通 keyspace 时返回零；unified GC 需要结合 null scope 解析；default keyspace 与 null scope 不同。新实现必须保留这些规则，不能把所有 keyspace 都视为独立 GC。
+- 缺失普通 keyspace 时返回零；unified GC 需要结合 null scope 解析。default keyspace 可以独立管理 GC，与 null scope 不同：Watch 中缺失 default 时也必须返回零；完整 GetAll Snapshot 保留 default 缺失时回退 null 的既有行为。已知 default 的独立或 unified 状态仍按其自身标记解析。
 - Watch 请求只有 header 和 `skip_loading_initial`，没有过滤条件或恢复游标。响应包含有序的 upsert/removed，没有 revision、初始加载完成标记或应用层心跳。首次连接与重连都应设置 `skip_loading_initial=false`。参见 [协议](https://github.com/pingcap/kvproto/blob/65b4e27a438d/proto/pdpb.proto)。
 - PD 初始扫描并非全局原子快照，可与实时变化交错；服务端保证单个 keyspace 不出现较新状态之后又发送较旧状态的情况。不能把第一条响应、空响应或短暂无消息视为初始加载结束。
 - Watch 刻意省略 barriers。客户端消费 PD 已计算的 effective safe points，不应自行根据 barrier TTL 推算 GC 边界；Watch 的空 barrier 列表也不能用于证明没有 barrier。
@@ -38,7 +38,7 @@ flowchart LR
 
 建议将当前整张不可变 HashMap 发布方式改为共享缓存上的短时读写锁，避免每批增量复制全量状态。批量更新只修改涉及的条目，禁止持锁做网络请求、await、日志格式化或全量指标遍历；查询在同一个读锁内读取 keyspace 和 null scope。现有 GC 决策集中在 compaction/后台调度，先使用这一简单实现并验证锁竞争，不在首版预先引入分片锁或持久化 map。
 
-缓存仅提供三个必要操作：原有 `get_gc_safe_point` 查询、为 GetAll 路径提供的全量替换，以及当前 generation 的批量增量应用。全量替换在锁外构建 map，短时持锁交换，旧 map 在锁外释放；开始新的 Watch generation 使用同样的交换方式安装空 map，并在同一临界区应用第一批状态。generation 校验与增量写入在同一临界区完成，防止检查后重建引起旧响应写入新缓存。
+缓存仅提供三个必要操作：原有 `get_gc_safe_point` 查询、为 GetAll 路径提供的全量替换，以及当前 generation 的批量增量应用。缓存以内部 `Snapshot`、`Watch`、`Legacy` 来源记录当前已发布视图的读取规则，不跟随 rfstore 正在尝试的 API 改变。成功全量发布在同一锁内选择 Snapshot 并交换 map；接纳 Watch 首响应时，在校验 generation 后同一锁内清空旧 map、选择 Watch 并应用第一个有界 chunk，后续批次保持 Watch。旧 map 在锁外释放。仅预留或推进 generation 不改变旧视图及其读取规则；过期响应的数据和来源变更一起拒绝。轮询专用的旧全量更新入口保留显式 Legacy 选择，直到原有 selector 关闭它。
 
 现有全量路径里的 unified-GC warning 扫描、debug 日志构造和指标扫描都不能在每次增量时原样执行。warning 与日志只处理变化条目；safe point 指标按本地可报告 keyspace 集合进行查询，并保留存储大小阈值及旧标签清理规则。流接收循环不执行慢 I/O，也不引入无界事件队列。
 
@@ -46,7 +46,7 @@ flowchart LR
 
 建议以单个同步任务串行消费当前 stream，并给每次订阅分配本地 generation。切换 stream 或数据源后，旧任务、旧响应和在途全量请求不得再修改当前视图。此 generation 仅是 CSE 的隔离机制，不是 PD 的 revision 或恢复游标。
 
-已确认在新一代订阅开始时安装空缓存，逐条应用 initial/live 状态；缺失条目按既有 scope 解析规则保守处理，普通未知 keyspace 返回零，代价是恢复期间相关 keyspace 暂停推进 GC。这样不需要假设存在 initial-end，也不会永久保留重连前已失效的 scope。旧缓存的释放应在锁外进行，避免大规模析构阻塞读者。决策理由见 [ADR](../../docs/adr/0001-gc-watch-recovery.md)。
+已确认在接纳新一代订阅首响应时安装空缓存，逐条应用 initial/live 状态；Watch 中普通未知 keyspace 和未知 default 都返回零，代价是恢复期间相关 keyspace 暂停推进 GC。该规则适用于整个订阅生命周期，包括 removed(default) 之后；不能从首响应、空响应或静默推断初始加载完成。default 的 unified 标记到达后才可解析到 null，独立标记则使用自己的 safe point。已知状态在 null 缺失时的既有行为不变。这样不需要假设存在 initial-end，也不会永久保留重连前已失效的 scope。旧缓存的释放应在锁外进行，避免大规模析构阻塞读者。决策理由见 [ADR](../../docs/adr/0001-gc-watch-recovery.md)。
 
 建议在断线退避期间保留最近已接收状态；在下一次收到有效响应、接纳新一代订阅时，原子地使旧缓存失效并应用第一批状态，其余条目逐条恢复。这与首版 scope/mode 不变、safe point 单调推进的前提一致，不需要保留旧视图等待不存在的 initial-end。旧订阅终止后不再允许任何迟到响应写缓存。
 
@@ -108,7 +108,7 @@ Legacy 继续使用既有缓存与查询规则，保持现有 `enable_safe_point
 
 动态新建 unified keyspace 的缺口具体指该 keyspace 未被本次初始扫描覆盖，例如在扫描完成后才创建。初始扫描会为已有 unified keyspace 发送 `is_keyspace_level_gc=false` 的标记；后续 live 更新只发布实际推进的 GC scope，统一边界推进时发布的是 null scope，不会为每个 unified keyspace 补发标记。创建元数据又尚未触发生命周期 upsert，所以 CSE 虽能收到全局 safe point，却不知道这个新 keyspace 应使用它。未知普通 keyspace 不能直接回退到全局边界，否则可能将尚未发现的独立 GC keyspace 按过高边界回收。若创建恰好发生在初始扫描期间，仍可能被扫描覆盖，因此不能绝对表述为“订阅建立以后新建的都收不到状态”。
 
-自然断线重连时会丢弃旧代缓存，重新加载当前有效状态，从而清除当时已失效的条目。但健康流可以长期不断开，因此自然重连不是有时间上限的生命周期同步机制。普通 keyspace 的缺失规则与 default/null 的既有特殊解析规则仍保持区分。
+自然断线重连时会丢弃旧代缓存，重新加载当前有效状态，从而清除当时已失效的条目。但健康流可以长期不断开，因此自然重连不是有时间上限的生命周期同步机制。Watch 缺失 default 时始终保守返回零；完整 Snapshot 的 default 缺失回退 null 规则不适用于分批恢复。
 
 PD 正常的 DISABLED → ENABLED 转换不重置 safe point；已核实的物理删除路径只删除 keyspace metadata/name mapping。上述事实支持同 scope 的单调性论证，但不能扩展成对任意外部恢复或状态重置操作的承诺。GC 管理模式变更、显式复用 keyspace ID 并重置其 GC 状态等需求，必须重新审查缓存有效性。
 
@@ -138,7 +138,7 @@ PD 正常的 DISABLED → ENABLED 转换不重置 safe point；已核实的物�
 
 ## 验证计划
 
-- 协议消费：多批 initial、initial/live 交错、同响应重复 scope、upsert/removed 顺序、缺失 scope、null/default/unified 解析。
+- 协议消费：多批 initial、initial/live 交错、同响应重复 scope、upsert/removed 顺序、缺失 scope、null/default/unified 解析。独立 default 在重连时必须呈现 10 → 0 → 10，即使首批 null 已到 100；通过真实 compaction 验证读取时间戳 50 仍能取得版本 20，并验证 default 自身 safe point 推进后正常 GC。
 - 恢复与兼容：初始加载中断、EOF、切主、慢消费者、无消息的健康流、退出取消、旧 generation 响应拒绝、三级能力降级与恢复；普通错误不得触发降级。
 - 配置：默认关闭时无 Watch RPC、能力探测或后台任务，保持既有 GetAll → Legacy 行为；显式开启时才尝试三级路径，覆盖旧版 PD 的降级与后续升级重探测。
 - 启动配置：默认值及 TOML 解析正确，在线修改明确拒绝；重启后切换 Watch 与原轮询路径，不遗留旧进程订阅。

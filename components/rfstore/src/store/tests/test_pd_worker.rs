@@ -22,7 +22,7 @@ use security::GetSecurityManager;
 use tempfile::TempDir;
 use tikv_util::{box_err, time::Instant};
 use tokio::sync::Mutex;
-use txn_types::{ClusterGcStates, GcState, NULL_KEYSPACE_ID};
+use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 use yatp::task::future;
 
 use crate::{
@@ -337,7 +337,7 @@ impl PdClient for WatchPdClient {
 fn watch_upsert(id: u32, point: u64) -> txn_types::GcStateChange {
     txn_types::GcStateChange::Upsert(GcState::new(
         id,
-        true,
+        id != NULL_KEYSPACE_ID,
         point.into(),
         point.into(),
         vec![],
@@ -440,6 +440,66 @@ fn test_gc_watch_reconnect_discards_absent_scopes_without_falling_back() {
 }
 
 #[test]
+fn test_gc_watch_default_waits_for_split_initial_and_reconnect_responses() {
+    let pd = Arc::new(WatchPdClient::new());
+    let first = pd.stream();
+    let next = pd.stream();
+    let suite = TestPdRunnerSuite::with_config(
+        pd.clone(),
+        Config {
+            enable_watch_gc_states: true,
+            ..Config::default()
+        },
+    );
+    let engine = &suite.engines.kv;
+
+    // Null's response cannot determine default's independently managed boundary.
+    first
+        .unbounded_send(Ok(vec![watch_upsert(NULL_KEYSPACE_ID, 90)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 90);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    first
+        .unbounded_send(Ok(vec![watch_upsert(DEFAULT_KEYSPACE_ID, 10)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
+
+    // Keep the old view until the new subscription has a valid first response.
+    drop(first);
+    wait_for_gc(|| pd.watch_calls.load(Ordering::SeqCst) == 2);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        10
+    );
+    next.unbounded_send(Ok(vec![watch_upsert(NULL_KEYSPACE_ID, 100)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 100);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    next.unbounded_send(Ok(vec![watch_upsert(DEFAULT_KEYSPACE_ID, 10)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
+
+    // Removal leaves default unknown even as subsequent null updates arrive.
+    next.unbounded_send(Ok(vec![
+        txn_types::GcStateChange::Removed(DEFAULT_KEYSPACE_ID),
+        watch_upsert(NULL_KEYSPACE_ID, 110),
+    ]))
+    .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 110);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    assert_eq!(pd.poll_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn test_gc_watch_capability_probe_keeps_polling_until_valid_response() {
     let pd = Arc::new(WatchPdClient::new());
     let first = pd.stream();
@@ -514,6 +574,28 @@ fn test_gc_watch_falls_back_to_legacy_and_recovers() {
 #[test]
 fn test_gc_watch_takeover_cancels_delayed_polling_response() {
     let pd = Arc::new(WatchPdClient::new());
+    let snapshot = |point: u64| {
+        let now = Instant::now();
+        ClusterGcStates::new(
+            HashMap::from_iter([(
+                NULL_KEYSPACE_ID,
+                GcState::new(
+                    NULL_KEYSPACE_ID,
+                    false,
+                    point.into(),
+                    point.into(),
+                    vec![],
+                    now,
+                ),
+            )]),
+            now,
+        )
+    };
+    let initial = snapshot(90);
+    pd.poll_results
+        .lock()
+        .unwrap()
+        .push_back(Box::pin(async move { Ok(initial) }));
     let suite = TestPdRunnerSuite::with_config(
         pd.clone(),
         Config {
@@ -521,7 +603,14 @@ fn test_gc_watch_takeover_cancels_delayed_polling_response() {
             ..Config::default()
         },
     );
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(1).into_inner() == 10);
+    let engine = &suite.engines.kv;
+    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 90);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    // Leave a newer complete snapshot pending while probing Watch capability.
     let (delayed, receive) = futures::channel::oneshot::channel::<ClusterGcStates>();
     pd.poll_results
         .lock()
@@ -534,19 +623,36 @@ fn test_gc_watch_takeover_cancels_delayed_polling_response() {
         .unwrap();
     wait_for_gc(|| pd.poll_calls.load(Ordering::SeqCst) >= 2);
     let probe = pd.stream();
-    probe.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
-    wait_for_gc(|| suite.engines.kv.get_gc_safe_point(2).into_inner() == 30);
-    let now = Instant::now();
-    let obsolete = ClusterGcStates::new(
-        HashMap::from_iter([(1, GcState::new(1, true, 99.into(), 99.into(), vec![], now))]),
-        now,
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        90
+    );
+
+    // The first null-only response switches both the map and its read policy.
+    probe
+        .unbounded_send(Ok(vec![watch_upsert(NULL_KEYSPACE_ID, 100)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner() == 100);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
     );
     assert!(
-        delayed.send(obsolete).is_err(),
+        delayed.send(snapshot(200)).is_err(),
         "takeover must drop pending polling"
     );
-    assert_eq!(suite.engines.kv.get_gc_safe_point(1).into_inner(), 0);
-    assert_eq!(suite.engines.kv.get_gc_safe_point(2).into_inner(), 30);
+    // A later response is a processing barrier after the obsolete poll is released.
+    probe.unbounded_send(Ok(vec![watch_upsert(2, 30)])).unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(2).into_inner() == 30);
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        0
+    );
+    probe
+        .unbounded_send(Ok(vec![watch_upsert(DEFAULT_KEYSPACE_ID, 10)]))
+        .unwrap();
+    wait_for_gc(|| engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner() == 10);
 }
 
 #[test]

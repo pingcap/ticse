@@ -1154,10 +1154,13 @@ PD tasks issued by rfstore.
 When enabled, one store-owned task selects Watch, GetAll, or Legacy. Only explicit
 unsupported-API errors lower capability; transient failures reconnect with initial
 loading. Fallback probes leave polling active until a valid first response, then
-cancel older requests and fence their generation. No periodic GetAll runs during
-a healthy Watch. The owner synchronously drops the task at shutdown, because an
-executor may stop before an asynchronous abort is polled. The legacy v2 watcher
-uses one isolated thread only after fallback: its synchronous RPCs must never
+cancel older requests and fence their generation. Kvengine's published source
+changes with accepted data, not attempted RPCs: Watch keeps missing default at
+zero until its own state arrives; complete GetAll snapshots retain its null
+fallback. No periodic GetAll runs during a healthy Watch. The owner synchronously
+drops the task at shutdown, because an executor may stop before an asynchronous
+abort is polled. The legacy v2 watcher uses one isolated thread only after
+fallback: its synchronous RPCs must never
 block Watch or the shared executor. Its Tokio thread driver permits the legacy
 client's nested synchronous futures executor. Shutdown signals abort without
 joining; the current synchronous RPC may finish before cancellation takes effect.

@@ -2329,11 +2329,20 @@ mod tests {
     }
 }
 
-/// The source selector and state map share one lock so readers cannot mix a
-/// legacy source with a newly accepted Watch generation.
+/// The read policy of the published GC view, independent of pending RPCs.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) enum GcStatesSource {
+    #[default]
+    Snapshot,
+    Watch,
+    Legacy,
+}
+
+/// The source selector and state map share one lock so readers cannot combine
+/// a new view with the previous source's missing-scope rules.
 #[derive(Default)]
 pub(crate) struct GcStatesCache {
     pub generation: u64,
-    pub legacy: bool,
+    pub source: GcStatesSource,
     pub states: collections::HashMap<u32, GcState>,
 }
