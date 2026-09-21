@@ -24,7 +24,8 @@ when you work in this directory.
 Common commands are:
 
 ```bash
-make build     # Build a development binary.
+make build     # Build the debug binary.
+make release   # Build the optimized release binary.
 make format    # Format Rust code.
 make clippy    # Run the repository lint suite.
 ```
