@@ -12,7 +12,7 @@ use std::{
     sync::{Arc, Mutex as StdMutex},
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures::future::try_join_all;
 use schema::schema::StorageClass;
 use tikv_util::time::Instant;
@@ -153,10 +153,9 @@ impl PrefetchBuffer {
         Ok(range.start + pos)
     }
 
-    /// Reads `[off, off + len)` of `file_id`, stitching across segments when
-    /// the range spans more than one. The cursor only moves forward;
-    /// skipping over segments is normal and cheap, moving backwards is an
-    /// error.
+    /// Reads `[off, off + len)` of `file_id` from one segment. The cursor only
+    /// moves forward; skipping over segments is normal and cheap, moving
+    /// backwards is an error.
     async fn read(&mut self, file_id: u64, off: u64, len: usize) -> Result<Bytes> {
         let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
@@ -182,39 +181,17 @@ impl PrefetchBuffer {
             Some(cursor_index) => self.skip_forward(cursor_index, target_index),
         }
 
-        let mut remaining_len = len;
-        let mut index = target_index;
-        let mut read_off = off;
-        let mut stitched: Option<BytesMut> = None;
-        loop {
-            let segment_data = self.wait_for_segment(index).await?;
-            let begin = (read_off - self.segments[index].start_off) as usize;
-            let take_len = remaining_len.min(segment_data.len() - begin);
-            let chunk = segment_data.slice(begin..begin + take_len);
-            remaining_len -= take_len;
-            // Common case: the whole range sits in one segment, so no copy.
-            if remaining_len == 0 && stitched.is_none() {
-                return Ok(chunk);
-            }
-            let stitched_buf = stitched.get_or_insert_with(|| BytesMut::with_capacity(len));
-            stitched_buf.extend_from_slice(&chunk);
-            if remaining_len == 0 {
-                return Ok(stitched_buf.split().freeze());
-            }
-            // A blob value can be larger than one segment. Walk on, which also
-            // advances the cursor, so the prefetch window keeps ahead.
-            read_off += take_len as u64;
-            if index + 1 >= self.segments.len() {
-                return Err(Error::IaMgr(format!(
-                    "prefetch: file {file_id} read of {len} bytes at {off} ran past the last \
-                     segment"
-                )));
-            }
-            self.release_segment(index);
-            self.spawn_fetch(index + self.window.len());
-            index += 1;
-            self.cursor = Some(index);
+        let segment_data = self.wait_for_segment(target_index).await?;
+        let begin = (off - self.segments[target_index].start_off) as usize;
+        // Segment boundaries only land on block starts, and every read is one
+        // block or one blob entry, so a read never crosses one. A crossing read
+        // means that invariant broke; fail instead of stitching over it.
+        if begin + len > segment_data.len() {
+            return Err(Error::IaMgr(format!(
+                "prefetch: file {file_id} read of {len} bytes at {off} crosses a segment boundary"
+            )));
         }
+        Ok(segment_data.slice(begin..begin + len))
     }
 
     /// Moves the cursor from `cursor_index` forward to `target_index`,
@@ -825,16 +802,18 @@ mod tests {
     }
 
     #[test]
-    fn test_read_stitches_across_segments() {
+    fn test_read_across_segments_is_an_error() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ia_mgr = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(2, ia_mgr.clone());
-            // A blob value larger than one segment spans three here.
-            let data = buffer.read(FILE_ID, 8, 40).await.unwrap();
-            assert_eq!(data.len(), 40);
-            assert_eq!(&data[..], &(8u8..48).collect::<Vec<u8>>()[..]);
+            let err = buffer.read(FILE_ID, 8, 40).await.unwrap_err();
+            assert!(
+                err.to_string().contains("crosses a segment boundary"),
+                "unexpected error: {}",
+                err
+            );
         });
     }
 
