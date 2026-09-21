@@ -4639,7 +4639,7 @@ async fn load_table_files(
     opts: dfs::Options,
     local_dirs: &[PathBuf],
     for_restore: bool,
-    ia_prefetch: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
+    ia_prefetch: Option<(&Prefetcher, &HashMap<u64, FileMeta>)>,
 ) -> Result<Vec<Arc<dyn File>>> {
     if local_dirs.is_empty() {
         return load_table_files_from_dfs(tbl_ids, fs, opts, ia_prefetch).await;
@@ -4701,7 +4701,7 @@ async fn load_table_files_from_dfs(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
-    ia_prefetch: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
+    ia_prefetch: Option<(&Prefetcher, &HashMap<u64, FileMeta>)>,
 ) -> Result<Vec<Arc<dyn File>>> {
     // Route per id. An id goes through IA only when the caller declared this a
     // level AND the request carries IA-eligible metadata for it. Opened once per
@@ -4769,8 +4769,11 @@ async fn load_table_files_from_dfs(
     Ok(files)
 }
 
-/// The only signal that separates a missed request-building site from a legacy
-/// `table_meta_off == 0`: both degrade to a whole-file download with no error.
+/// Reports ids that arrived with no `FileMeta` at all, which is the only signal
+/// that a request-building site missed its `input_files` entry: the id silently
+/// degrades to a whole-file download. Ids that carry a `FileMeta` but fail
+/// `can_use_ia_for_compaction`, such as a legacy `table_meta_off == 0`, are
+/// expected here and not reported.
 fn warn_ids_without_input_meta(whole_file_ids: &[u64], input_files: &HashMap<u64, FileMeta>) {
     let ids_without_meta: Vec<u64> = whole_file_ids
         .iter()
@@ -4825,7 +4828,7 @@ async fn load_blob_tables(
     fs: Arc<dyn dfs::Dfs>,
     blob_table_ids: &[u64],
     mut opts: dfs::Options,
-    ia_prefetch: Option<(&Arc<Prefetcher>, &HashMap<u64, FileMeta>)>,
+    ia_prefetch: Option<(&Prefetcher, &HashMap<u64, FileMeta>)>,
 ) -> Result<HashMap<u64, BlobTable>> {
     opts.file_type = FileType::Blob;
     let ia_input_metas: Vec<(u64, FileMeta)> = match ia_prefetch {
@@ -4898,12 +4901,12 @@ pub struct CompactionCtx {
 }
 
 impl CompactionCtx {
-    /// One `Prefetcher` per compaction: it must outlive every `PrefetchedFile`
-    /// it hands out, and the `Arc` is what guarantees that.
-    fn new_prefetcher(&self) -> Option<Arc<Prefetcher>> {
+    /// One `Prefetcher` per compaction. It only opens files; the buffers it
+    /// hands out live as long as the `PrefetchedFile`s reading from them.
+    fn new_prefetcher(&self) -> Option<Prefetcher> {
         self.ia_mgr
             .clone()
-            .map(|source| Arc::new(Prefetcher::new(source, self.ia_prefetch_segments)))
+            .map(|ia_mgr| Prefetcher::new(ia_mgr, self.ia_prefetch_segments))
     }
 }
 
@@ -6559,8 +6562,10 @@ async fn compact_for_cf(
         sst_builder.set_is_lock_cf();
     }
     let mut cur_blob_table_id = 0;
-    // Owns the decompressed blob value while reading from the original blob
-    // table, to reduce the memory re-allocation.
+    // Own the blob value being read from the original blob table, to reduce the
+    // memory re-allocation. `blob_entry_buf` holds a file-backed read, the other
+    // two the decompressed and decrypted forms.
+    let mut blob_entry_buf = Bytes::new();
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
     let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
@@ -6710,6 +6715,7 @@ async fn compact_for_cf(
                         .read_blob_async(
                             &blob_ref,
                             need_recompress_blob,
+                            &mut blob_entry_buf,
                             &mut decompressed_blob_buf,
                             &mut decryption_buf,
                             ctx.encryption_key.clone(),
@@ -6731,13 +6737,13 @@ async fn compact_for_cf(
                         };
                         let new_blob_ref = bt_builder.add_blob(
                             key,
-                            &blob_or_compressed_blob,
+                            blob_or_compressed_blob,
                             already_compressed,
                         )?;
                         sst_builder.add(key, &val, Some(new_blob_ref))?;
                         output_rows += 1;
                     } else {
-                        val.fill_in_blob(&blob_or_compressed_blob);
+                        val.fill_in_blob(blob_or_compressed_blob);
                         sst_builder.add(key, &val, None)?;
                         output_rows += 1;
                     }
@@ -6755,10 +6761,6 @@ async fn compact_for_cf(
             // If we are not building blob tables, we can still convert blob refs to inline
             // values when the caller provides the referenced blob tables (e.g.
             // blob enabled -> disabled).
-            // Bound here, not inside the `if`: `fill_in_blob` stores a raw pointer and
-            // `read_blob_async` can return a freshly allocated buffer, so the blob must
-            // outlive the `sst_builder.add` that copies it.
-            let inlined_blob;
             if val.is_blob_ref() && !blob_tables.is_empty() {
                 let blob_ref = val.get_blob_ref();
                 let blob_table = blob_tables.get(&blob_ref.fid).unwrap_or_else(|| {
@@ -6767,16 +6769,17 @@ async fn compact_for_cf(
                         shard_id, blob_ref.fid, key,
                     )
                 });
-                inlined_blob = blob_table
+                let blob = blob_table
                     .read_blob_async(
                         &blob_ref,
                         true,
+                        &mut blob_entry_buf,
                         &mut decompressed_blob_buf,
                         &mut decryption_buf,
                         ctx.encryption_key.clone(),
                     )
                     .await?;
-                val.fill_in_blob(&inlined_blob);
+                val.fill_in_blob(blob);
             }
             sst_builder.add(key, &val, None)?;
             output_rows += 1;
@@ -6841,6 +6844,8 @@ async fn l0_compact(
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
     let prefetcher = ctx.new_prefetcher();
     let ia_prefetch = prefetcher.as_ref().map(|p| (p, &ctx.req.input_files));
+    // L0 tables overlap in key range, so the merge does not read them in one
+    // forward pass and a prefetch window would thrash. Read them whole.
     let l0_files = load_table_files(
         &l0_compaction.l0_tables,
         fs.clone(),
@@ -7031,6 +7036,7 @@ async fn major_compact(
         .extend_from_slice(&major_compaction.blob_tables);
     let blob_tables =
         load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts, ia_prefetch).await?;
+    // Whole-file for the same reason as in `l0_compact`.
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
@@ -9973,10 +9979,8 @@ mod tests {
             let whole_ids: Vec<u64> = whole.iter().map(|f| f.id()).collect();
             assert_eq!(whole_ids, vec![11, 12, 11]);
 
-            let prefetcher = Arc::new(Prefetcher::new(
-                new_uncached_manager_for_test(fs.clone(), 4096, &rt),
-                2,
-            ));
+            let prefetcher =
+                Prefetcher::new(new_uncached_manager_for_test(fs.clone(), 4096, &rt), 2);
             let ia = load_table_files_from_dfs(
                 &[11, 12, 11],
                 fs.clone(),

@@ -1131,7 +1131,7 @@ impl IaManagerCore {
     /// target the configured memory and disk capacity limits.
     pub fn notify_total_data_size(&self, total_data_size: u64) {
         // An uncached manager has no queues to reconcile.
-        if self.fifo_or_err("notify_total_data_size").is_err() {
+        if self.fifo.is_none() {
             return;
         }
         let config = self.cache_capacity_config.load();
@@ -1499,9 +1499,9 @@ impl IaManager {
         let local_segments = self.segments.get_all();
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
+        // Safe: an uncached manager has no local store, so it never gets here.
+        let fifo = self.fifo_or_err("get_local_segments").unwrap();
         for (ident, segment) in local_segments {
-            // Safe: an uncached manager has no local store, so it never gets here.
-            let fifo = self.fifo_or_err("get_local_segments").unwrap();
             let queue_item = fifo.get_item(ident).await.unwrap();
             segments.push((ident, segment, queue_item));
         }

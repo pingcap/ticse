@@ -204,33 +204,33 @@ impl BlobTable {
 
     /// Reads one blob entry from either a preloaded (`from_bytes`) or a
     /// file-backed (`new`) table. `need_decompress` keeps the caller's choice
-    /// of returning the stored bytes as-is; the scratch buffers keep their
-    /// allocations across merge iterations. Returns owned `Bytes` because the
-    /// file-backed branch produces a temporary that cannot borrow from `self`.
-    pub async fn read_blob_async(
-        &self,
+    /// of returning the stored bytes as-is. The returned slice borrows one of
+    /// the caller's buffers, so all three keep their allocations across merge
+    /// iterations: `entry_buf` parks the file-backed read, which would
+    /// otherwise be a temporary that cannot be borrowed from.
+    pub async fn read_blob_async<'a>(
+        &'a self,
         blob_ref: &BlobRef,
         need_decompress: bool,
-        decompressed_buf: &mut Vec<u8>,
-        decryption_buf: &mut Vec<u8>,
+        entry_buf: &'a mut Bytes,
+        decompressed_buf: &'a mut Vec<u8>,
+        decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<Bytes> {
+    ) -> Result<&'a [u8]> {
         let entry_len = BLOB_ENTRY_META_SIZE + blob_ref.len as usize;
-        let entry_bytes = match &self.preloaded_data {
+        let entry_bytes: &[u8] = match &self.preloaded_data {
             Some(preloaded) => {
-                preloaded.slice(blob_ref.offset as usize..blob_ref.offset as usize + entry_len)
+                &preloaded[blob_ref.offset as usize..blob_ref.offset as usize + entry_len]
             }
             None => {
                 // Safe: `from_bytes` sets `preloaded_data` and `new` sets `file`.
-                let file = self
-                    .file
-                    .as_ref()
-                    .unwrap_or_else(|| panic!("file is not set"));
-                if file.is_sync() {
+                let file = self.file.as_ref().expect("file is not set");
+                *entry_buf = if file.is_sync() {
                     file.read(blob_ref.offset as u64, entry_len)?
                 } else {
                     file.read_async(blob_ref.offset as u64, entry_len).await?
-                }
+                };
+                &entry_buf[..]
             }
         };
         let meta_slice = &entry_bytes[..BLOB_ENTRY_META_SIZE];
@@ -263,13 +263,9 @@ impl BlobTable {
                 decompressed_buf,
             )?
         {
-            return Ok(Bytes::copy_from_slice(decompressed_buf));
+            return Ok(decompressed_buf.as_slice());
         }
-        // Decrypted bytes live in `decryption_buf`, not in `entry_bytes`.
-        if encryption_key.is_some() {
-            return Ok(Bytes::copy_from_slice(data_slice));
-        }
-        Ok(entry_bytes.slice(BLOB_ENTRY_META_SIZE..))
+        Ok(data_slice)
     }
 
     pub fn decompress(
@@ -645,7 +641,8 @@ mod tests {
         let table_data = builder.finish();
         let table = BlobTable::from_bytes(table_data).unwrap();
 
-        // Buffers needed for decompression and decryption
+        // Buffers needed for the entry read, decompression and decryption
+        let mut entry_buf = Bytes::new();
         let mut decompress_buf = vec![];
         let mut decrypt_buf = vec![];
 
@@ -653,6 +650,7 @@ mod tests {
         let result = block_on(table.read_blob_async(
             &blob_ref,
             true,
+            &mut entry_buf,
             &mut decompress_buf,
             &mut decrypt_buf,
             encryption_key.clone(),
@@ -662,7 +660,7 @@ mod tests {
         assert!(result.is_ok(), "Data retrieval should succeed");
         let retrieved_value = result.unwrap();
         assert_eq!(
-            &retrieved_value[..],
+            retrieved_value,
             test_data.as_slice(),
             "Retrieved data should match original"
         );
@@ -671,6 +669,7 @@ mod tests {
         let result2 = block_on(table.read_blob_async(
             &blob_ref,
             true,
+            &mut entry_buf,
             &mut decompress_buf,
             &mut decrypt_buf,
             encryption_key,
@@ -882,12 +881,14 @@ mod tests {
         // Test Method 2: Preloaded Access
         {
             let table = BlobTable::from_bytes(Bytes::from(file_data.clone())).unwrap();
+            let mut entry_buf = Bytes::new();
             let mut decompress_buf = vec![];
             let mut decrypt_buf = vec![];
 
             let result = block_on(table.read_blob_async(
                 &blob_ref,
                 compression_type != NO_COMPRESSION,
+                &mut entry_buf,
                 &mut decompress_buf,
                 &mut decrypt_buf,
                 encryption_key.clone(),

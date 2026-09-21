@@ -6,11 +6,7 @@
 //! downloaded at open. One SST level shares one [`PrefetchBuffer`] per region;
 //! each blob table gets its own.
 
-use std::{
-    collections::HashMap,
-    ops::Range,
-    sync::{Arc, Mutex as StdMutex},
-};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use futures::future::try_join_all;
@@ -80,8 +76,9 @@ fn clear_slot(slot: &mut Slot) {
 
 impl Drop for PrefetchBuffer {
     fn drop(&mut self) {
-        // Dropping the last `Arc<Prefetcher>` must stop the downloads: a failed
-        // compaction should not keep paying for segments nobody will read.
+        // Dropping the last `PrefetchedFile` on this buffer must stop the
+        // downloads: a failed compaction should not keep paying for segments
+        // nobody will read.
         for slot in &mut self.window {
             clear_slot(slot);
         }
@@ -280,10 +277,9 @@ impl PrefetchBuffer {
     }
 }
 
-/// One per compaction. Owns every buffer for this request, so dropping it
-/// aborts everything still in flight.
+/// One per compaction. Hands out buffers to the files it opens; a buffer lives
+/// as long as the `PrefetchedFile`s reading from it.
 pub struct Prefetcher {
-    buffers: StdMutex<Vec<Arc<Mutex<PrefetchBuffer>>>>,
     prefetch_segments: usize,
     ia_mgr: IaManager,
 }
@@ -291,46 +287,38 @@ pub struct Prefetcher {
 impl Prefetcher {
     pub fn new(ia_mgr: IaManager, prefetch_segments: usize) -> Self {
         Self {
-            buffers: StdMutex::new(vec![]),
             prefetch_segments,
             ia_mgr,
         }
     }
 
-    fn add_buffer(
+    fn new_buffer(
         &self,
         segments: Vec<FileSegmentIdent>,
         file_ranges: HashMap<u64, Range<usize>>,
         ftype: FileType,
-    ) -> usize {
-        let buffer = PrefetchBuffer::new(
+    ) -> Arc<Mutex<PrefetchBuffer>> {
+        Arc::new(Mutex::new(PrefetchBuffer::new(
             segments,
             file_ranges,
             self.prefetch_segments,
             ftype,
             self.ia_mgr.clone(),
-        );
-        let mut buffers = self.buffers.lock().unwrap();
-        buffers.push(Arc::new(Mutex::new(buffer)));
-        buffers.len() - 1
-    }
-
-    fn buffer_by_id(&self, id: usize) -> Arc<Mutex<PrefetchBuffer>> {
-        self.buffers.lock().unwrap()[id].clone()
+        )))
     }
 
     /// All SSTs of one level share two buffers: new regions in one, old in the
     /// other. `files` is sorted by `FileMeta.smallest` internally, so callers
     /// do not have to pre-sort.
     pub async fn open_sst_level(
-        self: &Arc<Self>,
+        &self,
         files: &[(u64, FileMeta)],
         opts: dfs::Options,
         dfs: &dyn Dfs,
     ) -> Result<Vec<Arc<dyn File>>> {
-        // Without this a columnar input reaches `SstLayout::parse` and fails
-        // with a footer mismatch, which reads like a corrupt file rather than
-        // a routing bug.
+        // Without this a columnar input reaches `sst_layout` and fails with a
+        // footer mismatch, which reads like a corrupt file rather than a
+        // routing bug.
         if let Some((file_id, file_meta)) = files
             .iter()
             .find(|(_, meta)| meta.file_type != FileType::Sst)
@@ -353,32 +341,40 @@ impl Prefetcher {
 
         for ((file_id, file_meta), meta) in files.iter().zip(metas) {
             let meta_off = file_meta.table_meta_off as u64;
-            let layout = SstLayout::parse(*file_id, &meta, meta_off, segment_size)?;
+            let (offsets, new_region_end) = sst_layout(*file_id, &meta, meta_off, segment_size)?;
+            // The two regions are physically disjoint and `footer.data_len()` is
+            // an explicit boundary, so the split is exact.
+            let split = offsets.partition_point(|&off| off <= new_region_end);
             push_segments(
                 *file_id,
-                layout.new_region(),
+                &offsets[..split],
                 &mut new_segments,
                 &mut new_ranges,
             );
-            if let Some(old_region) = layout.old_region() {
-                push_segments(*file_id, old_region, &mut old_segments, &mut old_ranges);
+            if split < offsets.len() {
+                // Start one back so the shared boundary opens the first old segment.
+                push_segments(
+                    *file_id,
+                    &offsets[split - 1..],
+                    &mut old_segments,
+                    &mut old_ranges,
+                );
             }
-            opened.push((*file_id, meta_off, meta, layout.new_region_end));
+            opened.push((*file_id, meta_off, meta, new_region_end));
         }
 
-        let new_buffer = self.add_buffer(new_segments, new_ranges, FileType::Sst);
+        let new_buffer = self.new_buffer(new_segments, new_ranges, FileType::Sst);
         // Skip the old-region buffer entirely when no input has an old region.
         let old_buffer = (!old_segments.is_empty())
-            .then(|| self.add_buffer(old_segments, old_ranges, FileType::Sst));
+            .then(|| self.new_buffer(old_segments, old_ranges, FileType::Sst));
 
         Ok(opened
             .into_iter()
             .map(|(file_id, meta_off, meta, new_region_end)| {
-                let mut buffer_ids = vec![new_buffer];
-                buffer_ids.extend(old_buffer);
+                let mut buffers = vec![new_buffer.clone()];
+                buffers.extend(old_buffer.clone());
                 Arc::new(PrefetchedFile {
-                    prefetcher: self.clone(),
-                    buffer_ids,
+                    buffers,
                     new_region_end,
                     file_id,
                     size: meta_off + meta.len() as u64,
@@ -392,7 +388,7 @@ impl Prefetcher {
     /// One buffer per blob table: a blob table's entries are written in key
     /// order by the merge loop, so each table is read forward on its own.
     pub async fn open_blob_tables(
-        self: &Arc<Self>,
+        &self,
         files: &[(u64, FileMeta)],
         opts: dfs::Options,
         dfs: &dyn Dfs,
@@ -435,11 +431,9 @@ impl Prefetcher {
             let mut segments = vec![];
             let mut ranges = HashMap::new();
             push_segments(*file_id, &offsets, &mut segments, &mut ranges);
-            let buffer_id = self.add_buffer(segments, ranges, FileType::Blob);
             let size = meta_off + meta.len() as u64;
             opened.push(Arc::new(PrefetchedFile {
-                prefetcher: self.clone(),
-                buffer_ids: vec![buffer_id],
+                buffers: vec![self.new_buffer(segments, ranges, FileType::Blob)],
                 // A blob table has one region, so every offset routes to it.
                 new_region_end: u64::MAX,
                 file_id: *file_id,
@@ -452,56 +446,34 @@ impl Prefetcher {
     }
 }
 
-/// One SST's segment boundaries, split at the boundary between its new and old
-/// regions. The two regions are physically disjoint, and
-/// `SegmentOffsetsBuilder` pushes `footer.data_len()` as an explicit boundary,
-/// so the split is exact.
-struct SstLayout {
-    offsets: Vec<u64>,
-    new_region_offset_count: usize,
-    new_region_end: u64,
-    has_old_region: bool,
-}
-
-impl SstLayout {
-    fn parse(file_id: u64, meta: &Bytes, meta_off: u64, segment_size: u64) -> Result<Self> {
-        let meta_file = InMemFile::new(file_id, meta.clone());
-        let footer_data = meta_file.read_footer(SsTable::footer_size())?;
-        let mut footer = sstable::Footer::default();
-        footer.unmarshal(&footer_data);
-        if !footer.is_match() {
-            return Err(Error::IaMgr(format!(
-                "prefetch: sst {file_id} footer not match"
-            )));
-        }
-        // The meta offset comes from the request, and every offset below is read
-        // relative to it; a wrong one would underflow instead of failing cleanly.
-        if meta_off != footer.meta_offset() as u64 {
-            return Err(Error::IaMgr(format!(
-                "prefetch: sst {file_id} meta offset {meta_off} does not match footer {}",
-                footer.meta_offset()
-            )));
-        }
-        let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
-        let new_region_end = footer.data_len() as u64;
-        Ok(Self {
-            new_region_offset_count: offsets.partition_point(|&off| off <= new_region_end),
-            offsets,
-            new_region_end,
-            has_old_region: footer.old_data_len() > 0,
-        })
+/// Parses an SST's meta tail and returns its segment boundaries plus the offset
+/// where the new region ends. The new region's boundaries run up to and
+/// including that offset; the old region's follow.
+fn sst_layout(
+    file_id: u64,
+    meta: &Bytes,
+    meta_off: u64,
+    segment_size: u64,
+) -> Result<(Vec<u64>, u64)> {
+    let meta_file = InMemFile::new(file_id, meta.clone());
+    let footer_data = meta_file.read_footer(SsTable::footer_size())?;
+    let mut footer = sstable::Footer::default();
+    footer.unmarshal(&footer_data);
+    if !footer.is_match() {
+        return Err(Error::IaMgr(format!(
+            "prefetch: sst {file_id} footer not match"
+        )));
     }
-
-    fn new_region(&self) -> &[u64] {
-        &self.offsets[..self.new_region_offset_count]
+    // The meta offset comes from the request, and every offset below is read
+    // relative to it; a wrong one would underflow instead of failing cleanly.
+    if meta_off != footer.meta_offset() as u64 {
+        return Err(Error::IaMgr(format!(
+            "prefetch: sst {file_id} meta offset {meta_off} does not match footer {}",
+            footer.meta_offset()
+        )));
     }
-
-    fn old_region(&self) -> Option<&[u64]> {
-        // Starts one back so the shared boundary opens the first old segment. The
-        // new region always holds at least its start offset, so `- 1` is safe.
-        self.has_old_region
-            .then(|| &self.offsets[self.new_region_offset_count - 1..])
-    }
+    let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
+    Ok((offsets, footer.data_len() as u64))
 }
 
 /// Downloads every file's meta tail concurrently. This is the fixed cost paid
@@ -532,6 +504,12 @@ fn push_segments(
     segments: &mut Vec<FileSegmentIdent>,
     ranges: &mut HashMap<u64, Range<usize>>,
 ) {
+    // `ranges.insert` overwrites, which would strand the earlier batch in
+    // `segments` where no read can reach it.
+    debug_assert!(
+        !ranges.contains_key(&file_id),
+        "a file's segments must be pushed once"
+    );
     let start = segments.len();
     for pair in offsets.windows(2) {
         segments.push(FileSegmentIdent::new(file_id, pair[0], pair[1]));
@@ -543,11 +521,10 @@ fn push_segments(
 /// window; the meta tail was downloaded when the file was opened, which is what
 /// lets the synchronous footer, index and filter reads work unchanged.
 pub struct PrefetchedFile {
-    prefetcher: Arc<Prefetcher>,
     /// `[new, old]` for an SST with an old region, `[new]` or `[data]`
     /// otherwise.
-    buffer_ids: Vec<usize>,
-    /// SST only: offsets below this go to `buffer_ids[0]`, at or above to the
+    buffers: Vec<Arc<Mutex<PrefetchBuffer>>>,
+    /// SST only: offsets below this go to `buffers[0]`, at or above to the
     /// old-region buffer. The two regions are physically disjoint.
     new_region_end: u64,
     file_id: u64,
@@ -557,12 +534,11 @@ pub struct PrefetchedFile {
 }
 
 impl PrefetchedFile {
-    fn buffer_for_offset(&self, off: u64) -> Arc<Mutex<PrefetchBuffer>> {
-        let id = match self.buffer_ids[..] {
+    fn buffer_for_offset(&self, off: u64) -> &Arc<Mutex<PrefetchBuffer>> {
+        match &self.buffers[..] {
             [_, old_region] if off >= self.new_region_end => old_region,
-            _ => self.buffer_ids[0],
-        };
-        self.prefetcher.buffer_by_id(id)
+            _ => &self.buffers[0],
+        }
     }
 }
 
@@ -668,7 +644,7 @@ pub(crate) fn new_uncached_manager_for_test(
 /// and in the IA-compaction tests, or delta assertions race.
 #[cfg(test)]
 pub(crate) fn metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: StdMutex<()> = StdMutex::new(());
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -916,8 +892,7 @@ mod tests {
         runtime.block_on(async {
             // `size` is `meta_off + meta.len()`, the same rule `open_sst_level` uses.
             let file = PrefetchedFile {
-                prefetcher: Arc::new(Prefetcher::new(ia_mgr.clone(), 1)),
-                buffer_ids: vec![],
+                buffers: vec![],
                 new_region_end: u64::MAX,
                 file_id: FILE_ID,
                 size: 100,
@@ -977,7 +952,7 @@ mod tests {
                 table_meta_off: res.meta_offset,
                 snap_version: None,
             };
-            let prefetcher = Arc::new(Prefetcher::new(ia_mgr, 2));
+            let prefetcher = Prefetcher::new(ia_mgr, 2);
             let file = prefetcher
                 .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
                 .await
@@ -1058,7 +1033,7 @@ mod tests {
                 table_meta_off: 64,
                 ..Default::default()
             };
-            let prefetcher = Arc::new(Prefetcher::new(ia_mgr.clone(), 1));
+            let prefetcher = Prefetcher::new(ia_mgr.clone(), 1);
             let err = prefetcher
                 .open_sst_level(
                     &[(FILE_ID, file_meta.clone())],
@@ -1097,14 +1072,12 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ia_mgr = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
-            let prefetcher = Arc::new(Prefetcher::new(ia_mgr.clone(), 1));
+            let prefetcher = Prefetcher::new(ia_mgr.clone(), 1);
             // The data region below `meta_off` routes through a buffer over the
             // whole 64-byte file; the meta tail is served from the copy.
             let (segments, ranges) = four_segments();
-            let buffer_id = prefetcher.add_buffer(segments, ranges, FileType::Sst);
             let file = Arc::new(PrefetchedFile {
-                prefetcher,
-                buffer_ids: vec![buffer_id],
+                buffers: vec![prefetcher.new_buffer(segments, ranges, FileType::Sst)],
                 new_region_end: u64::MAX,
                 file_id: FILE_ID,
                 size: 84,
@@ -1207,7 +1180,7 @@ mod tests {
                 table_meta_off: res.meta_offset + 1,
                 ..Default::default()
             };
-            let prefetcher = Arc::new(Prefetcher::new(ia_mgr, 2));
+            let prefetcher = Prefetcher::new(ia_mgr, 2);
             let err = prefetcher
                 .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
                 .await
@@ -1233,7 +1206,7 @@ mod tests {
             ..Default::default()
         };
         runtime.block_on(async {
-            let prefetcher = Arc::new(Prefetcher::new(ia_mgr, 2));
+            let prefetcher = Prefetcher::new(ia_mgr, 2);
             let err = prefetcher
                 .open_sst_level(&[(51, file_meta)], dfs::Options::default(), fs.as_ref())
                 .await

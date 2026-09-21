@@ -327,7 +327,7 @@ fn pick_ia_mgr(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager>
     // Require an explicit `uncached` mode so a cop-worker configured for the
     // read cache doesn't silently spend its DFS concurrency and rate-limit
     // budget on IA compaction.
-    if ctx.config.ia.mode != Some(IaMode::Uncached) {
+    if ctx.config.effective_ia_mode() != IaMode::Uncached {
         return None;
     }
     let limiter_config = &ctx.config.compaction_limiter;
@@ -396,7 +396,8 @@ async fn execute_remote_compaction(
             None
         };
 
-    // With `ia-prefetch-segments = 0` this is `None`: every input is read whole.
+    // `None` whenever this worker, this config or this request rules IA out;
+    // every input is then read whole.
     let ia_mgr = pick_ia_mgr(&comp_req, &ctx);
     let ia_prefetch_segments = if ia_mgr.is_some() {
         ctx.config.compaction_limiter.ia_prefetch_segments

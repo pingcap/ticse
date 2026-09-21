@@ -373,7 +373,7 @@ fn start_server_impl(
     };
     info!(
         "memory limiter cap derived";
-        "ia_mode" => ?config.ia.mode,
+        "ia_mode" => ?config.effective_ia_mode(),
         "memory_upper_threshold" => memory_upper_threshold,
         "cop_block_cache_size" => cop_block_cache_size,
         "memory_limiter_cap" => memory_limiter_cap,
