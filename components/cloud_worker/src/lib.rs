@@ -394,7 +394,7 @@ fn start_server_impl(
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
-    let (ia_ctx, segment_source) = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
+    let (ia_ctx, segment_fetcher) = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
@@ -477,7 +477,7 @@ fn start_server_impl(
         compaction_limiter,
         txn_chunk_manager,
         ia_ctx,
-        segment_source,
+        segment_fetcher,
         read_columnar: config.read_columnar,
         meta_file_cache,
         http_client,
@@ -628,11 +628,13 @@ fn create_ia_ctx(
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
 ) -> Result<(IaCtx, Option<IaManager>), String> {
-    match config.ia.mode {
+    let mode = config.effective_ia_mode();
+    info!("IA mode resolved"; "configured" => ?config.ia.mode, "effective" => ?mode);
+    match mode {
         // Zero caps or an empty data-dir have always been how a worker turns IA
-        // off, and `mode` defaults to `cached`, so keeping that behaviour here
-        // leaves every existing config starting unchanged.
-        IaMode::Cached if !config.is_ia_cache_enabled() => Ok((IaCtx::disabled(&config.ia), None)),
+        // off when no explicit mode is set; `effective_ia_mode` returns
+        // `Disabled` in that case, preserving old-config behaviour.
+        IaMode::Disabled => Ok((IaCtx::disabled(&config.ia), None)),
         IaMode::Cached => {
             let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
@@ -666,7 +668,6 @@ fn create_ia_ctx(
                 .map_err(|err| format!("create IA manager failed: {err:?}"))?;
             Ok((IaCtx::disabled(&config.ia), Some(ia_mgr)))
         }
-        IaMode::Disabled => Ok((IaCtx::disabled(&config.ia), None)),
     }
 }
 
@@ -1218,16 +1219,40 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        // A leftover cap under a mode that keeps nothing must fail loudly.
-        // `cached` with zero caps stays valid: that is how IA is turned off.
         let has_cache_cap = !self.ia.mem_cap.is_zero() || !self.ia.disk_cap.is_zero();
-        if self.ia.mode != IaMode::Cached && has_cache_cap {
-            return Err("ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into());
-        }
-        // An uncached manager serves compaction fetches only; zero permits would
-        // hang every IA compaction on its first segment.
-        if self.ia.mode == IaMode::Uncached && self.ia.dfs_concurrency == 0 {
-            return Err("ia.dfs-concurrency must be positive when ia.mode = \"uncached\"".into());
+        match self.ia.mode {
+            // Explicit `cached` must be fully configured; no silent fallback.
+            Some(IaMode::Cached) => {
+                if !has_cache_cap {
+                    return Err(
+                        "ia.mode = \"cached\" requires ia.mem-cap and ia.disk-cap to be set".into(),
+                    );
+                }
+                if self.data_dir.is_empty() {
+                    return Err("ia.mode = \"cached\" requires data-dir to be set".into());
+                }
+                if !self.is_remote_cop_enabled() {
+                    return Err(
+                        "ia.mode = \"cached\" requires at least one of addr / cop-addr to be set"
+                            .into(),
+                    );
+                }
+            }
+            // `uncached` and `disabled` carry no local data, so caps must be 0.
+            Some(IaMode::Uncached) | Some(IaMode::Disabled) if has_cache_cap => {
+                return Err(
+                    "ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into(),
+                );
+            }
+            // An uncached manager serves compaction fetches only; zero permits
+            // would hang every IA compaction on its first segment.
+            Some(IaMode::Uncached) if self.ia.dfs_concurrency == 0 => {
+                return Err(
+                    "ia.dfs-concurrency must be positive when ia.mode = \"uncached\"".into(),
+                );
+            }
+            // `None` keeps old inference: zero caps or empty data-dir → off.
+            _ => {}
         }
         Ok(())
     }
@@ -1236,15 +1261,28 @@ impl Config {
         !self.addr.is_empty() || !self.cop_addr.is_empty()
     }
 
-    /// True when this worker really builds the IA cache: `cached` mode, a
-    /// server address, non-zero caps and a data-dir. Gates both the manager
-    /// creation and the cop-block-cache share of the memory limiter.
+    /// Resolves the effective IA mode. An explicit `mode` wins; otherwise the
+    /// old inference rule applies: non-zero caps + data-dir + service address →
+    /// `Cached`, anything missing → `Disabled`.
+    pub fn effective_ia_mode(&self) -> IaMode {
+        match self.ia.mode {
+            Some(mode) => mode,
+            None if self.is_remote_cop_enabled()
+                && !self.data_dir.is_empty()
+                && !self.ia.mem_cap.is_zero()
+                && !self.ia.disk_cap.is_zero() =>
+            {
+                IaMode::Cached
+            }
+            None => IaMode::Disabled,
+        }
+    }
+
+    /// True when this worker really builds the IA cache: effective mode is
+    /// `Cached`. Gates both the manager creation and the cop-block-cache share
+    /// of the memory limiter.
     pub fn is_ia_cache_enabled(&self) -> bool {
-        self.ia.mode == IaMode::Cached
-            && self.is_remote_cop_enabled()
-            && !self.ia.mem_cap.is_zero()
-            && !self.ia.disk_cap.is_zero()
-            && !self.data_dir.is_empty()
+        self.effective_ia_mode() == IaMode::Cached
     }
 }
 
@@ -1349,31 +1387,62 @@ report-wru = false
         .unwrap()
     }
 
+    fn config_no_mode(mem_cap: &str, disk_cap: &str) -> Config {
+        toml::from_str(&format!(
+            "[ia]\nmem-cap = \"{mem_cap}\"\ndisk-cap = \"{disk_cap}\"\n"
+        ))
+        .unwrap()
+    }
+
     #[test]
-    fn test_ia_mode_defaults_to_cached_and_round_trips_kebab_case() {
+    fn test_ia_mode_defaults_to_none_and_explicit_values_round_trip() {
         let cfg: Config = toml::from_str("").unwrap();
-        assert_eq!(cfg.ia.mode, IaMode::Cached);
+        assert_eq!(cfg.ia.mode, None);
+        assert_eq!(
+            config_with_ia("cached", "0%", "0%").ia.mode,
+            Some(IaMode::Cached)
+        );
         assert_eq!(
             config_with_ia("uncached", "0%", "0%").ia.mode,
-            IaMode::Uncached
+            Some(IaMode::Uncached)
         );
         assert_eq!(
             config_with_ia("disabled", "0%", "0%").ia.mode,
-            IaMode::Disabled
+            Some(IaMode::Disabled)
         );
     }
 
     #[test]
-    fn test_validate_rejects_leftover_caps_but_keeps_zero_cap_cached_configs() {
-        // Zeroing the caps is how IA has always been turned off, and `mode`
-        // defaults to `cached`. Every such config must still start.
+    fn test_validate_explicit_cached_requires_full_config() {
+        // Explicit `cached` must have caps; no silent fallback.
         let mut cfg = config_with_ia("cached", "0%", "0%");
-        cfg.validate().unwrap();
-        let mut cfg = config_with_ia("cached", "0%", "70%");
-        cfg.validate().unwrap();
-        let mut cfg = config_with_ia("cached", "15%", "70%");
-        cfg.validate().unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("ia.mem-cap"), "unexpected error: {}", err);
 
+        // Explicit `cached` with caps but no data-dir also errors.
+        let mut cfg = config_with_ia("cached", "15%", "70%");
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("data-dir"), "unexpected error: {}", err);
+
+        // Fully configured explicit `cached` passes.
+        let mut cfg = config_with_ia("cached", "15%", "70%");
+        cfg.data_dir = "/tmp/worker".to_owned();
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_none_mode_accepts_zero_and_nonzero_caps() {
+        // `None` mode: zero caps is the old "IA off" idiom, still valid.
+        let mut cfg = config_no_mode("0%", "0%");
+        cfg.validate().unwrap();
+        let mut cfg = config_no_mode("0%", "70%");
+        cfg.validate().unwrap();
+        let mut cfg = config_no_mode("15%", "70%");
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_validate_uncached_and_disabled_reject_caps() {
         let mut cfg = config_with_ia("uncached", "15%", "0%");
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
@@ -1393,23 +1462,26 @@ report-wru = false
     }
 
     #[test]
-    fn test_ia_cache_enabled_needs_cached_mode_caps_and_data_dir() {
-        let mut cfg = config_with_ia("cached", "15%", "70%");
+    fn test_ia_cache_enabled_inferred_from_caps_and_data_dir_when_mode_unset() {
+        // `None` mode: inference enables the cache when all conditions are met.
+        let mut cfg = config_no_mode("15%", "70%");
         cfg.data_dir = "/tmp/worker".to_owned();
         assert!(cfg.is_ia_cache_enabled());
-        // An empty data-dir has always meant IA off; it must not flip to
-        // "build the cache in the working directory".
+        // An empty data-dir stays off; it must not create "./ia".
         cfg.data_dir = String::new();
         assert!(!cfg.is_ia_cache_enabled());
-        let mut cfg = config_with_ia("cached", "0%", "70%");
+        // Zero mem_cap → off.
+        let mut cfg = config_no_mode("0%", "70%");
         cfg.data_dir = "/tmp/worker".to_owned();
         assert!(!cfg.is_ia_cache_enabled());
-        let cfg = config_with_ia("uncached", "0%", "0%");
-        assert!(!cfg.is_ia_cache_enabled());
-        let mut cfg = config_with_ia("cached", "15%", "70%");
+        // No server address → off.
+        let mut cfg = config_no_mode("15%", "70%");
         cfg.data_dir = "/tmp/worker".to_owned();
         cfg.addr = String::new();
         cfg.cop_addr = String::new();
+        assert!(!cfg.is_ia_cache_enabled());
+        // Explicit `uncached` is never the cache.
+        let cfg = config_with_ia("uncached", "0%", "0%");
         assert!(!cfg.is_ia_cache_enabled());
     }
 
@@ -1421,27 +1493,29 @@ report-wru = false
             create_ia_ctx(&cfg, dfs, runtime.handle()).unwrap()
         };
 
-        let (ctx, source) = case(config_with_ia("cached", "0%", "0%"));
+        // None mode + zero caps → inferred Disabled.
+        let (ctx, source) = case(config_no_mode("0%", "0%"));
         assert!(!ctx.is_enabled());
         assert!(source.is_none());
 
-        // Caps set but no data-dir: stays off instead of creating "./ia".
-        let (ctx, source) = case(config_with_ia("cached", "15%", "70%"));
+        // None mode + caps set but no data-dir → inferred Disabled.
+        let (ctx, source) = case(config_no_mode("15%", "70%"));
         assert!(!ctx.is_enabled());
         assert!(source.is_none());
 
+        // Explicit uncached → manager present, read context off.
         let (ctx, source) = case(config_with_ia("uncached", "0%", "0%"));
         assert!(!ctx.is_enabled());
         assert!(source.is_some());
 
+        // Explicit disabled → nothing.
         let (ctx, source) = case(config_with_ia("disabled", "0%", "0%"));
         assert!(!ctx.is_enabled());
         assert!(source.is_none());
 
-        // The full cached build: read context enabled, and the same manager
-        // doubles as the segment source.
+        // None mode + caps + data-dir: inferred Cached, read context on.
         let dir = tempfile::tempdir().unwrap();
-        let mut cfg = config_with_ia("cached", "16MiB", "64MiB");
+        let mut cfg = config_no_mode("16MiB", "64MiB");
         cfg.data_dir = dir.path().to_string_lossy().into_owned();
         let (ctx, source) = case(cfg);
         assert!(ctx.is_enabled());
@@ -1482,8 +1556,8 @@ report-wru = false
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
-        // `cached` without caps builds no manager, so zero permits are harmless.
-        let mut cfg = config_with_ia("cached", "0%", "0%");
+        // `None` mode without caps builds no manager, so zero permits are harmless.
+        let mut cfg = config_no_mode("0%", "0%");
         cfg.ia.dfs_concurrency = 0;
         cfg.validate().unwrap();
     }

@@ -23,7 +23,7 @@ use kvengine::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
-    ia::manager::IaManager,
+    ia::{manager::IaManager, util::IaMode},
     local_compact,
     metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
     table::{
@@ -110,7 +110,7 @@ pub(crate) struct Context {
     /// Independent of `ia_ctx`: under `uncached` this is `Some` while `ia_ctx`
     /// is `Disabled`, which is what keeps checksum and analyze on whole-file
     /// reads under `strict_file_memory_quota`.
-    pub segment_source: Option<IaManager>,
+    pub segment_fetcher: Option<IaManager>,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
@@ -321,9 +321,15 @@ async fn handle_compaction_internal(
 }
 
 /// The one predicate that decides whether a compaction runs as IA compaction.
-/// Both the memory reservation and `CompactionCtx::segment_source` come from
+/// Both the memory reservation and `CompactionCtx::segment_fetcher` come from
 /// this, so admission and routing can never disagree.
-fn ia_compaction_segment_source(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
+fn pick_segment_fetcher(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
+    // Require an explicit `uncached` mode so a cop-worker configured for the
+    // read cache doesn't silently spend its DFS concurrency and rate-limit
+    // budget on IA compaction.
+    if ctx.config.ia.mode != Some(IaMode::Uncached) {
+        return None;
+    }
     let limiter_config = &ctx.config.compaction_limiter;
     if limiter_config.prefetch_segments == 0
         || comp_req.input_files.is_empty()
@@ -331,7 +337,7 @@ fn ia_compaction_segment_source(comp_req: &CompactionRequest, ctx: &Context) -> 
     {
         return None;
     }
-    ctx.segment_source.clone()
+    ctx.segment_fetcher.clone()
 }
 
 /// Execute a remote compaction request submitted by a tikv node.
@@ -391,8 +397,8 @@ async fn execute_remote_compaction(
         };
 
     // With `prefetch-segments = 0` this is `None`: every input is read whole.
-    let segment_source = ia_compaction_segment_source(&comp_req, &ctx);
-    let prefetch_segments = if segment_source.is_some() {
+    let segment_fetcher = pick_segment_fetcher(&comp_req, &ctx);
+    let prefetch_segments = if segment_fetcher.is_some() {
         ctx.config.compaction_limiter.prefetch_segments
     } else {
         0
@@ -464,7 +470,7 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
-        segment_source,
+        segment_fetcher,
         prefetch_segments,
     };
 

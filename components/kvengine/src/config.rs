@@ -415,7 +415,7 @@ impl Config {
         }
         // The tikv-server read path depends on the IA cache and it runs no
         // compaction, so `uncached` has no use here.
-        if self.ia.mode == IaMode::Uncached {
+        if self.ia.mode == Some(IaMode::Uncached) {
             return Err("ia.mode must be `cached` or `disabled`".into());
         }
         if self.ia.io_rate_limiter_refill_period.0.is_zero() {
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn test_validate_rejects_uncached_ia_mode_on_tikv_server() {
         let mut cfg = Config::default();
-        cfg.ia.mode = IaMode::Uncached;
+        cfg.ia.mode = Some(IaMode::Uncached);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("must be `cached` or `disabled`"), "{}", err);
     }
@@ -485,7 +485,7 @@ mod tests {
         // The server defaults to non-zero caps; `disabled` alone must be enough.
         let mut cfg = Config::default();
         assert!(!cfg.ia.mem_cap.is_zero());
-        cfg.ia.mode = IaMode::Disabled;
+        cfg.ia.mode = Some(IaMode::Disabled);
         cfg.validate().unwrap();
     }
 

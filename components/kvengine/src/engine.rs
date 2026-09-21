@@ -1870,8 +1870,17 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
-    // The server defaults to non-zero caps, so `disabled` has to win over them.
-    if opts.ia.mode == IaMode::Cached && !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
+    // Resolve mode: explicit `Some(Cached)` wins; `None` and `Some(Disabled)`
+    // both require non-zero caps to actually build the cache. `Some(Disabled)`
+    // with non-zero caps still stays disabled: the server defaults are non-zero,
+    // so `disabled` must win over them.
+    let build_cache = match opts.ia.mode {
+        Some(IaMode::Cached) => !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero(),
+        Some(IaMode::Disabled) | Some(IaMode::Uncached) => false,
+        None => !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero(),
+    };
+    info!("IA mode resolved"; "configured" => ?opts.ia.mode, "cache_enabled" => build_cache);
+    if build_cache {
         let segment_paths = opts
             .local_dirs
             .iter()
@@ -1943,7 +1952,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut opts = Options::default();
         opts.local_dirs = vec![dir.path().to_path_buf()];
-        opts.ia.mode = IaMode::Disabled;
+        opts.ia.mode = Some(IaMode::Disabled);
         opts.ia.mem_cap = ReadableSize::mb(64).into();
         opts.ia.disk_cap = ReadableSize::mb(64).into();
         let fs: Arc<dyn dfs::Dfs> = Arc::new(dfs::InMemFs::new());

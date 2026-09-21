@@ -1057,7 +1057,7 @@ impl ServerCluster {
                     ..Default::default()
                 },
                 ia: IaConfig {
-                    mode: opts.ia_mode,
+                    mode: Some(opts.ia_mode),
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),

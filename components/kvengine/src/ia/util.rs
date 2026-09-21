@@ -594,10 +594,11 @@ pub enum IaMode {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
-    /// `cached` (default), `uncached`, or `disabled`. Swapping it online would
-    /// mean swapping an `IaCtx` variant with requests in flight.
+    /// Omit (or leave unset) to let cap/data-dir/address decide. Set to
+    /// `cached`, `uncached`, or `disabled` to override. Swapping it online
+    /// would mean swapping an `IaCtx` variant with requests in flight.
     #[online_config(skip)]
-    pub mode: IaMode,
+    pub mode: Option<IaMode>,
     pub mem_cap: AbsoluteOrPercentSize,
     pub disk_cap: AbsoluteOrPercentSize,
     #[online_config(skip)]
@@ -642,7 +643,7 @@ pub struct IaConfig {
 impl Default for IaConfig {
     fn default() -> Self {
         Self {
-            mode: IaMode::default(),
+            mode: None,
             mem_cap: Default::default(),
             disk_cap: Default::default(),
             segment_size: IA_SEGMENT_SIZE_DEF,
@@ -704,7 +705,7 @@ impl IaConfig {
 
     pub fn disabled() -> Self {
         Self {
-            mode: IaMode::Disabled,
+            mode: Some(IaMode::Disabled),
             mem_cap: 0.into(),
             disk_cap: 0.into(),
             ..Default::default()

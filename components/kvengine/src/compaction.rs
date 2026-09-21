@@ -498,7 +498,7 @@ impl CompactionClient {
             for_restore: self.for_restore,
             columnar_meta_cache: self.columnar_meta_cache.clone(),
             // The server-side local-compact fallback never uses IA compaction.
-            segment_source: None,
+            segment_fetcher: None,
             prefetch_segments: 0,
         };
         let req = &ctx.req;
@@ -4892,7 +4892,7 @@ pub struct CompactionCtx {
     /// and every input is read whole into an `InMemFile`. The worker sets it to
     /// `None` for a small input or a zero `prefetch-segments`, so kvengine
     /// carries no threshold of its own.
-    pub segment_source: Option<IaManager>,
+    pub segment_fetcher: Option<IaManager>,
     /// Segments kept in flight per buffer beyond the one being read.
     pub prefetch_segments: usize,
 }
@@ -4901,7 +4901,7 @@ impl CompactionCtx {
     /// One `Prefetcher` per compaction: it must outlive every `PrefetchedFile`
     /// it hands out, and the `Arc` is what guarantees that.
     fn new_prefetcher(&self) -> Option<Arc<Prefetcher>> {
-        self.segment_source
+        self.segment_fetcher
             .clone()
             .map(|source| Arc::new(Prefetcher::new(source, self.prefetch_segments)))
     }
@@ -9683,7 +9683,7 @@ mod tests {
     fn compaction_ctx(
         req: CompactionRequest,
         fs: Arc<dyn dfs::Dfs>,
-        segment_source: Option<IaManager>,
+        segment_fetcher: Option<IaManager>,
         prefetch_segments: usize,
     ) -> CompactionCtx {
         CompactionCtx {
@@ -9697,7 +9697,7 @@ mod tests {
             local_dirs: vec![],
             for_restore: false,
             columnar_meta_cache: ColumnarMetaCache::new(0),
-            segment_source,
+            segment_fetcher,
             prefetch_segments,
         }
     }
