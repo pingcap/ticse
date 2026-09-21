@@ -4,6 +4,7 @@
 mod common;
 mod encryption;
 mod error;
+mod import_job_checker;
 mod load_data;
 pub mod local_gc;
 mod metrics;
@@ -81,6 +82,7 @@ pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
     common::{Running, RunningController},
+    import_job_checker::ImportJobChecker,
     load_data::{LoadDataManager, LoadDataWorkerConfig},
     local_gc::{LocalGcConfig, LocalGcRunner},
     native_br::{NativeBrConfig, NativeBrManager},
@@ -456,6 +458,10 @@ fn start_server_impl(
         block_size,
         compression_lvl,
         checksum_type,
+        import_job_checker: ImportJobChecker::new(
+            config.pd.endpoints.clone(),
+            config.security.clone(),
+        ),
         thread_pool: thread_pool.handle().clone(),
         dfs: dfs.clone(),
         pd: pd.clone(),

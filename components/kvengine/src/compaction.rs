@@ -59,7 +59,7 @@ use crate::{
     EXTRA_CF,
     Error::{
         CompactionNotRetryable, FallbackLocalCompactorDisabled, IncompatibleRemoteCompactor,
-        RemoteCompaction, RemoteCompactorIsBusy, TableError,
+        RemoteCompaction, RemoteCompactionBlocked, RemoteCompactorIsBusy, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF, dfs,
     dfs::FileType,
@@ -510,6 +510,14 @@ impl CompactionClient {
                             break Err(FallbackLocalCompactorDisabled);
                         }
                     }
+                    Err(e @ CompactionNotRetryable(_)) => {
+                        warn!("{} remote compaction rejected: {:?}", tag, e);
+                        break Err(e);
+                    }
+                    Err(e @ RemoteCompactionBlocked { .. }) => {
+                        warn!("{} remote compaction blocked: {:?}", tag, e);
+                        break Err(e);
+                    }
                     Err(e) => {
                         if matches!(e, TableError(table::Error::SchemaOutOfDate(_))) {
                             error!(
@@ -584,7 +592,20 @@ impl CompactionClient {
         let body = hyper::body::to_bytes(response.into_body()).await?;
         if !status.is_success() {
             let err_msg = String::from_utf8_lossy(body.chunk()).to_string();
-            return Err(decode_remote_compaction_error(status, err_msg, remote_url));
+            let mut err = decode_remote_compaction_error(status, err_msg, remote_url);
+            if let (
+                RemoteCompactionBlocked { table_ids, .. },
+                CompactionType::ColumnarMajor(major),
+            ) = (&mut err, &comp_req.compaction_tp)
+            {
+                // Old workers and failed status checks cannot identify an importing
+                // subset. Back off only the build candidates in that case.
+                table_ids.retain(|id| major.table_ids.0.contains(id));
+                if table_ids.is_empty() {
+                    table_ids.extend_from_slice(&major.table_ids.0);
+                }
+            }
+            return Err(err);
         }
         let mut cs = pb::ChangeSet::new();
         if let Err(err) = cs.merge_from_bytes(&body) {
@@ -594,13 +615,11 @@ impl CompactionClient {
     }
 }
 
-/// `CURRENT_COMPACTOR_VERSION` is used for version compatibility checking of
-/// remote compactor. NOTE: Increase `CURRENT_COMPACTOR_VERSION` by 1 when add
-/// new feature to remote compactor.
-pub const CURRENT_COMPACTOR_VERSION: u32 = 3;
-
+// Older workers can still report this status during a rolling upgrade.
 pub const INCOMPATIBLE_COMPACTOR_ERROR_CODE: StatusCode = StatusCode::NOT_IMPLEMENTED;
 pub const SCHEMA_OUT_OF_DATE_ERROR_CODE: StatusCode = StatusCode::CONFLICT;
+pub const IMPORT_IN_PROGRESS_ERROR_CODE: StatusCode = StatusCode::LOCKED;
+pub const IMPORT_STATUS_CHECK_ERROR_CODE: StatusCode = StatusCode::FAILED_DEPENDENCY;
 
 fn decode_remote_compaction_error(
     status: StatusCode,
@@ -614,6 +633,15 @@ fn decode_remote_compaction_error(
         }
     } else if status == StatusCode::SERVICE_UNAVAILABLE {
         RemoteCompactorIsBusy(err_msg)
+    } else if status == IMPORT_IN_PROGRESS_ERROR_CODE || status == IMPORT_STATUS_CHECK_ERROR_CODE {
+        RemoteCompactionBlocked {
+            table_ids: if status == IMPORT_IN_PROGRESS_ERROR_CODE {
+                serde_json::from_str::<Vec<i64>>(&err_msg).unwrap_or_default()
+            } else {
+                vec![]
+            },
+            reason: err_msg,
+        }
     } else if status == SCHEMA_OUT_OF_DATE_ERROR_CODE {
         let info = match serde_json::from_str::<SchemaOutOfDateInfo>(&err_msg) {
             Ok(info) => info,
@@ -647,8 +675,8 @@ pub struct CompactionRequest {
     pub file_ids: Vec<u64>,
 
     pub compaction_tp: CompactionType,
-    /// Required version of remote compactor.
-    /// Must be set to `CURRENT_COMPACTOR_VERSION`.
+    /// Retained for compatibility with existing request senders and
+    /// configuration.
     pub compactor_version: u32,
 
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
@@ -833,6 +861,13 @@ pub struct ColumnarMajorCompaction {
     /// to `columnar_major` for requests from older compactors.
     #[serde(default)]
     metrics_type: String,
+}
+
+impl ColumnarMajorCompaction {
+    /// Returns table IDs whose columnar data will be added or cleared.
+    pub fn table_ids(&self) -> (&[i64], &[i64]) {
+        (&self.table_ids.0, &self.table_ids.1)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Default)]
@@ -3584,7 +3619,7 @@ impl Engine {
         table_ids: (Vec<i64>, Vec<i64>),
         schema_version: i64,
     ) -> Option<Result<pb::ChangeSet>> {
-        let (tables_to_add, tables_to_clear) = table_ids;
+        let (mut tables_to_add, mut tables_to_clear) = table_ids;
         let mut req = self.new_compact_request_with_shard(shard);
         let data = shard.get_data();
         if !shard.opt.build_columnar() || data.schema_file.is_none() {
@@ -3605,6 +3640,15 @@ impl Engine {
                 schema_file.get_version()
             );
             return None;
+        }
+        // Priority selection and execution can observe different shard data.
+        // Recheck the actual input snapshot before starting a rebuild.
+        data.move_existing_columnar_tables_to_clear(&mut tables_to_add, &mut tables_to_clear);
+        if tables_to_clear
+            .iter()
+            .any(|id| schema_file.get_table(*id).is_some())
+        {
+            tables_to_add.clear();
         }
         let schema_file_id = data.schema_file.as_ref().unwrap().get_file_id();
         info!(
@@ -3656,6 +3700,7 @@ impl Engine {
                 .filter(|col| tables_to_clear.iter().any(|&id| col.has_table(id)))
                 .for_each(|table| {
                     old_columnar_tables.push((col_level.level, table.get_file().id()));
+                    total_size += table.get_file().size();
                 });
         });
 
@@ -3710,7 +3755,7 @@ impl Engine {
         try_set_alloc_ids_for_request!(
             &mut req,
             self.id_allocator,
-            l0_tbls.len() + num_ln_files + blob_tbls.len(),
+            l0_tbls.len() + num_ln_files + blob_tbls.len() + old_columnar_tables.len(),
             estimated_num_files
         );
         let major_compaction = ColumnarMajorCompaction {
@@ -4834,12 +4879,6 @@ async fn inplace_compact(
 
 pub async fn local_compact(ctx: &CompactionCtx) -> Result<pb::ChangeSet> {
     let req = &ctx.req;
-    if req.compactor_version != CURRENT_COMPACTOR_VERSION {
-        return Err(CompactionNotRetryable(format!(
-            "invalid compactor_version {}",
-            req.compactor_version
-        )));
-    }
     let mut cs = pb::ChangeSet::new();
     cs.set_shard_id(req.shard_id);
     cs.set_shard_ver(req.shard_ver);
@@ -7182,6 +7221,7 @@ async fn columnar_major_compact_for_clear_tables(
         stats.input_rows_from_columnar += columnar_table.estimated_rows() as u64;
         let mut overlap_tables = schema_file
             .overlap_columnar_tables(columnar_table.get_smallest(), columnar_table.get_biggest());
+        overlap_tables.retain(|id| !major_compaction.table_ids.1.contains(id));
         if overlap_tables.is_empty() {
             continue;
         }
@@ -7191,8 +7231,8 @@ async fn columnar_major_compact_for_clear_tables(
             columnar_table.get_snap_version(),
             ctx.encryption_key.clone(),
         );
-        // The table_ids_to_clear not exist in overlap_tables, so after the compaction,
-        // the table_ids_to_clear will be deleted.
+        // Keep other tables in shared files, excluding explicit remove targets
+        // even if they still appear in the schema and will be rebuilt later.
         for table_id in overlap_tables {
             let schema = schema_file.get_table(table_id).unwrap();
             if !columnar_table.has_table(table_id) {
@@ -7268,6 +7308,11 @@ async fn columnar_major_compact(
     ret.set_target_level(major_compaction.target_level);
     // Clear all columnar tables.
     if major_compaction.snap_version.is_zero() {
+        if !major_compaction.table_ids.0.is_empty() || !major_compaction.table_ids.1.is_empty() {
+            return Err(CompactionNotRetryable(
+                "table-scoped columnar compaction requires a nonzero snap version".to_owned(),
+            ));
+        }
         let columnar_changes = ret.mut_columnar_change();
         for &(level, file_id) in major_compaction.old_columnar_tables.iter() {
             let mut tbl_delete = pb::ColumnarDelete::new();
@@ -8784,6 +8829,7 @@ impl CompactRunner {
             return;
         }
 
+        let mut run_other_compaction = false;
         let need_reset_compacting = match result {
             Some(Ok(resp)) => {
                 ENGINE_COMPACTION_RESULT_COUNTER
@@ -8806,6 +8852,27 @@ impl CompactRunner {
                     .with_label_values(&["not_retryable"])
                     .inc();
                 error!("shard {} compaction failed {}, not retryable", tag, e);
+                true
+            }
+            Some(Err(RemoteCompactionBlocked { table_ids, reason })) => {
+                ENGINE_COMPACTION_RESULT_COUNTER
+                    .with_label_values(&["import_blocked"])
+                    .inc();
+                warn!(
+                    "shard {} compaction deferred by import admission check", tag;
+                    "err" => reason,
+                    "table_ids" => ?table_ids,
+                );
+                if let Ok(shard) = self.engine.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                    shard.defer_columnar_tables(&table_ids);
+                    shard.refresh_states();
+                    // An old worker may also reject clear-only requests. With
+                    // no build candidates to defer, leave those to the existing
+                    // failed-compaction tick instead of immediately resubmitting.
+                    run_other_compaction =
+                        !table_ids.is_empty() && shard.get_compaction_priority().is_some();
+                }
+                self.schedule_pending_compaction();
                 true
             }
             Some(Err(TableError(table::Error::SchemaOutOfDate(info)))) => {
@@ -8849,6 +8916,9 @@ impl CompactRunner {
             if let Some(shard) = shard {
                 store_bool(&shard.compacting, false);
             }
+        }
+        if run_other_compaction {
+            self.compact(id_ver);
         }
     }
 
@@ -8959,9 +9029,15 @@ mod tests {
     use tidb_query_datatype::FieldTypeTp;
 
     use super::*;
-    use crate::table::fts::{
-        IntPk, new_tracked_index_meta,
-        test_util::{SchemaBuilder, new_schema_file},
+    use crate::{
+        shard::ShardDataBuilder,
+        table::{
+            columnar::{ColumnarLevels, tests::build_table},
+            fts::{
+                IntPk, new_tracked_index_meta,
+                test_util::{SchemaBuilder, new_schema_file},
+            },
+        },
     };
 
     fn add_fulltext_index_field(index_def: &mut FullTextIndexDef, col_id: i64) {
@@ -9210,6 +9286,286 @@ mod tests {
     }
 
     #[test]
+    fn test_import_blocked_compaction_releases_slot_and_runs_other_compaction() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+            });
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        let shard = engine.get_shard(1).unwrap();
+        let id_ver = shard.id_ver();
+
+        runner.running.insert(
+            id_ver,
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+            },
+        );
+        assert!(runner.is_full());
+
+        engine.opts.set_build_columnar(true);
+        let a = SchemaBuilder::<IntPk>::new(42)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let b = SchemaBuilder::<IntPk>::new(43)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let schema_file = new_schema_file(&[&a, &b]);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+        shard.set_data(builder.build());
+
+        runner.compaction_finished(
+            id_ver,
+            1,
+            Some(Err(RemoteCompactionBlocked {
+                table_ids: vec![42],
+                reason: "table import is in progress".to_owned(),
+            })),
+        );
+
+        assert!(runner.is_full());
+        assert!(runner.running.contains_key(&id_ver));
+        runner.compaction_applied(id_ver);
+        shard.refresh_states();
+        assert!(matches!(shard.get_compaction_priority(),
+            Some(CompactionPriority::ColumnarMajor { table_ids_to_add, .. }) if table_ids_to_add == vec![43]));
+        assert!(shard.has_import_deferral());
+    }
+
+    #[test]
+    fn test_import_blocked_removes_old_files_before_other_compaction() {
+        let (engine, _) =
+            crate::test_engine::new_test_engine_opt_with_custom_options(false, 4096, "", |opts| {
+                opts.num_compactors = 1;
+                opts.base_size = 1;
+            });
+        engine.opts.set_build_columnar(true);
+        let shard = engine.get_shard(1).unwrap();
+
+        let schema = SchemaBuilder::<IntPk>::new(42)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let other_schema = SchemaBuilder::<IntPk>::new(43)
+            .column(1, FieldTypeTp::LongLong)
+            .schema();
+        let schema_file = new_schema_file(&[&schema, &other_schema]);
+        let (columnar_file, _) = build_table(1, &schema, 0, 1, 2);
+        let (other_file, _) = build_table(2, &other_schema, 0, 1, 2);
+        let other_file =
+            ColumnarFile::open(other_file, None, ColumnarMetaCache::default()).unwrap();
+        let mut columnar_levels = ColumnarLevels::new();
+        columnar_levels.add_file(
+            0,
+            ColumnarFile::open(columnar_file, None, ColumnarMetaCache::default()).unwrap(),
+        );
+        columnar_levels.add_file(0, other_file.clone());
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+        builder.set_columnar_levels(columnar_levels);
+        builder.set_columnar_table_ids(vec![43]);
+        shard.set_data(builder.build());
+        shard.refresh_states();
+        assert!(matches!(
+            shard.get_compaction_priority(),
+            Some(CompactionPriority::ColumnarMajor { .. })
+        ));
+
+        shard.defer_columnar_tables(&[42]);
+        shard.refresh_states();
+        assert!(matches!(shard.get_compaction_priority(),
+            Some(CompactionPriority::ColumnarMajor { table_ids_to_add, table_ids_to_clear, .. })
+                if table_ids_to_add.is_empty() && table_ids_to_clear == vec![42]));
+
+        // Once A's old file is removed, B's columnar L0 compaction remains
+        // eligible while import continues to defer rebuilding A.
+        let mut levels = ColumnarLevels::new();
+        levels.add_file(0, other_file);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_columnar_levels(levels);
+        shard.set_data(builder.build());
+        shard.refresh_states();
+        assert!(matches!(
+            shard.get_compaction_priority(),
+            Some(CompactionPriority::ColumnarL0 { .. })
+        ));
+    }
+
+    #[test]
+    fn test_columnar_rebuild_removes_old_table_before_add() {
+        use crate::table::{
+            columnar::tests::{build_table_with_encryption, new_schema, verify_with_ref_rows},
+            file::InMemFile,
+            schema_file::build_schema_file,
+        };
+
+        for level in 0..3 {
+            for common_handle in [false, true] {
+                let (engine, _) = crate::test_engine::new_test_engine_opt_with_custom_options(
+                    false,
+                    4096,
+                    "",
+                    |opts| {
+                        opts.columnar_build_options.max_columnar_table_size = 1 << 20;
+                    },
+                );
+                engine.opts.set_build_columnar(true);
+                let shard = engine.get_shard(1).unwrap();
+                shard.set_active(false);
+                let a = new_schema(42, common_handle);
+                let b = new_schema(43, common_handle);
+                let input_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+                let (input, refs) = build_table_with_encryption(
+                    input_id,
+                    &[a.clone(), b.clone()],
+                    0,
+                    16,
+                    10,
+                    false,
+                    None,
+                );
+                let schema_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+                let schema_bytes: bytes::Bytes =
+                    build_schema_file(0, 10, vec![a, b.clone(), new_schema(44, common_handle)], 0)
+                        .into();
+                let schema_file =
+                    SchemaFile::open(Arc::new(InMemFile::new(schema_id, schema_bytes.clone())))
+                        .unwrap();
+                engine.fs.get_runtime().block_on(async {
+                    engine
+                        .fs
+                        .create(
+                            input_id,
+                            input.read(0, input.size() as usize).unwrap(),
+                            dfs::Options::default().with_type(FileType::Columnar),
+                        )
+                        .await
+                        .unwrap();
+                    engine
+                        .fs
+                        .create(
+                            schema_id,
+                            schema_bytes,
+                            dfs::Options::default().with_type(FileType::Schema),
+                        )
+                        .await
+                        .unwrap();
+                });
+                let mut levels = ColumnarLevels::new();
+                levels.l2_snap_version = SnapVersion::new(0, 10);
+                levels.add_file(
+                    level,
+                    ColumnarFile::open(input, None, ColumnarMetaCache::default()).unwrap(),
+                );
+                let mut builder = ShardDataBuilder::new(shard.get_data());
+                builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+                builder.set_columnar_levels(levels);
+                builder.set_columnar_table_ids(vec![43]);
+                builder.set_persisted_version(SnapVersion::new(0, 10));
+                shard.set_data(builder.build());
+                shard.refresh_states();
+                assert!(matches!(shard.get_compaction_priority(),
+                    Some(CompactionPriority::ColumnarMajor { table_ids_to_add, table_ids_to_clear, .. })
+                        if table_ids_to_add.is_empty() && table_ids_to_clear == vec![42]));
+
+                // Pass an old add-only priority to exercise the execution-time
+                // recheck, not just the priority selector.
+                let prepare_add_request = || {
+                    let mut cs = engine
+                        .fs
+                        .get_runtime()
+                        .block_on(engine.trigger_columnar_major_compaction_from_sst(
+                            &shard,
+                            (vec![42, 44], vec![]),
+                            10,
+                        ))
+                        .unwrap()
+                        .unwrap();
+                    cs.set_sequence(shard.get_meta_sequence() + 1);
+                    engine.prepare_change_set(cs, Default::default()).unwrap()
+                };
+                let remove = prepare_add_request();
+                let comp = remove.get_columnar_compaction();
+                assert!(comp.get_columnar_table_ids().is_empty());
+                assert_eq!(comp.get_columnar_table_ids_to_clear(), &[42]);
+                assert_eq!(
+                    comp.get_columnar_change().get_columnar_deletes()[0].get_id(),
+                    input_id
+                );
+                assert_eq!(remove.col_files.len(), 1);
+                let kept = remove.col_files.values().next().unwrap();
+                assert!(!kept.has_table(42));
+                assert!(kept.has_table(43));
+                engine.fs.get_runtime().block_on(async {
+                    let mut reader = ColumnarTableReader::new(kept, b.clone(), None, None).unwrap();
+                    reader.seek(&[]).await.unwrap();
+                    let mut block = Block::new(&b);
+                    while reader.read(&mut block, 128).await.unwrap() != 0 {}
+                    assert_eq!(block.length(), refs[1].len());
+                    verify_with_ref_rows(&block, &refs[1]);
+                });
+                engine.apply_change_set(&remove).unwrap();
+                assert_eq!(shard.get_columnar_table_ids(), vec![43]);
+
+                // Only after remove applies does the same table become a build
+                // candidate again. There are no row inputs in this fixture.
+                assert!(matches!(shard.get_compaction_priority(),
+                    Some(CompactionPriority::ColumnarMajor { table_ids_to_add, table_ids_to_clear, .. })
+                        if table_ids_to_add == vec![42, 44] && table_ids_to_clear.is_empty()));
+                let add = prepare_add_request();
+                assert_eq!(
+                    add.get_columnar_compaction().get_columnar_table_ids(),
+                    &[42, 44]
+                );
+                assert!(
+                    add.get_columnar_compaction()
+                        .get_columnar_table_ids_to_clear()
+                        .is_empty()
+                );
+                engine.apply_change_set(&add).unwrap();
+                assert_eq!(shard.get_columnar_table_ids(), vec![42, 43, 44]);
+            }
+        }
+    }
+
+    #[test]
+    fn test_import_blocked_without_build_candidates_does_not_retry_immediately() {
+        let (engine, _) = crate::test_engine::new_test_engine_opt(false, 4096, "");
+        engine.opts.set_build_columnar(true);
+        let shard = engine.get_shard(1).unwrap();
+        let schema = SchemaBuilder::<IntPk>::new(42).schema();
+        let schema_file = new_schema_file(&[&schema]);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+        builder.set_columnar_table_ids(vec![43]);
+        shard.set_data(builder.build());
+        shard.defer_columnar_tables(&[42]);
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let mut runner = CompactRunner::new(engine.engine.clone(), rx);
+        runner.running.insert(
+            shard.id_ver(),
+            RunningCompaction {
+                task_id: 1,
+                obsolete: false,
+            },
+        );
+        runner.compaction_finished(
+            shard.id_ver(),
+            1,
+            Some(Err(RemoteCompactionBlocked {
+                table_ids: vec![],
+                reason: "legacy worker rejected clear".to_owned(),
+            })),
+        );
+        assert!(runner.running.is_empty());
+        assert!(matches!(shard.get_compaction_priority(),
+            Some(CompactionPriority::ColumnarMajor { table_ids_to_add, table_ids_to_clear, .. })
+                if table_ids_to_add.is_empty() && table_ids_to_clear == vec![43]));
+    }
+
+    #[test]
     fn test_compaction_request_gc_safe_point_serde_compatibility() {
         let mut req = CompactionRequest::default();
         req.gc_safe_point = 100;
@@ -9403,6 +9759,20 @@ mod tests {
 
     #[test]
     fn test_decode_remote_compaction_error() {
+        let err = decode_remote_compaction_error(
+            IMPORT_IN_PROGRESS_ERROR_CODE,
+            "[42,43]".to_owned(),
+            "http://worker",
+        );
+        assert!(matches!(err, RemoteCompactionBlocked { table_ids, .. }
+            if table_ids == vec![42, 43]));
+        let err = decode_remote_compaction_error(
+            IMPORT_STATUS_CHECK_ERROR_CODE,
+            "[42]".to_owned(),
+            "http://worker",
+        );
+        assert!(matches!(err, RemoteCompactionBlocked { table_ids, .. }
+            if table_ids.is_empty()));
         let encoded = serde_json::to_string(&SchemaOutOfDateInfo {
             schema_ver: 148,
             table_id: 119,
@@ -9428,6 +9798,22 @@ mod tests {
             "http://worker",
         );
         assert!(matches!(err, RemoteCompactorIsBusy(ref msg) if msg == "busy"));
+
+        for status in [
+            IMPORT_IN_PROGRESS_ERROR_CODE,
+            IMPORT_STATUS_CHECK_ERROR_CODE,
+        ] {
+            let err = decode_remote_compaction_error(
+                status,
+                "columnar major compaction rejected".to_owned(),
+                "http://worker",
+            );
+            assert!(matches!(
+                err,
+                RemoteCompactionBlocked { ref reason, ref table_ids }
+                    if reason == "columnar major compaction rejected" && table_ids.is_empty()
+            ));
+        }
     }
 
     #[test]

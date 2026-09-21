@@ -48,6 +48,8 @@ pub enum Error {
     IncompatibleRemoteCompactor { url: String, msg: String },
     #[error("remote compactor is busy: {0}")]
     RemoteCompactorIsBusy(String),
+    #[error("remote compaction is blocked for tables {table_ids:?}: {reason}")]
+    RemoteCompactionBlocked { table_ids: Vec<i64>, reason: String },
     #[error("fallback to local compactor disabled")]
     FallbackLocalCompactorDisabled,
     #[error("not retryable compaction error {0}")]

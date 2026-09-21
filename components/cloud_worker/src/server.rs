@@ -18,8 +18,8 @@ use hyper::{
     service::{make_service_fn, service_fn},
 };
 use kvengine::{
-    CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
-    INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    CompactionCtx, CompactionRequest, CompactionType, IMPORT_IN_PROGRESS_ERROR_CODE,
+    IMPORT_STATUS_CHECK_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -87,6 +87,7 @@ pub(crate) struct Context {
     pub block_size: usize,
     pub compression_lvl: i32,
     pub checksum_type: ChecksumType,
+    pub import_job_checker: crate::import_job_checker::ImportJobChecker,
     pub thread_pool: tokio::runtime::Handle,
     pub dfs: Arc<dyn Dfs>,
     pub load_manager: Arc<LoadDataManager>,
@@ -316,9 +317,8 @@ async fn handle_compaction_internal(
 
 /// Execute a remote compaction request submitted by a tikv node.
 ///
-/// Performs three layers of admission control before building a
-/// `CompactionCtx` and delegating to `kvengine::local_compact` on a
-/// thread-pool worker.
+/// Applies import, vector-index and memory admission before delegating
+/// to `kvengine::local_compact` on a thread-pool worker.
 async fn execute_remote_compaction(
     ctx: Arc<Context>,
     comp_req: CompactionRequest,
@@ -330,21 +330,48 @@ async fn execute_remote_compaction(
     let checksum_type = ctx.checksum_type;
     let master_key = ctx.master_key.clone();
 
-    if comp_req.compactor_version > CURRENT_COMPACTOR_VERSION {
-        warn!(
-            "received incompatible compactor-version({}). Upgrade tikv-worker (version:{}). Request: {:?}",
-            comp_req.compactor_version, CURRENT_COMPACTOR_VERSION, comp_req,
-        );
-        let err_str = format!("incompatible compactor version ({CURRENT_COMPACTOR_VERSION})");
-        return Ok(hyper::Response::builder()
-            .status(INCOMPATIBLE_COMPACTOR_ERROR_CODE)
-            .body(err_str.into())
-            .unwrap());
-    }
-
     if comp_req.input_size == 0 {
         warn!("input_size not set: {:?}", comp_req);
         // TODO: `debug_assert!(false)`.
+    }
+
+    if let CompactionType::ColumnarMajor(columnar_major) = &comp_req.compaction_tp {
+        let (table_ids, _) = columnar_major.table_ids();
+        if !table_ids.is_empty() {
+            match ctx
+                .import_job_checker
+                .importing_tables(comp_req.keyspace_id(), table_ids)
+                .await
+            {
+                Ok(importing) if !importing.is_empty() => {
+                    warn!(
+                        "reject columnar major compaction while table import is active";
+                        "keyspace_id" => comp_req.keyspace_id(),
+                        "table_ids" => ?importing,
+                        "tag" => comp_req.get_tag(),
+                    );
+                    return Ok(hyper::Response::builder()
+                        .status(IMPORT_IN_PROGRESS_ERROR_CODE)
+                        .header("content-type", "application/json")
+                        .body(serde_json::to_string(&importing).unwrap().into())
+                        .unwrap());
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!(
+                        "failed to check table import status; reject columnar major compaction";
+                        "keyspace_id" => comp_req.keyspace_id(),
+                        "table_ids" => ?table_ids,
+                        "tag" => comp_req.get_tag(),
+                        "err" => %err,
+                    );
+                    return Ok(hyper::Response::builder()
+                        .status(IMPORT_STATUS_CHECK_ERROR_CODE)
+                        .body(format!("failed to check table import status: {err}").into())
+                        .unwrap());
+                }
+            }
+        }
     }
 
     // Vector-index throttle (only for `CompactionType::VectorIndex`): tries a

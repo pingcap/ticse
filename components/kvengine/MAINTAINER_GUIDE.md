@@ -848,6 +848,13 @@ Why:
 - Compaction is driven by a background runner consuming CompactMsg.
 - Messages include: Compact, Finish, Applied, Clear, Pause, UnblockKeyspace.
 - Compaction priority is tracked in shard state.
+- Import admission failures release the runner slot and defer only the rejected
+  table IDs for 30 seconds in process-local shard state. Priority refresh filters
+  these IDs only from columnar build candidates; removal is not deferred by
+  import. The deferral lock spans calculation/publication.
+  Rfstore's long check requests an apply-pool refresh for expired deferrals even
+  with no cached priority; leaders with deferred work must retain regular ticks.
+  Thus idle recovery latency also depends on the long-check interval.
 
 Why:
 
@@ -892,13 +899,18 @@ Why:
 ### 15.5 Remote Compaction
 
 - Compaction can be offloaded to a remote compactor service.
-- Request is JSON-serialized and includes a required protocol version.
+- Request is JSON-serialized and retains a legacy `compactor_version` field.
 - Request carries exported encryption key material when needed.
+- Worker upgrades precede store upgrades; workers do not reject requests based
+  on the legacy `compactor_version` field. Stores still recognize the old
+  incompatible-worker response during mixed-version operation.
 - Response is a ChangeSet applied via the normal Raft path.
 
 Fallback behavior:
 
 - If no remote compactor is configured, compaction runs locally.
+- Disabling local fallback does not disable this direct local path; deployments
+  relying on worker-only admission must keep a remote compactor registered.
 - Incompatible remote compactor can trigger a local fallback (if enabled).
 - Temporary failures trigger retries with exponential backoff.
 - Non-permanent remote endpoints can be removed after repeated failures.
@@ -1065,6 +1077,15 @@ Why:
 - Columnar major from SST is used when table id sets need add/clear actions
   or when a manual major compaction is requested from row data.
 - Table ids to add or clear are computed from schema changes.
+- A build candidate with old files in any columnar level is first moved to the
+  remove list, including during import backoff. This phase is remove-only so
+  import admission cannot block it. Both priority selection and
+  request construction check file contents. After removal applies, the normal
+  refresh can select the table for rebuilding; no additional persisted state
+  is needed.
+- Workers explicitly exclude remove-list IDs while preserving other schema
+  tables in shared files. This requires all workers to be upgraded before stores
+  can issue such requests; the legacy request version does not enforce it.
 - Schema file version is validated to avoid rebuilding with stale schema.
 - Row-version pruning by `safe_ts` is applied on the merged MVCC stream
   before row decode in the row-to-columnar reader path, so versions older

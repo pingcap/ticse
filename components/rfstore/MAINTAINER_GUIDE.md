@@ -252,6 +252,9 @@ Idle and cold peer criteria.
 - A leader whose Region epoch changes retains one runtime-only PD heartbeat
   retry. Newly split children on the parent leader's Store do the same. The
   retry is cleared by a scheduled heartbeat or consumed before entering `Cold`.
+- Import-deferred columnar work keeps leaders temporarily regular. The long
+  check enqueues an apply-pool shard refresh when the backoff expires, including
+  shards whose cached compaction priority is empty.
 - Foreground reads recover leadership on demand. Probe and read-index timeouts
   can start one campaign for a promotable voter; learners never campaign.
 - Startup waits out any pre-restart leader lease. An eligible peer can then

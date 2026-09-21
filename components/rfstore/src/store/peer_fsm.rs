@@ -697,6 +697,7 @@ impl PeerFsm {
 
         // Lock reactivation needs regular scheduling, but not a Raft tick.
         if self.has_cold_progress_obligation()
+            || (self.peer.is_leader() && shard.has_import_deferral())
             || self.peer.txn_ext.pessimistic_locks.read().status == LocksStatus::TransferringLeader
         {
             return ColdPeerState::TempRegular;
@@ -3891,7 +3892,14 @@ impl<'a> PeerMsgHandler<'a> {
         let Some(shard) = kv.get_shard(self.region_id()) else {
             return;
         };
-        if shard.has_failed_compaction() {
+        if shard.has_expired_import_deferral() {
+            // Refresh on the apply pool, including idle shards whose remaining
+            // columnar work was entirely deferred by import admission.
+            self.ctx
+                .apply_msgs
+                .msgs
+                .push(ApplyMsg::TriggerRefreshShardStates);
+        } else if shard.has_failed_compaction() {
             info!("{} re-trigger failed compaction", self.peer.tag());
             kv.trigger_compact(shard.id_ver());
         }

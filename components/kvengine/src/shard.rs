@@ -140,6 +140,8 @@ pub struct Shard {
     pub(crate) properties: Properties,
     pub(crate) pending_ops: RwLock<ShardPendingOperations>,
     pub(crate) compacting: AtomicBool, // for statistics only
+    // Process-local import admission backoff, scoped to this shard's keyspace.
+    import_deferred_tables: RwLock<HashMap<i64, Instant>>,
     pub(crate) initial_flushed: AtomicBool,
 
     pub(crate) base_version: AtomicU64,
@@ -415,6 +417,7 @@ impl Shard {
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
             compacting: Default::default(),
+            import_deferred_tables: Default::default(),
             initial_flushed: Default::default(),
             base_version: Default::default(),
             estimated_size: Default::default(),
@@ -1739,14 +1742,55 @@ impl Shard {
         }
     }
 
+    /// Defers only the tables rejected by remote import admission.
+    /// This process-local hint is discarded on restart or shard replacement.
+    pub(crate) fn defer_columnar_tables(&self, table_ids: &[i64]) {
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut deferred = self.import_deferred_tables.write().unwrap();
+        for &id in table_ids {
+            deferred.insert(id, until);
+        }
+    }
+
+    /// Whether periodic maintenance must refresh an expired import deferral,
+    /// even when the shard has no cached compaction priority.
+    pub fn has_expired_import_deferral(&self) -> bool {
+        let now = Instant::now();
+        self.import_deferred_tables
+            .read()
+            .unwrap()
+            .values()
+            .any(|until| *until <= now)
+    }
+
+    /// Whether import admission has deferred work that still needs a wakeup.
+    pub fn has_import_deferral(&self) -> bool {
+        !self.import_deferred_tables.read().unwrap().is_empty()
+    }
+
     fn refresh_compaction_priority(&self) {
+        {
+            let mut deferred = self.import_deferred_tables.write().unwrap();
+            let now = Instant::now();
+            deferred.retain(|_, until| *until > now);
+        }
+        // Hold the admission lock through publication so an older refresh cannot
+        // restore a table just deferred by the compaction result handler.
+        let deferred = self.import_deferred_tables.read().unwrap();
+        let priority = self.calculate_compaction_priority(&deferred);
+        *self.compaction_priority.write().unwrap() = priority;
+    }
+
+    fn calculate_compaction_priority(
+        &self,
+        deferred: &HashMap<i64, Instant>,
+    ) -> Option<CompactionPriority> {
         let data = self.get_data();
 
         // unconverted L0 to columnar has the highest priority. In merging state, only
         // L0 to columnar compaction is allowed.
         if let Some(l0_to_columnar) = self.check_l0_to_columnar_priority(&data) {
-            *self.compaction_priority.write().unwrap() = Some(l0_to_columnar);
-            return;
+            return Some(l0_to_columnar);
         }
 
         let pending_ops = self.pending_ops.read().unwrap();
@@ -1764,11 +1808,10 @@ impl Shard {
                 //
                 // Prefer completing FTS incremental indexing first, then run major compaction.
                 if let Some(priority) = self.get_fts_incremental_update_priority(&data) {
-                    *self.compaction_priority.write().unwrap() = Some(priority);
-                    return;
+                    return Some(priority);
                 }
             }
-            *self.compaction_priority.write().unwrap() = if !is_columnar {
+            return if !is_columnar {
                 Some(CompactionPriority::Major {
                     score: 2.0,
                     is_manual: true,
@@ -1781,16 +1824,15 @@ impl Shard {
                     schema_version: data.schema_file.as_ref().unwrap().get_version(),
                 })
             };
-            return;
-        } else if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::DestroyRange);
-            return;
-        } else if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TruncateTs);
-            return;
-        } else if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
-            *self.compaction_priority.write().unwrap() = Some(CompactionPriority::TrimOverBound);
-            return;
+        }
+        if Self::ready_to_destroy_range(&pending_ops.del_prefixes, &data) {
+            return Some(CompactionPriority::DestroyRange);
+        }
+        if Self::ready_to_truncate_ts(&pending_ops.truncate_ts, &data) {
+            return Some(CompactionPriority::TruncateTs);
+        }
+        if Self::ready_to_trim_over_bound(pending_ops.trim_over_bound, &data) {
+            return Some(CompactionPriority::TrimOverBound);
         }
         if !data.blob_tbl_map.is_empty() {
             let blob_table_utilization = {
@@ -1818,19 +1860,15 @@ impl Shard {
             };
             if blob_table_utilization < self.opt.blob_table_gc_ratio && !data.has_unconverted_l0s()
             {
-                let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::Major {
+                return Some(CompactionPriority::Major {
                     score: f64::MAX,
                     is_manual: false,
                 });
-                return;
             }
         }
 
         if let Some(priority) = self.get_col_or_vec_idx_compaction_high_priority(&data) {
-            let mut lock = self.compaction_priority.write().unwrap();
-            *lock = Some(priority);
-            return;
+            return Some(priority);
         }
 
         let mut score = 0.0;
@@ -1846,12 +1884,10 @@ impl Shard {
             if !shard_bound.contains_bound(l0.data_bound()) {
                 // set highest priority for newly split L0.
                 score += 2.0;
-                let mut lock = self.compaction_priority.write().unwrap();
-                *lock = Some(CompactionPriority::L0 {
+                return Some(CompactionPriority::L0 {
                     score,
                     file_candidate: None,
                 });
-                return;
             }
         }
         for cf in 0..NUM_CFS {
@@ -1887,13 +1923,13 @@ impl Shard {
         } else {
             // NOTE: the columnar compaction priority should be lower than sst compaction
             // to avoid sst compaction being blocked by columnar major compaction.
-            self.get_columnar_compaction_priority(&data)
+            self.get_columnar_compaction_priority(&data, deferred)
                 .or_else(|| self.get_vector_index_priority(&data))
                 .or_else(|| self.get_fts_compaction_priority(&data))
         };
 
         // Trigger L0 compaction for test purpose.
-        let priority = priority.or_else(|| {
+        priority.or_else(|| {
             let handle_priority_none = || -> Option<CompactionPriority> {
                 if !data.l0_tbls.is_empty() {
                     fail::fail_point!("refresh_compaction_priority_for_l0", |_| {
@@ -1906,10 +1942,7 @@ impl Shard {
                 None
             };
             handle_priority_none()
-        });
-
-        let mut lock = self.compaction_priority.write().unwrap();
-        *lock = priority;
+        })
     }
 
     fn check_l0_to_columnar_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
@@ -2053,13 +2086,19 @@ impl Shard {
         (tables_to_add, tables_to_clear)
     }
 
-    fn get_columnar_compaction_priority(&self, data: &ShardData) -> Option<CompactionPriority> {
+    fn get_columnar_compaction_priority(
+        &self,
+        data: &ShardData,
+        deferred: &HashMap<i64, Instant>,
+    ) -> Option<CompactionPriority> {
         if self.opt.ignore_columnar_table_load {
             return None;
         }
 
-        let (table_ids_to_add, table_ids_to_clear) =
+        let (mut table_ids_to_add, mut table_ids_to_clear) =
             self.get_table_ids_need_columnar_major_compaction(data);
+        data.move_existing_columnar_tables_to_clear(&mut table_ids_to_add, &mut table_ids_to_clear);
+        table_ids_to_add.retain(|id| !deferred.contains_key(id));
         if self.opt.build_columnar()
             && (!table_ids_to_add.is_empty() || !table_ids_to_clear.is_empty())
         {
@@ -4154,6 +4193,39 @@ impl ShardDataCore {
         files
     }
 
+    /// Rebuild a table only after its old columnar data has been removed.
+    /// Inspect file contents, since ingest can invalidate table registration
+    /// without removing columnar files, including files shared by other tables.
+    pub(crate) fn move_existing_columnar_tables_to_clear(
+        &self,
+        to_add: &mut Vec<i64>,
+        to_clear: &mut Vec<i64>,
+    ) {
+        let mut needs_remove = false;
+        to_add.retain(|id| {
+            if self
+                .col_levels
+                .levels
+                .iter()
+                .any(|level| level.files.iter().any(|file| file.has_table(*id)))
+            {
+                to_clear.push(*id);
+                needs_remove = true;
+                false
+            } else {
+                true
+            }
+        });
+        // Keep this phase remove-only: import admission on another build
+        // candidate must not delay cleanup. Refresh reconstructs all add
+        // candidates after the removal applies.
+        if needs_remove {
+            to_add.clear();
+        }
+        to_clear.sort_unstable();
+        to_clear.dedup();
+    }
+
     pub(crate) fn get_columnar_snap_version(&self) -> SnapVersion {
         let mut max_version = SnapVersion::zero();
         for cl in self.col_levels.levels.iter() {
@@ -5318,6 +5390,65 @@ mod tests {
         file::InMemFile,
         sstable::{BlockCache, SsTable},
     };
+
+    #[test]
+    fn test_import_blocked_idle_shard_resumes_after_expiry() {
+        use crate::table::fts::{
+            IntPk,
+            test_util::{SchemaBuilder, new_schema_file},
+        };
+        let (engine, _) = crate::test_engine::new_test_engine_opt(false, 256, "");
+        engine.opts.set_build_columnar(true);
+        let shard = engine.get_shard(1).unwrap();
+        let schema = SchemaBuilder::<IntPk>::new(42).schema();
+        let schema_file = new_schema_file(&[&schema]);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+        shard.set_data(builder.build());
+        shard.defer_columnar_tables(&[42]);
+        shard.refresh_states();
+        assert!(shard.get_compaction_priority().is_none());
+        assert!(shard.has_import_deferral());
+        assert!(!shard.has_expired_import_deferral());
+
+        shard
+            .import_deferred_tables
+            .write()
+            .unwrap()
+            .insert(42, Instant::now());
+        assert!(shard.has_expired_import_deferral());
+        shard.refresh_states();
+        assert!(!shard.has_import_deferral());
+        assert!(matches!(shard.get_compaction_priority(),
+            Some(CompactionPriority::ColumnarMajor { table_ids_to_add, .. })
+                if table_ids_to_add == vec![42]));
+    }
+
+    #[test]
+    fn test_import_blocked_filters_matching_add_tables_but_allows_clear() {
+        use crate::table::fts::{
+            IntPk,
+            test_util::{SchemaBuilder, new_schema_file},
+        };
+        let (engine, _) = crate::test_engine::new_test_engine_opt(false, 256, "");
+        engine.opts.set_build_columnar(true);
+        let shard = engine.get_shard(1).unwrap();
+        let a = SchemaBuilder::<IntPk>::new(42).schema();
+        let b = SchemaBuilder::<IntPk>::new(43).schema();
+        let schema_file = new_schema_file(&[&a, &b]);
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_schema(schema_file.get_version(), 0, Some(schema_file));
+        builder.set_columnar_table_ids(vec![44, 45]);
+        shard.set_data(builder.build());
+        shard.defer_columnar_tables(&[42, 44]);
+        // Repeated apply/schema refreshes must retain the per-table filtering.
+        for _ in 0..3 {
+            shard.refresh_states();
+            assert!(matches!(shard.get_compaction_priority(),
+                Some(CompactionPriority::ColumnarMajor { table_ids_to_add, table_ids_to_clear, .. })
+                    if table_ids_to_add == vec![43] && table_ids_to_clear == vec![44, 45]));
+        }
+    }
 
     #[test]
     fn test_approx_split_index_budget_counts_failed_loads_and_bytes() {

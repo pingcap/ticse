@@ -469,7 +469,8 @@ Design rationale:
 
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
-- Validate compactor version for compatibility.
+- Workers are upgraded before stores; this endpoint does not gate requests by
+  the legacy `compactor_version` field.
 - Special-case vector-index compaction: try to acquire a
   vector-index permit without waiting.
 - Acquire a memory guard for `input_size * 2`.
@@ -488,9 +489,11 @@ Why vector-index compaction is fail-fast:
 - This prevents long queues from stalling normal compactions.
 
 Error semantics:
+- ColumnarMajor import admission checks only build candidates, not clear
+  candidates. It returns `423` with a JSON array of importing table IDs.
+  A lookup failure returns `424`; stores conservatively defer the request's
+  build candidates. Neither response should fall back to local work.
 - `503` for memory limit or throttled vector-index compaction.
-- Custom error code (`INCOMPATIBLE_COMPACTOR_ERROR_CODE`)
-  for incompatible compactor version.
 - `500` for other failures.
 
 --------------------------------------------------------------------------

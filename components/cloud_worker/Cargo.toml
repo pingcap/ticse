@@ -15,6 +15,7 @@ bytes = { workspace = true }
 chrono = { workspace = true }
 cloud_encryption = { workspace = true }
 cloud_server = { workspace = true }
+collections = { workspace = true }
 crc32c = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }
@@ -29,6 +30,7 @@ http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 k8s-openapi = { workspace = true }
+keys = { workspace = true }
 kube = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
