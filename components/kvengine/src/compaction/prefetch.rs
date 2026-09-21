@@ -998,11 +998,12 @@ mod tests {
         runtime.block_on(async {
             let mut buffer = buffer_with(1, ia_mgr.clone());
             buffer.cursor = Some(0);
-            buffer.spawn_fetch(0);
-            let Slot::InFlight(handle) = &buffer.window[0] else {
-                unreachable!("spawn_fetch(0) always fills slot 0");
-            };
+            // Plant a fetch that never finishes: a real one can complete before
+            // `abort()` lands, which would make this test race.
+            let handle = tokio::spawn(std::future::pending::<Result<Bytes>>());
             handle.abort();
+            ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
+            buffer.window[0] = Slot::InFlight(handle);
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
                 err.to_string().contains("cancelled"),
@@ -1049,9 +1050,13 @@ mod tests {
                 err
             );
 
+            let blob_meta = FileMeta {
+                file_type: FileType::Blob,
+                ..file_meta
+            };
             let err = prefetcher
                 .open_blob_tables(
-                    &[(FILE_ID, file_meta)],
+                    &[(FILE_ID, blob_meta)],
                     dfs::Options::default(),
                     fs.as_ref(),
                 )
