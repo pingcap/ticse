@@ -429,7 +429,21 @@ impl AzureFsCore {
     fn ensure_container(&self) -> crate::dfs::Result<()> {
         let rt = self.runtime.as_ref().unwrap();
         if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| rt.handle().block_on(self.ensure_container_async()))
+            // Already inside some runtime, and neither obvious call works there.
+            // block_in_place requires the CURRENT runtime to be multi-threaded, and
+            // native_br's pd-meta-watch-cache is not - it panicked with "can call blocking
+            // only when running on the multi-threaded runtime". Runtime::block_on panics
+            // from inside any runtime context at all.
+            //
+            // So hand the future to this struct's own multi-threaded runtime from a thread
+            // that has no runtime context of its own. The caller blocks either way; what
+            // changes is that it no longer depends on what kind of runtime called it.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| rt.block_on(self.ensure_container_async()))
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e))
+            })
         } else {
             rt.block_on(self.ensure_container_async())
         }
