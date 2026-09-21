@@ -319,8 +319,12 @@ impl BackupRange {
                         key,
                         backup_ts,
                         &Default::default(),
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &Default::default(),
                         IsolationLevel::Si,
                     )
+                    .map(|_| ())
                 },
             )
             .map_err(MvccError::from)
@@ -348,6 +352,7 @@ impl BackupRange {
         let cloud_store = CloudStore::new(
             snapshot,
             backup_ts.into_inner(),
+            Default::default(),
             Default::default(),
             false,
             false,

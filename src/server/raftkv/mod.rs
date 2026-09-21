@@ -731,8 +731,10 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
                             key,
                             start_ts,
                             &Default::default(),
+                            &Default::default(),
                             IsolationLevel::Si,
                         )
+                        .map(|_| ())
                     },
                 );
                 if let Err(txn_types::Error(box txn_types::ErrorInner::KeyIsLocked(lock))) = res {

@@ -754,12 +754,18 @@ impl StatusServer {
                 let outer_ranges = vec![(shard.outer_start.clone(), shard.outer_end.clone())];
                 let start_ts = u64::from_str(query_pairs.get("start_ts").unwrap()).unwrap();
                 let region_snapshot = RegionSnapshot::from_snapshot(snap_access.clone(), None);
-                let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
+                let cloud_store = CloudStore::new(
+                    region_snapshot,
+                    start_ts,
+                    TsSet::default(),
+                    Default::default(),
+                    true,
+                    false,
+                );
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 if let Err(tikv::coprocessor::Error::Locked(lock_info)) = cloud_store
-                    .check_locks_in_range(&shard.outer_start, &shard.outer_end, false)
+                    .check_locks_in_range(&shard.outer_start, &shard.outer_end, false, false)
                     .map_err(tikv::coprocessor::Error::from)
                 {
                     delegate_resp.set_locked(lock_info);

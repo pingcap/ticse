@@ -24,6 +24,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
+use super::lock_hints::LockHintPolicy;
 use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
 
 pub const DEFAULT_DATA_DIR: &str = "./";
@@ -171,6 +172,11 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
+    /// Allowed origins for committed-lock hints: `tidb`, `unknown`, or `*`.
+    /// Prefix `!` to exclude an origin. Denials win; empty denies all.
+    pub committed_locks_allowed_origins: String,
+    /// Origin policy for resolved-lock hints, using the same syntax.
+    pub resolved_locks_allowed_origins: String,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -221,6 +227,8 @@ impl Default for Config {
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            committed_locks_allowed_origins: "tidb".to_owned(),
+            resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -257,6 +265,10 @@ impl Config {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
+        LockHintPolicy::parse(
+            &self.committed_locks_allowed_origins,
+            &self.resolved_locks_allowed_origins,
+        )?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."

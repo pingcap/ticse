@@ -525,6 +525,7 @@ pub mod tests {
                 key,
                 ts,
                 &Default::default(),
+                &Default::default(),
                 IsolationLevel::Si,
             ) {
                 return Err(e.into());

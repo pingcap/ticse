@@ -2834,8 +2834,12 @@ pub mod tests {
                     &k,
                     TimeStamp::max(),
                     &TsSet::Empty,
+                    // Committed locks cannot be in the memory lock table,
+                    // so no committed_locks hints are needed.
+                    &TsSet::Empty,
                     crate::storage::IsolationLevel::Si,
                 )
+                .map(|_| ())
             });
             assert!(res.is_err());
         }

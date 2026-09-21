@@ -172,6 +172,7 @@ impl<S: Snapshot> BackwardKvScanner<S> {
                         &current_user_key,
                         ts,
                         &self.cfg.bypass_locks,
+                        &Default::default(),
                         self.cfg.isolation_level,
                     )
                     .map(|_| None)

@@ -17,7 +17,10 @@ use std::io;
 use error_code::{self, ErrorCode, ErrorCodeExt};
 pub use gc_states::{ClusterGcStates, GcBarrier, GcState, DEFAULT_KEYSPACE_ID, NULL_KEYSPACE_ID};
 use kvproto::kvrpcpb;
-pub use lock::{Lock, LockType, PessimisticLock};
+pub use lock::{
+    check_lock_for_read, BypassLock, CheckTsConflictStatus, Lock, LockType, LockWithValueRef,
+    PessimisticLock, ReadLockAction,
+};
 use thiserror::Error;
 pub use timestamp::{TimeStamp, TsSet, TSO_PHYSICAL_SHIFT_BITS};
 pub use types::{

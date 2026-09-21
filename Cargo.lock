@@ -10128,6 +10128,7 @@ version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
+ "arc-swap",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
@@ -11160,6 +11161,7 @@ dependencies = [
  "panic_hook",
  "rand 0.8.5",
  "slog",
+ "slog-global",
  "thiserror 1.0.44",
  "tikv_alloc",
  "tikv_util",

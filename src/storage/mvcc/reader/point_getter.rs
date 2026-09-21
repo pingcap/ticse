@@ -203,6 +203,7 @@ impl<S: Snapshot> PointGetter<S> {
                 user_key,
                 self.ts,
                 &self.bypass_locks,
+                &Default::default(),
                 self.isolation_level,
             ) {
                 self.statistics.lock.processed_keys += 1;

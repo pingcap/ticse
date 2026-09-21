@@ -909,6 +909,7 @@ impl TikvServer {
                 storage.get_concurrency_manager(),
                 self.io_rate_limiter.clone(),
                 storage.get_scheduler(),
+                storage.get_lock_hint_config(),
                 self.config.storage.use_separated_scheduler_pool,
             )),
         );
@@ -959,6 +960,7 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
+        copr.set_lock_hint_config(storage.get_lock_hint_config());
         copr.set_resource_controller(self.resource_controller.clone());
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),

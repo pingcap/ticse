@@ -71,6 +71,7 @@ impl<S: Snapshot> ChecksumContext<S> {
             snap,
             start_ts,
             req_ctx.bypass_locks.clone(),
+            req_ctx.access_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
             false,
         );
