@@ -1002,7 +1002,7 @@ How it fits together:
   handled at the block-load layer (`load_block_by_addr_len_async` routes
   sync-backed tables to the sync load), so async seek/rewind work on both.
 - Back-out: `[compaction-limiter] ia-prefetch-segments = 0`, or per input via
-  `ia-min-input-size`. Both feed `pick_segment_fetcher` in
+  `ia-min-input-size`. Both feed `pick_ia_mgr` in
   cloud_worker, the one place that decides admission and routing together.
 
 ## 17. Columnar Pipeline And Schema Files

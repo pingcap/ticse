@@ -110,7 +110,7 @@ pub(crate) struct Context {
     /// Independent of `ia_ctx`: under `uncached` this is `Some` while `ia_ctx`
     /// is `Disabled`, which is what keeps checksum and analyze on whole-file
     /// reads under `strict_file_memory_quota`.
-    pub segment_fetcher: Option<IaManager>,
+    pub ia_mgr: Option<IaManager>,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
@@ -321,9 +321,9 @@ async fn handle_compaction_internal(
 }
 
 /// The one predicate that decides whether a compaction runs as IA compaction.
-/// Both the memory reservation and `CompactionCtx::segment_fetcher` come from
+/// Both the memory reservation and `CompactionCtx::ia_mgr` come from
 /// this, so admission and routing can never disagree.
-fn pick_segment_fetcher(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
+fn pick_ia_mgr(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
     // Require an explicit `uncached` mode so a cop-worker configured for the
     // read cache doesn't silently spend its DFS concurrency and rate-limit
     // budget on IA compaction.
@@ -337,7 +337,7 @@ fn pick_segment_fetcher(comp_req: &CompactionRequest, ctx: &Context) -> Option<I
     {
         return None;
     }
-    ctx.segment_fetcher.clone()
+    ctx.ia_mgr.clone()
 }
 
 /// Execute a remote compaction request submitted by a tikv node.
@@ -397,8 +397,8 @@ async fn execute_remote_compaction(
         };
 
     // With `ia-prefetch-segments = 0` this is `None`: every input is read whole.
-    let segment_fetcher = pick_segment_fetcher(&comp_req, &ctx);
-    let ia_prefetch_segments = if segment_fetcher.is_some() {
+    let ia_mgr = pick_ia_mgr(&comp_req, &ctx);
+    let ia_prefetch_segments = if ia_mgr.is_some() {
         ctx.config.compaction_limiter.ia_prefetch_segments
     } else {
         0
@@ -471,7 +471,7 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
-        segment_fetcher,
+        ia_mgr,
         ia_prefetch_segments,
     };
 

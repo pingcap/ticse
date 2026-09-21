@@ -394,7 +394,7 @@ fn start_server_impl(
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
-    let (ia_ctx, segment_fetcher) = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
+    let (ia_ctx, ia_mgr) = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
@@ -477,7 +477,7 @@ fn start_server_impl(
         compaction_limiter,
         txn_chunk_manager,
         ia_ctx,
-        segment_fetcher,
+        ia_mgr,
         read_columnar: config.read_columnar,
         meta_file_cache,
         http_client,
