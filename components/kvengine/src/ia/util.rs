@@ -670,6 +670,22 @@ impl Default for IaConfig {
 }
 
 impl IaConfig {
+    /// Fills the options shared by both cached and uncached managers.
+    fn common_options_builder(&self) -> IaManagerOptionsBuilder {
+        IaManagerOptionsBuilder::default()
+            .segment_size(self.segment_size)
+            .freq_update_interval(self.freq_update_interval.0)
+            .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
+            .remote_read_max_throughput(self.remote_read_max_throughput)
+            .local_write_max_throughput(self.local_write_max_throughput)
+            .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
+            .transition_limiter(
+                self.ia_to_standard_transition_max_throughput,
+                self.ia_to_standard_transition_max_regions,
+                self.ia_to_standard_transition_wait_timeout.0,
+            )
+    }
+
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
         let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
         let sync_read_concurrency = if self.disable_sync_read {
@@ -677,11 +693,8 @@ impl IaConfig {
         } else {
             SysQuota::cpu_cores_quota() as usize / 2
         };
-        IaManagerOptionsBuilder::default()
+        self.common_options_builder()
             .capacity(cap)
-            .segment_size(self.segment_size)
-            .freq_update_interval(self.freq_update_interval.0)
-            .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
             .fd_cache_capacity(self.fd_cache_capacity)
             .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .dynamic_capacity(self.dynamic_capacity)
@@ -691,14 +704,6 @@ impl IaConfig {
                 self.disable_sync_read,
                 sync_read_concurrency,
                 self.sync_read_timeout.0,
-            )
-            .remote_read_max_throughput(self.remote_read_max_throughput)
-            .local_write_max_throughput(self.local_write_max_throughput)
-            .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
-            .transition_limiter(
-                self.ia_to_standard_transition_max_throughput,
-                self.ia_to_standard_transition_max_regions,
-                self.ia_to_standard_transition_wait_timeout.0,
             )
             .build()
     }
@@ -715,25 +720,12 @@ impl IaConfig {
     /// Options for a manager that fetches segments and caches nothing. The
     /// queues carry no capacity because nothing is ever admitted to them.
     pub fn to_manager_options_uncached(&self) -> Result<IaManagerOptions> {
-        IaManagerOptionsBuilder::default()
+        self.common_options_builder()
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions::default(),
                 main_queue: QueueOptions::default(),
             })
-            .segment_size(self.segment_size)
-            .freq_update_interval(self.freq_update_interval.0)
-            .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
-            .fd_cache_capacity(self.fd_cache_capacity)
-            .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .dynamic_capacity(false)
-            .remote_read_max_throughput(self.remote_read_max_throughput)
-            .local_write_max_throughput(self.local_write_max_throughput)
-            .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
-            .transition_limiter(
-                self.ia_to_standard_transition_max_throughput,
-                self.ia_to_standard_transition_max_regions,
-                self.ia_to_standard_transition_wait_timeout.0,
-            )
             .build()
     }
 }
