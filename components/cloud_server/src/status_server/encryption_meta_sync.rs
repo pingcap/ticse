@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use cloud_encryption::{
     EncryptionKeyError, master_key_encryption_context, probe_current_data_key_from_encryption_meta,
+    validate_data_key_ciphertexts,
 };
 use hyper::{self, Body, Request, Response, StatusCode, header};
 use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
@@ -57,49 +58,6 @@ impl std::fmt::Display for SyncLatestError {
 enum SyncCheck {
     AlreadySynced { file_id: u64, data_key_id: u32 },
     ReadyToSync,
-}
-
-#[derive(Debug)]
-struct DataKeysValidationError {
-    missing: Vec<u32>,
-    ciphertext_mismatch: Vec<u32>,
-}
-
-impl DataKeysValidationError {
-    fn is_empty(&self) -> bool {
-        self.missing.is_empty() && self.ciphertext_mismatch.is_empty()
-    }
-}
-
-/// Validates that all data keys from `old_meta` exist in `new_meta`, and their
-/// ciphertext matches.
-fn validate_data_keys_subset(
-    old_meta: &kvenginepb::EncryptionMeta,
-    new_meta: &kvenginepb::EncryptionMeta,
-) -> Result<(), DataKeysValidationError> {
-    let mut err = DataKeysValidationError {
-        missing: Vec::new(),
-        ciphertext_mismatch: Vec::new(),
-    };
-
-    for (&key_id, old_key) in old_meta.get_data_keys().iter() {
-        match new_meta.get_data_keys().get(&key_id) {
-            None => err.missing.push(key_id),
-            Some(new_key) => {
-                if old_key.get_ciphertext() != new_key.get_ciphertext() {
-                    err.ciphertext_mismatch.push(key_id);
-                }
-            }
-        }
-    }
-
-    if err.is_empty() {
-        Ok(())
-    } else {
-        err.missing.sort_unstable();
-        err.ciphertext_mismatch.sort_unstable();
-        Err(err)
-    }
 }
 
 fn validate_master_key_equivalence(
@@ -521,14 +479,11 @@ impl StatusServer {
                 )));
             }
 
-            // Validate that all existing data keys exist in new meta, and their ciphertext
-            // matches.
-            if let Err(err) = validate_data_keys_subset(existing_meta, new_meta) {
-                return Err(SyncLatestError::BadRequest(format!(
-                    "new encryption meta has incompatible data keys: missing={:?}, ciphertext_mismatch={:?}",
-                    err.missing, err.ciphertext_mismatch
-                )));
-            }
+            validate_data_key_ciphertexts(existing_meta, new_meta).map_err(|err| {
+                SyncLatestError::BadRequest(format!(
+                    "new encryption meta has incompatible data keys: {err}"
+                ))
+            })?;
 
             validate_master_key_equivalence(existing_meta, new_meta, encryption_key_manager)?;
         }
