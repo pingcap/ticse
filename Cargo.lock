@@ -2311,6 +2311,7 @@ dependencies = [
  "test_util",
  "thiserror 1.0.69",
  "tidb_query_datatype",
+ "tidb_table_mutation",
  "tikv",
  "tikv-client",
  "tikv_util",
@@ -10753,6 +10754,7 @@ dependencies = [
  "tidb_query_datatype",
  "tidb_query_executors",
  "tidb_query_expr",
+ "tidb_table_mutation",
  "tikv",
  "tikv-client",
  "tikv_kv",
@@ -11001,6 +11003,23 @@ dependencies = [
  "tipb_helper",
  "twoway",
  "uuid 0.8.2",
+ "workspace-hack",
+]
+
+[[package]]
+name = "tidb_table_mutation"
+version = "0.1.0"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "crc32fast",
+ "schema",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tidb_query_datatype",
+ "tikv-client",
+ "tikv_util",
+ "tokio",
  "workspace-hack",
 ]
 

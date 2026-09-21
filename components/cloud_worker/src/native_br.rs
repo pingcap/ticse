@@ -35,6 +35,7 @@ use native_br::{
 };
 use pd_client::{PdClient, pd_control::PdControl};
 use serde::Deserialize;
+use tidb_table_mutation::{UpdateOptions, UpdateTarget, storage::RemoteStorage, update_columns};
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
     AsyncSafeRuntime, HandyRwLock,
@@ -72,7 +73,8 @@ const ONLINE_SNAPSHOT_ATTEMPT_PATH: &str = "online-snapshot-attempt";
 /// 2. restore keyspace: Specify backup_id&backup_name for normal restore or
 ///    point_in_time for pitr. Online snapshot branch must be selected
 ///    explicitly with restore_mode=online_snapshot and does not accept backup
-///    parameters.
+///    parameters. Set rewrite_mysql_users=true to rename MySQL account prefixes
+///    before success; callers must keep that target isolated until success.
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
 ///     backup_id=%d&backup_name=%s[&source_keyspace=%s]&
 ///     point_in_time=<JSON_TIME_FORMAT>
@@ -159,6 +161,17 @@ async fn parse_restore_source(
         query_pairs.get("backup_id").is_some() || query_pairs.get("backup_name").is_some();
     let pitr = query_pairs.get("point_in_time").is_some();
     let restore_mode = query_pairs.get("restore_mode").map(|mode| mode.as_ref());
+    let rewrite_mysql_users = match query_pairs.get("rewrite_mysql_users") {
+        Some(value) if restore_mode == Some("online_snapshot") => value
+            .parse::<bool>()
+            .map_err(|_| Error::CheckError("Invalid rewrite_mysql_users value".into()))?,
+        Some(_) => {
+            return Err(Error::CheckError(
+                "rewrite_mysql_users requires restore_mode=online_snapshot".into(),
+            ));
+        }
+        None => false,
+    };
 
     if let Some(mode) = restore_mode {
         if mode != "online_snapshot" {
@@ -170,7 +183,9 @@ async fn parse_restore_source(
                     .to_string(),
             ));
         }
-        return Ok(RestoreSource::OnlineSnapshot);
+        return Ok(RestoreSource::OnlineSnapshot {
+            rewrite_mysql_users,
+        });
     }
 
     if existed_backup && pitr {
@@ -471,7 +486,9 @@ enum RestoreSource {
         backup: Option<IncrementalBackupFile>,
         point_in_time: DateTime<Utc>,
     },
-    OnlineSnapshot,
+    OnlineSnapshot {
+        rewrite_mysql_users: bool,
+    },
 }
 
 impl RestoreSource {
@@ -479,7 +496,7 @@ impl RestoreSource {
         match self {
             Self::Normal(_) => RestoreType::Normal,
             Self::Pitr { .. } => RestoreType::Pitr,
-            Self::OnlineSnapshot => RestoreType::OnlineSnapshot,
+            Self::OnlineSnapshot { .. } => RestoreType::OnlineSnapshot,
         }
     }
 }
@@ -678,6 +695,10 @@ struct RestoreParams {
     /// For "Branch" or restore to another cluster.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_keyspace: Option<String>,
+
+    /// Rewrite account prefixes after online restore, before reporting success.
+    /// The caller must isolate the target from TiDB and other writers.
+    rewrite_mysql_users: bool,
 }
 
 impl RestoreParams {
@@ -698,7 +719,9 @@ impl RestoreParams {
                 source_keyspace: src_ks_opt,
                 ..Default::default()
             }),
-            RestoreSource::OnlineSnapshot => {
+            RestoreSource::OnlineSnapshot {
+                rewrite_mysql_users,
+            } => {
                 let Some(source_keyspace) = src_ks_opt else {
                     return Err(Error::CheckError(
                         "Online snapshot restore requires different source and target keyspaces"
@@ -707,6 +730,7 @@ impl RestoreParams {
                 };
                 Ok(Self {
                     source_keyspace: Some(source_keyspace),
+                    rewrite_mysql_users: *rewrite_mysql_users,
                     ..Default::default()
                 })
             }
@@ -715,7 +739,10 @@ impl RestoreParams {
 
     #[inline]
     fn is_none(&self) -> bool {
-        self.backup_name.is_none() && self.point_in_time.is_none() && self.source_keyspace.is_none()
+        self.backup_name.is_none()
+            && self.point_in_time.is_none()
+            && self.source_keyspace.is_none()
+            && !self.rewrite_mysql_users
     }
 }
 
@@ -752,6 +779,7 @@ impl RestoreProgressReporter {
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
             RestoreStep::RestoreSnapshotsFinished => (85, "restore snapshots finished"),
             RestoreStep::RetainSstFiles => (85, "retain files"),
+            RestoreStep::RewriteMysqlUsers => (88, "rewrite mysql users"),
             RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
         }
     }
@@ -944,7 +972,10 @@ impl BrContext {
                 self.persist_task_meta(restore_id, &meta)?;
                 true
             }
-            Some(_) => false,
+            Some(task) => {
+                check_task(task, keyspace_name, Some(&restore_params))?;
+                false
+            }
         })
     }
 
@@ -1008,8 +1039,12 @@ impl BrContext {
             max_throughput,
             restore_id,
         );
-        if matches!(restore_source, RestoreSource::OnlineSnapshot) {
-            return Ok(restore_keyspace_from_online_snapshot_with_cfg(
+        if let RestoreSource::OnlineSnapshot {
+            rewrite_mysql_users,
+        } = restore_source
+        {
+            let started = std::time::Instant::now();
+            let restored = restore_keyspace_from_online_snapshot_with_cfg(
                 config.to_restore_config(),
                 keyspace_name,
                 target_keyspace_name,
@@ -1018,9 +1053,36 @@ impl BrContext {
                 self.pd_client.clone(),
                 &self.runtime,
                 Some(self.master_key.clone()),
-                progress_reporter,
+                progress_reporter.clone(),
                 limiter,
-            )?);
+            )?;
+            if rewrite_mysql_users {
+                progress_reporter.report_step(RestoreStep::RewriteMysqlUsers);
+                let remaining = config
+                    .native_br
+                    .online_snapshot_attempt_timeout
+                    .0
+                    .checked_sub(started.elapsed())
+                    .ok_or_else(|| {
+                        Error::CheckError(
+                            "online snapshot deadline exceeded before MySQL user rewrite".into(),
+                        )
+                    })?;
+                // Never retry this transform in place. A timeout can interrupt commit:
+                // keep the target unpublished until its outcome is resolved; any
+                // subsequent retry must start a fresh full restore attempt.
+                self.runtime.block_on(async {
+                    tokio::time::timeout(remaining, rewrite_mysql_user_prefixes(
+                        &config,
+                        restored.target_keyspace_id,
+                        keyspace_name,
+                        target_keyspace_name,
+                    )).await.map_err(|_| Error::CheckError(
+                        "MySQL user rewrite timed out; keep target isolated, resolve the commit outcome, then retry only the full restore".into(),
+                    ))?
+                })?;
+            }
+            return Ok(restored);
         }
 
         // Preserve the current data for PiTR while DFS workers maintain a continuous
@@ -1068,7 +1130,7 @@ impl BrContext {
                     ),
                 )
             }
-            RestoreSource::OnlineSnapshot => unreachable!("handled before instant backup"),
+            RestoreSource::OnlineSnapshot { .. } => unreachable!("handled before instant backup"),
         };
         let restore_config = config.to_restore_config();
         Ok(restore_keyspace_with_cfg(
@@ -1110,7 +1172,7 @@ impl BrContext {
         )?;
         let progress_reporter = self.get_progress_reporter(restore_id).unwrap();
 
-        let working_path = if matches!(restore_source, RestoreSource::OnlineSnapshot) {
+        let working_path = if matches!(restore_source, RestoreSource::OnlineSnapshot { .. }) {
             let path = self
                 .working_path(restore_id)
                 .join(ONLINE_SNAPSHOT_ATTEMPT_PATH);
@@ -1642,6 +1704,66 @@ impl NativeBrManager {
         let pd_ctl = PdControl::new(cfg, sec_mgr)?;
         Ok(pd_ctl)
     }
+}
+
+/// Rewrites all supported account references in one transaction after restore.
+/// The target must remain unpublished, without TiDB bootstrap/DDL or writers,
+/// until the caller receives a determined successful result.
+async fn rewrite_mysql_user_prefixes(
+    config: &Config,
+    keyspace_id: u32,
+    source_name: &str,
+    target_name: &str,
+) -> Result<()> {
+    let mut client_config = tikv_client::Config::default();
+    let security = &config.security;
+    if !security.ca_path.is_empty()
+        || !security.cert_path.is_empty()
+        || !security.key_path.is_empty()
+    {
+        client_config =
+            client_config.with_security(&security.ca_path, &security.cert_path, &security.key_path);
+    }
+    let mut storage = RemoteStorage::connect(config.pd.endpoints.clone(), client_config).await?;
+    let targets = [
+        ("user", &["User"][..]),
+        ("global_priv", &["User"]),
+        ("global_grants", &["User"]),
+        ("db", &["User"]),
+        ("tables_priv", &["User"]),
+        ("columns_priv", &["User"]),
+        ("role_edges", &["FROM_USER", "TO_USER"]),
+        ("default_roles", &["User"]),
+        ("password_history", &["User"]),
+    ]
+    .iter()
+    .map(|(table, columns)| UpdateTarget {
+        schema_name: "mysql".into(),
+        table_name: (*table).into(),
+        column_names: columns.iter().map(|name| (*name).into()).collect(),
+    })
+    .collect::<Vec<_>>();
+    let old_prefix = format!("{source_name}.");
+    let new_prefix = format!("{target_name}.");
+    let outcome = update_columns(
+        &mut storage,
+        keyspace_id,
+        &targets,
+        |value| {
+            Ok(match value.strip_prefix(&old_prefix) {
+                Some(suffix) => format!("{new_prefix}{suffix}"),
+                None => value.to_owned(),
+            })
+        },
+        &UpdateOptions::default(),
+    )
+    .await?;
+    info!("online snapshot mysql users rewritten";
+        "target_keyspace_id" => keyspace_id,
+        "commit_ts" => ?outcome.commit_ts,
+        "changed_rows" => outcome.tables.iter().map(|table| table.changed_rows).sum::<usize>(),
+    );
+    Ok(())
 }
 
 fn check_task(
@@ -4190,11 +4312,15 @@ pub mod test_utils {
                 .await
         }
 
+        /// Restores a live snapshot. Enable `rewrite_mysql_users` only for an
+        /// unpublished TiDB target isolated from DDL and other writes. Success
+        /// includes the account rewrite; errors must never publish the target.
         pub async fn restore_keyspace_from_online_snapshot(
             &self,
             restore_id: u64,
             source_keyspace: String,
             target_keyspace: String,
+            rewrite_mysql_users: bool,
         ) -> HttpResult<RestoreProgressResponse> {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs([
@@ -4202,6 +4328,7 @@ pub mod test_utils {
                     ("keyspace", target_keyspace),
                     ("source_keyspace", source_keyspace),
                     ("restore_mode", "online_snapshot".to_string()),
+                    ("rewrite_mysql_users", rewrite_mysql_users.to_string()),
                 ])
                 .finish();
             self.inner
@@ -4381,7 +4508,14 @@ mod tests {
                 "ks2",
             )
             .unwrap(),
-            RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks3", "ks4").unwrap(),
+            RestoreParams::new(
+                &RestoreSource::OnlineSnapshot {
+                    rewrite_mysql_users: false,
+                },
+                "ks3",
+                "ks4",
+            )
+            .unwrap(),
         ] {
             meta.restore_params = params;
             assert_eq!(
@@ -4435,13 +4569,27 @@ mod tests {
             }
         );
         assert_eq!(
-            RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks2",).unwrap(),
+            RestoreParams::new(
+                &RestoreSource::OnlineSnapshot {
+                    rewrite_mysql_users: false
+                },
+                "ks1",
+                "ks2",
+            )
+            .unwrap(),
             RestoreParams {
                 source_keyspace: Some("ks1".to_string()),
                 ..Default::default()
             }
         );
-        RestoreParams::new(&RestoreSource::OnlineSnapshot, "ks1", "ks1").unwrap_err();
+        RestoreParams::new(
+            &RestoreSource::OnlineSnapshot {
+                rewrite_mysql_users: false,
+            },
+            "ks1",
+            "ks1",
+        )
+        .unwrap_err();
     }
 
     #[tokio::test]
@@ -4457,8 +4605,28 @@ mod tests {
             parse(&manager, "restore_mode=online_snapshot")
                 .await
                 .unwrap(),
-            RestoreSource::OnlineSnapshot
+            RestoreSource::OnlineSnapshot {
+                rewrite_mysql_users: false
+            }
         ));
+        assert!(matches!(
+            parse(
+                &manager,
+                "restore_mode=online_snapshot&rewrite_mysql_users=true"
+            )
+            .await
+            .unwrap(),
+            RestoreSource::OnlineSnapshot {
+                rewrite_mysql_users: true
+            }
+        ));
+        for query in [
+            "restore_mode=online_snapshot&rewrite_mysql_users=yes",
+            "rewrite_mysql_users=true&point_in_time=now",
+            "rewrite_mysql_users=false&backup_id=1",
+        ] {
+            parse(&manager, query).await.unwrap_err();
+        }
         parse(&manager, "restore_mode=online_snapshot&backup_id=1")
             .await
             .unwrap_err();
@@ -4466,6 +4634,38 @@ mod tests {
             .await
             .unwrap_err();
         parse(&manager, "restore_mode=unknown").await.unwrap_err();
+    }
+
+    #[test]
+    fn test_online_snapshot_retry_preserves_mysql_rewrite_choice() {
+        let (manager, _dir) = new_test_br_manager("1h");
+        let params = RestoreParams::new(
+            &RestoreSource::OnlineSnapshot {
+                rewrite_mysql_users: true,
+            },
+            "source",
+            "target",
+        )
+        .unwrap();
+        manager
+            .context
+            .init_restore_state(1, "target", RestoreType::OnlineSnapshot, params.clone())
+            .unwrap();
+        // Restart recovery must retain the choice and reject a retry that drops it.
+        let task = manager.restore_status(1, "target").unwrap().unwrap();
+        let persisted = serde_json::to_vec(&task.get_meta()).unwrap();
+        let recovered = RestoreTask::from_meta(serde_json::from_slice(&persisted).unwrap());
+        check_task_params(&recovered, &params).unwrap();
+        let mut changed = params;
+        changed.rewrite_mysql_users = false;
+        check_task_params(&recovered, &changed).unwrap_err();
+        manager
+            .context
+            .init_restore_state(1, "target", RestoreType::OnlineSnapshot, changed)
+            .unwrap_err();
+        // Older task metadata defaults to the existing KV-only behavior.
+        let old: RestoreParams = serde_json::from_str(r#"{"source_keyspace":"source"}"#).unwrap();
+        assert!(!old.rewrite_mysql_users);
     }
 
     #[test]

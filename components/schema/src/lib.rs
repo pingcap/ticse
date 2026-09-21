@@ -7,7 +7,9 @@ mod load;
 pub mod schema;
 mod sync;
 
-pub use load::{DEFAULT_SCAN_BATCH_SIZE, KvScanner, load_schema};
+pub use load::{
+    DEFAULT_SCAN_BATCH_SIZE, KvScanner, db_tables_start_key, dbs_range_keys, load_schema,
+};
 #[cfg(feature = "testexport")]
 pub use sync::test_utils::generate_storage_class_schema_data_for_test;
 pub use sync::{

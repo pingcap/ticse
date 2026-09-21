@@ -125,6 +125,7 @@ fn do_restore_keyspace_from_online_snapshot(
         restore_id,
         source_name,
         target_name.clone(),
+        false,
     ))?;
 
     let start = Instant::now();

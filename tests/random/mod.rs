@@ -14,6 +14,7 @@ mod test_pd_meta_watch_cache;
 mod test_replication;
 mod test_storage_class;
 mod test_tidb;
+mod test_tidb_table_mutation;
 mod test_tpc;
 mod test_txn_file;
 mod test_unique;

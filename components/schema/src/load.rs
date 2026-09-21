@@ -133,14 +133,16 @@ fn parse_db_info(key: &[u8], value: &[u8]) -> Result<DbInfo, String> {
     })
 }
 
-fn dbs_range_keys(keyspace: &[u8]) -> (Vec<u8>, Vec<u8>) {
+/// Returns the meta range containing database definitions in a keyspace.
+pub fn dbs_range_keys(keyspace: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut start = Vec::with_capacity(keyspace.len() + M_DBS.len());
     start.extend_from_slice(keyspace);
     start.extend_from_slice(M_DBS);
     get_range_keys(start)
 }
 
-fn db_tables_start_key(keyspace: &[u8], db_id: i64) -> Vec<u8> {
+/// Returns the hash-meta prefix for a database's tables and auto-ID fields.
+pub fn db_tables_start_key(keyspace: &[u8], db_id: i64) -> Vec<u8> {
     let mut db_tables_key = vec![];
     db_tables_key.extend_from_slice(keyspace);
     db_tables_key.push(b'm');
