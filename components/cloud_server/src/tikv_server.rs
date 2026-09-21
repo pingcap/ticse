@@ -163,8 +163,8 @@ struct StorageLeaderTransferAdmission {
 
 impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
     fn reject_reason(&self) -> Option<&'static str> {
-        if self.scheduler.is_full() {
-            Some("scheduler pending write bytes")
+        if self.scheduler.has_pending_commands() {
+            Some("scheduler has pending commands")
         } else if self.read_pool.is_full() {
             Some("unified read pool full")
         } else {
