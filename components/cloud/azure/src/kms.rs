@@ -303,23 +303,23 @@ mod tests {
     #[test]
     fn test_resolve_unwrap_url_rejects_plain_http() {
         // The bearer token would otherwise go out in clear text.
-        assert!(resolve_unwrap_url("http://kv.vault.azure.net/keys/k/1", "").is_err());
-        assert!(resolve_unwrap_url(KEY, "http://kv.vault.azure.net").is_err());
+        resolve_unwrap_url("http://kv.vault.azure.net/keys/k/1", "").unwrap_err();
+        resolve_unwrap_url(KEY, "http://kv.vault.azure.net").unwrap_err();
     }
 
     #[test]
     fn test_resolve_unwrap_url_rejects_other_key_id_shapes() {
         // Versionless: it would follow the current version and break on
         // rotation.
-        assert!(resolve_unwrap_url("https://kv.vault.azure.net/keys/cse-master", "").is_err());
+        resolve_unwrap_url("https://kv.vault.azure.net/keys/cse-master", "").unwrap_err();
         // A secret, not a key.
-        assert!(resolve_unwrap_url("https://kv.vault.azure.net/secrets/cse-master/1", "").is_err());
+        resolve_unwrap_url("https://kv.vault.azure.net/secrets/cse-master/1", "").unwrap_err();
         // A Cloud KMS resource name, which is what a config copied from a GKE
         // stack has.
-        assert!(resolve_unwrap_url("projects/p/locations/l/keyRings/r/cryptoKeys/k", "").is_err());
+        resolve_unwrap_url("projects/p/locations/l/keyRings/r/cryptoKeys/k", "").unwrap_err();
         // The vault itself, with no key path at all.
-        assert!(resolve_unwrap_url("https://kv.vault.azure.net", "").is_err());
-        assert!(resolve_unwrap_url("", "").is_err());
+        resolve_unwrap_url("https://kv.vault.azure.net", "").unwrap_err();
+        resolve_unwrap_url("", "").unwrap_err();
     }
 
     #[test]
@@ -359,6 +359,6 @@ mod tests {
         assert_eq!(decode_base64("-_8").unwrap(), expected);
         assert_eq!(decode_base64("-_8=").unwrap(), expected);
         assert_eq!(decode_base64("").unwrap(), Vec::<u8>::new());
-        assert!(decode_base64("not base64!").is_err());
+        decode_base64("not base64!").unwrap_err();
     }
 }
