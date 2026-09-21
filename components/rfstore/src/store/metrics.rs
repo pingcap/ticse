@@ -288,6 +288,13 @@ lazy_static! {
             exponential_buckets(0.00001, 2.0, 26).unwrap()
         ).unwrap();
 
+    pub static ref APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_apply_cdc_deferred_callback_duration_seconds",
+            "Time a matched apply callback spends deferred within an active-CDC committed-entry pass.",
+            exponential_buckets(0.00001, 2.0, 26).unwrap()
+        ).unwrap();
+
     pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
         "tikv_ingest_trigger_compaction_total",
         "Counter for how many times ingest triggered a new major compaction due to L0 overlap"

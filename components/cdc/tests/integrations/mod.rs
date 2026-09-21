@@ -6,6 +6,7 @@
 #![test_runner(test_util::run_tests)]
 
 mod test_cdc;
+mod test_endpoint_fifo;
 mod test_flow_control;
 mod test_keyspace_group_tso;
 mod test_txn_file;
