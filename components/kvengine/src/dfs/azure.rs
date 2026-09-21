@@ -1266,8 +1266,8 @@ mod tests {
     use tokio::runtime::Runtime;
 
     use super::{
-        DEVELOPMENT_STORAGE_CONNECTION_STRING, build_list_request_max_keys, build_list_start_from,
-        build_next_start_after, build_source_url, finalize_list_result,
+        DEVELOPMENT_STORAGE_CONNECTION_STRING, V2ScopedCredential, build_list_request_max_keys,
+        build_list_start_from, build_next_start_after, build_source_url, finalize_list_result,
     };
     use crate::dfs::{
         AzureFsCore, FileType, Options, StorageClass,
