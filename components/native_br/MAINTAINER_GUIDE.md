@@ -387,9 +387,10 @@ than metadata previously allocated by the target PD,
 which preserves TiFlash's monotonic file-ID expectation when an empty target
 was initialized with CMEK before restore.
 Restore selects the compatible maximum from every reconstructed source shard
-before target mutation. Compatibility requires exact master-key equality and
-ciphertext-identical coverage of every older data key; history is retained as
-metadata but is not used to validate ancestry.
+before target mutation. Compatibility requires ciphertext-identical coverage
+of every older data key. The master-key wrapper may differ after a CMEK switch;
+restore does not require access to an obsolete CMEK to compare source metadata.
+History is retained as metadata but is not used to validate ancestry.
 Shard sort order is never an encryption authority.
 Target lifecycle and encryption-mode compatibility remain control-plane
 responsibilities. After snapshots are retained, the existing restore flow

@@ -1106,18 +1106,12 @@ pub fn set_master_key_encryption_context(
     );
 }
 
-/// Validates the exact master-key equality and ciphertext-preserving data-key
-/// coverage required by the current rotation and restore format. A future
-/// rewrap must prove key equivalence another way.
+/// Validates that every data key in `older` is preserved with identical
+/// ciphertext in `newer`. The master-key wrapper may differ after a CMEK
+/// switch.
 pub fn validate_data_key_ciphertexts(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
     validate_encryption_meta(older)?;
     validate_encryption_meta(newer)?;
-
-    if older.get_master_key() != newer.get_master_key() {
-        return Err(EncryptionKeyError::InvalidEncryptionMeta(
-            "master keys differ".to_owned(),
-        ));
-    }
 
     for (&data_key_id, older_key) in older.get_data_keys() {
         match newer.get_data_keys().get(&data_key_id) {
@@ -2498,7 +2492,7 @@ mod tests {
     }
 
     #[test]
-    fn test_data_key_ciphertexts_require_same_master_and_previous_key_coverage() {
+    fn test_data_key_ciphertexts_require_previous_key_coverage() {
         let older = initial_meta(7, 10, 1);
         let mut newer = rotate_meta(&older, 20, 2);
         validate_data_key_ciphertexts(&older, &newer).unwrap();
@@ -2509,7 +2503,7 @@ mod tests {
         different_master
             .mut_master_key()
             .set_cmek_id("replacement-cmk".to_owned());
-        validate_data_key_ciphertexts(&older, &different_master).unwrap_err();
+        validate_data_key_ciphertexts(&older, &different_master).unwrap();
 
         newer.mut_data_keys().remove(&1);
         validate_data_key_ciphertexts(&older, &newer).unwrap_err();

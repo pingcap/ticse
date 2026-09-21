@@ -7088,6 +7088,9 @@ mod tests {
         latest_meta
             .mut_data_keys()
             .insert(7, old_meta.get_data_keys()[&7].clone());
+        latest_meta
+            .mut_master_key()
+            .set_cmek_id("replacement-cmek".to_owned());
 
         for (region_id, encryption_meta) in
             [(1, None), (2, Some(&old_meta)), (3, Some(&latest_meta))]
@@ -7119,8 +7122,10 @@ mod tests {
             .mut_data_keys()
             .insert(7, old_meta.get_data_keys()[&7].clone());
         latest_meta
-            .mut_master_key()
-            .set_cmek_id("different-cmek".to_owned());
+            .mut_data_keys()
+            .get_mut(&7)
+            .unwrap()
+            .set_ciphertext(vec![cloud_encryption::KEY_TYPE_AES_256_CTR, 9, 9, 9]);
 
         for (region_id, encryption_meta) in [(1, old_meta), (2, latest_meta)] {
             let mut shard = BackupShard {
@@ -7138,7 +7143,11 @@ mod tests {
         let err = cluster
             .prepare_restore_encryption_meta(&runtime)
             .unwrap_err();
-        assert!(err.to_string().contains("master keys differ"), "{err:?}");
+        assert!(
+            err.to_string()
+                .contains("data key 7 has different ciphertext"),
+            "{err:?}"
+        );
         assert!(cluster.restore_encryption_meta.is_none());
     }
 
