@@ -184,6 +184,35 @@ fn gc_safe_point_passing_to_compaction(watch: bool) {
         Duration::from_secs(5),
     );
 
+    // Advance after the first compaction completes, then compact the same region
+    // again to verify it uses the new boundary delivered by the background source.
+    let keyspace_id = keyspace_ids[0];
+    block_on(pd_client.advance_txn_safe_point(keyspace_id, 10024.into())).unwrap();
+    block_on(pd_client.advance_gc_safe_point(keyspace_id, 10023.into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for &node in &node_ids {
+        while cluster
+            .get_kvengine(node)
+            .get_gc_safe_point(keyspace_id)
+            .into_inner()
+            != 10023
+        {
+            assert!(
+                Instant::now() < deadline,
+                "GC update after the first compaction did not reach engine"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    request_major_compaction(&runtime, &pd_client, keyspace_id);
+    wait_max_used_gc_safe_point(
+        &cluster,
+        &node_ids,
+        ks1_region,
+        10023,
+        Duration::from_secs(5),
+    );
+
     fail::remove("trigger_major_compaction_no_skip_on_empty");
 }
 
@@ -197,11 +226,15 @@ fn wait_max_used_gc_safe_point(
     let start = Instant::now();
     while start.elapsed() < timeout {
         let satisfied = node_ids.iter().any(|&node_id| {
-            let max_used_gc_safe_point = cluster
-                .get_kvengine(node_id)
-                .get_max_used_gc_safe_point(region_id);
+            let engine = cluster.get_kvengine(node_id);
+            let max_used_gc_safe_point = engine.get_max_used_gc_safe_point(region_id);
             assert_le!(max_used_gc_safe_point, expected_gc_safe_point.into());
+            // The boundary is recorded before compaction runs. Wait for its
+            // result to apply before allowing another manual compaction request.
             max_used_gc_safe_point == expected_gc_safe_point.into()
+                && engine.get_shard(region_id).is_some_and(|shard| {
+                    !shard.has_pending_manual_major_compaction() && !shard.is_compacting()
+                })
         });
         if satisfied {
             return;

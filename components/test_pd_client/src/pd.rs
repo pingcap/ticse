@@ -3020,6 +3020,18 @@ pub trait KeyspaceInfoProvider: Send + Sync {
 mod tests {
     use super::*;
 
+    struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
+
+    impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
+        fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
+            self.0.clone()
+        }
+
+        fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+            self.0.get(&keyspace_id).cloned()
+        }
+    }
+
     #[test]
     fn test_scan_regions() {
         let mut cluster = PdCluster::new(1);
@@ -3138,17 +3150,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_gc_states() {
-        struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
-        impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
-            fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
-                self.0.clone()
-            }
-
-            fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
-                self.0.get(&keyspace_id).cloned()
-            }
-        }
-
         let keyspaces = MockKeyspaceInfoProvider(
             vec![
                 KeyspaceInfo {
@@ -3350,6 +3351,50 @@ mod tests {
                 .gc_safe_point,
             30.into()
         );
+    }
+
+    #[tokio::test]
+    async fn test_watch_gc_states_reloads_latest_snapshot_after_disconnect() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_bootstrap(true);
+        pd_client.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(
+            HashMap::from_iter([(
+                1,
+                KeyspaceInfo {
+                    id: 1,
+                    name: "k1".to_string(),
+                    keyspace_level_gc_enabled: true,
+                    is_active: true,
+                },
+            )]),
+        ))));
+        pd_client
+            .advance_txn_safe_point(1, 40.into())
+            .await
+            .unwrap();
+
+        // Drop each subscription before the next advance, so its replacement must
+        // recover the latest state from initial loading without another live event.
+        for gc_safe_point in [20u64, 35] {
+            pd_client
+                .advance_gc_safe_point(1, gc_safe_point.into())
+                .await
+                .unwrap();
+            let mut stream = pd_client.watch_gc_states().await.unwrap();
+            let changes = tokio::time::timeout(Duration::from_secs(5), stream.next())
+                .await
+                .expect("initial GC state timed out")
+                .expect("GC state stream ended before initial loading")
+                .unwrap();
+            let [txn_types::GcStateChange::Upsert(state)] = changes.as_slice() else {
+                panic!("expected initial state for keyspace 1, got {:?}", changes);
+            };
+            assert_eq!(state.keyspace_id, 1);
+            assert!(state.is_keyspace_level_gc);
+            assert_eq!(state.txn_safe_point, 40.into());
+            assert_eq!(state.gc_safe_point, gc_safe_point.into());
+            drop(stream);
+        }
     }
 
     #[test]
