@@ -892,9 +892,10 @@ lazy_static! {
         "Segments held or being fetched across all compaction prefetch buffers",
     )
     .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_INFLIGHT_BYTES: IntGauge = register_int_gauge!(
-        "kv_engine_compaction_prefetch_inflight_bytes",
-        "Bytes held across all compaction prefetch buffers",
+    pub static ref ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_prefetch_resident_bytes",
+        "Bytes fetched and resident in memory across all compaction prefetch buffers, \
+         excluding in-flight downloads",
     )
     .unwrap();
     pub static ref ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL: IntCounter =

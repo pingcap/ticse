@@ -992,10 +992,10 @@ How it fits together:
   (`IaManager::new_uncached`, `fetch_segment`). The snapshot read path stays
   `IaCtx::Disabled`; only compaction sees the manager.
 - `Prefetcher` owns one `PrefetchBuffer` per SST-level region (new/old) and
-  per blob table. A buffer is an `ia-prefetch-segments + 1` slot ring over an
-  ordered segment list; the cursor only moves forward, and a backward read is
-  an error (`kv_engine_compaction_prefetch_backward_read_total`).
-- `PrefetchedFile` serves the data region from the ring and the meta tail
+  per blob table. A buffer is an `ia-prefetch-segments + 1` slot prefetch
+  window over an ordered segment list; the cursor only moves forward, and a
+  backward read is an error (`kv_engine_compaction_prefetch_backward_read_total`).
+- `PrefetchedFile` serves the data region from the prefetch window and the meta tail
   from a copy downloaded at open, so footer/index/filter reads stay sync.
 - Mixed inputs are normal: an L0 compaction merges whole-file L0 tables and
   IA-read L1 tables under one `AsyncMergeIterator`. The sync/async split is

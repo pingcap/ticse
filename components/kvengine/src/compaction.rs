@@ -4705,7 +4705,7 @@ async fn load_table_files_from_dfs(
 ) -> Result<Vec<Arc<dyn File>>> {
     // Route per id. An id goes through IA only when the caller declared this a
     // level AND the request carries IA-eligible metadata for it. Opened once per
-    // id, since a repeated id would put its segments on the ring twice.
+    // id, since a repeated id would put its segments in the prefetch window twice.
     let mut seen_ids = HashSet::new();
     let ia_input_metas: Vec<(u64, FileMeta)> = match ia_prefetch {
         Some((_, input_files)) => tbl_ids

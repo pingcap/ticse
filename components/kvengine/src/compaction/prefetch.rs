@@ -1,10 +1,10 @@
 // Copyright 2026 PingCAP, Inc.
 
 //! IA compaction inputs. A merge reads each input byte once in key order, so
-//! [`PrefetchedFile`] serves the data region from a small ring of segments
-//! fetched ahead of the cursor, and the meta tail from a copy downloaded at
-//! open. One SST level shares one [`PrefetchBuffer`] per region; each blob
-//! table gets its own.
+//! [`PrefetchedFile`] serves the data region from a small prefetch window of
+//! segments fetched ahead of the cursor, and the meta tail from a copy
+//! downloaded at open. One SST level shares one [`PrefetchBuffer`] per region;
+//! each blob table gets its own.
 
 use std::{
     collections::HashMap,
@@ -44,7 +44,7 @@ enum Slot {
     Ready(Bytes),
 }
 
-/// One ordered segment list, its prefetch ring, and its cursor. Holds the
+/// One ordered segment list, its prefetch window, and its cursor. Holds the
 /// prefetched bytes, not just a position.
 struct PrefetchBuffer {
     /// Concatenated across files, each file's part in ascending offset order.
@@ -52,17 +52,18 @@ struct PrefetchBuffer {
     /// Where each file's segments sit in `segments`, so a read can binary
     /// search within its own file. File ids are not ordered across the list.
     file_ranges: HashMap<u64, Range<usize>>,
-    /// `prefetch_segments + 1` slots. Segment `i` lives in slot
-    /// `i % ring.len()`.
-    ring: Vec<Slot>,
+    /// Fixed `ia_prefetch_segments + 1` slots. Segment `i` lives in slot
+    /// `i % window.len()`, so the resident segment count stays constant
+    /// regardless of file size.
+    window: Vec<Slot>,
     /// Index into `segments`; `None` until the first read picks the start.
     cursor: Option<usize>,
     ftype: FileType,
     segment_fetcher: IaManager,
 }
 
-/// Empties a slot and undoes its share of both gauges. The forward-skip path
-/// and `Drop` both go through here so the two cannot drift apart.
+/// Empties a slot and undoes its share of both gauges. All paths that clear a
+/// slot go through here so the two gauges cannot drift apart.
 fn clear_slot(slot: &mut Slot) {
     match std::mem::replace(slot, Slot::Empty) {
         Slot::InFlight(handle) => {
@@ -71,7 +72,7 @@ fn clear_slot(slot: &mut Slot) {
         }
         Slot::Ready(data) => {
             ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
-            ENGINE_COMPACTION_PREFETCH_INFLIGHT_BYTES.sub(data.len() as i64);
+            ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES.sub(data.len() as i64);
         }
         Slot::Empty => {}
     }
@@ -81,7 +82,7 @@ impl Drop for PrefetchBuffer {
     fn drop(&mut self) {
         // Dropping the last `Arc<Prefetcher>` must stop the downloads: a failed
         // compaction should not keep paying for segments nobody will read.
-        for slot in &mut self.ring {
+        for slot in &mut self.window {
             clear_slot(slot);
         }
     }
@@ -95,12 +96,12 @@ impl PrefetchBuffer {
         ftype: FileType,
         segment_fetcher: IaManager,
     ) -> Self {
-        let mut ring = Vec::with_capacity(prefetch_segments + 1);
-        ring.resize_with(prefetch_segments + 1, || Slot::Empty);
+        let mut window = Vec::with_capacity(prefetch_segments + 1);
+        window.resize_with(prefetch_segments + 1, || Slot::Empty);
         Self {
             segments,
             file_ranges,
-            ring,
+            window,
             cursor: None,
             ftype,
             segment_fetcher,
@@ -111,11 +112,15 @@ impl PrefetchBuffer {
         if index >= self.segments.len() {
             return;
         }
-        let slot = index % self.ring.len();
+        let slot = index % self.window.len();
+        debug_assert!(
+            matches!(self.window[slot], Slot::Empty),
+            "callers must release the slot before refilling it"
+        );
         let ident = self.segments[index];
         let ftype = self.ftype;
         let segment_fetcher = self.segment_fetcher.clone();
-        self.ring[slot] = Slot::InFlight(tokio::spawn(async move {
+        self.window[slot] = Slot::InFlight(tokio::spawn(async move {
             segment_fetcher.fetch_segment(ident, ftype).await
         }));
         ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
@@ -123,8 +128,8 @@ impl PrefetchBuffer {
 
     /// Releases the segment at `index` without reading it.
     fn release_segment(&mut self, index: usize) {
-        let slot = index % self.ring.len();
-        clear_slot(&mut self.ring[slot]);
+        let slot = index % self.window.len();
+        clear_slot(&mut self.window[slot]);
     }
 
     /// Index of the segment holding `off` in `file_id`, or an error when the
@@ -138,6 +143,11 @@ impl PrefetchBuffer {
         if pos == slice.len() {
             return Err(Error::IaMgr(format!(
                 "prefetch: file {file_id} offset {off} is past its last segment"
+            )));
+        }
+        if off < slice[pos].start_off {
+            return Err(Error::IaMgr(format!(
+                "prefetch: file {file_id} offset {off} is before its first segment"
             )));
         }
         Ok(range.start + pos)
@@ -155,7 +165,7 @@ impl PrefetchBuffer {
                 // a merge that begins mid-level must not download what precedes
                 // it. This is why there is no separate seek hook.
                 self.cursor = Some(target_index);
-                for i in 0..self.ring.len() {
+                for i in 0..self.window.len() {
                     self.spawn_fetch(target_index + i);
                 }
             }
@@ -192,17 +202,17 @@ impl PrefetchBuffer {
                 return Ok(stitched_buf.split().freeze());
             }
             // A blob value can be larger than one segment. Walk on, which also
-            // advances the cursor, so the ring keeps its window ahead.
+            // advances the cursor, so the prefetch window keeps ahead.
             read_off += take_len as u64;
-            self.release_segment(index);
-            self.spawn_fetch(index + self.ring.len());
-            index += 1;
-            if index >= self.segments.len() {
+            if index + 1 >= self.segments.len() {
                 return Err(Error::IaMgr(format!(
                     "prefetch: file {file_id} read of {len} bytes at {off} ran past the last \
                      segment"
                 )));
             }
+            self.release_segment(index);
+            self.spawn_fetch(index + self.window.len());
+            index += 1;
             self.cursor = Some(index);
         }
     }
@@ -214,11 +224,11 @@ impl PrefetchBuffer {
         // Forward skips are normal: `ConcatIterator` abandons a table as
         // soon as it is exhausted and the merge stops at its end key, so
         // the tail of a level is often never read.
-        let ring_len = self.ring.len();
-        // Only [cursor_index, window_end) can be in the ring. The segment
+        let window_len = self.window.len();
+        // Only [cursor_index, window_end) can be in the window. The segment
         // at `cursor_index` was read, so it is not waste, and segments
         // past `window_end` were never fetched.
-        let window_end = (cursor_index + ring_len).min(self.segments.len());
+        let window_end = (cursor_index + window_len).min(self.segments.len());
         let released_end = target_index.min(window_end);
         for passed_index in cursor_index..released_end {
             if passed_index > cursor_index {
@@ -227,62 +237,68 @@ impl PrefetchBuffer {
             }
             self.release_segment(passed_index);
         }
-        // Top the window back up to [target_index, target_index + ring_len).
+        // Top the window back up to [target_index, target_index + window_len).
         // Slots for [target_index, window_end) keep their segments, and
         // `spawn_fetch` no-ops past the end of the level, so a far skip
-        // costs O(ring) instead of one spawn-and-abort per passed segment.
-        for index in target_index.max(window_end)..target_index + ring_len {
+        // costs O(window) instead of one spawn-and-abort per passed segment.
+        for index in target_index.max(window_end)..target_index + window_len {
             self.spawn_fetch(index);
         }
         self.cursor = Some(target_index);
     }
 
-    /// Waits for the segment at `index` and leaves it in the ring, so a second
-    /// read inside the same segment does not refetch it.
+    /// Waits for the segment at `index` and leaves it in the window, so a
+    /// second read inside the same segment does not refetch it.
     async fn wait_for_segment(&mut self, index: usize) -> Result<Bytes> {
-        let slot = index % self.ring.len();
-        if let Slot::Empty = self.ring[slot] {
+        let slot = index % self.window.len();
+        if let Slot::Empty = self.window[slot] {
             self.spawn_fetch(index);
         }
-        let data = match std::mem::replace(&mut self.ring[slot], Slot::Empty) {
-            Slot::Ready(data) => data,
-            Slot::InFlight(handle) => {
-                // A finished handle just has not been consumed yet; only an
-                // actual wait means the window was empty.
-                let starved = !handle.is_finished();
-                if starved {
-                    ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.inc();
-                }
-                let wait_start = Instant::now_coarse();
-                // `mem::replace` above already emptied the slot, so `clear_slot`
-                // never sees this fetch: undo its gauge share on the error paths.
-                let data = match handle.await {
-                    Ok(Ok(data)) => data,
-                    Ok(Err(err)) => {
-                        ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
-                        return Err(Error::IaMgr(format!(
-                            "prefetch: fetch of {:?} failed: {err}",
-                            self.segments[index]
-                        )));
-                    }
-                    Err(err) => {
-                        ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
-                        return Err(Error::IaMgr(format!(
-                            "prefetch: fetch of {:?} was cancelled: {err}",
-                            self.segments[index]
-                        )));
-                    }
-                };
-                if starved {
-                    ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS
-                        .observe(wait_start.saturating_elapsed().as_secs_f64());
-                }
-                ENGINE_COMPACTION_PREFETCH_INFLIGHT_BYTES.add(data.len() as i64);
-                data
-            }
-            Slot::Empty => unreachable!("an empty slot is refilled by spawn_fetch above"),
+        if let Slot::Ready(data) = &self.window[slot] {
+            return Ok(data.clone());
+        }
+        // Read ident before the await so the borrow on `self` ends before
+        // we need `self.window[slot]` again for error handling below.
+        let ident = self.segments[index];
+        // A finished handle just has not been consumed yet; only an actual
+        // wait means the window was empty.
+        let starved = matches!(&self.window[slot], Slot::InFlight(h) if !h.is_finished());
+        if starved {
+            ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.inc();
+        }
+        let wait_start = Instant::now_coarse();
+        // The handle stays in the slot while we await. If this future is
+        // dropped mid-flight, `Drop for PrefetchBuffer` sees InFlight and
+        // aborts; the gauges stay consistent.
+        // The block releases the `&mut handle` borrow before the error paths
+        // below call `clear_slot`, which also needs `&mut self.window[slot]`.
+        let fetch_result = {
+            let Slot::InFlight(handle) = &mut self.window[slot] else {
+                unreachable!("an empty slot is refilled by spawn_fetch above")
+            };
+            handle.await
         };
-        self.ring[slot] = Slot::Ready(data.clone());
+        let data = match fetch_result {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => {
+                clear_slot(&mut self.window[slot]);
+                return Err(Error::IaMgr(format!(
+                    "prefetch: fetch of {ident:?} failed: {err}"
+                )));
+            }
+            Err(err) => {
+                clear_slot(&mut self.window[slot]);
+                return Err(Error::IaMgr(format!(
+                    "prefetch: fetch of {ident:?} was cancelled: {err}"
+                )));
+            }
+        };
+        if starved {
+            ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS
+                .observe(wait_start.saturating_elapsed().as_secs_f64());
+        }
+        ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES.add(data.len() as i64);
+        self.window[slot] = Slot::Ready(data.clone());
         Ok(data)
     }
 }
@@ -404,6 +420,18 @@ impl Prefetcher {
         opts: dfs::Options,
         dfs: &dyn Dfs,
     ) -> Result<Vec<Arc<dyn File>>> {
+        // Guard against non-Blob inputs; otherwise footer parsing fails with a
+        // misleading "footer not match" rather than a routing error.
+        if let Some((file_id, file_meta)) = files
+            .iter()
+            .find(|(_, meta)| meta.file_type != FileType::Blob)
+        {
+            return Err(Error::IaMgr(format!(
+                "prefetch: IA compaction supports Blob inputs only here, but file {file_id} \
+                 is {:?}",
+                file_meta.file_type
+            )));
+        }
         let metas = download_metas(files, FileType::Blob, opts, dfs).await?;
         let segment_size = self.segment_fetcher.segment_size() as u64;
         let mut opened = Vec::with_capacity(files.len());
@@ -514,9 +542,9 @@ async fn download_metas(
             .with_start_off(file_meta.table_meta_off as u64);
         dfs.read_file(*file_id, opts)
     });
-    let metas = try_join_all(reads).await?;
+    let result = try_join_all(reads).await;
     ENGINE_COMPACTION_PREFETCH_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
-    Ok(metas)
+    Ok(result?)
 }
 
 /// Appends one file's segment boundaries as idents and records where they
@@ -535,7 +563,7 @@ fn push_segments(
 }
 
 /// One IA compaction input. The data region comes from the prefetch
-/// ring; the meta tail was downloaded when the file was opened, which is what
+/// window; the meta tail was downloaded when the file was opened, which is what
 /// lets the synchronous footer, index and filter reads work unchanged.
 pub struct PrefetchedFile {
     prefetcher: Arc<Prefetcher>,
@@ -725,14 +753,14 @@ mod tests {
 
     fn occupied_slot_count(buffer: &PrefetchBuffer) -> usize {
         buffer
-            .ring
+            .window
             .iter()
             .filter(|s| !matches!(s, Slot::Empty))
             .count()
     }
 
     #[test]
-    fn test_ring_holds_at_most_prefetch_segments_plus_one() {
+    fn test_window_holds_at_most_prefetch_segments_plus_one() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
@@ -742,7 +770,7 @@ mod tests {
             let mut buffer = buffer_with(1, segment_fetcher.clone());
             let first = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&first[..], &[0, 1, 2, 3]);
-            assert_eq!(buffer.ring.len(), 2);
+            assert_eq!(buffer.window.len(), 2);
             assert_eq!(occupied_slot_count(&buffer), 2);
 
             // Stepping forward keeps the window the same size.
@@ -827,7 +855,7 @@ mod tests {
             buffer.spawn_fetch(0);
             // Wait until the fetch has finished but is still unconsumed.
             loop {
-                let Slot::InFlight(handle) = &buffer.ring[0] else {
+                let Slot::InFlight(handle) = &buffer.window[0] else {
                     unreachable!("spawn_fetch(0) always fills slot 0");
                 };
                 if handle.is_finished() {
@@ -863,7 +891,7 @@ mod tests {
                 before,
                 "a fully-read segment is not waste"
             );
-            // Jump from segment 1 over segment 2 (in the ring) to segment 3:
+            // Jump from segment 1 over segment 2 (in the window) to segment 3:
             // only segment 2 was fetched and then skipped.
             let before = ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
             buffer.read(FILE_ID, 48, 4).await.unwrap();
@@ -1023,7 +1051,7 @@ mod tests {
             let mut buffer = buffer_with(1, segment_fetcher.clone());
             buffer.cursor = Some(0);
             buffer.spawn_fetch(0);
-            let Slot::InFlight(handle) = &buffer.ring[0] else {
+            let Slot::InFlight(handle) = &buffer.window[0] else {
                 unreachable!("spawn_fetch(0) always fills slot 0");
             };
             handle.abort();
@@ -1152,7 +1180,7 @@ mod tests {
             let mut buffer = buffer_with(1, segment_fetcher.clone());
             buffer.cursor = Some(0);
             buffer.spawn_fetch(0);
-            let Slot::InFlight(handle) = &buffer.ring[0] else {
+            let Slot::InFlight(handle) = &buffer.window[0] else {
                 unreachable!("spawn_fetch(0) always fills slot 0");
             };
             let abort_handle = handle.abort_handle();

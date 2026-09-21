@@ -1501,12 +1501,8 @@ impl IaManager {
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
             // Safe: an uncached manager has no local store, so it never gets here.
-            let queue_item = self
-                .fifo_or_err("get_local_segments")
-                .unwrap()
-                .get_item(ident)
-                .await
-                .unwrap();
+            let fifo = self.fifo_or_err("get_local_segments").unwrap();
+            let queue_item = fifo.get_item(ident).await.unwrap();
             segments.push((ident, segment, queue_item));
         }
         segments

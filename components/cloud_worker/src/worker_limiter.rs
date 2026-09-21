@@ -115,8 +115,8 @@ impl CompactionLimiterConfig {
         if self.max_queue_size == 0 {
             return Err("max queue size must be greater than 0".into());
         }
-        // Beyond 16 the ring can hold a full 64 MiB / 4 MiB segment file, so
-        // deeper pre-fetching only wastes memory. Cap also bounds ring size.
+        // Past a few segments, deeper prefetching adds memory with no measurable
+        // gain; the cap stops an unreasonably large prefetch window.
         if self.ia_prefetch_segments > 16 {
             return Err("ia-prefetch-segments must be at most 16".into());
         }
