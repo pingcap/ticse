@@ -1073,9 +1073,9 @@ Recover handler overview.
   flushes each 256 MiB of applied KV writes and each completed Region's tail,
   releasing cached snapshots and locks first. Flush preserves source sequences;
   final in-memory metadata is returned to native BR without a checkpoint.
-  Native BR runs single-Region replayers as YATP futures. Each replay-pool
-  thread owns one `ApplyContext` over the shared restore KVEngine, while Region
-  state moves through task inputs and results.
+  `replay_committed_logs` runs each Region's ordered stream in one YATP task
+  across files, verifies completion at EOF, and returns metadata. It owns the
+  pool lifetime and reuses one `ApplyContext` per worker.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

@@ -2,9 +2,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    iter::once,
     ops::{Range, RangeInclusive},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicU64},
 };
 
 use api_version::ApiV2;
@@ -20,7 +19,7 @@ use rfstore::store::worker::raft_log_export::{
 
 use super::{
     committed_log_error, segment_id_from_object_key,
-    segment_trace::{ReplayBatch, ReplayInput, SegmentIdentity, SegmentItem, SegmentObjectTrace},
+    segment_trace::{ReplayBatch, SegmentObjectTrace},
 };
 use crate::{
     error::{Error, Result},
@@ -30,12 +29,14 @@ use crate::{
 /// Reads validated entry batches in archive order from the manifest's segment
 /// range. Construction does no I/O; polling decodes on the caller while
 /// bounded prefetch downloads compressed files on the current Tokio runtime.
+/// The shared counter advances when completed segment traces are released.
 pub(super) fn read_entries(
     dfs: Arc<dyn Dfs>,
     meta: CommittedLogBackupMeta,
     objects: Vec<(u64, String)>,
     capacity: usize,
-) -> impl Stream<Item = Result<ReplayInput>> + Send + 'static {
+    completed_segments: Arc<AtomicU64>,
+) -> impl Stream<Item = Result<ReplayBatch>> + Send + 'static {
     let capacity = capacity.max(1);
     let cluster_id = meta.cluster_id;
     let keyspace_id =
@@ -56,34 +57,34 @@ pub(super) fn read_entries(
         .collect();
     let metadata_dfs = dfs.clone();
     let segments = stream::iter(objects)
-        .map(move |object| read_segment(metadata_dfs.clone(), object, cluster_id, keyspace_id))
+        .map(move |object| {
+            read_segment(
+                metadata_dfs.clone(),
+                object,
+                cluster_id,
+                keyspace_id,
+                completed_segments.clone(),
+            )
+        })
         .buffered(capacity);
     let files = segments
         .map(move |segment| {
-            let (id, metadata, trace) = segment?;
-            let files = select_files(id, metadata, keyspace_id, &region_segments)?;
-            let identity = trace.segment;
-            Ok::<_, Error>(stream::iter(
-                once(SegmentItem::SegmentStart(trace))
-                    .chain(
-                        files
-                            .into_iter()
-                            .map(move |file| SegmentItem::Entries((identity, file))),
-                    )
-                    .chain(once(SegmentItem::SegmentEnd))
-                    .map(Ok::<_, Error>),
-            ))
+            let files = select_files(segment?, keyspace_id, &region_segments)?;
+            Ok::<_, Error>(stream::iter(files.map(Ok::<_, Error>)))
         })
         .try_flatten();
     let downloads = files
-        .map_ok(move |item| {
-            let dfs = dfs.clone();
-            item.try_map(move |(segment, file)| read_data_file(dfs, segment, file))
-        })
+        .map_ok(move |file| read_data_file(dfs.clone(), file))
         .try_buffered(capacity);
-    prefetch(downloads, capacity).and_then(move |item| {
-        item.try_map(move |download| ready(decode_data_file(download, cluster_id)))
-    })
+    prefetch(downloads, capacity)
+        .and_then(move |download| ready(decode_data_file(download, cluster_id)))
+}
+
+/// Validated segment metadata and its download trace.
+struct DownloadedSegment {
+    id: u64,
+    metadata: RaftEntrySegment,
+    trace: SegmentObjectTrace,
 }
 
 /// One range request and the exact Regions to decode from its envelope.
@@ -91,6 +92,7 @@ struct FileRead {
     file: RaftEntrySegmentDataFile,
     range: Range<u64>,
     region_ids: Arc<BTreeSet<u64>>,
+    trace: Arc<SegmentObjectTrace>,
 }
 
 /// Compressed bytes retain their selection until decoding on the consumer.
@@ -131,8 +133,9 @@ async fn read_segment(
     (segment_id, key): (u64, String),
     cluster_id: u64,
     keyspace_id: u32,
-) -> Result<(u64, RaftEntrySegment, SegmentObjectTrace)> {
-    let trace = SegmentObjectTrace::segment(cluster_id, keyspace_id, segment_id, &key);
+    progress: Arc<AtomicU64>,
+) -> Result<DownloadedSegment> {
+    let trace = SegmentObjectTrace::segment(cluster_id, keyspace_id, segment_id, &key, progress);
     let data = read_object(dfs.as_ref(), key, GetObjectOptions::default()).await?;
     trace.download_finished(data.len());
     let segment = decode_segment(&data)
@@ -143,16 +146,24 @@ async fn read_segment(
             segment.cluster_id
         )));
     }
-    Ok((segment_id, segment, trace))
+    Ok(DownloadedSegment {
+        id: segment_id,
+        metadata: segment,
+        trace,
+    })
 }
 
 /// Selects byte ranges using metadata alone, before any data-file I/O.
 fn select_files(
-    segment_id: u64,
-    segment: RaftEntrySegment,
+    segment: DownloadedSegment,
     keyspace_id: u32,
     region_segments: &BTreeMap<u64, RangeInclusive<u64>>,
-) -> Result<Vec<FileRead>> {
+) -> Result<impl Iterator<Item = FileRead>> {
+    let DownloadedSegment {
+        id: segment_id,
+        metadata,
+        trace,
+    } = segment;
     let region_ids = Arc::new(
         region_segments
             .iter()
@@ -160,7 +171,7 @@ fn select_files(
             .collect::<BTreeSet<_>>(),
     );
     let mut selected = Vec::new();
-    for file in segment
+    for file in metadata
         .segment_data
         .into_iter()
         .filter(|data| data.keyspace_id == keyspace_id)
@@ -175,22 +186,20 @@ fn select_files(
         else {
             continue;
         };
-        selected.push(FileRead {
-            file,
-            range,
-            region_ids: region_ids.clone(),
-        });
+        selected.push((file, range));
     }
-    Ok(selected)
+    let trace = trace.track_files(selected.len());
+    Ok(selected.into_iter().map(move |(file, range)| FileRead {
+        file,
+        range,
+        region_ids: region_ids.clone(),
+        trace: trace.clone(),
+    }))
 }
 
-async fn read_data_file(
-    dfs: Arc<dyn Dfs>,
-    segment: SegmentIdentity,
-    read: FileRead,
-) -> Result<DownloadedFile> {
+async fn read_data_file(dfs: Arc<dyn Dfs>, read: FileRead) -> Result<DownloadedFile> {
     let key = dfs.file_key(read.file.id, FileType::RaftLogSegmentData);
-    let trace = SegmentObjectTrace::data_file(segment, &read.file, &key);
+    let trace = SegmentObjectTrace::data_file(read.trace.clone(), &read.file, &key);
     let data = read_object(
         dfs.as_ref(),
         key,
@@ -218,6 +227,7 @@ fn decode_data_file(download: DownloadedFile, cluster_id: u64) -> Result<ReplayB
         file,
         range,
         region_ids,
+        ..
     } = download.read;
     let segment = decode_segment_data_file(&download.data, &file, range.start, region_ids.as_ref())
         .map_err(|err| {

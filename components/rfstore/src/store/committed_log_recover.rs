@@ -3,6 +3,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use bytes::Buf;
+use futures::{Stream, StreamExt, future::try_join_all};
 use kvengine::{Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
 use kvproto::metapb;
@@ -10,8 +11,9 @@ use protobuf::Message;
 use raft_proto::eraftpb;
 use slog_global::info;
 use tikv_util::{
+    defer,
     time::Instant,
-    yatp_pool::{DefaultTicker, FuturePool, YatpPoolBuilder},
+    yatp_pool::{DefaultTicker, YatpPoolBuilder},
 };
 use trace_event::types::TraceContext;
 
@@ -138,6 +140,22 @@ impl CommittedLogReplayer {
         self.region.shard.id
     }
 
+    async fn run(
+        mut self,
+        batches: impl Stream<Item = Vec<eraftpb::Entry>>,
+    ) -> kvengine::Result<ShardMeta> {
+        futures::pin_mut!(batches);
+        while let Some(entries) = batches.next().await {
+            tikv_util::set_current_region(self.region_id());
+            for entry in entries {
+                self.replay_entry(&entry)?;
+            }
+            yatp::task::future::reschedule().await;
+        }
+        tikv_util::set_current_region(self.region_id());
+        self.finish()
+    }
+
     fn replay_entry(&mut self, entry: &eraftpb::Entry) -> kvengine::Result<()> {
         with_replay_context(|ctx| {
             let was_complete = self.region.sequence.is_complete();
@@ -193,84 +211,35 @@ fn destroy_replay_context() {
     });
 }
 
-/// Result of applying one data file to one Region.
-pub enum CommittedLogReplayTaskResult {
-    /// The Region needs entries from later data files.
-    Pending {
-        /// The Region whose state is returned.
-        region_id: u64,
-        /// The state to submit with that Region's next batch.
-        replay: CommittedLogReplayer,
-    },
-    /// The Region reached its exported index and was finalized.
-    Finished(ShardMeta),
-}
-
-/// YATP pool whose workers each own one reusable committed-log apply context.
-pub struct CommittedLogReplayPool {
-    pool: FuturePool,
-}
-
-impl CommittedLogReplayPool {
-    /// Creates a bounded replay pool over one shared KVEngine.
-    pub fn new(engine: Engine, concurrency: usize) -> Self {
-        let concurrency = concurrency.max(1);
-        let pool = YatpPoolBuilder::new(DefaultTicker)
-            .name_prefix("committed-log-replay")
-            .stack_size(10 << 20)
-            .thread_count(1, concurrency, concurrency)
-            .after_start(move || init_replay_context(engine.clone()))
-            .before_stop(destroy_replay_context)
-            .build_future_pool();
-        Self { pool }
-    }
-
-    /// Applies one Region's entries and returns its state through a task
-    /// future.
-    pub async fn replay(
-        &self,
-        mut replay: CommittedLogReplayer,
-        entries: Vec<eraftpb::Entry>,
-    ) -> kvengine::Result<CommittedLogReplayTaskResult> {
-        let region_id = replay.region_id();
-        let handle = self
-            .pool
-            .spawn_handle(async move {
-                tikv_util::set_current_region(region_id);
-                for entry in entries {
-                    replay.replay_entry(&entry)?;
-                }
-                if replay.is_complete() {
-                    return Ok(CommittedLogReplayTaskResult::Finished(replay.finish()?));
-                }
-                Ok(CommittedLogReplayTaskResult::Pending { region_id, replay })
-            })
+/// Replays each Region's ordered stream in one YATP task. Workers reuse their
+/// apply contexts; EOF verifies each target index before returning metadata.
+/// Dropping this future shuts down the pool and cancels pending tasks.
+pub async fn replay_committed_logs<S>(
+    engine: Engine,
+    concurrency: usize,
+    regions: impl IntoIterator<Item = (CommittedLogReplayer, S)>,
+) -> kvengine::Result<Vec<ShardMeta>>
+where
+    S: Stream<Item = Vec<eraftpb::Entry>> + Send + 'static,
+{
+    let concurrency = concurrency.max(1);
+    let pool = YatpPoolBuilder::new(DefaultTicker)
+        .name_prefix("committed-log-replay")
+        .stack_size(10 << 20)
+        .thread_count(1, concurrency, concurrency)
+        .after_start(move || init_replay_context(engine.clone()))
+        .before_stop(destroy_replay_context)
+        .build_future_pool();
+    defer!(pool.shutdown());
+    try_join_all(regions.into_iter().map(|(replay, batches)| async {
+        let handle = pool
+            .spawn_handle(replay.run(batches))
             .map_err(|err| kvengine::Error::Other(Box::new(err)))?;
         handle
             .await
             .map_err(|err| kvengine::Error::Other(Box::new(err)))?
-    }
-
-    /// Verifies and finalizes a Region after the input stream ends.
-    pub async fn finish(&self, replay: CommittedLogReplayer) -> kvengine::Result<ShardMeta> {
-        let region_id = replay.region_id();
-        let handle = self
-            .pool
-            .spawn_handle(async move {
-                tikv_util::set_current_region(region_id);
-                replay.finish()
-            })
-            .map_err(|err| kvengine::Error::Other(Box::new(err)))?;
-        handle
-            .await
-            .map_err(|err| kvengine::Error::Other(Box::new(err)))?
-    }
-}
-
-impl Drop for CommittedLogReplayPool {
-    fn drop(&mut self) {
-        self.pool.shutdown();
-    }
+    }))
+    .await
 }
 
 /// Owns one Region's logical metadata and synchronous physical flushes while

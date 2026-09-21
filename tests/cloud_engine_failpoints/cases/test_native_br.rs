@@ -872,9 +872,6 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
     client.put_kv(0..DATA_LEN, &source_key, random_value::<VALUE_SIZE>);
     client.split(&source_key(DATA_LEN / 2));
     client.verify_data_with_ref_store();
-    let mut expected = client.dump_ref_store();
-    expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
-
     let br_cli = NativeBrSvcClient::new(
         cluster_id,
         cluster.tikv_worker_endpoints(),
@@ -895,9 +892,24 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
             .unwrap(),
         enabled
     );
+    // Establish baselines, then publish the two Regions' writes in separate files.
+    br_cli
+        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .unwrap();
+    client.put_kv(0..DATA_LEN / 2, &source_key, random_value::<VALUE_SIZE>);
+    br_cli
+        .create_committed_log_backup(SOURCE_KEYSPACE_ID)
+        .unwrap();
+    client.put_kv(
+        DATA_LEN / 2..DATA_LEN,
+        &source_key,
+        random_value::<VALUE_SIZE>,
+    );
     let backup = br_cli
         .create_committed_log_backup(SOURCE_KEYSPACE_ID)
         .unwrap();
+    let mut expected = client.dump_ref_store();
+    expected.rewrite_keyspace_prefix(TARGET_KEYSPACE_ID);
     let disabled = br_cli
         .set_committed_log_export_enabled(SOURCE_KEYSPACE_ID, false)
         .unwrap();
@@ -920,6 +932,27 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
         .unwrap();
     assert!(backup.backup_name.ends_with("_0000000000000001.meta"));
 
+    // Hold the first Region inside apply until the later file's Region flushes.
+    // A file-wide replay barrier cannot satisfy this dependency.
+    let first = client.get_region_id(&source_key(0));
+    let second = client.get_region_id(&source_key(DATA_LEN / 2));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rx = Arc::new(std::sync::Mutex::new(Some(rx)));
+    let first_rx = rx.clone();
+    let _replay_guard = crate::cases::FailpointGuard::new()
+        .cfg_callback("committed_log_replay_command_applied", move || {
+            if tikv_util::get_current_region() != first {
+                return;
+            }
+            if let Some(rx) = first_rx.lock().unwrap().take() {
+                rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
+        })
+        .cfg_callback("committed_log_replay_memtable_flushed", move || {
+            if tikv_util::get_current_region() == second {
+                let _ = tx.send(());
+            }
+        });
     block_on(br_cli.restore_committed_log_backup(
         1,
         &backup.backup_name,
@@ -947,6 +980,10 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
         unreachable!();
     };
     let restored = serde_json::from_value::<RestoredCommittedLogView>(info.clone()).unwrap();
+    assert!(
+        rx.lock().unwrap().is_none(),
+        "the first Region was not paused"
+    );
     assert_eq!(restored.source_keyspace_id, SOURCE_KEYSPACE_ID);
     assert_eq!(restored.target_cluster_id, cluster_id);
     assert_eq!(restored.target_keyspace_id, TARGET_KEYSPACE_ID);

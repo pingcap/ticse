@@ -637,22 +637,14 @@ pub fn restore_keyspace_from_committed_log(
         Vec::new()
     };
     let total_segments = segment_objects.len() as u64;
-    let replayed_metas = replay.run(
-        context.dfs.get_runtime(),
-        read_entries(
-            context.dfs.clone(),
-            backup_meta,
-            segment_objects,
-            context.config.committed_log_prefetch,
-        ),
-        total_segments,
-        |finished, total| {
-            reporter.report_step_progress(
-                RestoreStep::ReplayCommittedLog,
-                crate::restore_keyspace::RestoreStepProgress::Segments { total, finished },
-            );
-        },
-    )?;
+    let batches = read_entries(
+        context.dfs.clone(),
+        backup_meta,
+        segment_objects,
+        context.config.committed_log_prefetch,
+        replay.completed_segments.clone(),
+    );
+    let replayed_metas = replay.run(context.dfs.get_runtime(), batches, total_segments)?;
     cluster.set_replayed_shard_metas(replayed_metas);
     reporter.report_step(RestoreStep::ExtractBackupShards);
 
