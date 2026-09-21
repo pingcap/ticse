@@ -2220,6 +2220,8 @@ impl BoundedDataSet for ShardMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+// #[serde(default)] fills any missing field with its Default value — keep impl Default in sync,
+// or a new field will be silently zero-filled instead of causing a compile error.
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
@@ -2309,19 +2311,15 @@ impl FileMeta {
     /// Whether compaction may read this file through IA segment reads. The one
     /// predicate shared by request accounting (`memory_size`) and worker
     /// routing (`load_table_files_from_dfs`, `load_blob_tables`). A
-    /// `table_meta_off` of 0 is legacy metadata `fix_table_meta_offset` has
-    /// not filled in.
+    /// `table_meta_off` of 0 means no meta offset: either old metadata that
+    /// `fix_table_meta_offset` has not filled in yet, or a request that
+    /// carried none.
     pub fn can_use_ia_for_compaction(&self) -> bool {
-        if self.table_meta_off == 0 {
-            return false;
-        }
-        match self.file_type {
-            FileType::Sst => self.cf as usize == WRITE_CF && self.level > 0,
-            FileType::Blob => true,
+        self.table_meta_off != 0
+            && self.can_use_ia()
             // Columnar / VectorIndex / FTS pass `can_use_ia` but compaction
             // reads them whole; adding one here needs a matching loader.
-            _ => false,
-        }
+            && matches!(self.file_type, FileType::Sst | FileType::Blob)
     }
 
     pub fn get_snap_version(&self) -> SnapVersion {
