@@ -31,6 +31,7 @@ use tikv::{
     coprocessor::dag::TikvStorage,
     storage::{
         Scanner,
+        config::DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
         mvcc::CloudReader,
         txn::{CloudStore, CloudStoreScanner},
     },
@@ -174,7 +175,15 @@ fn test_tikv_storage_reused_scanner_updates_load_commit_ts() {
     let engine = cluster.get_kvengine(node_id);
     let snap = engine.get_snap_access(region_id).unwrap();
     let region_snapshot = RegionSnapshot::from_snapshot(snap, None, None);
-    let store = CloudStore::new(region_snapshot, read_ts, TsSet::Empty, true, false);
+    let store = CloudStore::new(
+        region_snapshot,
+        read_ts,
+        TsSet::Empty,
+        TsSet::Empty,
+        true,
+        false,
+        Default::default(),
+    );
     let mut storage = TikvStorage::new(store, false);
 
     // Reuse the same forward scanner while toggling whether commit timestamps
@@ -360,12 +369,14 @@ fn test_backward_cloud_store_scanner_returns_put_commit_ts_below_many_locks() {
         true,
         true,
         TsSet::Empty,
+        TsSet::Empty,
         read_ts,
         None,
         None,
         false,
         false,
         true,
+        DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
     )
     .unwrap();
     let (actual_key, entry) = scanner.next_entry().unwrap().unwrap();
@@ -462,12 +473,14 @@ fn test_cloud_store_scanner_commit_ts_ignores_lock_and_rollback() {
             desc,
             true,
             TsSet::Empty,
+            TsSet::Empty,
             read_ts,
             None,
             None,
             false,
             false,
             true,
+            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
         )
         .unwrap();
 
@@ -700,12 +713,13 @@ fn test_table_scan_commit_ts_with_committed_lock_requires_write_cf() {
     request_context.set_api_version(ApiVersion::V2);
     request_context.set_keyspace_id(KEYSPACE_ID);
     request_context.set_committed_locks(vec![start_ts.into_inner()]);
+    request_context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
     let store_id = request_context.get_peer().get_store_id();
     request.set_context(request_context);
 
-    // CloudStore does not consume ReqContext::access_locks. Requiring the
-    // commit timestamp therefore treats the secondary Put as a conflict
-    // instead of reading through its lock value.
+    // CloudStore receives ReqContext::access_locks, but the hint does not carry
+    // the exact commit timestamp. A read that requires it therefore treats the
+    // secondary Put as a conflict instead of reading through its lock value.
     let response = dag_test
         .client
         .get_kv_client(store_id)
@@ -759,5 +773,178 @@ fn test_table_scan_commit_ts_with_committed_lock_requires_write_cf() {
             Datum::I64(2),
             Datum::I64(commit_ts.into_inner() as i64),
         ]]
+    );
+}
+
+#[test]
+fn test_coprocessor_range_scan_with_committed_lock_and_commit_ts() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+
+    let row_mutation = |id: i64, name: &str| {
+        let key = add_txn_prefix(&table::encode_row_key(
+            product.table_info().get_table_id(),
+            id,
+        ));
+        let value = table::encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::I64(id), Datum::Bytes(name.as_bytes().to_vec())],
+            &[product["id"].id, product["name"].id],
+        )
+        .unwrap();
+        let mut mutation = Mutation::default();
+        mutation.set_op(Op::Put);
+        mutation.set_key(key);
+        mutation.set_value(value);
+        mutation
+    };
+
+    let primary = row_mutation(1, "primary");
+    let secondary = row_mutation(2, "secondary");
+    let primary_key = primary.get_key().to_vec();
+    let secondary_key = secondary.get_key().to_vec();
+    let start_ts = dag_test.get_ts();
+    dag_test
+        .client
+        .kv_prewrite_with_retry(
+            primary_key.clone().into(),
+            None,
+            TxnMutations::from_normal(vec![primary.clone(), secondary.clone()]),
+            start_ts,
+        )
+        .expect("prewrite two table rows");
+    let commit_ts = dag_test
+        .client
+        .kv_commit(
+            TxnMutations::from_normal(vec![primary]),
+            start_ts,
+            dag_test.get_ts(),
+            false,
+        )
+        .expect("commit primary row");
+    dag_test.client.must_locked_with_properties(
+        &secondary_key,
+        &primary_key,
+        start_ts,
+        LockType::Put,
+    );
+
+    let region = dag_test.client.get_region_by_key(&primary_key);
+    let mut context = dag_test
+        .client
+        .new_rpc_ctx(region.id, &primary_key)
+        .unwrap();
+    context.set_api_version(ApiVersion::V2);
+    context.set_keyspace_id(KEYSPACE_ID);
+    context.set_committed_locks(vec![start_ts.into_inner()]);
+    context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+    let store_id = context.get_peer().get_store_id();
+    let read_ts = dag_test.get_ts().into_inner();
+
+    let make_request = |require_commit_ts: bool| {
+        let mut select = DagSelect::from(&product);
+        if require_commit_ts {
+            let mut commit_ts_column = tipb::ColumnInfo::default();
+            commit_ts_column.set_column_id(table::EXTRA_COMMIT_TS_COL_ID);
+            commit_ts_column
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+            select.execs[0]
+                .mut_tbl_scan()
+                .mut_columns()
+                .push(commit_ts_column);
+        }
+        select.key_ranges = vec![product.get_record_range(1, 2)];
+        select.output_offsets = Some(if require_commit_ts {
+            vec![0, 1, 2, 3]
+        } else {
+            vec![0, 1, 2]
+        });
+        select.start_ts = Some(read_ts);
+        let mut request = select.build();
+        for range in request.mut_ranges().iter_mut() {
+            encode_key_range(range);
+        }
+        request.set_context(context.clone());
+        request
+    };
+
+    // A range scan can read the secondary Put directly from its committed lock.
+    let response = dag_test
+        .client
+        .get_kv_client(store_id)
+        .coprocessor(&make_request(false))
+        .expect("range TableScan with committed lock");
+    assert!(!response.has_locked(), "{:?}", response);
+    let mut select_response = tipb::SelectResponse::default();
+    select_response
+        .merge_from_bytes(response.get_data())
+        .unwrap();
+    assert!(!select_response.has_error(), "{:?}", select_response);
+    let rows = DagChunkSpliter::new(select_response.take_chunks().into(), 3).collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Datum::I64(1),
+                Datum::Bytes(b"primary".to_vec()),
+                Datum::Null
+            ],
+            vec![
+                Datum::I64(2),
+                Datum::Bytes(b"secondary".to_vec()),
+                Datum::Null
+            ],
+        ]
+    );
+
+    // The hint does not contain the commit timestamp, so a scan requesting
+    // that column must report the still-unapplied secondary lock.
+    let request_with_commit_ts = make_request(true);
+    let response = dag_test
+        .client
+        .get_kv_client(store_id)
+        .coprocessor(&request_with_commit_ts)
+        .expect("range TableScan requiring commit ts");
+    assert!(response.has_locked(), "{:?}", response);
+    assert_eq!(response.get_locked().get_key(), secondary_key);
+
+    dag_test
+        .client
+        .kv_commit(
+            TxnMutations::from_normal(vec![secondary]),
+            start_ts,
+            commit_ts,
+            false,
+        )
+        .expect("commit secondary row");
+    let response = dag_test
+        .client
+        .get_kv_client(store_id)
+        .coprocessor(&request_with_commit_ts)
+        .expect("range TableScan after secondary commit");
+    assert!(!response.has_locked(), "{:?}", response);
+    let mut select_response = tipb::SelectResponse::default();
+    select_response
+        .merge_from_bytes(response.get_data())
+        .unwrap();
+    assert!(!select_response.has_error(), "{:?}", select_response);
+    let rows = DagChunkSpliter::new(select_response.take_chunks().into(), 4).collect::<Vec<_>>();
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                Datum::I64(1),
+                Datum::Bytes(b"primary".to_vec()),
+                Datum::Null,
+                Datum::I64(commit_ts.into_inner() as i64),
+            ],
+            vec![
+                Datum::I64(2),
+                Datum::Bytes(b"secondary".to_vec()),
+                Datum::Null,
+                Datum::I64(commit_ts.into_inner() as i64),
+            ],
+        ]
     );
 }

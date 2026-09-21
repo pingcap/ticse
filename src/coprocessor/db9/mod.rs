@@ -1774,10 +1774,11 @@ where
                 snap,
                 self.req_ctx.txn_start_ts.into_inner(),
                 self.req_ctx.bypass_locks.clone(),
+                self.req_ctx.access_locks.clone(),
                 !self.req_ctx.context.get_not_fill_cache(),
                 false, // Db9 requests does not support caching, no need to check newer ts data.
-            )
-            .with_read_reschedule_options(self.read_reschedule_options);
+                self.read_reschedule_options,
+            );
             self.scanner = Some(RangesScanner::new(RangesScannerOptions {
                 storage: TikvStorage::new(store, false),
                 ranges: db9_scanner_ranges(&self.req_ctx.ranges, self.req.get_scan().get_desc()),
@@ -1801,17 +1802,16 @@ where
                 Error::Other("DB9 row fetch store was already initialized".to_owned())
             })?;
 
-            self.row_fetch_store = Some(
-                CloudStore::new(
-                    snap,
-                    self.req_ctx.txn_start_ts.into_inner(),
-                    self.req_ctx.bypass_locks.clone(),
-                    !self.req_ctx.context.get_not_fill_cache(),
-                    false, /* Db9 requests does not support caching, no need to check newer ts
-                            * data. */
-                )
-                .with_read_reschedule_options(self.read_reschedule_options),
-            );
+            self.row_fetch_store = Some(CloudStore::new(
+                snap,
+                self.req_ctx.txn_start_ts.into_inner(),
+                self.req_ctx.bypass_locks.clone(),
+                self.req_ctx.access_locks.clone(),
+                !self.req_ctx.context.get_not_fill_cache(),
+                false, /* Db9 requests does not support caching, no need to check newer ts
+                        * data. */
+                self.read_reschedule_options,
+            ));
         }
         Ok(self.row_fetch_store.as_mut().unwrap())
     }

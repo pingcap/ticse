@@ -383,6 +383,9 @@ Key wiring steps.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
+- Share StorageRuntimeConfig's lock-hint policy with the Endpoint so online
+  origin-policy changes atomically affect both entry points. Filter hints before
+  memory-lock checks and forwarding; retain each request's initial decision.
 - Create Server with gRPC environment, transport, and read pool.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.

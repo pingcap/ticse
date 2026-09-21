@@ -68,6 +68,17 @@ impl<E: Engine, L: LockManager> StorageConfigManager<E, L> {
 
 impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManager<E, L> {
     fn dispatch(&mut self, mut change: ConfigChange) -> CfgResult<()> {
+        let committed = change
+            .remove("committed_locks_allowed_origins")
+            .map(String::from);
+        let resolved = change
+            .remove("resolved_locks_allowed_origins")
+            .map(String::from);
+        if committed.is_some() || resolved.is_some() {
+            self.runtime_config
+                .lock_hints()
+                .update(committed.as_deref(), resolved.as_deref())?;
+        }
         if let Some(ConfigValue::Module(mut block_cache)) = change.remove("block_cache") {
             if let Some(capacity) = block_cache.remove("capacity") {
                 self.set_block_cache_capacity(capacity)?;
@@ -168,6 +179,78 @@ mod tests {
             lock_manager::MockLockManager,
         },
     };
+
+    #[test]
+    fn test_online_lock_hint_policies_validate_and_replace_together() {
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .config(cfg.storage.clone())
+            .build()
+            .unwrap();
+        let runtime = storage.get_runtime_config();
+        let original = runtime.lock_hints().snapshot();
+        let controller = ConfigController::new(cfg);
+        controller.register(
+            Module::Storage,
+            Box::new(StorageConfigManager::new(
+                storage.get_engine(),
+                storage.get_concurrency_manager(),
+                Arc::new(IoRateLimiter::new_for_test()),
+                storage.get_scheduler(),
+                runtime.clone(),
+                false,
+            )),
+        );
+
+        let mut context = kvproto::kvrpcpb::Context::default();
+        context.set_committed_locks(vec![1]);
+        context.set_resolved_locks(vec![2]);
+        let mut before = context.clone();
+        original.filter(&mut before);
+        assert!(before.get_committed_locks().is_empty());
+        assert_eq!(before.get_resolved_locks(), &[2]);
+
+        controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.committed-locks-allowed-origins".to_owned(),
+                    "*".to_owned(),
+                ),
+                (
+                    "storage.resolved-locks-allowed-origins".to_owned(),
+                    "".to_owned(),
+                ),
+            ]))
+            .unwrap();
+        let mut after = context.clone();
+        runtime.lock_hints().filter(&mut after);
+        assert_eq!(after.get_committed_locks(), &[1]);
+        assert!(after.get_resolved_locks().is_empty());
+
+        controller
+            .update(std::collections::HashMap::from([
+                (
+                    "storage.committed-locks-allowed-origins".to_owned(),
+                    "".to_owned(),
+                ),
+                (
+                    "storage.resolved-locks-allowed-origins".to_owned(),
+                    "!".to_owned(),
+                ),
+            ]))
+            .unwrap_err();
+        let mut unchanged = context.clone();
+        runtime.lock_hints().filter(&mut unchanged);
+        assert_eq!(unchanged, after);
+
+        controller
+            .update_config("storage.resolved-locks-allowed-origins", "*")
+            .unwrap();
+        runtime.lock_hints().filter(&mut context);
+        assert_eq!(context.get_committed_locks(), &[1]);
+        assert_eq!(context.get_resolved_locks(), &[2]);
+    }
 
     #[test]
     fn test_dispatch_updates_only_its_scheduler_extra_cf_scan_mode() {
