@@ -666,12 +666,18 @@ impl IaManagerCore {
     /// used by compaction, which reads each byte once. No per-keyspace
     /// permit and no read-segment stats: compaction is not a tenant read,
     /// and counting it as cache misses would dilute the IA hit rate.
-    pub async fn fetch_segment(&self, ident: FileSegmentIdent, ftype: FileType) -> Result<Bytes> {
+    /// Bytes and throttle duration are recorded under `compaction_read`, not
+    /// `remote_read`, so the two traffic types remain separable in dashboards.
+    pub(crate) async fn fetch_segment(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+    ) -> Result<Bytes> {
         let _permit = self.acquire_concurrency_permit(None).await;
-        // Compaction reads share the remote-read throttle with tenant reads. The
-        // default is 500 MiB/s, which a fast blob compaction can exceed; the
-        // whole-file path does not go through this throttle.
-        let charge = self.io_limiter.throttle_remote_read(ident.size()).await;
+        // Compaction shares the remote-read token bucket with tenant reads.
+        // The default is 500 MiB/s, which a fast blob compaction can exceed;
+        // the whole-file path does not go through this limiter.
+        let charge = self.io_limiter.throttle_compaction_read(ident.size()).await;
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
