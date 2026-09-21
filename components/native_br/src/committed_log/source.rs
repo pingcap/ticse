@@ -2,18 +2,19 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     ops::{Range, RangeInclusive},
-    sync::{Arc, atomic::AtomicU64},
+    sync::Arc,
 };
 
 use api_version::ApiV2;
 use bytes::Bytes;
 use engine_traits::GetObjectOptions;
-use futures::{FutureExt, Stream, StreamExt, TryStreamExt, channel::mpsc, future::ready, stream};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
 use rfenginepb::{CommittedLogBackupMeta, RaftEntrySegment, RaftEntrySegmentDataFile};
 use rfstore::store::worker::raft_log_export::{
-    RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, decode_segment_data_file,
+    RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, segment_data_file_blocks,
     segment_data_file_range,
 };
 
@@ -24,19 +25,24 @@ use super::{
 use crate::{
     error::{Error, Result},
     metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
+    restore_keyspace::ReportRestoreStepTrait,
 };
 
-/// Reads validated entry batches in archive order from the manifest's segment
-/// range. Construction does no I/O; polling decodes on the caller while
-/// bounded prefetch downloads compressed files on the current Tokio runtime.
-/// The shared counter advances when completed segment traces are released.
-pub(super) fn read_entries(
+/// Selects data files in archive order and yields lazy download futures.
+/// Dispatch admits these futures into its shared download/apply window.
+/// Capacity bounds metadata downloads; Region tasks decode their own blocks.
+/// Segment traces advance the reporter's progress when their last reference
+/// is released.
+pub(super) fn read_files(
     dfs: Arc<dyn Dfs>,
     meta: CommittedLogBackupMeta,
     objects: Vec<(u64, String)>,
     capacity: usize,
-    completed_segments: Arc<AtomicU64>,
-) -> impl Stream<Item = Result<ReplayBatch>> + Send + 'static {
+    reporter: Arc<dyn ReportRestoreStepTrait>,
+) -> impl Stream<Item = Result<impl Future<Output = Result<ReplayBatch>> + Send + 'static>>
++ Send
++ 'static {
+    reporter.start_replay_segments(objects.len() as u64);
     let capacity = capacity.max(1);
     let cluster_id = meta.cluster_id;
     let keyspace_id =
@@ -63,7 +69,7 @@ pub(super) fn read_entries(
                 object,
                 cluster_id,
                 keyspace_id,
-                completed_segments.clone(),
+                reporter.clone(),
             )
         })
         .buffered(capacity);
@@ -73,18 +79,17 @@ pub(super) fn read_entries(
             Ok::<_, Error>(stream::iter(files.map(Ok::<_, Error>)))
         })
         .try_flatten();
-    let downloads = files
-        .map_ok(move |file| read_data_file(dfs.clone(), file))
-        .try_buffered(capacity);
-    prefetch(downloads, capacity)
-        .and_then(move |download| ready(decode_data_file(download, cluster_id)))
+    files.map_ok(move |file| {
+        let dfs = dfs.clone();
+        async move { split_data_file(read_data_file(dfs, file).await?, cluster_id) }
+    })
 }
 
 /// Validated segment metadata and its download trace.
 struct DownloadedSegment {
     id: u64,
     metadata: RaftEntrySegment,
-    trace: SegmentObjectTrace,
+    trace: Arc<SegmentObjectTrace>,
 }
 
 /// One range request and the exact Regions to decode from its envelope.
@@ -133,9 +138,15 @@ async fn read_segment(
     (segment_id, key): (u64, String),
     cluster_id: u64,
     keyspace_id: u32,
-    progress: Arc<AtomicU64>,
+    reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<DownloadedSegment> {
-    let trace = SegmentObjectTrace::segment(cluster_id, keyspace_id, segment_id, &key, progress);
+    let trace = Arc::new(SegmentObjectTrace::segment(
+        cluster_id,
+        keyspace_id,
+        segment_id,
+        &key,
+        reporter,
+    ));
     let data = read_object(dfs.as_ref(), key, GetObjectOptions::default()).await?;
     trace.download_finished(data.len());
     let segment = decode_segment(&data)
@@ -188,7 +199,6 @@ fn select_files(
         };
         selected.push((file, range));
     }
-    let trace = trace.track_files(selected.len());
     Ok(selected.into_iter().map(move |(file, range)| FileRead {
         file,
         range,
@@ -199,7 +209,7 @@ fn select_files(
 
 async fn read_data_file(dfs: Arc<dyn Dfs>, read: FileRead) -> Result<DownloadedFile> {
     let key = dfs.file_key(read.file.id, FileType::RaftLogSegmentData);
-    let trace = SegmentObjectTrace::data_file(read.trace.clone(), &read.file, &key);
+    let trace = SegmentObjectTrace::data_file(&read.trace, &read.file, &key);
     let data = read_object(
         dfs.as_ref(),
         key,
@@ -222,26 +232,25 @@ async fn read_data_file(dfs: Arc<dyn Dfs>, read: FileRead) -> Result<DownloadedF
     Ok(DownloadedFile { read, data, trace })
 }
 
-fn decode_data_file(download: DownloadedFile, cluster_id: u64) -> Result<ReplayBatch> {
+fn split_data_file(download: DownloadedFile, cluster_id: u64) -> Result<ReplayBatch> {
     let FileRead {
         file,
         range,
         region_ids,
-        ..
+        trace: segment_trace,
     } = download.read;
-    let segment = decode_segment_data_file(&download.data, &file, range.start, region_ids.as_ref())
-        .map_err(|err| {
-            committed_log_error(format!("invalid segment data file {}: {err}", file.id))
-        })?;
-    if segment.cluster_id != cluster_id {
-        return Err(committed_log_error(format!(
-            "invalid segment data file {} contents",
-            file.id
-        )));
-    }
+    let blocks = segment_data_file_blocks(
+        download.data,
+        &file,
+        range.start,
+        region_ids.as_ref(),
+        cluster_id,
+    )
+    .map_err(|err| committed_log_error(format!("invalid segment data file {}: {err}", file.id)))?;
     Ok(ReplayBatch {
-        entries: segment.entries.into_vec(),
+        blocks,
         trace: download.trace,
+        segment_trace,
     })
 }
 
@@ -276,30 +285,6 @@ async fn list_segment_objects(
         };
         start_after = next;
     }
-}
-
-/// Lazily starts a driver that fills a bounded completed-item buffer.
-/// Another download window may be in flight or waiting to enter the buffer.
-/// Dropping the stream cancels the producer and its in-flight download futures.
-fn prefetch<T: Send + 'static>(
-    downloads: impl Stream<Item = T> + Send + 'static,
-    capacity: usize,
-) -> impl Stream<Item = T> + Send + 'static {
-    stream::once(async move {
-        // futures::mpsc reserves one extra slot per sender; this driver has one.
-        let (sender, ready) = mpsc::channel(capacity.max(1) - 1);
-        // RemoteHandle cancels the driver on drop and propagates its panic on await.
-        let (driver, completed) = downloads.map(Ok).forward(sender).remote_handle();
-        tokio::spawn(driver);
-        stream::unfold((ready, completed), |(mut ready, completed)| async move {
-            let Some(file) = ready.next().await else {
-                let _ = completed.await;
-                return None;
-            };
-            Some((file, (ready, completed)))
-        })
-    })
-    .flatten()
 }
 
 async fn read_object(dfs: &dyn Dfs, key: String, opts: GetObjectOptions) -> Result<Bytes> {

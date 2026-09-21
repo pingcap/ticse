@@ -3,7 +3,7 @@
 use std::{cell::RefCell, sync::Arc};
 
 use bytes::Buf;
-use futures::{Stream, StreamExt, future::try_join_all};
+use futures::{Stream, TryStreamExt, future::try_join_all};
 use kvengine::{Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
 use kvproto::metapb;
@@ -142,10 +142,10 @@ impl CommittedLogReplayer {
 
     async fn run(
         mut self,
-        batches: impl Stream<Item = Vec<eraftpb::Entry>>,
+        batches: impl Stream<Item = kvengine::Result<Vec<eraftpb::Entry>>>,
     ) -> kvengine::Result<ShardMeta> {
         futures::pin_mut!(batches);
-        while let Some(entries) = batches.next().await {
+        while let Some(entries) = batches.try_next().await? {
             tikv_util::set_current_region(self.region_id());
             for entry in entries {
                 self.replay_entry(&entry)?;
@@ -213,6 +213,7 @@ fn destroy_replay_context() {
 
 /// Replays each Region's ordered stream in one YATP task. Workers reuse their
 /// apply contexts; EOF verifies each target index before returning metadata.
+/// Input streams are polled on the worker, allowing deferred decoding there.
 /// Dropping this future shuts down the pool and cancels pending tasks.
 pub async fn replay_committed_logs<S>(
     engine: Engine,
@@ -220,7 +221,7 @@ pub async fn replay_committed_logs<S>(
     regions: impl IntoIterator<Item = (CommittedLogReplayer, S)>,
 ) -> kvengine::Result<Vec<ShardMeta>>
 where
-    S: Stream<Item = Vec<eraftpb::Entry>> + Send + 'static,
+    S: Stream<Item = kvengine::Result<Vec<eraftpb::Entry>>> + Send + 'static,
 {
     let concurrency = concurrency.max(1);
     let pool = YatpPoolBuilder::new(DefaultTicker)

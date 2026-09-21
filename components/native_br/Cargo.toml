@@ -70,6 +70,7 @@ uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
+crc32c = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 proptest = { workspace = true }
 rand = { workspace = true }

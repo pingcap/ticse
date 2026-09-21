@@ -190,18 +190,14 @@ pub enum RestoreStep {
     Finalize,
 }
 
-/// Business progress for a restore step exposed by task-oriented reporters.
-#[derive(Clone, Debug, Serialize)]
-#[serde(untagged)]
-pub enum RestoreStepProgress {
-    Segments { total: u64, finished: u64 },
-}
-
 pub trait ReportRestoreStepTrait: Send + Sync {
     fn report_step(&self, step: RestoreStep);
 
-    /// Reports business progress for a restore step with a finite workload.
-    fn report_step_progress(&self, _step: RestoreStep, _progress: RestoreStepProgress) {}
+    /// Initializes committed-log replay progress before reading any segments.
+    fn start_replay_segments(&self, _total: u64) {}
+
+    /// Records one segment when its last trace reference is released.
+    fn finish_replay_segment(&self) {}
 
     fn report_pending_restore_data_size(&self, _data_size: i64) {}
 }

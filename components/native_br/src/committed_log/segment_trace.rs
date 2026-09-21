@@ -1,32 +1,29 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{
-    Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
-use rfenginepb::{RaftEntryRecord, RaftEntrySegmentDataFile};
+use rfenginepb::RaftEntrySegmentDataFile;
+use rfstore::store::worker::raft_log_export::RaftEntrySegmentBlock;
 use slog_global::info;
 use tikv_util::time::Instant;
 
-/// Decoded entries and exclusive ownership of their data-file trace.
+use crate::restore_keyspace::ReportRestoreStepTrait;
+
+/// Compressed blocks from one downloaded data file.
 pub(super) struct ReplayBatch {
-    pub entries: Vec<RaftEntryRecord>,
+    pub blocks: Vec<RaftEntrySegmentBlock>,
     pub trace: SegmentObjectTrace,
+    pub segment_trace: Arc<SegmentObjectTrace>,
 }
 
-/// Traces an object's lifetime through dispatch. Each data file retains its
-/// segment; dropping a completed segment advances the progress counter.
+/// Traces an object's lifetime. Releasing a segment's last reference advances
+/// the reporter's progress; replay errors are handled by the caller.
 pub(super) struct SegmentObjectTrace {
     span_id: u64,
     segment_id: u64,
     file_id: Option<u64>,
-    parent: Option<Arc<SegmentObjectTrace>>,
     start: Instant,
-    dispatch_start: OnceLock<Instant>,
-    completed: bool,
-    remaining_files: AtomicUsize,
-    progress: Option<Arc<AtomicU64>>,
+    reporter: Option<Arc<dyn ReportRestoreStepTrait>>,
 }
 
 impl SegmentObjectTrace {
@@ -36,7 +33,7 @@ impl SegmentObjectTrace {
         keyspace_id: u32,
         segment_id: u64,
         key: &str,
-        progress: Arc<AtomicU64>,
+        reporter: Arc<dyn ReportRestoreStepTrait>,
     ) -> Self {
         let span_id = rand::random::<u64>();
         info!("committed-log segment download started";
@@ -49,43 +46,25 @@ impl SegmentObjectTrace {
             span_id,
             segment_id,
             file_id: None,
-            parent: None,
             start: Instant::now(),
-            dispatch_start: OnceLock::new(),
-            completed: false,
-            // Metadata must be validated before an empty segment can complete.
-            remaining_files: AtomicUsize::new(usize::MAX),
-            progress: Some(progress),
+            reporter: Some(reporter),
         }
-    }
-
-    /// Shares the segment across its selected files, including pending reads.
-    pub fn track_files(self, count: usize) -> Arc<Self> {
-        self.remaining_files.store(count, Ordering::Relaxed);
-        if count == 0 {
-            self.start_dispatch();
-        }
-        Arc::new(self)
     }
 
     /// Starts a data-file download in the segment's span namespace.
-    pub fn data_file(parent: Arc<Self>, file: &RaftEntrySegmentDataFile, key: &str) -> Self {
+    pub fn data_file(segment: &Self, file: &RaftEntrySegmentDataFile, key: &str) -> Self {
         info!("committed-log data file download started";
-            "span_id" => format_args!("s{:016x}", parent.span_id),
-            "segment_id" => parent.segment_id,
+            "span_id" => format_args!("s{:016x}", segment.span_id),
+            "segment_id" => segment.segment_id,
             "data_file_id" => file.id,
             "data_file" => ?file,
             "object_key" => key);
         Self {
-            span_id: parent.span_id,
-            segment_id: parent.segment_id,
+            span_id: segment.span_id,
+            segment_id: segment.segment_id,
             file_id: Some(file.id),
-            parent: Some(parent),
             start: Instant::now(),
-            dispatch_start: OnceLock::new(),
-            completed: false,
-            remaining_files: AtomicUsize::new(0),
-            progress: None,
+            reporter: None,
         }
     }
 
@@ -98,50 +77,17 @@ impl SegmentObjectTrace {
             "bytes" => bytes,
             "duration_seconds" => self.start.saturating_elapsed_secs());
     }
-
-    /// Records the beginning of dispatch exactly once.
-    pub fn start_dispatch(&self) {
-        if let Some(parent) = &self.parent {
-            parent.start_dispatch();
-        }
-        self.dispatch_start.get_or_init(|| {
-            info!("committed-log dispatch started";
-                "span_id" => format_args!("s{:016x}", self.span_id),
-                "segment_id" => self.segment_id,
-                "data_file_id" => self.file_id);
-            Instant::now()
-        });
-    }
-
-    /// Marks the data file as dispatched before releasing its trace.
-    pub fn finish_dispatch(mut self) {
-        self.completed = true;
-    }
 }
 
 impl Drop for SegmentObjectTrace {
     fn drop(&mut self) {
-        let completed = match &self.parent {
-            Some(parent) => {
-                if self.completed {
-                    parent.remaining_files.fetch_sub(1, Ordering::Relaxed);
-                }
-                self.completed
-            }
-            None => self.remaining_files.load(Ordering::Relaxed) == 0,
-        };
-        info!("committed-log dispatch finished";
+        info!("committed-log object released";
             "span_id" => format_args!("s{:016x}", self.span_id),
             "segment_id" => self.segment_id,
             "data_file_id" => self.file_id,
-            "status" => if completed { "completed" } else { "aborted" },
-            "duration_seconds" => self.start.saturating_elapsed_secs(),
-            "dispatch_duration_seconds" => self.dispatch_start.get().map(Instant::saturating_elapsed_secs));
-        if !completed {
-            return;
-        }
-        if let Some(progress) = &self.progress {
-            progress.fetch_add(1, Ordering::Relaxed);
+            "duration_seconds" => self.start.saturating_elapsed_secs());
+        if let Some(reporter) = &self.reporter {
+            reporter.finish_replay_segment();
         }
     }
 }

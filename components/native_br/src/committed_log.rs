@@ -51,7 +51,7 @@ mod source;
 mod stats;
 
 use replay::{SegmentReplayPlan, recovery_concurrency};
-use source::{list_segments, read_entries};
+use source::{list_segments, read_files};
 pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 
 pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
@@ -636,15 +636,18 @@ pub fn restore_keyspace_from_committed_log(
     } else {
         Vec::new()
     };
-    let total_segments = segment_objects.len() as u64;
-    let batches = read_entries(
+    let files = read_files(
         context.dfs.clone(),
         backup_meta,
         segment_objects,
         context.config.committed_log_prefetch,
-        replay.completed_segments.clone(),
+        reporter.clone(),
     );
-    let replayed_metas = replay.run(context.dfs.get_runtime(), batches, total_segments)?;
+    let replayed_metas = replay.run(
+        context.dfs.get_runtime(),
+        files,
+        context.config.committed_log_prefetch,
+    )?;
     cluster.set_replayed_shard_metas(replayed_metas);
     reporter.report_step(RestoreStep::ExtractBackupShards);
 

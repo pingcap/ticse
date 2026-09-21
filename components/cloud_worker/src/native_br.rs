@@ -1742,7 +1742,7 @@ pub mod v1x {
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
             UnpackStep, offline_pd::OfflinePd,
         },
-        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep, RestoreStepProgress},
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2144,6 +2144,27 @@ pub mod v1x {
                 step: to_step,
                 info: serde_json::to_value(info).unwrap_or_default(),
             };
+        }
+
+        /// Advances segment progress without reviving a finished task or
+        /// overwriting a later step when a trace is released asynchronously.
+        fn finish_replay_segment(&mut self) {
+            let Self::Running {
+                info_last_update_time,
+                step,
+                info,
+            } = self
+            else {
+                return;
+            };
+            if step != "ReplayCommittedLog" {
+                return;
+            }
+            let Some(finished) = info.get("finished").and_then(serde_json::Value::as_u64) else {
+                return;
+            };
+            info["finished"] = (finished + 1).into();
+            *info_last_update_time = Utc::now();
         }
 
         fn error(&mut self, err: &Error) {
@@ -2905,9 +2926,20 @@ pub mod v1x {
             })
         }
 
-        fn report_step_progress(&self, step: RestoreStep, progress: RestoreStepProgress) {
+        fn start_replay_segments(&self, total: u64) {
             self.cx.with_task(self.id, |task| {
-                task.with_mut_state(|s| s.running_info(format!("{step:?}"), progress))
+                task.with_mut_state(|s| {
+                    s.running_info(
+                        format!("{:?}", RestoreStep::ReplayCommittedLog),
+                        json!({ "total": total, "finished": 0 }),
+                    )
+                })
+            })
+        }
+
+        fn finish_replay_segment(&self) {
+            self.cx.with_task(self.id, |task| {
+                task.with_mut_state(TaskState::finish_replay_segment)
             })
         }
     }
@@ -3829,11 +3861,9 @@ pub mod v1x {
             let mut state = TaskState::Pending;
             state.running_info(
                 format!("{:?}", RestoreStep::ReplayCommittedLog),
-                RestoreStepProgress::Segments {
-                    total: 120,
-                    finished: 35,
-                },
+                json!({ "total": 120, "finished": 35 }),
             );
+            state.finish_replay_segment();
 
             let state = serde_json::to_value(state).unwrap();
             assert_eq!(state["state"], "Running");
@@ -3842,7 +3872,7 @@ pub mod v1x {
                 state["info"],
                 json!({
                     "total": 120,
-                    "finished": 35
+                    "finished": 36
                 })
             );
         }

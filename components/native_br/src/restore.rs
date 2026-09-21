@@ -478,10 +478,9 @@ pub struct RestoreConfig {
     pub timeout_restore_snapshot: ReadableDuration,
     /// The concurrency number of restoring snapshots.
     pub restore_snapshot_concurrency: usize,
-    /// Completed committed-log data files to buffer ahead of replay. Also
-    /// bounds each metadata/data download window. Zero is treated as one;
-    /// limits count files, not bytes. Buffered data remains compressed
-    /// until consumed.
+    /// Maximum live committed-log data files, from download through the last
+    /// Region block's apply. Also bounds metadata downloads. Zero is treated as
+    /// one; the limit counts files, not bytes. Queued blocks remain compressed.
     pub committed_log_prefetch: usize,
     /// The maximum number of retries for the process from split regions to
     /// restore snapshots.

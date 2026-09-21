@@ -1,29 +1,26 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{collections::HashMap, future::Future, sync::Arc};
 
-use futures::{SinkExt, Stream, TryFutureExt, TryStreamExt, channel::mpsc, future::pending};
+use futures::{
+    Stream, StreamExt, TryFutureExt, TryStreamExt,
+    channel::{mpsc, oneshot},
+    future::pending,
+    stream::{FuturesOrdered, FuturesUnordered},
+};
 use kvengine::ShardMeta;
 use kvproto::metapb;
-use raft::eraftpb::Entry;
-use rfenginepb::{
-    CommittedLogBackupMeta, RaftEntryRecord, RaftLogBaseline, RegionExport, RegionExportState,
-};
+use raft::eraftpb;
+use rfenginepb::{CommittedLogBackupMeta, RaftLogBaseline, RegionExport, RegionExportState};
 use rfstore::store::{
     CommittedLogReplayTarget, CommittedLogReplayer, peer_storage::decode_snap_data,
-    replay_committed_logs, worker::raft_log_export::restore_entry,
+    replay_committed_logs, worker::raft_log_export::RaftEntrySegmentBlock,
 };
 use tokio::runtime::Runtime;
 
 use super::{
     COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error, region_export_matches_region,
-    segment_trace::ReplayBatch,
+    segment_trace::{ReplayBatch, SegmentObjectTrace},
 };
 use crate::{error::Result, restore_keyspace::CommittedLogBaselineShard};
 
@@ -153,7 +150,6 @@ impl SegmentReplayPlan {
             engine,
             concurrency,
             replayers,
-            completed_segments: Arc::new(AtomicU64::new(0)),
         })
     }
 }
@@ -174,8 +170,35 @@ pub(super) struct SegmentReplay {
     engine: kvengine::Engine,
     concurrency: usize,
     replayers: HashMap<u64, CommittedLogReplayer>,
-    /// Shared with the source's RAII traces to count completed segments.
-    pub(super) completed_segments: Arc<AtomicU64>,
+}
+
+/// Shared by a file's blocks until their Region workers finish applying them.
+/// Dropping the sender wakes dispatch on both completion and cancellation;
+/// the replay result carries errors independently.
+struct FileApplyGuard {
+    _trace: SegmentObjectTrace,
+    _segment_trace: Arc<SegmentObjectTrace>,
+    _finished: oneshot::Sender<()>,
+}
+
+struct ReplayBlock {
+    block: RaftEntrySegmentBlock,
+    file: Arc<FileApplyGuard>,
+}
+
+/// The worker applies each yielded batch before polling again. Retain the file
+/// across that yield, including any synchronous flush performed during apply.
+fn region_entries(
+    mut blocks: mpsc::UnboundedReceiver<ReplayBlock>,
+) -> impl Stream<Item = kvengine::Result<Vec<eraftpb::Entry>>> + Send + 'static {
+    async_stream::try_stream! {
+        while let Some(block) = blocks.next().await {
+            let entries = block.block.decode()
+                .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))?;
+            yield entries;
+            drop(block.file);
+        }
+    }
 }
 
 impl SegmentReplay {
@@ -184,39 +207,34 @@ impl SegmentReplay {
         self.replayers.values().any(|replay| !replay.is_complete())
     }
 
-    /// Runs each Region once over a bounded input stream across files.
+    /// Runs each Region once over its input stream. A single file window covers
+    /// downloads, queued blocks, and apply, with independent Region progress.
     /// Baseline-only restores do not poll the input stream.
-    pub(super) fn run(
+    pub(super) fn run<F>(
         self,
         io_runtime: &Runtime,
-        batches: impl Stream<Item = Result<ReplayBatch>> + Send + 'static,
-        total_segments: u64,
-    ) -> Result<Vec<ShardMeta>> {
+        files: impl Stream<Item = Result<F>> + Send + 'static,
+        file_concurrency: usize,
+    ) -> Result<Vec<ShardMeta>>
+    where
+        F: Future<Output = Result<ReplayBatch>> + Send + 'static,
+    {
         let read_input = self.requires_entries();
         io_runtime.block_on(async move {
-            let completed_segments = self.completed_segments;
             let mut senders = HashMap::new();
             let mut regions = Vec::with_capacity(self.replayers.len());
             for (region_id, replay) in self.replayers {
-                // One buffered batch plus mpsc's reserved slot for this sender.
-                let (sender, receiver) = mpsc::channel::<Vec<Entry>>(1);
+                let (sender, receiver) = mpsc::unbounded();
                 if !replay.is_complete() {
                     senders.insert(region_id, sender);
                 }
-                regions.push((replay, receiver));
+                regions.push((replay, region_entries(receiver)));
             }
             let dispatch = async move {
                 if !read_input {
                     return Ok(());
                 }
-                futures::pin_mut!(batches);
-                while let Some(ReplayBatch { entries, trace }) = batches.try_next().await? {
-                    trace.start_dispatch();
-                    Self::dispatch_entries(entries, &mut senders).await;
-                    trace.finish_dispatch();
-                }
-                debug_assert_eq!(completed_segments.load(Ordering::Relaxed), total_segments);
-                Ok::<_, crate::error::Error>(())
+                Self::dispatch(files, senders, file_concurrency).await
             };
             let (metas, ()) = futures::try_join!(
                 replay_committed_logs(self.engine, self.concurrency, regions)
@@ -227,44 +245,114 @@ impl SegmentReplay {
         })
     }
 
-    /// Routes records to Region tasks with bounded-channel backpressure.
-    async fn dispatch_entries(
-        entries: Vec<RaftEntryRecord>,
-        senders: &mut HashMap<u64, mpsc::Sender<Vec<Entry>>>,
-    ) {
-        let mut region_entries = HashMap::<u64, Vec<_>>::new();
-        for record in entries {
-            if senders.contains_key(&record.region_id) {
-                region_entries
-                    .entry(record.region_id)
-                    .or_default()
-                    .push(restore_entry(record));
+    /// Downloads and applying files share one capacity limit. Downloads are
+    /// dispatched in archive order; apply can release file slots in any order.
+    async fn dispatch<F>(
+        files: impl Stream<Item = Result<F>>,
+        senders: HashMap<u64, mpsc::UnboundedSender<ReplayBlock>>,
+        capacity: usize,
+    ) -> Result<()>
+    where
+        F: Future<Output = Result<ReplayBatch>>,
+    {
+        let capacity = capacity.max(1);
+        let mut downloads = FuturesOrdered::new();
+        let mut applying = FuturesUnordered::new();
+        let mut source_ended = false;
+        futures::pin_mut!(files);
+        loop {
+            if source_ended && downloads.is_empty() && applying.is_empty() {
+                return Ok(());
+            }
+            tokio::select! {
+                file = files.try_next(),
+                    if !source_ended && downloads.len() + applying.len() < capacity => {
+                    match file? {
+                        Some(download) => downloads.push_back(download),
+                        None => source_ended = true,
+                    }
+                }
+                Some(batch) = downloads.next(), if !downloads.is_empty() => {
+                    applying.push(Self::dispatch_file(batch?, &senders).await);
+                }
+                // Sender drop means all block references were released. Errors
+                // are returned by the Region replay tasks, not this notification.
+                Some(_) = applying.next(), if !applying.is_empty() => {}
             }
         }
-        for (id, entries) in region_entries {
-            let sender = senders.get_mut(&id).unwrap();
-            if sender.feed(entries).await.is_err() {
-                // Let replay return the apply error. Closing other inputs here
-                // could hide it behind a missing-tail error from another Region.
+    }
+
+    /// Enqueues every compressed block before waiting for any Region to apply.
+    async fn dispatch_file(
+        batch: ReplayBatch,
+        senders: &HashMap<u64, mpsc::UnboundedSender<ReplayBlock>>,
+    ) -> oneshot::Receiver<()> {
+        let (finished, applied) = oneshot::channel();
+        let file = Arc::new(FileApplyGuard {
+            _trace: batch.trace,
+            _segment_trace: batch.segment_trace,
+            _finished: finished,
+        });
+        for block in batch.blocks {
+            let Some(sender) = senders.get(&block.region_id) else {
+                continue;
+            };
+            let block = ReplayBlock {
+                block,
+                file: file.clone(),
+            };
+            if sender.unbounded_send(block).is_err() {
+                // Let replay return its original error. Closing inputs here
+                // could hide it behind another Region's missing-tail error.
                 pending::<()>().await;
             }
         }
+        applied
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    };
 
     use api_version::ApiV2;
-    use futures::stream;
+    use bytes::Bytes;
+    use futures::{FutureExt, future::ready, stream};
     use kvengine::ShardRange;
     use kvproto::metapb::RegionEpoch;
     use protobuf::Message;
-    use rfstore::store::{TERM_KEY, peer_storage::encode_snap_data};
+    use rfenginepb::{
+        RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
+    };
+    use rfstore::store::{
+        TERM_KEY, peer_storage::encode_snap_data, worker::raft_log_export::segment_data_file_blocks,
+    };
 
     use super::*;
-    use crate::committed_log::{keyspace_region_range, segment_trace::SegmentObjectTrace};
+    use crate::{
+        committed_log::{keyspace_region_range, segment_trace::SegmentObjectTrace},
+        restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
+    };
+
+    #[derive(Default)]
+    struct TestReporter {
+        progress: Mutex<(u64, u64)>,
+    }
+
+    impl ReportRestoreStepTrait for TestReporter {
+        fn report_step(&self, _step: RestoreStep) {}
+
+        fn start_replay_segments(&self, total: u64) {
+            *self.progress.lock().unwrap() = (0, total);
+        }
+
+        fn finish_replay_segment(&self) {
+            self.progress.lock().unwrap().0 += 1;
+        }
+    }
 
     fn replay_fixture(exported_index: u64) -> CommittedLogBackupMeta {
         let keyspace_id = 42;
@@ -339,7 +427,11 @@ mod tests {
     fn parallel_replay_fixture(
         counts: &[u64],
         concurrency: usize,
-    ) -> (kvengine::test_engine::TestEngine, SegmentReplay) {
+    ) -> (
+        kvengine::test_engine::TestEngine,
+        SegmentReplay,
+        Arc<TestReporter>,
+    ) {
         let (test_engine, _) = kvengine::test_engine::new_test_engine_default_options(false);
         let engine = &test_engine.engine;
         let mut regions = HashMap::new();
@@ -375,27 +467,72 @@ mod tests {
                 },
             );
         }
+        let reporter = Arc::new(TestReporter::default());
         let replay = SegmentReplayPlan { regions }
             .start(engine.clone(), concurrency)
             .unwrap();
-        (test_engine, replay)
+        (test_engine, replay, reporter)
     }
 
     fn replay_inputs(
         batches: impl Stream<Item = Result<Vec<RaftEntryRecord>>> + Send + 'static,
-        completed_segments: Arc<AtomicU64>,
-    ) -> impl Stream<Item = Result<ReplayBatch>> + Send + 'static {
-        async_stream::try_stream! {
-            futures::pin_mut!(batches);
-            while let Some(entries) = batches.try_next().await? {
-                let trace = SegmentObjectTrace::segment(
-                    0, 0, 0, "test segment", completed_segments.clone(),
-                );
-                let file_trace = SegmentObjectTrace::data_file(
-                    trace.track_files(1), &rfenginepb::RaftEntrySegmentDataFile::default(), "test file",
-                );
-                yield ReplayBatch { entries, trace: file_trace };
+        reporter: Arc<dyn ReportRestoreStepTrait>,
+        total_segments: u64,
+    ) -> impl Stream<Item = Result<impl Future<Output = Result<ReplayBatch>> + Send>> + Send {
+        reporter.start_replay_segments(total_segments);
+        batches.map_ok(move |entries| {
+            let mut regions = BTreeMap::<u64, Vec<_>>::new();
+            for entry in entries {
+                regions.entry(entry.region_id).or_default().push(entry);
             }
+            let mut file = RaftEntrySegmentDataFile::default();
+            file.compression_type = rfengine::CompressionType::Lz4Compression.to();
+            let mut data = Vec::new();
+            for (region_id, entries) in regions {
+                let mut segment = RaftEntrySegment::default();
+                segment.version = 1;
+                segment.entries = entries.into();
+                segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
+                let start = data.len();
+                rfengine::compress_lz4(&segment.write_to_bytes().unwrap(), &mut data).unwrap();
+                file.region_blocks.push(RaftEntrySegmentRegionBlock {
+                    region_id,
+                    compressed_offset: start as u64,
+                    compressed_length: (data.len() - start) as u64,
+                    ..Default::default()
+                });
+            }
+            ready(Ok(compressed_replay_batch(
+                data.into(),
+                file,
+                reporter.clone(),
+            )))
+        })
+    }
+
+    fn compressed_replay_batch(
+        data: Bytes,
+        file: RaftEntrySegmentDataFile,
+        reporter: Arc<dyn ReportRestoreStepTrait>,
+    ) -> ReplayBatch {
+        let trace = Arc::new(SegmentObjectTrace::segment(
+            0,
+            0,
+            0,
+            "test segment",
+            reporter,
+        ));
+        let file_trace = SegmentObjectTrace::data_file(&trace, &file, "test file");
+        let region_ids = file
+            .region_blocks
+            .iter()
+            .map(|block| block.region_id)
+            .collect();
+        let blocks = segment_data_file_blocks(data, &file, 0, &region_ids, 0).unwrap();
+        ReplayBatch {
+            blocks,
+            trace: file_trace,
+            segment_trace: trace,
         }
     }
 
@@ -419,11 +556,10 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_replay_preserves_order_and_counts_completed_segments() {
+    fn test_parallel_replay_preserves_order_and_reports_completed_segments() {
         for concurrency in [0, 1, 2, 8] {
-            let (engine, replay) = parallel_replay_fixture(&[3, 2, 0], concurrency);
+            let (engine, replay, reporter) = parallel_replay_fixture(&[3, 2, 0], concurrency);
             assert_eq!(replay.replayers.len(), 3);
-            let completed_segments = replay.completed_segments.clone();
             let batches = replay_inputs(
                 stream::iter([
                     Ok(vec![
@@ -440,10 +576,11 @@ mod tests {
                     // Already complete and duplicate records must be ignored.
                     Ok(vec![write_record(10, 100), write_record(11, 2)]),
                 ]),
-                completed_segments.clone(),
+                reporter.clone(),
+                3,
             );
-            let metas = replay.run(engine.fs.get_runtime(), batches, 3).unwrap();
-            assert_eq!(completed_segments.load(Ordering::Relaxed), 3);
+            let metas = replay.run(engine.fs.get_runtime(), batches, 2).unwrap();
+            assert_eq!(*reporter.progress.lock().unwrap(), (3, 3));
             assert_eq!(metas.len(), 3);
             for (id, count) in [(10, 3), (11, 2)] {
                 let shard = engine.get_shard(id).unwrap();
@@ -468,7 +605,7 @@ mod tests {
 
     #[test]
     fn test_parallel_replay_returns_hole_and_missing_tail_errors() {
-        let (engine, replay) = parallel_replay_fixture(&[2, 2], 2);
+        let (engine, replay, reporter) = parallel_replay_fixture(&[2, 2], 2);
         let batches = replay_inputs(
             async_stream::try_stream! {
                 yield vec![write_record(10, 2)];
@@ -476,65 +613,177 @@ mod tests {
                     yield vec![write_record(10, 1)];
                 }
             },
-            replay.completed_segments.clone(),
+            reporter,
+            101,
         );
-        let error = replay
-            .run(engine.fs.get_runtime(), batches, 101)
-            .unwrap_err();
+        let error = replay.run(engine.fs.get_runtime(), batches, 2).unwrap_err();
         assert!(error.to_string().contains("index hole"));
-        let (engine, replay) = parallel_replay_fixture(&[2, 2], 2);
+        let (engine, replay, reporter) = parallel_replay_fixture(&[2, 2], 2);
         let batches = replay_inputs(
             stream::iter([Ok(vec![write_record(10, 1), write_record(11, 1)])]),
-            replay.completed_segments.clone(),
+            reporter,
+            1,
         );
-        let error = replay.run(engine.fs.get_runtime(), batches, 1).unwrap_err();
+        let error = replay.run(engine.fs.get_runtime(), batches, 2).unwrap_err();
         assert!(error.to_string().contains("incomplete"));
     }
 
     #[test]
     fn test_parallel_replay_preserves_source_error() {
-        let (engine, replay) = parallel_replay_fixture(&[2, 2], 2);
+        let (engine, replay, reporter) = parallel_replay_fixture(&[2, 2], 2);
         let batches = replay_inputs(
             stream::iter([
                 Ok(vec![write_record(10, 1)]),
                 Err(committed_log_error("test segment decode error")),
             ]),
-            replay.completed_segments.clone(),
+            reporter.clone(),
+            2,
         );
         let error = replay.run(engine.fs.get_runtime(), batches, 2).unwrap_err();
         assert!(error.to_string().contains("test segment decode error"));
     }
 
     #[test]
-    fn test_parallel_replay_bounds_pending_region_batches() {
-        let (engine, replay) = parallel_replay_fixture(&[32], 1);
-        let loaded_engine = engine.engine.clone();
+    fn test_dispatch_shares_file_limit_across_download_and_apply() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let reporter = Arc::new(TestReporter::default());
         let batches = replay_inputs(
-            stream::iter((1..=32).map(move |index| {
-                // Applying, queued and currently read batches stay bounded.
-                assert!(index <= loaded_engine.get_shard(10).unwrap().get_write_sequence() + 4);
-                Ok(vec![write_record(10, index)])
-            })),
-            replay.completed_segments.clone(),
+            stream::iter([
+                Ok(vec![write_record(10, 1), write_record(11, 1)]),
+                Ok(vec![write_record(11, 2)]),
+                Ok(vec![write_record(10, 2), write_record(11, 3)]),
+            ]),
+            reporter,
+            3,
         );
-        replay.run(engine.fs.get_runtime(), batches, 32).unwrap();
-        assert_eq!(engine.get_shard(10).unwrap().get_write_sequence(), 32);
+        let (first_ready, first_download) = oneshot::channel();
+        let (second_ready, second_download) = oneshot::channel();
+        let (third_ready, third_download) = oneshot::channel();
+        let started = Arc::new(AtomicUsize::new(0));
+        let observed = started.clone();
+        let files = batches
+            .zip(stream::iter([
+                first_download,
+                second_download,
+                third_download,
+            ]))
+            .map(move |(download, ready)| {
+                let started = started.clone();
+                download.map(move |download| async move {
+                    started.fetch_add(1, Ordering::Relaxed);
+                    ready.await.unwrap();
+                    download.await
+                })
+            });
+        futures::executor::block_on(async {
+            let (slow, slow_blocks) = mpsc::unbounded();
+            let (fast, fast_blocks) = mpsc::unbounded();
+            let slow_entries = region_entries(slow_blocks);
+            let fast_entries = region_entries(fast_blocks);
+            let senders = HashMap::from([(10, slow), (11, fast)]);
+            let dispatch = SegmentReplay::dispatch(files, senders, 2);
+            futures::pin_mut!(dispatch, slow_entries, fast_entries);
+
+            // Later downloads can finish first, but no blocks overtake file one.
+            second_ready.send(()).unwrap();
+            assert!(dispatch.as_mut().now_or_never().is_none());
+            assert_eq!(observed.load(Ordering::Relaxed), 2);
+            assert!(fast_entries.try_next().now_or_never().is_none());
+            first_ready.send(()).unwrap();
+            assert!(dispatch.as_mut().now_or_never().is_none());
+            for index in 1..=2 {
+                let entries = fast_entries
+                    .try_next()
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(entries[0].index, index);
+                assert!(dispatch.as_mut().now_or_never().is_none());
+                assert_eq!(observed.load(Ordering::Relaxed), 2);
+            }
+
+            // Polling after apply releases file two, while file one is still slow.
+            assert!(fast_entries.try_next().now_or_never().is_none());
+            assert!(dispatch.as_mut().now_or_never().is_none());
+            assert_eq!(observed.load(Ordering::Relaxed), 3);
+            third_ready.send(()).unwrap();
+            assert!(dispatch.as_mut().now_or_never().is_none());
+            let entries = fast_entries
+                .try_next()
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(entries[0].index, 3);
+            assert!(fast_entries.try_next().now_or_never().is_none());
+
+            // Dequeueing the slow blocks still retains each file through apply.
+            for index in 1..=2 {
+                let entries = slow_entries
+                    .try_next()
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(entries[0].index, index);
+                assert!(dispatch.as_mut().now_or_never().is_none());
+            }
+            assert!(slow_entries.try_next().now_or_never().is_none());
+            dispatch.await.unwrap();
+            assert!(slow_entries.try_next().await.unwrap().is_none());
+            assert!(fast_entries.try_next().await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn test_file_is_released_after_all_regions_apply() {
+        struct AppliedReporter {
+            engine: kvengine::Engine,
+            observed: Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl ReportRestoreStepTrait for AppliedReporter {
+            fn report_step(&self, _step: RestoreStep) {}
+
+            fn finish_replay_segment(&self) {
+                self.observed.lock().unwrap().push((
+                    self.engine.get_shard(10).unwrap().get_write_sequence(),
+                    self.engine.get_shard(11).unwrap().get_write_sequence(),
+                ));
+            }
+        }
+
+        let (engine, replay, _) = parallel_replay_fixture(&[1, 1], 2);
+        let reporter = Arc::new(AppliedReporter {
+            engine: engine.engine.clone(),
+            observed: Mutex::new(Vec::new()),
+        });
+        let files = replay_inputs(
+            stream::iter([Ok(vec![write_record(10, 1), write_record(11, 1)])]),
+            reporter.clone(),
+            1,
+        );
+        replay.run(engine.fs.get_runtime(), files, 1).unwrap();
+        assert_eq!(*reporter.observed.lock().unwrap(), [(1, 1)]);
     }
 
     #[test]
     fn test_parallel_replay_does_not_poll_source_for_baseline_only_regions() {
-        let (engine, replay) = parallel_replay_fixture(&[0, 0], 2);
+        let (engine, replay, reporter) = parallel_replay_fixture(&[0, 0], 2);
         let batches = replay_inputs(
             stream::poll_fn(
                 |_| -> std::task::Poll<Option<Result<Vec<RaftEntryRecord>>>> {
                     panic!("no log data needed")
                 },
             ),
-            replay.completed_segments.clone(),
+            reporter.clone(),
+            0,
         );
         assert_eq!(
             replay
-                .run(engine.fs.get_runtime(), batches, 0,)
+                .run(engine.fs.get_runtime(), batches, 2)
                 .unwrap()
                 .len(),
             2
@@ -543,21 +792,46 @@ mod tests {
 
     #[test]
     fn test_parallel_replay_returns_apply_error_while_source_is_pending() {
-        let (engine, replay) = parallel_replay_fixture(&[2, 2], 2);
+        let (engine, replay, reporter) = parallel_replay_fixture(&[2, 2], 2);
         let batches = replay_inputs(
             async_stream::try_stream! {
                 yield vec![write_record(10, 2)];
                 std::future::pending::<()>().await;
             },
-            replay.completed_segments.clone(),
+            reporter,
+            1,
         );
-        let error = replay.run(engine.fs.get_runtime(), batches, 1).unwrap_err();
+        let error = replay.run(engine.fs.get_runtime(), batches, 2).unwrap_err();
         assert!(error.to_string().contains("index hole"));
     }
 
     #[test]
+    fn test_parallel_replay_returns_decode_error_while_source_is_pending() {
+        let (engine, replay, reporter) = parallel_replay_fixture(&[1], 1);
+        reporter.start_replay_segments(1);
+        let data = Bytes::from_static(b"bad");
+        let mut file = RaftEntrySegmentDataFile::default();
+        file.id = 42;
+        file.compression_type = rfengine::CompressionType::Lz4Compression.to();
+        file.region_blocks.push(RaftEntrySegmentRegionBlock {
+            region_id: 10,
+            compressed_length: data.len() as u64,
+            ..Default::default()
+        });
+        // Selecting and dispatching compressed bytes does not decode them.
+        let batch = compressed_replay_batch(data, file, reporter);
+        let batches = async_stream::try_stream! {
+            yield ready(Ok(batch));
+            std::future::pending::<()>().await;
+        };
+        let error = replay.run(engine.fs.get_runtime(), batches, 2).unwrap_err();
+        assert!(error.to_string().contains("invalid segment data file 42"));
+        assert_eq!(engine.get_shard(10).unwrap().get_write_sequence(), 0);
+    }
+
+    #[test]
     fn test_parallel_replay_keeps_metadata_after_region_completion() {
-        let (engine, replay) = parallel_replay_fixture(&[2, 2], 1);
+        let (engine, replay, reporter) = parallel_replay_fixture(&[2, 2], 1);
         let records = [10, 11].map(|id| {
             let mut cs = kvengine::new_change_set(id, 1);
             cs.set_property_key("replay-test".to_owned());
@@ -576,7 +850,8 @@ mod tests {
                 Ok(vec![write_record(10, 1), write_record(11, 1)]),
                 Ok(records.into()),
             ]),
-            replay.completed_segments.clone(),
+            reporter,
+            2,
         );
         let mut metas = replay.run(engine.fs.get_runtime(), batches, 2).unwrap();
         metas.sort_by_key(|meta| meta.id);
