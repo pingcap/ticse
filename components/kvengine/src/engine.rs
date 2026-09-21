@@ -1870,14 +1870,12 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
-    // Resolve mode: explicit `Some(Cached)` wins; `None` and `Some(Disabled)`
-    // both require non-zero caps to actually build the cache. `Some(Disabled)`
-    // with non-zero caps still stays disabled: the server defaults are non-zero,
-    // so `disabled` must win over them.
+    // `Disabled` and `Uncached` always stay off regardless of caps (the server
+    // defaults are non-zero, so `disabled` must win over them). `Cached` and
+    // `None` both follow the same inference: non-zero caps → build the cache.
     let build_cache = match opts.ia.mode {
-        Some(IaMode::Cached) => !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero(),
         Some(IaMode::Disabled) | Some(IaMode::Uncached) => false,
-        None => !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero(),
+        Some(IaMode::Cached) | None => !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero(),
     };
     info!("IA mode resolved"; "configured" => ?opts.ia.mode, "cache_enabled" => build_cache);
     if build_cache {

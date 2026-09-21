@@ -574,12 +574,14 @@ impl IaManagerOptionsBuilder {
     }
 }
 
-/// How an `IaManager` is built at startup.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// How an `IaManager` is built at startup. When `IaConfig.mode` is `None`,
+/// each binary infers the effective mode from its own conditions; see
+/// `Config::effective_ia_mode` in `cloud_worker` and `create_ia_ctx` in
+/// `kvengine/engine.rs`.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum IaMode {
     /// S3-FIFO cache, local store, GC.
-    #[default]
     Cached,
     /// Segment fetch only: concurrency and throttle, nothing retained. Still
     /// builds a manager; the snapshot read path stays `IaCtx::Disabled`.
@@ -594,9 +596,11 @@ pub enum IaMode {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
-    /// Omit (or leave unset) to let cap/data-dir/address decide. Set to
-    /// `cached`, `uncached`, or `disabled` to override. Swapping it online
-    /// would mean swapping an `IaCtx` variant with requests in flight.
+    /// Omit to let each binary infer the mode from its own conditions; set to
+    /// override. Rules differ by binary: see `Config::effective_ia_mode` in
+    /// `cloud_worker` and `create_ia_ctx` in `kvengine/engine.rs`.
+    /// Swapping online would mean swapping an `IaCtx` variant with requests in
+    /// flight.
     #[online_config(skip)]
     pub mode: Option<IaMode>,
     pub mem_cap: AbsoluteOrPercentSize,
