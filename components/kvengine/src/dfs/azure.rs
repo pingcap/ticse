@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use azure_core::{
     ClientOptions, Context, Error as AzureError, ExponentialRetryOptions, Policy, PolicyResult,
     Request, RetryOptions,
-    auth::TokenCredential,
+    auth::{AccessToken, TokenCredential},
     error::ErrorKind,
     prelude::{Delimiter, MaxResults, Prefix, Range},
 };
@@ -94,6 +94,53 @@ impl Policy for AzureCopySourceAuthPolicy {
     }
 }
 
+/// Wraps a credential so every scope it is asked for is a valid AAD v2 scope.
+///
+/// azure_storage asks for the scope `https://storage.azure.com/`. The AAD v2
+/// token endpoint rejects it outright (AADSTS70011: the scope is not valid); v2
+/// wants a full scope, here `https://storage.azure.com/.default`.
+///
+/// DefaultAzureCredential turns that into a silent wrong answer rather than an
+/// error. Its workload-identity step fails on the bad scope, the chain falls
+/// through to IMDS - which takes the AAD v1 `resource` form and so accepts it -
+/// and hands back a token for the node's own identity. Every blob call then
+/// comes back 403 with the workload identity, the federated credential and the
+/// role assignment all correct.
+///
+/// Appending `.default` is also correct for the IMDS path, which strips the
+/// `/.default` suffix to recover the v1 resource.
+#[derive(Debug)]
+struct V2ScopedCredential(Arc<dyn TokenCredential>);
+
+impl V2ScopedCredential {
+    fn wrap(inner: Arc<dyn TokenCredential>) -> Arc<dyn TokenCredential> {
+        Arc::new(Self(inner))
+    }
+
+    fn normalize(scope: &str) -> String {
+        if scope.ends_with("/.default") {
+            scope.to_string()
+        } else if let Some(base) = scope.strip_suffix('/') {
+            format!("{}/.default", base)
+        } else {
+            format!("{}/.default", scope)
+        }
+    }
+}
+
+#[async_trait]
+impl TokenCredential for V2ScopedCredential {
+    async fn get_token(&self, scopes: &[&str]) -> azure_core::Result<AccessToken> {
+        let owned: Vec<String> = scopes.iter().map(|s| Self::normalize(s)).collect();
+        let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+        self.0.get_token(&borrowed).await
+    }
+
+    async fn clear_cache(&self) -> azure_core::Result<()> {
+        self.0.clear_cache().await
+    }
+}
+
 #[derive(Clone)]
 pub struct AzureFs {
     core: Arc<AzureFsCore>,
@@ -168,7 +215,9 @@ impl AzureFsCore {
         let container_client = Self::build_container_client(&azure, &retry_options)?;
         let exotic_token_credential: Option<Arc<dyn TokenCredential>> =
             if !exotic_endpoint.is_empty() {
-                Some(Arc::new(DefaultAzureCredential::default()))
+                Some(V2ScopedCredential::wrap(Arc::new(
+                    DefaultAzureCredential::default(),
+                )))
             } else {
                 None
             };
@@ -302,7 +351,8 @@ impl AzureFsCore {
                 info!("AZURE_CLIENT_ID not set, will use system-assigned managed identity");
             }
 
-            let credential: Arc<dyn TokenCredential> = Arc::new(DefaultAzureCredential::default());
+            let credential: Arc<dyn TokenCredential> =
+                V2ScopedCredential::wrap(Arc::new(DefaultAzureCredential::default()));
             let credentials = StorageCredentials::token_credential(credential);
 
             let options = Self::client_options(retry_options);
@@ -1657,5 +1707,28 @@ mod tests {
         assert!(objects.is_empty());
         assert!(!has_more);
         assert_eq!(next_start_after, None);
+    }
+
+    #[test]
+    fn test_v2_scope_normalization() {
+        // What azure_storage actually asks for, and what AAD v2 needs it to be.
+        assert_eq!(
+            V2ScopedCredential::normalize("https://storage.azure.com/"),
+            "https://storage.azure.com/.default"
+        );
+        // No trailing slash.
+        assert_eq!(
+            V2ScopedCredential::normalize("https://storage.azure.com"),
+            "https://storage.azure.com/.default"
+        );
+        // Already a v2 scope: left alone.
+        assert_eq!(
+            V2ScopedCredential::normalize("https://storage.azure.com/.default"),
+            "https://storage.azure.com/.default"
+        );
+        assert_eq!(
+            V2ScopedCredential::normalize("https://vault.azure.net/.default"),
+            "https://vault.azure.net/.default"
+        );
     }
 }
