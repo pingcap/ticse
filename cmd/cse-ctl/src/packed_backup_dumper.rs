@@ -121,7 +121,8 @@ fn initialize_server(args: &PackedBackupDumperArgs) -> Result<PackedReaderHttpSe
     Ok(PackedReaderHttpServer::new(reader, args.scan_concurrency)?)
 }
 
-fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
+/// Resolve the optional process-wide legacy key for offline backup readers.
+pub fn load_legacy_master_key(dfs: &dyn Dfs, enabled: bool) -> Result<MasterKey> {
     if !enabled {
         return Ok(MasterKey::new(&[]));
     }

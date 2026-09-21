@@ -216,6 +216,26 @@ iteration latency per operation. These observations stay inside the packed
 reader and dumper command; generic kvengine metadata and writer paths have no
 packed-export hooks.
 
+### SnapshotKV export for native CDC bootstrap
+
+`cse-ctl snapshot plan` uses `sample_range` to split selected inner-key spans
+and reject incomplete coverage before publishing a plan. `materialize-range`
+consumes the current lazy `scan_range` stream one batch at a time, validating
+record frames and writing bounded SnapshotKV chunks. It preserves the reader's
+snapshot/resource ownership and releases the scan on output or source errors.
+`new_with_file_memory_limit` supplies a shared strict file-memory quota across
+reader clones and snapshot contexts. The existing constructor preserves its
+allowance; the SnapshotKV exporter explicitly selects a 512 MiB quota.
+
+Both commands verify the exact manifest SHA-256, keyspace and timestamp from
+the versioned JSON task spec. Chunks have mandatory headers, footers and
+checksums. Empty ranges publish a zero-row candidate without chunks. Only a
+successfully exhausted scan and complete, flushed files enter the candidate;
+the external BR controller owns winner publication, retries and discovery.
+The snapshot command has its own URI adapter; the dumper's DFS environment
+and relative metadata-path interface remain unchanged. CSE does not decode SQL
+rows, connect to a sink or own changefeed state.
+
 ### Backup request ownership invariant
 
 The current deployment routes cluster backup requests to one designated cloud

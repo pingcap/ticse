@@ -34,6 +34,7 @@ mod region;
 mod resolve_lock;
 mod restore;
 mod schema_file;
+mod snapshot;
 mod sst;
 mod stats;
 mod test;
@@ -90,6 +91,12 @@ fn main() {
     match cli.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
+        }
+        Snapshot(args) => {
+            if let Err(err) = snapshot::execute(args) {
+                eprintln!("snapshot export failed: {err}");
+                std::process::exit(1);
+            }
         }
         PackedBackupDumper(args) => {
             if let Err(err) = execute_packed_backup_dumper(args) {
@@ -244,6 +251,8 @@ pub struct Cli {
 pub enum Commands {
     /// Serve raw KV scans from one packed backup over an HTTP Unix socket.
     PackedBackupDumper(PackedBackupDumperArgs),
+    /// Plan and materialize immutable SnapshotKV artifacts.
+    Snapshot(snapshot::SnapshotArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft
