@@ -674,7 +674,10 @@ impl Default for IaConfig {
 }
 
 impl IaConfig {
-    /// Fills the options shared by both cached and uncached managers.
+    /// Fills the options shared by both cached and uncached managers. Some of
+    /// these options (e.g. `freq_update_interval`, `transition_limiter`) are
+    /// dead under uncached — included so a new config field added here reaches
+    /// both paths without a second edit.
     fn common_options_builder(&self) -> IaManagerOptionsBuilder {
         IaManagerOptionsBuilder::default()
             .segment_size(self.segment_size)
@@ -723,6 +726,8 @@ impl IaConfig {
 
     /// Options for a manager that fetches segments and caches nothing. The
     /// queues carry no capacity because nothing is ever admitted to them.
+    /// The builder default `fd_cache_capacity` is not applied: `new_uncached`
+    /// always sets `meta_fd_cache: None`.
     pub fn to_manager_options_uncached(&self) -> Result<IaManagerOptions> {
         self.common_options_builder()
             .capacity(IaCapacity::Manual {

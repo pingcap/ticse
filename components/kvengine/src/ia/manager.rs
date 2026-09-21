@@ -477,6 +477,9 @@ impl IaManager {
             mem_cap: 0,
             disk_cap: 0.into(),
             last_disk_total_capacity: None,
+            // These two are dead under uncached: the manager never reconciles.
+            // Filled from opts so a new config field added to common_options_builder
+            // reaches here without a second edit.
             cache_cap_to_total_data_size_ratio: opts.cache_cap_to_total_data_size_ratio,
             shrink_step: opts.cache_capacity_shrink_step,
         };
@@ -485,7 +488,8 @@ impl IaManager {
             opts,
             fs,
             runtime,
-            // Never written to: `read_segment` errors out before reaching it.
+            // Write path blocked by `read_segment` guard; any write that
+            // bypasses it will find a no-op LocalMemoryStore here.
             main_store: new_local_store(vec![], 0, io_limiter.clone()),
             meta_fd_cache: None,
             loading_segments: Default::default(),
@@ -1120,6 +1124,10 @@ impl IaManagerCore {
     /// Fixed-capacity managers ignore the data size and configured ratio and
     /// target the configured memory and disk capacity limits.
     pub fn notify_total_data_size(&self, total_data_size: u64) {
+        // An uncached manager has no queues to reconcile.
+        if self.fifo_or_err("notify_total_data_size").is_err() {
+            return;
+        }
         let config = self.cache_capacity_config.load();
         let desired_main_queue_cap = Self::desired_main_queue_cap(
             total_data_size,
