@@ -499,7 +499,7 @@ impl CompactionClient {
             columnar_meta_cache: self.columnar_meta_cache.clone(),
             // The server-side local-compact fallback never uses IA compaction.
             segment_fetcher: None,
-            prefetch_segments: 0,
+            ia_prefetch_segments: 0,
         };
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
@@ -767,11 +767,11 @@ impl CompactionRequest {
     }
 
     /// Bytes to reserve from the worker-wide memory limiter. With
-    /// `prefetch_segments == 0` it is the whole-file `input_size * 2`. IA
+    /// `ia_prefetch_segments == 0` it is the whole-file `input_size * 2`. IA
     /// compaction swaps the input term for per-level prefetch windows and keeps
     /// the `input_size` output term.
-    pub fn memory_size(&self, prefetch_segments: usize, segment_size: u64) -> u64 {
-        if prefetch_segments == 0 || self.input_files.is_empty() {
+    pub fn memory_size(&self, ia_prefetch_segments: usize, segment_size: u64) -> u64 {
+        if ia_prefetch_segments == 0 || self.input_files.is_empty() {
             return self.input_size * 2;
         }
         let mut non_ia_input_size = self.input_size;
@@ -826,7 +826,7 @@ impl CompactionRequest {
             _ => return self.input_size * 2,
         }
 
-        let prefetch_buffer_size = (prefetch_segments as u64 + 1) * segment_size;
+        let prefetch_buffer_size = (ia_prefetch_segments as u64 + 1) * segment_size;
         // TODO(hhwyt): the `+ input_size` output term is a worst case that only
         // binds when S3 uploads stall, because `persist_sst` spawns them without
         // a bound. Once uploads are capped at k in flight, replace it with
@@ -4894,7 +4894,7 @@ pub struct CompactionCtx {
     /// carries no threshold of its own.
     pub segment_fetcher: Option<IaManager>,
     /// Segments kept in flight per buffer beyond the one being read.
-    pub prefetch_segments: usize,
+    pub ia_prefetch_segments: usize,
 }
 
 impl CompactionCtx {
@@ -4903,7 +4903,7 @@ impl CompactionCtx {
     fn new_prefetcher(&self) -> Option<Arc<Prefetcher>> {
         self.segment_fetcher
             .clone()
-            .map(|source| Arc::new(Prefetcher::new(source, self.prefetch_segments)))
+            .map(|source| Arc::new(Prefetcher::new(source, self.ia_prefetch_segments)))
     }
 }
 
@@ -9684,7 +9684,7 @@ mod tests {
         req: CompactionRequest,
         fs: Arc<dyn dfs::Dfs>,
         segment_fetcher: Option<IaManager>,
-        prefetch_segments: usize,
+        ia_prefetch_segments: usize,
     ) -> CompactionCtx {
         CompactionCtx {
             req: Arc::new(req),
@@ -9698,7 +9698,7 @@ mod tests {
             for_restore: false,
             columnar_meta_cache: ColumnarMetaCache::new(0),
             segment_fetcher,
-            prefetch_segments,
+            ia_prefetch_segments,
         }
     }
 
@@ -9748,7 +9748,7 @@ mod tests {
             "an old server sending no input_files must reserve the whole-file amount"
         );
         // IA compaction replaces the input's share with a bounded prefetch window:
-        // two buffers of `prefetch_segments + 1` segments, plus the unchanged output
+        // two buffers of `ia_prefetch_segments + 1` segments, plus the unchanged output
         // share.
         assert_eq!(
             ia.memory_size(2, segment_size),

@@ -331,7 +331,7 @@ fn pick_segment_fetcher(comp_req: &CompactionRequest, ctx: &Context) -> Option<I
         return None;
     }
     let limiter_config = &ctx.config.compaction_limiter;
-    if limiter_config.prefetch_segments == 0
+    if limiter_config.ia_prefetch_segments == 0
         || comp_req.input_files.is_empty()
         || comp_req.input_size < limiter_config.ia_min_input_size.0
     {
@@ -396,10 +396,10 @@ async fn execute_remote_compaction(
             None
         };
 
-    // With `prefetch-segments = 0` this is `None`: every input is read whole.
+    // With `ia-prefetch-segments = 0` this is `None`: every input is read whole.
     let segment_fetcher = pick_segment_fetcher(&comp_req, &ctx);
-    let prefetch_segments = if segment_fetcher.is_some() {
-        ctx.config.compaction_limiter.prefetch_segments
+    let ia_prefetch_segments = if segment_fetcher.is_some() {
+        ctx.config.compaction_limiter.ia_prefetch_segments
     } else {
         0
     };
@@ -407,7 +407,8 @@ async fn execute_remote_compaction(
     // Memory limit: reserves the compaction's peak resident bytes from the
     // worker-wide `memory_limiter`. If the limit is exceeded, returns HTTP 503.
     let memory_limiter = ctx.memory_limiter.clone();
-    let request_size = comp_req.memory_size(prefetch_segments, ctx.config.ia.segment_size as u64);
+    let request_size =
+        comp_req.memory_size(ia_prefetch_segments, ctx.config.ia.segment_size as u64);
     let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
         Err(exceeded_size) => {
@@ -471,7 +472,7 @@ async fn execute_remote_compaction(
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         segment_fetcher,
-        prefetch_segments,
+        ia_prefetch_segments,
     };
 
     // The actual compaction runs asynchronously on the thread pool.

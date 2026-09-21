@@ -87,13 +87,8 @@ pub struct CompactionLimiterConfig {
     pub wait_timeout: ReadableDuration,
     /// Segments kept in flight per input beyond the one being read. `0` turns
     /// IA compaction off and every input goes back to whole-file loading.
-    /// Default 2: it saves the most memory (52-96 MB less resident than 4, for
-    /// ~5% latency on L1+ merges). Raise to 4 if
-    /// `kv_engine_compaction_prefetch_starved_total` is not flat at zero.
-    pub prefetch_segments: usize,
-    /// Compaction inputs below this never use IA compaction. Default 128 MiB,
-    /// the smallest size that clears both the prefetch window and the fixed
-    /// cost of downloading every input's meta tail before the merge starts.
+    pub ia_prefetch_segments: usize,
+    /// Compaction inputs below this size never use IA compaction.
     pub ia_min_input_size: ReadableSize,
 }
 
@@ -103,7 +98,7 @@ impl Default for CompactionLimiterConfig {
             global_concurrency_factor: 6.0,
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
-            prefetch_segments: 2,
+            ia_prefetch_segments: 2,
             ia_min_input_size: ReadableSize::mb(128),
         }
     }
@@ -120,10 +115,10 @@ impl CompactionLimiterConfig {
         if self.max_queue_size == 0 {
             return Err("max queue size must be greater than 0".into());
         }
-        // A 64 MiB blob table is 16 segments, so a deeper ring holds the whole
-        // file and saves no memory; the cap also bounds `prefetch_segments + 1`.
-        if self.prefetch_segments > 16 {
-            return Err("prefetch segments must be at most 16".into());
+        // Beyond 16 the ring can hold a full 64 MiB / 4 MiB segment file, so
+        // deeper pre-fetching only wastes memory. Cap also bounds ring size.
+        if self.ia_prefetch_segments > 16 {
+            return Err("ia-prefetch-segments must be at most 16".into());
         }
         Ok(())
     }

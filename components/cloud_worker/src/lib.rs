@@ -1523,26 +1523,26 @@ report-wru = false
     }
 
     #[test]
-    fn test_prefetch_segments_defaults_to_two_and_zero_is_allowed() {
+    fn test_ia_prefetch_segments_defaults_to_two_and_zero_is_allowed() {
         let cfg: Config = toml::from_str("").unwrap();
-        assert_eq!(cfg.compaction_limiter.prefetch_segments, 2);
+        assert_eq!(cfg.compaction_limiter.ia_prefetch_segments, 2);
         // Zero is the documented back-out switch, so validate must accept it.
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nprefetch-segments = 0\n").unwrap();
-        assert_eq!(cfg.compaction_limiter.prefetch_segments, 0);
+            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 0\n").unwrap();
+        assert_eq!(cfg.compaction_limiter.ia_prefetch_segments, 0);
         cfg.validate().unwrap();
     }
 
     #[test]
-    fn test_validate_bounds_prefetch_segments() {
+    fn test_validate_bounds_ia_prefetch_segments() {
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nprefetch-segments = 16\n").unwrap();
+            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 16\n").unwrap();
         cfg.validate().unwrap();
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nprefetch-segments = 17\n").unwrap();
+            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 17\n").unwrap();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
-            err.contains("prefetch segments"),
+            err.contains("ia-prefetch-segments"),
             "unexpected error: {}",
             err
         );
