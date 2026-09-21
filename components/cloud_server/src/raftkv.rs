@@ -744,8 +744,12 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
                             key,
                             start_ts,
                             &Default::default(),
+                            // Committed locks cannot be in the memory lock table,
+                            // so no committed_locks hints are needed.
+                            &Default::default(),
                             IsolationLevel::Si,
                         )
+                        .map(|_| ())
                     },
                 );
                 if let Err(txn_types::Error(box txn_types::ErrorInner::KeyIsLocked(lock))) = res {

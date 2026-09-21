@@ -463,6 +463,14 @@ snapshot acquisition and value reading until the future completes, including
 asynchronous waits. The gRPC service still decodes requests and encodes
 responses.
 
+Storage and coprocessor share one atomically replaced, immutable lock-hint
+origin policy. Filter committed/resolved hints before memory-lock checks and
+remote request serialization; each request keeps one decision across later
+snapshot reads. Configuration names are parsed into the protocol's
+`RequestOrigin` enum before publication; extending that enum requires updating
+the explicit name mapping. See `src/storage/lock_hints.rs` for rule precedence.
+Declared origins are client metadata, not an authentication boundary.
+
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
   read pool unless that runtime grows an equivalent custom queue and accounting

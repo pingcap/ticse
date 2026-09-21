@@ -679,6 +679,8 @@ fn test_serde_custom_tikv_config() {
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: true,
         enable_get_in_read_pool: true,
+        committed_locks_allowed_origins: "tidb".to_owned(),
+        resolved_locks_allowed_origins: "*".to_owned(),
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,

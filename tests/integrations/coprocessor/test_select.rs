@@ -1961,6 +1961,7 @@ fn test_copr_bypass_or_access_locks() {
     ctx.set_isolation_level(IsolationLevel::Si);
     ctx.set_resolved_locks(vec![bypass_lock.into_inner()]);
     ctx.set_committed_locks(vec![access_lock.into_inner()]);
+    ctx.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
     let ranges = vec![
         product.get_record_range(1, 4),
         product.get_record_range_one(6),
