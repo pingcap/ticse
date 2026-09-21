@@ -197,10 +197,10 @@ fn parse_https(raw: &str, what: &str) -> Result<Url, AzureKmsError> {
 /// the portal shows on the key's overview page, produces a 404 or - worse - an
 /// unwrap against the wrong key version, from a URL the operator never sees.
 fn parse_key_path(url: &Url) -> Result<(String, String), AzureKmsError> {
-    let segments: Vec<&str> = match url.path_segments() {
-        Some(segments) => segments.filter(|s| !s.is_empty()).collect(),
-        None => Vec::new(),
-    };
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(|segments| segments.filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
     match segments.as_slice() {
         ["keys", name, version] => Ok(((*name).to_owned(), (*version).to_owned())),
         _ => Err(AzureKmsError::InvalidRequest(format!(
@@ -224,24 +224,15 @@ fn token_scope(url: &Url) -> &'static str {
 /// `MasterKeyConfig::cipher_text` is documented as base64 and the AWS and GCP
 /// paths read it as the standard alphabet, but Key Vault hands the wrapped key
 /// back as unpadded base64url, so a value copied straight out of the minting
-/// step carries `-` and `_` where standard base64 has `+` and `/`. Both
-/// spellings describe the same bytes and the alphabets disagree only on those
-/// two characters, so normalize instead of rejecting: a master key that fails
-/// to decode here keeps the whole store from starting.
+/// step carries `-` and `_` where standard base64 has `+` and `/`. The
+/// alphabets are disjoint on exactly those two characters, so try both rather
+/// than reject one: a master key that fails to decode here keeps the whole
+/// store from starting. Padding needs no handling - the 0.13 decoder accepts
+/// its absence in either configuration.
 fn decode_base64(encoded: &str) -> Result<Vec<u8>, AzureKmsError> {
-    let mut normalized: String = encoded
-        .chars()
-        .map(|c| match c {
-            '-' => '+',
-            '_' => '/',
-            other => other,
-        })
-        .collect();
-    let remainder = normalized.len() % 4;
-    if remainder != 0 {
-        normalized.push_str(&"=".repeat(4 - remainder));
-    }
-    Ok(base64::decode(normalized)?)
+    base64::decode(encoded)
+        .or_else(|_| base64::decode_config(encoded, base64::URL_SAFE))
+        .map_err(Into::into)
 }
 
 /// Builds the Authorization header from the default Azure credential chain.
@@ -251,10 +242,8 @@ fn decode_base64(encoded: &str) -> Result<Vec<u8>, AzureKmsError> {
 /// applies: under Workload Identity the admission webhook injects
 /// `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE`, and
 /// `EnvironmentCredential` exchanges that projected service account token for
-/// an Azure AD token. There is no client secret to mount - which is the whole
-/// point - and the fact that workload identity arrives through the environment
-/// source rather than a source of its own is not obvious from the crate's name
-/// for it.
+/// an Azure AD token. There is no client secret to mount, and workload
+/// identity arrives through the environment source rather than one of its own.
 async fn access_token(scope: &str) -> Result<String, AzureKmsError> {
     let credential = DefaultAzureCredential::default();
     let token = credential.get_token(&[scope]).await.map_err(|e| {
