@@ -1783,7 +1783,7 @@ pub struct TikvWorkerOptions {
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
-    /// `no-cache` turns on IA compaction on the worker.
+    /// `uncached` turns on IA compaction on the worker.
     pub ia_mode: IaMode,
     /// Inputs below this never use IA; lower it so tiny test inputs do.
     pub ia_min_input_size: ReadableSize,

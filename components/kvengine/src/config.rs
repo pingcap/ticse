@@ -414,8 +414,8 @@ impl Config {
             }
         }
         // The tikv-server read path depends on the IA cache and it runs no
-        // compaction, so `no-cache` has no use here.
-        if self.ia.mode == IaMode::NoCache {
+        // compaction, so `uncached` has no use here.
+        if self.ia.mode == IaMode::Uncached {
             return Err("ia.mode must be `cached` or `disabled`".into());
         }
         if self.ia.io_rate_limiter_refill_period.0.is_zero() {
@@ -473,9 +473,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_validate_rejects_no_cache_ia_mode_on_tikv_server() {
+    fn test_validate_rejects_uncached_ia_mode_on_tikv_server() {
         let mut cfg = Config::default();
-        cfg.ia.mode = IaMode::NoCache;
+        cfg.ia.mode = IaMode::Uncached;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("must be `cached` or `disabled`"), "{}", err);
     }

@@ -987,9 +987,9 @@ How it fits together:
   L1Plus and Major request-building sites; the in-place sites attach nothing.
   `debug_assert_input_files_cover_inputs` catches a missed site in debug
   builds, a `warn!` catches it at runtime.
-- The worker opts in with `[ia] mode = "no-cache"`, which builds an
+- The worker opts in with `[ia] mode = "uncached"`, which builds an
   `IaManager` that fetches segments and caches nothing
-  (`IaManager::new_no_cache`, `fetch_segment`). The snapshot read path stays
+  (`IaManager::new_uncached`, `fetch_segment`). The snapshot read path stays
   `IaCtx::Disabled`; only compaction sees the manager.
 - `Prefetcher` owns one `PrefetchBuffer` per SST-level region (new/old) and
   per blob table. A buffer is a `prefetch_segments + 1` slot ring over an

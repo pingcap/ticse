@@ -107,7 +107,7 @@ pub(crate) struct Context {
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     /// Where remote compaction fetches input segments. `None` when IA is off.
-    /// Independent of `ia_ctx`: under `no-cache` this is `Some` while `ia_ctx`
+    /// Independent of `ia_ctx`: under `uncached` this is `Some` while `ia_ctx`
     /// is `Disabled`, which is what keeps checksum and analyze on whole-file
     /// reads under `strict_file_memory_quota`.
     pub segment_source: Option<IaManager>,

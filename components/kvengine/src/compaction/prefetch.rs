@@ -643,19 +643,19 @@ impl File for PrefetchedFile {
 }
 
 #[cfg(test)]
-pub(crate) fn new_no_cache_manager_for_test(
+pub(crate) fn new_uncached_manager_for_test(
     fs: Arc<dyn Dfs>,
     segment_size: i64,
     runtime: &tokio::runtime::Runtime,
 ) -> IaManager {
     let opts = IaConfig {
-        mode: IaMode::NoCache,
+        mode: IaMode::Uncached,
         segment_size,
         ..Default::default()
     }
-    .to_manager_options_no_cache()
+    .to_manager_options_uncached()
     .unwrap();
-    IaManager::new_no_cache(opts, fs, runtime.handle().clone().into()).unwrap()
+    IaManager::new_uncached(opts, fs, runtime.handle().clone().into()).unwrap()
 }
 
 /// Serializes tests that assert on the process-global prefetch metrics.
@@ -691,12 +691,12 @@ mod tests {
     const SEGMENT_SIZE: i64 = 16;
     const FILE_ID: u64 = 7;
 
-    fn no_cache_manager(runtime: &tokio::runtime::Runtime, data: Bytes) -> IaManager {
+    fn uncached_manager(runtime: &tokio::runtime::Runtime, data: Bytes) -> IaManager {
         let fs = Arc::new(InMemFs::new());
         runtime
             .block_on(fs.create(FILE_ID, data, dfs::Options::default()))
             .unwrap();
-        new_no_cache_manager_for_test(fs, SEGMENT_SIZE, runtime)
+        new_uncached_manager_for_test(fs, SEGMENT_SIZE, runtime)
     }
 
     /// Four 16-byte segments over a 64-byte file.
@@ -737,7 +737,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             let first = buffer.read(FILE_ID, 0, 4).await.unwrap();
@@ -756,7 +756,7 @@ mod tests {
     fn test_second_read_inside_one_segment_does_not_refetch() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(0, segment_source.clone());
             let first_read = buffer.read(FILE_ID, 0, 4).await.unwrap();
@@ -771,7 +771,7 @@ mod tests {
     fn test_forward_skip_succeeds_and_refills() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             buffer.read(FILE_ID, 0, 1).await.unwrap();
@@ -789,7 +789,7 @@ mod tests {
     fn test_backward_read_is_an_error() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             buffer.read(FILE_ID, 32, 4).await.unwrap();
@@ -806,7 +806,7 @@ mod tests {
     fn test_read_stitches_across_segments() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(2, segment_source.clone());
             // A blob value larger than one segment spans three here.
@@ -820,7 +820,7 @@ mod tests {
     fn test_starved_does_not_count_a_finished_fetch() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             buffer.cursor = Some(0);
@@ -850,7 +850,7 @@ mod tests {
     fn test_wasted_bytes_skips_read_and_never_fetched_segments() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             // Ring of 2: window is {0, 1} after the first read.
             let mut buffer = buffer_with(1, segment_source.clone());
@@ -893,7 +893,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // No file in the store, so every fetch fails.
         let segment_source =
-            new_no_cache_manager_for_test(Arc::new(InMemFs::new()), SEGMENT_SIZE, &runtime);
+            new_uncached_manager_for_test(Arc::new(InMemFs::new()), SEGMENT_SIZE, &runtime);
         runtime.block_on(async {
             let before = ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get();
             let mut buffer = buffer_with(1, segment_source.clone());
@@ -911,7 +911,7 @@ mod tests {
     fn test_out_of_range_reads_error_instead_of_panicking() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             // `size` is `meta_off + meta.len()`, the same rule `open_sst_level` uses.
             let file = PrefetchedFile {
@@ -963,7 +963,7 @@ mod tests {
         runtime
             .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
             .unwrap();
-        let segment_source = new_no_cache_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let segment_source = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
 
         runtime.block_on(async {
             let file_meta = FileMeta {
@@ -1004,7 +1004,7 @@ mod tests {
     fn test_read_refetches_an_empty_slot_on_demand() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             // Cursor parked on segment 0 with nothing spawned.
@@ -1018,7 +1018,7 @@ mod tests {
     fn test_cancelled_fetch_surfaces_as_an_error_not_a_hang() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             buffer.cursor = Some(0);
@@ -1048,7 +1048,7 @@ mod tests {
                 dfs::Options::default(),
             ))
             .unwrap();
-        let segment_source = new_no_cache_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let segment_source = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
         runtime.block_on(async {
             let file_meta = FileMeta {
                 cf: 0,
@@ -1094,7 +1094,7 @@ mod tests {
     fn test_prefetched_file_remaining_file_trait_methods() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let prefetcher = Arc::new(Prefetcher::new(segment_source.clone(), 1));
             // The data region below `meta_off` routes through a buffer over the
@@ -1128,16 +1128,16 @@ mod tests {
     }
 
     #[test]
-    fn test_no_cache_manager_rejects_cached_entry_points() {
+    fn test_uncached_manager_rejects_cached_entry_points() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         let err = runtime
             .block_on(segment_source.flush_tasks(Duration::from_secs(1)))
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains("unavailable on a no-cache IA manager"),
+                .contains("unavailable on an uncached IA manager"),
             "unexpected error: {}",
             err
         );
@@ -1147,7 +1147,7 @@ mod tests {
     fn test_drop_aborts_inflight_fetches() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let segment_source = no_cache_manager(&runtime, test_data());
+        let segment_source = uncached_manager(&runtime, test_data());
         runtime.block_on(async {
             let mut buffer = buffer_with(1, segment_source.clone());
             buffer.cursor = Some(0);
@@ -1197,7 +1197,7 @@ mod tests {
         runtime
             .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
             .unwrap();
-        let segment_source = new_no_cache_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let segment_source = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
         runtime.block_on(async {
             let file_meta = FileMeta {
                 cf: WRITE_CF as i8,
@@ -1223,7 +1223,7 @@ mod tests {
     fn test_open_sst_level_rejects_non_sst_input() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
-        let segment_source = new_no_cache_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let segment_source = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
         let file_meta = FileMeta {
             cf: WRITE_CF as i8,
             level: 1,

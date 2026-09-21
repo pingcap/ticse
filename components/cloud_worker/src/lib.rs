@@ -362,7 +362,7 @@ fn start_server_impl(
     let cop_block_cache_size = config.cop_block_cache_size.0;
     // Subtract the cop block cache only when the IA cache is really built: the
     // coprocessor-worker's remote DAG reads actually fill it, so the limiter
-    // must leave room or cache + in-flight bytes OOM the pod. Under `no-cache`
+    // must leave room or cache + in-flight bytes OOM the pod. Under `uncached`
     // and `disabled` the worker runs analyze/checksum/compaction with
     // fill_cache=false, so the cache stays empty and subtracting its 20% would
     // just waste budget.
@@ -621,7 +621,7 @@ fn run_prometheus_push(push_metrics_addr: String, push_metrics_interval: Duratio
 }
 
 /// Returns the snapshot read path's IA context and, separately, the manager
-/// remote compaction fetches segments from. The two differ under `no-cache`:
+/// remote compaction fetches segments from. The two differ under `uncached`:
 /// the manager exists while the read context stays `Disabled`.
 fn create_ia_ctx(
     config: &Config,
@@ -630,8 +630,8 @@ fn create_ia_ctx(
 ) -> Result<(IaCtx, Option<IaManager>), String> {
     match config.ia.mode {
         // Zero caps or an empty data-dir have always been how a worker turns IA
-        // off, and `mode` defaults to `cached`, so honouring them here is what
-        // keeps every existing config starting unchanged.
+        // off, and `mode` defaults to `cached`, so keeping that behaviour here
+        // leaves every existing config starting unchanged.
         IaMode::Cached if !config.is_ia_cache_enabled() => Ok((IaCtx::disabled(&config.ia), None)),
         IaMode::Cached => {
             let ia_path = PathBuf::from(&config.data_dir).join("ia");
@@ -656,13 +656,13 @@ fn create_ia_ctx(
                 Some(ia_mgr),
             ))
         }
-        IaMode::NoCache => {
+        IaMode::Uncached => {
             // No directories: this manager keeps nothing, so it needs no data_dir.
             let opts = config
                 .ia
-                .to_manager_options_no_cache()
+                .to_manager_options_uncached()
                 .map_err(|err| format!("build IA options failed: {err:?}"))?;
-            let ia_mgr = IaManager::new_no_cache(opts, dfs, runtime.clone().into())
+            let ia_mgr = IaManager::new_uncached(opts, dfs, runtime.clone().into())
                 .map_err(|err| format!("create IA manager failed: {err:?}"))?;
             Ok((IaCtx::disabled(&config.ia), Some(ia_mgr)))
         }
@@ -1090,7 +1090,7 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// IA config. `mode` picks the build (`cached` by default, `no-cache` for
+    /// IA config. `mode` picks the build (`cached` by default, `uncached` for
     /// IA compaction, `disabled`); zero caps or an empty `data-dir` keep IA off
     /// under `cached`. See `is_ia_cache_enabled`.
     pub ia: IaConfig,
@@ -1224,10 +1224,10 @@ impl Config {
         if self.ia.mode != IaMode::Cached && has_cache_cap {
             return Err("ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into());
         }
-        // A no-cache manager serves compaction fetches only; zero permits would
+        // An uncached manager serves compaction fetches only; zero permits would
         // hang every IA compaction on its first segment.
-        if self.ia.mode == IaMode::NoCache && self.ia.dfs_concurrency == 0 {
-            return Err("ia.dfs-concurrency must be positive when ia.mode = \"no-cache\"".into());
+        if self.ia.mode == IaMode::Uncached && self.ia.dfs_concurrency == 0 {
+            return Err("ia.dfs-concurrency must be positive when ia.mode = \"uncached\"".into());
         }
         Ok(())
     }
@@ -1354,8 +1354,8 @@ report-wru = false
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.ia.mode, IaMode::Cached);
         assert_eq!(
-            config_with_ia("no-cache", "0%", "0%").ia.mode,
-            IaMode::NoCache
+            config_with_ia("uncached", "0%", "0%").ia.mode,
+            IaMode::Uncached
         );
         assert_eq!(
             config_with_ia("disabled", "0%", "0%").ia.mode,
@@ -1374,14 +1374,14 @@ report-wru = false
         let mut cfg = config_with_ia("cached", "15%", "70%");
         cfg.validate().unwrap();
 
-        let mut cfg = config_with_ia("no-cache", "15%", "0%");
+        let mut cfg = config_with_ia("uncached", "15%", "0%");
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
             err.contains("must be 0 unless"),
             "unexpected error: {}",
             err
         );
-        let mut cfg = config_with_ia("no-cache", "0%", "0%");
+        let mut cfg = config_with_ia("uncached", "0%", "0%");
         cfg.validate().unwrap();
         let mut cfg = config_with_ia("disabled", "0%", "70%");
         let err = cfg.validate().unwrap_err().to_string();
@@ -1404,7 +1404,7 @@ report-wru = false
         let mut cfg = config_with_ia("cached", "0%", "70%");
         cfg.data_dir = "/tmp/worker".to_owned();
         assert!(!cfg.is_ia_cache_enabled());
-        let cfg = config_with_ia("no-cache", "0%", "0%");
+        let cfg = config_with_ia("uncached", "0%", "0%");
         assert!(!cfg.is_ia_cache_enabled());
         let mut cfg = config_with_ia("cached", "15%", "70%");
         cfg.data_dir = "/tmp/worker".to_owned();
@@ -1430,7 +1430,7 @@ report-wru = false
         assert!(!ctx.is_enabled());
         assert!(source.is_none());
 
-        let (ctx, source) = case(config_with_ia("no-cache", "0%", "0%"));
+        let (ctx, source) = case(config_with_ia("uncached", "0%", "0%"));
         assert!(!ctx.is_enabled());
         assert!(source.is_some());
 
@@ -1475,8 +1475,8 @@ report-wru = false
     }
 
     #[test]
-    fn test_validate_rejects_zero_dfs_concurrency_under_no_cache() {
-        let mut cfg = config_with_ia("no-cache", "0%", "0%");
+    fn test_validate_rejects_zero_dfs_concurrency_under_uncached() {
+        let mut cfg = config_with_ia("uncached", "0%", "0%");
         cfg.validate().unwrap();
         cfg.ia.dfs_concurrency = 0;
         let err = cfg.validate().unwrap_err().to_string();

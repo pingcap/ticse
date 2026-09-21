@@ -456,12 +456,12 @@ impl IaManager {
     /// An `IaManager` that fetches segments and caches nothing: no S3-FIFO
     /// thread, no local store, no GC. Keeps the concurrency permits, the
     /// remote-read throttle and the segment size.
-    pub fn new_no_cache(
+    pub fn new_uncached(
         opts: IaManagerOptions,
         fs: Arc<dyn dfs::Dfs>,
         runtime: WorkerPool,
     ) -> Result<Self> {
-        info!("create no-cache IA manager"; "opts" => ?opts);
+        info!("create uncached IA manager"; "opts" => ?opts);
         let io_limiter = IaIoRateLimiter::new(
             opts.remote_read_max_throughput,
             opts.local_write_max_throughput,
@@ -564,7 +564,7 @@ pub struct IaManagerCore {
     // Live S3-FIFO queue capacities after periodic reconciliation.
     small_queue_cap: Arc<AtomicI64>,
     main_queue_cap: Arc<AtomicI64>,
-    // `None` under `IaMode::NoCache`. `S3FifoHandle::new` spawns an OS thread and
+    // `None` under `IaMode::Uncached`. `S3FifoHandle::new` spawns an OS thread and
     // its `Drop` stops it, so `None` is the only way not to have that thread.
     fifo: Option<S3FifoHandle>,
 
@@ -637,7 +637,7 @@ impl IaManagerCore {
 
     // TODO: take snapshot for queue & restore from it.
     fn init_segments(&self, keys: Vec<String>) -> Result<()> {
-        // Only reached from `init()`, which `new_no_cache` does not call.
+        // Only reached from `init()`, which `new_uncached` does not call.
         let fifo = self.fifo_or_err("init_segments")?;
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
@@ -650,11 +650,11 @@ impl IaManagerCore {
     }
 
     /// The S3-FIFO handle, or an error naming the caller when this manager was
-    /// built by `new_no_cache`. Every cached-path entry point goes through here
+    /// built by `new_uncached`. Every cached-path entry point goes through here
     /// rather than silently no-opping.
     fn fifo_or_err(&self, caller: &str) -> Result<&S3FifoHandle> {
         self.fifo.as_ref().ok_or_else(|| {
-            Error::IaMgr(format!("{caller} is unavailable on a no-cache IA manager"))
+            Error::IaMgr(format!("{caller} is unavailable on an uncached IA manager"))
         })
     }
 
@@ -688,7 +688,7 @@ impl IaManagerCore {
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
     ) -> Result<()> {
-        // Under no-cache, compaction calls `fetch_segment` instead.
+        // Under uncached, compaction calls `fetch_segment` instead.
         self.fifo_or_err("read_segment")?;
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
@@ -1316,7 +1316,7 @@ impl IaManagerCore {
 
         if old_main_cap != main_cap || old_small_cap != small_cap {
             if main_cap < old_main_cap || small_cap < old_small_cap {
-                // A no-cache manager has no queues to trim.
+                // An uncached manager has no queues to trim.
                 if let Some(fifo) = &self.fifo {
                     if let Err(err) = fifo.trim_to_capacity() {
                         error!("schedule queue capacity trim failed"; "err" => ?err);
@@ -1486,7 +1486,7 @@ impl IaManager {
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
         for (ident, segment) in local_segments {
-            // Safe: a no-cache manager has no local store, so it never gets here.
+            // Safe: an uncached manager has no local store, so it never gets here.
             let queue_item = self
                 .fifo_or_err("get_local_segments")
                 .unwrap()

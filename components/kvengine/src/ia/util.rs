@@ -583,7 +583,7 @@ pub enum IaMode {
     Cached,
     /// Segment fetch only: concurrency and throttle, nothing retained. Still
     /// builds a manager; the snapshot read path stays `IaCtx::Disabled`.
-    NoCache,
+    Uncached,
     /// No IA at all.
     Disabled,
 }
@@ -594,7 +594,7 @@ pub enum IaMode {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
-    /// `cached` (default), `no-cache`, or `disabled`. Swapping it online would
+    /// `cached` (default), `uncached`, or `disabled`. Swapping it online would
     /// mean swapping an `IaCtx` variant with requests in flight.
     #[online_config(skip)]
     pub mode: IaMode,
@@ -713,7 +713,7 @@ impl IaConfig {
 
     /// Options for a manager that fetches segments and caches nothing. The
     /// queues carry no capacity because nothing is ever admitted to them.
-    pub fn to_manager_options_no_cache(&self) -> Result<IaManagerOptions> {
+    pub fn to_manager_options_uncached(&self) -> Result<IaManagerOptions> {
         IaManagerOptionsBuilder::default()
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions::default(),

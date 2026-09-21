@@ -9308,7 +9308,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        compaction::prefetch::{metrics_test_lock, new_no_cache_manager_for_test},
+        compaction::prefetch::{metrics_test_lock, new_uncached_manager_for_test},
         dfs::InMemFs,
         metrics::ENGINE_COMPACTION_PREFETCH_META_SECONDS,
         table::{
@@ -9801,7 +9801,7 @@ mod tests {
                 .await
                 .unwrap();
             let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
-            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
+            let source = new_uncached_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
@@ -9873,7 +9873,7 @@ mod tests {
                 .await
                 .unwrap();
             let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
-            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
+            let source = new_uncached_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
@@ -9916,7 +9916,7 @@ mod tests {
                 .await
                 .unwrap();
             let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
-            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
+            let source = new_uncached_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();
@@ -9974,7 +9974,7 @@ mod tests {
             assert_eq!(whole_ids, vec![11, 12, 11]);
 
             let prefetcher = Arc::new(Prefetcher::new(
-                new_no_cache_manager_for_test(fs.clone(), 4096, &rt),
+                new_uncached_manager_for_test(fs.clone(), 4096, &rt),
                 2,
             ));
             let ia = load_table_files_from_dfs(
@@ -10008,7 +10008,7 @@ mod tests {
             let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None, 0))
                 .await
                 .unwrap();
-            let source = new_no_cache_manager_for_test(ia_fs.clone(), 4096, &rt);
+            let source = new_uncached_manager_for_test(ia_fs.clone(), 4096, &rt);
             let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(source), 2))
                 .await
                 .unwrap();

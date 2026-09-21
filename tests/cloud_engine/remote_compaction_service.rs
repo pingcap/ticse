@@ -121,11 +121,11 @@ fn test_remote_compaction_service_contract() {
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
 
-    // A no-cache worker with no IA input-size floor: every eligible input
+    // An uncached worker with no IA input-size floor: every eligible input
     // goes through IA.
     let mut opts = TikvWorkerOptions::default();
     opts.disable_ia();
-    opts.ia_mode = IaMode::NoCache;
+    opts.ia_mode = IaMode::Uncached;
     opts.ia_min_input_size = ReadableSize(0);
     cluster.start_tikv_workers(alloc_node_id_vec(1), opts);
     runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
