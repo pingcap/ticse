@@ -234,6 +234,8 @@ impl KeyspaceEncryptionConfig {
 }
 
 impl EncryptionKeyError {
+    /// Returns whether master-key resolution should be retried. All cloud/KMS
+    /// failures remain retryable so a keyspace can recover without restarting.
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -241,7 +243,8 @@ impl EncryptionKeyError {
         )
     }
 
-    fn reason_label(&self) -> &'static str {
+    /// Returns a stable, non-sensitive reason suitable for logs and responses.
+    pub fn reason_label(&self) -> &'static str {
         match self {
             EncryptionKeyError::InvalidMasterKey => "invalid_master_key",
             EncryptionKeyError::InvalidExportedKey(_) => "invalid_exported_key",
@@ -253,7 +256,16 @@ impl EncryptionKeyError {
             }
             EncryptionKeyError::MasterKeyUnavailable(_) => "master_key_unavailable",
             EncryptionKeyError::UnsupportedVendor(_) => "unsupported_vendor",
-            EncryptionKeyError::Cloud(_) => "cloud",
+            EncryptionKeyError::Cloud(err) => match err {
+                cloud::Error::ApiAuthentication(_) => "kms_authentication",
+                cloud::Error::ApiTimeout(_) => "kms_timeout",
+                cloud::Error::ApiInternal(_) => "kms_internal",
+                cloud::Error::ApiNotFound(_) => "kms_not_found",
+                cloud::Error::KmsError(KmsError::WrongMasterKey(_)) => "wrong_master_key",
+                cloud::Error::KmsError(KmsError::EmptyKey(_)) => "empty_master_key",
+                cloud::Error::KmsError(KmsError::Other(_)) => "kms_error",
+                cloud::Error::Other(_) | cloud::Error::Io(_) | cloud::Error::Proto(_) => "cloud",
+            },
         }
     }
 }
@@ -1094,6 +1106,31 @@ pub fn set_master_key_encryption_context(
     );
 }
 
+/// Validates that every data key in `older` is preserved with identical
+/// ciphertext in `newer`. The master-key wrapper may differ after a CMEK
+/// switch.
+pub fn validate_data_key_ciphertexts(older: &EncryptionMeta, newer: &EncryptionMeta) -> Result<()> {
+    validate_encryption_meta(older)?;
+    validate_encryption_meta(newer)?;
+
+    for (&data_key_id, older_key) in older.get_data_keys() {
+        match newer.get_data_keys().get(&data_key_id) {
+            None => {
+                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "data key {data_key_id} is missing from newer encryption meta"
+                )));
+            }
+            Some(newer_key) if older_key.get_ciphertext() != newer_key.get_ciphertext() => {
+                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "data key {data_key_id} has different ciphertext"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn observe_master_key_failure(
     operation: &'static str,
     cmek_id: &str,
@@ -1348,6 +1385,42 @@ pub fn current_data_key_from_encryption_meta_bytes(
     let result = entry.get_data_key_from_meta(&incoming, data_key_id);
     EncryptionKey::observe_key_result(&result);
     result.map(|key| key.with_key_manager(m))
+}
+
+/// Resolves the current data key without installing the candidate metadata.
+///
+/// An existing keyspace cache is reused only when its master-key configuration
+/// matches the candidate. This probe never changes the preferred metadata or
+/// clears keys used by the installed encryption state.
+pub fn probe_current_data_key_from_encryption_meta(
+    m: Arc<EncryptionKeyManager>,
+    encryption_meta: &EncryptionMeta,
+    target_keyspace_id: u32,
+) -> Result<()> {
+    validate_encryption_meta(encryption_meta)?;
+
+    let existing_entry = m
+        .keyspace_to_encryption_entry
+        .get(&target_keyspace_id)
+        .map(|entry| entry.clone());
+    let entry = match existing_entry {
+        Some(entry)
+            if KeyspaceEncryptionEntry::build_master_key_config(&entry.encryption_meta())
+                == KeyspaceEncryptionEntry::build_master_key_config(encryption_meta) =>
+        {
+            entry
+        }
+        _ => Arc::new(KeyspaceEncryptionEntry::new(
+            target_keyspace_id,
+            encryption_meta,
+            m.runtime.clone(),
+        )),
+    };
+    let candidate = Arc::new(encryption_meta.clone());
+    let result = entry
+        .resolve_data_key_from_meta(&candidate, encryption_meta.get_current().get_data_key_id());
+    EncryptionKey::observe_key_result(&result);
+    result.map(drop)
 }
 
 /// Registers serialized `EncryptionMeta` and returns state for its current data
@@ -2394,6 +2467,118 @@ mod tests {
     use rand::Rng;
 
     use super::*;
+
+    fn initial_meta(keyspace_id: u32, file_id: u64, data_key_id: u32) -> EncryptionMeta {
+        let mut meta = EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        meta.mut_current().set_file_id(file_id);
+        meta.mut_current().set_data_key_id(data_key_id);
+        meta.mut_master_key();
+        let mut data_key = kvenginepb::DataKey::default();
+        data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
+        meta.mut_data_keys().insert(data_key_id, data_key);
+        meta
+    }
+
+    fn rotate_meta(older: &EncryptionMeta, file_id: u64, data_key_id: u32) -> EncryptionMeta {
+        let mut newer = older.clone();
+        newer.mut_history().push(older.get_current().clone());
+        newer.mut_current().set_file_id(file_id);
+        newer.mut_current().set_data_key_id(data_key_id);
+        let mut data_key = kvenginepb::DataKey::default();
+        data_key.set_ciphertext(format!("key-{data_key_id}").into_bytes());
+        newer.mut_data_keys().insert(data_key_id, data_key);
+        newer
+    }
+
+    #[test]
+    fn test_data_key_ciphertexts_require_previous_key_coverage() {
+        let older = initial_meta(7, 10, 1);
+        let mut newer = rotate_meta(&older, 20, 2);
+        validate_data_key_ciphertexts(&older, &newer).unwrap();
+        newer.mut_history().clear();
+        validate_data_key_ciphertexts(&older, &newer).unwrap();
+
+        let mut different_master = newer.clone();
+        different_master
+            .mut_master_key()
+            .set_cmek_id("replacement-cmk".to_owned());
+        validate_data_key_ciphertexts(&older, &different_master).unwrap();
+
+        newer.mut_data_keys().remove(&1);
+        validate_data_key_ciphertexts(&older, &newer).unwrap_err();
+
+        newer
+            .mut_data_keys()
+            .insert(1, older.get_data_keys()[&1].clone());
+        newer
+            .mut_data_keys()
+            .get_mut(&1)
+            .unwrap()
+            .set_ciphertext(b"rewrapped-key-1".to_vec());
+        validate_data_key_ciphertexts(&older, &newer).unwrap_err();
+    }
+
+    #[test]
+    fn test_cloud_errors_are_retryable() {
+        let auth_error = EncryptionKeyError::Cloud(cloud::Error::ApiAuthentication(Box::new(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"),
+        )));
+        assert!(auth_error.is_retryable());
+
+        let timeout_error = EncryptionKeyError::Cloud(cloud::Error::ApiTimeout(Box::new(
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
+        )));
+        assert!(timeout_error.is_retryable());
+    }
+
+    #[test]
+    fn test_probe_current_data_key_does_not_install_failed_candidate() {
+        let keyspace_id = 77;
+        let (mut installed_meta, installed_key) = build_test_encryption_meta(keyspace_id);
+        installed_meta.mut_current().set_file_id(10);
+        let manager = Arc::new(EncryptionKeyManager::new_for_test());
+        current_data_key_from_encryption_meta_bytes(
+            manager.clone(),
+            &installed_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .unwrap();
+
+        let mut candidate = installed_meta.clone();
+        candidate
+            .mut_history()
+            .push(installed_meta.get_current().clone());
+        candidate.mut_current().set_file_id(20);
+        let candidate_key = add_test_data_key(&mut candidate);
+        candidate
+            .mut_current()
+            .set_data_key_id(candidate_key.get_key_id().unwrap());
+        candidate
+            .mut_master_key()
+            .set_vendor("unsupported".to_owned());
+
+        let err =
+            probe_current_data_key_from_encryption_meta(manager.clone(), &candidate, keyspace_id)
+                .unwrap_err();
+        assert!(matches!(err, EncryptionKeyError::UnsupportedVendor(_)));
+        assert_eq!(
+            manager
+                .encryption_meta_by_keyspace(keyspace_id)
+                .unwrap()
+                .as_ref(),
+            &installed_meta
+        );
+        assert_eq!(
+            manager
+                .current_key_by_keyspace(keyspace_id)
+                .unwrap()
+                .unwrap()
+                .core
+                .plain_text,
+            installed_key.core.plain_text
+        );
+    }
 
     lazy_static! {
         static ref METRICS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
