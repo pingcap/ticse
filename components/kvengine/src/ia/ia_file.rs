@@ -777,21 +777,22 @@ impl IaMmapSource {
     }
 }
 
-/// Returns an SST's segment boundaries, read from the index in its meta tail
-/// (`meta`, which starts at `table_meta_off` in the file). New-region
-/// boundaries come first and end at `footer.data_len()`, then the old
-/// region's.
+/// Returns an SST's segment boundaries, read from the index in its meta tail.
+/// `meta_file` starts at `table_meta_off` in the actual file; the caller must
+/// verify that `table_meta_off` matches `footer.meta_offset()` before calling.
+/// New-region boundaries come first and end at `footer.data_len()`, then the
+/// old region's.
 pub(crate) fn sst_segment_offsets(
-    meta: &dyn File,
+    meta_file: &dyn File,
     table_meta_off: u64,
     footer: &sstable::Footer,
     segment_size: u64,
 ) -> Result<Vec<u64>> {
-    let read_meta = |off: u64, len: usize| meta.read(off - table_meta_off, len);
+    let read_meta = |off: u64, len: usize| meta_file.read(off - table_meta_off, len);
     let mut builder = SegmentOffsetsBuilder::new(segment_size);
 
     let idx_data = read_meta(footer.index_offset as u64, footer.index_len())?;
-    sstable::validate_checksum_with_fix(&idx_data, footer, meta, &EncryptionState::Disabled)?;
+    sstable::validate_checksum_with_fix(&idx_data, footer, meta_file, &EncryptionState::Disabled)?;
     builder.push_from_sstable_idx(&sstable::Index::new(idx_data)?);
     builder.push_boundary(footer.data_len() as u64);
 
@@ -801,7 +802,7 @@ pub(crate) fn sst_segment_offsets(
         sstable::validate_checksum_with_fix(
             &old_idx_data,
             footer,
-            meta,
+            meta_file,
             &EncryptionState::Disabled,
         )?;
         builder.push_from_sstable_idx(&sstable::Index::new(old_idx_data)?);
@@ -811,15 +812,17 @@ pub(crate) fn sst_segment_offsets(
 }
 
 /// Reads a blob table's index out of its meta tail and returns the file's
-/// segment boundaries.
+/// segment boundaries. `meta_file` is the meta tail downloaded at open; the
+/// caller must verify that `table_meta_off` matches `footer.index_offset`
+/// before calling.
 pub(crate) fn blob_segment_offsets(
-    meta: &dyn File,
+    meta_file: &dyn File,
     table_meta_off: u64,
     footer: &blobtable::builder::BlobFooter,
     segment_size: u64,
 ) -> Result<Vec<u64>> {
     // A blob table's meta tail starts at its index, so the index is at offset 0.
-    let index_data = meta.read(0, footer.index_len())?;
+    let index_data = meta_file.read(0, footer.index_len())?;
     let index = Index::new_for_blob(index_data)?;
     let mut builder = SegmentOffsetsBuilder::new(segment_size);
     for pos in 0..index.num_blocks() {
@@ -829,14 +832,14 @@ pub(crate) fn blob_segment_offsets(
     Ok(builder.finish())
 }
 
-pub(crate) struct SegmentOffsetsBuilder {
+struct SegmentOffsetsBuilder {
     segment_size: u64,
     offsets: Vec<u64>,
     last_off: u64,
 }
 
 impl SegmentOffsetsBuilder {
-    pub(crate) fn new(segment_size: u64) -> Self {
+    fn new(segment_size: u64) -> Self {
         debug_assert!(segment_size > 0);
         Self {
             segment_size,
@@ -845,19 +848,19 @@ impl SegmentOffsetsBuilder {
         }
     }
 
-    pub(crate) fn push_block_off(&mut self, off: u64) {
+    fn push_block_off(&mut self, off: u64) {
         if off >= self.last_off + self.segment_size {
             self.push_boundary(off);
         }
     }
 
-    pub(crate) fn push_boundary(&mut self, off: u64) {
+    fn push_boundary(&mut self, off: u64) {
         debug_assert!(off > self.last_off);
         self.offsets.push(off);
         self.last_off = off;
     }
 
-    pub(crate) fn push_from_sstable_idx(&mut self, idx: &sstable::Index) {
+    fn push_from_sstable_idx(&mut self, idx: &sstable::Index) {
         for pos in 0..idx.num_blocks() {
             let addr = idx.get_block_addr(pos);
             self.push_block_off(addr.curr_off as u64);
@@ -885,7 +888,7 @@ impl SegmentOffsetsBuilder {
         }
     }
 
-    pub(crate) fn finish(self) -> Vec<u64> {
+    fn finish(self) -> Vec<u64> {
         self.offsets
     }
 }
