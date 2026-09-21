@@ -13,7 +13,6 @@ use tidb_query_common::storage::{
     Range,
     scanner::{RangesScanner, RangesScannerOptions},
 };
-use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::time::Instant;
 use tipb::{ChecksumAlgorithm, ChecksumRequest, ChecksumResponse};
 
@@ -74,10 +73,11 @@ impl<S: Snapshot> ChecksumContext<S> {
             snap,
             start_ts,
             req_ctx.bypass_locks.clone(),
+            req_ctx.access_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
             false,
-        )
-        .with_read_reschedule_options(read_reschedule_options);
+            read_reschedule_options,
+        );
         info!("checksum ranges"; "ranges" => ?ranges);
         let scanner = RangesScanner::new(RangesScannerOptions {
             storage: TikvStorage::new(store, false),
@@ -140,7 +140,7 @@ impl<S: Snapshot> ChecksumContext<S> {
 
 #[async_trait]
 impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let start_time = Instant::now_coarse();
         let active = self
             .remote_ctx
@@ -174,13 +174,13 @@ impl<S: Snapshot> RequestHandler for ChecksumContext<S> {
                 if is_remote {
                     self.remote_exec_details = resp.exec_details_v2.take();
                 }
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(Error::Other(e)) => {
                 error!("checksum other failed, {} error {}", tag, e,);
                 let mut resp = Response::default();
                 resp.set_other_error(e);
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
                 error!("checksum failed, {} error {:?}", tag, e,);

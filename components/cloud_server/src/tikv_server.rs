@@ -1027,6 +1027,8 @@ impl TikvServer {
                     flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-yatp-pool",
+                    self.config.storage.scheduler_keyspace_fairness,
+                    self.config.storage.scheduler_enable_yatp_keyspace_metrics,
                 )
             };
             tikv::storage::txn::SchedulerPool::Separated(pool)
@@ -1127,6 +1129,7 @@ impl TikvServer {
             self.legacy_admission.overload_protector.clone(),
         );
         copr.set_read_reschedule_config(storage.get_read_reschedule_config());
+        copr.set_lock_hint_config(storage.get_runtime_config().lock_hints().clone());
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
@@ -1584,10 +1587,7 @@ impl TikvServer {
         let kv_engine_path = Self::kv_engine_path(conf);
         let mut kv_opts = kvengine::Options::default();
         let total_mem = SysQuota::memory_limit_in_bytes();
-        let capacity = match conf.storage.block_cache.capacity {
-            None => ((total_mem as f64) * tikv::config::BLOCK_CACHE_RATE) as usize,
-            Some(c) => c.0 as usize,
-        };
+        let capacity = conf.storage.block_cache.capacity_in_bytes() as usize;
         let dfs_load_memory_limit = {
             let ratio = conf.kvengine.dfs_load_memory_ratio;
             ((total_mem as f64) * ratio) as u64

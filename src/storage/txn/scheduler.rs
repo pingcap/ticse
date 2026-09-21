@@ -40,7 +40,7 @@ use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::{atomic::AtomicCell, utils::CachePadded};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
-use kvengine::ToEncryptionState;
+use kvengine::{IoType, ToEncryptionState};
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -160,7 +160,9 @@ impl SchedulerPool {
     {
         match self {
             SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
-            SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
+            SchedulerPool::Separated(pool) => pool
+                .spawn(future, priority, keyspace_id, cid)
+                .map_err(ReadPoolError::from),
         }
     }
 
@@ -169,7 +171,9 @@ impl SchedulerPool {
             SchedulerPool::Separated(SchedPool::Tokio { handle, .. }) => {
                 handle.scale_pool_size(new_size)
             }
-            SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
+            SchedulerPool::Separated(SchedPool::Yatp { pool, .. }) => {
+                pool.scale_pool_size(new_size)
+            }
             SchedulerPool::Merged(_) => {
                 warn!("cannot scale merged scheduler pool size, ignored.");
             }
@@ -2525,8 +2529,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
                                     let wait_dur = start.saturating_elapsed();
                                     start = Instant::now();
-                                    manager
-                                        .prepare_txn_chunks(chunks_id.clone(), encryption_state)?;
+                                    manager.prepare_txn_chunks(
+                                        chunks_id.clone(),
+                                        encryption_state,
+                                        IoType::ForegroundWrite,
+                                    )?;
                                     let prepare_dur = start.saturating_elapsed();
                                     SCHED_TXN_FILE_HISTOGRAM_VEC_STATIC
                                         .get(tag)
@@ -3199,6 +3206,8 @@ mod tests {
             DummyReporter,
             latest_feature_gate(),
             "scripted-upgrade-hint",
+            config.scheduler_keyspace_fairness,
+            false,
         ));
         let scheduler = Scheduler::new(
             engine,

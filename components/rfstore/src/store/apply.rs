@@ -21,8 +21,8 @@ use cloud_encryption::{
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
-    PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
+    ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, IoType,
+    LOCK_CF, PendingFileType, PrepareOpts, STORAGE_CLASS_KEY, SnapAccess, TRIM_OVER_BOUND,
     TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     encode_extra_txn_status_key, encryption_state_from_shard_properties, mvcc,
     table::{
@@ -87,15 +87,21 @@ use crate::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
         metrics::{
-            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
-            LOCK_CACHE_LEN, RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR,
-            STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM, APPLY_HANDLE_BATCH_COUNT_HISTOGRAM,
+            APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN,
+            RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
         worker::SchemaTask,
     },
 };
 
 const TXN_FILE_AVERAGE_ENTRY_SIZE: usize = 1024; // 1KB
+
+struct DeferredCallback {
+    callback: Callback,
+    response: RaftCmdResponse,
+    deferred_at: std::time::Instant,
+}
 
 pub(crate) struct PendingCmd {
     pub(crate) index: u64,
@@ -811,7 +817,13 @@ impl Applier {
         if snap.has_unloaded_tables() {
             // Currently only WRITE_CF data would be unloaded.
             // TODO: save which data is unloaded for more general.
-            kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false).unwrap_or_else(|err| {
+            kv.load_unloaded_tables(
+                snap.get_id(),
+                snap.get_version(),
+                false,
+                IoType::ForegroundWrite,
+            )
+            .unwrap_or_else(|err| {
                 panic!(
                     "{} failed to load unloaded tables, snap_write_sequence: {}, snap_files: {:?}, log_index:{}, err:{:?}",
                     snap.get_tag(),
@@ -1439,6 +1451,10 @@ impl Applier {
         ))
     }
 
+    /// Handles the result of one applied command. When the pass-entry CDC
+    /// observation snapshot sets `defer_callbacks_for_cdc`, a matched
+    /// callback is queued in the context so the outer loop can release it
+    /// after the terminal observer flush; otherwise it is invoked here.
     fn handle_apply_result(
         &mut self,
         ctx: &mut ApplyContext,
@@ -1498,7 +1514,15 @@ impl Applier {
             for tracker in cmd_cb.write_trackers() {
                 tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
             }
-            cmd_cb.invoke_with_response(response);
+            if ctx.defer_callbacks_for_cdc {
+                ctx.deferred_cbs.push(DeferredCallback {
+                    callback: cmd_cb,
+                    response,
+                    deferred_at: now,
+                });
+            } else {
+                cmd_cb.invoke_with_response(response);
+            }
         }
     }
 
@@ -1946,6 +1970,14 @@ impl Applier {
         if apply.entries.is_empty() {
             return;
         }
+        // Use one callback policy for the whole apply pass. This handle may only
+        // transition from observing to stopped concurrently; a new observing handle
+        // is installed by a serialized ApplyMsg::Change, while ApplyMsg::Registration
+        // replaces the whole applier through the same serialized queue. A false
+        // snapshot therefore cannot miss CDC becoming active in this pass. Keeping a
+        // true snapshot after a stop only defers matched callbacks conservatively.
+        ctx.defer_callbacks_for_cdc = self.observe_info.cdc_id.is_observing();
+        debug_assert!(ctx.deferred_cbs.is_empty());
         if ctx.coprocessor_host.is_some() {
             ctx.cmd_batch
                 .push(CmdBatch::new(&self.observe_info, self.region_id()));
@@ -2051,6 +2083,20 @@ impl Applier {
                 host.on_flush_applied_cmd_batch(batches[0].level, batches);
             }
         }
+        // Matched callbacks of an active-CDC pass are released only after the
+        // observer flush above; the pass-entry snapshot keeps this ordering
+        // even if the shared observing bit stops mid-pass.
+        let cb_time = std::time::Instant::now();
+        for deferred_cb in ctx.deferred_cbs.drain(..) {
+            let dur = cb_time
+                .saturating_duration_since(deferred_cb.deferred_at)
+                .as_secs_f64();
+            ctx.deferred_cbs_duration.observe(dur);
+            deferred_cb
+                .callback
+                .invoke_with_response(deferred_cb.response);
+        }
+        ctx.defer_callbacks_for_cdc = false;
         ctx.finish_for(self, results);
     }
 
@@ -2369,6 +2415,7 @@ impl Applier {
                 cs,
                 PrepareOpts {
                     use_direct_io: !is_leader,
+                    io_type: IoType::Replication,
                     prepare_type,
                     reload_snap,
                     encryption_state,
@@ -2477,6 +2524,7 @@ impl Applier {
                 source,
                 PrepareOpts {
                     use_direct_io: !is_leader,
+                    io_type: IoType::Replication,
                     prepare_type: FilePrepareType::Local {
                         transit_from_ia: false,
                     }, // reset by snapshot
@@ -2605,7 +2653,11 @@ impl Applier {
                 .observe(duration_to_sec(start.saturating_elapsed()));
             fail_point!("before_prepare_txn_file_worker", |_| {});
             if let Err(err) = txn_chunk_manager
-                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state.clone())
+                .prepare_txn_chunks(
+                    txn_file_ref.chunk_ids.clone(),
+                    encryption_state.clone(),
+                    IoType::Replication,
+                )
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2620,6 +2672,7 @@ impl Applier {
                     &txn_file_ref,
                     true,
                     encryption_state,
+                    IoType::Replication,
                 )
                 .unwrap_or_else(|err| {
                     panic!(
@@ -3432,6 +3485,11 @@ pub struct ApplyContext {
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
     pub(crate) coprocessor_host: Option<CoprocessorHost>,
     pub(crate) cmd_batch: Vec<CmdBatch>,
+    // Pass-local CDC fence state, drained and reset at the committed-entry tail
+    // before this worker context can be reused by another region.
+    defer_callbacks_for_cdc: bool,
+    deferred_cbs: Vec<DeferredCallback>,
+    deferred_cbs_duration: LocalHistogram,
 }
 
 impl ApplyContext {
@@ -3456,6 +3514,9 @@ impl ApplyContext {
             observer: None,
             coprocessor_host,
             cmd_batch: vec![],
+            defer_callbacks_for_cdc: false,
+            deferred_cbs: vec![],
+            deferred_cbs_duration: APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM.local(),
         }
     }
 
@@ -3512,6 +3573,7 @@ impl ApplyContext {
             self.apply_time.flush();
             self.fut_handle_batch_count.flush();
             self.future_exec_dur.flush();
+            self.deferred_cbs_duration.flush();
         }
     }
 }
@@ -4084,7 +4146,7 @@ pub mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, sync::Mutex};
 
     use kvengine::{
         GLOBAL_SHARD_END_KEY,
@@ -4096,6 +4158,7 @@ mod tests {
     };
     use kvenginepb::TxnFileRef;
     use raft_proto::eraftpb::Entry;
+    use raftstore::coprocessor::{BoxCmdObserver, CmdObserver, Coprocessor, ObserveLevel};
 
     use super::*;
     use crate::store::tests::new_test_engines;
@@ -4121,7 +4184,7 @@ mod tests {
             .unwrap();
         engine
             .get_txn_chunk_manager()
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
     }
 
@@ -5005,5 +5068,324 @@ mod tests {
             "unexpected panic: {:?}",
             panic_message
         );
+    }
+
+    #[test]
+    fn test_cdc_callback_policy_uses_pass_snapshot() {
+        use std::sync::{Arc, Mutex};
+
+        // Records the order of observer `on_apply` calls and matched callback
+        // invocations across one apply pass.
+        #[derive(Debug, PartialEq, Eq)]
+        enum Event {
+            Apply(u64),
+            Callback(u64),
+        }
+
+        // Stops the shared CDC observing bit while the first entry of a pass
+        // is being applied, i.e. after the pass snapshotted the bit and
+        // before any matched callback of the pass is returned.
+        struct StopCdcOnFirstApply {
+            cdc_id: raftstore::coprocessor::ObserveHandle,
+            events: Arc<Mutex<Vec<Event>>>,
+            stopped: bool,
+        }
+
+        impl ApplyObserver for StopCdcOnFirstApply {
+            fn on_apply(
+                &mut self,
+                _region_id: u64,
+                _region_version: u64,
+                log_index: u64,
+                _wb: &WriteBatch,
+            ) {
+                self.events.lock().unwrap().push(Event::Apply(log_index));
+                if !self.stopped {
+                    self.stopped = true;
+                    self.cdc_id.stop_observing();
+                }
+            }
+
+            fn on_apply_admin(
+                &mut self,
+                _region_id: u64,
+                _region_version: u64,
+                _log_index: u64,
+                _admin: &AdminRequest,
+            ) {
+            }
+
+            fn flush(&mut self) {}
+
+            fn flush_region(&mut self, _region_id: u64) {}
+        }
+
+        fn prewrite_pass(
+            term: u64,
+            indexes: &[u64],
+            events: &Arc<Mutex<Vec<Event>>>,
+            epoch: &metapb::RegionEpoch,
+        ) -> MsgApply {
+            let mut entries = Vec::new();
+            let mut cbs = Vec::new();
+            for &index in indexes {
+                let key = format!("k-callback-policy-{index}").into_bytes();
+                let mut builder = crate::store::rlog::CustomBuilder::new();
+                builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
+                builder.append_lock(&key, b"lock");
+                let mut req = RaftCmdRequest::default();
+                req.mut_header().set_region_id(1);
+                req.mut_header().set_region_epoch(epoch.clone());
+                req.set_custom_request(builder.build());
+                entries.push(Entry {
+                    index,
+                    term,
+                    data: req.write_to_bytes().unwrap().into(),
+                    ..Default::default()
+                });
+                let events = Arc::clone(events);
+                cbs.push(Proposal {
+                    is_conf_change: false,
+                    index,
+                    term,
+                    cb: Callback::write(Box::new(move |_| {
+                        events.lock().unwrap().push(Event::Callback(index));
+                    })),
+                    trace_ctx: TraceContext::default(),
+                    propose_time: None,
+                    must_pass_epoch_check: false,
+                });
+            }
+            MsgApply {
+                term,
+                entries,
+                new_role: None,
+                cbs,
+                bucket_meta: None,
+            }
+        }
+
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cdc_id = raftstore::coprocessor::ObserveHandle::new();
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+        applier.observe_info.cdc_id = cdc_id.clone();
+        let epoch = applier.region.get_region_epoch().clone();
+
+        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
+        ctx.set_apply_observer(Box::new(StopCdcOnFirstApply {
+            cdc_id,
+            events: Arc::clone(&events),
+            stopped: false,
+        }));
+
+        // The pass starts observing, so both matched callbacks stay deferred
+        // until the common tail even though the handle stops mid-pass.
+        applier.handle_apply(&mut ctx, prewrite_pass(1, &[6, 7], &events, &epoch));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Apply(6),
+                Event::Apply(7),
+                Event::Callback(6),
+                Event::Callback(7)
+            ],
+        );
+
+        // The next pass snapshots the stopped state and invokes immediately.
+        events.lock().unwrap().clear();
+        applier.handle_apply(&mut ctx, prewrite_pass(1, &[8, 9], &events, &epoch));
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                Event::Apply(8),
+                Event::Callback(8),
+                Event::Apply(9),
+                Event::Callback(9)
+            ],
+        );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Flush,
+        Callback(u64, u64),
+    }
+
+    #[derive(Clone, Default)]
+    struct Events(Arc<Mutex<Vec<Event>>>);
+
+    impl Coprocessor for Events {}
+
+    impl CmdObserver for Events {
+        fn on_flush_applied_cmd_batch(&self, _: ObserveLevel, _: &mut Vec<CmdBatch>) {
+            self.0.lock().unwrap().push(Event::Flush);
+        }
+
+        fn on_applied_current_term(&self, _: StateRole, _: &metapb::Region) {}
+    }
+
+    fn new_applier(region_id: u64, observing: bool) -> Applier {
+        let mut applier = Applier::new_for_test();
+        applier.region.set_id(region_id);
+        applier.peer.set_id(1);
+        applier.peer.set_store_id(1);
+        applier.region.mut_peers().push(applier.peer.clone());
+        applier.region.mut_region_epoch().set_version(1);
+        if observing {
+            applier.observe_info.cdc_id = ObserveHandle::new();
+        }
+        applier
+    }
+
+    fn new_context(engine: Engine, events: &Events) -> ApplyContext {
+        let mut host = CoprocessorHost::default();
+        host.registry
+            .register_cmd_observer(1, BoxCmdObserver::new(events.clone()));
+        ApplyContext::new(engine, None, None, Some(host))
+    }
+
+    // TransferLeader exercises successful command callbacks without requiring a
+    // second engine shard for the context-reuse test.
+    fn new_pass(applier: &mut Applier, events: &Events) -> MsgApply {
+        let region_id = applier.region_id();
+        let entries = (6..=8)
+            .map(|index| {
+                let mut req = RaftCmdRequest::default();
+                req.mut_header().set_region_id(region_id);
+                req.mut_header()
+                    .set_region_epoch(applier.region.get_region_epoch().clone());
+                req.mut_admin_request()
+                    .set_cmd_type(AdminCmdType::TransferLeader);
+                req.mut_admin_request()
+                    .mut_transfer_leader()
+                    .set_peer(applier.peer.clone());
+                let events = events.clone();
+                applier.pending_cmds.append_normal(PendingCmd {
+                    index,
+                    term: 1,
+                    cb: Callback::write(Box::new(move |resp| {
+                        assert!(!resp.response.get_header().has_error());
+                        events
+                            .0
+                            .lock()
+                            .unwrap()
+                            .push(Event::Callback(region_id, index));
+                    })),
+                });
+                Entry {
+                    index,
+                    term: 1,
+                    data: req.write_to_bytes().unwrap().into(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        MsgApply {
+            term: 1,
+            entries,
+            new_role: None,
+            cbs: vec![],
+            bucket_meta: None,
+        }
+    }
+
+    #[test]
+    fn test_cdc_context_reuse_observing_then_unobserved_region() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let events = Events::default();
+        let mut ctx = new_context(engines.kv, &events);
+        for (region_id, observing) in [(1, true), (2, false)] {
+            let mut applier = new_applier(region_id, observing);
+            let mut pass = new_pass(&mut applier, &events);
+            applier.handle_raft_committed_entries(&mut ctx, &mut pass, vec![]);
+            assert!(pass.entries.is_empty());
+            assert!(ctx.deferred_cbs.is_empty());
+            assert!(!ctx.defer_callbacks_for_cdc);
+        }
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [
+                Event::Flush,
+                Event::Callback(1, 6),
+                Event::Callback(1, 7),
+                Event::Callback(1, 8),
+                Event::Callback(2, 6),
+                Event::Callback(2, 7),
+                Event::Callback(2, 8),
+                Event::Flush,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cdc_context_cleanup_after_encryption_pause() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let events = Events::default();
+        let mut ctx = new_context(engines.kv, &events);
+        let mut applier = new_applier(1, true);
+        let mut pass = new_pass(&mut applier, &events);
+        // A nonzero encryption header cannot be resolved by Disabled encryption.
+        pass.entries[1].set_context(ProposalContext::ENCRYPTED.to_vec().into());
+        pass.entries[1].set_data(1u32.to_be_bytes().to_vec().into());
+        applier.handle_raft_committed_entries(&mut ctx, &mut pass, vec![]);
+        assert_eq!(applier.encryption_paused_index(), Some(7));
+        assert!(ctx.deferred_cbs.is_empty());
+        assert!(!ctx.defer_callbacks_for_cdc);
+        assert_eq!(applier.apply_state.applied_index, 6);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [Event::Flush, Event::Callback(1, 6)]
+        );
+        let suffix = applier.paused_apply_queue.queue.front().unwrap();
+        assert_eq!(
+            suffix.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [7, 8]
+        );
+        for index in [7, 8] {
+            assert!(applier.find_callback(index, 1, false).is_some());
+        }
+    }
+
+    #[test]
+    fn test_cdc_context_cleanup_after_peer_removal() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let events = Events::default();
+        let mut ctx = new_context(engines.kv, &events);
+        let mut applier = new_applier(1, true);
+        let mut pass = new_pass(&mut applier, &events);
+        let mut req = RaftCmdRequest::default();
+        req.merge_from_bytes(&pass.entries[1].data).unwrap();
+        let admin = req.mut_admin_request();
+        admin.set_cmd_type(AdminCmdType::ChangePeer);
+        admin
+            .mut_change_peer()
+            .set_change_type(eraftpb::ConfChangeType::RemoveNode);
+        admin.mut_change_peer().set_peer(applier.peer.clone());
+        let mut conf_change = eraftpb::ConfChange::default();
+        conf_change.set_change_type(eraftpb::ConfChangeType::RemoveNode);
+        conf_change.set_node_id(applier.peer.id);
+        conf_change.set_context(req.write_to_bytes().unwrap().into());
+        pass.entries[1].set_entry_type(eraftpb::EntryType::EntryConfChange);
+        pass.entries[1].set_data(conf_change.write_to_bytes().unwrap().into());
+        let cmd = applier.pending_cmds.normals.remove(1).unwrap();
+        applier.pending_cmds.set_conf_change(cmd);
+        applier.handle_raft_committed_entries(&mut ctx, &mut pass, vec![]);
+        assert!(applier.pending_remove);
+        assert!(ctx.deferred_cbs.is_empty());
+        assert!(!ctx.defer_callbacks_for_cdc);
+        assert_eq!(applier.apply_state.applied_index, 7);
+        assert_eq!(
+            *events.0.lock().unwrap(),
+            [Event::Flush, Event::Callback(1, 6), Event::Callback(1, 7)]
+        );
+        assert_eq!(
+            pass.entries.iter().map(|e| e.index).collect::<Vec<_>>(),
+            [8]
+        );
+        assert!(applier.find_callback(8, 1, false).is_some());
     }
 }

@@ -2488,6 +2488,8 @@ fn test_validate_split_region() {
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
     let valid_split_keys = vec![encode_bytes(b"valid_key")];
+    let mut split_key_with_trailing_bytes = encode_bytes(b"valid_key");
+    split_key_with_trailing_bytes.push(0);
 
     // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: invalid split_keys
@@ -2498,6 +2500,10 @@ fn test_validate_split_region() {
             (vec![], "no split key is specified"),
             (vec![vec![]], "split key should not be empty"),
             (vec![b"\xFF\x00".to_vec()], "split key decode failed"),
+            (
+                vec![split_key_with_trailing_bytes],
+                "split key decode failed",
+            ),
         ];
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);

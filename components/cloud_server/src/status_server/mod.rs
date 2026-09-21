@@ -12,10 +12,10 @@ use std::{
     ops,
     str::{self, FromStr},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
@@ -27,6 +27,7 @@ use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
 };
+use file_system::IoType;
 use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
@@ -74,7 +75,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClass;
 use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
@@ -106,7 +107,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::{Builder, Runtime},
     sync::{
-        Notify, OwnedSemaphorePermit, Semaphore,
+        OwnedSemaphorePermit, Semaphore,
         oneshot::{self, Receiver, Sender},
     },
     task::JoinSet,
@@ -245,8 +246,6 @@ const ONLINE_SNAPSHOT_MEMORY_PERMITS: usize =
     ONLINE_SNAPSHOT_MEMORY_BUDGET_BYTES / ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES;
 const ONLINE_SNAPSHOT_PREPARE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ONLINE_SNAPSHOT_BACKUP_TS_TTL: Duration = Duration::from_secs(60 * 60);
-const RESTORE_SHARD_FENCE_TTL: Duration = Duration::from_secs(60);
-const RESTORE_SHARD_FENCE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bounds for caller-controlled online-snapshot waits and renewable
 /// leases. Besides limiting resource retention, these keep durations within
 /// the range supported by platform timers.
@@ -370,190 +369,6 @@ struct OnlineSnapshotAccess {
     snap_access: SnapAccess,
     term: u64,
     _dump_permit: OwnedSemaphorePermit,
-}
-
-struct RestoreShardFence {
-    owner: String,
-    expires_at: StdInstant,
-}
-
-#[derive(Default)]
-struct RestoreShardFenceState {
-    fences: HashMap<u32, RestoreShardFence>,
-    active_requests: HashMap<u32, usize>,
-}
-
-#[derive(Default)]
-struct RestoreShardFenceRegistry {
-    state: Mutex<RestoreShardFenceState>,
-    drained: Notify,
-}
-
-impl RestoreShardFenceRegistry {
-    fn expires_at(ttl: Duration) -> std::result::Result<StdInstant, String> {
-        StdInstant::now()
-            .checked_add(ttl)
-            .ok_or_else(|| "restore shard fence TTL is too large".to_owned())
-    }
-
-    fn remove_expired(state: &mut RestoreShardFenceState, keyspace_id: u32) {
-        if state
-            .fences
-            .get(&keyspace_id)
-            .is_some_and(|fence| fence.expires_at <= StdInstant::now())
-        {
-            state.fences.remove(&keyspace_id);
-        }
-    }
-
-    fn install(
-        &self,
-        keyspace_id: u32,
-        owner: &str,
-        ttl: Duration,
-    ) -> std::result::Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        if let Some(fence) = state.fences.get(&keyspace_id) {
-            if fence.owner != owner {
-                return Err(format!(
-                    "keyspace {} is fenced by another owner",
-                    keyspace_id
-                ));
-            }
-        }
-        let expires_at = Self::expires_at(ttl)?;
-        state.fences.insert(
-            keyspace_id,
-            RestoreShardFence {
-                owner: owner.to_owned(),
-                expires_at,
-            },
-        );
-        Ok(())
-    }
-
-    fn renew(
-        &self,
-        keyspace_id: u32,
-        owner: &str,
-        ttl: Duration,
-    ) -> std::result::Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        match state.fences.get_mut(&keyspace_id) {
-            Some(fence) if fence.owner == owner => {
-                fence.expires_at = Self::expires_at(ttl)?;
-                Ok(())
-            }
-            Some(_) => Err(format!(
-                "keyspace {} is fenced by another owner",
-                keyspace_id
-            )),
-            None => Err(format!(
-                "keyspace {} fence is missing or expired",
-                keyspace_id
-            )),
-        }
-    }
-
-    fn remove(&self, keyspace_id: u32, owner: &str) -> std::result::Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        match state.fences.get(&keyspace_id) {
-            Some(fence) if fence.owner == owner => {
-                state.fences.remove(&keyspace_id);
-                Ok(())
-            }
-            Some(_) => Err(format!(
-                "keyspace {} is fenced by another owner",
-                keyspace_id
-            )),
-            None => Ok(()),
-        }
-    }
-
-    fn is_fenced(&self, keyspace_id: u32) -> bool {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        state.fences.contains_key(&keyspace_id)
-    }
-
-    fn try_enter_restore(
-        self: &Arc<Self>,
-        keyspace_id: u32,
-    ) -> std::result::Result<RestoreShardActivityGuard, String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        if state.fences.contains_key(&keyspace_id) {
-            return Err(format!(
-                "RestoreShard is temporarily fenced for keyspace {}",
-                keyspace_id
-            ));
-        }
-        *state.active_requests.entry(keyspace_id).or_default() += 1;
-        Ok(RestoreShardActivityGuard {
-            registry: self.clone(),
-            keyspace_id,
-        })
-    }
-
-    fn is_drained(&self, keyspace_id: u32) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .active_requests
-            .get(&keyspace_id)
-            .copied()
-            .unwrap_or_default()
-            == 0
-    }
-
-    async fn wait_drained(&self, keyspace_id: u32, timeout: Duration) -> bool {
-        let start = StdInstant::now();
-        loop {
-            let notified = self.drained.notified();
-            if self.is_drained(keyspace_id) {
-                return true;
-            }
-            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
-                return false;
-            };
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                return false;
-            }
-        }
-    }
-}
-
-struct RestoreShardActivityGuard {
-    registry: Arc<RestoreShardFenceRegistry>,
-    keyspace_id: u32,
-}
-
-impl Drop for RestoreShardActivityGuard {
-    fn drop(&mut self) {
-        let mut state = self.registry.state.lock().unwrap();
-        let active = state
-            .active_requests
-            .get_mut(&self.keyspace_id)
-            .expect("RestoreShard activity counter must exist");
-        *active -= 1;
-        if *active == 0 {
-            state.active_requests.remove(&self.keyspace_id);
-            drop(state);
-            self.registry.drained.notify_waiters();
-        }
-    }
-}
-
-fn restore_shard_keyspace_id(cs: &kvenginepb::ChangeSet) -> Option<u32> {
-    let snapshot = if cs.has_restore_shard() {
-        cs.get_restore_shard()
-    } else {
-        cs.get_snapshot()
-    };
-    ApiV2::get_u32_keyspace_id_by_key(snapshot.get_outer_start())
 }
 
 pub struct StatusServer {
@@ -1070,7 +885,8 @@ impl StatusServer {
 
     // URI: /kvengine/storage_class_status
     // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
-    // Collect the applied storage class status of the local table replicas.
+    // Collect local replicas whose immediate tier matches the target and which
+    // have no pending or transiting entry in the schema worker.
     fn collect_storage_class_status(
         req: Request<Body>,
         ctx: &StatusContext,
@@ -1095,9 +911,8 @@ impl StatusServer {
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
         let target = match query_pairs.get("target").unwrap().as_ref() {
-            "IA" => StorageClassSpec::from(StorageClass::Ia),
-            // CSE represents STANDARD by omitting the storage class property.
-            "STANDARD" => StorageClassSpec::default(),
+            "IA" => StorageClass::Ia,
+            "STANDARD" => StorageClass::Standard,
             target => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
@@ -1264,92 +1079,6 @@ impl StatusServer {
         Ok(Response::new(Body::empty()))
     }
 
-    // PUT/DELETE /restore-shard/fence/<keyspace_id>?owner=xxx
-    //
-    // The caller installs this lease on every TiKV Store. Installing a lease
-    // rejects new RestoreShard requests first, then waits for requests already
-    // in flight on this Store to drain.
-    async fn handle_restore_shard_fence(
-        req: Request<Body>,
-        ctx: StatusContext,
-    ) -> hyper::Result<Response<Body>> {
-        let method = req.method().clone();
-        let keyspace_id = match get_last_path_segment(req.uri().path()).parse::<u32>() {
-            Ok(keyspace_id) if keyspace_id > 0 => keyspace_id,
-            _ => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    "valid keyspace id is required",
-                ));
-            }
-        };
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-        let Some(owner) = query_pairs.get("owner").filter(|owner| !owner.is_empty()) else {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "owner is required"));
-        };
-
-        if method == Method::DELETE {
-            return Ok(match ctx.restore_shard_fences.remove(keyspace_id, owner) {
-                Ok(()) => Response::builder().body(Body::empty()).unwrap(),
-                Err(err) => make_response(StatusCode::CONFLICT, err),
-            });
-        }
-
-        let ttl = match get_bounded_duration_param(
-            &query_pairs,
-            "ttl_secs",
-            RESTORE_SHARD_FENCE_TTL,
-            ONLINE_SNAPSHOT_MAX_TTL,
-        ) {
-            Ok(ttl) => ttl,
-            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
-        };
-        let wait_timeout = match get_bounded_duration_param(
-            &query_pairs,
-            "wait_timeout_secs",
-            RESTORE_SHARD_FENCE_WAIT_TIMEOUT,
-            ONLINE_SNAPSHOT_MAX_WAIT_TIMEOUT,
-        ) {
-            Ok(wait_timeout) => wait_timeout,
-            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
-        };
-        let renew = get_bool_param(&query_pairs, "renew").unwrap_or(false);
-        if renew {
-            return Ok(
-                match ctx.restore_shard_fences.renew(keyspace_id, owner, ttl) {
-                    Ok(()) => Response::new(Body::empty()),
-                    Err(err) => make_response(StatusCode::PRECONDITION_FAILED, err),
-                },
-            );
-        }
-        if let Err(err) = ctx.restore_shard_fences.install(keyspace_id, owner, ttl) {
-            return Ok(make_response(StatusCode::CONFLICT, err));
-        }
-        if !ctx
-            .restore_shard_fences
-            .wait_drained(keyspace_id, wait_timeout)
-            .await
-        {
-            let _ = ctx.restore_shard_fences.remove(keyspace_id, owner);
-            return Ok(make_response(
-                StatusCode::REQUEST_TIMEOUT,
-                format!(
-                    "timed out waiting for in-flight RestoreShard requests on keyspace {}",
-                    keyspace_id
-                ),
-            ));
-        }
-        // Draining may consume most of a short lease. Refresh it only after
-        // the old RestoreShard requests are gone so a successful response
-        // always grants the caller a complete TTL window.
-        if let Err(err) = ctx.restore_shard_fences.renew(keyspace_id, owner, ttl) {
-            return Ok(make_response(StatusCode::PRECONDITION_FAILED, err));
-        }
-
-        Ok(Response::new(Body::empty()))
-    }
-
     async fn check_kvengine_shard_leader(
         ctx: StatusContext,
         shard_id: u64,
@@ -1393,22 +1122,13 @@ impl StatusServer {
         ))
     }
 
-    fn validate_online_snapshot_shard(
-        ctx: &StatusContext,
-        shard: &Shard,
-    ) -> std::result::Result<(), String> {
+    fn validate_online_snapshot_shard(shard: &Shard) -> std::result::Result<(), String> {
         let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.outer_start.as_ref())
         else {
             return Err("online snapshot requires an API-v2 keyspace".to_string());
         };
         if ApiV2::is_default_keyspace(keyspace_id) {
             return Err("online snapshot does not support the default keyspace".to_string());
-        }
-        if !ctx.restore_shard_fences.is_fenced(keyspace_id) {
-            return Err(format!(
-                "RestoreShard fence is not installed for keyspace {}",
-                keyspace_id
-            ));
         }
         Ok(())
     }
@@ -1474,7 +1194,7 @@ impl StatusServer {
             .kvengine
             .get_shard_with_ver(request.shard_id, request.shard_ver)
             .map_err(|err| make_response(StatusCode::NOT_FOUND, err.to_string()))?;
-        Self::validate_online_snapshot_shard(&ctx, &shard)
+        Self::validate_online_snapshot_shard(&shard)
             .map_err(|err| make_response(StatusCode::PRECONDITION_FAILED, err))?;
 
         let store_id = ctx.kvengine.get_engine_id();
@@ -1873,13 +1593,20 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
-                let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
+                let cloud_store = CloudStore::new(
+                    region_snapshot,
+                    start_ts,
+                    TsSet::default(),
+                    TsSet::default(),
+                    true,
+                    false,
+                    Default::default(),
+                );
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-                    .check_locks_in_range(&outer_start, &outer_end, false)
+                    .check_locks_in_range(&outer_start, &outer_end, false, false)
                     .map_err(tikv::coprocessor::Error::from);
                 let lock_check_result = match &lock_check_res {
                     Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
@@ -3539,6 +3266,26 @@ impl StatusServer {
                 )
                 .await
             }
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                encryption_meta::derive_switch_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_context,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
         };
 
         // Handle derive result
@@ -3817,20 +3564,6 @@ impl StatusServer {
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
 
-        let _restore_activity_guard = if let Some(keyspace_id) = restore_shard_keyspace_id(&req.cs)
-        {
-            match ctx.restore_shard_fences.try_enter_restore(keyspace_id) {
-                Ok(guard) => Some(guard),
-                Err(err) => {
-                    warn!("[{}] reject restore shard because keyspace is fenced", tag;
-                            "keyspace_id" => keyspace_id);
-                    return Ok(make_response(StatusCode::CONFLICT, err));
-                }
-            }
-        } else {
-            None
-        };
-
         if let Err(errpb) = check_available_space(&ctx.kvengine) {
             warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
             return Ok(make_errpb_response(
@@ -3915,7 +3648,7 @@ impl StatusServer {
                 return Ok(bad_request_resp("file_id not found"));
             }
         };
-        let schema_file = match ctx.kvengine.load_schema_file(file_id).await {
+        let schema_file = match ctx.kvengine.load_schema_file(file_id, IoType::Other).await {
             Ok(file) => file,
             Err(e) => {
                 let msg = format!("failed to load schema file {:?}", e);
@@ -4706,7 +4439,6 @@ impl StatusServer {
                 ONLINE_SNAPSHOT_MEMORY_PERMITS,
             )),
             online_snapshot_prepared_ts: AtomicU64::new(0),
-            restore_shard_fences: Arc::new(RestoreShardFenceRegistry::default()),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
@@ -4864,11 +4596,6 @@ impl StatusServer {
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
                                 Self::restore_shard(req, ctx).await
                             }
-                            (Method::PUT | Method::DELETE, path)
-                                if path.starts_with("/restore-shard/fence/") =>
-                            {
-                                Self::handle_restore_shard_fence(req, ctx).await
-                            }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
                             }
@@ -5024,7 +4751,6 @@ struct StatusContextInner {
     online_snapshot_dump_semaphore: Arc<Semaphore>,
     online_snapshot_memory_semaphore: Arc<Semaphore>,
     online_snapshot_prepared_ts: AtomicU64,
-    restore_shard_fences: Arc<RestoreShardFenceRegistry>,
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
@@ -5638,7 +5364,6 @@ mod tests {
         time::Duration,
     };
 
-    use api_version::ApiV2;
     use bytes::Bytes;
     use hyper::{
         Body, Client, Request, Server,
@@ -5653,9 +5378,8 @@ mod tests {
         DfsFileReadAdmissionGuard, DfsFileReadRangeError, DfsFileReadRequestGuard,
         ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES, ONLINE_SNAPSHOT_MAX_TTL,
         ONLINE_SNAPSHOT_MEMORY_PERMITS, ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES,
-        RestoreShardFenceRegistry, get_bounded_duration_param, get_first_path_segment,
-        get_optional_uint_param, online_snapshot_dump_concurrency, online_snapshot_memory_permits,
-        restore_shard_keyspace_id,
+        get_bounded_duration_param, get_first_path_segment, get_optional_uint_param,
+        online_snapshot_dump_concurrency, online_snapshot_memory_permits,
     };
     use crate::StatusServer;
 
@@ -5791,82 +5515,6 @@ mod tests {
             online_snapshot_memory_permits(usize::MAX),
             ONLINE_SNAPSHOT_MEMORY_PERMITS as u32
         );
-    }
-
-    #[tokio::test]
-    async fn test_restore_shard_fence_blocks_new_requests_and_drains_old_ones() {
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.mut_restore_shard()
-            .set_outer_start(ApiV2::get_keyspace_prefix_by_id(42));
-        assert_eq!(restore_shard_keyspace_id(&cs), Some(42));
-
-        let registry = Arc::new(RestoreShardFenceRegistry::default());
-        let active = registry.try_enter_restore(42).unwrap();
-
-        registry
-            .install(42, "branch-attempt", Duration::from_secs(10))
-            .unwrap();
-        assert!(registry.try_enter_restore(42).is_err());
-
-        let wait_registry = registry.clone();
-        let waiter =
-            tokio::spawn(
-                async move { wait_registry.wait_drained(42, Duration::from_secs(1)).await },
-            );
-        drop(active);
-        assert!(waiter.await.unwrap());
-
-        registry
-            .renew(42, "branch-attempt", Duration::from_secs(10))
-            .unwrap();
-        assert!(
-            registry
-                .install(42, "other-attempt", Duration::from_secs(10))
-                .is_err()
-        );
-        registry.remove(42, "branch-attempt").unwrap();
-        assert!(
-            registry
-                .renew(42, "branch-attempt", Duration::from_secs(10))
-                .is_err()
-        );
-        drop(registry.try_enter_restore(42).unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_restore_shard_fence_cannot_be_renewed_after_expiry() {
-        let registry = Arc::new(RestoreShardFenceRegistry::default());
-        let active = registry.try_enter_restore(42).unwrap();
-        registry
-            .install(42, "branch-attempt", Duration::from_millis(1))
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        drop(active);
-        assert!(registry.wait_drained(42, Duration::from_secs(1)).await);
-        assert!(
-            registry
-                .renew(42, "branch-attempt", Duration::from_secs(10))
-                .is_err()
-        );
-        drop(registry.try_enter_restore(42).unwrap());
-    }
-
-    #[test]
-    fn test_restore_shard_fence_rejects_timer_overflow() {
-        let registry = RestoreShardFenceRegistry::default();
-        let overflowing_ttl = Duration::from_secs(u64::MAX);
-
-        registry
-            .install(42, "branch-attempt", overflowing_ttl)
-            .unwrap_err();
-        registry
-            .install(42, "branch-attempt", Duration::from_secs(10))
-            .unwrap();
-        registry
-            .renew(42, "branch-attempt", overflowing_ttl)
-            .unwrap_err();
-        assert!(registry.is_fenced(42));
     }
 
     #[test]

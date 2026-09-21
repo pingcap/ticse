@@ -697,6 +697,7 @@ impl CompactWorker {
                 &mut file,
                 &self.buf,
                 rate_limiter,
+                file_system::IoType::Compaction,
                 WRITE_RLOG_BATCH_SIZE,
             )?;
             let remained_size = self.buf.len() - synced_size;

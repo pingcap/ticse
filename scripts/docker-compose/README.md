@@ -5,9 +5,14 @@ This directory starts a local non-TLS TiDB NextGen cluster with one PD, three Ti
 ## Start
 
 ```bash
+compose_ref=$(git symbolic-ref --quiet --short HEAD || git rev-parse --short HEAD)
+compose_ref=$(printf '%s' "$compose_ref" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9_-]/-/g' | cut -c1-80)
+export COMPOSE_PROJECT_NAME="tikv-$(id -u)-${compose_ref}"
 cd scripts/docker-compose
 docker compose up -d
 ```
+
+Keep `COMPOSE_PROJECT_NAME` set for all commands below. It groups containers, networks, and volumes by Unix user and branch, so commits on that branch reuse the cluster. No ports are published to the host.
 
 ## Resource Limits
 
@@ -27,20 +32,14 @@ Docker Engine and cgroups-v2/rootful Podman apply these limits. Rootless Podman 
 From the repository root, build debug `tikv-server` and `tikv-worker` binaries and place them into a local image based on the release NextGen TiKV image:
 
 ```bash
+export TIKV_COMPOSE_IMAGE="tikv:${COMPOSE_PROJECT_NAME:?}-debug"
 make build-compose-tikv-image
-```
-
-By default this builds:
-
-```text
-tikv:compose-debug
 ```
 
 Run the compose cluster with that image:
 
 ```bash
 cd scripts/docker-compose
-export TIKV_COMPOSE_IMAGE=tikv:compose-debug
 docker compose down
 docker compose up -d
 ```
@@ -66,16 +65,16 @@ The first command stops containers but keeps volumes. The second command removes
 
 ## Connect
 
-System keyspace TiDB:
+Run a temporary MySQL client on the project network. System keyspace TiDB:
 
 ```bash
-mysql -h 127.0.0.1 -P 4000 -u root
+docker run --rm -it --network "${COMPOSE_PROJECT_NAME:?}_default" --entrypoint mysql mysql:8.0 -h tidb-system -P 4000 -u root
 ```
 
 Normal keyspace TiDB:
 
 ```bash
-mysql -h 127.0.0.1 -P 4001 -u root
+docker run --rm -it --network "${COMPOSE_PROJECT_NAME:?}_default" --entrypoint mysql mysql:8.0 -h tidb-normal -P 4000 -u root
 ```
 
 Smoke SQL for both:
