@@ -71,9 +71,9 @@ use rfstore::store::Transport;
 use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
-        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines, LocalReader,
-        MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator, RaftBatchSystem,
-        ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
+        AutoSplitController, BlackList, CheckLeaderRunner, ColdRegionPolicy, Engines,
+        LeaderTransferAdmission, LocalReader, MetaChangeListener, PENDING_MSG_CAP, PdIdAllocator,
+        RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg, TxnFileLockResolveLimiter,
         TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
@@ -92,7 +92,10 @@ use tikv::{
     storage::{
         SCHED_WRITE_FLOW_GAUGE,
         config_manager::StorageConfigManager,
-        txn::flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
+        txn::{
+            flow_controller::{CLOUD_MIN_THROTTLE_SPEED, FlowController},
+            scheduler::PendingWriteCapacity,
+        },
     },
     tikv_build_version,
 };
@@ -152,6 +155,23 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
+
+struct StorageLeaderTransferAdmission {
+    scheduler: PendingWriteCapacity,
+    read_pool: tikv::read_pool::ReadPoolHandle,
+}
+
+impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
+    fn reject_reason(&self) -> Option<&'static str> {
+        if self.scheduler.is_full() {
+            Some("scheduler pending write bytes")
+        } else if self.read_pool.is_full() {
+            Some("unified read pool full")
+        } else {
+            None
+        }
+    }
+}
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
 
 /// Startup-fixed compatibility runtime for admission mechanisms that predate
@@ -249,6 +269,8 @@ impl LegacyAdmissionRuntime {
 pub struct TestExport {
     // These hooks may be set before `run`.
     pub on_cdc_creation: Option<Box<dyn FnOnce(CdcCreationContext<'_>)>>,
+    /// Override the Store-level leader-transfer admission source.
+    pub leader_transfer_admission: Option<Arc<dyn LeaderTransferAdmission>>,
     // Override the transport used for server cluster.
     pub override_transport: Option<Box<dyn FnOnce(CloudServerTransport) -> Box<dyn Transport>>>,
 }
@@ -311,6 +333,12 @@ impl TikvServer {
     /// Used for testing in-memory pessimistic locks.
     pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
         self.raft_kv.as_ref()?.get_txn_ext(region_id)
+    }
+
+    pub fn has_leader_transfer_admission(&self) -> bool {
+        self.servers
+            .as_ref()
+            .is_some_and(|servers| servers.node.has_leader_transfer_admission())
     }
 }
 
@@ -1055,6 +1083,11 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
+        let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission {
+            scheduler: storage.get_scheduler().pending_write_capacity(),
+            read_pool: unified_read_pool.handle(),
+        });
+
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
             .register(self.coprocessor_host.as_mut().unwrap());
 
@@ -1091,6 +1124,14 @@ impl TikvServer {
             self.background_worker.clone(),
             tikv_build_version(),
         );
+        #[cfg(feature = "testexport")]
+        let leader_transfer_admission = self
+            .test_export
+            .leader_transfer_admission
+            .take()
+            .unwrap_or(leader_transfer_admission);
+        node.mut_raft_batch_system()
+            .set_leader_transfer_admission(leader_transfer_admission);
         info!("bootstrap store");
         node.try_bootstrap_store(self.raw_engines.clone())
             .unwrap_or_else(|e| fatal!("failed to bootstrap node id: {}", e));

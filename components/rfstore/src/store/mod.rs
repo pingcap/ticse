@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2023 PingCAP, Inc.
 
+pub mod admission;
 pub mod apply;
 pub mod bootstrap;
 pub mod cmd_resp;
@@ -38,6 +39,7 @@ mod tests;
 #[cfg(test)]
 pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+pub use admission::*;
 pub use apply::*;
 pub use bootstrap::*;
 pub use config::*;

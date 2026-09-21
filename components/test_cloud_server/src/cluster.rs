@@ -1479,6 +1479,13 @@ impl ServerCluster {
         // Get TxnExt from the server
         server.get_txn_ext(region_id)
     }
+
+    /// Returns whether every running Store installed leader-transfer admission.
+    pub fn all_stores_have_leader_transfer_admission(&self) -> bool {
+        self.servers
+            .values()
+            .all(TikvServer::has_leader_transfer_admission)
+    }
 }
 
 impl Drop for ServerCluster {

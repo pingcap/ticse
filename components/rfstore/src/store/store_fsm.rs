@@ -114,6 +114,8 @@ pub struct RaftBatchSystem {
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
     apply_pool: Option<tikv_util::yatp_pool::FuturePool>,
+    leader_transfer_admission: Option<LeaderTransferAdmissionRef>,
+    leader_transfer_admission_installed: bool,
 }
 
 impl RaftBatchSystem {
@@ -132,7 +134,24 @@ impl RaftBatchSystem {
             join_handles: vec![],
             io_sender: None,
             apply_pool: None,
+            leader_transfer_admission: None,
+            leader_transfer_admission_installed: false,
         }
+    }
+
+    /// Installs the Store-level capacity source used by target Leader
+    /// admission.
+    pub fn set_leader_transfer_admission(&mut self, admission: LeaderTransferAdmissionRef) {
+        assert!(self.workers.is_none(), "admission must be set before spawn");
+        self.leader_transfer_admission_installed = true;
+        self.leader_transfer_admission = Some(admission);
+    }
+
+    /// Returns whether a Store-level admission source was installed before
+    /// spawn.
+    #[cfg(feature = "testexport")]
+    pub fn has_leader_transfer_admission(&self) -> bool {
+        self.leader_transfer_admission_installed
     }
 
     pub fn router(&self) -> RaftRouter {
@@ -161,6 +180,10 @@ impl RaftBatchSystem {
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
+        let leader_transfer_admission = self
+            .leader_transfer_admission
+            .take()
+            .unwrap_or_else(|| Arc::new(AllowLeaderTransfer));
 
         let kvdb_dirs = engines.kv.db_dirs();
         let kvdb_wal_dir = engines.kv.wal_dir();
@@ -303,6 +326,7 @@ impl RaftBatchSystem {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
             })),
+            leader_transfer_admission,
         };
         let mut region_peers = {
             let mut store_meta_guard = store_meta.lock().unwrap();
@@ -1225,6 +1249,7 @@ pub(crate) struct GlobalContext {
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
     pub(crate) last_raft_append_success_at_millis: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
+    pub(crate) leader_transfer_admission: LeaderTransferAdmissionRef,
 }
 
 pub(crate) struct BusyApplyStatus {
@@ -3470,7 +3495,7 @@ impl<'a> StoreMsgHandler<'a> {
                         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
                         // Verify term hasn't changed since the command was proposed
                         if term == peer_fsm.peer.term() {
-                            peer_fsm.peer.ack_transfer_leader_msg();
+                            peer_fsm.peer.ack_transfer_leader_msg(&self.ctx.raft_ctx);
                         }
                     }
                     ExecResult::SyncEncryptionMeta { region_id } => {

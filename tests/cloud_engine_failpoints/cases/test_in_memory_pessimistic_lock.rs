@@ -1,10 +1,21 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::mpsc::channel, thread, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::channel,
+    },
+    thread,
+    time::Duration,
+};
 
 use kvproto::kvrpcpb::{self, Op};
 use raftstore::store::LocksStatus;
-use test_cloud_server::{cluster::ServerCluster, util::scan_locks_from_storage};
+use rfstore::store::LeaderTransferAdmission;
+use test_cloud_server::{
+    ServerClusterBuilder, cluster::ServerCluster, util::scan_locks_from_storage,
+};
 use test_pd_client::PdClientExt;
 use tikv_util::{config::ReadableDuration, defer, info};
 use txn_types::{Key, PessimisticLock};
@@ -23,6 +34,101 @@ fn must_unlocked(client: &mut test_cloud_server::client::ClusterClient, key: &[u
             info.get_lock()
         );
     }
+}
+
+#[test]
+fn test_production_leader_transfer_admission_is_installed() {
+    test_util::init_log_for_test();
+
+    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+    assert!(cluster.all_stores_have_leader_transfer_admission());
+}
+
+/// A rejected fence ACK must leave the PD transfer operator pending until the
+/// Store becomes admissible, after which the retry must preserve the lock.
+#[test]
+fn test_transfer_leader_fence_admission_retry_persists_locks() {
+    test_util::init_log_for_test();
+
+    struct ToggleAdmission {
+        blocked: Arc<AtomicBool>,
+        checks: Arc<AtomicUsize>,
+    }
+    impl LeaderTransferAdmission for ToggleAdmission {
+        fn reject_reason(&self) -> Option<&'static str> {
+            self.checks.fetch_add(1, Ordering::Relaxed);
+            self.blocked
+                .load(Ordering::Relaxed)
+                .then_some("test backpressure")
+        }
+    }
+
+    let blocked = Arc::new(AtomicBool::new(true));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let admission = Arc::new(ToggleAdmission {
+        blocked: blocked.clone(),
+        checks: checks.clone(),
+    });
+    let nodes = alloc_node_id_vec(3);
+    let cluster = ServerClusterBuilder::new(nodes, |_, cfg| {
+        cfg.pessimistic_txn.pipelined = true;
+        cfg.pessimistic_txn.in_memory = true;
+    })
+    .before_run_server(move |_, server| {
+        server.test_export.leader_transfer_admission =
+            Some(admission.clone() as Arc<dyn LeaderTransferAdmission>);
+    })
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+
+    let mut client = cluster.new_client();
+    let key = i_to_key(0);
+    let region = client.get_region_by_key(&key);
+    let old_leader = cluster.leader_of_region(region.id).unwrap();
+    let target = region
+        .peers
+        .iter()
+        .find(|peer| peer.get_id() != old_leader.get_id())
+        .cloned()
+        .unwrap();
+
+    let lock = PessimisticLock {
+        primary: key.clone().into_boxed_slice(),
+        start_ts: 10.into(),
+        ttl: 3000,
+        for_update_ts: 20.into(),
+        min_commit_ts: 30.into(),
+        last_change_ts: 15.into(),
+        versions_to_last_change: 3,
+    };
+    cluster
+        .get_txn_ext(region.id)
+        .unwrap()
+        .pessimistic_locks
+        .write()
+        .insert(vec![(Key::from_raw(&key), lock)])
+        .unwrap();
+
+    // The target applies the fence but withholds its ACK while the Store is
+    // blocked, so PD must keep the transfer operator pending.
+    cluster
+        .get_pd_client()
+        .transfer_leader(region.id, target.clone(), vec![]);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        cluster.leader_of_region(region.id),
+        Some(old_leader.clone())
+    );
+    assert!(checks.load(Ordering::Relaxed) > 0);
+
+    // Once admission recovers, the existing TillSuccess operator retry must
+    // complete the transfer and the fenced lock must be in storage.
+    blocked.store(false, Ordering::Relaxed);
+    assert!(cluster.wait_leader(region.id, target, Duration::from_secs(10)));
+    let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
+    assert!(!has_remain);
+    assert!(storage_locks.iter().any(|(_, lock)| lock.ts == 10.into()));
 }
 
 #[test]

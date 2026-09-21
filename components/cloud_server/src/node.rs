@@ -234,6 +234,11 @@ impl Node {
     pub fn mut_raft_batch_system(&mut self) -> &mut RaftBatchSystem {
         &mut self.system
     }
+
+    #[cfg(feature = "testexport")]
+    pub fn has_leader_transfer_admission(&self) -> bool {
+        self.system.has_leader_transfer_admission()
+    }
     // check store, return store id for the engine.
     // If the store is not bootstrapped, use INVALID_ID.
     fn check_store(&self, engines: &Engines) -> Result<u64> {

@@ -1169,6 +1169,25 @@ pub enum ReadPoolHandle {
 }
 
 impl ReadPoolHandle {
+    /// Returns whether a normal-priority task would be rejected by the pool.
+    pub fn is_full(&self) -> bool {
+        match self {
+            ReadPoolHandle::FuturePools {
+                read_pool_normal, ..
+            } => read_pool_normal.is_full(),
+            ReadPoolHandle::Yatp {
+                running_tasks,
+                max_tasks,
+                ..
+            }
+            | ReadPoolHandle::Tokio {
+                running_tasks,
+                max_tasks,
+                ..
+            } => running_tasks.get() as usize >= max_tasks.load(Ordering::Relaxed),
+        }
+    }
+
     pub fn spawn<F>(
         &self,
         f: F,
@@ -1326,8 +1345,8 @@ impl ReadPoolHandle {
             ReadPoolHandle::Tokio {
                 handle,
                 running_tasks,
-                max_tasks,
                 task_monitor,
+                max_tasks,
                 ..
             } => {
                 let running_tasks = running_tasks.clone();

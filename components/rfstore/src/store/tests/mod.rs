@@ -241,6 +241,7 @@ fn new_test_raft_ctx(
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),
         })),
+        leader_transfer_admission: Arc::new(AllowLeaderTransfer),
     };
     RaftContext::new(global_ctx, WorkerType::Main)
 }

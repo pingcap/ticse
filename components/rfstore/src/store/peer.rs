@@ -4235,7 +4235,11 @@ impl Peer {
     /// The message includes TRANSFER_LEADER_COMMAND_REPLY_CTX so the leader
     /// can distinguish this from a regular pre-transfer ACK and know it's
     /// safe to proceed with the actual leadership transfer.
-    pub(crate) fn ack_transfer_leader_msg(&mut self) {
+    pub(crate) fn ack_transfer_leader_msg(&mut self, ctx: &RaftContext) {
+        if let Some(reason) = self.check_leader_transfer_admission(ctx) {
+            info!("reject transfer leader fence ACK"; "tag" => self.tag(), "reason" => reason);
+            return;
+        }
         let mut msg = eraftpb::Message::new();
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
@@ -4244,6 +4248,13 @@ impl Peer {
         msg.set_log_term(self.term());
         msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
         self.raft_group.raft.msgs.push(msg);
+    }
+
+    pub(crate) fn check_leader_transfer_admission(
+        &self,
+        ctx: &RaftContext,
+    ) -> Option<&'static str> {
+        ctx.global.leader_transfer_admission.reject_reason()
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
@@ -4881,18 +4892,20 @@ impl Peer {
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
-        _ctx: &mut RaftContext,
+        ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
-        if pending_snapshot || msg.get_from() != self.leader_id() {
+        let admission_reason = self.check_leader_transfer_admission(ctx);
+        if pending_snapshot || msg.get_from() != self.leader_id() || admission_reason.is_some() {
             info!(
                 "reject transferring leader";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
                 "from" => msg.get_from(),
                 "pending_snapshot" => pending_snapshot,
+                "admission_reason" => admission_reason,
             );
             return;
         }

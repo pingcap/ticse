@@ -77,6 +77,11 @@ impl FuturePool {
         self.inner.get_running_task_count()
     }
 
+    /// Returns whether the pool would reject another normal task.
+    pub fn is_full(&self) -> bool {
+        self.inner.is_full()
+    }
+
     /// Spawns a future in the pool.
     pub fn spawn<F>(&self, future: F) -> Result<(), Full>
     where
@@ -146,6 +151,10 @@ impl PoolInner {
         // As long as different future pool has different name prefix, we can safely use
         // the value in metrics.
         self.env.metrics_running_task_count.get() as usize
+    }
+
+    fn is_full(&self) -> bool {
+        self.max_tasks != usize::MAX && self.get_running_task_count() >= self.max_tasks
     }
 
     fn gate_spawn(&self) -> Result<(), Full> {

@@ -371,7 +371,7 @@ struct SchedulerInner<L: LockManager> {
     background_pool: Arc<tikv_util::worker_pool::WorkerPool>,
 
     // used to control write flow
-    running_write_bytes: CachePadded<AtomicUsize>,
+    running_write_bytes: Arc<CachePadded<AtomicUsize>>,
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
@@ -619,9 +619,31 @@ pub struct Scheduler<E: Engine, L: LockManager> {
     _engine: PhantomData<E>,
 }
 
+/// Read-only view of the scheduler's existing Store-wide pending-write budget.
+pub struct PendingWriteCapacity {
+    bytes: Arc<CachePadded<AtomicUsize>>,
+    threshold: usize,
+}
+
+impl PendingWriteCapacity {
+    /// Uses the same byte count and limit as scheduler ingress backpressure.
+    pub fn is_full(&self) -> bool {
+        self.bytes.load(Ordering::Acquire) >= self.threshold
+    }
+}
+
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
+    /// Returns whether the existing global pending-write backpressure is
+    /// active.
+    pub fn pending_write_capacity(&self) -> PendingWriteCapacity {
+        PendingWriteCapacity {
+            bytes: self.inner.running_write_bytes.clone(),
+            threshold: self.inner.sched_pending_write_threshold,
+        }
+    }
+
     fn mark_txn_file_pessimistic_locks_deleted(
         start_ts: TimeStamp,
         pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
@@ -691,7 +713,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
-            running_write_bytes: AtomicUsize::new(0).into(),
+            running_write_bytes: Arc::new(AtomicUsize::new(0).into()),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
             sched_pending_write_threshold_per_keyspace,
@@ -2897,6 +2919,20 @@ mod tests {
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+    }
+
+    #[test]
+    fn test_pending_write_capacity_tracks_existing_budget() {
+        let (scheduler, _engine) = new_test_scheduler_with_pending_write_threshold(100, 1);
+        let capacity = scheduler.pending_write_capacity();
+        assert!(!capacity.is_full());
+        scheduler.inner.inc_running_write_bytes(1, 99);
+        assert!(!capacity.is_full());
+        scheduler.inner.inc_running_write_bytes(2, 1);
+        assert!(capacity.is_full());
+        scheduler.inner.dec_running_write_bytes(2, 1);
+        assert!(!capacity.is_full());
+        scheduler.inner.dec_running_write_bytes(1, 99);
     }
 
     fn context_with_keyspace_id(keyspace_id: u32) -> Context {
