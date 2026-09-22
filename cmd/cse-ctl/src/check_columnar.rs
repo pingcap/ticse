@@ -217,6 +217,7 @@ async fn check_columnar(
     let ia_config = IaConfig {
         mem_cap: AbsoluteOrPercentSize::Percent(5.0),
         disk_cap: AbsoluteOrPercentSize::Percent(50.0),
+        dynamic_capacity: false,
         ..Default::default()
     };
     let ia_mgr = build_ia_mgr(
