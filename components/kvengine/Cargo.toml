@@ -39,6 +39,7 @@ bstr = { workspace = true }
 bytemuck = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 clara_fts = { workspace = true }
 cloud_encryption = { workspace = true }
 codec = { workspace = true }
@@ -58,6 +59,7 @@ filetime = { workspace = true }
 fs2 = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
+gcp = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }

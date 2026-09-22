@@ -566,6 +566,13 @@ pub struct Config {
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
+    /// Enables CMEK data-key auto-rotation tasks on this store. Defaults to
+    /// false. Keyspaces must also opt in through their PD rotation-period
+    /// config. Requires restart; configure consistently on all stores in
+    /// the cluster.
+    #[online_config(skip)]
+    pub enable_cmek_auto_rotation: bool,
+
     /// When a peer is not active for max_peer_down_duration,
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
@@ -882,6 +889,7 @@ impl Default for Config {
             txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig::default(),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
+            enable_cmek_auto_rotation: false,
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
@@ -1598,6 +1606,7 @@ mod tests {
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
+        enable-cmek-auto-rotation = true
 
         [txn-file-lock-active-resolve]
         threshold = "45s"
@@ -1631,6 +1640,7 @@ mod tests {
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+        assert!(cfg.enable_cmek_auto_rotation);
         assert_eq!(
             cfg.txn_file_lock_active_resolve.threshold,
             ReadableDuration::secs(45)

@@ -2854,8 +2854,8 @@
       "span": null,
       "targets": [
         {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "query": "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "expr": "histogram_quantile(0.99, sum by (le) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "query": "histogram_quantile(0.99, sum by (le) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
           "target": "",
           "format": "time_series",
           "hide": false,
@@ -2871,7 +2871,7 @@
       ],
       "timeFrom": null,
       "timeShift": null,
-      "title": "Slice wait P99",
+      "title": "Dispatch wait P99",
       "transparent": false,
       "transformations": [],
       "options": {
@@ -3422,7 +3422,7 @@
     {
       "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "description": "#5534 P99 and average time from enqueueing a task slice until the fair queue pops it.",
+      "description": "P99 and average enqueue-to-worker-dispatch wait, including the first dispatch and excluding suspended time. Falls back to fair-queue enqueue-to-pop timing for older TiKV versions.",
       "editable": true,
       "error": false,
       "fieldConfig": {
@@ -3502,8 +3502,8 @@
       "span": null,
       "targets": [
         {
-          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
-          "query": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "expr": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))))",
+          "query": "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))))",
           "target": "",
           "format": "time_series",
           "hide": false,
@@ -3517,8 +3517,8 @@
           "datasource": "${DS_TEST-CLUSTER}"
         },
         {
-          "expr": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
-          "query": "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))",
+          "expr": "topk(10, sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) / sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
+          "query": "topk(10, sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) / sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))))",
           "target": "",
           "format": "time_series",
           "hide": false,
@@ -3534,7 +3534,7 @@
       ],
       "timeFrom": null,
       "timeShift": null,
-      "title": "Slice wait · P99 / avg",
+      "title": "Dispatch wait · P99 / avg",
       "transparent": false,
       "transformations": [],
       "options": {
@@ -3776,7 +3776,7 @@
     {
       "cacheTimeout": null,
       "datasource": "${DS_TEST-CLUSTER}",
-      "description": "#5534 average CPU and wall time consumed by each popped unified-read task slice.",
+      "description": "Average CPU and wall time per unified-read dispatch. Older TiKV versions use fair-queue pops as the denominator.",
       "editable": true,
       "error": false,
       "fieldConfig": {
@@ -3843,8 +3843,8 @@
       "span": null,
       "targets": [
         {
-          "expr": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
-          "query": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
+          "expr": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))) * 1000",
+          "query": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_sum{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))) * 1000",
           "target": "",
           "format": "time_series",
           "hide": false,
@@ -3858,8 +3858,8 @@
           "datasource": "${DS_TEST-CLUSTER}"
         },
         {
-          "expr": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
-          "query": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]))) * 1000",
+          "expr": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))) * 1000",
+          "query": "(sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_task_wall_seconds_total{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])) / sum by (keyspace_id) ((rate(tikv_yatp_pool_keyspace_task_dispatch_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval]) or rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"$tikv_instance\",name=~\"unified-read.*\",keyspace_id=~\"$keyspace_id\"}[$__rate_interval])))) * 1000",
           "target": "",
           "format": "time_series",
           "hide": false,
@@ -3875,7 +3875,7 @@
       ],
       "timeFrom": null,
       "timeShift": null,
-      "title": "CPU / wall per slice",
+      "title": "CPU / wall per dispatch",
       "transparent": false,
       "transformations": [],
       "options": {
