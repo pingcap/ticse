@@ -255,7 +255,11 @@ if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
 		TIDB_BUILD_ARGS+=(--build-arg PD_VERSION="$PD_VERSION")
 	fi
 	if [ -n "$TICDC_VERSION" ]; then
-		TIDB_BUILD_ARGS+=(--build-arg TICDC_VERSION="$TICDC_VERSION")
+		if [ "$TESTNAME" = "replication" ]; then
+			TIDB_BUILD_ARGS+=(--build-arg REP_COMPONENT_VERSION="$TICDC_VERSION")
+		elif [ "$TESTNAME" = "cdc" ]; then
+			TIDB_BUILD_ARGS+=(--build-arg NEXTGEN_VERSION="$TICDC_VERSION")
+		fi
 	fi
 	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-tidb \
 		"${TIDB_BUILD_ARGS[@]}" \
