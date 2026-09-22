@@ -5,6 +5,7 @@ use std::{
     error::Error,
 };
 
+use online_config::OnlineConfig;
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize};
 
 use crate::{
@@ -77,16 +78,20 @@ impl Default for PerKeyspaceConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
     /// The maximum delay duration for delete range.
+    #[online_config(skip)]
     pub max_del_range_delay: ReadableDuration,
+    #[online_config(skip)]
     pub compaction_request_version: u32,
     /// The ratio threshold of tombstone entries to trigger compaction.
+    #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
+    #[online_config(skip)]
     pub compaction_tombs_count: u64,
     /// File-level reclaimable-entries ratio `(tombs + old_entries) / (entries +
     /// old_entries)` that triggers a file-level GC compaction. Independent of
@@ -140,43 +145,56 @@ pub struct Config {
     /// merged. That follow-up needs to wire the remote-decision path to read
     /// them dynamically from live kvengine config and preserve the coupled
     /// threshold validations during updates.
+    #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
     /// TiKV prefers local execution when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is below this threshold.
+    #[online_config(skip)]
     pub remote_coprocessor_load_aware_idle_threshold: f64,
 
     /// TiKV allows remote offload when the current load-aware signal
     /// (currently TiKV total CPU usage ratio) is above this threshold.
+    #[online_config(skip)]
     pub remote_coprocessor_load_aware_busy_threshold: f64,
 
     /// Requests whose estimated blocks size exceeds this threshold still
     /// offload even when the local CPU is currently idle.
+    #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
     /// Requests whose range count exceeds this higher threshold still offload
     /// even when the local CPU is currently idle.
+    #[online_config(skip)]
     pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
     /// If enabled, flush large L0 file will split into multiple files.
+    #[online_config(skip)]
     pub flush_split_l0: bool,
     /// If enabled, major compaction will update inner key offset from 0 to 4.
+    #[online_config(skip)]
     pub update_inner_key_offset: bool,
 
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
+    #[online_config(skip)]
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table. Default is false.
+    #[online_config(skip)]
     pub build_columnar: bool,
     /// Enable columnar table read. Default is false.
+    #[online_config(skip)]
     pub read_columnar: bool,
 
+    #[online_config(skip)]
     pub txn_file_worker_pool_size: Option<usize>,
 
     /// concurrency per core for loading dfs files.
+    #[online_config(skip)]
     pub dfs_load_concurrency_per_core: usize,
 
     /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
     /// memory limit for file loading based on system memory.
+    #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
     /// Open-file cache TTL (seconds).
@@ -186,27 +204,37 @@ pub struct Config {
     /// maintenance may close it and reclaim local resources. This does NOT
     /// delete data files; it only evicts/closes cached open handles.
     /// Default: 1800s (30 minutes).
+    #[online_config(skip)]
     pub file_ttl: u64,
 
     /// The panic regions threshold of the table to auto blacklist.
+    #[online_config(skip)]
     pub table_auto_blacklist_threshold: u64,
 
     /// The panic tables threshold of the keyspace to auto blacklist.
+    #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
+    #[online_config(skip)]
     pub checksum_type: ChecksumType,
 
+    #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
+    #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    #[online_config(skip)]
     pub ia: IaConfig,
 
+    #[online_config(skip)]
     pub blob_table_build_options: BlobTableBuildOptions,
 
+    #[online_config(skip)]
     pub columnar_table_build_options: ColumnarTableBuildOptions,
 
+    #[online_config(skip)]
     pub vector_index_build_options: VectorIndexBuildOptions,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
@@ -359,6 +387,8 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use online_config::ConfigValue;
+
     use super::*;
 
     #[test]
@@ -468,6 +498,12 @@ mod tests {
         new_cfg.remote_coprocessor_num_ranges = cfg.remote_coprocessor_num_ranges + 1;
         new_cfg.remote_coprocessor_min_process_duration =
             cfg.remote_coprocessor_min_process_duration + ReadableDuration::millis(1);
+        new_cfg.compaction_old_data_ratio = 0.5;
+        new_cfg.compaction_old_data_size = ReadableSize::mb(128);
+        new_cfg.file_gc_compaction_ratio = 0.5;
+        new_cfg.file_gc_compaction_max_overlap_ratio = 10.0;
+        new_cfg.file_gc_compaction_min_interval = ReadableDuration::secs(7);
+        new_cfg.file_gc_compaction_allow_l3 = !cfg.file_gc_compaction_allow_l3;
         let got: HashSet<String> = cfg.diff(&new_cfg).into_keys().collect();
         let want: HashSet<String> = [
             "remote_worker_addr",
@@ -475,10 +511,27 @@ mod tests {
             "remote_coprocessor_min_blocks_size",
             "remote_coprocessor_num_ranges",
             "remote_coprocessor_min_process_duration",
+            "compaction_old_data_ratio",
+            "compaction_old_data_size",
+            "file_gc_compaction_ratio",
+            "file_gc_compaction_max_overlap_ratio",
+            "file_gc_compaction_min_interval",
+            "file_gc_compaction_allow_l3",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
         assert_eq!(got, want);
+
+        // `typed()` lists every field the derive saw, so a field added later
+        // without `#[online_config(skip)]` fails here even though nothing
+        // above mutates it.
+        let online: HashSet<String> = Config::default()
+            .typed()
+            .into_iter()
+            .filter(|(_, value)| !matches!(value, ConfigValue::Skip))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(online, want);
     }
 }

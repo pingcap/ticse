@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use hyper::Method;
@@ -51,6 +51,8 @@ fn test_kvengine_online_config_via_http() {
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["kvengine"]["remote-worker-addr"], "");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "");
+    assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.3);
+    assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "64MiB");
 
     // Update remote-worker-addr twice to verify repeated changes.
     update_config(
@@ -74,7 +76,7 @@ fn test_kvengine_online_config_via_http() {
     let cfg = get_config(status_addr.clone());
     assert_eq!(cfg["kvengine"]["remote-worker-addr"], "");
 
-    // Update the other 4 online fields.
+    // Update the remaining online fields.
     update_config(
         status_addr.clone(),
         "kvengine.remote-coprocessor-addr",
@@ -95,6 +97,36 @@ fn test_kvengine_online_config_via_http() {
         "kvengine.remote-coprocessor-min-process-duration",
         "500ms",
     );
+    update_config(
+        status_addr.clone(),
+        "kvengine.compaction-old-data-ratio",
+        "0.5",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.compaction-old-data-size",
+        "128MB",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.file-gc-compaction-ratio",
+        "0.5",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.file-gc-compaction-max-overlap-ratio",
+        "20.0",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.file-gc-compaction-min-interval",
+        "30s",
+    );
+    update_config(
+        status_addr.clone(),
+        "kvengine.file-gc-compaction-allow-l3",
+        "true",
+    );
     let cfg = get_config(status_addr);
     assert_eq!(cfg["kvengine"]["remote-coprocessor-addr"], "http://cop:3");
     assert_eq!(cfg["kvengine"]["remote-coprocessor-min-blocks-size"], 4096);
@@ -103,4 +135,23 @@ fn test_kvengine_online_config_via_http() {
         cfg["kvengine"]["remote-coprocessor-min-process-duration"],
         "500ms"
     );
+    assert_eq!(cfg["kvengine"]["compaction-old-data-ratio"], 0.5);
+    assert_eq!(cfg["kvengine"]["compaction-old-data-size"], "128MiB");
+    assert_eq!(cfg["kvengine"]["file-gc-compaction-ratio"], 0.5);
+    assert_eq!(
+        cfg["kvengine"]["file-gc-compaction-max-overlap-ratio"],
+        20.0
+    );
+    assert_eq!(cfg["kvengine"]["file-gc-compaction-min-interval"], "30s");
+    assert_eq!(cfg["kvengine"]["file-gc-compaction-allow-l3"], true);
+    let opts = &cluster.get_kvengine(node_id).opts;
+    assert_eq!(opts.compaction_old_data_ratio(), 0.5);
+    assert_eq!(opts.compaction_old_data_size(), 128 << 20);
+    assert_eq!(opts.file_gc_compaction_ratio(), 0.5);
+    assert_eq!(opts.file_gc_compaction_max_overlap_ratio(), 20.0);
+    assert_eq!(
+        opts.file_gc_compaction_min_interval_ns(),
+        Duration::from_secs(30).as_nanos() as u64
+    );
+    assert!(opts.file_gc_compaction_allow_l3());
 }

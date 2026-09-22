@@ -1258,6 +1258,8 @@ mod tests {
     };
 
     use codec::number::NumberEncoder;
+    use kvengine::{config_manager::KvEngineConfigManager, Options};
+    use online_config::{ConfigManager, OnlineConfig};
     use resource_control::{
         Config, Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourceType,
         Scope, Severity, TotalCpuSubscriber,
@@ -2127,5 +2129,211 @@ mod tests {
         let limit_executor = executor.mut_limit();
         limit_executor.set_limit(limit);
         executor
+    }
+
+    fn new_remote_ctx(
+        runtime: &tokio::runtime::Runtime,
+        cfg: KvEngineConfig,
+    ) -> (Arc<VersionTrack<KvEngineConfig>>, RemoteContext) {
+        let track = Arc::new(VersionTrack::new(cfg));
+        let ctx = RemoteContext::new(
+            track.clone(),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        (track, ctx)
+    }
+
+    /// Push a change through the real `KvEngineConfigManager::dispatch`, the
+    /// same path `SET CONFIG kvengine.*` takes.
+    fn dispatch_kvengine_change(
+        track: &Arc<VersionTrack<KvEngineConfig>>,
+        old: &KvEngineConfig,
+        new: &KvEngineConfig,
+    ) {
+        let change = old.diff(new);
+        assert!(!change.is_empty(), "diff must carry the knob under test");
+        KvEngineConfigManager::new(track.clone(), Arc::new(Options::default()))
+            .dispatch(change)
+            .unwrap();
+    }
+
+    #[test]
+    fn test_online_remote_worker_addr_takes_effect() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cfg = KvEngineConfig {
+            remote_worker_addr: "http://worker:1".to_owned(),
+            ..KvEngineConfig::default()
+        };
+        let (track, remote_ctx) = new_remote_ctx(&runtime, cfg.clone());
+        assert_eq!(
+            remote_ctx.active_worker_addr(),
+            Some("http://worker:1".to_owned())
+        );
+
+        let new_cfg = KvEngineConfig {
+            remote_worker_addr: String::new(),
+            ..cfg.clone()
+        };
+        dispatch_kvengine_change(&track, &cfg, &new_cfg);
+
+        assert!(track.value().remote_worker_addr.is_empty());
+        // Same context object, never rebuilt: analyze and checksum read the
+        // worker address through it on every request.
+        assert!(remote_ctx.active_worker_addr().is_none());
+    }
+
+    #[test]
+    fn test_online_remote_cop_addr_takes_effect() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cfg = KvEngineConfig {
+            remote_coprocessor_addr: "http://cop:2".to_owned(),
+            ..KvEngineConfig::default()
+        };
+        let (track, remote_ctx) = new_remote_ctx(&runtime, cfg.clone());
+        assert_eq!(
+            remote_ctx.cop_worker_provider.get(1, 0),
+            Some("http://cop:2".to_owned())
+        );
+        let req_ctx = ReqContext::default_for_test();
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        assert!(
+            estimate_remote_dag_dispatch_extra_bytes(&dag, &req_ctx, Some(&remote_ctx), None) > 0
+        );
+
+        let new_cfg = KvEngineConfig {
+            remote_coprocessor_addr: String::new(),
+            ..cfg.clone()
+        };
+        dispatch_kvengine_change(&track, &cfg, &new_cfg);
+
+        assert!(track.value().remote_coprocessor_addr.is_empty());
+        assert!(remote_ctx.cop_worker_provider.get(1, 0).is_none());
+        // The admission precharge follows the dispatch gate, so clearing the
+        // URL stops reserving bytes the request will never use.
+        assert_eq!(
+            estimate_remote_dag_dispatch_extra_bytes(&dag, &req_ctx, Some(&remote_ctx), None),
+            0
+        );
+    }
+
+    #[test]
+    fn test_online_min_blocks_size_flips_offload_verdict() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cfg = KvEngineConfig {
+            remote_coprocessor_addr: "http://cop:2".to_owned(),
+            remote_coprocessor_min_blocks_size: 1000,
+            remote_coprocessor_min_process_duration: ReadableDuration::secs(3600),
+            ..KvEngineConfig::default()
+        };
+        let (track, remote_ctx) = new_remote_ctx(&runtime, cfg.clone());
+        let pattern = "k1t1c1".to_owned();
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), 500, Duration::from_millis(1));
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), 500, Duration::from_millis(1));
+        let mut req_ctx = ReqContext::default_for_test();
+        req_ctx.lazy_remote_pattern = Some(pattern.clone());
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+
+        // Average 500 bytes is below the 1000-byte threshold.
+        assert!(evaluate_remote_dag_static_candidate(&dag, &req_ctx, &remote_ctx, None).is_none());
+
+        let new_cfg = KvEngineConfig {
+            remote_coprocessor_min_blocks_size: 100,
+            ..cfg.clone()
+        };
+        dispatch_kvengine_change(&track, &cfg, &new_cfg);
+
+        assert_eq!(track.value().remote_coprocessor_min_blocks_size, 100);
+        assert_eq!(
+            evaluate_remote_dag_static_candidate(&dag, &req_ctx, &remote_ctx, None),
+            Some(pattern.as_str())
+        );
+    }
+
+    #[test]
+    fn test_online_min_process_duration_flips_offload_verdict() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cfg = KvEngineConfig {
+            remote_coprocessor_addr: "http://cop:2".to_owned(),
+            // Equal to the load-aware force threshold, which Config::validate
+            // requires to stay >= min-blocks-size.
+            remote_coprocessor_min_blocks_size: 128 * 1024 * 1024,
+            remote_coprocessor_min_process_duration: ReadableDuration::secs(3600),
+            ..KvEngineConfig::default()
+        };
+        let (track, remote_ctx) = new_remote_ctx(&runtime, cfg.clone());
+        let pattern = "k1t1c1".to_owned();
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), 1, Duration::from_secs(60));
+        remote_ctx.report_lazy_remote_pattern(pattern.clone(), 1, Duration::from_secs(60));
+        let mut req_ctx = ReqContext::default_for_test();
+        req_ctx.lazy_remote_pattern = Some(pattern.clone());
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+
+        // Average 60s is below the one-hour threshold.
+        assert!(evaluate_remote_dag_static_candidate(&dag, &req_ctx, &remote_ctx, None).is_none());
+
+        let new_cfg = KvEngineConfig {
+            remote_coprocessor_min_process_duration: ReadableDuration::secs(1),
+            ..cfg.clone()
+        };
+        dispatch_kvengine_change(&track, &cfg, &new_cfg);
+
+        assert_eq!(
+            track.value().remote_coprocessor_min_process_duration,
+            ReadableDuration::secs(1)
+        );
+        assert_eq!(
+            evaluate_remote_dag_static_candidate(&dag, &req_ctx, &remote_ctx, None),
+            Some(pattern.as_str())
+        );
+    }
+
+    #[test]
+    fn test_online_num_ranges_flips_extract() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let cfg = KvEngineConfig {
+            remote_coprocessor_num_ranges: 4,
+            ..KvEngineConfig::default()
+        };
+        let (track, remote_ctx) = new_remote_ctx(&runtime, cfg.clone());
+        let ranges = vec![
+            KeyRange {
+                start: vec![1],
+                end: vec![2],
+                ..Default::default()
+            },
+            KeyRange {
+                start: vec![3],
+                end: vec![4],
+                ..Default::default()
+            },
+        ];
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+
+        // Two ranges stay below the large-range threshold of four, and a bare
+        // table scan matches no other pattern.
+        assert!(remote_ctx.extract(1, &ranges, &dag).is_none());
+
+        let new_cfg = KvEngineConfig {
+            remote_coprocessor_num_ranges: 2,
+            ..cfg.clone()
+        };
+        dispatch_kvengine_change(&track, &cfg, &new_cfg);
+
+        assert_eq!(track.value().remote_coprocessor_num_ranges, 2);
+        assert_eq!(
+            remote_ctx.extract(1, &ranges, &dag),
+            Some("k1t1c1c2c3r".to_owned())
+        );
     }
 }

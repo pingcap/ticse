@@ -970,7 +970,7 @@ impl TikvServer {
         let copr_config_manager = copr.config_manager();
         let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
             kvengine_config,
-            self.raw_engines.kv.ia_ctx().clone(),
+            self.raw_engines.kv.opts.clone(),
         ));
 
         // Create server
@@ -1448,14 +1448,16 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
-        kv_opts.compaction_old_data_ratio = conf.kvengine.compaction_old_data_ratio;
-        kv_opts.compaction_old_data_size = conf.kvengine.compaction_old_data_size.0;
-        kv_opts.file_gc_compaction_ratio = conf.kvengine.file_gc_compaction_ratio;
-        kv_opts.file_gc_compaction_max_overlap_ratio =
-            conf.kvengine.file_gc_compaction_max_overlap_ratio;
-        kv_opts.file_gc_compaction_min_interval_ns =
-            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64;
-        kv_opts.file_gc_compaction_allow_l3 = conf.kvengine.file_gc_compaction_allow_l3;
+        kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
+        kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
+        kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts.set_file_gc_compaction_max_overlap_ratio(
+            conf.kvengine.file_gc_compaction_max_overlap_ratio,
+        );
+        kv_opts.set_file_gc_compaction_min_interval_ns(
+            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64,
+        );
+        kv_opts.set_file_gc_compaction_allow_l3(conf.kvengine.file_gc_compaction_allow_l3);
         kv_opts.for_restore = for_restore;
 
         kv_opts.flow_control.enable = conf.storage.flow_control.enable;
