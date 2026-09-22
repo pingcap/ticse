@@ -323,7 +323,7 @@ const IA_DFS_CONCURRENCY_DEF: usize = 512;
 const IA_DFS_KEYSPACE_CONCURRENCY_DEF: usize = 192;
 const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
-const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
+const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = true;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
 const IA_CACHE_CAPACITY_SHRINK_STEP_DEF: ReadableSize = ReadableSize::gb(4);
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
@@ -624,8 +624,8 @@ pub struct IaConfig {
 impl Default for IaConfig {
     fn default() -> Self {
         Self {
-            mem_cap: Default::default(),
-            disk_cap: Default::default(),
+            mem_cap: AbsoluteOrPercentSize::Percent(15.0),
+            disk_cap: AbsoluteOrPercentSize::Percent(70.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,
