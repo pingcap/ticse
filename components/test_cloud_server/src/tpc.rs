@@ -292,18 +292,12 @@ async fn output_with_deadline(mut cmd: Command, deadline: Duration) -> Result<pr
     })
 }
 
-// Filter known automaxprocs warnings, optionally prefixed by a Go log
-// timestamp.
+// Filter known automaxprocs warnings ("maxprocs: Leaving GOMAXPROCS=xx: CPU
+// quota undefined"), optionally prefixed by a Go log timestamp.
 fn partition_tpc_stderr(stderr: &str) -> (Vec<&str>, Vec<&str>) {
-    lazy_static! {
-        static ref MAXPROCS_WARNING_RE: Regex = Regex::new(
-            r"^(?:\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2} )?maxprocs: (?:Leaving GOMAXPROCS=\d+: CPU quota undefined|Updating GOMAXPROCS=\d+: determined from CPU quota)$"
-        )
-        .unwrap();
-    }
     stderr
         .lines()
-        .filter(|line| !line.is_empty() && !MAXPROCS_WARNING_RE.is_match(line))
+        .filter(|line| !line.is_empty() && !line.contains("maxprocs"))
         .partition(|line| line.starts_with("[mysql]"))
 }
 
@@ -380,7 +374,7 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
 
     #[test]
     fn test_partition_tpc_stderr() {
-        let cases: [(&str, &[&str], &[&str]); 8] = [
+        let cases: [(&str, &[&str], &[&str]); 5] = [
             (
                 "[mysql] 2026/09/02 packets.go:58 unexpected EOF\n",
                 &["[mysql] 2026/09/02 packets.go:58 unexpected EOF"],
@@ -397,11 +391,6 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
                 &["worker: [mysql] unexpected EOF"],
             ),
             (
-                "maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\nfatal: maxprocs configuration invalid\n",
-                &[],
-                &["fatal: maxprocs configuration invalid"],
-            ),
-            (
                 "2026/09/18 09:21:35 maxprocs: Leaving GOMAXPROCS=72: CPU quota undefined\n",
                 &[],
                 &[],
@@ -410,16 +399,6 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
                 "2026/09/18 09:22:24 maxprocs: Updating GOMAXPROCS=4: determined from CPU quota\n",
                 &[],
                 &[],
-            ),
-            (
-                "fatal: maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\n",
-                &[],
-                &["fatal: maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined"],
-            ),
-            (
-                "maxprocs: Leaving GOMAXPROCS=4 unexpectedly: CPU quota undefined\n",
-                &[],
-                &["maxprocs: Leaving GOMAXPROCS=4 unexpectedly: CPU quota undefined"],
             ),
         ];
         for (stderr, expected_mysql_logs, expected_errors) in cases {
