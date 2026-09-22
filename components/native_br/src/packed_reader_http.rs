@@ -47,7 +47,7 @@ struct PackedShardRange {
     end_key_hex: String,
 }
 
-/// An HTTP server that scans one packed backup over a Unix socket.
+/// An HTTP/2 server that scans one packed backup over a Unix socket.
 pub struct PackedReaderHttpServer {
     reader: PackedBackupReader,
     scan_workers: WorkerPool,
@@ -132,7 +132,11 @@ async fn serve_listener(
         let (stream, _) = listener.accept().await?;
         let server = server.clone();
         tokio::spawn(async move {
-            let connection = Http::new().serve_connection(
+            // Scan completion is carried in HTTP trailers, and hyper 0.14 only
+            // writes response trailers for HTTP/2. Its HTTP/1.1 codec drops them
+            // silently, which would let a client mistake a truncated scan for a
+            // finished one, so reject HTTP/1.1 until trailers work there.
+            let connection = Http::new().http2_only(true).serve_connection(
                 stream,
                 service_fn(move |request| handle_request(server.clone(), request)),
             );

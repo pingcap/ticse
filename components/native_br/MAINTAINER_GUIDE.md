@@ -192,7 +192,11 @@ manifest and its content objects. This keeps the reader's
 callers and integration tests do not depend on cse-ctl. An existing socket path
 is a bind error, regardless of whether its listener is live. An inode-checked
 guard makes a best-effort attempt to remove the socket created by this process
-when serving stops, including graceful SIGINT and SIGTERM shutdown.
+when serving stops, including graceful SIGINT and SIGTERM shutdown. The server
+accepts HTTP/2 connections only: scan completion and failures travel in HTTP
+trailers, and hyper 0.14 emits response trailers only on HTTP/2. Its HTTP/1.1
+codec drops trailers silently, which would let a client treat a truncated scan
+as complete.
 `GET /shards?start_key_hex=<hex>&end_key_hex=<hex>` returns the ordered
 intersections of the requested inner range with packed shard ranges without
 loading snapshots or content objects. `GET /data?start_key_hex=<hex>&end_key_hex=<hex>`
