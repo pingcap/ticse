@@ -10,6 +10,7 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
+mod dumper;
 mod encryption;
 mod fts;
 mod http;
@@ -33,7 +34,7 @@ use std::{env, fs::OpenOptions, io, sync::LazyLock};
 
 use backup::{ShowBackupListArgs, execute_show_backup_list};
 use clap::{Args, Parser, Subcommand};
-use cse_ctl::dumper::{DumperArgs, execute_dumper};
+use dumper::{DumperArgs, execute_dumper};
 use encryption::{EncryptionCommand, execute_encryption_command};
 use native_br::common::step_to_stdout;
 use region::{RegionCommand, execute_region_command};
@@ -78,7 +79,7 @@ fn main() {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
         }
-        Dumper(args) => {
+        PackedBackupDumper(args) => {
             if let Err(err) = execute_dumper(args) {
                 eprintln!("cse-ctl dumper failed: {err}");
                 std::process::exit(1);
@@ -230,7 +231,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Serve raw KV scans from one packed backup over an HTTP Unix socket.
-    Dumper(DumperArgs),
+    PackedBackupDumper(DumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft

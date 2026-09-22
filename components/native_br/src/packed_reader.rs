@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 //! Read-only access to one CSE packed backup.
 //!
@@ -51,7 +51,12 @@ pub struct PackedBackupReader {
     txn_chunk_manager: Arc<OnceLock<TxnChunkManager>>,
     legacy_master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
+    /// Shard metas ordered by ascending key range (`outer_end`), which
+    /// `plan_scan_tasks` relies on to split scan ranges and validate coverage.
     shard_metas: Arc<[ShardMeta]>,
+    /// Maps `shard_id` to its position in `shard_metas` so scan tasks can
+    /// reference their shard by id regardless of the range-ordered position.
+    shard_index_by_id: Arc<HashMap<u64, usize>>,
     observation: Arc<PackedReaderObservation>,
 }
 
@@ -119,6 +124,9 @@ impl PackedBackupReader {
             }
         }
 
+        // `shard_id` is unique within a packed backup. Store shard metas in
+        // key-range order (required by `plan_scan_tasks`) alongside an id to
+        // position lookup.
         let mut shard_metas = Vec::with_capacity(packed.shards.len());
         for shard in &packed.shards {
             if !shard.has_snapshot() {
@@ -135,6 +143,15 @@ impl PackedBackupReader {
                 .chunk()
                 .cmp(right.range.outer_end.chunk())
         });
+        let mut shard_index_by_id = HashMap::with_capacity(shard_metas.len());
+        for (index, meta) in shard_metas.iter().enumerate() {
+            if shard_index_by_id.insert(meta.id, index).is_some() {
+                return Err(invalid_data(format!(
+                    "packed backup contains duplicate shard id {}",
+                    meta.id
+                )));
+            }
+        }
         let keyspace_id = packed.keyspace_id;
         Ok(Self {
             keyspace_id,
@@ -145,6 +162,7 @@ impl PackedBackupReader {
             legacy_master_key,
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             shard_metas: shard_metas.into(),
+            shard_index_by_id: Arc::new(shard_index_by_id),
             observation: Arc::new(PackedReaderObservation::new(packed)),
         })
     }
@@ -156,7 +174,7 @@ impl PackedBackupReader {
 
     /// Split `[start_inner, end_inner)` into its intersections with packed
     /// shard ranges. Returned ranges use inner keys and preserve scan order.
-    pub fn sample_range(
+    pub fn shard_ranges(
         &self,
         start_inner: &[u8],
         end_inner: &[u8],
@@ -167,11 +185,15 @@ impl PackedBackupReader {
                 let start = task
                     .start
                     .strip_prefix(self.keyspace_prefix.as_slice())
-                    .ok_or_else(|| invalid_data("packed sampled start key is outside keyspace"))?;
+                    .ok_or_else(|| {
+                        invalid_data("packed shard range start key is outside keyspace")
+                    })?;
                 let end = task
                     .end
                     .strip_prefix(self.keyspace_prefix.as_slice())
-                    .ok_or_else(|| invalid_data("packed sampled end key is outside keyspace"))?;
+                    .ok_or_else(|| {
+                        invalid_data("packed shard range end key is outside keyspace")
+                    })?;
                 Ok(start.to_vec()..end.to_vec())
             })
             .collect()
@@ -197,7 +219,7 @@ impl PackedBackupReader {
         let mut tasks = VecDeque::new();
         let mut covered_until = Bytes::from(start);
         let end = Bytes::from(end);
-        for (shard_index, meta) in self.shard_metas.iter().enumerate() {
+        for meta in self.shard_metas.iter() {
             if covered_until == end {
                 break;
             }
@@ -219,7 +241,7 @@ impl PackedBackupReader {
                 meta.range.outer_end.clone()
             };
             tasks.push_back(PackedScanTask {
-                shard_index,
+                shard_id: meta.id,
                 start: covered_until,
                 end: range_end.clone(),
             });
@@ -292,7 +314,13 @@ impl PackedBackupReader {
 
     fn scan_task(self, task: PackedScanTask) -> impl Stream<Item = Result<PackedScanBatch>> + Send {
         async_stream::try_stream! {
-            let meta = &self.shard_metas[task.shard_index];
+            let shard_index = self.shard_index_by_id.get(&task.shard_id).ok_or_else(|| {
+                invalid_data(format!(
+                    "packed scan references unknown shard {}",
+                    task.shard_id
+                ))
+            })?;
+            let meta = &self.shard_metas[*shard_index];
             let mut shard_observation = self.observation.start_shard(meta);
 
             let change_set = meta.to_change_set_with_sst_range_hint(&task.start, &task.end);
@@ -351,7 +379,7 @@ impl PackedBackupReader {
 }
 
 struct PackedScanTask {
-    shard_index: usize,
+    shard_id: u64,
     start: Bytes,
     end: Bytes,
 }
@@ -849,7 +877,7 @@ mod tests {
         let reader =
             PackedBackupReader::new(&packed, object_dfs.clone(), master_key, None).unwrap();
         assert_eq!(
-            reader.sample_range(b"b", b"d5").unwrap(),
+            reader.shard_ranges(b"b", b"d5").unwrap(),
             vec![
                 b"b".to_vec()..b"c".to_vec(),
                 b"c".to_vec()..b"d".to_vec(),
@@ -1040,13 +1068,15 @@ mod tests {
             .block_on(collect_scan(&reader, b"b", b"c", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
-        let err = reader.sample_range(b"b", b"c").unwrap_err();
+        let err = reader.shard_ranges(b"b", b"c").unwrap_err();
         assert!(err.to_string().contains("does not cover key range"));
 
         let mut packed = manifest_covering_range(b"a", b"b");
         packed.shards[0].mut_snapshot().l0_creates.push(L0Create {
             id: 99,
             size: 1,
+            smallest: b"a".to_vec(),
+            biggest: b"b".to_vec(),
             ..Default::default()
         });
         let reader =

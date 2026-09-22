@@ -1759,10 +1759,7 @@ impl ShardMeta {
             match v.file_type {
                 FileType::Sst => {
                     if let Some(range_hint) = sst_range_hint {
-                        if !v.smallest.is_empty()
-                            && !v.biggest.is_empty()
-                            && !range_hint.overlap_bound(v.data_bound())
-                        {
+                        if !range_hint.overlap_bound(v.data_bound()) {
                             continue;
                         }
                     }

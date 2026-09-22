@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     convert::Infallible,
@@ -23,30 +23,26 @@ use crate::packed_reader::{PackedBackupReader, PackedScan};
 
 type HttpResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
-const SCAN_PATH: &str = "/scan";
-const SAMPLE_PATH: &str = "/sample";
+const DATA_PATH: &str = "/data";
+const SHARDS_PATH: &str = "/shards";
 const METRICS_PATH: &str = "/metrics";
+const START_KEY_QUERY: &str = "start_key_hex";
+const END_KEY_QUERY: &str = "end_key_hex";
 const SCAN_CONTENT_TYPE: &str = "application/octet-stream";
 const JSON_CONTENT_TYPE: &str = "application/json";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
-const SCAN_STATUS_TRAILER: &str = "x-cse-scan-status";
-const SCAN_ERROR_TRAILER: &str = "x-cse-scan-error";
+const SCAN_STATUS_TRAILER: &str = "x-dumper-scan-status";
+const SCAN_ERROR_TRAILER: &str = "x-dumper-scan-error";
 const SCAN_STATUS_COMPLETE: &str = "complete";
 const SCAN_STATUS_FAILED: &str = "failed";
 
-#[derive(Deserialize)]
-struct PackedScanRequest {
-    start_key_hex: String,
-    end_key_hex: String,
+#[derive(Serialize)]
+struct PackedShardsResponse {
+    ranges: Vec<PackedShardRange>,
 }
 
 #[derive(Serialize)]
-struct PackedSampleResponse {
-    ranges: Vec<PackedSampleRange>,
-}
-
-#[derive(Serialize)]
-struct PackedSampleRange {
+struct PackedShardRange {
     start_key_hex: String,
     end_key_hex: String,
 }
@@ -151,11 +147,13 @@ async fn handle_request(
     server: Arc<PackedReaderHttpServer>,
     request: Request<Body>,
 ) -> std::result::Result<Response<Body>, Infallible> {
-    let response = match (request.method(), request.uri().path()) {
-        (&Method::POST, SCAN_PATH) => handle_scan(server, request).await,
-        (&Method::POST, SAMPLE_PATH) => handle_sample(server, request).await,
+    let path = request.uri().path();
+    let query = request.uri().query();
+    let response = match (request.method(), path) {
+        (&Method::GET, DATA_PATH) => handle_data(server, query).await,
+        (&Method::GET, SHARDS_PATH) => handle_shards(server, query).await,
         (&Method::GET, METRICS_PATH) => Ok(metrics_response()),
-        (_, SCAN_PATH | SAMPLE_PATH | METRICS_PATH) => Ok(text_response(
+        (_, DATA_PATH | SHARDS_PATH | METRICS_PATH) => Ok(text_response(
             StatusCode::METHOD_NOT_ALLOWED,
             "method not allowed",
         )),
@@ -165,13 +163,11 @@ async fn handle_request(
     Ok(response)
 }
 
-async fn handle_scan(
+async fn handle_data(
     server: Arc<PackedReaderHttpServer>,
-    request: Request<Body>,
+    query: Option<&str>,
 ) -> HttpResult<Response<Body>> {
-    let body = hyper::body::to_bytes(request.into_body()).await?;
-    let request: PackedScanRequest = serde_json::from_slice(&body)?;
-    let (start_key, end_key) = decode_range(&request.start_key_hex, &request.end_key_hex)?;
+    let (start_key, end_key) = decode_query_range(query)?;
     let scan = server.reader.scan_range(&start_key, &end_key)?;
     let (sender, body) = Body::channel();
     server.scan_workers.spawn(stream_scan(scan, sender));
@@ -186,23 +182,21 @@ async fn handle_scan(
         .body(body)?)
 }
 
-async fn handle_sample(
+async fn handle_shards(
     server: Arc<PackedReaderHttpServer>,
-    request: Request<Body>,
+    query: Option<&str>,
 ) -> HttpResult<Response<Body>> {
-    let body = hyper::body::to_bytes(request.into_body()).await?;
-    let request: PackedScanRequest = serde_json::from_slice(&body)?;
-    let (start_key, end_key) = decode_range(&request.start_key_hex, &request.end_key_hex)?;
+    let (start_key, end_key) = decode_query_range(query)?;
     let ranges = server
         .reader
-        .sample_range(&start_key, &end_key)?
+        .shard_ranges(&start_key, &end_key)?
         .into_iter()
-        .map(|range| PackedSampleRange {
+        .map(|range| PackedShardRange {
             start_key_hex: hex::encode(range.start),
             end_key_hex: hex::encode(range.end),
         })
         .collect();
-    let body = serde_json::to_vec(&PackedSampleResponse { ranges })?;
+    let body = serde_json::to_vec(&PackedShardsResponse { ranges })?;
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
@@ -261,6 +255,32 @@ fn text_response(status: StatusCode, message: &str) -> Response<Body> {
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
         .body(Body::from(message.to_owned()))
         .expect("static text response must be valid")
+}
+
+/// Decode the `start_key_hex` and `end_key_hex` query parameters.
+fn decode_query_range(query: Option<&str>) -> HttpResult<(Vec<u8>, Vec<u8>)> {
+    let mut start_key_hex = None;
+    let mut end_key_hex = None;
+    for (name, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+        match name.as_ref() {
+            START_KEY_QUERY => start_key_hex = Some(value.into_owned()),
+            END_KEY_QUERY => end_key_hex = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    let start_key_hex = start_key_hex.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing start_key_hex query parameter",
+        )
+    })?;
+    let end_key_hex = end_key_hex.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing end_key_hex query parameter",
+        )
+    })?;
+    decode_range(&start_key_hex, &end_key_hex)
 }
 
 fn decode_range(start_key_hex: &str, end_key_hex: &str) -> HttpResult<(Vec<u8>, Vec<u8>)> {
@@ -324,6 +344,8 @@ mod tests {
             snapshot.l0_creates.push(L0Create {
                 id: 99,
                 size: 1,
+                smallest: b"a".to_vec(),
+                biggest: b"b".to_vec(),
                 ..Default::default()
             });
         }
@@ -359,15 +381,15 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
-    fn scan_request() -> Request<Body> {
-        Request::post(SCAN_PATH)
-            .body(Body::from(r#"{"start_key_hex":"61","end_key_hex":"62"}"#))
+    fn data_request() -> Request<Body> {
+        Request::get(format!("{DATA_PATH}?start_key_hex=61&end_key_hex=62"))
+            .body(Body::empty())
             .unwrap()
     }
 
-    fn sample_request() -> Request<Body> {
-        Request::post(SAMPLE_PATH)
-            .body(Body::from(r#"{"start_key_hex":"62","end_key_hex":"64"}"#))
+    fn shards_request() -> Request<Body> {
+        Request::get(format!("{SHARDS_PATH}?start_key_hex=62&end_key_hex=64"))
+            .body(Body::empty())
             .unwrap()
     }
 
@@ -397,6 +419,42 @@ mod tests {
                 "accepted [{start},{end})"
             );
         }
+    }
+
+    #[test]
+    fn packed_query_requires_both_hex_bounds() {
+        assert_eq!(
+            decode_query_range(Some("start_key_hex=6d&end_key_hex=6e")).unwrap(),
+            (vec![b'm'], vec![b'n'])
+        );
+        for query in [
+            None,
+            Some("start_key_hex=6d"),
+            Some("end_key_hex=6e"),
+            Some("start_key_hex=&end_key_hex=6e"),
+        ] {
+            assert!(
+                decode_query_range(query).is_err(),
+                "accepted query {query:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn non_get_method_is_rejected() {
+        let fixture = test_server(false);
+        let response = handle_request(
+            fixture.clone(),
+            Request::post(DATA_PATH).body(Body::empty()).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // InMemFs owns a runtime that must be dropped outside async context.
+        tokio::task::spawn_blocking(move || drop(fixture))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -462,13 +520,13 @@ mod tests {
             .unwrap();
         let connection = tokio::spawn(connection);
 
-        let first_scan = sender.send_request(scan_request()).await.unwrap();
-        let second_scan = sender.send_request(scan_request()).await.unwrap();
+        let first_scan = sender.send_request(data_request()).await.unwrap();
+        let second_scan = sender.send_request(data_request()).await.unwrap();
         let metrics = sender
             .send_request(Request::get(METRICS_PATH).body(Body::empty()).unwrap())
             .await
             .unwrap();
-        let sample = sender.send_request(sample_request()).await.unwrap();
+        let shards = sender.send_request(shards_request()).await.unwrap();
 
         let (first_scan, second_scan) = tokio::join!(
             read_scan_response(first_scan),
@@ -479,24 +537,24 @@ mod tests {
         assert!(first_data.is_empty());
         assert!(second_data.is_empty());
         assert_eq!(
-            first_trailers.get(SCAN_STATUS_TRAILER).unwrap(),
+            first_trailers.get("x-dumper-scan-status").unwrap(),
             SCAN_STATUS_COMPLETE
         );
         assert_eq!(
-            second_trailers.get(SCAN_STATUS_TRAILER).unwrap(),
+            second_trailers.get("x-dumper-scan-status").unwrap(),
             SCAN_STATUS_COMPLETE
         );
 
         assert_eq!(metrics.status(), StatusCode::OK);
         let _ = hyper::body::to_bytes(metrics.into_body()).await.unwrap();
-        assert_eq!(sample.status(), StatusCode::OK);
+        assert_eq!(shards.status(), StatusCode::OK);
         assert_eq!(
-            sample.headers().get(CONTENT_TYPE).unwrap(),
+            shards.headers().get(CONTENT_TYPE).unwrap(),
             JSON_CONTENT_TYPE
         );
-        let sample = hyper::body::to_bytes(sample.into_body()).await.unwrap();
+        let shards = hyper::body::to_bytes(shards.into_body()).await.unwrap();
         assert_eq!(
-            sample.as_ref(),
+            shards.as_ref(),
             br#"{"ranges":[{"start_key_hex":"62","end_key_hex":"63"},{"start_key_hex":"63","end_key_hex":"64"}]}"#
         );
         let metrics = sender
@@ -524,16 +582,20 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn failed_scan_returns_meaningful_trailers() {
         let fixture = test_server(true);
-        let response = handle_request(fixture.clone(), scan_request())
+        let response = handle_request(fixture.clone(), data_request())
             .await
             .unwrap();
         let (data, trailers) = read_scan_response(response).await;
         assert!(data.is_empty());
         assert_eq!(
-            trailers.get(SCAN_STATUS_TRAILER).unwrap(),
+            trailers.get("x-dumper-scan-status").unwrap(),
             SCAN_STATUS_FAILED
         );
-        let encoded_error = trailers.get(SCAN_ERROR_TRAILER).unwrap().to_str().unwrap();
+        let encoded_error = trailers
+            .get("x-dumper-scan-error")
+            .unwrap()
+            .to_str()
+            .unwrap();
         let encoded_parameter = format!("error={encoded_error}");
         let error = url::form_urlencoded::parse(encoded_parameter.as_bytes())
             .next()

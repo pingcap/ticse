@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{convert::TryInto, io, path::Path, sync::Arc, time::Duration};
 
@@ -21,7 +21,7 @@ use crate::{create_keyspace_meta, native_backup::DummyStepReporter};
 
 const KEYSPACE_ID: u32 = 1;
 const ROW_COUNT: usize = 16;
-const SCAN_STATUS_TRAILER: &str = "x-cse-scan-status";
+const SCAN_STATUS_TRAILER: &str = "x-dumper-scan-status";
 
 #[test]
 fn test_dump_real_packed_backup_over_http2_unix_socket() {
@@ -117,16 +117,13 @@ async fn run_scan(server: PackedReaderHttpServer, socket_path: std::path::PathBu
         .unwrap();
     let connection = tokio::spawn(connection);
 
-    let request = serde_json::json!({
-        "start_key_hex": hex::encode(inner_key(0)),
-        "end_key_hex": hex::encode(inner_key(ROW_COUNT)),
-    });
+    let uri = format!(
+        "/data?start_key_hex={}&end_key_hex={}",
+        hex::encode(inner_key(0)),
+        hex::encode(inner_key(ROW_COUNT)),
+    );
     let response = sender
-        .send_request(
-            Request::post("/scan")
-                .body(Body::from(request.to_string()))
-                .unwrap(),
-        )
+        .send_request(Request::get(uri).body(Body::empty()).unwrap())
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -138,7 +135,7 @@ async fn run_scan(server: PackedReaderHttpServer, socket_path: std::path::PathBu
     }
     let trailers = body.trailers().await.unwrap().unwrap();
     assert_eq!(trailers[SCAN_STATUS_TRAILER], "complete");
-    assert!(trailers.get("x-cse-scan-error").is_none());
+    assert!(trailers.get("x-dumper-scan-error").is_none());
 
     let expected = (0..ROW_COUNT)
         .map(|index| (inner_key(index), row_value(index)))
