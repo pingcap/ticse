@@ -15,6 +15,7 @@ use collections::HashSet;
 use fail::fail_point;
 use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
+    metapb::PeerRole,
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
 };
@@ -488,6 +489,29 @@ impl raft::Storage for PeerStorage {
     }
 
     fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<eraftpb::Snapshot> {
+        let local_is_witness = self
+            .region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == self.peer_id)
+            .is_some_and(|peer| peer.get_is_witness());
+        let target_is_data_learner = self
+            .region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == to)
+            .is_some_and(|peer| peer.get_role() == PeerRole::Learner && !peer.get_is_witness());
+        if local_is_witness && target_is_data_learner {
+            info!(
+                "witness can not generate a data learner snapshot";
+                "region" => self.tag(),
+                "to" => to,
+            );
+            self.snapshot_not_ready_peers.borrow_mut().insert(to);
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
         if !self.initial_flushed() {
             info!("shard has not flushed for generating snapshot"; "region" => self.tag(), "to" => to);
             self.snapshot_not_ready_peers.borrow_mut().insert(to);

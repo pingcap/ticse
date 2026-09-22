@@ -104,6 +104,35 @@ pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 /// initial request.
 pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 
+/// Contexts for the typed transfer used while a witness is the temporary
+/// Raft leader. The target reports durable log progress and the witness skips
+/// data-state fences before transferring leadership to a full voter.
+pub(crate) const RECOVERY_TRANSFER_LEADER_REQUEST_CTX: &[u8] =
+    b"cse-recovery-transfer-leader-v1/request";
+pub(crate) const RECOVERY_TRANSFER_LEADER_REPLY_CTX: &[u8] =
+    b"cse-recovery-transfer-leader-v1/reply";
+
+// Keep full voters at raft-rs' default priority so a rolling upgrade does not
+// prefer upgraded full voters over otherwise equal older ones.
+const FULL_PEER_ELECTION_PRIORITY: i64 = 0;
+const WITNESS_PEER_ELECTION_PRIORITY: i64 = -1;
+
+fn peer_election_priority(peer: &metapb::Peer) -> i64 {
+    if peer.get_is_witness() {
+        WITNESS_PEER_ELECTION_PRIORITY
+    } else {
+        FULL_PEER_ELECTION_PRIORITY
+    }
+}
+
+fn switches_witness_capability(region: &metapb::Region, peer: &metapb::Peer) -> bool {
+    region
+        .get_peers()
+        .iter()
+        .find(|current| current.get_id() == peer.get_id())
+        .is_some_and(|current| current.get_is_witness() != peer.get_is_witness())
+}
+
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum StaleState {
@@ -707,6 +736,7 @@ impl Peer {
             check_quorum: true,
             skip_bcast_commit: true,
             pre_vote: cfg.prevote,
+            priority: peer_election_priority(&peer),
             max_committed_size_per_ready: MAX_COMMITTED_SIZE_PER_READY,
             // always disable applying unpersisted log at initialization,
             // will enable it after applying to the current last_index.
@@ -1028,6 +1058,18 @@ impl Peer {
     #[inline]
     pub fn is_leader(&self) -> bool {
         self.raft_group.raft.state == raft::StateRole::Leader
+    }
+
+    #[inline]
+    pub(crate) fn is_witness(&self) -> bool {
+        self.peer.get_is_witness()
+    }
+
+    /// A witness may temporarily lead Raft to repair a full voter, but it must
+    /// never expose data-leader behavior.
+    #[inline]
+    pub(crate) fn is_data_leader(&self) -> bool {
+        self.is_leader() && !self.is_witness()
     }
 
     fn set_encryption_paused_index(&mut self, paused_index: Option<u64>) {
@@ -1967,14 +2009,28 @@ impl Peer {
                     // It is recommended to update the lease expiring time right after
                     // this peer becomes leader because it's more convenient to do it here and
                     // it has no impact on the correctness.
-                    let progress_term = ReadProgress::term(self.term());
-                    self.maybe_renew_leader_lease(monotonic_raw_now(), ctx, Some(progress_term));
-                    debug!(
-                        "becomes leader with lease";
-                        "tag" => self.tag(),
-                        "peer_id" => self.peer.get_id(),
-                        "lease" => ?self.leader_lease,
-                    );
+                    if self.is_witness() {
+                        self.leader_lease.expire();
+                        self.clear_in_memory_pessimistic_locks();
+                        info!(
+                            "witness becomes temporary raft leader";
+                            "tag" => self.tag(),
+                            "peer_id" => self.peer.get_id(),
+                        );
+                    } else {
+                        let progress_term = ReadProgress::term(self.term());
+                        self.maybe_renew_leader_lease(
+                            monotonic_raw_now(),
+                            ctx,
+                            Some(progress_term),
+                        );
+                        debug!(
+                            "becomes leader with lease";
+                            "tag" => self.tag(),
+                            "peer_id" => self.peer.get_id(),
+                            "lease" => ?self.leader_lease,
+                        );
+                    }
                     // If the predecessor reads index during transferring leader and receives
                     // quorum's heartbeat response after that, it may wait for applying to
                     // current term to apply the read. So broadcast eagerly to avoid unexpected
@@ -1989,10 +2045,12 @@ impl Peer {
 
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
-                    self.require_updating_max_ts(&ctx.global.pd_scheduler);
-                    // Activate in-memory pessimistic locks so the scheduler can write
-                    // pessimistic locks to this peer's lock table.
-                    self.activate_in_memory_pessimistic_locks();
+                    if !self.is_witness() {
+                        self.require_updating_max_ts(&ctx.global.pd_scheduler);
+                        // Activate in-memory pessimistic locks so the scheduler can write
+                        // pessimistic locks to this peer's lock table.
+                        self.activate_in_memory_pessimistic_locks();
+                    }
                     self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
@@ -2019,11 +2077,19 @@ impl Peer {
             self.on_leader_changed(ss.leader_id, self.term());
             // TODO: it may possible that only the `leader_id` change and the role
             // didn't change
+            let (data_role, data_leader_id) =
+                if self.is_witness() && ss.raft_state == StateRole::Leader {
+                    // Coprocessors consume data leadership (CDC/resolved-ts), not the
+                    // temporary Raft leadership used for witness recovery.
+                    (StateRole::Follower, INVALID_ID)
+                } else {
+                    (ss.raft_state, ss.leader_id)
+                };
             ctx.global.coprocessor_host.on_role_change(
                 self.region(),
                 RoleChange {
-                    state: ss.raft_state,
-                    leader_id: ss.leader_id,
+                    state: data_role,
+                    leader_id: data_leader_id,
                     prev_lead_transferee: self.lead_transferee,
                     vote: self.raft_group.raft.vote,
                 },
@@ -2497,7 +2563,7 @@ impl Peer {
         );
         let start = tikv_util::time::Instant::now_coarse();
         // Leader needs to update lease.
-        let mut lease_to_be_updated = self.is_leader();
+        let mut lease_to_be_updated = self.is_data_leader();
         for entry in committed_entries.iter().rev() {
             // raft meta is very small, can be ignored.
             if lease_to_be_updated {
@@ -3563,7 +3629,7 @@ impl Peer {
         {
             simple_merge_bucket_write_stats(buckets, delta);
         }
-        if !self.is_leader() {
+        if !self.is_data_leader() {
             self.post_pending_read_index_on_replica(ctx);
         } else if self.ready_to_handle_read() {
             while let Some(mut read) = self.pending_reads.pop_front() {
@@ -3573,7 +3639,7 @@ impl Peer {
         self.pending_reads.gc();
 
         // Only leaders need to update applied_index_term.
-        if progress_to_be_updated && self.is_leader() {
+        if progress_to_be_updated && self.is_data_leader() {
             if applied_index_term == self.term() {
                 ctx.global
                     .coprocessor_host
@@ -3594,7 +3660,7 @@ impl Peer {
         // If a merge fence is satisfied, retry the pending PrepareMerge.
         // Keep the fence until the retry is attempted in Store FSM to prevent write
         // proposals from slipping in between "fence met" and "retry".
-        if self.is_leader()
+        if self.is_data_leader()
             && self.prepare_merge_fence > 0
             && applied_index >= self.prepare_merge_fence
         {
@@ -3773,7 +3839,7 @@ impl Peer {
         // guarantee the orders are consistent with read_states. `advance` will
         // update the `read_index` of read request that before this successful
         // `ready`.
-        if !self.is_leader() {
+        if !self.is_data_leader() {
             // NOTE: there could still be some pending reads proposed by the peer when it
             // was leader. They will be cleared in
             // `clear_uncommitted` later in the function.
@@ -3859,7 +3925,7 @@ impl Peer {
         progress: Option<ReadProgress>,
     ) {
         // A nonleader peer should never has leader lease.
-        let read_progress = if !self.is_leader() {
+        let read_progress = if !self.is_data_leader() {
             None
         } else if self.is_splitting() {
             // A splitting leader should not renew its lease.
@@ -4122,6 +4188,14 @@ impl Peer {
                 }
             }
 
+            if switches_witness_capability(self.region(), peer) {
+                return Err(box_err!(
+                    "{} invalid conf change request: {:?}, can not switch witness in conf change",
+                    self.tag(),
+                    cp
+                ));
+            }
+
             if !check_dup.insert(peer.get_id()) {
                 return Err(box_err!(
                     "{} invalid conf change request, have multiple commands for the same peer {}",
@@ -4259,6 +4333,11 @@ impl Peer {
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
+        if self.is_witness() {
+            msg.set_context(bytes::Bytes::from_static(
+                RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
+            ));
+        }
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -4268,6 +4347,7 @@ impl Peer {
         ctx: &mut RaftContext,
         mut index: u64,
         peer: &metapb::Peer,
+        recovery: bool,
     ) -> Option<&'static str> {
         let peer_id = peer.get_id();
         let status = self.raft_group.status();
@@ -4277,11 +4357,22 @@ impl Peer {
             return Some("non voter");
         }
 
+        if recovery {
+            if !self.is_witness() {
+                return Some("recovery transfer from non witness");
+            }
+            if peer.get_is_witness() {
+                return Some("recovery transfer to witness");
+            }
+        } else if self.is_witness() {
+            return Some("untyped witness transfer");
+        }
+
         for (id, pr) in progress.iter() {
-            if pr.state == ProgressState::Snapshot {
+            if pr.state == ProgressState::Snapshot && (!recovery || *id == peer_id) {
                 return Some("pending snapshot");
             }
-            if *id == peer_id && index == 0 {
+            if !recovery && *id == peer_id && index == 0 {
                 // index will be zero if it's sent from an instance without
                 // pre-transfer-leader feature. Set it to matched to make it
                 // possible to transfer leader to an older version. It may be
@@ -4297,6 +4388,9 @@ impl Peer {
         }
 
         let last_index = self.get_store().last_index();
+        if recovery {
+            return (last_index > index).then_some("target log is not durable");
+        }
         if last_index >= index + ctx.cfg.leader_transfer_max_log_lag {
             return Some("log gap");
         }
@@ -4857,8 +4951,10 @@ impl Peer {
     ///
     /// This handles the initial "pre-transfer" phase where the leader checks
     /// if this follower is ready to become the new leader. The response
-    /// includes the follower's applied_index so the leader can verify the
-    /// follower has caught up sufficiently.
+    /// Ordinary responses include `applied_index`. A typed witness-recovery
+    /// response includes the follower's durable Raft log index so the witness
+    /// can verify that the target full voter can take over without relying on
+    /// apply progress.
     ///
     /// Note: MsgTransferLeader is a raft message exchanged directly between
     /// peers, NOT a raft log entry. It does not go through raft replication
@@ -4871,15 +4967,26 @@ impl Peer {
         _ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
+        let recovery = msg.get_context() == RECOVERY_TRANSFER_LEADER_REQUEST_CTX;
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
-        if pending_snapshot || msg.get_from() != self.leader_id() {
+        let topology_change = recovery
+            && (self.is_splitting()
+                || self.is_merging()
+                || self.raft_group.raft.has_pending_conf());
+        if pending_snapshot
+            || msg.get_from() != self.leader_id()
+            || (recovery && self.is_witness())
+            || topology_change
+        {
             info!(
                 "reject transferring leader";
                 "tag" => self.tag(),
                 "peer_id" => self.peer.get_id(),
                 "from" => msg.get_from(),
                 "pending_snapshot" => pending_snapshot,
+                "recovery" => recovery,
+                "topology_change" => topology_change,
             );
             return;
         }
@@ -4888,8 +4995,17 @@ impl Peer {
         msg.set_from(self.peer_id());
         msg.set_to(self.leader_id());
         msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
-        msg.set_index(self.get_store().applied_index());
+        msg.set_index(if recovery {
+            self.raft_group.raft.raft_log.persisted
+        } else {
+            self.get_store().applied_index()
+        });
         msg.set_log_term(self.term());
+        if recovery {
+            msg.set_context(bytes::Bytes::from_static(
+                RECOVERY_TRANSFER_LEADER_REPLY_CTX,
+            ));
+        }
         self.raft_group.raft.msgs.push(msg);
     }
 
@@ -5376,7 +5492,7 @@ impl Peer {
         {
             if self.max_apply_unpersisted_log_limit == 0 {
                 self.disable_apply_unpersisted_log(0);
-            } else if self.is_leader() {
+            } else if self.is_data_leader() {
                 // Currently only enable unpersisted apply on leader.
                 self.maybe_update_apply_unpersisted_log_state(
                     self.raft_group.raft.raft_log.applied,
@@ -5893,6 +6009,32 @@ mod tests {
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_witness_election_priority() {
+        let mut peer = metapb::Peer::default();
+        assert_eq!(peer_election_priority(&peer), FULL_PEER_ELECTION_PRIORITY);
+        peer.set_is_witness(true);
+        assert_eq!(
+            peer_election_priority(&peer),
+            WITNESS_PEER_ELECTION_PRIORITY
+        );
+    }
+
+    #[test]
+    fn test_detect_witness_capability_change() {
+        let mut current = metapb::Peer::default();
+        current.set_id(1);
+        let mut region = Region::default();
+        region.mut_peers().push(current.clone());
+
+        assert!(!switches_witness_capability(&region, &current));
+        current.set_is_witness(true);
+        assert!(switches_witness_capability(&region, &current));
+
+        current.set_id(2);
+        assert!(!switches_witness_capability(&region, &current));
     }
 
     #[test]

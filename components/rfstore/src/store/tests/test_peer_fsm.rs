@@ -43,7 +43,11 @@ use txn_types::{Lock, LockType, TimeStamp};
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, *},
+    store::{
+        initial_region,
+        peer::{RECOVERY_TRANSFER_LEADER_REPLY_CTX, RECOVERY_TRANSFER_LEADER_REQUEST_CTX},
+        *,
+    },
 };
 
 #[derive(Default)]
@@ -57,6 +61,14 @@ const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
 /// context.
 fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
     build_test_env_with_region_and_role(cfg, initial_region(1, 1, 1), metapb::PeerRole::Voter)
+}
+
+fn build_witness_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    append_peer(&mut region, 2, 2);
+    append_peer(&mut region, 3, 3);
+    build_test_env_with_region(cfg, region)
 }
 
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
@@ -1463,6 +1475,182 @@ fn test_pre_propose_raft_command() {
         );
     }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_rejects_data_request() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_witness_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+
+    let mut req = RaftCmdRequest::default();
+    req.mut_header().set_peer(fsm.peer.peer.clone());
+    let mut get = Request::default();
+    get.set_cmd_type(CmdType::Get);
+    req.mut_requests().push(get);
+
+    let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+    assert!(matches!(
+        handler.pre_propose_raft_command(&req).unwrap_err(),
+        Error::NotLeader(_, None)
+    ));
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_recovery_transfer_only_waits_for_target_full_voter() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    append_peer(&mut region, 2, 2);
+    let mut learner = new_peer(3, 3);
+    learner.set_role(metapb::PeerRole::Learner);
+    region.mut_peers().push(learner);
+    let target = region.get_peers()[1].clone();
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    let last_index = fsm.peer.get_store().last_index();
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .become_snapshot(last_index);
+
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, false),
+        Some("untyped witness transfer")
+    );
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, true),
+        None
+    );
+
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(target.get_id())
+        .unwrap()
+        .become_snapshot(last_index);
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, true),
+        Some("pending snapshot")
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_normal_transfer_waits_for_unrelated_learner_snapshot() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    append_peer(&mut region, 2, 2);
+    let mut learner = new_peer(3, 3);
+    learner.set_role(metapb::PeerRole::Learner);
+    region.mut_peers().push(learner);
+    let target = region.get_peers()[1].clone();
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    fsm.peer.raft_group.raft.r.state = Leader;
+    let last_index = fsm.peer.get_store().last_index();
+    fsm.peer
+        .raft_group
+        .raft
+        .mut_prs()
+        .get_mut(3)
+        .unwrap()
+        .become_snapshot(last_index);
+
+    assert_eq!(
+        fsm.peer
+            .ready_to_transfer_leader(&mut raft_ctx, last_index, &target, false),
+        Some("pending snapshot")
+    );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_recovery_transfer_reports_persisted_index() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.raft_group.raft.msgs.clear();
+    let persisted = fsm.peer.raft_group.raft.raft_log.persisted;
+
+    let mut request = raft_proto::eraftpb::Message::default();
+    request.set_msg_type(MessageType::MsgTransferLeader);
+    request.set_from(2);
+    request.set_to(fsm.peer.peer_id());
+    request.set_context(bytes::Bytes::from_static(
+        RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
+    ));
+    fsm.peer.execute_transfer_leader(&mut raft_ctx, &request);
+
+    let response = fsm.peer.raft_group.raft.msgs.pop().unwrap();
+    assert_eq!(response.get_index(), persisted);
+    assert_eq!(response.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX);
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_split_child_inherits_witness_capability() {
+    let mut region = initial_region(1, 1, 1);
+    append_peer(&mut region, 2, 2);
+    region.mut_peers()[1].set_is_witness(true);
+
+    let mut split = SplitRequest::default();
+    split.set_split_key(b"m".to_vec());
+    split.set_new_region_id(2);
+    split.set_new_peer_ids(vec![3, 4]);
+    let mut splits = BatchSplitRequest::default();
+    splits.mut_requests().push(split);
+
+    let regions = split_gen_new_region_metas(1, &region, &splits).unwrap();
+    let child = regions.iter().find(|region| region.get_id() == 2).unwrap();
+    assert!(!child.get_peers()[0].get_is_witness());
+    assert!(child.get_peers()[1].get_is_witness());
+}
+
+#[test]
+fn test_witness_pauses_data_learner_snapshot() {
+    ::test_util::init_log_for_test();
+    let mut region = initial_region(1, 1, 1);
+    region.mut_peers()[0].set_is_witness(true);
+    let mut learner = new_peer(2, 2);
+    learner.set_role(metapb::PeerRole::Learner);
+    region.mut_peers().push(learner);
+    let (fsm, _raft_ctx, _tmp_dir) = build_test_env_with_region(TestConfig::default(), region);
+
+    assert!(matches!(
+        raft::Storage::snapshot(fsm.peer.get_store(), 0, 2),
+        Err(raft::Error::Store(
+            raft::StorageError::SnapshotTemporarilyUnavailable
+        ))
+    ));
+    assert!(
+        fsm.peer
+            .get_store()
+            .snapshot_not_ready_peers
+            .borrow()
+            .contains(&2)
+    );
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

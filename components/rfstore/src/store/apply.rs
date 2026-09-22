@@ -3203,6 +3203,7 @@ pub(crate) fn split_gen_new_region_metas(
             new_peer.set_id(req.new_peer_ids[j]);
             new_peer.set_store_id(derived.peers[j].get_store_id());
             new_peer.set_role(derived.peers[j].get_role());
+            new_peer.set_is_witness(derived.peers[j].get_is_witness());
             new_region.mut_peers().push(new_peer);
         }
         new_regions.push(new_region);
