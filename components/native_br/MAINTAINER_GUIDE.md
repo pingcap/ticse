@@ -193,16 +193,17 @@ callers and integration tests do not depend on cse-ctl. An existing socket path
 is a bind error, regardless of whether its listener is live. An inode-checked
 guard makes a best-effort attempt to remove the socket created by this process
 when serving stops, including graceful SIGINT and SIGTERM shutdown. The server
-accepts HTTP/2 connections only: scan completion and failures travel in HTTP
-trailers, and hyper 0.14 emits response trailers only on HTTP/2. Its HTTP/1.1
+accepts HTTP/2 connections only: scan completion and failures travel in
+HTTP/2 trailing HEADERS frames, and hyper 0.14 emits response trailers only on
+HTTP/2. Its HTTP/1.1
 codec drops trailers silently, which would let a client treat a truncated scan
 as complete.
 `GET /shards?start_key_hex=<hex>&end_key_hex=<hex>` returns the ordered
 intersections of the requested inner range with packed shard ranges without
 loading snapshots or content objects. `GET /data?start_key_hex=<hex>&end_key_hex=<hex>`
 returns the repeated `(u32_le key_len, u32_le value_len, key, value)` frames as
-the former stdout interface. A response is complete only when its HTTP trailer
-contains `x-dumper-scan-status: complete`. Known scan failures use `failed` plus
+the former stdout interface. A response is complete only when its HTTP/2
+trailing HEADERS frame contains `x-dumper-scan-status: complete`. Known scan failures use `failed` plus
 a percent-encoded UTF-8 message in `x-dumper-scan-error`; a missing trailer is
 also incomplete. `GET /metrics` exposes the process-wide Prometheus registry on
 the same HTTP connection.

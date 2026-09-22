@@ -12,7 +12,7 @@ use std::{
 use futures::TryStreamExt;
 use hyper::{
     Body, Method, Request, Response, StatusCode,
-    header::{CONTENT_TYPE, HeaderValue, TRAILER},
+    header::{CONTENT_TYPE, HeaderValue},
     server::conn::Http,
     service::service_fn,
 };
@@ -179,10 +179,6 @@ async fn handle_data(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, SCAN_CONTENT_TYPE)
-        .header(
-            TRAILER,
-            format!("{SCAN_STATUS_TRAILER}, {SCAN_ERROR_TRAILER}"),
-        )
         .body(body)?)
 }
 
