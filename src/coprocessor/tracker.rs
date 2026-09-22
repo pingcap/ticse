@@ -247,7 +247,6 @@ impl<E: Engine> Tracker<E> {
         self.total_storage_stats.write_scan_detail(&mut detail_v2);
         with_tls_tracker(|tracker| {
             tracker.write_scan_detail(&mut detail_v2);
-            tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
         });
         exec_details_v2.set_scan_detail_v2(detail_v2);
 

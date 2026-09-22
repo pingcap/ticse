@@ -1620,45 +1620,6 @@ impl Db9ExecStats {
         stats
     }
 
-    fn executor_iterations(self, has_index_row_fetch: bool, has_selection: bool) -> u64 {
-        let mut iterations = self.scanned_rows;
-        if has_index_row_fetch {
-            iterations = iterations.saturating_add(self.scanned_rows);
-        }
-        if has_selection {
-            iterations = iterations.saturating_add(self.scanned_rows);
-        }
-        iterations
-    }
-
-    fn collect_executor_inputs(
-        self,
-        has_index_row_fetch: bool,
-        has_selection: bool,
-        dest: &mut kvrpcpb::ExecutorInputs,
-    ) {
-        if has_index_row_fetch {
-            dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
-                dest.get_tikv_coprocessor_executor_work_total_batch_index_scan()
-                    + self.scanned_rows,
-            );
-            dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
-                dest.get_tikv_coprocessor_executor_work_total_batch_table_scan()
-                    + self.scanned_rows,
-            );
-        } else {
-            dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
-                dest.get_tikv_coprocessor_executor_work_total_batch_table_scan()
-                    + self.scanned_rows,
-            );
-        }
-        if has_selection {
-            dest.set_tikv_coprocessor_executor_work_total_batch_selection(
-                dest.get_tikv_coprocessor_executor_work_total_batch_selection() + self.scanned_rows,
-            );
-        }
-    }
-
     fn collect_scan_summary(self, dest: &mut ExecSummary) {
         dest.time_processed_ns = self.process_nanos.min(usize::MAX as u64) as usize;
         dest.num_produced_rows = self.returned_rows.min(usize::MAX as u64) as usize;
@@ -5295,19 +5256,6 @@ where
 
     fn collect_scan_summary(&mut self, dest: &mut ExecSummary) {
         self.exec_stats.collect_scan_summary(dest);
-    }
-
-    fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
-        self.exec_stats.collect_executor_inputs(
-            self.uses_index_row_fetch(),
-            self.req.has_selection(),
-            dest,
-        );
-    }
-
-    fn collect_executor_iterations(&self) -> u64 {
-        self.exec_stats
-            .executor_iterations(self.uses_index_row_fetch(), self.req.has_selection())
     }
 }
 
