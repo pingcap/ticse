@@ -6,6 +6,8 @@
 //! Format parsing, file lookup, decompression, checksums, and MVCC visibility
 //! remain owned by `kvengine`.
 
+pub mod http;
+
 use std::{
     collections::{HashMap, VecDeque},
     io, mem,
@@ -60,7 +62,6 @@ pub struct PackedBackupReader {
     observation: Arc<PackedReaderObservation>,
 }
 
-#[path = "packed_reader_observability.rs"]
 mod observability;
 
 use observability::{PackedReaderObservation, record_content_read};

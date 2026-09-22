@@ -139,7 +139,7 @@ This is the only "map" section; details are elsewhere.
   Lock resolution and transaction status reconstruction for correctness.
 - `limiter.rs` and `tikv.rs`:
   Throughput limiter and store file existence cache.
-- `packed_reader.rs` and `packed_reader_http.rs`:
+- `packed_reader/` (`mod.rs`, `http.rs`, `observability.rs`):
   Read-only raw KV range access to one packed backup through kvengine
   snapshots and its HTTP Unix-socket transport.
 

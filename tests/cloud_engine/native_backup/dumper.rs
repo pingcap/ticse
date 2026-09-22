@@ -8,8 +8,7 @@ use hyper::{Body, Request, StatusCode, body::HttpBody};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
     backup::{self, BackupType},
-    packed_reader::PackedBackupReader,
-    packed_reader_http::PackedReaderHttpServer,
+    packed_reader::{PackedBackupReader, http::PackedReaderHttpServer},
     packing::{PackContext, PackEnv, offline_pd::OfflinePd},
 };
 use pd_client::pd_control::KeyspaceMeta;

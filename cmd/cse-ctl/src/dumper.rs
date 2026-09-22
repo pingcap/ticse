@@ -11,9 +11,8 @@ use cloud_encryption::{MasterKey, MasterKeyConfig};
 use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
-use native_br::{
-    packed_reader::{DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader},
-    packed_reader_http::PackedReaderHttpServer,
+use native_br::packed_reader::{
+    DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader, http::PackedReaderHttpServer,
 };
 use protobuf::Message;
 

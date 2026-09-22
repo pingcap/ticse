@@ -1,5 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
+//! HTTP/2 server that exposes one packed backup over a Unix socket.
+
 use std::{
     convert::Infallible,
     error::Error,
@@ -19,7 +21,7 @@ use hyper::{
 use tikv_util::worker_pool::WorkerPool;
 use tokio::net::UnixListener;
 
-use crate::packed_reader::{PackedBackupReader, PackedScan};
+use super::{PackedBackupReader, PackedScan};
 
 type HttpResult<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
