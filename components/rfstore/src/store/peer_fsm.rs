@@ -90,7 +90,10 @@ use crate::{
         },
         msg::Callback,
         notify_req_region_removed,
-        peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
+        peer::{
+            ColdPeerState, Peer, RECOVERY_TRANSFER_LEADER_REPLY_CTX, StaleState,
+            TRANSFER_LEADER_COMMAND_REPLY_CTX,
+        },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
@@ -1385,10 +1388,11 @@ impl<'a> PeerMsgHandler<'a> {
                 Some(p) => p,
                 None => return,
             };
+            let recovery = msg.get_context() == RECOVERY_TRANSFER_LEADER_REPLY_CTX;
             match self
                 .fsm
                 .peer
-                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from)
+                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from, recovery)
             {
                 Some(reason) => {
                     info!(
@@ -1404,7 +1408,7 @@ impl<'a> PeerMsgHandler<'a> {
                 None => {
                     // Propose in-memory pessimistic locks before transferring leader.
                     // Returns true if locks were proposed and transfer should be delayed.
-                    if self.propose_locks_before_transfer_leader(msg) {
+                    if !recovery && self.propose_locks_before_transfer_leader(msg) {
                         // If some pessimistic locks are just proposed, we propose another
                         // TransferLeader command instead of transferring leader immediately.
                         // This command acts as a fence - when the follower applies it,
@@ -2126,6 +2130,22 @@ impl<'a> PeerMsgHandler<'a> {
             return Ok(Some(resp));
         }
 
+        // A witness participates in Raft recovery only. It must not serve KV,
+        // replica/stale reads, or ordinary admin commands. A transfer request
+        // remains available so a temporary witness leader can hand leadership
+        // to a repaired full voter.
+        let is_transfer_leader =
+            msg.has_admin_request() && msg.get_admin_request().has_transfer_leader();
+        if self.fsm.peer.is_witness() && !is_transfer_leader {
+            self.ctx.raft_metrics.invalid_proposal.not_leader.inc();
+            let leader = if self.fsm.peer.is_leader() {
+                None
+            } else {
+                self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id())
+            };
+            return Err(Error::NotLeader(self.region_id(), leader));
+        }
+
         // Check whether the store has the right peer to handle the request.
         let region_id = self.region_id();
         let leader_id = self.fsm.peer.leader_id();
@@ -2390,7 +2410,7 @@ impl<'a> PeerMsgHandler<'a> {
             "policy" => ?policy,
             "source" => %source,
         );
-        if !self.fsm.peer.is_leader() {
+        if !self.fsm.peer.is_data_leader() {
             // region on this store is no longer leader, skipped.
             warn!(
                 "not leader, skip";
@@ -2448,7 +2468,7 @@ impl<'a> PeerMsgHandler<'a> {
     ) {
         let region_id = self.region_id();
         info!("on half split key range"; "region_id" => region_id);
-        if !self.fsm.peer.is_leader() {
+        if !self.fsm.peer.is_data_leader() {
             // region on this store is no longer leader, skipped.
             warn!("not leader, skip half split key range"; "region_id" => region_id);
             LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
@@ -2551,7 +2571,7 @@ impl<'a> PeerMsgHandler<'a> {
                 return false;
             }
 
-            let is_leader = self.fsm.peer.is_leader();
+            let is_leader = self.fsm.peer.is_data_leader();
             self.check_schema(&shard, is_leader);
 
             if !is_leader {
@@ -2720,6 +2740,9 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_maintenance_tick(&mut self) {
         fail_point!("on_maintenance_tick");
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        if self.peer.is_witness() {
+            return;
+        }
         self.maybe_schedule_txn_file_lock_active_resolve();
         // We also send the message to follower to let follower do periodic maintenance
         // task.
@@ -2855,7 +2878,7 @@ impl<'a> PeerMsgHandler<'a> {
                 return Err(box_err!("{} split key decode failed", tag));
             }
         }
-        if !self.fsm.peer.is_leader() {
+        if !self.fsm.peer.is_data_leader() {
             // region on this store is no longer leader, skipped.
             info!(
                 "not leader, skip.";
@@ -2927,7 +2950,7 @@ impl<'a> PeerMsgHandler<'a> {
         prefix: Vec<u8>,
         callback: Callback,
     ) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             // As delete prefix requests are sent to all stores, not leader error can be
             // ignored.
             callback.invoke_with_response(RaftCmdResponse::default());
@@ -2960,7 +2983,7 @@ impl<'a> PeerMsgHandler<'a> {
         columnar: bool,
         callback: Callback,
     ) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
@@ -2984,7 +3007,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_force_switch_mem_table(&mut self, current_size: u64, callback: Callback) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             callback.invoke_with_response(RaftCmdResponse::default());
             return;
         }
@@ -2997,7 +3020,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
@@ -3126,7 +3149,7 @@ impl<'a> PeerMsgHandler<'a> {
             t.and_then(|s: String| s.parse::<bool>().ok())
         })
         .flatten()
-        .unwrap_or(self.peer.is_leader());
+        .unwrap_or(self.peer.is_data_leader());
         if !is_leader || !self.peer.has_applied_to_current_term() {
             self.start_cold_request_recovery();
             let header = resp.mut_header();
@@ -3151,7 +3174,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_clear_columnar(&mut self, restore_version: Option<u64>) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
@@ -3183,7 +3206,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_clear_fts_index(&mut self) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
@@ -3198,7 +3221,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     pub(crate) fn on_ingest_files(&mut self, mut cs: kvenginepb::ChangeSet, callback: Callback) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             self.start_cold_request_recovery();
             let mut resp = RaftCmdResponse::default();
             let header = resp.mut_header();
@@ -3348,7 +3371,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn trigger_trim_over_bound(&mut self, shard_ver: u64, parameter: TrimOverBoundParameter) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         let tag = self.peer.tag();
@@ -3377,7 +3400,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_trigger_refresh_shard_states(&mut self) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         self.ctx
@@ -3669,6 +3692,13 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_raft_log_gc_tick(&mut self) {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
+        // Witness GC needs its own durable control checkpoint and SafeMax
+        // calculation. Keeping the log suffix is safe until that protocol is
+        // available; applying the full-peer GC rule can make recovery
+        // impossible.
+        if self.peer.is_witness() {
+            return;
+        }
         let region_id = self.region_id();
         let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
@@ -3933,7 +3963,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_check_failed_compaction(&mut self) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
@@ -4291,7 +4321,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         // Check peer.
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             self.start_cold_request_recovery();
             callback.invoke_with_response(new_error(Error::NotLeader(
                 self.peer.region_id,
@@ -4364,7 +4394,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn check_gc_compaction(&self) {
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         let kv = &self.ctx.global.engines.kv;
@@ -4383,6 +4413,9 @@ impl<'a> PeerMsgHandler<'a> {
 
     fn on_file_gc_compaction_check_tick(&mut self) {
         self.ticker.schedule(PEER_TICK_FILE_GC_COMPACTION_CHECK);
+        if self.peer.is_witness() {
+            return;
+        }
         let kv = &self.ctx.global.engines.kv;
         // An online file-GC knob change leaves the cached wakeup hint stale, so
         // recompute it on the staggered slot. Do it before the leader gate: a
@@ -4406,7 +4439,7 @@ impl<'a> PeerMsgHandler<'a> {
         // Only the leader can propose ChangeSet to raft. Not counted as a
         // skip: a follower tick is not a trigger check, and counting every one
         // would swamp the counter with no diagnostic value.
-        if !self.peer.is_leader() {
+        if !self.peer.is_data_leader() {
             return;
         }
         // Skip when disk space is critically low: a reclaim compaction writes
@@ -4842,7 +4875,7 @@ impl PeerMsgHandler<'_> {
     }
 
     fn maybe_schedule_txn_file_lock_active_resolve(&self) {
-        if !self.fsm.peer.is_leader() {
+        if !self.fsm.peer.is_data_leader() {
             return;
         }
         if self

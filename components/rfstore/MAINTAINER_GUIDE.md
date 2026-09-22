@@ -14,6 +14,7 @@ When you need exact struct fields, read the source under `components/rfstore/src
 - Message channels and queues
 - Store level FSM and metadata
 - Peer lifecycle and state
+- Witness recovery boundaries
 - Internal data structures and caches
 - Raft ready pipeline
 - Persistence pipeline (rfengine and IO worker)
@@ -415,6 +416,28 @@ Peer destruction path.
 - Peers can be destroyed by apply results or stale messages.
 - Destruction is delayed if dependents exist or snapshot is applying.
 - The store FSM enforces these gates to avoid unsafe log truncation.
+
+## Witness recovery boundaries
+A peer with `is_witness` participates in Raft but is never a data-serving
+leader. Treat `Peer::is_data_leader` as the capability check for leases,
+max-ts, in-memory locks, reads, split/schema work, and data compaction. A
+witness rejects KV, replica-read, stale-read, and ordinary admin requests even
+while it temporarily leads Raft.
+
+Recovery leader transfer uses versioned request and reply contexts. A full
+voter replies with its durable Raft log index. The witness transfers only when
+that target is caught up and has no target-local snapshot or topology change.
+Unrelated learner snapshots do not block recovery transfer, while the ordinary
+transfer path keeps its all-peer snapshot check. A witness must not generate a
+snapshot for a non-witness learner.
+
+Peer capability is immutable within a conf change. Replacing a full peer with a
+witness, or the reverse, requires removing the old peer and adding a new peer.
+Split children inherit `is_witness` from the corresponding parent peer.
+
+Never run the full-peer Raft log GC rule on a witness. Witness truncation needs
+a durable control checkpoint and a separately computed SafeMax. Until that
+protocol is active, retaining the witness log suffix is the safe fallback.
 
 ## Internal data structures and caches
 rfstore maintains several per peer caches for performance.
