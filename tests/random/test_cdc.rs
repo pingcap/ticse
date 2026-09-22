@@ -59,7 +59,7 @@ fn test_random_cdc() {
     let _guard = runtime.enter();
 
     // Validate the external binaries required by the CDC scenario.
-    let cdc_bin = std::env::var(CDC_BIN_ENV_KEY).expect("env CDC_BIN is not set");
+    let cdc_bin = std::env::var("CDC_NEXTGEN_BIN").expect("env CDC_NEXTGEN_BIN is not set");
     validate_cdc_binary(&cdc_bin);
     let tidb_bin = PathBuf::from(
         std::env::var(crate::test_tidb::TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set"),
