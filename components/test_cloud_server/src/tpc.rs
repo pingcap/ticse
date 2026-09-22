@@ -171,7 +171,8 @@ impl Tpc {
     ) -> Result<process::Output> {
         // Log for both start & finished to help looking for relevant txn requests.
         info!("{} tpc {} start", self.tag, cmd_name; "cmd" => ?cmd);
-        let output = output_with_deadline(cmd, timeout).await?;
+        let command_context = format!("{} tpc {}", self.tag, cmd_name);
+        let output = output_with_deadline(cmd, timeout, &command_context).await?;
         info!("{} tpc {} finished", self.tag, cmd_name; "output" => ?output);
 
         self.validate_output(cmd_name, output, ignore_error)
@@ -240,7 +241,11 @@ impl Tpc {
     }
 }
 
-async fn output_with_deadline(mut cmd: Command, deadline: Duration) -> Result<process::Output> {
+async fn output_with_deadline(
+    mut cmd: Command,
+    deadline: Duration,
+    command_context: &str,
+) -> Result<process::Output> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let Some(mut stdout) = child.stdout.take() else {
@@ -277,7 +282,13 @@ async fn output_with_deadline(mut cmd: Command, deadline: Duration) -> Result<pr
                     )),
                 },
             };
-            let mut message = format!("go-tpc timed out after {:?}", deadline);
+            let mut message = format!(
+                "{} timed out after {:?}; stdout: {:?}; stderr: {:?}",
+                command_context,
+                deadline,
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
+            );
             if let Some(cleanup_error) = cleanup_error {
                 message.push_str("; ");
                 message.push_str(&cleanup_error);
@@ -456,7 +467,7 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
         fs::write(
             &script_path,
             format!(
-                "#!/bin/sh\nprintf '%s' $$ > '{}'\nexec sleep 30\n",
+                "#!/bin/sh\nprintf 'partial stdout\\n'\nprintf 'partial stderr\\n' >&2\nprintf '%s' $$ > '{}'\nexec sleep 30\n",
                 pid_path.display()
             ),
         )
@@ -477,6 +488,10 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
                 .map(std::io::Error::kind),
             Some(std::io::ErrorKind::TimedOut)
         );
+        let message = err.to_string();
+        assert!(message.contains("test tpc check"), "{message}");
+        assert!(message.contains("partial stdout"), "{message}");
+        assert!(message.contains("partial stderr"), "{message}");
         let pid = fs::read_to_string(pid_path).unwrap();
         assert!(!PathBuf::from(format!("/proc/{pid}")).exists());
     }
