@@ -1,7 +1,7 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIFLASH_VERSION=v8.5.0
-ARG REP_COMPONENT_VERSION=v8.5.3
+ARG REP_COMPONENT_VERSION=v8.5.7
 ARG NEXTGEN_VERSION=master-nextgen
 
 FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
@@ -13,8 +13,8 @@ FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} as pd-ne
 FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${NEXTGEN_VERSION} as ticdc-nextgen
 
 FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-FROM hub.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
-FROM hub.pingcap.net/pingcap/cdc/image:${REP_COMPONENT_VERSION} as rep-cdc
+FROM hub-zot.pingcap.net/mirrors/hub/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
+FROM hub-zot.pingcap.net/mirrors/hub/pingcap/ticdc/image:${REP_COMPONENT_VERSION} as rep-cdc
 
 # Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
 # Source code: https://github.com/pingcap/tidb-tools/pull/884
