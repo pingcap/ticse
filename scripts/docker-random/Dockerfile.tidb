@@ -1,7 +1,6 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIFLASH_VERSION=v8.5.0
-ARG TICDC_VERSION=master-nextgen
 ARG REP_COMPONENT_VERSION=v8.5.3
 ARG NEXTGEN_VERSION=master-nextgen
 
@@ -9,12 +8,13 @@ FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
 FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
 
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} as tidb-next-gen
-FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} as pd-next-gen
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${TICDC_VERSION} as ticdc
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} as tidb-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} as pd-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${NEXTGEN_VERSION} as ticdc-nextgen
 
 FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 FROM hub.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
+FROM hub.pingcap.net/pingcap/cdc/image:${REP_COMPONENT_VERSION} as rep-cdc
 
 # Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
 # Source code: https://github.com/pingcap/tidb-tools/pull/884
@@ -41,12 +41,14 @@ COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
 COPY --from=tiflash /tiflash /tiflash
 
-COPY --from=tidb-next-gen /tidb-server /tidb-server-next-gen
-COPY --from=pd-next-gen /pd-server /pd-server-next-gen
+COPY --from=tidb-nextgen /tidb-server /tidb-server-nextgen
+COPY --from=pd-nextgen /pd-server /pd-server-nextgen
+COPY --from=ticdc-nextgen /cdc /cdc-nextgen
+
+COPY --from=rep-cdc /cdc /rep-cdc
+COPY --from=rep-pd /pd-server /rep-pd-server
 
 COPY --from=go-tpc /go-tpc /go-tpc
-COPY --from=ticdc /cdc /cdc
-COPY --from=rep-pd /pd-server /rep-pd-server
 COPY --from=minio /usr/bin/minio /usr/bin/minio
 COPY --from=mc /usr/bin/mc /usr/bin/mc
 COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
@@ -55,9 +57,11 @@ ENV TIDB_BIN=/tidb-server
 ENV PD_BIN=/pd-server
 ENV TIFLASH_BIN=/tiflash/tiflash
 
-ENV TIDB_NEXT_GEN_BIN=/tidb-server-next-gen
-ENV PD_NEXT_GEN_BIN=/pd-server-next-gen
+ENV TIDB_NEXTGEN_BIN=/tidb-server-nextgen
+ENV PD_NEXTGEN_BIN=/pd-server-nextgen
+ENV CDC_NEXTGEN_BIN=/cdc-nextgen
+
+ENV REP_PD_BIN=/rep-pd-server
+ENV REP_CDC_BIN=/rep-cdc
 
 ENV TPC_BIN=/go-tpc
-ENV CDC_BIN=/cdc
-ENV REP_PD_BIN=/rep-pd-server
