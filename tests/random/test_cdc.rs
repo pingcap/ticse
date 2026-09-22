@@ -20,12 +20,7 @@ use test_cloud_server::{
 use test_pd_client::PdClientExt;
 use tikv_util::{info, time::Instant};
 
-use crate::{
-    Running, TPCC_COUNTER,
-    test_tidb::*,
-    test_tpc::{check_tpc_binary, tpcc_command_timeout},
-    *,
-};
+use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::*, *};
 
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
