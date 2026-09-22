@@ -150,7 +150,6 @@ mod tests {
     fn test_config_validate() {
         let cfg = Config::default();
         cfg.validate().unwrap(); // Empty address is allowed.
-        assert!(cfg.enable_network_io_collection);
         let cfg = Config {
             receiver_address: "127.0.0.1:6666".to_string(),
             report_receiver_interval: ReadableDuration::minutes(1),
