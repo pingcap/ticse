@@ -83,6 +83,10 @@ mod tests {
 
     #[test]
     fn test_not_called() {
+        let previous = crate::thread_group::current_properties();
+        crate::thread_group::set_properties(Some(Default::default()));
+        defer! { crate::thread_group::set_properties(previous) }
+
         let (cb, v) = create_plus_int_cb();
         drop(cb);
         assert_eq!(v.load(SeqCst), 1);

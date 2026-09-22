@@ -196,6 +196,13 @@ Read pool selection.
   the keyspace fair queue; gRPC request decoding and response encoding remain
   on the gRPC side.
 
+Write scheduler selection.
+- `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
+  It is startup-only and default off. The server passes the write fairness
+  policy into `SchedPool::new_yatp`; read CPU gates and read-pool task limits
+  are not attached to this pool. See the
+  [write scheduler contract](../../doc/features/scheduler-keyspace-fairness.md).
+
 Design rationale.
 - Keep admin and debug work off the data plane.
 - Avoid blocking gRPC threads with heavy IO.
@@ -376,6 +383,9 @@ Key wiring steps.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
+- Share StorageRuntimeConfig's lock-hint policy with the Endpoint so online
+  origin-policy changes atomically affect both entry points. Filter hints before
+  memory-lock checks and forwarding; retain each request's initial decision.
 - Create Server with gRPC environment, transport, and read pool.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.
@@ -1129,6 +1139,12 @@ Cluster and region operations.
 Storage engine operations.
 - `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
   DFS worker must already be enabled and healthy.
+- `/encryption/sync-latest` structurally validates and resolves the candidate
+  current data key on the handling Region leader before proposing the metadata
+  through Raft. Cloud/KMS request failures return HTTP 503 without proposing a
+  change and receive bounded rollout retries. They also remain in master-key
+  cache backoff so a keyspace can recover without a process restart. An
+  already-synced request remains an idempotent no-op.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
   `healthy`. Runtime enable and disable use `POST /config` with the

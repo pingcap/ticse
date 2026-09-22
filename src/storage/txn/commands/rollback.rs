@@ -55,11 +55,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
 
         let rows = self.keys.len();
         let mut released_locks = ReleasedLocks::new();
-        for k in self.keys {
+        for (index, k) in self.keys.into_iter().enumerate() {
             // Rollback is called only if the transaction is known to fail. Under the
             // circumstances, the rollback record needn't be protected.
             let released_lock = cleanup(&mut txn, &mut reader, k, TimeStamp::zero(), false).await?;
             released_locks.push(released_lock);
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
