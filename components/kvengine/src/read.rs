@@ -906,7 +906,13 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
+                #[allow(clippy::if_same_then_else)]
+                let v = if cf == WRITE_CF {
+                    tbl.get(inner_key, version, key_hash, out_val_owner, 0)
+                        .await
+                } else {
+                    tbl.get(inner_key, version, key_hash, out_val_owner, 0)
+                };
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     return v;
@@ -1003,6 +1009,7 @@ impl SnapAccessCore {
             return self.new_table_iterator(cf, reversed, fill_cache, skip_txn_file_with_start_ts);
         }
 
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
         let sync_merge_iter: Box<dyn table::Iterator> = {
             let mut sync_iters: Vec<Box<dyn table::Iterator>> =
                 Vec::with_capacity(self.data.mem_tbls.len() + self.data.l0_tbls.len());
@@ -1011,13 +1018,18 @@ impl SnapAccessCore {
             }
             for l0 in &self.data.l0_tbls {
                 if let Some(tbl) = &l0.get_cf(cf) {
-                    sync_iters.push(tbl.new_iterator(reversed, fill_cache));
+                    let iter = tbl.new_iterator(reversed, fill_cache);
+                    if tbl.is_sync() {
+                        sync_iters.push(iter);
+                    } else {
+                        iters.push(iter);
+                    }
                 }
             }
             Box::new(AsyncMergeIterator::new(sync_iters, reversed, true)) as _
         };
 
-        let mut iters = vec![sync_merge_iter];
+        iters.insert(0, sync_merge_iter);
 
         let scf = self.data.get_cf(cf);
         for lh in scf.levels.as_slice() {
@@ -1149,7 +1161,12 @@ impl SnapAccessCore {
                 continue;
             }
             stats.surviving_l0s += 1;
-            iters.sync_iters.push(tbl.new_iterator(false, fill_cache));
+            let iter = tbl.new_iterator(false, fill_cache);
+            if tbl.is_sync() {
+                iters.sync_iters.push(iter);
+            } else {
+                iters.stable_iters.push(iter);
+            }
         }
 
         let scf = self.data.get_cf(cf);

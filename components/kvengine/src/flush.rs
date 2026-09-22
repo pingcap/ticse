@@ -163,6 +163,49 @@ impl Engine {
     }
 
     pub(crate) async fn flush_normal(&self, task: FlushTask) -> Result<pb::ChangeSet> {
+        let opts = &self.opts.table_builder_options;
+        let (mut cs, tables) = self.build_memtable_flush(&task, opts).await?;
+        let l0_creates = self.persist_l0_tables(task.id_ver, tables).await?;
+        let flush = cs.mut_flush();
+        for l0_create in l0_creates {
+            if opts.flush_split_l0 {
+                flush.mut_l0_creates().push(l0_create);
+            } else {
+                flush.set_l0_create(l0_create);
+            }
+        }
+        Ok(cs)
+    }
+
+    /// Prepare replay files directly from the build buffers, retaining only
+    /// metadata locally for split Write CF L0s when IA is enabled.
+    pub(crate) async fn flush_for_replay(&self, task: FlushTask) -> Result<ChangeSet> {
+        let opts = sstable::TableBuilderOptions {
+            flush_split_l0: true,
+            ..self.opts.table_builder_options
+        };
+        let (cs, tables) = self.build_memtable_flush(&task, &opts).await?;
+        let mut prepared = ChangeSet::new(cs);
+        for (l0_create, data) in &tables {
+            let table =
+                self.prepare_replay_l0(l0_create, data.clone(), task.encryption_state.clone())?;
+            prepared.l0_tables.insert(l0_create.id, table);
+        }
+        let l0_creates = self.persist_l0_tables(task.id_ver, tables).await?;
+        prepared
+            .change_set
+            .mut_flush()
+            .set_l0_creates(l0_creates.into());
+        Ok(prepared)
+    }
+
+    /// Build flush properties and file buffers without opening or uploading
+    /// files.
+    async fn build_memtable_flush(
+        &self,
+        task: &FlushTask,
+        opts: &sstable::TableBuilderOptions,
+    ) -> Result<(pb::ChangeSet, Vec<(L0Create, Bytes)>)> {
         fail_point!("kvengine_flush_normal", |_| Err(dfs::Error::Io(
             "injected error".to_string()
         )
@@ -197,24 +240,31 @@ impl Engine {
             }
             flush.set_properties(filtered_props);
         }
-        let results = self.build_l0_tables(m, &task).await?;
-        if results.is_empty() {
-            return Ok(cs);
+        let tables = self.build_l0_tables(m, task, opts).await?;
+        Ok((cs, tables))
+    }
+
+    /// Wait for all uploads, including on failure, before returning file
+    /// metadata.
+    async fn persist_l0_tables(
+        &self,
+        id_ver: IdVer,
+        tables: Vec<(L0Create, Bytes)>,
+    ) -> Result<Vec<L0Create>> {
+        if tables.is_empty() {
+            return Ok(vec![]);
         }
-        let num_l0s = results.len();
+        let num_l0s = tables.len();
         let (tx, mut rx) = unbounded_channel();
-        for (l0_create, data) in results {
-            self.persist_table(l0_create, data, tx.clone(), task.id_ver);
+        for (l0_create, data) in tables {
+            self.persist_table(l0_create, data, tx.clone(), id_ver);
         }
+        let mut l0_creates = Vec::with_capacity(num_l0s);
         let mut errs = vec![];
         for _ in 0..num_l0s {
             match rx.recv().await.unwrap() {
                 Ok(l0_create) => {
-                    if self.opts.table_builder_options.flush_split_l0 {
-                        flush.mut_l0_creates().push(l0_create);
-                    } else {
-                        flush.set_l0_create(l0_create);
-                    }
+                    l0_creates.push(l0_create);
                 }
                 Err(err) => {
                     errs.push(err);
@@ -222,10 +272,11 @@ impl Engine {
             }
         }
         if !errs.is_empty() {
+            let tag = ShardTag::new(self.get_engine_id(), id_ver);
             error!("{} flush mem-tables failed {:?}", tag, errs);
             return Err(errs.pop().unwrap());
         }
-        Ok(cs)
+        Ok(l0_creates)
     }
 
     pub(crate) async fn flush_initial(&self, mut task: FlushTask) -> Result<pb::ChangeSet> {
@@ -425,7 +476,9 @@ impl Engine {
         let (tx, mut rx) = unbounded_channel();
         let mut send_cnt = 0;
         for m in &flush.mem_tbls {
-            let results = self.build_l0_tables(m, &task).await?;
+            let results = self
+                .build_l0_tables(m, &task, &self.opts.table_builder_options)
+                .await?;
             for (l0_create, data) in results {
                 self.persist_table(l0_create, data, tx.clone(), task.id_ver);
                 send_cnt += 1;
@@ -458,11 +511,11 @@ impl Engine {
         &self,
         m: &CfTable,
         task: &FlushTask,
+        opts: &sstable::TableBuilderOptions,
     ) -> Result<Vec<(L0Create, Bytes)>> {
         let encryption_key = task.encryption_key_for_builder()?;
         let start = task.inner_start();
         let end = task.inner_end();
-        let opts = &self.opts.table_builder_options;
         let split_l0_size = opts.max_table_size as u64 * 3 / 2; // use fixed ratio for split l0 size.
         let write_cf_size = m.get_cf(WRITE_CF).size() as u64;
         let (fid_count, l0_builder_start_cf) =
@@ -519,7 +572,7 @@ impl Engine {
         }
         let mut l0_builder = sstable::L0Builder::new(
             l0_fid,
-            self.opts.table_builder_options.block_size,
+            opts.block_size,
             m.get_snap_version(),
             checksum_type,
             encryption_key,

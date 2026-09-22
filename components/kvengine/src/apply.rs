@@ -511,19 +511,12 @@ impl Engine {
             let mut cs = self
                 .get_dfs()
                 .get_runtime()
-                .block_on(self.flush_normal(task))?;
+                .block_on(self.flush_for_replay(task))?;
             // A physical flush updates the file inventory at the existing
             // metadata sequence, independently of source Raft progress.
-            cs.set_sequence(meta.seq);
-            let prepared = self.prepare_change_set(
-                cs,
-                PrepareOpts {
-                    encryption_state: shard.get_encryption_state(),
-                    ..Default::default()
-                },
-            )?;
-            self.apply_flush(shard, &prepared);
-            meta.apply_change_set(&prepared);
+            cs.change_set.set_sequence(meta.seq);
+            self.apply_flush(shard, &cs);
+            meta.apply_change_set(&cs);
             fail::fail_point!("committed_log_replay_memtable_flushed");
         }
         self.refresh_shard_states(shard);

@@ -3605,12 +3605,16 @@ impl ShardDataCore {
         let mut ia_files = Vec::new();
 
         for l0 in &self.l0_tbls {
-            local_files.push(l0.id());
+            if !distinguish_ia || l0.is_sync() {
+                local_files.push(l0.id());
+            } else {
+                ia_files.push(l0.id());
+            }
         }
 
-        let shard_is_sync = self.is_sync();
+        let write_cf_is_sync = self.cfs[WRITE_CF].is_sync();
         self.for_each_level(|cf, lh| {
-            let cf_is_sync = shard_is_sync || !ShardData::can_use_ia(cf, lh.level);
+            let cf_is_sync = write_cf_is_sync || !ShardData::can_use_ia(cf, lh.level);
             for tbl in lh.tables.iter() {
                 debug_assert_eq!(tbl.is_sync(), cf_is_sync, "{}", tbl.id());
                 if !distinguish_ia || tbl.is_sync() {
@@ -4031,7 +4035,7 @@ impl ShardDataCore {
     }
 
     pub(crate) fn is_sync(&self) -> bool {
-        self.cfs[WRITE_CF].is_sync()
+        self.cfs[WRITE_CF].is_sync() && self.l0_tbls.iter().all(|l0| l0.is_sync())
     }
 
     pub fn prepend_keyspace_id(&self) -> Option<u32> {

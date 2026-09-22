@@ -16,6 +16,7 @@ use std::{
 };
 
 use api_version::ApiV2;
+use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionState;
 use dashmap::mapref::entry::Entry;
@@ -46,7 +47,9 @@ use crate::{
         fts::FtsCache,
         get_local_dir,
         schema_file::SchemaFile,
-        sstable::{PROP_KEY_MAX_TS, SsTable, SsTableCore, SsTableProperty},
+        sstable::{
+            L0Table, MAGIC_NUMBER_SPLIT_L0, PROP_KEY_MAX_TS, SsTable, SsTableCore, SsTableProperty,
+        },
         tiny_meta::{MetaPackReader, TypedTinyMeta},
         vector_index::VectorIndexFile,
     },
@@ -883,6 +886,33 @@ impl EngineCore {
         builder.set_fts_levels(new_fts_levels);
         shard.set_data(builder.build());
         Ok(())
+    }
+
+    /// Open a freshly built replay L0 without downloading it again. Only split
+    /// Write CF files can use IA; Lock and Extra CF remain synchronously
+    /// readable.
+    pub(crate) fn prepare_replay_l0(
+        &self,
+        l0: &kvenginepb::L0Create,
+        data: Bytes,
+        encryption_state: EncryptionState,
+    ) -> Result<L0Table> {
+        // Both L0 formats end with their four-byte magic number.
+        let magic = LittleEndian::read_u32(&data[data.len() - 4..]);
+        let file: Arc<dyn File> = if self.ia_ctx.is_enabled() && magic == MAGIC_NUMBER_SPLIT_L0 {
+            let meta = SsTable::get_meta_data(&data)?;
+            Arc::new(self.save_and_open_ia_file(
+                l0.id,
+                &FileMeta::from_l0_table(l0),
+                meta,
+                None,
+                false,
+            )?)
+        } else {
+            self.write_local_file(l0.id, data, false, FileType::Sst)?;
+            Arc::new(self.open_local_file(l0.id, FileType::Sst, Some(l0.size as u64))?)
+        };
+        Ok(L0Table::new(file, self.cache.clone(), false, encryption_state)?.unwrap())
     }
 
     fn write_local_file(

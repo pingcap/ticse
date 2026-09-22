@@ -824,7 +824,15 @@ impl Applier {
             snap = self.checked_snap_for_apply(kv, log_index)?;
             self.snap = Some(snap.clone());
         }
-        let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
+        // Replay flushes can leave Write CF L0s in IA. This rare duplicate
+        // commit check needs an async read even though apply itself is synchronous.
+        let item = if snap.is_sync() {
+            snap.get(mvcc::WRITE_CF, key, u64::MAX)
+        } else {
+            kv.get_dfs()
+                .get_runtime()
+                .block_on(snap.get_async(mvcc::WRITE_CF, key, u64::MAX))
+        };
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
         } else {

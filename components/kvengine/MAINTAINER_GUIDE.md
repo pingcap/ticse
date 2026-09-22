@@ -571,9 +571,9 @@ Why:
 - Some tables are async-backed (IA or remote).
 - Iterator traits provide sync and async variants for seek/next.
 - Call sites must respect `is_next_sync` and `is_next_version_sync`.
-- WRITE_CF delta scans group memtable and L0 iterators behind one
-  `is_always_sync` merge child, then merge that child with stable-level
-  iterators in the outer async merge.
+- WRITE_CF delta scans group memtable and local L0 iterators behind one
+  `is_always_sync` merge child, then merge that child with IA L0 and
+  stable-level iterators in the outer async merge.
 
 Why:
 
@@ -803,6 +803,9 @@ Property handling during flush:
   source write sequence and applies only the physical flush, preserving both
   metadata sequences. It bypasses background ChangeSet notification and does
   not publish a checkpoint; callers must release snapshots pinning memtables.
+- Replay flush opens files from build buffers before applying the flush. With
+  IA enabled, large split Write CF L0s keep only local metadata; mixed L0s and
+  Lock/Extra CF stay local. Snapshots and async merges account for IA L0s.
 
 Why:
 
