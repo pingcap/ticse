@@ -30,16 +30,16 @@ pub struct InMemoryLockContext {
     pub version: u64,
 }
 
-/// Cooperative safe point for the lock scan.
+/// Cooperative safe point for MVCC scans.
 ///
 /// The pair is hand-written rather than generated: `maybe_async` rewrites every
 /// awaited call by appending `_async`, so the checkpoint has to be reached
 /// through a name that already follows that convention. Taking no arguments
 /// keeps `CloudReader`, which is not `Sync`, out of the generated future.
 #[inline]
-fn check_lock_scan_reschedule() {}
+fn check_mvcc_scan_reschedule() {}
 
-async fn check_lock_scan_reschedule_async() {
+async fn check_mvcc_scan_reschedule_async() {
     tikv_util::cooperative_checkpoint().await;
 }
 
@@ -77,8 +77,8 @@ pub struct CloudReader {
     /// Cached EXTRA_CF iterator for reuse across multiple legacy conflict
     /// checks.
     cached_extra_cf_iter: Option<kvengine::read::Iterator>,
-    /// Number of LOCK_CF iterator entries between cooperative checkpoints in
-    /// the lock scan. Zero disables the checkpoints.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// MVCC scans. Zero disables the checkpoints.
     fair_cpu_checkpoint_entries: usize,
 }
 
@@ -112,23 +112,23 @@ impl CloudReader {
         self
     }
 
-    /// Returns whether the lock scan has consumed one checkpoint interval
-    /// worth of LOCK_CF entries since the previous checkpoint.
+    /// Returns whether a scan has consumed one checkpoint interval worth of
+    /// physical entries since the previous checkpoint.
     ///
     /// The cadence follows the iterator's entry counter rather than the number
-    /// of returned locks: one `Iterator::next` can walk an unbounded number of
-    /// physical entries while skipping tombstones and filtered-out locks, so
-    /// counting loop iterations would place no checkpoint at all on a range
-    /// that returns few locks.
-    fn take_lock_scan_checkpoint_due(
+    /// of returned records: one iterator operation can skip many physical
+    /// entries. Check after seeking and advancing, including when the iterator
+    /// becomes invalid, so scans with few results still reach a safe point.
+    /// The iterator operation itself remains non-preemptible.
+    fn take_scan_checkpoint_due(
         &self,
-        lock_iter: &kvengine::read::Iterator,
+        iter: &kvengine::read::Iterator,
         checkpointed_entries: &mut usize,
     ) -> bool {
         if self.fair_cpu_checkpoint_entries == 0 {
             return false;
         }
-        let scanned_entries = lock_iter.iter_stats().keys;
+        let scanned_entries = iter.iter_stats().keys;
         if scanned_entries.saturating_sub(*checkpointed_entries) < self.fair_cpu_checkpoint_entries
         {
             return false;
@@ -337,7 +337,14 @@ impl CloudReader {
         data_iter
             .set_range(Bytes::from(raw_key), Bytes::from(next_key))
             .await;
-        while data_iter.valid() {
+        let mut checkpointed_entries = 0;
+        loop {
+            if self.take_scan_checkpoint_due(&data_iter, &mut checkpointed_entries) {
+                check_mvcc_scan_reschedule().await;
+            }
+            if !data_iter.valid() {
+                break;
+            }
             debug_assert!(!kvengine::table::is_deleted(data_iter.meta()));
             // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(data_iter.meta()) {
@@ -716,7 +723,14 @@ impl CloudReader {
             .await;
         cursor.seek(&raw_key).await;
 
-        while cursor.valid() {
+        let mut checkpointed_entries = 0;
+        loop {
+            if self.take_scan_checkpoint_due(&cursor, &mut checkpointed_entries) {
+                check_mvcc_scan_reschedule().await;
+            }
+            if !cursor.valid() {
+                break;
+            }
             if cursor.key() != raw_key {
                 break;
             }
@@ -858,8 +872,8 @@ impl CloudReader {
         // before entering the loop. Entries consumed inside a single iterator
         // advance cannot be subdivided at this layer.
         let mut checkpointed_entries = 0usize;
-        if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
-            check_lock_scan_reschedule().await;
+        if self.take_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
+            check_mvcc_scan_reschedule().await;
         }
         let mut is_remain = false;
         while lock_iter.valid() {
@@ -908,8 +922,8 @@ impl CloudReader {
             lock_iter.next();
             self.statistics.lock.next += 1;
             self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
-            if self.take_lock_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
-                check_lock_scan_reschedule().await;
+            if self.take_scan_checkpoint_due(&lock_iter, &mut checkpointed_entries) {
+                check_mvcc_scan_reschedule().await;
             }
         }
         self.statistics.lock.processed_keys += lock_count;
@@ -933,14 +947,21 @@ impl CloudReader {
     {
         let (memory_locks, memory_has_remain) = match in_memory_lock_ctx {
             Some(ctx) => {
-                let locks = ctx.txn_ext.pessimistic_locks.read();
-                locks
-                    .check_term_version_status(ctx.term, ctx.version)
-                    .map_err(|e| KvError::from(e))?;
+                let result = {
+                    let locks = ctx.txn_ext.pessimistic_locks.read();
+                    locks
+                        .check_term_version_status(ctx.term, ctx.version)
+                        .map_err(|e| KvError::from(e))?;
 
-                // Pass filter directly to scan_locks to avoid scanning unnecessary locks.
-                // The filter is adapted to work with PessimisticLock by converting to Lock.
-                locks.scan_locks(start, end, |_key, lock| filter(&lock.to_lock()), limit)
+                    // Convert only for filtering while preserving one lock-table view.
+                    locks.scan_locks(start, end, |_key, lock| filter(&lock.to_lock()), limit)
+                };
+                // A filtered scan may examine the whole table. Check the budget
+                // only after releasing its guard, even when no lock matched.
+                if self.fair_cpu_checkpoint_entries != 0 {
+                    check_mvcc_scan_reschedule().await;
+                }
+                result
             }
             None => (Vec::new(), false),
         };
@@ -1063,36 +1084,53 @@ impl CloudReader {
     }
 
     /// Return the first committed key for which `start_ts` equals to `ts`
-    // TODO: support async.
-    pub fn seek_ts(&mut self, ts: TimeStamp) -> Result<Option<Key>> {
+    #[maybe_async::both]
+    pub async fn seek_ts(&mut self, ts: TimeStamp) -> Result<Option<Key>> {
         let mut it = self
             .snapshot
-            .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
-        it.rewind();
-        while it.valid() {
+            .new_iterator(WRITE_CF, false, true, None, self.fill_cache)
+            .await;
+        it.rewind().await;
+        let mut checkpointed_entries = 0;
+        loop {
+            if self.take_scan_checkpoint_due(&it, &mut checkpointed_entries) {
+                check_mvcc_scan_reschedule().await;
+            }
+            if !it.valid() {
+                break;
+            }
             debug_assert!(!kvengine::table::is_deleted(it.meta()));
             // TODO: remove this check, iterator should not return deleted records.
             if kvengine::table::is_deleted(it.meta()) {
-                it.next();
+                it.next().await;
                 continue;
             }
             let user_meta = UserMeta::from_slice(it.user_meta());
             if user_meta.start_ts == ts.into_inner() {
                 return Ok(Some(Key::from_raw(it.key())));
             }
-            it.next()
+            it.next().await;
         }
         Ok(None)
     }
 
-    pub fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
+    #[maybe_async::both]
+    pub async fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
         let raw_key = key.to_raw().unwrap();
         let mut writes = vec![];
         let mut extra_iter = self
             .snapshot
-            .new_iterator(EXTRA_CF, false, false, None, true);
-        extra_iter.seek(&raw_key);
-        while extra_iter.valid() {
+            .new_iterator(EXTRA_CF, false, false, None, true)
+            .await;
+        extra_iter.seek(&raw_key).await;
+        let mut checkpointed_entries = 0;
+        loop {
+            if self.take_scan_checkpoint_due(&extra_iter, &mut checkpointed_entries) {
+                check_mvcc_scan_reschedule().await;
+            }
+            if !extra_iter.valid() {
+                break;
+            }
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }
@@ -1105,7 +1143,7 @@ impl CloudReader {
                 (um.commit_ts, WriteType::Lock)
             };
             writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
-            extra_iter.next();
+            extra_iter.next().await;
         }
         Ok(writes)
     }
@@ -1261,6 +1299,62 @@ mod tests {
 
         let (result, stats) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
         (result, stats, controller.admissions.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn test_scan_locks_yields_after_releasing_memory_lock_guard_even_when_filtered() {
+        use std::{future::Future, task::Context, time::Instant};
+
+        use futures::task::noop_waker;
+        use tikv_util::task_reschedule::PollRescheduleContextGuard;
+        use txn_types::PessimisticLock;
+
+        use super::{InMemoryLockContext, TxnExt};
+
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let txn_ext = Arc::new(TxnExt::default());
+        let key = Key::from_raw(&engine.key_builder().i_to_outer_key(300));
+        txn_ext
+            .pessimistic_locks
+            .write()
+            .insert(vec![(
+                key,
+                PessimisticLock {
+                    primary: b"primary".to_vec().into_boxed_slice(),
+                    start_ts: 10.into(),
+                    ttl: 3000,
+                    for_update_ts: 10.into(),
+                    min_commit_ts: TimeStamp::zero(),
+                    last_change_ts: TimeStamp::zero(),
+                    versions_to_last_change: 0,
+                },
+            )])
+            .unwrap();
+        for filtered in [false, true] {
+            let mut reader =
+                CloudReader::new(engine.get_shard(1).unwrap().new_snap_access(), false);
+            let mut future = Box::pin(reader.scan_locks_async(
+                Some(InMemoryLockContext {
+                    txn_ext: txn_ext.clone(),
+                    term: 0,
+                    version: 0,
+                }),
+                None,
+                None,
+                |_| !filtered,
+                16,
+            ));
+            {
+                let _guard = PollRescheduleContextGuard::new(Instant::now(), Duration::ZERO);
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+            }
+            assert!(txn_ext.pessimistic_locks.try_write().is_some());
+            let (locks, has_remain) = futures::executor::block_on(future).unwrap();
+            assert_eq!(locks.len(), usize::from(!filtered));
+            assert!(!has_remain);
+        }
     }
 
     #[test]
