@@ -5,8 +5,8 @@ use std::{intrinsics::likely, iter::Iterator as StdIterator, ops::Deref};
 use crate::{
     Iterator, SnapAccess,
     table::{
-        InnerKey, Value, encode_val_to_outer_val_owner,
-        memtable::{Hint, SkipList, WriteBatch},
+        InnerKey, Value,
+        memtable::{Hint, SkipList, ValueGuard, WriteBatch},
         new_merge_iterator,
         txn_file::{OP_CHECK_NOT_EXIST, OP_LOCK, SkipOpTxnFileIterator, TxnFile, TxnFileIterator},
     },
@@ -47,8 +47,14 @@ impl SkipListExt {
     }
 
     #[inline]
+    /// Returns deterministic submitted bytes, including transaction files.
     pub fn size(&self) -> usize {
         self.skl_size() + self.txn_files_size()
+    }
+
+    /// Returns the bytes charged to memory limiters, including txn files.
+    pub fn memory_usage(&self) -> usize {
+        self.skl.memory_usage() as usize + self.txn_files_size()
     }
 
     #[inline]
@@ -73,8 +79,13 @@ impl SkipListExt {
         self.skl.put_batch(batch, snap, cf);
     }
 
+    /// Inserts a remotely reconstructed batch without eliding tombstones.
+    pub fn put_batch_preserve_tombstones(&self, batch: &mut WriteBatch, cf: usize) {
+        self.skl.put_batch_preserve_tombstones(batch, cf);
+    }
+
     pub fn new_iterator(&self, reverse: bool) -> Box<dyn Iterator> {
-        let skl_iter = Box::new(self.skl.new_iterator(reverse));
+        let skl_iter = self.skl.new_iterator(reverse);
         if self.txn_files.is_empty() {
             return skl_iter;
         }
@@ -87,8 +98,27 @@ impl SkipListExt {
         new_merge_iterator(iterators, reverse)
     }
 
+    /// Creates the forward-only iterator used by memtable flush.
+    pub fn new_flush_iterator(&self) -> Box<dyn Iterator + '_> {
+        let skl_iter = self.skl.new_flush_iterator();
+        if self.txn_files.is_empty() {
+            return skl_iter;
+        }
+        let mut iterators: Vec<Box<dyn Iterator + '_>> = vec![skl_iter];
+        for txn_file in &self.txn_files {
+            let txn_file_iter = TxnFileIterator::new(txn_file.clone(), false);
+            let skip_op_iter = Box::new(SkipOpTxnFileIterator::new(txn_file_iter, true, true));
+            iterators.push(skip_op_iter);
+        }
+        new_merge_iterator(iterators, false)
+    }
+
+    pub(crate) fn seal(&self) {
+        self.skl.seal();
+    }
+
     pub fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn Iterator> {
-        let skl_iter = Box::new(self.skl.new_iterator(false));
+        let skl_iter = self.skl.new_iterator(false);
         if self.txn_files.is_empty() {
             return skl_iter;
         }
@@ -128,43 +158,47 @@ impl SkipListExt {
     #[inline]
     fn merge_skl_and_txn_file_value(
         &self,
-        skl_val: Value,
+        skl_value: &ValueGuard<'_>,
         txn_val: Option<Value>,
         outer_owner: &mut Vec<u8>,
     ) -> Value {
-        let skl_is_valid = skl_val.is_valid();
+        let skl_is_valid = skl_value.is_valid();
         if likely(txn_val.is_none()) {
             return if skl_is_valid {
-                encode_val_to_outer_val_owner(skl_val, outer_owner)
+                skl_value.encode_to_outer_owner(outer_owner)
             } else {
                 Value::new()
             };
         }
 
         let txn_val = txn_val.unwrap();
-        if skl_is_valid && skl_val.version > txn_val.version {
-            encode_val_to_outer_val_owner(skl_val, outer_owner)
+        if skl_is_valid && skl_value.version() > txn_val.version {
+            skl_value.encode_to_outer_owner(outer_owner)
         } else {
             txn_val
         }
+    }
+
+    pub fn supports_get_hint(&self) -> bool {
+        self.skl.supports_get_hint()
     }
 
     pub fn get_with_hint(
         &self,
         key: InnerKey<'_>,
         version: u64,
-        h: &mut Hint,
+        hint: &mut Hint,
         outer_owner: &mut Vec<u8>,
     ) -> Value {
         let txn_val = self.try_get_from_txn_file(key, version, outer_owner);
-        let skl_val = self.skl.get_with_hint(key.deref(), version, h);
-        self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
+        let skl_value = self.skl.get_with_hint(key.deref(), version, hint);
+        self.merge_skl_and_txn_file_value(&skl_value, txn_val, outer_owner)
     }
 
     pub fn get(&self, key: InnerKey<'_>, version: u64, outer_owner: &mut Vec<u8>) -> Value {
         let txn_val = self.try_get_from_txn_file(key, version, outer_owner);
-        let skl_val = self.skl.get(key.deref(), version);
-        self.merge_skl_and_txn_file_value(skl_val, txn_val, outer_owner)
+        let skl_value = self.skl.get(key.deref(), version);
+        self.merge_skl_and_txn_file_value(&skl_value, txn_val, outer_owner)
     }
 
     // `get_newer` is not necessary to return the entry of latest version.
@@ -178,9 +212,9 @@ impl SkipListExt {
                 break;
             }
         }
-        let v = self.skl.get_newer(key.deref(), version);
-        if v.is_valid() {
-            return encode_val_to_outer_val_owner(v, outer_owner);
+        let value = self.skl.get_newer(key.deref(), version);
+        if value.is_valid() {
+            return value.encode_to_outer_owner(outer_owner);
         }
         Value::new()
     }
@@ -216,9 +250,10 @@ mod tests {
 
     use bytes::Bytes;
     use cloud_encryption::EncryptionState;
+    use rstest::rstest;
 
     use crate::{
-        GLOBAL_SHARD_END_KEY, UserMeta, WRITE_CF,
+        GLOBAL_SHARD_END_KEY, Iterator, UserMeta, WRITE_CF,
         table::{
             InnerKey, PessimisticAction, TXN_FILE_FORMAT_V2,
             file::InMemFile,
@@ -274,9 +309,15 @@ mod tests {
         data_buf.into()
     }
 
-    #[test]
-    fn test_skl_ext_write_cf() {
-        let skl = SkipList::new(None);
+    #[rstest]
+    #[case::arena(false)]
+    #[case::crossbeam(true)]
+    fn test_skl_ext_write_cf(#[case] use_crossbeam: bool) {
+        let skl = if use_crossbeam {
+            SkipList::default()
+        } else {
+            SkipList::new(None)
+        };
         let kb = KeyBuilder::new(KEYSPACE_ID, "t_");
         write_skl_write_cf(&skl, vec![5, 10, 15, 20], 100, 101, &kb);
 
@@ -368,6 +409,26 @@ mod tests {
             iter.next_all_version();
         }
         assert_eq!(count, 9);
+
+        fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, Vec<u8>)> {
+            let mut entries = Vec::new();
+            iterator.rewind();
+            while iterator.valid() {
+                let value = iterator.value();
+                entries.push((
+                    iterator.key().to_vec(),
+                    value.version,
+                    value.get_value().to_vec(),
+                ));
+                iterator.next_all_version();
+            }
+            entries
+        }
+
+        skl_ext.seal();
+        let mut regular = skl_ext.new_iterator(false);
+        let mut flush = skl_ext.new_flush_iterator();
+        assert_eq!(collect_entries(&mut *regular), collect_entries(&mut *flush));
     }
 
     #[test]
@@ -381,13 +442,13 @@ mod tests {
         assert!(val.is_empty());
         let val = skl.get_newer(&key, 100);
         assert!(val.is_valid());
-        assert_eq!(val.version, 101);
+        assert_eq!(val.version(), 101);
 
         write_skl_write_cf(&skl, vec![1], 110, 110, &kb);
         let val = skl.get_newer(&key, 110);
         assert!(val.is_empty());
         let val = skl.get_newer(&key, 109);
         assert!(val.is_valid());
-        assert_eq!(val.version, 110);
+        assert_eq!(val.version(), 110);
     }
 }

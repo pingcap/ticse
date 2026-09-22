@@ -21,6 +21,7 @@ aligned-vec = { workspace = true }
 aliyun = { workspace = true }
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 arrow-buffer = { workspace = true }
 async-once-cell = { workspace = true }
 async-recursion = { workspace = true }
@@ -38,6 +39,7 @@ bstr = { workspace = true }
 bytemuck = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 clara_fts = { workspace = true }
 cloud_encryption = { workspace = true }
 codec = { workspace = true }
@@ -46,6 +48,7 @@ crc32c = { workspace = true }
 crc32fast = { workspace = true }
 crossbeam = { workspace = true }
 crossbeam-queue = { workspace = true }
+crossbeam-skiplist = { workspace = true }
 dashmap = { workspace = true }
 dyn-clone = { workspace = true }
 engine_traits = { workspace = true }
@@ -56,6 +59,7 @@ filetime = { workspace = true }
 fs2 = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
+gcp = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
@@ -84,13 +88,13 @@ quick_cache = { workspace = true }
 rand = { workspace = true }
 recovery = { workspace = true }
 regex = { workspace = true }
-rocksdb = { workspace = true }
 rusoto_core = { workspace = true }
 rusoto_credential = { workspace = true }
 rusoto_mock = { workspace = true }
 rusoto_s3 = { workspace = true }
 schema = { workspace = true }
 security = { workspace = true }
+seize = { workspace = true }
 serde = { workspace = true }
 serde_derive = { workspace = true }
 serde_json = { workspace = true }
@@ -133,6 +137,12 @@ zipf = { workspace = true }
 name = "free_mem"
 path = "benches/free_mem.rs"
 harness = false
+
+[[bench]]
+name = "memtable"
+path = "benches/memtable.rs"
+harness = false
+required-features = ["testexport"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(debug_assertion)'] }

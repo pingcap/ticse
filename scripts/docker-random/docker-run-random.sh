@@ -9,6 +9,7 @@ CONCURRENCY="${CONCURRENCY:-8}"
 # Tend to use less CPU to generate more process context switches.
 CPU="${CPU:-4}"
 MEMORY="${MEMORY:-5g}"
+DOCKER_STOP_TIMEOUT="${DOCKER_STOP_TIMEOUT:-10}"
 
 TMP_PATH=""
 LOG_PATH=""
@@ -46,7 +47,10 @@ show_help() {
 	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
 	print_help_option "--test-duration 600" "Set the duration of test in seconds"
 	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
+	print_help_option "--enable-columnar-multi-column-fulltext-workload" "Force multi-column FTS workload"
+	print_help_option "--disable-columnar-multi-column-fulltext-workload" "Force legacy single-column FTS workload"
 	print_help_option "--disable-cmek" "Disable CMEK in random tests"
+	print_help_option "--disable-keyspace-group" "Do not assign user keyspaces to a dedicated TSO keyspace group"
 }
 
 PWD=$(pwd)
@@ -183,9 +187,15 @@ while [[ $# -gt 0 ]]; do
 	--disable-columnar-vector-workload)
 		RUN_ARGS+=("--disable-columnar-vector-workload")
 		;;
-    --disable-columnar-fulltext-workload)
-        RUN_ARGS+=("--disable-columnar-fulltext-workload")
-        ;;
+	--disable-columnar-fulltext-workload)
+		RUN_ARGS+=("--disable-columnar-fulltext-workload")
+		;;
+	--enable-columnar-multi-column-fulltext-workload)
+		RUN_ARGS+=("--enable-columnar-multi-column-fulltext-workload")
+		;;
+	--disable-columnar-multi-column-fulltext-workload)
+		RUN_ARGS+=("--disable-columnar-multi-column-fulltext-workload")
+		;;
 	--enable-blob)
 		RUN_ARGS+=("--enable-blob")
 		;;
@@ -208,6 +218,9 @@ while [[ $# -gt 0 ]]; do
 	--cdc-keyspace-count)
 		RUN_ARGS+=("--cdc-keyspace-count" "$2")
 		shift
+		;;
+	--disable-keyspace-group)
+		RUN_ARGS+=("--disable-keyspace-group")
 		;;
 	--help)
 		show_help
@@ -280,6 +293,8 @@ for ((i = 0; i < "$CONCURRENCY"; i++)); do
 	fi
 
 	docker run --name random-"$TESTNAME"-"$i" --cpus="$CPU" --memory="$MEMORY" \
+		--stop-timeout="$DOCKER_STOP_TIMEOUT" \
+		--env "DOCKER_STOP_TIMEOUT=$DOCKER_STOP_TIMEOUT" \
 		-itd \
 		-v "$PWD":/random \
 		"${TMP_VOLUME_ARGS[@]}" \

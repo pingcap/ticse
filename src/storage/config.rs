@@ -4,30 +4,34 @@
 
 use std::{
     borrow::ToOwned,
-    cmp::max,
     convert::TryFrom,
     error::Error,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
-use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
 use file_system::{IoPriority, IoRateLimitMode, IoRateLimiter, IoType};
 use kvengine::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
     DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC, DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB,
 };
 use kvproto::kvrpcpb::ApiVersion;
-use libc::c_int;
 use online_config::OnlineConfig;
+use tidb_query_common::storage::scanner::{
+    DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US, ScanRescheduleOptions,
+};
 use tikv_util::{
-    config::{self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    config::{
+        self, AbsoluteOrPercentSize, ReadableDuration, ReadableSize, cpu_tier_for_default_config,
+    },
     sys::SysQuota,
 };
 
-use crate::config::{BLOCK_CACHE_RATE, MIN_BLOCK_CACHE_SHARD_SIZE};
+use super::lock_hints::{LockHintConfig, LockHintPolicy};
+use crate::config::BLOCK_CACHE_RATE;
 
 pub const DEFAULT_DATA_DIR: &str = "./";
 const DEFAULT_GC_RATIO_THRESHOLD: f64 = 1.1;
@@ -35,10 +39,54 @@ const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
 pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
 pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+const MIN_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100;
+const MAX_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100_000;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
 pub const SCHED_MIN_WORKER_POOL_SIZE: usize = 4;
+
+/// Startup policy for fairness in the separated YATP write scheduler.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct SchedulerKeyspaceFairnessConfig {
+    pub enabled: bool,
+    /// Charge poll wall time instead of thread CPU time, matching the read
+    /// pool.
+    pub use_wall_time: bool,
+    /// Small reservation charged before each poll and reconciled afterward.
+    pub slice_precharge_us: u64,
+    /// Cooperative poll slice. Zero disables checkpoints for queue-only tests.
+    pub max_time_slice_us: u64,
+}
+
+impl Default for SchedulerKeyspaceFairnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_wall_time: true,
+            slice_precharge_us: 100,
+            max_time_slice_us: tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+        }
+    }
+}
+
+impl SchedulerKeyspaceFairnessConfig {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        // Keep concurrent reservations small relative to the fair queue's
+        // one-second virtual-time lag. Corrections cannot undo its watermark.
+        if self.slice_precharge_us > 10_000 {
+            return Err(
+                "storage.scheduler-keyspace-fairness.slice-precharge-us must be at most 10000"
+                    .into(),
+            );
+        }
+        if self.max_time_slice_us != 0 && !(100..=100_000).contains(&self.max_time_slice_us) {
+            return Err("storage.scheduler-keyspace-fairness.max-time-slice-us must be 0 or between 100 and 100000".into());
+        }
+        Ok(())
+    }
+}
 
 // According to "Little's law", assuming you can write 100MB per
 // second, and it takes about 100ms to process the write requests
@@ -78,10 +126,14 @@ const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
 pub struct ReadRescheduleOptions {
     /// Number of range-scan keys between caller-owned reschedule checks.
     pub range_scan_reschedule_check_keys: usize,
+    /// Wall time a range-scan coroutine may run between yields on the legacy
+    /// path, used when no cooperative safe-point context is active.
+    pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between cooperative
-    /// checkpoints.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
 }
 
@@ -89,9 +141,20 @@ impl Default for ReadRescheduleOptions {
     fn default() -> Self {
         Self {
             range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        }
+    }
+}
+
+impl ReadRescheduleOptions {
+    /// Returns the rescheduling policy a range scan should use.
+    pub fn range_scan(&self) -> ScanRescheduleOptions {
+        ScanRescheduleOptions {
+            check_keys: self.range_scan_reschedule_check_keys,
+            max_time_slice: Duration::from_micros(self.range_scan_max_time_slice_us),
         }
     }
 }
@@ -104,6 +167,7 @@ impl Default for ReadRescheduleOptions {
 #[derive(Clone, Debug)]
 pub struct ReadRescheduleConfig {
     range_scan_reschedule_check_keys: Arc<AtomicUsize>,
+    range_scan_max_time_slice_us: Arc<AtomicU64>,
     batch_get_fairness_checkpoint_keys: Arc<AtomicUsize>,
     cloud_store_fair_cpu_checkpoint_entries: Arc<AtomicUsize>,
 }
@@ -113,6 +177,7 @@ impl ReadRescheduleConfig {
     pub fn new(config: &Config) -> Self {
         Self::from_options(ReadRescheduleOptions {
             range_scan_reschedule_check_keys: config.range_scan_reschedule_check_keys,
+            range_scan_max_time_slice_us: config.range_scan_max_time_slice_us,
             batch_get_fairness_checkpoint_keys: config.batch_get_fairness_checkpoint_keys,
             cloud_store_fair_cpu_checkpoint_entries: config.cloud_store_fair_cpu_checkpoint_entries,
         })
@@ -122,6 +187,9 @@ impl ReadRescheduleConfig {
         Self {
             range_scan_reschedule_check_keys: Arc::new(AtomicUsize::new(
                 options.range_scan_reschedule_check_keys,
+            )),
+            range_scan_max_time_slice_us: Arc::new(AtomicU64::new(
+                options.range_scan_max_time_slice_us,
             )),
             batch_get_fairness_checkpoint_keys: Arc::new(AtomicUsize::new(
                 options.batch_get_fairness_checkpoint_keys,
@@ -138,6 +206,7 @@ impl ReadRescheduleConfig {
             range_scan_reschedule_check_keys: self
                 .range_scan_reschedule_check_keys
                 .load(Ordering::Relaxed),
+            range_scan_max_time_slice_us: self.range_scan_max_time_slice_us.load(Ordering::Relaxed),
             batch_get_fairness_checkpoint_keys: self
                 .batch_get_fairness_checkpoint_keys
                 .load(Ordering::Relaxed),
@@ -149,6 +218,11 @@ impl ReadRescheduleConfig {
 
     pub(crate) fn set_range_scan_reschedule_check_keys(&self, value: usize) {
         self.range_scan_reschedule_check_keys
+            .store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_range_scan_max_time_slice_us(&self, value: u64) {
+        self.range_scan_max_time_slice_us
             .store(value, Ordering::Relaxed);
     }
 
@@ -166,6 +240,56 @@ impl ReadRescheduleConfig {
 impl Default for ReadRescheduleConfig {
     fn default() -> Self {
         Self::from_options(ReadRescheduleOptions::default())
+    }
+}
+
+/// Shared state for storage settings that can change online.
+#[derive(Clone, Debug)]
+pub struct StorageRuntimeConfig {
+    read_reschedule: ReadRescheduleConfig,
+    enable_get_in_read_pool: Arc<AtomicBool>,
+    lock_hints: LockHintConfig,
+}
+
+impl StorageRuntimeConfig {
+    /// Creates runtime state initialized from the persisted storage config.
+    pub fn new(config: &Config) -> Self {
+        Self {
+            read_reschedule: ReadRescheduleConfig::new(config),
+            enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+            lock_hints: LockHintConfig::new(
+                &config.committed_locks_allowed_origins,
+                &config.resolved_locks_allowed_origins,
+            )
+            .expect("storage lock hint policies must be validated"),
+        }
+    }
+
+    /// Returns the shared online read-reschedule configuration.
+    pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
+        &self.read_reschedule
+    }
+
+    /// Returns the lock-hint policy shared with coprocessor and the config
+    /// manager.
+    pub fn lock_hints(&self) -> &LockHintConfig {
+        &self.lock_hints
+    }
+
+    /// Whether a transactional point get should run entirely on the read pool
+    /// when keyspace fairness is disabled.
+    pub fn enable_get_in_read_pool(&self) -> bool {
+        self.enable_get_in_read_pool.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
+        self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+}
+
+impl Default for StorageRuntimeConfig {
+    fn default() -> Self {
+        Self::new(&Config::default())
     }
 }
 
@@ -235,13 +359,7 @@ impl TryFrom<String> for ExtraCfScanMode {
 }
 
 fn default_scheduler_worker_pool_size(cpu_quota: f64) -> usize {
-    // For example, a 16-core TiDB X machine reserves one core for sidecars,
-    // leaving a 15-core quota for TiKV.
-    const RESERVED_CPU_CORES: f64 = 1.0;
-
-    // TiDB X reserves one machine core for sidecars. Add it back before applying
-    // the original floor-based worker calculation.
-    (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).clamp(1, 8)
+    cpu_tier_for_default_config(cpu_quota, 2).clamp(1, 8)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -258,11 +376,16 @@ pub struct Config {
     /// Number of range-scan keys between reschedule checks. Zero disables
     /// checkpoints owned by the range-scan caller.
     pub range_scan_reschedule_check_keys: usize,
+    /// Wall time a range-scan coroutine may run between yields on the legacy
+    /// path. It applies only when keyspace fairness is not installing a
+    /// poll-scoped slice for the request.
+    pub range_scan_max_time_slice_us: u64,
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
-    /// Number of bottom-level CloudStore entries between cooperative
-    /// checkpoints. Zero disables checkpoints owned by CloudStore.
+    /// Number of physical iterator entries between cooperative checkpoints in
+    /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
+    /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
@@ -277,12 +400,20 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
-    /// Runs transactional point-get value reads on the storage read pool.
-    ///
-    /// Snapshot acquisition remains on the request executor. Enabling this
-    /// option isolates the potentially blocking value read from gRPC threads.
+    /// Enables per-keyspace metrics for the separated YATP scheduler,
+    /// independently of fairness. Startup-only and off by default because
+    /// histogram cardinality scales with the number of active keyspaces.
     #[online_config(skip)]
+    pub scheduler_enable_yatp_keyspace_metrics: bool,
+    /// Runs the entire storage-side transactional KvGet task on the read pool.
+    /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
+    /// Comma-separated request origins allowed to use committed-lock hints.
+    /// Supports `tidb`, `unknown`, and `*`; `!` excludes an origin and always
+    /// wins. Empty denies all; a deny-only list implicitly allows others.
+    pub committed_locks_allowed_origins: String,
+    /// Origin policy for resolved-lock hints, with the same syntax as above.
+    pub resolved_locks_allowed_origins: String,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -299,6 +430,8 @@ pub struct Config {
     /// path.
     pub scheduler_async_resolve_lock_batch_interval: ReadableDuration,
     pub max_txn_file_locks_per_region: usize,
+    /// Tracks transactions against backup timestamps so backup barriers can
+    /// wait for in-flight commit records.
     #[online_config(skip)]
     pub check_backup_ts: bool,
     #[online_config(skip)]
@@ -313,6 +446,9 @@ pub struct Config {
     pub ttl_check_poll_interval: ReadableDuration,
     #[online_config(skip)]
     pub txn_status_cache_capacity: usize,
+    /// Startup-only fairness policy, independent of read-pool scheduling.
+    #[online_config(skip)]
+    pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
     // TODO: next-gen's flow-control parameters (for kvengine) does not
     // support online config currently.
     #[online_config(submodule)]
@@ -334,6 +470,7 @@ impl Default for Config {
             gc_ratio_threshold: DEFAULT_GC_RATIO_THRESHOLD,
             max_key_size: DEFAULT_MAX_KEY_SIZE,
             range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
+            range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
@@ -344,14 +481,18 @@ impl Default for Config {
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            scheduler_enable_yatp_keyspace_metrics: false,
+            scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig::default(),
             enable_get_in_read_pool: false,
+            committed_locks_allowed_origins: "tidb".to_owned(),
+            resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
             enable_async_apply_prewrite: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
-            check_backup_ts: false,
+            check_backup_ts: true,
             api_version: 1,
             enable_ttl: false,
             extra_cf_scan_mode: DEFAULT_EXTRA_CF_SCAN_MODE.to_owned(),
@@ -401,10 +542,23 @@ impl Config {
             );
             self.scheduler_concurrency = MAX_SCHED_CONCURRENCY;
         }
+        if !(MIN_RANGE_SCAN_MAX_TIME_SLICE_US..=MAX_RANGE_SCAN_MAX_TIME_SLICE_US)
+            .contains(&self.range_scan_max_time_slice_us)
+        {
+            return Err(format!(
+                "storage.range-scan-max-time-slice-us should be between {} and {}",
+                MIN_RANGE_SCAN_MAX_TIME_SLICE_US, MAX_RANGE_SCAN_MAX_TIME_SLICE_US
+            )
+            .into());
+        }
         if !matches!(self.api_version, 1 | 2) {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
+        LockHintPolicy::parse(
+            &self.committed_locks_allowed_origins,
+            &self.resolved_locks_allowed_origins,
+        )?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
@@ -428,7 +582,21 @@ impl Config {
             let pool_size = std::cmp::max(1, self.scheduler_worker_pool_size / 4);
             self.scheduler_low_priority_worker_pool_size = Some(pool_size);
         }
+        if let Some(capacity) = self.block_cache.capacity {
+            BlockCacheConfig::validate_capacity(capacity)?;
+        }
         self.flow_control.validate()?;
+        if self.scheduler_enable_yatp_keyspace_metrics
+            && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
+        {
+            return Err("storage.scheduler-enable-yatp-keyspace-metrics requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
+        }
+        self.scheduler_keyspace_fairness.validate()?;
+        if self.scheduler_keyspace_fairness.enabled
+            && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
+        {
+            return Err("storage.scheduler-keyspace-fairness requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
+        }
         self.io_rate_limit.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
@@ -468,6 +636,9 @@ impl Config {
             ApiVersion::V2 => {
                 self.api_version = 2;
                 self.enable_ttl = true;
+            }
+            ApiVersion::V3 => {
+                unreachable!("API V3 is not supported on the cloud-engine branch")
             }
         }
     }
@@ -582,7 +753,7 @@ impl FlowControlConfig {
 pub struct BlockCacheConfig {
     #[online_config(skip)]
     pub shared: bool,
-    pub capacity: Option<ReadableSize>,
+    pub capacity: Option<AbsoluteOrPercentSize>,
     #[online_config(skip)]
     pub num_shard_bits: i32,
     #[online_config(skip)]
@@ -607,64 +778,33 @@ impl Default for BlockCacheConfig {
 }
 
 impl BlockCacheConfig {
-    pub fn default_capacity() -> ReadableSize {
-        let total_mem = SysQuota::memory_limit_in_bytes();
-        ReadableSize(((total_mem as f64) * BLOCK_CACHE_RATE) as u64)
+    /// Returns the default block cache capacity as a percentage of the
+    /// process-visible memory quota.
+    pub fn default_capacity() -> AbsoluteOrPercentSize {
+        AbsoluteOrPercentSize::Percent(BLOCK_CACHE_RATE * 100.0)
     }
 
-    fn adjust_shard_bits(&self, capacity: usize) -> i32 {
-        let max_shard_count = capacity / MIN_BLOCK_CACHE_SHARD_SIZE;
-        if max_shard_count < (2 << self.num_shard_bits) {
-            max((max_shard_count as f64).log2() as i32, 1)
-        } else {
-            self.num_shard_bits
-        }
-    }
-
-    pub fn build_shared_cache(&self) -> Option<Cache> {
-        if !self.shared {
-            return None;
-        }
-        let capacity = match self.capacity {
-            None => Self::default_capacity().0 as usize,
-            Some(c) => c.0 as usize,
-        };
-        let mut cache_opts = LRUCacheOptions::new();
-        cache_opts.set_capacity(capacity);
-        cache_opts.set_num_shard_bits(self.adjust_shard_bits(capacity) as c_int);
-        cache_opts.set_strict_capacity_limit(self.strict_capacity_limit);
-        cache_opts.set_high_pri_pool_ratio(self.high_pri_pool_ratio);
-        if let Some(allocator) = self.new_memory_allocator() {
-            cache_opts.set_memory_allocator(allocator);
-        }
-        Some(Cache::new_lru_cache(cache_opts))
-    }
-
-    fn new_memory_allocator(&self) -> Option<MemoryAllocator> {
-        if let Some(ref alloc) = self.memory_allocator {
-            match alloc.as_str() {
-                #[cfg(feature = "jemalloc")]
-                "nodump" => match MemoryAllocator::new_jemalloc_memory_allocator() {
-                    Ok(allocator) => {
-                        return Some(allocator);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Create jemalloc nodump allocator for block cache failed: {}, continue with default allocator",
-                            e
-                        );
-                    }
-                },
-                "" => {}
-                other => {
-                    warn!(
-                        "Memory allocator {} is not supported, continue with default allocator",
-                        other
-                    );
-                }
+    /// Validates a block cache capacity before startup or an online update.
+    /// Percentage capacities must be finite and in the range `[0, 100]`;
+    /// absolute capacities retain their legacy handling in KVEngine.
+    pub fn validate_capacity(capacity: AbsoluteOrPercentSize) -> Result<(), Box<dyn Error>> {
+        if let AbsoluteOrPercentSize::Percent(percent) = capacity {
+            if !percent.is_finite() || !(0.0..=100.0).contains(&percent) {
+                return Err(format!(
+                    "storage.block-cache.capacity percentage must be finite and between 0 and 100, got {percent}%"
+                )
+                .into());
             }
-        };
-        None
+        }
+        Ok(())
+    }
+
+    /// Resolves the configured block cache capacity against the process-visible
+    /// memory quota when the capacity is applied.
+    pub fn capacity_in_bytes(&self) -> u64 {
+        self.capacity
+            .unwrap_or_else(Self::default_capacity)
+            .as_memory_size()
     }
 }
 
@@ -818,6 +958,116 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_scheduler_keyspace_metrics_are_opt_in_and_require_separated_yatp() {
+        assert!(!Config::default().scheduler_enable_yatp_keyspace_metrics);
+        for fairness in [false, true] {
+            for (separated, tokio) in [(false, false), (true, true), (true, false)] {
+                let mut config = Config::default();
+                config.use_separated_scheduler_pool = separated;
+                config.scheduler_use_tokio = tokio;
+                config.scheduler_keyspace_fairness.enabled = fairness;
+                config.scheduler_enable_yatp_keyspace_metrics = true;
+                assert_eq!(config.validate().is_ok(), separated && !tokio);
+                let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+                assert!(decoded.scheduler_enable_yatp_keyspace_metrics);
+            }
+        }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_requires_separated_yatp() {
+        assert!(!Config::default().scheduler_keyspace_fairness.enabled);
+        for (separated, tokio, valid) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let mut config = Config::default();
+            config.use_separated_scheduler_pool = separated;
+            config.scheduler_use_tokio = tokio;
+            config.scheduler_keyspace_fairness.enabled = true;
+            assert_eq!(config.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_validation_and_roundtrip() {
+        let mut config = Config::default();
+        config.scheduler_use_tokio = false;
+        config.scheduler_keyspace_fairness.enabled = true;
+        for slice in [0, 100, 1_000, 100_000] {
+            config.scheduler_keyspace_fairness.max_time_slice_us = slice;
+            config.validate().unwrap();
+        }
+        for slice in [1, 99, 100_001, u64::MAX] {
+            config.scheduler_keyspace_fairness.max_time_slice_us = slice;
+            assert!(config.validate().is_err());
+        }
+        config.scheduler_keyspace_fairness.max_time_slice_us = 1_000;
+        config.scheduler_keyspace_fairness.slice_precharge_us = 10_001;
+        assert!(config.validate().is_err());
+        config.scheduler_keyspace_fairness.slice_precharge_us = 100;
+        config.scheduler_keyspace_fairness.use_wall_time = false;
+        config.validate().unwrap();
+        let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.scheduler_keyspace_fairness,
+            config.scheduler_keyspace_fairness
+        );
+    }
+
+    #[test]
+    fn test_block_cache_capacity() {
+        let cfg = BlockCacheConfig::default();
+        assert_eq!(
+            cfg.capacity,
+            Some(AbsoluteOrPercentSize::Percent(BLOCK_CACHE_RATE * 100.0))
+        );
+        assert_eq!(
+            cfg.capacity_in_bytes(),
+            (SysQuota::memory_limit_in_bytes() as f64 * BLOCK_CACHE_RATE) as u64
+        );
+
+        let cfg: BlockCacheConfig = toml::from_str("capacity = \"20%\"").unwrap();
+        assert_eq!(
+            cfg.capacity_in_bytes(),
+            SysQuota::memory_limit_in_bytes() / 5
+        );
+
+        let cfg: BlockCacheConfig = toml::from_str("capacity = \"8GiB\"").unwrap();
+        assert_eq!(cfg.capacity_in_bytes(), ReadableSize::gb(8).0);
+    }
+
+    #[test]
+    fn test_validate_block_cache_capacity() {
+        for capacity in ["0%", "100%", "0B", "8GiB"] {
+            let mut cfg = Config::default();
+            cfg.block_cache.capacity = Some(capacity.parse().unwrap());
+            cfg.validate().unwrap();
+        }
+
+        for capacity in ["-1%", "100.1%", "NaN%", "inf%"] {
+            let mut cfg = Config::default();
+            cfg.block_cache.capacity = Some(capacity.parse().unwrap());
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "storage.block-cache.capacity percentage must be finite and between 0 and 100"
+                ),
+                "capacity: {}, error: {}",
+                capacity,
+                err
+            );
+        }
+    }
+
+    #[test]
+    fn test_check_backup_ts_enabled_by_default() {
+        assert!(Config::default().check_backup_ts);
+    }
+
+    #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
@@ -873,26 +1123,48 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_range_scan_max_time_slice() {
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.range_scan_max_time_slice_us,
+            DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US
+        );
+
+        for value in [
+            MIN_RANGE_SCAN_MAX_TIME_SLICE_US,
+            MAX_RANGE_SCAN_MAX_TIME_SLICE_US,
+        ] {
+            cfg.range_scan_max_time_slice_us = value;
+            cfg.validate().unwrap();
+        }
+
+        for value in [
+            0,
+            MIN_RANGE_SCAN_MAX_TIME_SLICE_US - 1,
+            MAX_RANGE_SCAN_MAX_TIME_SLICE_US + 1,
+        ] {
+            cfg.range_scan_max_time_slice_us = value;
+            cfg.validate().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_read_reschedule_options_build_range_scan_policy() {
+        let options = ReadRescheduleOptions {
+            range_scan_reschedule_check_keys: 7,
+            range_scan_max_time_slice_us: 1_500,
+            ..Default::default()
+        };
+        let range_scan = options.range_scan();
+        assert_eq!(range_scan.check_keys, 7);
+        assert_eq!(range_scan.max_time_slice, Duration::from_micros(1_500));
+    }
+
+    #[test]
     fn test_reserved_cpu_does_not_lower_scheduler_pool_size() {
         assert_eq!(default_scheduler_worker_pool_size(7.0), 4);
         assert_eq!(default_scheduler_worker_pool_size(15.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(31.0), 8);
         assert_eq!(default_scheduler_worker_pool_size(8.1), 4);
-    }
-
-    #[test]
-    fn test_adjust_shard_bits() {
-        let config = BlockCacheConfig::default();
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(1).0 as usize);
-        assert_eq!(shard_bits, 3);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(4).0 as usize);
-        assert_eq!(shard_bits, 5);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::gb(8).0 as usize);
-        assert_eq!(shard_bits, 6);
-
-        let shard_bits = config.adjust_shard_bits(ReadableSize::mb(1).0 as usize);
-        assert_eq!(shard_bits, 1);
     }
 }

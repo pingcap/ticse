@@ -11,12 +11,17 @@ use std::{
     },
 };
 
-use super::{Arena, SkipList};
+use super::{Arena, MemTableImplementation, SkipList};
 use crate::{
     EXTRA_CF, NUM_CFS, WRITE_CF,
     table::{AtomicSnapVersion, DataBound, SnapVersion, TxnFile, memtable::skl_ext::SkipListExt},
 };
 
+/// One memtable generation across all column families.
+///
+/// Arena-backed column families share one arena. Crossbeam-backed column
+/// families own independently reclaimable maps. New generations, splits, and
+/// derived tables must preserve the selected implementation.
 #[derive(Clone)]
 pub struct CfTable {
     pub core: Arc<CfTableCore>,
@@ -38,14 +43,47 @@ impl Default for CfTable {
 
 impl CfTable {
     pub fn new() -> Self {
+        Self::with_implementation(MemTableImplementation::default())
+    }
+
+    pub(crate) fn with_implementation(implementation: MemTableImplementation) -> Self {
         Self {
-            core: Arc::new(CfTableCore::new()),
+            core: Arc::new(CfTableCore::with_implementation(implementation)),
         }
+    }
+
+    /// Creates a table with the requested backend for tests and benchmarks.
+    #[cfg(feature = "testexport")]
+    #[doc(hidden)]
+    pub fn with_crossbeam_memtable_for_test(enabled: bool) -> Self {
+        Self::with_implementation(MemTableImplementation::from_crossbeam_enabled(enabled))
+    }
+
+    /// Creates an empty successor with the same memtable implementation.
+    pub(crate) fn new_empty_like(&self) -> Self {
+        Self::with_implementation(self.core.implementation)
+    }
+
+    pub(crate) fn implementation(&self) -> MemTableImplementation {
+        self.core.implementation
+    }
+
+    /// Permanently marks every column family in this generation immutable.
+    pub(crate) fn seal(&self) {
+        for table in &self.core.tbls {
+            table.seal();
+        }
+    }
+
+    /// Exposes the production sealing transition to benchmarks.
+    #[cfg(feature = "testexport")]
+    #[doc(hidden)]
+    pub fn seal_for_test(&self) {
+        self.seal();
     }
 
     pub fn new_split(&self) -> Self {
         let tbls = self.core.tbls.clone();
-        let arena = self.core.arena.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
@@ -53,7 +91,7 @@ impl CfTable {
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
-                arena,
+                implementation: self.core.implementation,
                 snap_ver,
                 force_switch,
                 props,
@@ -66,7 +104,6 @@ impl CfTable {
     pub fn add_write_cf_txn_files(&self, txn_files: &[TxnFile]) -> Self {
         let mut tbls = self.core.tbls.clone();
         tbls[WRITE_CF] = tbls[WRITE_CF].add_txn_files(txn_files);
-        let arena = self.core.arena.clone();
         let snap_ver = AtomicSnapVersion::new(self.snap_ver.load());
         let force_switch = AtomicBool::new(self.force_switch.load(Ordering::Acquire));
         let props = Mutex::new(self.core.props.lock().unwrap().clone());
@@ -74,7 +111,7 @@ impl CfTable {
         Self {
             core: Arc::new(CfTableCore {
                 tbls,
-                arena,
+                implementation: self.core.implementation,
                 snap_ver,
                 force_switch,
                 props,
@@ -86,7 +123,7 @@ impl CfTable {
 
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
-    arena: Arc<Arena>,
+    implementation: MemTableImplementation,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
@@ -101,14 +138,19 @@ impl Default for CfTableCore {
 
 impl CfTableCore {
     pub fn new() -> Self {
-        let arena = Arc::new(Arena::new());
+        Self::with_implementation(MemTableImplementation::default())
+    }
+
+    fn with_implementation(implementation: MemTableImplementation) -> Self {
+        let arena =
+            (implementation == MemTableImplementation::Arena).then(|| Arc::new(Arena::new()));
         Self {
             tbls: [
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
-                SkipListExt::new(SkipList::new(Some(arena.clone()))),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena)),
             ],
-            arena,
+            implementation,
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
@@ -129,8 +171,14 @@ impl CfTableCore {
         true
     }
 
+    /// Returns deterministic cumulative submitted bytes across all CFs.
     pub fn size(&self) -> u64 {
         self.tbls.iter().map(|t| t.size() as u64).sum()
+    }
+
+    /// Returns retained-memory charges across all column families.
+    pub fn memory_usage(&self) -> u64 {
+        self.tbls.iter().map(|t| t.memory_usage() as u64).sum()
     }
 
     pub fn skip_list_entries(&self) -> usize {
@@ -215,13 +263,48 @@ impl CfTableCore {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use rstest::rstest;
+
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
 
-    /// Test basic operations on an empty CfTable
     #[test]
-    fn test_empty_cftable() {
-        let table = CfTable::new();
+    fn test_memtable_implementation_selection_and_split() {
+        let crossbeam = CfTable::new();
+        assert_eq!(
+            crossbeam.implementation(),
+            MemTableImplementation::Crossbeam
+        );
+        assert_eq!(
+            crossbeam.new_empty_like().implementation(),
+            MemTableImplementation::Crossbeam
+        );
+        assert_eq!(
+            crossbeam.new_split().implementation(),
+            MemTableImplementation::Crossbeam
+        );
+
+        let arena = CfTable::with_implementation(MemTableImplementation::Arena);
+        assert_eq!(arena.implementation(), MemTableImplementation::Arena);
+        assert_eq!(
+            arena.new_empty_like().implementation(),
+            MemTableImplementation::Arena
+        );
+        assert_eq!(
+            arena.new_split().implementation(),
+            MemTableImplementation::Arena
+        );
+        assert!(!SkipList::default().supports_get_hint());
+    }
+
+    /// Test basic operations on an empty CfTable
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_empty_cftable(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Test empty state
         assert!(table.is_empty());
@@ -234,10 +317,53 @@ mod tests {
         assert!(table.get_properties().is_none());
     }
 
-    /// Test version management
     #[test]
-    fn test_version_management() {
-        let table = CfTable::new();
+    fn test_crossbeam_seal_is_idempotent_and_covers_all_cfs() {
+        let table = CfTable::with_implementation(MemTableImplementation::Crossbeam);
+        table.seal();
+        table.seal();
+
+        for cf in 0..NUM_CFS {
+            let mut wb = WriteBatch::new();
+            wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| table
+                    .get_cf(cf)
+                    .put_batch(&mut wb, None, cf)))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn test_arena_seal_preserves_iterator_and_write_behavior() {
+        let table = CfTable::with_implementation(MemTableImplementation::Arena);
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value-1");
+        table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        table.seal();
+
+        let mut regular = table.get_cf(WRITE_CF).new_iterator(false);
+        let mut flush = table.get_cf(WRITE_CF).new_flush_iterator();
+        regular.rewind();
+        flush.rewind();
+        assert_eq!(regular.key(), flush.key());
+        assert_eq!(regular.value().get_value(), flush.value().get_value());
+
+        let mut wb = WriteBatch::new();
+        wb.put(InnerKey::from_inner_buf(b"key"), 0, &[], 2, b"value-2");
+        table.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+        let mut iterator = table.get_cf(WRITE_CF).new_flush_iterator();
+        iterator.rewind();
+        assert_eq!(iterator.value().get_value(), b"value-2");
+    }
+
+    /// Test version management
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_version_management(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Set and verify version
         table.set_snap_version(SnapVersion::from(42));
@@ -254,9 +380,11 @@ mod tests {
     }
 
     /// Test force switch functionality
-    #[test]
-    fn test_force_switch() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_force_switch(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
         assert!(!table.is_force_switch());
 
         table.set_force_switch();
@@ -268,9 +396,11 @@ mod tests {
     }
 
     /// Test data operations across different CFs
-    #[test]
-    fn test_cf_operations() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_cf_operations(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Write data to different CFs
         let mut kv_size = 0;
@@ -310,9 +440,11 @@ mod tests {
     }
 
     /// Test data bound checking
-    #[test]
-    fn test_data_bound_checking() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_data_bound_checking(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Insert test data
         let cf = WRITE_CF;
@@ -338,9 +470,11 @@ mod tests {
     }
 
     /// Test properties management
-    #[test]
-    fn test_properties() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_properties(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Initially no properties
         assert!(table.get_properties().is_none());
@@ -355,9 +489,11 @@ mod tests {
     }
 
     /// Test data max timestamp
-    #[test]
-    fn test_data_max_ts() {
-        let table = CfTable::new();
+    #[rstest]
+    #[case::arena(MemTableImplementation::Arena)]
+    #[case::crossbeam(MemTableImplementation::Crossbeam)]
+    fn test_data_max_ts(#[case] implementation: MemTableImplementation) {
+        let table = CfTable::with_implementation(implementation);
 
         // Write data with different timestamps to different CFs
         let write_cf = table.get_cf(WRITE_CF);

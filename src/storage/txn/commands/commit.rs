@@ -78,17 +78,19 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
         let mut has_stale_pessimistic_lock_cleanup = false;
-        for k in self.keys {
+        for (index, k) in self.keys.into_iter().enumerate() {
             let released_lock = commit(&mut txn, &mut reader, k, self.commit_ts).await?;
             if matches!(released_lock.as_ref(), Some(lock) if lock.commit_ts.is_zero()) {
                 has_stale_pessimistic_lock_cleanup = true;
             }
             released_locks.push(released_lock);
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let pr = ProcessResult::TxnStatus {
             txn_status: TxnStatus::committed(self.commit_ts),
         };
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let backup_ts_checked = txn.take_checked_backup_ts();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data =
@@ -116,6 +118,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![(self.lock_ts, self.commit_ts)],

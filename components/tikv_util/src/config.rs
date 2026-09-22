@@ -40,6 +40,22 @@ pub enum ConfigError {
     FileSystem(String),
 }
 
+const SIDECAR_RESERVED_CPU_CORES: f64 = 1.0;
+
+/// Maps TiKV's sidecar-reduced CPU quota to a nominal CPU sizing tier.
+///
+/// TiDB X reserves one CPU core for sidecars. Configuration defaults use the
+/// original machine-size tiers, so this restores that core before applying
+/// floor division. This helper is for sizing defaults, not CPU accounting.
+///
+/// # Panics
+///
+/// Panics if `cores_per_tier` is zero.
+pub fn cpu_tier_for_default_config(cpu_quota: f64, cores_per_tier: usize) -> usize {
+    assert!(cores_per_tier > 0);
+    ((cpu_quota + SIDECAR_RESERVED_CPU_CORES) / cores_per_tier as f64).floor() as usize
+}
+
 const UNIT: u64 = 1;
 
 const BINARY_DATA_MAGNITUDE: u64 = 1024;
@@ -262,6 +278,28 @@ pub enum AbsoluteOrPercentSize {
     Percent(f64),
 }
 
+impl From<AbsoluteOrPercentSize> for ConfigValue {
+    fn from(size: AbsoluteOrPercentSize) -> ConfigValue {
+        let size = match size {
+            AbsoluteOrPercentSize::Abs(size) => format!("{}B", size.0),
+            AbsoluteOrPercentSize::Percent(percent) => format!("{percent}%"),
+        };
+        ConfigValue::String(size)
+    }
+}
+
+impl std::convert::TryFrom<ConfigValue> for AbsoluteOrPercentSize {
+    type Error = Box<dyn std::error::Error>;
+
+    fn try_from(value: ConfigValue) -> Result<Self, Self::Error> {
+        match value {
+            ConfigValue::String(size) => size.parse().map_err(Into::into),
+            ConfigValue::Size(size) | ConfigValue::U64(size) => Ok(size.into()),
+            value => Err(format!("expect: absolute or percent size, got: {:?}", value).into()),
+        }
+    }
+}
+
 impl Default for AbsoluteOrPercentSize {
     fn default() -> Self {
         Self::Abs(ReadableSize(0))
@@ -405,7 +443,7 @@ impl From<f64> for AbsoluteOrPercentSize {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd, Default)]
 pub struct ReadableDuration(pub Duration);
 
 impl Add for ReadableDuration {
@@ -1742,11 +1780,28 @@ pub fn env_or_default<T: FromStr>(name: &str, val: &mut T) {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs::File, io::Write, path::Path};
+    use std::{convert::TryFrom, fs::File, io::Write, path::Path};
 
     use tempfile::Builder;
 
     use super::*;
+
+    #[test]
+    fn test_cpu_tier_for_default_config() {
+        assert_eq!(cpu_tier_for_default_config(3.0, 4), 1);
+        assert_eq!(cpu_tier_for_default_config(7.0, 8), 1);
+        assert_eq!(cpu_tier_for_default_config(15.0, 8), 2);
+        assert_eq!(cpu_tier_for_default_config(31.0, 8), 4);
+
+        // Fractional quotas do not advance to the next nominal tier.
+        assert_eq!(cpu_tier_for_default_config(8.1, 8), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cores_per_tier > 0")]
+    fn test_cpu_tier_for_default_config_rejects_zero_tier_size() {
+        cpu_tier_for_default_config(7.0, 0);
+    }
 
     #[test]
     fn test_readable_size() {
@@ -1893,6 +1948,21 @@ mod tests {
             let abs = AbsoluteOrPercentSize::Abs(ReadableSize(10));
             assert_eq!(abs.absolute(1000), 10);
         }
+
+        {
+            assert_eq!(
+                AbsoluteOrPercentSize::try_from(ConfigValue::String("42%".to_owned())).unwrap(),
+                AbsoluteOrPercentSize::Percent(42.0)
+            );
+            assert_eq!(
+                AbsoluteOrPercentSize::try_from(ConfigValue::String("16MiB".to_owned())).unwrap(),
+                AbsoluteOrPercentSize::Abs(ReadableSize::mb(16))
+            );
+            assert_eq!(
+                ConfigValue::from(AbsoluteOrPercentSize::Percent(42.0)),
+                ConfigValue::String("42%".to_owned())
+            );
+        }
     }
 
     #[test]
@@ -1974,7 +2044,7 @@ mod tests {
             .prefix("test-canonicalize")
             .tempdir()
             .unwrap();
-        let tmp_dir = tmp.path();
+        let tmp_dir = tmp.path().canonicalize().unwrap();
 
         let res_path1 = canonicalize_sub_path(tmp_dir.to_str().unwrap(), "test1.dump").unwrap();
         assert!(!Path::new(&res_path1).exists());

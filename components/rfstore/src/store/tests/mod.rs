@@ -9,6 +9,7 @@ use std::{
     sync::{Arc, Mutex, atomic::AtomicU64},
 };
 
+use api_version::ApiV2;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use health_controller::types::InspectFactor;
@@ -24,7 +25,9 @@ use security::SecurityManager;
 use sst_importer::SstImporter;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
-use tikv_util::{config::VersionTrack, store::new_peer, worker::LazyWorker};
+use tikv_util::{
+    codec::bytes::encode_bytes, config::VersionTrack, store::new_peer, worker::LazyWorker,
+};
 
 use crate::{
     RaftRouter,
@@ -35,6 +38,14 @@ use crate::{
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
     let region = initial_region(1, 1, 1);
     new_test_engines_with_region(&region)
+}
+
+fn cold_test_region() -> metapb::Region {
+    let mut region = initial_region(1, 1, 1);
+    let (start, end) = ApiV2::get_txn_keyspace_range(1);
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&end));
+    region
 }
 
 fn new_test_engines_with_region(region: &metapb::Region) -> (Engines, TempDir) {
@@ -178,6 +189,12 @@ fn new_test_raft_ctx(
     );
 
     let background_worker = tikv_util::worker::Worker::new("test-background-worker");
+    let split_check_scheduler = SplitCheckScheduler::start(
+        &background_worker,
+        "test-split-check",
+        engines.kv.clone(),
+        router.clone(),
+    );
 
     // Create schedulers for inspecting latency jitters of disk I/O operations.
     // Since under testing env, the mount path for kvengine and rfengine should
@@ -204,11 +221,13 @@ fn new_test_raft_ctx(
         store: metapb::Store::default(),
         readers: StoreMeta::new(PENDING_MSG_CAP).readers.clone(),
         router,
+        cold_store_liveness: Arc::default(),
         trans: Box::new(trans),
         trans_idle: Box::new(trans_idle),
         pd_scheduler,
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
+        split_check_scheduler,
         read_scheduler,
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
@@ -217,6 +236,7 @@ fn new_test_raft_ctx(
         destroying: HashSet::default(),
         engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
         engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+        last_raft_append_success_at_millis: Arc::new(AtomicU64::new(0)),
         busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
             busy_apply_peers: HashSet::default(),
             completed_apply_peers_count: Some(0),

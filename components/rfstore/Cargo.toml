@@ -28,7 +28,7 @@ dashmap = { workspace = true }
 derivative = { workspace = true }
 dyn-clone = { workspace = true }
 encryption = { workspace = true }
-engine_rocks = { workspace = true }
+encryption_conf_change = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
@@ -42,6 +42,7 @@ kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
+legacy_sst = { workspace = true }
 log_wrappers = { workspace = true }
 maybe-async = { workspace = true }
 memory_trace_macros = { workspace = true }

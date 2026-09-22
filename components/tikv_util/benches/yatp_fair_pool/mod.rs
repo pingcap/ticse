@@ -25,7 +25,10 @@ use prometheus::{CounterVec, HistogramVec, IntGauge};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use test::Bencher;
 use tikv::read_pool::{ReadPool, ReadPoolHandle};
-use tikv_util::yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder};
+use tikv_util::{
+    task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+    yatp_pool::{DefaultTicker, KeyspaceInnerMetrics, KeyspaceMetrics, YatpPoolBuilder},
+};
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, Tracker, TrackerToken, get_tls_tracker_token,
     set_tls_tracker_token,
@@ -105,6 +108,7 @@ impl BenchPool {
             fair_global_cpu_admission_controller: None,
             fairness_use_wall_time: Arc::new(AtomicBool::new(true)),
             fairness_slice_precharge_us: Arc::new(AtomicU64::new(0)),
+            fairness_max_time_slice_us: Arc::new(AtomicU64::new(DEFAULT_MAX_TIME_SLICE_US)),
             keyspace_metrics,
             running_tasks: IntGauge::new(
                 "bench_yatp_fair_pool_running_tasks",
@@ -479,9 +483,11 @@ impl WorkloadReport {
 struct MetricCounters {
     queue_length: HistogramVec,
     queue_task_slice_waits: HistogramVec,
-    queue_task_slice_wait_duration: HistogramVec,
-    task_cpu_time: CounterVec,
+    task_dispatch_wait_duration: HistogramVec,
+    task_slice_schedule_interval: HistogramVec,
+    task_slice_cpu_duration: HistogramVec,
     task_wall_time: CounterVec,
+    task_active_wall_duration: HistogramVec,
     group_count: IntGauge,
     keyspaces: usize,
 }
@@ -505,18 +511,34 @@ impl MetricCounters {
                 &["name", "keyspace_id"],
             )
             .unwrap(),
-            queue_task_slice_wait_duration: HistogramVec::new(
+            task_dispatch_wait_duration: HistogramVec::new(
                 prometheus::HistogramOpts::new(
-                    "bench_yatp_fair_pool_keyspace_task_slice_wait_duration_seconds",
-                    "bench yatp fair pool keyspace task slice wait duration",
+                    "bench_yatp_fair_pool_keyspace_task_dispatch_wait_duration_seconds",
+                    "bench yatp fair pool keyspace dispatch wait duration",
                 ),
                 &["name", "keyspace_id"],
             )
             .unwrap(),
-            task_cpu_time: CounterVec::new(
-                prometheus::Opts::new(
-                    "bench_yatp_fair_pool_keyspace_task_cpu_seconds_total",
+            task_slice_schedule_interval: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_slice_schedule_interval_seconds",
+                    "bench yatp fair pool task slice schedule interval",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            task_slice_cpu_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_slice_cpu_duration_seconds",
                     "bench yatp fair pool keyspace task cpu time",
+                ),
+                &["name", "keyspace_id"],
+            )
+            .unwrap(),
+            task_active_wall_duration: HistogramVec::new(
+                prometheus::HistogramOpts::new(
+                    "bench_yatp_fair_pool_keyspace_task_active_wall_duration_seconds",
+                    "bench yatp fair pool keyspace completed task active wall time",
                 ),
                 &["name", "keyspace_id"],
             )
@@ -541,9 +563,11 @@ impl MetricCounters {
     fn keyspace_metrics(&self) -> Arc<KeyspaceMetrics> {
         let queue_length = self.queue_length.clone();
         let queue_task_slice_waits = self.queue_task_slice_waits.clone();
-        let queue_task_slice_wait_duration = self.queue_task_slice_wait_duration.clone();
-        let task_cpu_time = self.task_cpu_time.clone();
+        let task_dispatch_wait_duration = self.task_dispatch_wait_duration.clone();
+        let task_slice_schedule_interval = self.task_slice_schedule_interval.clone();
+        let task_slice_cpu_duration = self.task_slice_cpu_duration.clone();
         let task_wall_time = self.task_wall_time.clone();
+        let task_active_wall_duration = self.task_active_wall_duration.clone();
         KeyspaceMetrics::new(
             self.group_count.clone(),
             move |keyspace_id| {
@@ -552,9 +576,11 @@ impl MetricCounters {
                 KeyspaceInnerMetrics::new(
                     queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
-                    queue_task_slice_wait_duration.with_label_values(&labels),
-                    task_cpu_time.with_label_values(&labels),
+                    task_dispatch_wait_duration.with_label_values(&labels),
+                    task_slice_schedule_interval.with_label_values(&labels),
+                    task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
+                    task_active_wall_duration.with_label_values(&labels),
                 )
             },
             |_| {},
@@ -567,7 +593,11 @@ impl MetricCounters {
         for keyspace_id in 0..self.keyspaces {
             let keyspace_id = keyspace_id.to_string();
             let labels = ["bench-yatp-fair-pool", keyspace_id.as_str()];
-            cpu_seconds.push(self.task_cpu_time.with_label_values(&labels).get());
+            cpu_seconds.push(
+                self.task_slice_cpu_duration
+                    .with_label_values(&labels)
+                    .get_sample_sum(),
+            );
             wall_seconds.push(self.task_wall_time.with_label_values(&labels).get());
         }
         MetricSnapshot {
@@ -614,6 +644,7 @@ async fn run_client(
     completion_sender: mpsc::Sender<()>,
 ) {
     let tracker_token = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::default()));
+    let mut completed_task = false;
     while let Ok(task) = task_receiver.recv().await {
         let keyspace_id = task.keyspace_index as u32;
         spawn_read_pool_task(
@@ -625,6 +656,7 @@ async fn run_client(
             tracker_token,
         )
         .await;
+        completed_task = true;
         completion_sender
             .send(())
             .expect("benchmark completion receiver should stay open");
@@ -632,7 +664,11 @@ async fn run_client(
     let tracker = GLOBAL_TRACKERS
         .remove(tracker_token)
         .expect("benchmark tracker should remain registered until its client finishes");
-    assert_eq!(tracker.metrics.read_pool.poll_count > 0, config.fairness);
+    // Short runs, including benchmarks run as tests, can leave clients idle.
+    assert_eq!(
+        tracker.metrics.read_pool.poll_count > 0,
+        config.fairness && completed_task
+    );
 }
 
 fn spawn_read_pool_task<F>(

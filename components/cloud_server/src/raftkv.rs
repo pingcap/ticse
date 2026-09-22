@@ -747,8 +747,12 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
                             key,
                             start_ts,
                             &Default::default(),
+                            // Committed locks cannot be in the memory lock table,
+                            // so no committed_locks hints are needed.
+                            &Default::default(),
                             IsolationLevel::Si,
                         )
+                        .map(|_| ())
                     },
                 );
                 if let Err(txn_types::Error(box txn_types::ErrorInner::KeyIsLocked(lock))) = res {
@@ -1286,7 +1290,7 @@ mod tests {
     };
 
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
-    use tikv_kv::RocksEngine;
+    use tikv_kv::BTreeEngine;
     use tracker::TrackerToken;
     use txn_types::{SHORT_VALUE_MAX_LEN, Write};
     use uuid::Uuid;
@@ -1313,12 +1317,12 @@ mod tests {
     // It saves the write data of the last request for testing custom raft log.
     #[derive(Clone)]
     struct MockEngine {
-        base: RocksEngine,
+        base: BTreeEngine,
         last_write_data: Arc<Mutex<Option<WriteData>>>,
     }
 
     impl MockEngine {
-        fn new(base: RocksEngine) -> Self {
+        fn new(base: BTreeEngine) -> Self {
             Self {
                 base,
                 last_write_data: Arc::default(),
@@ -1336,8 +1340,8 @@ mod tests {
     }
 
     impl Engine for MockEngine {
-        type Snap = <RocksEngine as Engine>::Snap;
-        type Local = <RocksEngine as Engine>::Local;
+        type Snap = <BTreeEngine as Engine>::Snap;
+        type Local = <BTreeEngine as Engine>::Local;
 
         fn kv_engine(&self) -> Option<Self::Local> {
             self.base.kv_engine()
@@ -1347,12 +1351,12 @@ mod tests {
             self.base.modify_on_kv_engine(modifies)
         }
 
-        type SnapshotRes = <RocksEngine as Engine>::SnapshotRes;
+        type SnapshotRes = <BTreeEngine as Engine>::SnapshotRes;
         fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
             self.base.async_snapshot(ctx)
         }
 
-        type WriteRes = <RocksEngine as Engine>::WriteRes;
+        type WriteRes = <BTreeEngine as Engine>::WriteRes;
         fn async_write(
             &self,
             ctx: &Context,

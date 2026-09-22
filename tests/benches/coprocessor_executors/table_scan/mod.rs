@@ -11,6 +11,7 @@ use kvengine::{Engine as KvEngine, WRITE_CF, test_engine::KEYSPACE_ID};
 use kvproto::{coprocessor::KeyRange, kvrpcpb};
 use rfstore::store::RegionSnapshot;
 use test_coprocessor::{ColumnBuilder, TYPE_LONG, TYPE_VAR_CHAR, Table, TableBuilder};
+use tidb_query_common::storage::scanner::ScanRescheduleOptions;
 use tidb_query_datatype::{
     codec::{Datum, table as table_codec},
     expr::{EvalConfig, EvalContext},
@@ -237,15 +238,24 @@ fn build_kvengine_executor(
         .get_snap_access(1)
         .unwrap();
     let region_snapshot = RegionSnapshot::from_snapshot(kvengine_snap.clone(), None, None);
-    let store = KvengineBenchStore::new(region_snapshot, u64::MAX, TsSet::default(), false);
+    let store = KvengineBenchStore::new(
+        region_snapshot,
+        u64::MAX,
+        TsSet::default(),
+        TsSet::default(),
+        false,
+        false,
+        Default::default(),
+    );
     let mut executor = BatchTableScanExecutor::<_, ApiV2>::new(
         black_box(TikvStorage::new(store, false)),
         black_box(Arc::new(EvalConfig::default())),
         black_box(table_scan),
         black_box(ranges.to_vec()),
         Some(kvengine_snap),
+        None,
         true,
-        0,
+        ScanRescheduleOptions::default(),
     )
     .unwrap();
     let warmup_batch = block_on(executor.next_batch(1));

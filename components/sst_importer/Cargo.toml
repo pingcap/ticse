@@ -17,7 +17,6 @@ api_version = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = "5"
 encryption = { workspace = true }
-engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 external_storage_export = { workspace = true }
@@ -29,6 +28,7 @@ grpcio = { workspace = true }
 keys = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
+legacy_sst = { workspace = true }
 log_wrappers = { workspace = true }
 openssl = { workspace = true }
 prometheus = { workspace = true }
@@ -47,5 +47,4 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-test_sst_importer = { workspace = true }
 test_util = { workspace = true }

@@ -439,6 +439,7 @@ def expr_sum_rate(
     by_labels: list[str] = ["instance"],
     skip_default_instance=False,
     use_shared_pool=False,
+    fallback_metric: Optional[str] = None,
 ) -> Expr:
     """
     Calculate the sum of rate of a metric.
@@ -451,6 +452,26 @@ def expr_sum_rate(
         [$__rate_interval]
     )) by (instance)
     """
+    if fallback_metric is not None:
+        # Select per original series before aggregation so mixed-version stores
+        # contribute exactly once. `rate` drops the metric name for matching.
+        def rate(metric_name):
+            expr = Expr(metric=metric_name).function(
+                "rate",
+                label_selectors=label_selectors,
+                range_selector="$__rate_interval",
+            )
+            expr.skip_default_instance = skip_default_instance
+            expr.use_shared_pool = use_shared_pool
+            return expr
+
+        return Expr(
+            metric=f"{rate(metric)} or {rate(fallback_metric)}",
+            aggr_op="sum",
+            by_labels=by_labels,
+            default_label_selectors=[],
+        )
+
     # $__rate_interval is a Grafana variable that is specialized for Prometheus
     # rate and increase function.
     # See https://grafana.com/blog/2020/09/28/new-in-grafana-7.2-__rate_interval-for-prometheus-rate-queries-that-just-work/
@@ -650,6 +671,7 @@ def expr_histogram_quantile(
     is_optional_quantile=False,
     skip_default_instance=False,
     use_shared_pool=False,
+    fallback_metric: Optional[str] = None,
 ) -> Expr:
     """
     Query a quantile of a histogram metric.
@@ -669,6 +691,7 @@ def expr_histogram_quantile(
     by_labels = list(filter(lambda label: label != "le", by_labels))
     sum_rate_of_buckets = expr_sum_rate(
         metrics + "_bucket",
+        fallback_metric=fallback_metric + "_bucket" if fallback_metric else None,
         label_selectors=label_selectors,
         by_labels=by_labels + ["le"],
         skip_default_instance=skip_default_instance,
@@ -725,6 +748,7 @@ def expr_histogram_avg(
     label_selectors: list[str] = [],
     by_labels: list[str] = ["instance"],
     skip_default_instance: bool = False,
+    fallback_metric: Optional[str] = None,
 ) -> OpExpr:
     """
     Query the avg of a histogram metric.
@@ -749,6 +773,7 @@ def expr_histogram_avg(
     return OpExpr(
         expr_sum_rate(
             metrics + "_sum",
+            fallback_metric=fallback_metric + "_sum" if fallback_metric else None,
             label_selectors=label_selectors,
             by_labels=by_labels,
             skip_default_instance=skip_default_instance,
@@ -756,6 +781,7 @@ def expr_histogram_avg(
         "/",
         expr_sum_rate(
             metrics + "_count",
+            fallback_metric=fallback_metric + "_count" if fallback_metric else None,
             label_selectors=label_selectors,
             by_labels=by_labels,
             skip_default_instance=skip_default_instance,
@@ -910,7 +936,7 @@ def timeseries_panel(
     )
 
 
-def yaxis(format: str, log_base=1) -> YAxis:
+def yaxis(format: str, log_base=1, decimals: Optional[int] = None) -> YAxis:
     assert format not in [
         UNITS.BYTES,
         UNITS.BITS,
@@ -926,7 +952,7 @@ def yaxis(format: str, log_base=1) -> YAxis:
         UNITS.TERA_BYTES_SEC,
         UNITS.PETA_BYTES_SEC,
     ], "Must not use SI bytes"
-    return YAxis(format=format, logBase=log_base)
+    return YAxis(format=format, logBase=log_base, decimals=decimals)
 
 
 def yaxes(left_format: str, right_format: Optional[str] = None, log_base=1) -> YAxes:
@@ -1101,16 +1127,19 @@ def heatmap_panel(
     metric: str,
     description=None,
     label_selectors: list[str] = [],
-    yaxis=yaxis(UNITS.NO_FORMAT),
+    y_axis=None,
     tooltip=Tooltip(shared=True, valueType="individual"),
     color=heatmap_color(),
-    decimals=1,
     data_source=DATASOURCE,
     skip_default_instance=False,
 ) -> Panel:
     assert metric.endswith(
         "_bucket"
     ), f"'{metric}' should be a histogram metric with '_bucket' suffix"
+    # Build a fresh YAxis per call. A shared default object would be mutated across
+    # panels (e.g. via decimals), so later heatmaps would inherit earlier settings.
+    if y_axis is None:
+        y_axis = yaxis(UNITS.NO_FORMAT, decimals=1)
     t = target(
         expr=expr_sum_increase(
             metric,
@@ -1123,14 +1152,12 @@ def heatmap_panel(
     t.format = "heatmap"
     # Heatmap target legendFormat should be "{{le}}"
     t.legendFormat = "{{le}}"
-    # Overrides yaxis decimal places.
-    yaxis.decimals = decimals
     return Heatmap(
         title=title,
         dataSource=data_source,
         description=description,
         targets=[t],
-        yAxis=yaxis,
+        yAxis=y_axis,
         color=color,
         dataFormat="tsbuckets",
         yBucketBound="upper",
@@ -1188,6 +1215,7 @@ def graph_panel_histogram_quantiles(
     additional_groupby=True,
     skip_default_instance=False,
     legend_label_prefix="",
+    fallback_metric: Optional[str] = None,
 ) -> Panel:
     """
     Return a graph panel that shows histogram quantiles of a metric.
@@ -1216,6 +1244,7 @@ def graph_panel_histogram_quantiles(
                 expr=expr_histogram_quantile(
                     0.9999,
                     f"{metric}",
+                    fallback_metric=fallback_metric,
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1228,6 +1257,7 @@ def graph_panel_histogram_quantiles(
                 expr=expr_histogram_quantile(
                     0.99,
                     f"{metric}",
+                    fallback_metric=fallback_metric,
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1238,6 +1268,7 @@ def graph_panel_histogram_quantiles(
             target(
                 expr=expr_histogram_avg(
                     metric,
+                    fallback_metric=fallback_metric,
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1249,6 +1280,9 @@ def graph_panel_histogram_quantiles(
             target(
                 expr=expr_sum_rate(
                     f"{metric}_count",
+                    fallback_metric=(
+                        f"{fallback_metric}_count" if fallback_metric else None
+                    ),
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1303,7 +1337,7 @@ def heatmap_panel_graph_panel_histogram_quantile_pairs(
         heatmap_panel(
             title=heatmap_title,
             description=heatmap_description,
-            yaxis=yaxis(format=yaxis_format),
+            y_axis=yaxis(format=yaxis_format, decimals=1),
             metric=f"{metric}_bucket",
             label_selectors=label_selectors,
             skip_default_instance=skip_default_instance,

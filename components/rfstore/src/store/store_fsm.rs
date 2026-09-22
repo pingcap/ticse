@@ -87,13 +87,17 @@ const UNREACHABLE_BACKOFF: Duration = Duration::from_secs(10);
 // Only when the count of regions which finish applying logs exceed
 // the threshold, can the raftstore supply service.
 const STORE_CHECK_COMPLETE_APPLY_REGIONS_PERCENT: u64 = 99;
+const SPLIT_CHECK_PENDING_CAPACITY: usize = 1;
 
 struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
+    fail_fast_check_worker: tikv_util::worker::Worker,
+    fail_fast_monitor: Option<FailFastMonitor>,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -248,26 +252,44 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        let split_check_worker = Builder::new("split-check")
+            .thread_count(1)
+            .pending_capacity(SPLIT_CHECK_PENDING_CAPACITY)
+            .create();
+        let split_check_scheduler = SplitCheckScheduler::start(
+            &split_check_worker,
+            "split-check",
+            engines.kv.clone(),
+            self.router.clone(),
+        );
+
+        let last_raft_append_success_at_millis = Arc::new(AtomicU64::new(0));
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             read_worker,
+            split_check_worker,
             disk_check_dispatch_worker,
+            fail_fast_check_worker: Builder::new("fail_fast_check").thread_count(1).create(),
+            fail_fast_monitor: None,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
+        let cold_store_liveness = Arc::default();
         let ctx = GlobalContext {
             cfg: cfg.clone(),
             engines: engines.clone(),
             store: meta,
             readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
+            cold_store_liveness,
             trans,
             trans_idle,
             pd_scheduler,
             gc_scheduler,
             schema_scheduler,
+            split_check_scheduler,
             read_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
@@ -276,6 +298,7 @@ impl RaftBatchSystem {
             destroying: HashSet::default(),
             engine_total_bytes_written: Arc::new(AtomicU64::new(0)),
             engine_total_keys_written: Arc::new(AtomicU64::new(0)),
+            last_raft_append_success_at_millis,
             busy_apply_status: Arc::new(Mutex::new(BusyApplyStatus {
                 busy_apply_peers: HashSet::default(),
                 completed_apply_peers_count: Some(0),
@@ -319,9 +342,11 @@ impl RaftBatchSystem {
         let cpu_util_ref = raft_cpu_util_collector.get_cpu_util_ref();
         let pd_runner = PdRunner::new(
             &ctx.cfg.value(),
+            ctx.cfg.clone().tracker("pd-cold-region".to_owned()),
             store_id,
             pd_client,
             self.router.clone(),
+            ctx.cold_store_liveness.clone(),
             workers.pd_worker.scheduler(),
             auto_split_controller,
             collector_reg_handle,
@@ -336,7 +361,6 @@ impl RaftBatchSystem {
             health_controller,
         );
         assert!(workers.pd_worker.start(pd_runner));
-        self.workers = Some(workers);
 
         #[derive(Clone)]
         struct ApplyPoolCtx {
@@ -392,6 +416,50 @@ impl RaftBatchSystem {
             .build_future_pool();
         self.apply_pool = Some(apply_pool);
 
+        // Build one symmetric target list for the fail-fast monitor while
+        // keeping the producer-side differences explicit:
+        // - all sync WAL dirs share the aggregate `rfengine.persist` progress veto
+        // - raft data is probed only when it lives on a different mount
+        // - kv contributes one target per independent local dir
+        let mut fail_fast_targets = ctx
+            .engines
+            .raft
+            .sync_wal_dirs()
+            .into_iter()
+            .map(|dir| {
+                FailFastTarget::raft_wal(
+                    dir.to_path_buf(),
+                    ctx.last_raft_append_success_at_millis.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        if path_in_diff_mount_point(rfdb_dir_str, rf_wal_dir_str) {
+            fail_fast_targets.push(FailFastTarget::raft_data(
+                rfdb_dir.unwrap().to_path_buf(),
+                ctx.engines.raft.async_wal_sync_success_at_millis(),
+            ));
+        }
+        fail_fast_targets.extend(
+            engines
+                .kv
+                .local_disk_sync_progress_targets()
+                .into_iter()
+                .filter(|(dir, _)| {
+                    path_in_diff_mount_point(rfdb_dir.unwrap(), dir)
+                        && path_in_diff_mount_point(rf_wal_dir.unwrap(), dir)
+                })
+                .map(|(dir, last_sync_success_at_millis)| {
+                    FailFastTarget::kv(dir, last_sync_success_at_millis)
+                }),
+        );
+        let fail_fast_monitor = FailFastMonitor::new(
+            cfg.clone(),
+            fail_fast_targets,
+            workers.fail_fast_check_worker.clone(),
+        )?;
+        workers.fail_fast_monitor = Some(fail_fast_monitor);
+        self.workers = Some(workers);
+
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
             self.router.clone(),
@@ -400,6 +468,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_min_write_duration.0,
             ctx.cfg.value().store_io_notify_capacity,
             ctx.cfg.value().waterfall_metrics,
+            ctx.last_raft_append_success_at_millis.clone(),
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();
@@ -466,12 +535,17 @@ impl RaftBatchSystem {
         }
         self.apply_pool.as_ref().unwrap().shutdown();
         let mut workers = self.workers.take().unwrap();
+        workers.split_check_worker.stop();
         // Wait all workers finish.
         workers.gc_worker.stop();
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
         workers.disk_check_dispatch_worker.stop();
+        if let Some(monitor) = workers.fail_fast_monitor.as_ref() {
+            monitor.stop();
+        }
+        workers.fail_fast_check_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -487,7 +561,6 @@ impl RaftBatchSystem {
         if let Some(black_list) = store_meta.black_list.as_ref() {
             regions_to_peers.retain(|&region_id, _| !black_list.is_region_blocked(region_id));
         }
-        let mut tomb_stone_peers = vec![];
         for (_, peer_id) in regions_to_peers {
             rfengine.iterate_peer_states(peer_id, true, |key, val| {
                 if key[0] != REGION_META_KEY_BYTE {
@@ -498,24 +571,15 @@ impl RaftBatchSystem {
                 if local_state.state != PeerState::Tombstone {
                     local_states.push(local_state);
                 } else {
-                    let keyspace_id =
-                        ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
-                            .unwrap_or_default();
+                    // Tombstone peers are not loaded below, so remove any recovered
+                    // KV shard that no longer has an active Raft peer.
                     ctx.engines
                         .kv
                         .remove_shard(local_state.get_region().get_id());
-                    tomb_stone_peers.push((
-                        peer_id,
-                        local_state.get_region().get_id(),
-                        keyspace_id,
-                    ));
                 }
                 false
             });
         }
-        // When a source peer is merged, the tombstone state is set, but it's not
-        // truncated at the same time, on restart we need to truncate the peers.
-        self.clear_tombstone_peers_on_restart(rfengine, tomb_stone_peers);
         let mut peers = vec![];
         let store_id = ctx.store.id;
         for local_state in &local_states {
@@ -544,21 +608,6 @@ impl RaftBatchSystem {
             peers.push(peer);
         }
         Ok(peers)
-    }
-
-    fn clear_tombstone_peers_on_restart(
-        &self,
-        rfengine: &rfengine::RfEngine,
-        tombstone_peers: Vec<(u64, u64, u32)>,
-    ) {
-        let mut rwb = rfengine::WriteBatch::new();
-        for (peer_id, region_id, keyspace_id) in tombstone_peers {
-            rfengine.iterate_peer_states(peer_id, false, |k, _| {
-                rwb.set_state(peer_id, region_id, keyspace_id, k, &[]);
-                true
-            });
-            rwb.truncate_raft_log(peer_id, region_id, keyspace_id, TRUNCATE_ALL_INDEX);
-        }
     }
 
     fn init_store_usage_stats_task(&self, engines: Engines, bg_worker: Worker, config: &Config) {
@@ -645,8 +694,12 @@ impl RaftBatchSystem {
         last_available: &mut u64,
     ) {
         let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
-        let kv_size = kv_store_usage_stats.total_data_size;
+        let kv_size = kv_store_usage_stats.row_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
+        // Store used_size approximates durable local data: row SST catalog + raft.
+        // Columnar/FTS/vector catalog physical size lives on S3 (FilePrepareType::Ia)
+        // and is excluded here; their local cache is managed/observed via the IA
+        // path, not folded into used_size.
         let used_size = kv_size + raft_size;
         if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
             disk_usage_checker.inspect()
@@ -688,8 +741,20 @@ impl RaftBatchSystem {
         engines.kv.set_available_space(*last_available);
         engines
             .kv
-            .update_memtables_usage(kv_store_usage_stats.mem_tables_size);
+            .update_memtables_usage(kv_store_usage_stats.mem_tables_memory_usage);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+            // Online config only publishes desired IA cache settings. This
+            // periodic stats task is the sole runtime reconciler of live caps.
+            // IA subdirectories can be mounted separately from KV data paths.
+            // Sample their physical total, without the store capacity limit.
+            match disk::get_disks_stats(mgr.main_store_paths()) {
+                Ok((total, _)) => {
+                    if let Err(err) = mgr.refresh_disk_cache_capacity(total) {
+                        warn!("refresh IA disk cache capacity failed"; "err" => ?err);
+                    }
+                }
+                Err(err) => warn!("sample IA disk capacity failed"; "err" => ?err),
+            }
             mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
         for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {
@@ -727,9 +792,29 @@ impl RaftBatchSystem {
         metric
             .with_label_values(&["available", "", "", ""])
             .set(available as i64);
+        // disk used size
         metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
+        // Row size (local SST, all peers). Part of all_used together with raft.
+        metric
+            .with_label_values(&["row_size", "", "", ""])
+            .set(kv_store_usage_stats.row_size as i64);
+        // Leader-only physical sizes (S3-unique when summed across stores).
+        // Columnar/FTS/vector are excluded from all_used; local cache is tracked
+        // separately via the IA path.
+        metric
+            .with_label_values(&["leader_row_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_row_size as i64);
+        metric
+            .with_label_values(&["leader_columnar_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_columnar_size as i64);
+        metric
+            .with_label_values(&["leader_fts_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_fts_size as i64);
+        metric
+            .with_label_values(&["leader_vector_size", "", "", ""])
+            .set(kv_store_usage_stats.leader_vector_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
@@ -739,7 +824,7 @@ impl RaftBatchSystem {
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
-            .set(kv_store_usage_stats.mem_tables_size as i64);
+            .set(kv_store_usage_stats.mem_tables_memory_usage as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
@@ -1028,6 +1113,91 @@ impl RegionMap {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ColdStoreLiveness {
+    state: Mutex<ColdStoreLivenessState>,
+}
+
+#[derive(Default)]
+struct ColdStoreLivenessState {
+    stale: HashMap<u64, i64>,
+    down: HashMap<u64, ColdStoreLivenessObservation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ColdStoreLivenessObservation {
+    pub(crate) last_heartbeat: i64,
+    pub(crate) down_seconds: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct ColdStoreLivenessSnapshot {
+    pub(crate) down: Vec<(u64, ColdStoreLivenessObservation)>,
+}
+
+impl ColdStoreLiveness {
+    pub(crate) fn update(
+        &self,
+        local_store_id: u64,
+        grace_period: Duration,
+        stores: &[metapb::Store],
+    ) {
+        let Some(reference_heartbeat) = stores
+            .iter()
+            .find(|store| store.get_id() == local_store_id)
+            .map(|store| store.get_last_heartbeat())
+            .filter(|heartbeat| *heartbeat > 0)
+        else {
+            return;
+        };
+        // Both timestamps come from PD. Requiring the same stale remote token in
+        // two snapshots avoids acting on briefly stale metadata after PD changes
+        // leader; a fresh token still clears confirmed-down state immediately.
+        let grace_nanos = grace_period.as_nanos().min(i64::MAX as u128) as i64;
+        let mut stale = HashMap::default();
+        for store in stores {
+            let store_id = store.get_id();
+            let last_heartbeat = store.get_last_heartbeat();
+            let elapsed_nanos = reference_heartbeat.saturating_sub(last_heartbeat);
+            if store_id != local_store_id && last_heartbeat > 0 && elapsed_nanos >= grace_nanos {
+                stale.insert(store_id, last_heartbeat);
+            }
+        }
+
+        let mut state = self.state.lock().unwrap();
+        let down = stale
+            .iter()
+            .filter_map(|(&store_id, &last_heartbeat)| {
+                (state.stale.get(&store_id) == Some(&last_heartbeat)).then_some((
+                    store_id,
+                    ColdStoreLivenessObservation {
+                        last_heartbeat,
+                        down_seconds: reference_heartbeat.saturating_sub(last_heartbeat) as u64
+                            / 1_000_000_000,
+                    },
+                ))
+            })
+            .collect();
+        state.stale = stale;
+        state.down = down;
+    }
+
+    pub(crate) fn snapshot(&self) -> ColdStoreLivenessSnapshot {
+        let state = self.state.lock().unwrap();
+        let mut down = state
+            .down
+            .iter()
+            .map(|(&store_id, &observation)| (store_id, observation))
+            .collect::<Vec<_>>();
+        down.sort_unstable_by_key(|(store_id, _)| *store_id);
+        ColdStoreLivenessSnapshot { down }
+    }
+
+    pub(crate) fn is_down(&self, store_id: u64) -> bool {
+        self.state.lock().unwrap().down.contains_key(&store_id)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GlobalContext {
     pub(crate) cfg: Arc<VersionTrack<Config>>,
@@ -1035,11 +1205,13 @@ pub(crate) struct GlobalContext {
     pub(crate) store: metapb::Store,
     pub(crate) readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     pub(crate) router: RaftRouter,
+    pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) trans_idle: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
+    pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
@@ -1051,6 +1223,7 @@ pub(crate) struct GlobalContext {
     pub(crate) destroying: HashSet<u64>,
     pub(crate) engine_total_bytes_written: Arc<AtomicU64>,
     pub(crate) engine_total_keys_written: Arc<AtomicU64>,
+    pub(crate) last_raft_append_success_at_millis: Arc<AtomicU64>,
     pub(crate) busy_apply_status: Arc<Mutex<BusyApplyStatus>>,
 }
 
@@ -1379,7 +1552,15 @@ pub(crate) struct RaftContext {
     pub(crate) cfg: Config,
     pub(crate) worker_type: WorkerType,
     pub(crate) pending_idles: Vec<u64>,
+    pub(crate) peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
     pub(crate) cfg_tracker: Tracker<Config>,
+}
+
+pub(crate) struct PeerTickScheduleUpdate {
+    pub(crate) region_id: u64,
+    pub(crate) cold: bool,
+    pub(crate) cold_read_timeout_after: Option<Duration>,
+    pub(crate) cold_leader_probe_task: Option<ColdLeaderProbeTask>,
 }
 
 #[derive(PartialEq)]
@@ -1393,6 +1574,7 @@ pub(crate) enum WorkerType {
 pub(crate) struct StoreContext {
     pub(crate) raft_ctx: RaftContext,
     pub(crate) peers: Vec<HashMap<u64, PeerStates>>,
+    active_tick_regions: Vec<HashSet<u64>>,
     pub(crate) store_meta: Arc<Mutex<StoreMeta>>,
     pub(crate) startup_batch_state: StartupBatchState,
     pub(crate) idle_regions: HashSet<u64>,
@@ -1408,6 +1590,7 @@ impl StoreContext {
         startup_batch_state: StartupBatchState,
     ) -> StoreContext {
         StoreContext {
+            active_tick_regions: vec![HashSet::new(); PEER_SEGMENTS],
             raft_ctx,
             peers: vec![HashMap::new(); PEER_SEGMENTS],
             store_meta,
@@ -1431,11 +1614,36 @@ impl StoreContext {
     }
 
     pub(crate) fn insert_peer(&mut self, region_id: u64, peer_state: PeerStates) {
-        self.peers[Self::region_idx(region_id)].insert(region_id, peer_state);
+        let idx = Self::region_idx(region_id);
+        self.peers[idx].insert(region_id, peer_state);
+        self.active_tick_regions[idx].insert(region_id);
     }
 
     pub(crate) fn remove_peer(&mut self, region_id: u64) {
-        self.peers[Self::region_idx(region_id)].remove(&region_id);
+        let idx = Self::region_idx(region_id);
+        self.peers[idx].remove(&region_id);
+        self.active_tick_regions[idx].remove(&region_id);
+        self.idle_regions.remove(&region_id);
+    }
+
+    pub(crate) fn active_tick_regions(&self, segment: usize) -> &HashSet<u64> {
+        &self.active_tick_regions[segment]
+    }
+
+    fn active_tick_region_ids(&self) -> Vec<u64> {
+        self.active_tick_regions
+            .iter()
+            .flat_map(|segment| segment.iter().copied())
+            .collect()
+    }
+
+    pub(crate) fn set_peer_regular_tick(&mut self, region_id: u64, active: bool) {
+        let idx = Self::region_idx(region_id);
+        if active {
+            self.active_tick_regions[idx].insert(region_id);
+        } else {
+            self.active_tick_regions[idx].remove(&region_id);
+        }
     }
 
     fn region_idx(region_id: u64) -> usize {
@@ -1472,6 +1680,7 @@ impl RaftContext {
             raft_metrics: RaftMetrics::new(cfg.waterfall_metrics),
             cfg,
             pending_idles: vec![],
+            peer_tick_schedule_updates: vec![],
             worker_type,
             cfg_tracker,
         }
@@ -1698,6 +1907,40 @@ impl<'a> StoreMsgHandler<'a> {
             }
             StoreMsg::Stop => {
                 self.store.stopped = true;
+            }
+            #[cfg(any(test, feature = "testexport"))]
+            StoreMsg::QueryColdPeerStates {
+                region_ids,
+                callback,
+            } => {
+                let mut snapshot = ColdPeerStateSnapshot::default();
+                for peer_state in self.ctx.peers.iter().flat_map(|peers| peers.values()) {
+                    let peer_fsm = peer_state.peer_fsm.lock().unwrap();
+                    if !region_ids.contains(&peer_fsm.region_id()) {
+                        continue;
+                    }
+                    snapshot.peer_count += 1;
+                    let state = match peer_fsm.peer.cold_state() {
+                        ColdPeerState::Cold => {
+                            snapshot.cold_count += 1;
+                            continue;
+                        }
+                        ColdPeerState::Regular => {
+                            snapshot.regular_count += 1;
+                            ColdPeerStateKind::Regular
+                        }
+                        ColdPeerState::TempRegular => {
+                            snapshot.temp_regular_count += 1;
+                            ColdPeerStateKind::TempRegular
+                        }
+                    };
+                    snapshot.non_cold_peers.push(NonColdPeerState {
+                        region_id: peer_fsm.region_id(),
+                        peer_id: peer_fsm.peer_id(),
+                        state,
+                    });
+                }
+                callback(snapshot);
             }
             #[cfg(any(test, feature = "testexport"))]
             StoreMsg::PdStoreHeartbeatTick => {
@@ -2226,14 +2469,25 @@ impl<'a> StoreMsgHandler<'a> {
             "unreachable_store_id" => store_id,
         );
         self.store.last_unreachable_report.insert(store_id, now);
-        for (id, region) in &self.ctx.store_meta.lock().unwrap().region_map.regions {
-            // Skip sending unreachable to idle peers because it is expensive to wake up
-            // all the idle peers and not sending explicit unreachable doesn't break raft.
-            if !self.ctx.idle_regions.contains(id)
-                && region.get_peers().iter().any(|p| p.store_id == store_id)
-            {
-                self.ctx.global.router.report_unreachable(*id, store_id);
+        let active_region_ids = self.ctx.active_tick_region_ids();
+        let store_meta = self.ctx.store_meta.lock().unwrap();
+        let affected_regions =
+            active_region_ids
+                .into_iter()
+                .filter(|id| {
+                    store_meta.region_map.regions.get(id).is_some_and(|region| {
+                        region.get_peers().iter().any(|p| p.store_id == store_id)
+                    })
+                })
+                .collect::<Vec<_>>();
+        drop(store_meta);
+        for id in affected_regions {
+            // Idle and cold peers are removed from the active tick set. Keep the
+            // idle check as a defensive guard for transitions in progress.
+            if self.ctx.idle_regions.contains(&id) {
+                continue;
             }
+            self.ctx.global.router.report_unreachable(id, store_id);
         }
     }
 
@@ -2412,7 +2666,6 @@ impl<'a> StoreMsgHandler<'a> {
             );
             return;
         }
-
         if !msg.has_region_epoch() {
             error!(
                 "missing epoch in raft message, ignore it";
@@ -2784,6 +3037,7 @@ impl<'a> StoreMsgHandler<'a> {
             new_peer.peer.need_campaign = is_leader;
 
             if is_leader {
+                new_peer.peer.mark_region_meta_heartbeat_pending();
                 // Transfer in-memory pessimistic locks to the new peer.
                 // The locks were grouped by `group_by_regions` earlier.
                 *new_peer.peer.txn_ext.pessimistic_locks.write() = locks;
@@ -3516,6 +3770,54 @@ impl<'a> StoreMsgHandler<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store(id: u64, last_heartbeat: i64) -> metapb::Store {
+        let mut store = metapb::Store::default();
+        store.set_id(id);
+        store.set_last_heartbeat(last_heartbeat);
+        store
+    }
+
+    #[test]
+    fn test_cold_store_liveness_requires_stable_pd_heartbeat() {
+        let liveness = ColdStoreLiveness::default();
+        let second = 1_000_000_000;
+        let grace = Duration::from_secs(10);
+
+        liveness.update(1, grace, &[store(1, 100 * second), store(2, 80 * second)]);
+        assert!(!liveness.is_down(2));
+        liveness.update(1, grace, &[store(1, 101 * second), store(2, 80 * second)]);
+        let first_snapshot = liveness.snapshot();
+        assert_eq!(first_snapshot.down.len(), 1);
+        assert_eq!(first_snapshot.down[0].0, 2);
+        assert_eq!(first_snapshot.down[0].1.last_heartbeat, 80 * second);
+        assert_eq!(first_snapshot.down[0].1.down_seconds, 21);
+        assert!(liveness.is_down(2));
+
+        // Unrelated PD store changes do not invalidate the target token.
+        for local_heartbeat in 102..=104 {
+            let unrelated_heartbeat = if local_heartbeat == 104 { 104 } else { 80 };
+            liveness.update(
+                1,
+                grace,
+                &[
+                    store(1, local_heartbeat * second),
+                    store(2, 80 * second),
+                    store(3, unrelated_heartbeat * second),
+                ],
+            );
+        }
+        assert!(liveness.is_down(2));
+
+        // Recovery clears the target immediately. A later failure must be
+        // confirmed again with its new heartbeat value.
+        liveness.update(1, grace, &[store(1, 105 * second), store(2, 105 * second)]);
+        assert!(!liveness.is_down(2));
+        liveness.update(1, grace, &[store(1, 120 * second), store(2, 105 * second)]);
+        assert!(!liveness.is_down(2));
+        liveness.update(1, grace, &[store(1, 121 * second), store(2, 105 * second)]);
+        assert!(liveness.is_down(2));
+    }
 
     #[test]
     fn test_current_region_is_newer() {

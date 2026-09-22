@@ -4,6 +4,8 @@
 mod context;
 mod future_pool;
 mod metrics;
+mod poll_fairness;
+mod task_metrics;
 mod tokio_pool;
 
 use std::{
@@ -23,9 +25,12 @@ use crossbeam::queue::SegQueue;
 use fail::fail_point;
 pub use future_pool::{Full, FuturePool};
 use lazy_static::lazy_static;
+pub use metrics::{YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS, create_keyspace_metrics};
 use parking_lot::{Mutex, RwLock};
+pub use poll_fairness::KeyspaceFairnessRecorder;
 use prometheus::{Counter, Histogram, IntGauge, local::LocalHistogram};
 use rand::prelude::*;
+pub use task_metrics::KeyspaceTaskObserver;
 pub use tokio_pool::{ScalableTokioHandle, ScalableTokioRuntime};
 use yatp::{
     ThreadPool,
@@ -753,6 +758,12 @@ struct MultiLevelInnerQueue {
     /// Number of task slices popped from the keyspace fair queue for
     /// scheduling.
     fair_queue_popped_task_count: Arc<AtomicU64>,
+    /// Fixed time origin captured when this inner queue is created. It is the
+    /// encoding origin for `last_task_slice_pop_time_nanos`.
+    task_slice_time_origin: StdInstant,
+    /// Latest task-slice pop time as nanoseconds after the origin, plus one.
+    /// Zero means this keyspace has not popped a slice yet.
+    last_task_slice_pop_time_nanos: AtomicU64,
     /// Tracks cumulative task running time and updates each task's level.
     level_manager: multilevel::TaskLevelManager,
     /// One concurrent FIFO queue per YATP multilevel priority level.
@@ -772,6 +783,8 @@ impl MultiLevelInnerQueue {
         Self {
             metrics,
             fair_queue_popped_task_count,
+            task_slice_time_origin: StdInstant::now(),
+            last_task_slice_pop_time_nanos: AtomicU64::new(0),
             level_manager: multilevel::TaskLevelManager::new(
                 level_time_threshold,
                 cleanup_interval,
@@ -810,7 +823,14 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for MultiLevelInnerQueue {
                         .saturating_sub(task_cell.fair_queue_popped_task_count_at_push),
                 );
                 if let Some(metrics) = self.metrics.as_ref() {
+                    let enqueue_time = task_cell.mut_extras().schedule_time();
+                    let schedule_interval =
+                        self.task_slice_schedule_interval(enqueue_time, StdInstant::now());
+
                     metrics.observe_fair_queue_popped_task_slice(&mut task_cell);
+                    if let Some(schedule_interval) = schedule_interval {
+                        metrics.observe_fair_queue_task_slice_schedule_interval(schedule_interval);
+                    }
                 }
                 return Some(task_cell);
             }
@@ -835,6 +855,33 @@ impl MultiLevelInnerQueue {
             (1..multilevel::LEVEL_NUM - 1)
                 .find(|_| rng.gen_ratio(Self::CHANCE_RATIO, Self::CHANCE_RATIO + 1))
                 .unwrap_or(multilevel::LEVEL_NUM - 1)
+        }
+    }
+
+    #[inline]
+    fn task_slice_schedule_interval(
+        &self,
+        enqueue_time: Option<StdInstant>,
+        pop_time: StdInstant,
+    ) -> Option<Duration> {
+        let encode_time = |time: StdInstant| {
+            time.saturating_duration_since(self.task_slice_time_origin)
+                .as_nanos()
+                .min((u64::MAX - 1) as u128) as u64
+                + 1
+        };
+        let pop_time_nanos = encode_time(pop_time);
+        let previous_pop_time_nanos = self
+            .last_task_slice_pop_time_nanos
+            .fetch_max(pop_time_nanos, Ordering::Relaxed);
+        let enqueue_time_nanos = enqueue_time.map(encode_time);
+        let interval_start_nanos = enqueue_time_nanos.unwrap_or(0).max(previous_pop_time_nanos);
+        if interval_start_nanos == 0 {
+            None
+        } else {
+            Some(Duration::from_nanos(
+                pop_time_nanos.saturating_sub(interval_start_nanos),
+            ))
         }
     }
 }
@@ -988,28 +1035,38 @@ pub struct KeyspaceInnerMetrics {
     fair_queue_keyspace_queue_len: Histogram,
     /// The task-slice wait count histogram.
     fair_queue_keyspace_task_slice_waits: Histogram,
-    /// The task-slice wait duration histogram.
-    fair_queue_keyspace_task_slice_wait_duration: Histogram,
-    /// The task CPU-time counter.
-    keyspace_task_cpu_time_counter: Counter,
+    /// Enqueue-to-dispatch duration, including the first dispatch.
+    keyspace_task_dispatch_wait_duration: Histogram,
+    /// The scheduling interval since the previous pop or current enqueue.
+    fair_queue_keyspace_task_slice_schedule_interval: Histogram,
+    /// The CPU time of one task slice.
+    keyspace_task_slice_cpu_duration: Histogram,
     /// The task wall-time counter.
     keyspace_task_wall_time_counter: Counter,
+    /// Total time inside all polls of a completed task.
+    keyspace_task_active_wall_duration: Histogram,
 }
 
 impl KeyspaceInnerMetrics {
+    /// Creates the complete per-keyspace metric set. Metric enablement is
+    /// controlled by installing `KeyspaceMetrics` on the pool.
     pub fn new(
         fair_queue_keyspace_queue_len: Histogram,
         fair_queue_keyspace_task_slice_waits: Histogram,
-        fair_queue_keyspace_task_slice_wait_duration: Histogram,
-        keyspace_task_cpu_time_counter: Counter,
+        keyspace_task_dispatch_wait_duration: Histogram,
+        fair_queue_keyspace_task_slice_schedule_interval: Histogram,
+        keyspace_task_slice_cpu_duration: Histogram,
         keyspace_task_wall_time_counter: Counter,
+        keyspace_task_active_wall_duration: Histogram,
     ) -> Self {
         Self {
             fair_queue_keyspace_queue_len,
             fair_queue_keyspace_task_slice_waits,
-            fair_queue_keyspace_task_slice_wait_duration,
-            keyspace_task_cpu_time_counter,
+            keyspace_task_dispatch_wait_duration,
+            fair_queue_keyspace_task_slice_schedule_interval,
+            keyspace_task_slice_cpu_duration,
             keyspace_task_wall_time_counter,
+            keyspace_task_active_wall_duration,
         }
     }
 }
@@ -1046,29 +1103,26 @@ impl KeyspaceInnerMetricsHandle {
     }
 
     #[inline]
-    pub fn observe_fair_queue_task_slice_wait_duration(&self, task_cell: &mut impl YatpTaskCell) {
-        self.renew_active();
-        if let Some(schedule_time) = task_cell.mut_extras().schedule_time() {
-            self.metrics
-                .fair_queue_keyspace_task_slice_wait_duration
-                .observe(schedule_time.elapsed().as_secs_f64());
-        }
-    }
-
-    #[inline]
     fn observe_fair_queue_popped_task_slice(&self, task_cell: &mut KeyspaceFairTaskCell) {
-        self.observe_fair_queue_task_slice_wait_duration(task_cell);
         task_cell
             .current_pop_waits
             .inspect(|&waits| self.observe_fair_queue_task_slice_waits(waits));
     }
 
     #[inline]
-    pub fn observe_task_cpu_time(&self, cpu_time: Duration) {
+    pub fn observe_fair_queue_task_slice_schedule_interval(&self, interval: Duration) {
         self.renew_active();
         self.metrics
-            .keyspace_task_cpu_time_counter
-            .inc_by(cpu_time.as_secs_f64());
+            .fair_queue_keyspace_task_slice_schedule_interval
+            .observe(interval.as_secs_f64());
+    }
+
+    #[inline]
+    pub fn observe_task_slice_cpu_duration(&self, cpu_duration: Duration) {
+        self.renew_active();
+        self.metrics
+            .keyspace_task_slice_cpu_duration
+            .observe(cpu_duration.as_secs_f64());
     }
 
     #[inline]
@@ -1077,6 +1131,20 @@ impl KeyspaceInnerMetricsHandle {
         self.metrics
             .keyspace_task_wall_time_counter
             .inc_by(wall_time.as_secs_f64());
+    }
+
+    fn observe_dispatch_wait(&self, duration: Duration) {
+        self.renew_active();
+        self.metrics
+            .keyspace_task_dispatch_wait_duration
+            .observe(duration.as_secs_f64());
+    }
+
+    fn observe_task_active_wall_duration(&self, duration: Duration) {
+        self.renew_active();
+        self.metrics
+            .keyspace_task_active_wall_duration
+            .observe(duration.as_secs_f64());
     }
 
     #[inline]
@@ -1322,7 +1390,7 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc, Barrier, Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
@@ -1461,22 +1529,61 @@ mod tests {
         )
     }
 
+    #[test]
+    fn test_task_slice_schedule_interval() {
+        let queue = new_test_inner_queue();
+        let origin = queue.task_slice_time_origin;
+
+        assert_eq!(
+            queue.task_slice_schedule_interval(
+                Some(origin + Duration::from_millis(10)),
+                origin + Duration::from_millis(20),
+            ),
+            Some(Duration::from_millis(10))
+        );
+        assert_eq!(
+            queue.task_slice_schedule_interval(
+                Some(origin + Duration::from_millis(25)),
+                origin + Duration::from_millis(30),
+            ),
+            Some(Duration::from_millis(5))
+        );
+        assert_eq!(
+            queue.task_slice_schedule_interval(
+                Some(origin + Duration::from_millis(15)),
+                origin + Duration::from_millis(40),
+            ),
+            Some(Duration::from_millis(10))
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_test_keyspace_metrics(
         pool_name: &'static str,
         group_count: IntGauge,
         queue_length: HistogramVec,
         queue_task_slice_waits: HistogramVec,
-        queue_task_slice_wait_duration: HistogramVec,
-        task_cpu_time: prometheus::CounterVec,
+        task_dispatch_wait_duration: HistogramVec,
+        task_slice_schedule_interval: HistogramVec,
+        task_slice_cpu_duration: HistogramVec,
         task_wall_time: prometheus::CounterVec,
         queue_length_resolve_count: Option<Arc<AtomicUsize>>,
         metrics_remove_count: Option<Arc<AtomicUsize>>,
     ) -> Arc<KeyspaceMetrics> {
+        let task_active_wall_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_task_active_wall_duration_seconds",
+                "Active wall time inside all polls of a completed task",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let remove_task_active_wall_duration = task_active_wall_duration.clone();
         let remove_queue_length = queue_length.clone();
         let remove_queue_task_slice_waits = queue_task_slice_waits.clone();
-        let remove_queue_task_slice_wait_duration = queue_task_slice_wait_duration.clone();
-        let remove_task_cpu_time = task_cpu_time.clone();
+        let remove_task_dispatch_wait_duration = task_dispatch_wait_duration.clone();
+        let remove_task_slice_schedule_interval = task_slice_schedule_interval.clone();
+        let remove_task_slice_cpu_duration = task_slice_cpu_duration.clone();
         let remove_task_wall_time = task_wall_time.clone();
         KeyspaceMetrics::new(
             group_count,
@@ -1488,9 +1595,11 @@ mod tests {
                 KeyspaceInnerMetrics::new(
                     queue_length.with_label_values(&[pool_name, &keyspace_id]),
                     queue_task_slice_waits.with_label_values(&[pool_name, &keyspace_id]),
-                    queue_task_slice_wait_duration.with_label_values(&[pool_name, &keyspace_id]),
-                    task_cpu_time.with_label_values(&[pool_name, &keyspace_id]),
+                    task_dispatch_wait_duration.with_label_values(&[pool_name, &keyspace_id]),
+                    task_slice_schedule_interval.with_label_values(&[pool_name, &keyspace_id]),
+                    task_slice_cpu_duration.with_label_values(&[pool_name, &keyspace_id]),
                     task_wall_time.with_label_values(&[pool_name, &keyspace_id]),
+                    task_active_wall_duration.with_label_values(&[pool_name, &keyspace_id]),
                 )
             },
             move |keyspace_id| {
@@ -1501,9 +1610,11 @@ mod tests {
                 let labels = [pool_name, keyspace_id.as_str()];
                 let _ = remove_queue_length.remove_label_values(&labels);
                 let _ = remove_queue_task_slice_waits.remove_label_values(&labels);
-                let _ = remove_queue_task_slice_wait_duration.remove_label_values(&labels);
-                let _ = remove_task_cpu_time.remove_label_values(&labels);
+                let _ = remove_task_dispatch_wait_duration.remove_label_values(&labels);
+                let _ = remove_task_slice_schedule_interval.remove_label_values(&labels);
+                let _ = remove_task_slice_cpu_duration.remove_label_values(&labels);
                 let _ = remove_task_wall_time.remove_label_values(&labels);
+                let _ = remove_task_active_wall_duration.remove_label_values(&labels);
             },
         )
     }
@@ -1588,15 +1699,10 @@ mod tests {
     struct TestChargingAdmissionController {
         first_dispatch_cpu_us: Arc<AtomicU64>,
         admission_count: AtomicUsize,
-        first_precheck_barrier: Arc<Barrier>,
-        block_first_precheck: AtomicBool,
     }
 
     impl FairQueueAdmissionController for TestChargingAdmissionController {
         fn precheck(&self) -> FairQueueAdmissionResult {
-            if self.block_first_precheck.swap(false, Ordering::SeqCst) {
-                self.first_precheck_barrier.wait();
-            }
             FairQueueAdmissionResult::Ready
         }
 
@@ -1674,17 +1780,18 @@ mod tests {
     #[test]
     fn test_wall_reschedule_reconciles_dispatch_cpu() {
         let first_dispatch_cpu_us = Arc::new(AtomicU64::new(0));
-        let first_precheck_barrier = Arc::new(Barrier::new(2));
         let controller = Arc::new(TestChargingAdmissionController {
             first_dispatch_cpu_us: first_dispatch_cpu_us.clone(),
             admission_count: AtomicUsize::new(0),
-            first_precheck_barrier: first_precheck_barrier.clone(),
-            block_first_precheck: AtomicBool::new(true),
         });
+        let (start_tx, start_rx) = crate::mpsc::bounded(1);
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
         builder
             .name_prefix("test-wall-reschedule-tail-charge")
-            .thread_count(1, 1, 1);
+            .thread_count(1, 1, 1)
+            // Queue both tasks before the worker starts polling. Blocking in
+            // precheck can hold YATP's parking lock and deadlock pool.spawn.
+            .after_start(move || start_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         let (pool, _queue) = builder.build_keyspace_fair_pool(Some(controller));
         let (tx, rx) = mpsc::channel();
 
@@ -1711,7 +1818,10 @@ mod tests {
                 StdInstant::now()
             };
             poll_count += 1;
-            let _context = crate::task_reschedule::PollRescheduleContextGuard::new(poll_started_at);
+            let _context = crate::task_reschedule::PollRescheduleContextGuard::new(
+                poll_started_at,
+                Duration::from_micros(crate::task_reschedule::DEFAULT_MAX_TIME_SLICE_US),
+            );
             std::future::Future::poll(inner.as_mut(), cx)
         });
         let mut extras = Extras::new_multilevel(1, None);
@@ -1746,7 +1856,7 @@ mod tests {
             },
             competitor_extras,
         ));
-        first_precheck_barrier.wait();
+        start_tx.send(()).unwrap();
 
         assert!(
             !competitor_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -2056,17 +2166,25 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let queue_task_slice_wait_duration = HistogramVec::new(
+        let task_dispatch_wait_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
-                "test_keyspace_fair_queue_task_slice_wait_duration_seconds",
-                "test keyspace fair queue task slice wait duration",
+                "test_keyspace_fair_task_dispatch_wait_duration_seconds",
+                "test keyspace dispatch wait duration",
             ),
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = prometheus::CounterVec::new(
-            prometheus::Opts::new(
-                "test_keyspace_fair_queue_task_cpu_seconds_total",
+        let task_slice_schedule_interval = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_queue_task_slice_schedule_interval_seconds",
+                "test keyspace task slice schedule interval",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_slice_cpu_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_queue_task_slice_cpu_duration_seconds",
                 "test keyspace task cpu time",
             ),
             &["name", "keyspace_id"],
@@ -2092,8 +2210,9 @@ mod tests {
                 group_count.clone(),
                 queue_length.clone(),
                 queue_task_slice_waits.clone(),
-                queue_task_slice_wait_duration.clone(),
-                task_cpu_time.clone(),
+                task_dispatch_wait_duration.clone(),
+                task_slice_schedule_interval,
+                task_slice_cpu_duration.clone(),
                 task_wall_time.clone(),
                 Some(histogram_resolve_count.clone()),
                 None,
@@ -2108,10 +2227,10 @@ mod tests {
             queue_task_slice_waits.with_label_values(&[POOL_NAME, &keyspace_1]);
         let task_slice_waits_histogram_2 =
             queue_task_slice_waits.with_label_values(&[POOL_NAME, &keyspace_2]);
-        let task_slice_wait_duration_histogram_1 =
-            queue_task_slice_wait_duration.with_label_values(&[POOL_NAME, &keyspace_1]);
-        let task_slice_wait_duration_histogram_2 =
-            queue_task_slice_wait_duration.with_label_values(&[POOL_NAME, &keyspace_2]);
+        let task_dispatch_wait_histogram_1 =
+            task_dispatch_wait_duration.with_label_values(&[POOL_NAME, &keyspace_1]);
+        let task_dispatch_wait_histogram_2 =
+            task_dispatch_wait_duration.with_label_values(&[POOL_NAME, &keyspace_2]);
 
         assert_eq!(group_count.get(), 0);
 
@@ -2151,8 +2270,8 @@ mod tests {
             6.0
         );
         assert_eq!(
-            task_slice_wait_duration_histogram_1.get_sample_count()
-                + task_slice_wait_duration_histogram_2.get_sample_count(),
+            task_dispatch_wait_histogram_1.get_sample_count()
+                + task_dispatch_wait_histogram_2.get_sample_count(),
             0
         );
 
@@ -2194,17 +2313,25 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let queue_task_slice_wait_duration = HistogramVec::new(
+        let task_dispatch_wait_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
                 "test_keyspace_metrics_cleanup_task_slice_wait_duration_seconds",
-                "test keyspace metrics cleanup task slice wait duration",
+                "test keyspace metrics cleanup dispatch wait duration",
             ),
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = prometheus::CounterVec::new(
-            prometheus::Opts::new(
-                "test_keyspace_metrics_cleanup_task_cpu_seconds_total",
+        let task_slice_schedule_interval = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_metrics_cleanup_task_slice_schedule_interval_seconds",
+                "test keyspace task slice schedule interval",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_slice_cpu_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_metrics_cleanup_task_slice_cpu_duration_seconds",
                 "test keyspace metrics cleanup task cpu time",
             ),
             &["name", "keyspace_id"],
@@ -2230,8 +2357,9 @@ mod tests {
             group_count,
             queue_length,
             queue_task_slice_waits,
-            queue_task_slice_wait_duration,
-            task_cpu_time,
+            task_dispatch_wait_duration,
+            task_slice_schedule_interval,
+            task_slice_cpu_duration,
             task_wall_time,
             Some(metrics_resolve_count.clone()),
             Some(metrics_remove_count.clone()),
@@ -2277,8 +2405,8 @@ mod tests {
     }
 
     #[test]
-    fn test_keyspace_fair_pool_records_queue_task_slice_wait_duration() {
-        const POOL_NAME: &str = "test_keyspace_fair_pool_records_queue_task_slice_wait_duration";
+    fn test_keyspace_fair_pool_records_task_dispatch_wait_duration() {
+        const POOL_NAME: &str = "test_keyspace_fair_pool_records_task_dispatch_wait_duration";
         const KEYSPACE_ID: u32 = 33;
         const TASK_COUNT: u64 = 3;
 
@@ -2298,17 +2426,25 @@ mod tests {
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let queue_task_slice_wait_duration = HistogramVec::new(
+        let task_dispatch_wait_duration = HistogramVec::new(
             prometheus::HistogramOpts::new(
-                "test_keyspace_fair_pool_queue_task_slice_wait_duration_seconds",
-                "test keyspace fair pool queue task slice wait duration",
+                "test_keyspace_fair_pool_task_dispatch_wait_duration_seconds",
+                "test keyspace fair pool dispatch wait duration",
             ),
             &["name", "keyspace_id"],
         )
         .unwrap();
-        let task_cpu_time = prometheus::CounterVec::new(
-            prometheus::Opts::new(
-                "test_keyspace_fair_pool_task_cpu_seconds_total",
+        let task_slice_schedule_interval = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_pool_task_slice_schedule_interval_seconds",
+                "test keyspace fair pool task slice schedule interval",
+            ),
+            &["name", "keyspace_id"],
+        )
+        .unwrap();
+        let task_slice_cpu_duration = HistogramVec::new(
+            prometheus::HistogramOpts::new(
+                "test_keyspace_fair_pool_task_slice_cpu_duration_seconds",
                 "test keyspace fair pool task cpu time",
             ),
             &["name", "keyspace_id"],
@@ -2327,20 +2463,22 @@ mod tests {
             "test keyspace fair pool group count",
         )
         .unwrap();
+        let keyspace_metrics = new_test_keyspace_metrics(
+            POOL_NAME,
+            group_count,
+            queue_length.clone(),
+            queue_task_slice_waits.clone(),
+            task_dispatch_wait_duration.clone(),
+            task_slice_schedule_interval.clone(),
+            task_slice_cpu_duration,
+            task_wall_time,
+            None,
+            None,
+        );
         let mut builder = YatpPoolBuilder::new(DefaultTicker);
         let (pool, _) = builder
             .name_prefix(POOL_NAME)
-            .keyspace_metrics(Some(new_test_keyspace_metrics(
-                POOL_NAME,
-                group_count,
-                queue_length.clone(),
-                queue_task_slice_waits.clone(),
-                queue_task_slice_wait_duration.clone(),
-                task_cpu_time,
-                task_wall_time,
-                None,
-                None,
-            )))
+            .keyspace_metrics(Some(keyspace_metrics.clone()))
             .build_keyspace_fair_pool(None);
         let (tx, rx) = mpsc::channel();
 
@@ -2354,10 +2492,15 @@ mod tests {
                     fair_cpu_admission: None,
                 },
             );
+            let mut observer =
+                KeyspaceTaskObserver::new(keyspace_metrics.get_keyspace_metrics(KEYSPACE_ID));
             pool.spawn(TaskCell::new(
-                async move {
+                futures::future::poll_fn(move |_| {
+                    observer.on_poll_start();
+                    observer.on_poll_end(Duration::ZERO, Duration::ZERO, true);
                     tx.send(()).unwrap();
-                },
+                    std::task::Poll::Ready(())
+                }),
                 extras,
             ));
         }
@@ -2370,11 +2513,14 @@ mod tests {
         let keyspace_id = KEYSPACE_ID.to_string();
         let task_slice_waits_histogram =
             queue_task_slice_waits.with_label_values(&[POOL_NAME, &keyspace_id]);
-        let task_slice_wait_duration_histogram =
-            queue_task_slice_wait_duration.with_label_values(&[POOL_NAME, &keyspace_id]);
+        let task_dispatch_wait_histogram =
+            task_dispatch_wait_duration.with_label_values(&[POOL_NAME, &keyspace_id]);
         assert_eq!(task_slice_waits_histogram.get_sample_count(), TASK_COUNT);
+        assert_eq!(task_dispatch_wait_histogram.get_sample_count(), TASK_COUNT);
         assert_eq!(
-            task_slice_wait_duration_histogram.get_sample_count(),
+            task_slice_schedule_interval
+                .with_label_values(&[POOL_NAME, &keyspace_id])
+                .get_sample_count(),
             TASK_COUNT
         );
     }

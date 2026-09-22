@@ -24,7 +24,7 @@ use tikv::{
     server::Config,
     storage::TestEngineBuilder,
 };
-use tikv_kv::{RocksEngine, destroy_tls_engine, set_tls_engine, with_tls_engine};
+use tikv_kv::{BTreeEngine, destroy_tls_engine, set_tls_engine, with_tls_engine};
 use tikv_util::codec::number::*;
 use tipb::{
     AnalyzeColumnsReq, AnalyzeReq, AnalyzeType, ChecksumRequest, Chunk, Expr, ExprType,
@@ -1841,6 +1841,7 @@ fn test_copr_bypass_or_access_locks() {
     ctx.set_isolation_level(IsolationLevel::Si);
     ctx.set_resolved_locks(vec![bypass_lock.into_inner()]);
     ctx.set_committed_locks(vec![access_lock.into_inner()]);
+    ctx.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
     let ranges = vec![
         product.get_record_range(1, 4),
         product.get_record_range_one(6),
@@ -2227,7 +2228,7 @@ fn test_batch_request() {
 fn test_index_lookup_select() {
     set_tls_engine(TestEngineBuilder::new().build().unwrap());
     defer! {
-         unsafe {destroy_tls_engine::<RocksEngine>()}
+         unsafe {destroy_tls_engine::<BTreeEngine>()}
     }
 
     let product = ProductTable::new();
@@ -2259,7 +2260,7 @@ fn test_index_lookup_select() {
     };
 
     let (_, endpoint) = unsafe {
-        with_tls_engine(|e: &mut RocksEngine| {
+        with_tls_engine(|e: &mut BTreeEngine| {
             init_data_with_details(
                 Context::default(),
                 e.clone(),

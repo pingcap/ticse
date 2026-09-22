@@ -13,6 +13,7 @@ use prometheus::{
     exponential_buckets,
 };
 use serde::Serialize;
+use tikv::read_pool::YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS;
 use tikv_util::yatp_pool::{KeyspaceInnerMetrics, KeyspaceMetrics};
 
 use crate::config::SimulatorConfig;
@@ -74,23 +75,36 @@ impl KeyspaceMetricStore {
             )?),
             &["keyspace_id"],
         )?;
-        let queue_task_slice_wait_duration = HistogramVec::new(
+        let task_dispatch_wait_duration = HistogramVec::new(
             HistogramOpts::new(
-                "yatp_sim_keyspace_task_slice_wait_duration_seconds",
-                "Task-slice wait duration in the keyspace fair queue",
+                "yatp_sim_keyspace_task_dispatch_wait_duration_seconds",
+                "Queue enqueue to worker dispatch, including the first dispatch",
             )
-            .buckets(exponential_buckets(
-                WAIT_BUCKET_START_SECONDS,
-                WAIT_BUCKET_FACTOR,
-                WAIT_BUCKET_COUNT,
-            )?),
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
-        let task_cpu_time = CounterVec::new(
-            prometheus::Opts::new(
-                "yatp_sim_keyspace_task_cpu_seconds_total",
-                "CPU time consumed by YATP task polls for each keyspace",
-            ),
+        let task_slice_schedule_interval = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_schedule_interval_seconds",
+                "Interval between consecutive scheduled task slices",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
+            &["keyspace_id"],
+        )?;
+        let task_slice_cpu_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_slice_cpu_duration_seconds",
+                "CPU duration of each YATP task slice for each keyspace",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
+            &["keyspace_id"],
+        )?;
+        let task_active_wall_duration = HistogramVec::new(
+            HistogramOpts::new(
+                "yatp_sim_keyspace_task_active_wall_duration_seconds",
+                "Active wall time inside all polls of a completed task",
+            )
+            .buckets(YATP_POOL_KEYSPACE_TASK_SLICE_TIMING_BUCKETS.to_vec()),
             &["keyspace_id"],
         )?;
         let task_wall_time = CounterVec::new(
@@ -114,9 +128,11 @@ impl KeyspaceMetricStore {
                 KeyspaceInnerMetrics::new(
                     create_queue_length.with_label_values(&labels),
                     queue_task_slice_waits.with_label_values(&labels),
-                    queue_task_slice_wait_duration.with_label_values(&labels),
-                    task_cpu_time.with_label_values(&labels),
+                    task_dispatch_wait_duration.with_label_values(&labels),
+                    task_slice_schedule_interval.with_label_values(&labels),
+                    task_slice_cpu_duration.with_label_values(&labels),
                     task_wall_time.with_label_values(&labels),
+                    task_active_wall_duration.with_label_values(&labels),
                 )
             },
             |_| {},

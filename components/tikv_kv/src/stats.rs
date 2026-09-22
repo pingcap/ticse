@@ -3,7 +3,6 @@
 
 use std::cell::RefCell;
 
-use engine_rocks::PerfContext;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use kvproto::kvrpcpb::{ScanDetail, ScanDetailV2, ScanInfo};
 pub use raftstore::store::{FlowStatistics, FlowStatsReporter};
@@ -23,6 +22,10 @@ const STAT_SEEK_TOMBSTONE: &str = "seek_tombstone";
 const STAT_SEEK_FOR_PREV_TOMBSTONE: &str = "seek_for_prev_tombstone";
 /// Statistics of raw value tombstone by RawKV TTL expired or logical deleted.
 const STAT_RAW_VALUE_TOMBSTONE: &str = "raw_value_tombstone";
+const STAT_BYPASS_RESOLVED: &str = "bypass_resolved";
+const STAT_READTHROUGH: &str = "readthrough";
+const STAT_READTHROUGH_USED: &str = "readthrough_used";
+const STAT_READTHROUGH_REREAD: &str = "readthrough_reread";
 
 thread_local! {
     pub static RAW_VALUE_TOMBSTONE : RefCell<usize> = const { RefCell::new(0) };
@@ -39,7 +42,6 @@ pub struct StatsCollector<'a> {
     stats: &'a mut CfStatistics,
     kind: StatsKind,
 
-    internal_tombstone: usize,
     raw_value_tombstone: usize,
 }
 
@@ -48,7 +50,6 @@ impl<'a> StatsCollector<'a> {
         StatsCollector {
             stats,
             kind,
-            internal_tombstone: PerfContext::get().internal_delete_skipped_count() as usize,
             raw_value_tombstone: RAW_VALUE_TOMBSTONE.with(|m| *m.borrow()),
         }
     }
@@ -58,24 +59,18 @@ impl Drop for StatsCollector<'_> {
     fn drop(&mut self) {
         self.stats.raw_value_tombstone +=
             RAW_VALUE_TOMBSTONE.with(|m| *m.borrow()) - self.raw_value_tombstone;
-        let internal_tombstone =
-            PerfContext::get().internal_delete_skipped_count() as usize - self.internal_tombstone;
         match self.kind {
             StatsKind::Next => {
                 self.stats.next += 1;
-                self.stats.next_tombstone += internal_tombstone;
             }
             StatsKind::Prev => {
                 self.stats.prev += 1;
-                self.stats.prev_tombstone += internal_tombstone;
             }
             StatsKind::Seek => {
                 self.stats.seek += 1;
-                self.stats.seek_tombstone += internal_tombstone;
             }
             StatsKind::SeekForPrev => {
                 self.stats.seek_for_prev += 1;
-                self.stats.seek_for_prev_tombstone += internal_tombstone;
             }
         }
     }
@@ -86,6 +81,23 @@ impl Drop for StatsCollector<'_> {
 pub struct CfStatistics {
     // How many keys that's visible to user
     pub processed_keys: usize,
+
+    /// Lock checks bypassed by resolved-lock hints, excluding locks that pass
+    /// earlier non-conflict checks. Includes the full lock pre-scan, but not
+    /// internal suffix re-scans within the same scan.
+    pub bypass_resolved: usize,
+    /// Locks accepted through committed Put/Delete hints during lock checking.
+    /// Includes the full pre-scan even if a limit stops reads early, but not
+    /// internal suffix re-scans or cached-value reloads within the same scan.
+    pub readthrough: usize,
+    /// Committed Put/Delete locks actually consumed by reads, including Deletes
+    /// that suppress old values without producing an output row.
+    pub readthrough_used: usize,
+    /// Consumed read-through locks whose values were reloaded after the initial
+    /// scan, due to the total cache limit or the per-value cache limit. A
+    /// subset of `readthrough_used`; excludes point gets and unconsumed
+    /// read-ahead.
+    pub readthrough_reread: usize,
 
     pub get: usize,
     pub next: usize,
@@ -103,7 +115,7 @@ pub struct CfStatistics {
     pub raw_value_tombstone: usize,
 }
 
-const STATS_COUNT: usize = 12;
+const STATS_COUNT: usize = 16;
 
 impl CfStatistics {
     #[inline]
@@ -125,6 +137,10 @@ impl CfStatistics {
             (STAT_SEEK_TOMBSTONE, self.seek_tombstone),
             (STAT_SEEK_FOR_PREV_TOMBSTONE, self.seek_for_prev_tombstone),
             (STAT_RAW_VALUE_TOMBSTONE, self.raw_value_tombstone),
+            (STAT_BYPASS_RESOLVED, self.bypass_resolved),
+            (STAT_READTHROUGH, self.readthrough),
+            (STAT_READTHROUGH_USED, self.readthrough_used),
+            (STAT_READTHROUGH_REREAD, self.readthrough_reread),
         ]
     }
 
@@ -145,10 +161,20 @@ impl CfStatistics {
                 self.seek_for_prev_tombstone,
             ),
             (GcKeysDetail::raw_value_tombstone, self.raw_value_tombstone),
+            (GcKeysDetail::bypass_resolved, self.bypass_resolved),
+            (GcKeysDetail::readthrough, self.readthrough),
+            (GcKeysDetail::readthrough_used, self.readthrough_used),
+            (GcKeysDetail::readthrough_reread, self.readthrough_reread),
         ]
     }
 
     pub fn add(&mut self, other: &Self) {
+        self.bypass_resolved = self.bypass_resolved.saturating_add(other.bypass_resolved);
+        self.readthrough = self.readthrough.saturating_add(other.readthrough);
+        self.readthrough_used = self.readthrough_used.saturating_add(other.readthrough_used);
+        self.readthrough_reread = self
+            .readthrough_reread
+            .saturating_add(other.readthrough_reread);
         self.processed_keys = self.processed_keys.saturating_add(other.processed_keys);
         self.get = self.get.saturating_add(other.get);
         self.next = self.next.saturating_add(other.next);
@@ -297,4 +323,68 @@ pub struct StageLatencyStats {
     pub snapshot_wait_time_ns: u64,
     pub wait_wall_time_ns: u64,
     pub process_wall_time_ns: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lock_hint_statistics_aggregate_and_export_without_extra_ops() {
+        assert_eq!(GcKeysDetail::bypass_resolved.to_string(), "bypass_resolved");
+        let mut stats = Statistics::default();
+        let mut delta = Statistics::default();
+        delta.lock.bypass_resolved = 2;
+        delta.lock.readthrough = 3;
+        delta.lock.readthrough_used = 2;
+        delta.lock.readthrough_reread = 1;
+        stats.add(&delta);
+        stats.add(&delta);
+        assert_eq!(stats.lock.bypass_resolved, 4);
+        assert_eq!(stats.lock.readthrough, 6);
+        assert_eq!(stats.lock.readthrough_used, 4);
+        assert_eq!(stats.lock.readthrough_reread, 2);
+        assert_eq!(stats.lock.total_op_count(), 0);
+        assert_eq!(stats.total_size, 0);
+        assert_eq!(stats.processed_size, 0);
+        assert!(stats.lock.details().contains(&(STAT_BYPASS_RESOLVED, 4)));
+        assert!(stats.lock.details().contains(&(STAT_READTHROUGH, 6)));
+        assert!(stats.lock.details().contains(&(STAT_READTHROUGH_USED, 4)));
+        assert!(stats.lock.details().contains(&(STAT_READTHROUGH_REREAD, 2)));
+        assert!(
+            stats
+                .lock
+                .details_enum()
+                .contains(&(GcKeysDetail::bypass_resolved, 4))
+        );
+        assert!(
+            stats
+                .lock
+                .details_enum()
+                .contains(&(GcKeysDetail::readthrough, 6))
+        );
+
+        assert!(
+            stats
+                .lock
+                .details_enum()
+                .contains(&(GcKeysDetail::readthrough_used, 4))
+        );
+        assert!(
+            stats
+                .lock
+                .details_enum()
+                .contains(&(GcKeysDetail::readthrough_reread, 2))
+        );
+
+        stats.lock.bypass_resolved = usize::MAX;
+        stats.lock.readthrough = usize::MAX;
+        stats.lock.readthrough_used = usize::MAX;
+        stats.lock.readthrough_reread = usize::MAX;
+        stats.add(&delta);
+        assert_eq!(stats.lock.bypass_resolved, usize::MAX);
+        assert_eq!(stats.lock.readthrough, usize::MAX);
+        assert_eq!(stats.lock.readthrough_used, usize::MAX);
+        assert_eq!(stats.lock.readthrough_reread, usize::MAX);
+    }
 }

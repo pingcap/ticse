@@ -1,7 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
-    borrow::Cow,
     convert::{TryFrom, TryInto},
     sync::Arc,
 };
@@ -12,10 +11,7 @@ use bytes::{Bytes, buf::Buf};
 use kvengine::{
     LOCK_CF,
     read::Iterator,
-    table::{
-        columnar::{Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx},
-        fts,
-    },
+    table::columnar::{Block, ColumnarFilterReader, HANDLE_COL_ID, filter::TableScanCtx},
 };
 use kvproto::{coprocessor::KeyRange, kvrpcpb::IsolationLevel};
 use tidb_query_common::{
@@ -374,10 +370,6 @@ fn build_columnar_scanner_internal(
             Ok(rt) => rt,
             Err(_) => return Ok(None),
         };
-        let query = fts::wrap_fts_pb(fts_query.clone())
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        fts::validate_schema(&schema, &query)
-            .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
         // For `SnapAccessCore::new_fts_reader` bounds:
         // - int handles are taken from the *row key* bytes (memcomparable i64)
         // - common handles are taken from the *row key* bytes (raw handle)
@@ -392,7 +384,7 @@ fn build_columnar_scanner_internal(
         let reader = snap.new_fts_reader(
             &runtime,
             table_id,
-            query,
+            fts_query,
             schema.clone(),
             start_ts,
             fts_start_handle,
@@ -523,18 +515,28 @@ pub fn build_columnar_scanner(
     Ok(scanner)
 }
 
+/// Returns whether a table scan contains query semantics that are only
+/// interpreted by the CSE columnar execution path.
+pub(crate) fn table_scan_uses_cse_columnar_features(table_scan: &TableScan) -> bool {
+    table_scan.has_deprecated_ann_query()
+        || !table_scan.get_used_columnar_indexes().is_empty()
+        || !table_scan.get_pushed_down_filter_conditions().is_empty()
+}
+
 fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
     while lock_iter.valid() {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let val = lock_iter.val();
-        let lock = txn_types::parse_lock(val)
+        let lock = txn_types::LockWithValueRef::parse(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        txn_types::check_ts_conflict(
-            Cow::Owned(lock),
+        txn_types::check_lock_for_read(
+            lock,
             &key,
             read_ts.into(),
             &TsSet::default(),
+            &TsSet::default(),
+            false,
             IsolationLevel::Si,
         )
         .map_err(|e| match *e.0 {

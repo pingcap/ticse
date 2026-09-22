@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
-use kvproto::kvrpcpb::ExtraOp;
+use kvproto::kvrpcpb::{ExtraOp, WriteConflictReason};
 use resource_metering::record_network_out_bytes;
 use tikv_kv::Modify;
 use txn_types::{Key, OldValues, ReqType, TimeStamp, TxnExtra, insert_old_value_if_resolved};
@@ -11,7 +11,10 @@ use crate::storage::{
     Snapshot,
     kv::WriteData,
     lock_manager::{LockManager, WaitTimeout},
-    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
+    mvcc::{
+        Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SharedLocksShrinkReason,
+        SnapshotReader,
+    },
     txn::{
         Error, ErrorInner, Result, acquire_pessimistic_lock, acquire_pessimistic_lock_async,
         commands::{
@@ -97,10 +100,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
-        let mut updated_shared_lock_info = None;
+        let mut shrink_error = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
-        for (k, should_not_exist, is_shared_lock) in keys {
+        for (index, (k, should_not_exist, is_shared_lock)) in keys.into_iter().enumerate() {
             if is_shared_lock && k.is_encoded_from(&self.primary) {
                 return Err(Error::from(ErrorInner::Other(box_err!(
                     "shared pessimistic lock must not be used as transaction primary"
@@ -158,21 +161,42 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     res.push(PessimisticLockKeyResult::Waiting);
                     break;
                 }
-                Err(MvccError(box MvccErrorInner::NotInShrinkMode(mut shared_locks))) => {
+                Err(MvccError(box MvccErrorInner::SharedLocksNeedShrink {
+                    mut shared_locks,
+                    reason,
+                })) => {
                     let locked_raw_key = k.to_raw()?;
                     shared_locks.set_shrink_only();
                     txn.clear();
-                    txn.put_shared_locks(k, &shared_locks, false);
+                    txn.put_shared_lock_flags(k, &shared_locks);
                     old_values.clear();
                     res.0.clear();
-                    updated_shared_lock_info = Some(shared_locks.into_lock_info(locked_raw_key));
+                    shrink_error = Some(match reason {
+                        SharedLocksShrinkReason::NonHolderExclusive => StorageError::from(
+                            Error::from(MvccError::from(MvccErrorInner::KeyIsLocked(
+                                shared_locks.into_lock_info(locked_raw_key),
+                            ))),
+                        ),
+                        SharedLocksShrinkReason::MultiHolderUpgrade => StorageError::from(
+                            Error::from(MvccError::from(MvccErrorInner::WriteConflict {
+                                start_ts,
+                                conflict_start_ts: TimeStamp::zero(),
+                                conflict_commit_ts: TimeStamp::zero(),
+                                key: locked_raw_key,
+                                primary: self.primary.clone(),
+                                reason: WriteConflictReason::PessimisticRetry,
+                            })),
+                        ),
+                    });
                     break;
                 }
                 Err(e) => return Err(Error::from(e)),
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         let new_acquired_locks = txn.take_new_locks();
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let modifies = txn.into_modifies();
 
@@ -195,10 +219,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 res = Err(err)
             }
         }
-        if let Some(lock_info) = updated_shared_lock_info {
-            res = Err(StorageError::from(Error::from(MvccError::from(
-                MvccErrorInner::KeyIsLocked(lock_info),
-            ))));
+        if let Some(err) = shrink_error {
+            res = Err(err);
         }
 
         let rows = if res.is_ok() { total_keys } else { 0 };
@@ -222,6 +244,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -251,6 +274,7 @@ pub(super) fn make_write_data(
 
 #[cfg(test)]
 mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::{Context, ExtraOp};
     use txn_types::TimeStamp;
@@ -258,9 +282,12 @@ mod tests {
     use super::*;
     use crate::storage::{
         ProcessResult, TestEngineBuilder,
+        errors::ErrorInner as StorageErrorInner,
         kv::{Engine, Statistics},
         lock_manager::MockLockManager,
+        mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
         txn::{
+            Error as TxnError, ErrorInner as TxnErrorInner,
             commands::WriteContext,
             tests::{must_commit, must_prewrite_put},
             txn_status_cache::TxnStatusCache,
@@ -363,7 +390,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_acquire_marks_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
         assert!(result.to_be_write.extra.shared_lock_lifecycle);
@@ -374,7 +401,7 @@ mod tests {
 
     #[test]
     fn test_shrink_only_update_marks_shared_lock_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
         engine
             .write(&Context::default(), result.to_be_write)
@@ -382,11 +409,45 @@ mod tests {
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
         assert!(result.to_be_write.extra.shared_lock_lifecycle);
+        assert!(matches!(
+            result.pr,
+            ProcessResult::PessimisticLockRes {
+                res: Err(StorageError(box StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                    MvccError(box MvccErrorInner::KeyIsLocked(_))
+                )))))
+            }
+        ));
+    }
+
+    #[test]
+    fn test_multi_holder_upgrade_returns_pessimistic_retry() {
+        let mut engine = TestKvEngine::new().unwrap();
+        for start_ts in [5, 6] {
+            let result =
+                process_acquire_pessimistic_lock(&mut engine, b"k", start_ts, false, true).unwrap();
+            engine
+                .write(&Context::default(), result.to_be_write)
+                .unwrap();
+        }
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, false).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+        assert!(matches!(
+            result.pr,
+            ProcessResult::PessimisticLockRes {
+                res: Err(StorageError(box StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(
+                    MvccError(box MvccErrorInner::WriteConflict {
+                        reason: WriteConflictReason::PessimisticRetry,
+                        ..
+                    })
+                )))))
+            }
+        ));
     }
 
     #[test]
     fn test_shared_lock_retry_preserves_return_value_and_existence() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
 
         must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
         must_commit(&mut engine, b"k-value", 5, 20);
@@ -475,7 +536,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_acquire_rejects_primary_key() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let err = match process_acquire_pessimistic_lock_with_primary_and_options(
             &mut engine,
             b"k",

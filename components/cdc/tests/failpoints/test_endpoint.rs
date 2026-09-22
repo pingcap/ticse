@@ -15,7 +15,7 @@ use kvproto::{cdcpb::*, kvrpcpb::*};
 use pd_client::PdClient;
 use test_raftstore::*;
 use tikv_util::{debug, worker::Scheduler};
-use txn_types::Key;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     ClientReceiver, CloudTestSuiteBuilder, TestSuite, configure_for_lease_read_cfg,
@@ -480,10 +480,29 @@ fn test_old_value_cache_without_downstreams() {
 #[test]
 fn test_cdc_stream_multiplexing() {
     let mut suite = CloudTestSuiteBuilder::new()
-        .num_nodes(2)
+        .num_nodes(1)
         .after_cluster_bootstrapped(|c| c.get_pd_client().disable_default_operator())
         .build();
     let rid = get_ready_region(&mut suite, &[]).id;
+    let node_id = suite.cluster.leader_of_region(rid).unwrap().store_id;
+    let scheduler = suite.endpoints[&node_id].clone();
+    let advance_resolved_ts = || {
+        scheduler
+            .schedule(Task::MinTs {
+                regions: vec![rid],
+                min_ts: TimeStamp::from(1),
+                current_ts: TimeStamp::from(1),
+            })
+            .unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        scheduler
+            .schedule(Task::Validate(Validate::Region(
+                rid,
+                Box::new(move |_| tx.send(()).unwrap()),
+            )))
+            .unwrap();
+        rx.recv().unwrap();
+    };
     let (mut req_tx, _, receive_event) = new_event_feed_v2(suite.get_region_cdc_client(rid));
 
     // Subscribe the region with request_id 1.
@@ -495,6 +514,19 @@ fn test_cdc_stream_multiplexing() {
         &req,
         "test_cdc_stream_multiplexing request 1 subscribe",
     );
+    suite.must_wait_delegate_condition(
+        node_id,
+        rid,
+        Arc::new(|d| {
+            d.is_some_and(|d| {
+                d.downstreams().len() == 1
+                    && d.downstreams()[0]
+                        .get_state()
+                        .load()
+                        .ready_for_advancing_ts()
+            })
+        }),
+    );
 
     // Subscribe the region with request_id 2.
     fail::cfg("before_post_incremental_scan", "pause").unwrap();
@@ -505,6 +537,7 @@ fn test_cdc_stream_multiplexing() {
 
     // Request 2 can't receive a ResolvedTs, because it's not ready.
     for _ in 0..10 {
+        advance_resolved_ts();
         let event = receive_event(true);
         let req_id = event.get_resolved_ts().get_request_id();
         assert_eq!(req_id, 1);
@@ -514,6 +547,7 @@ fn test_cdc_stream_multiplexing() {
     fail::remove("before_post_incremental_scan");
     let mut request_2_ready = false;
     for _ in 0..20 {
+        advance_resolved_ts();
         let event = receive_event(true);
         let req_id = event.get_resolved_ts().get_request_id();
         if req_id == 2 {
@@ -733,7 +767,7 @@ fn test_cdc_unresolved_region_count_before_finish_scan_lock() {
         .collect();
     for i in 0..region_count - 1 {
         let split_key = &split_keys[i];
-        let target_region = get_ready_region(&mut suite, split_key);
+        let target_region = suite.cluster.get_region(split_key);
         suite.cluster.must_split(&target_region, split_key);
     }
     let mut regions = Vec::with_capacity(region_count);

@@ -1,6 +1,8 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
 use std::{
     cmp,
     collections::{BTreeMap, HashMap, HashSet},
@@ -28,15 +30,19 @@ use slog_global::*;
 #[cfg(any(test, feature = "testexport"))]
 use tikv_util::HandyRwLock;
 use tikv_util::{box_err, box_try, time::Instant};
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
+    dfs::FileType,
     ia::{
         ia_auto_file::TransitResult, ia_file::IaFile, manager::IaManager, types::FileSegmentIdent,
     },
     limiter::RegionLimiter,
-    metrics::ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S,
+    metrics::{
+        ENGINE_COLUMNAR_TOO_MANY_UNCONVERTED_L0S, HALF_SPLIT_INDEX_BUDGET_EXHAUSTED,
+        HALF_SPLIT_INDEX_ERROR, HALF_SPLIT_TABLES_HISTOGRAM,
+    },
     prepare::FilePrepareType,
     table::{
         self, BoundedDataSet, DataBound, InnerKey, OwnedInnerKey, SnapVersion, TxnFile,
@@ -45,7 +51,7 @@ use crate::{
         file::InMemFile,
         fts::FtsLevels,
         get_local_dir,
-        memtable::{self, CfTable},
+        memtable::{self, CfTable, MemTableImplementation},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
@@ -80,6 +86,8 @@ pub(crate) struct ShardPendingOperations {
     pub(crate) trim_over_bound: bool,
     pub(crate) manual_major_compaction: MajorCompactionType,
     pub(crate) storage_class_spec: StorageClassSpec,
+    // Whether the schema worker has a pending or transiting entry for this shard.
+    pub(crate) storage_class_transition_pending: bool,
     pub(crate) gc_lock_files: HashMap<u64, SnapVersion>,
 }
 
@@ -91,6 +99,7 @@ impl ShardPendingOperations {
             trim_over_bound: false,
             manual_major_compaction: MajorCompactionType::Disable,
             storage_class_spec: StorageClassSpec::default(),
+            storage_class_transition_pending: false,
             gc_lock_files: HashMap::new(),
         }
     }
@@ -106,6 +115,14 @@ pub enum PendingFileType {
 pub struct PendingFileInfo {
     pub file_type: PendingFileType,
     pub file_ids: Vec<u64>,
+}
+
+/// A half-split key selected from loaded WRITE SST metadata.
+pub enum ApproxSplitKey {
+    /// The key is the first key of an SST.
+    Sst(Key),
+    /// The key is the first key of a data block in one SST.
+    Block(Key),
 }
 
 pub struct Shard {
@@ -130,9 +147,12 @@ pub struct Shard {
     pub(crate) estimated_size: AtomicU64,
     pub(crate) estimated_entries: AtomicU64,
     pub(crate) max_ts: AtomicU64,
+    // Logical KV payload size of all row-format SSTables (L0 + CF levels).
     pub(crate) estimated_kv_size: AtomicU64,
     pub(crate) estimated_ia_kv_size: AtomicU64,
+    // Physical file size of all columnar files (L0/L1/L2).
     pub(crate) estimated_columnar_size: AtomicU64,
+    // Uncompressed logical data size of all columnar files (analogous to SST kv_size).
     pub(crate) estimated_columnar_kv_size: AtomicU64,
     pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
@@ -270,6 +290,53 @@ const MAX_COL_L0_FILE_COUNTS: usize = 32;
 const MAX_COL_L1_FILE_COUNTS: usize = 64;
 const MAX_UNCONVERTED_L0_FILE_COUNTS: usize = 32;
 
+// WRITE CF has 3 levels (at most one overlapping SST each) plus overlapping
+// L0. Eight files covers that common case without letting an L0 pile monopolize
+// the store-wide split-check slot.
+const HALF_SPLIT_MAX_INDEX_FILES: usize = 8;
+// Current-version index only (`footer.index_len`). A 16MiB SST / 64KiB block
+// is ~256 keys; tens of KiB is typical, so 512KiB covers several files or one
+// oversized index.
+const HALF_SPLIT_MAX_INDEX_BYTES: usize = 512 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static HALF_SPLIT_FAIL_INDEX_TABLE: Cell<Option<u64>> = const { Cell::new(None) };
+    static HALF_SPLIT_LOADED_INDEX_TABLES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) struct HalfSplitIndexTestGuard {
+    prev_fail: Option<u64>,
+}
+
+#[cfg(test)]
+impl HalfSplitIndexTestGuard {
+    pub(crate) fn track() -> Self {
+        let prev_fail = HALF_SPLIT_FAIL_INDEX_TABLE.with(Cell::get);
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().clear());
+        Self { prev_fail }
+    }
+
+    pub(crate) fn fail_table(table_id: u64) -> Self {
+        let prev_fail = HALF_SPLIT_FAIL_INDEX_TABLE.with(|c| c.replace(Some(table_id)));
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().clear());
+        Self { prev_fail }
+    }
+
+    pub(crate) fn loaded_tables() -> Vec<u64> {
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow().clone())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HalfSplitIndexTestGuard {
+    fn drop(&mut self) {
+        HALF_SPLIT_FAIL_INDEX_TABLE.with(|c| c.set(self.prev_fail));
+        HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().clear());
+    }
+}
+
 fn is_same_pending_encryption_state(
     current: &EncryptionState,
     resolved_from: &EncryptionState,
@@ -328,6 +395,8 @@ impl Shard {
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
         );
+        let memtable_implementation =
+            MemTableImplementation::from_crossbeam_enabled(opt.enable_crossbeam_memtable);
         let now = Instant::now_coarse();
         let shard = Self {
             engine_id,
@@ -336,7 +405,12 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
-            data: RwLock::new(ShardData::new_empty(range, inner_key_off, limiter)),
+            data: RwLock::new(ShardData::new_empty(
+                range,
+                inner_key_off,
+                limiter,
+                memtable_implementation,
+            )),
             opt,
             active: Default::default(),
             properties: Properties::new().apply_pb(props),
@@ -673,6 +747,7 @@ impl Shard {
                             shard_ver,
                             &lock_txn_file_refs,
                             encryption_state,
+                            IoType::ForegroundRead,
                         )
                     })
                     .await
@@ -933,13 +1008,17 @@ impl Shard {
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
 
-        store_usage_stats.total_data_size = l0_stats.data_size + lv_stats.columnar_size;
+        // Row-format catalog only (L0 + CF SST). Columnar / FTS / vector are
+        // excluded from store used_size and tracked in separate fields.
+        store_usage_stats.row_size = l0_stats.data_size;
         for cf in 0..NUM_CFS {
             for level in 0..CF_LEVELS[cf] {
-                store_usage_stats.total_data_size += store_usage_stats.cf_level_sizes[cf][level];
+                store_usage_stats.row_size += store_usage_stats.cf_level_sizes[cf][level];
             }
         }
-        store_usage_stats.total_data_size += vector_index_size + fts_size;
+        store_usage_stats.columnar_size = lv_stats.columnar_size;
+        store_usage_stats.fts_size = fts_size;
+        store_usage_stats.vector_size = vector_index_size;
         store_usage_stats.ia.data_size = lv_stats.ia_data_size;
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
@@ -1084,6 +1163,308 @@ impl Shard {
         Some(split_keys)
     }
 
+    /// Finds an approximate half-split key in the raw outer-key range
+    /// `[start_key, end_key)` without scanning rows.
+    ///
+    /// SST start keys are preferred because splitting there avoids sharing that
+    /// SST between both child shards. If no SST starts strictly inside the
+    /// effective range, this reads current indexes of overlapping loaded WRITE
+    /// SSTs in descending `kv_size` order and returns the first in-span block
+    /// start. Bound keys are skipped so a candidate on the exclusive start is
+    /// not treated as success. A related unloaded WRITE SST makes the result
+    /// incomplete, so this returns no key. A range whose cached keyspace ID
+    /// disagrees with its outer start, or that spans more than one keyspace,
+    /// also returns no key because an inner key cannot be converted back to an
+    /// unambiguous outer key.
+    pub fn approx_split(&self, start_key: &[u8], end_key: &[u8]) -> Result<Option<ApproxSplitKey>> {
+        // Allow several overlapping L0s in addition to stable levels. The byte
+        // cap also prevents a single large index from consuming unbounded work.
+        self.approx_split_with_index_budget(
+            start_key,
+            end_key,
+            HALF_SPLIT_MAX_INDEX_FILES,
+            HALF_SPLIT_MAX_INDEX_BYTES as u64,
+            false,
+        )
+    }
+
+    /// Prefers a key inside the requested span, then a key inside the whole
+    /// shard. Both searches share one metadata pass and one index-load budget.
+    /// This liveness fallback is intended for load split without usable
+    /// buckets.
+    pub fn approx_split_with_region_fallback(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Result<Option<ApproxSplitKey>> {
+        self.approx_split_with_index_budget(
+            start_key,
+            end_key,
+            HALF_SPLIT_MAX_INDEX_FILES,
+            HALF_SPLIT_MAX_INDEX_BYTES as u64,
+            true,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn approx_split_with_index_budget_for_test(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_index_files: usize,
+        max_index_bytes: u64,
+    ) -> Result<Option<ApproxSplitKey>> {
+        self.approx_split_with_index_budget(
+            start_key,
+            end_key,
+            max_index_files,
+            max_index_bytes,
+            false,
+        )
+    }
+
+    fn approx_split_with_index_budget(
+        &self,
+        start_key: &[u8],
+        end_key: &[u8],
+        max_index_files: usize,
+        max_index_bytes: u64,
+        allow_region_fallback: bool,
+    ) -> Result<Option<ApproxSplitKey>> {
+        // `keyspace_id` is cached when the range is created, but range bounds
+        // can be replaced by merge/recovery code. Re-derive the ID before
+        // using `to_outer_key`, and reject ranges whose exclusive end belongs
+        // to another keyspace.
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default();
+        if keyspace_id != self.keyspace_id || keyspace_id != self.range.get_end_keyspace_id() {
+            return Ok(None);
+        }
+
+        let data = self.get_data();
+
+        let range_start = if start_key.is_empty() {
+            data.outer_start.as_ref()
+        } else if data.outer_start.is_empty() {
+            start_key
+        } else {
+            cmp::max(start_key, data.outer_start.as_ref())
+        };
+        let range_end = if end_key.is_empty() {
+            data.outer_end.as_ref()
+        } else if data.outer_end.is_empty() {
+            end_key
+        } else {
+            cmp::min(end_key, data.outer_end.as_ref())
+        };
+        if !range_end.is_empty() && range_start >= range_end {
+            return Ok(None);
+        }
+
+        let range = DataBound::new(
+            InnerKey::from_outer_key(range_start),
+            InnerKey::from_outer_end_key(range_end),
+            false,
+        );
+        if range.lower_bound >= range.upper_bound {
+            return Ok(None);
+        }
+
+        let region_range = data.data_bound();
+        let mut region_metadata_complete = true;
+        for table in data
+            .unloaded_tbls
+            .values()
+            .filter(|table| table.is_sst_file() && (table.level == 0 || table.cf == WRITE_CF as i8))
+        {
+            if table.overlap_bound(range) {
+                return Ok(None);
+            }
+            if table.overlap_bound(region_range) {
+                region_metadata_complete = false;
+            }
+        }
+        let fallback_range =
+            (allow_region_fallback && region_metadata_complete).then_some(region_range);
+        let search_range = fallback_range.unwrap_or(range);
+        let mut tables = Vec::new();
+        let mut add_table = |table: &SsTable| {
+            if table.entries > 0 && table.overlap_bound(search_range) {
+                tables.push(table.clone());
+            }
+        };
+        for l0 in &data.l0_tbls {
+            if let Some(table) = l0.get_cf(WRITE_CF) {
+                add_table(table);
+            }
+        }
+        for level in &data.get_cf(WRITE_CF).levels {
+            for table in level.tables.iter() {
+                add_table(table);
+            }
+        }
+        HALF_SPLIT_TABLES_HISTOGRAM.observe(tables.len() as f64);
+
+        let mut sst_start_keys: Vec<_> = tables
+            .iter()
+            .filter(|table| search_range.exclusive_overlap_key(table.smallest()))
+            .map(|table| OwnedInnerKey::new(table.clone_smallest()))
+            .collect();
+        sst_start_keys.sort_unstable_by(|a, b| a.as_ref().cmp(&b.as_ref()));
+        sst_start_keys.dedup_by(|a, b| a.as_ref() == b.as_ref());
+        let first = sst_start_keys.partition_point(|key| key.as_ref() <= range.lower_bound);
+        let last = sst_start_keys.partition_point(|key| key.as_ref() < range.upper_bound);
+        if first < last {
+            let outer_key = self.to_outer_key(sst_start_keys[first + (last - first) / 2].as_ref());
+            return Ok(Some(ApproxSplitKey::Sst(Key::from_raw(&outer_key))));
+        }
+
+        let mut fallback = fallback_range.and_then(|_| {
+            sst_start_keys
+                .get(sst_start_keys.len() / 2)
+                .map(|key| ApproxSplitKey::Sst(Key::from_raw(&self.to_outer_key(key.as_ref()))))
+        });
+        // Spend the shared budget on hot-span tables first. Remember a Region
+        // candidate, but return it only after the in-span search is exhausted.
+        tables.sort_unstable_by(|a, b| {
+            b.overlap_bound(range)
+                .cmp(&a.overlap_bound(range))
+                .then_with(|| b.kv_size.cmp(&a.kv_size))
+                .then_with(|| a.id().cmp(&b.id()))
+        });
+        let mut index_errors = 0u64;
+        let mut last_index_err = None;
+        // Permit multiple overlapping L0s as well as the stable levels, while
+        // bounding work in the store's single split-check slot. Count cached
+        // indexes and failed loads too, so cache state cannot bypass the cap.
+        let mut remaining_index_bytes = max_index_bytes;
+        // Count attempted loads (including cached and failed), not metadata
+        // candidates. Skipping a table whose index does not fit the remaining
+        // bytes must not consume a file slot.
+        let mut loaded_index_files = 0;
+        for table in tables.iter() {
+            if !table.overlap_bound(range) && fallback.is_some() {
+                break;
+            }
+            let index_bytes = table.current_index_size();
+            if loaded_index_files >= max_index_files {
+                HALF_SPLIT_INDEX_BUDGET_EXHAUSTED.inc();
+                break;
+            }
+            if index_bytes > remaining_index_bytes {
+                // A large SST must not hide later, smaller overlapping SSTs
+                // whose indexes may still fit the remaining budget.
+                HALF_SPLIT_INDEX_BUDGET_EXHAUSTED.inc();
+                continue;
+            }
+            remaining_index_bytes -= index_bytes;
+            loaded_index_files += 1;
+            match Self::in_span_block_keys(
+                table,
+                range,
+                fallback_range.filter(|_| fallback.is_none()),
+            ) {
+                Ok((hot_key, region_key)) => {
+                    if let Some(inner) = hot_key {
+                        Self::report_half_split_index_errors(
+                            self.id,
+                            index_errors,
+                            &last_index_err,
+                        );
+                        let outer_key = self.to_outer_key(inner.as_ref());
+                        return Ok(Some(ApproxSplitKey::Block(Key::from_raw(&outer_key))));
+                    }
+                    if let Some(inner) = region_key {
+                        fallback = Some(ApproxSplitKey::Block(Key::from_raw(
+                            &self.to_outer_key(inner.as_ref()),
+                        )));
+                    }
+                }
+                Err(err) => {
+                    // Keep looking at other overlapping SSTs so a later table or
+                    // the last-resort bucket fallback can still run.
+                    index_errors += 1;
+                    last_index_err = Some((table.id(), err));
+                }
+            }
+        }
+        Self::report_half_split_index_errors(self.id, index_errors, &last_index_err);
+        Ok(fallback)
+    }
+
+    fn report_half_split_index_errors(
+        shard_id: u64,
+        index_errors: u64,
+        last_index_err: &Option<(u64, crate::Error)>,
+    ) {
+        if index_errors == 0 {
+            return;
+        }
+        HALF_SPLIT_INDEX_ERROR.inc();
+        warn!(
+            "failed to load SST index for half split";
+            "shard_id" => shard_id,
+            "error_count" => index_errors,
+            "last_table_id" => last_index_err.as_ref().map(|(id, _)| *id),
+            "last_err" => ?last_index_err.as_ref().map(|(_, e)| e),
+        );
+    }
+
+    /// Reads one index for the preferred span and, on a miss, the optional
+    /// Region fallback. Candidates are strictly internal; bound keys returned
+    /// by `seek_block` at the common prefix are skipped locally.
+    fn in_span_block_keys(
+        table: &SsTable,
+        range: DataBound<'_>,
+        fallback_range: Option<DataBound<'_>>,
+    ) -> Result<(Option<OwnedInnerKey>, Option<OwnedInnerKey>)> {
+        #[cfg(test)]
+        {
+            HALF_SPLIT_LOADED_INDEX_TABLES.with(|loaded| loaded.borrow_mut().push(table.id()));
+            if HALF_SPLIT_FAIL_INDEX_TABLE.with(Cell::get) == Some(table.id()) {
+                return Err(box_err!(
+                    "injected half-split index error for table {}",
+                    table.id()
+                ));
+            }
+        }
+        let index = table.try_load_index(false)?;
+        let key_in_range = |range: DataBound<'_>| {
+            let mut first = index.seek_block(range.lower_bound);
+            let last = index.seek_block_bigger_or_equal(range.upper_bound);
+            while first < last {
+                let key = index.clone_block_key(first);
+                if range.exclusive_overlap_key(key.as_ref()) {
+                    break;
+                }
+                first += 1;
+            }
+            let mut end = last;
+            while end > first {
+                let key = index.clone_block_key(end - 1);
+                if range.exclusive_overlap_key(key.as_ref()) {
+                    break;
+                }
+                end -= 1;
+            }
+            if first >= end {
+                return None;
+            }
+            let mid = index.clone_block_key(first + (end - first) / 2);
+            if range.exclusive_overlap_key(mid.as_ref()) {
+                Some(mid)
+            } else {
+                None
+            }
+        };
+        let hot_key = key_in_range(range);
+        let region_key = if hot_key.is_none() {
+            fallback_range.and_then(key_in_range)
+        } else {
+            None
+        };
+        Ok((hot_key, region_key))
+    }
+
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
     }
@@ -1131,14 +1512,10 @@ impl Shard {
 
     pub fn get_all_files(&self) -> Vec<u64> {
         let data = self.get_data();
-        let mut files = data.get_all_sst_files();
-        files.extend(data.get_all_blob_files());
-        files.extend(data.get_txn_chunks());
-        files.extend(data.get_all_col_files());
-        files.extend(data.get_all_vec_idx_files());
-        files.extend(data.get_all_fts_files());
-        files.extend(self.get_schema_file().map(|f| f.get_file_id()));
-        files
+        data.get_all_files_with_type()
+            .into_iter()
+            .map(|(_, file_id)| file_id)
+            .collect()
     }
 
     pub fn get_all_sst_files(&self) -> Vec<u64> {
@@ -1203,6 +1580,19 @@ impl Shard {
         data.get_all_fts_files()
     }
 
+    pub fn get_tracked_fts_field_layout(
+        &self,
+        table_id: i64,
+        index_id: i64,
+    ) -> Option<kvenginepb::fts::FtsFieldLayout> {
+        self.get_data()
+            .fts_levels
+            .tracked_indexes_ref()
+            .get(&table_id)
+            .and_then(|indexes| indexes.get(&index_id))
+            .map(|meta| meta.get_field_layout())
+    }
+
     pub fn get_unapplied_pending_files(&self) -> HashSet<u64> {
         let pending_files = self.unapplied_pending_files.lock().unwrap();
         let mut all_files = HashSet::new();
@@ -1220,7 +1610,7 @@ impl Shard {
     }
 
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
-        let mut new_mem_tbls = vec![CfTable::new()];
+        let mut new_mem_tbls = vec![self.get_writable_mem_table().new_empty_like()];
         for old_mem_tbl in parent_mem_tbls {
             if old_mem_tbl.is_force_switch() || old_mem_tbl.has_data_in_bound(self.data_bound()) {
                 new_mem_tbls.push(old_mem_tbl.new_split());
@@ -2751,6 +3141,30 @@ impl Shard {
         guard.get_writable_mem_table().clone()
     }
 
+    /// Replaces memtables while constructing a restore-only engine from a
+    /// coherent remote snapshot.
+    ///
+    /// Callers must install memtables captured from the same `SnapAccess` as
+    /// this shard's snapshot metadata before making the engine observable.
+    pub fn install_memtables_for_restore(&self, mem_tbls: Vec<CfTable>) -> Result<()> {
+        if mem_tbls.is_empty() {
+            return Err(Error::Other(box_err!(
+                "{} cannot install an empty memtable list for restore",
+                self.tag()
+            )));
+        }
+        if !self.opt.for_restore {
+            return Err(Error::Other(box_err!(
+                "{} can install remote memtables only in a restore engine",
+                self.tag()
+            )));
+        }
+        let mut builder = ShardDataBuilder::new(self.get_data());
+        builder.set_mem_tbls(mem_tbls);
+        self.set_data(builder.build());
+        Ok(())
+    }
+
     pub fn get_mem_table_max_version(&self) -> SnapVersion {
         let guard = self.data.read().unwrap();
         guard
@@ -2783,6 +3197,16 @@ impl Shard {
 
     pub fn get_storage_class_spec(&self) -> StorageClassSpec {
         self.pending_ops.read().unwrap().storage_class_spec.clone()
+    }
+
+    /// Mirrors the schema worker's pending or transiting entry for this shard.
+    /// Only the schema worker maintains this flag; it does not track queued
+    /// schema tasks or independent Raft preparation and apply work.
+    pub fn set_storage_class_transition_pending(&self, pending: bool) {
+        self.pending_ops
+            .write()
+            .unwrap()
+            .storage_class_transition_pending = pending;
     }
 
     #[cfg(feature = "testexport")]
@@ -3258,6 +3682,7 @@ impl ShardDataBuilder {
     }
 
     pub(crate) fn build(mut self) -> ShardData {
+        let should_sync_fts_layouts = self.schema.is_some() || self.fts_levels.is_some();
         let (schema_version, restore_version, schema_file) =
             self.schema.take().unwrap_or_else(|| {
                 (
@@ -3284,7 +3709,9 @@ impl ShardDataBuilder {
             .fts_levels
             .take()
             .unwrap_or_else(|| (*self.old.fts_levels).clone());
-        fts_levels.track_missing_fts_col_ids(schema_file.as_ref());
+        if should_sync_fts_layouts {
+            fts_levels.sync_tracked_index_layouts(schema_file.as_ref());
+        }
         ShardData::new(
             self.range.take().unwrap_or_else(|| self.old.range.clone()),
             self.inner_key_off.take().unwrap_or(self.old.inner_key_off),
@@ -3370,11 +3797,12 @@ impl ShardData {
         shard_range: ShardRange,
         inner_key_offset: usize,
         limiter: RegionLimiter,
+        memtable_implementation: MemTableImplementation,
     ) -> Self {
         Self::new(
             shard_range,
             inner_key_offset,
-            vec![CfTable::new()],
+            vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],
@@ -3493,6 +3921,63 @@ impl ShardDataCore {
     pub(crate) fn get_all_sst_files(&self) -> Vec<u64> {
         let (files, ia_files) = self.get_local_sst_files(false);
         debug_assert!(ia_files.is_empty());
+        files
+    }
+
+    /// Returns the authoritative set of immutable DFS files referenced by this
+    /// coherent shard state.
+    ///
+    /// Keep GC reporting and metadata-only snapshot export on this single
+    /// enumeration path so a newly introduced file type cannot be protected by
+    /// one path but omitted by the other.
+    pub(crate) fn get_all_files_with_type(&self) -> Vec<(FileType, u64)> {
+        let mut files = Vec::new();
+        files.extend(
+            self.get_all_sst_files()
+                .into_iter()
+                .map(|id| (FileType::Sst, id)),
+        );
+        files.extend(
+            self.get_all_blob_files()
+                .into_iter()
+                .map(|id| (FileType::Blob, id)),
+        );
+        files.extend(
+            self.get_txn_chunks()
+                .into_iter()
+                .map(|id| (FileType::TxnChunk, id)),
+        );
+        files.extend(
+            self.get_all_col_files()
+                .into_iter()
+                .map(|id| (FileType::Columnar, id)),
+        );
+        files.extend(
+            self.get_all_vec_idx_files()
+                .into_iter()
+                .map(|id| (FileType::VectorIndex, id)),
+        );
+        files.extend(
+            self.fts_levels
+                .l0()
+                .iter()
+                .chain(self.fts_levels.l1())
+                .map(|file| (FileType::FtsPackedFile, file.id())),
+        );
+        files.extend(
+            self.fts_levels
+                .l2()
+                .values()
+                .flatten()
+                .map(|file| (FileType::FtsDedicatedFile, file.id())),
+        );
+        files.extend(
+            self.schema_file
+                .as_ref()
+                .map(|file| (FileType::Schema, file.get_file_id())),
+        );
+        files.sort_unstable();
+        files.dedup();
         files
     }
 
@@ -3699,6 +4184,10 @@ impl ShardDataCore {
         self.mem_tbls.iter().map(|t| t.size()).sum()
     }
 
+    fn get_mem_table_memory_usage(&self) -> u64 {
+        self.mem_tbls.iter().map(|t| t.memory_usage()).sum()
+    }
+
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
     }
@@ -3711,6 +4200,8 @@ impl ShardDataCore {
                 stats.entries += l0.entries();
                 stats.kv_size += l0.kv_size();
             } else {
+                // If the L0 table is not fully contained in the shard data bound, count half
+                // of its size, entries, and kv_size as a split-boundary estimate.
                 stats.data_size += l0.size() / 2;
                 stats.entries += l0.entries() / 2;
                 stats.kv_size += l0.kv_size() / 2;
@@ -3902,11 +4393,11 @@ impl ShardDataCore {
     }
 
     pub fn refresh_for_limiter(&self, tag: &ShardTag) {
-        let mem_table_size = self.get_mem_table_size();
+        let mem_table_memory_usage = self.get_mem_table_memory_usage();
         let l0_table_size = self.get_l0_total_size();
         self.limiter.update_usage(
             tag,
-            mem_table_size,
+            mem_table_memory_usage,
             l0_table_size,
             tikv_util::sys::memory_usage_over_throttling_level,
         );
@@ -4746,11 +5237,30 @@ impl BoundedDataSet for ShardRange {
 
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(outer_start).unwrap_or_default();
+        Self::from_bytes(
+            Bytes::from(outer_start.to_vec()),
+            Bytes::from(outer_end.to_vec()),
+        )
+    }
+
+    pub(crate) fn from_bytes(outer_start: Bytes, outer_end: Bytes) -> Self {
+        let keyspace_id =
+            ApiV2::get_u32_keyspace_id_by_key(outer_start.as_ref()).unwrap_or_default();
         Self {
-            outer_start: Bytes::from(outer_start.to_vec()),
-            outer_end: Bytes::from(outer_end.to_vec()),
+            outer_start,
+            outer_end,
             keyspace_id,
+        }
+    }
+
+    /// Returns the keyspace ID at the exclusive end, attributing an exact
+    /// non-zero keyspace boundary to the preceding keyspace.
+    pub fn get_end_keyspace_id(&self) -> u32 {
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&self.outer_end).unwrap_or_default();
+        if self.outer_end.len() == KEYSPACE_PREFIX_LEN {
+            keyspace_id.saturating_sub(1)
+        } else {
+            keyspace_id
         }
     }
 
@@ -4804,6 +5314,108 @@ mod tests {
     use protobuf::Message;
 
     use super::*;
+    use crate::table::{
+        file::InMemFile,
+        sstable::{BlockCache, SsTable},
+    };
+
+    #[test]
+    fn test_approx_split_index_budget_counts_failed_loads_and_bytes() {
+        let (engine, _) = crate::test_engine::new_test_engine_opt(false, 256, "");
+        let shard = engine.get_shard(1).unwrap();
+        let make_table = |id, corrupt: bool| {
+            let mut builder = table::sstable::builder::Builder::new(
+                id,
+                256,
+                engine.opts.table_builder_options.compression_tps[0],
+                engine.opts.table_builder_options.compression_lvl,
+                table::ChecksumType::Crc32,
+                None,
+            );
+            let payload = vec![b'v'; 512];
+            for key in [b"a", b"m", b"z"] {
+                builder
+                    .add(
+                        InnerKey::from_inner_buf(key),
+                        &table::Value::new_with_meta_version(0, 1, 0, &payload),
+                        None,
+                    )
+                    .unwrap();
+            }
+            let mut bytes = Vec::new();
+            builder.finish(0, &mut bytes).unwrap();
+            let clean = SsTable::new(
+                Arc::new(InMemFile::new(id, Bytes::from(bytes.clone()))),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            if !corrupt {
+                return clean;
+            }
+            bytes[clean.meta_offset() as usize] ^= 1;
+            SsTable::new(
+                Arc::new(InMemFile::new(id, Bytes::from(bytes))),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap()
+        };
+        let broken = make_table(101, true);
+        let good = make_table(102, false);
+        assert!(broken.try_load_index(false).is_err());
+        let bytes = broken.current_index_size() + good.current_index_size();
+        let mut cf = ShardCfBuilder::new(WRITE_CF);
+        cf.add_table(broken, 1);
+        cf.add_table(good, 2);
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_cfs([cf.build(), ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+        shard.set_data_opt(data.build(), false);
+
+        // The first failed index consumes a file slot. A later usable index
+        // must not bypass either the file cap or the cumulative byte cap.
+        assert!(
+            shard
+                .approx_split_with_index_budget(b"b", b"y", 1, bytes, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            shard
+                .approx_split_with_index_budget(b"b", b"y", 2, bytes - 1, false)
+                .unwrap()
+                .is_none()
+        );
+        let Some(ApproxSplitKey::Block(key)) = shard
+            .approx_split_with_index_budget(b"b", b"y", 2, bytes, false)
+            .unwrap()
+        else {
+            panic!("the second index should be usable within both budgets");
+        };
+        assert_eq!(key.to_raw().unwrap(), b"m");
+
+        // The Region fallback shares the failed hot-span load's budget. Neither
+        // SST starts inside this Region, and only the second index has a usable
+        // block outside the hot span.
+        let mut data = ShardDataBuilder::new(shard.get_data());
+        data.set_range(ShardRange::new(b"a", b"z"));
+        shard.set_data_opt(data.build(), false);
+        for (files, byte_limit) in [(1, bytes), (2, bytes - 1)] {
+            assert!(
+                shard
+                    .approx_split_with_index_budget(b"b", b"c", files, byte_limit, true)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let Some(ApproxSplitKey::Block(key)) = shard
+            .approx_split_with_index_budget(b"b", b"c", 2, bytes, true)
+            .unwrap()
+        else {
+            panic!("Region fallback should use the remaining index budget");
+        };
+        assert_eq!(key.to_raw().unwrap(), b"m");
+    }
 
     #[test]
     fn test_del_prefixes() {
@@ -5119,8 +5731,12 @@ mod tests {
     fn test_range_keyspace_id() {
         let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
         assert_eq!(range.keyspace_id, 1);
+        assert_eq!(range.get_end_keyspace_id(), 1);
+        range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2, b'a']);
+        assert_eq!(range.get_end_keyspace_id(), 2);
         range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.get_end_keyspace_id(), 0);
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
     }

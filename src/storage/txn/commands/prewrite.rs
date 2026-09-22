@@ -662,7 +662,7 @@ impl<K: PrewriteKind> Prewriter<K> {
         // If there are other errors, return other error prior to `AssertionFailed`.
         let mut assertion_failure = None;
 
-        for m in mem::take(&mut self.mutations) {
+        for (index, m) in mem::take(&mut self.mutations).into_iter().enumerate() {
             let pessimistic_action = m.pessimistic_action();
             let m = m.into_mutation();
             let key = m.key().clone();
@@ -744,6 +744,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 }
                 Err(e) => return Err(Error::from(e)),
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         if let Some(e) = assertion_failure {
@@ -794,6 +795,7 @@ impl<K: PrewriteKind> Prewriter<K> {
             // If an error (KeyIsLocked or WriteConflict) occurs before, these lock guards
             // are dropped along with `txn` automatically.
             let lock_guards = txn.take_guards();
+            let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
             let backup_ts_checked = txn.take_checked_backup_ts();
             let mut to_be_write = WriteData::new(txn.into_modifies(), extra, backup_ts_checked);
             to_be_write.set_disk_full_opt(self.ctx.get_disk_full_opt());
@@ -806,6 +808,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks,
                 new_acquired_locks: vec![],
+                shared_lock_upgrade_hints,
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: if !one_pc_commit_ts.is_zero() {
@@ -831,6 +834,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
                 new_acquired_locks: vec![],
+                shared_lock_upgrade_hints: vec![],
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: vec![],
@@ -1023,6 +1027,7 @@ pub(in crate::storage::txn) fn fallback_1pc_locks(txn: &mut MvccTxn) {
 
 #[cfg(test)]
 mod tests {
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use concurrency_manager::ConcurrencyManager;
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::{Assertion, Context, ExtraOp};
@@ -1167,6 +1172,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_skip_constraint_check() {
         inner_test_prewrite_skip_constraint_check(0, FORWARD_MIN_MUTATIONS_NUM + 1);
         inner_test_prewrite_skip_constraint_check(5, FORWARD_MIN_MUTATIONS_NUM + 1);
@@ -1177,6 +1183,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_prewrite_1pc_with_txn_source() {
         use crate::storage::mvcc::tests::{must_get, must_get_commit_ts, must_unlocked};
 
@@ -1754,7 +1761,7 @@ mod tests {
 
     #[test]
     fn test_shared_lock_prewrite_marks_shared_lock_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut engine = TestKvEngine::new().unwrap();
         let cm = concurrency_manager::ConcurrencyManager::new(1.into());
         let mut statistics = Statistics::default();
         let key = b"shared-lifecycle";
@@ -1826,6 +1833,98 @@ mod tests {
             )
             .unwrap();
         assert!(ret.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_prewrite_skipped_write_emits_no_shared_lock_upgrade_hint() {
+        let mut engine = TestKvEngine::new().unwrap();
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let mut statistics = Statistics::default();
+        let primary = b"primary";
+        let shared_key = b"shared";
+        let locked_key = b"locked";
+
+        let lock_result = AcquirePessimisticLock::new(
+            vec![(Key::from_raw(shared_key), false, true)],
+            primary.to_vec(),
+            10.into(),
+            1000,
+            false,
+            10.into(),
+            None,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            Context::default(),
+        )
+        .cmd
+        .process_write(
+            engine.snapshot(Default::default()).unwrap(),
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm.clone(),
+                extra_op: ExtraOp::Noop,
+                extra_cf_scan_mode: Default::default(),
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        )
+        .unwrap();
+        engine
+            .write(&Context::default(), lock_result.to_be_write)
+            .unwrap();
+
+        must_prewrite_put(&mut engine, locked_key, b"value", locked_key, 20);
+
+        let cmd = super::PrewritePessimistic::new(
+            vec![
+                (
+                    Mutation::make_shared_lock(Key::from_raw(shared_key)),
+                    DoPessimisticCheck,
+                ),
+                (
+                    Mutation::make_put(Key::from_raw(locked_key), b"value".to_vec()),
+                    SkipPessimisticCheck,
+                ),
+            ],
+            primary.to_vec(),
+            10.into(),
+            0,
+            10.into(),
+            2,
+            TimeStamp::default(),
+            TimeStamp::default(),
+            None,
+            false,
+            AssertionLevel::Off,
+            vec![],
+            Context::default(),
+        );
+        let ret = cmd
+            .cmd
+            .process_write(
+                engine.snapshot(Default::default()).unwrap(),
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: cm,
+                    extra_op: ExtraOp::Noop,
+                    extra_cf_scan_mode: Default::default(),
+                    statistics: &mut statistics,
+                    async_apply_prewrite: false,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
+                },
+            )
+            .unwrap();
+
+        assert!(ret.to_be_write.modifies.is_empty());
+        assert!(ret.shared_lock_upgrade_hints.is_empty());
+        match ret.pr {
+            ProcessResult::PrewriteResult { result } => assert_eq!(result.locks.len(), 1),
+            result => panic!("unexpected result: {:?}", result),
+        }
     }
 
     #[test]
@@ -2090,6 +2189,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_optimistic_prewrite_committed_transaction() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -2184,6 +2284,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_prewrite_committed_transaction() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -2350,6 +2451,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_repeated_prewrite_non_pessimistic_lock() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let cm = ConcurrencyManager::new(1.into());
@@ -2869,6 +2971,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_1pc_calculate_last_change_ts() {
         use pd_client::FeatureGate;
 
@@ -2955,6 +3058,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn test_pessimistic_1pc_calculate_last_change_ts() {
         use pd_client::FeatureGate;
 

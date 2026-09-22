@@ -18,6 +18,15 @@ pub type Result<T> = std::result::Result<T, crate::error::StorageError>;
 
 pub type OwnedKvPair = (Vec<u8>, Vec<u8>);
 
+/// An owned key-value pair with optional MVCC metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedKvPairEntry {
+    pub key: Vec<u8>,
+    pub value: Vec<u8>,
+    /// The commit timestamp of `value`, or `None` when it was not requested.
+    pub commit_ts: Option<u64>,
+}
+
 /// The abstract storage interface. The table scan and index scan executor
 /// relies on a `Storage` implementation to provide source data.
 #[maybe_async::async_trait]
@@ -31,16 +40,20 @@ pub trait Storage: Send {
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
+        load_commit_ts: bool,
         range: IntervalRange,
     ) -> Result<()>;
 
     #[maybe_async]
-    fn scan_next(&mut self) -> Result<Option<OwnedKvPair>>;
+    fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>>;
 
-    // TODO: Use const generics.
-    // TODO: Use reference is better.
     #[maybe_async]
-    fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>>;
+    fn get_entry(
+        &mut self,
+        is_key_only: bool,
+        load_commit_ts: bool,
+        range: PointRange,
+    ) -> Result<Option<OwnedKvPairEntry>>;
 
     fn met_uncacheable_data(&self) -> Option<bool>;
 
@@ -68,21 +81,27 @@ impl<T: Storage + ?Sized> Storage for Box<T> {
         &mut self,
         is_backward_scan: bool,
         is_key_only: bool,
+        load_commit_ts: bool,
         range: IntervalRange,
     ) -> Result<()> {
         (**self)
-            .begin_scan(is_backward_scan, is_key_only, range)
+            .begin_scan(is_backward_scan, is_key_only, load_commit_ts, range)
             .await
     }
 
     #[maybe_async]
-    async fn scan_next(&mut self) -> Result<Option<OwnedKvPair>> {
-        (**self).scan_next().await
+    async fn scan_next_entry(&mut self) -> Result<Option<OwnedKvPairEntry>> {
+        (**self).scan_next_entry().await
     }
 
     #[maybe_async]
-    async fn get(&mut self, is_key_only: bool, range: PointRange) -> Result<Option<OwnedKvPair>> {
-        (**self).get(is_key_only, range).await
+    async fn get_entry(
+        &mut self,
+        is_key_only: bool,
+        load_commit_ts: bool,
+        range: PointRange,
+    ) -> Result<Option<OwnedKvPairEntry>> {
+        (**self).get_entry(is_key_only, load_commit_ts, range).await
     }
 
     fn met_uncacheable_data(&self) -> Option<bool> {

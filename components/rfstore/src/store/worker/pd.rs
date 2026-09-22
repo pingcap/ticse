@@ -25,6 +25,10 @@ use cloud_encryption::{
 };
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
+use encryption_conf_change::{
+    CmekAutoRotateAction, EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest,
+    OwnerCheckMode,
+};
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
 use health_controller::{
@@ -69,6 +73,7 @@ use raftstore::store::{
     metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, LOAD_BASE_SPLIT_EVENT, READ_QPS_TOPN},
     util::{self, ConfChangeKind},
 };
+use rand::Rng;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
     Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
@@ -77,6 +82,7 @@ use slog::Level;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
+    config::Tracker,
     debug, defer, error, info,
     logger::get_log_level,
     metrics::ThreadInfoStatistics,
@@ -92,17 +98,19 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
+use tokio::sync::watch;
 use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
+use super::metrics::{CMEK_AUTO_ROTATE_TASK_EVENTS, CMEK_AUTO_ROTATE_TASKS};
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
-        AutoSplitController, Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector,
-        PeerMsg, PeerTag, RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
-        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
-        raw_start_key,
+        AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
+        Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
+        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
+        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -702,11 +710,38 @@ const STATS_CHANNEL_CAPACITY_LIMIT: usize = 128;
 const DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often each keyspace's anchor-region leader checks whether a CMEK data
+/// key rotation should be triggered. Production value; tests may override via
+/// the `mock_cmek_auto_rotate_check_interval` failpoint.
+const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Spread the first auto-rotate tick so startup or bulk leadership transfer
+/// does not fan out all PD reads in the same runtime tick.
+const CMEK_AUTO_ROTATE_FIRST_CHECK_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
+const SYSTEM_KEYSPACE_NAME: &str = "SYSTEM";
+
 fn default_collect_tick_interval() -> Duration {
     fail_point!("mock_collect_tick_interval", |_| {
         Duration::from_millis(1)
     });
     DEFAULT_COLLECT_TICK_INTERVAL
+}
+
+fn cmek_auto_rotate_check_interval() -> Duration {
+    fail_point!("mock_cmek_auto_rotate_check_interval", |v| {
+        // Failpoint argument is milliseconds. Default to 50ms when unset.
+        let millis = v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(50);
+        Duration::from_millis(millis)
+    });
+    CMEK_AUTO_ROTATE_CHECK_INTERVAL
+}
+
+fn cmek_auto_rotate_min_rotation_period() -> Duration {
+    fail_point!("mock_cmek_auto_rotate_min_rotation_period", |v| {
+        let millis = v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        Duration::from_millis(millis)
+    });
+    CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD
 }
 
 /// Max limitation of delayed store_heartbeat.
@@ -827,8 +862,18 @@ impl StoreStatsReporter for WrappedScheduler {
             return;
         }
         let candidate_count = split_infos.len() as u64;
+        let split_key_candidate_count = split_infos
+            .iter()
+            .filter(|split_info| split_info.is_split_key())
+            .count() as u64;
+        let key_range_candidate_count = candidate_count - split_key_candidate_count;
         if let Err(e) = self.0.schedule(PdTask::AutoSplit { split_infos }) {
-            LOAD_BASE_SPLIT_EVENT.split_failed.inc_by(candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .split_failed
+                .inc_by(split_key_candidate_count);
+            LOAD_BASE_SPLIT_EVENT
+                .fallback_dispatch_failed
+                .inc_by(key_range_candidate_count);
             warn!(
                 "failed to send auto split candidates to pd worker";
                 "candidate_count" => candidate_count,
@@ -1101,16 +1146,37 @@ where
     }
 }
 
+/// Handle for a per-keyspace CMEK auto-rotate background loop. Dropping the
+/// handle (via
+/// `stop_cmek_auto_rotate_task`) signals cancellation through `cancel_tx` and
+/// aborts the task.
+struct CmekAutoRotateTask {
+    cancel_tx: watch::Sender<bool>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
 pub struct PdRunner {
     store_id: u64,
     pd_client: Arc<dyn PdClient>,
+    /// Shared conf-change manager used by both manual paths (status server)
+    /// and the local auto-rotate loops.
+    encryption_conf_change_mgr: EncryptionConfChangeManager,
+    /// Active auto-rotate loops keyed by `keyspace_id`. Only populated on the
+    /// anchor region's leader and cleared when leadership moves away.
+    cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
+    enable_cmek_auto_rotation: bool,
     router: RaftRouter,
+    cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
     keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
+    cold_region_cfg_tracker: Tracker<RfStoreConfig>,
+    cold_store_down_grace_period: Option<Duration>,
+    last_cold_store_liveness_refresh: Option<Instant>,
+    cold_store_liveness_refreshing: Arc<AtomicBool>,
     store_stat: StoreStat,
     store_map: HashMap<u64, bool>,
     is_hb_receiver_scheduled: bool,
@@ -1153,8 +1219,6 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
-
-    ia_kv_size_discount: f64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -1162,6 +1226,7 @@ const HOTSPOT_QUERY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
 const HOTSPOT_REPORT_METRICS: usize = 5;
+const MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
 // Keep scheduler matching broad for CPU attribution. It matches both
 // `sched-worker-*` and `sched-*` thread families.
@@ -1391,11 +1456,13 @@ impl PdRunner {
     #[allow(unused)]
     const INTERVAL_DIVISOR: u32 = 2;
 
-    pub fn new(
+    pub(crate) fn new(
         cfg: &RfStoreConfig,
+        cold_region_cfg_tracker: Tracker<RfStoreConfig>,
         store_id: u64,
         pd_client: Arc<dyn PdClient>,
         router: RaftRouter,
+        cold_store_liveness: Arc<ColdStoreLiveness>,
         scheduler: Scheduler<PdTask>,
         auto_split_controller: AutoSplitController,
         collector_reg_handle: CollectorRegHandle,
@@ -1439,11 +1506,26 @@ impl PdRunner {
         };
 
         let health_reporter = RfStoreReporter::new(&health_controller, health_reporter_config);
+        let encryption_conf_change_mgr = EncryptionConfChangeManager::new(
+            pd_client.clone(),
+            OwnerCheckMode::Enforced {
+                owner_store_id: store_id,
+            },
+        );
         PdRunner {
             store_id,
             pd_client,
+            encryption_conf_change_mgr,
+            cmek_auto_rotate_tasks: HashMap::default(),
+            enable_cmek_auto_rotation: cfg.enable_cmek_auto_rotation,
             router,
+            cold_store_liveness,
             store_heartbeat_interval,
+            cold_region_cfg_tracker,
+            cold_store_down_grace_period: (cfg.cold_region.policy != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0),
+            last_cold_store_liveness_refresh: None,
+            cold_store_liveness_refreshing: Arc::new(AtomicBool::new(false)),
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
             region_storage_size_metrics: HashMap::default(),
@@ -1475,14 +1557,86 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator,
-
-            ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
     }
 
     fn peer_tag(&self, region: &Region) -> PeerTag {
         let id_ver = RegionIdVer::from_region(region);
         PeerTag::new(self.store_id, id_ver)
+    }
+
+    /// True when `region` is the anchor region of `keyspace_id` — i.e. its
+    /// start key equals the keyspace prefix. The anchor region's leader owns
+    /// the CMEK auto-rotate loop for the keyspace.
+    fn is_keyspace_anchor_region(region: &Region, keyspace_id: u32) -> bool {
+        raw_start_key(region) == ApiV2::get_keyspace_prefix_by_id(keyspace_id)
+    }
+
+    /// Spawns the per-keyspace CMEK auto-rotate loop unless one is already
+    /// active. Safe to call repeatedly — a
+    /// missing or already-finished task is (re)created.
+    fn ensure_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
+        if !self.enable_cmek_auto_rotation {
+            return;
+        }
+        if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
+            return;
+        }
+        if let Some(task) = self.cmek_auto_rotate_tasks.get(&keyspace_id) {
+            if !task.join_handle.is_finished() {
+                return;
+            }
+        }
+        self.cmek_auto_rotate_tasks.remove(&keyspace_id);
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mgr = self.encryption_conf_change_mgr.clone();
+        let store_id = self.store_id;
+
+        let encryption_key_manager = self.kv.get_encryption_key_manager();
+        let join_handle = encryption_key_manager.get_runtime().spawn(async move {
+            CMEK_AUTO_ROTATE_TASKS.inc();
+            CMEK_AUTO_ROTATE_TASK_EVENTS
+                .with_label_values(&["start"])
+                .inc();
+            defer! {{
+                CMEK_AUTO_ROTATE_TASKS.dec();
+                CMEK_AUTO_ROTATE_TASK_EVENTS
+                    .with_label_values(&["stop"])
+                    .inc();
+            }}
+            run_cmek_auto_rotate_loop(mgr, keyspace_id, store_id, cancel_rx).await;
+        });
+
+        self.cmek_auto_rotate_tasks.insert(
+            keyspace_id,
+            CmekAutoRotateTask {
+                cancel_tx,
+                join_handle,
+            },
+        );
+
+        debug!(
+            "[CMEK] started auto rotation task";
+            "keyspace_id" => keyspace_id,
+            "store_id" => store_id,
+        );
+    }
+
+    /// Signals the per-keyspace CMEK auto-rotate loop to stop and aborts it.
+    /// No-op if the loop is not running.
+    fn stop_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
+        let Some(task) = self.cmek_auto_rotate_tasks.remove(&keyspace_id) else {
+            return;
+        };
+        let _ = task.cancel_tx.send(true);
+        task.join_handle.abort();
+
+        debug!(
+            "[CMEK] stopping auto rotation task";
+            "keyspace_id" => keyspace_id,
+            "store_id" => self.store_id,
+        );
     }
 
     // Note: The parameter doesn't contain `self` because this function may
@@ -1744,6 +1898,8 @@ impl PdRunner {
             }
         }
 
+        // For tiflash replica created through tiflash-write, there must be at least one
+        // tiflash peer. TODO: remove this after we totally sunset tiflash-write.
         let has_tiflash_replicas = region.get_peers().iter().any(|p| {
             let store_id = p.get_store_id();
             self.store_map
@@ -1766,8 +1922,14 @@ impl PdRunner {
         } else {
             false
         };
-        // If there has tiflash replicas, use the kv size as the columnar kv size.
         let columnar_kv_size = if has_tiflash_replicas || columnar_one_table {
+            // If a region has tiflash replica created through placement-rule, the Region
+            // key range contains only row data, not index data.
+            // Therefore, we can set `approximate_columnar_kv_size` equal to
+            // `approximate_kv_size` to accurately record the region’s uncompressed columnar
+            // KV size.
+            // If a region has columnar file and its key range contains only one table_id
+            // data bound, we also use the kv size as the columnar kv size.
             Some(region_stat.approximate_kv_size)
         // TODO: uncomment after columnar kv size freshed.
         // } else if region_stat.approximate_columnar_kv_size > 0 {
@@ -1777,15 +1939,12 @@ impl PdRunner {
         } else {
             None
         };
+
+        // For Starter/Essential, update the storage_size metrics for metering
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         if !skip_storage_size_metric {
-            let mut ia_kv_size = region_stat.approximate_ia_kv_size;
+            let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA".
-            if ia_kv_size > 0 && self.ia_kv_size_discount != 0.0 {
-                ia_kv_size = (ia_kv_size as f64 * self.ia_kv_size_discount) as u64;
-            }
 
             self.update_region_storage_size_metric(
                 region.id,
@@ -1805,6 +1964,18 @@ impl PdRunner {
             .unwrap_or(true);
         if changed {
             self.region_map.put(region.clone())
+        }
+
+        // CMEK auto rotation is driven by the anchor region's leader. Region
+        // heartbeats are only emitted by leaders, so this is a cheap fallback
+        // to re-arm the loop if a prior role-change event was dropped.
+        if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()) {
+            if keyspace_id != 0
+                && keyspace_id != NULL_KEYSPACE_ID
+                && Self::is_keyspace_anchor_region(&region, keyspace_id)
+            {
+                self.ensure_cmek_auto_rotate_task(keyspace_id);
+            }
         }
 
         STORE_ENGINE_FLOW_VEC
@@ -2179,6 +2350,17 @@ impl PdRunner {
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
         let resp = self.pd_client.store_heartbeat(stats, optional_report, None);
+        let liveness_refresh = self.take_cold_store_liveness_refresh().map(|grace_period| {
+            (
+                self.pd_client.clone(),
+                self.cold_store_liveness.clone(),
+                self.store_id,
+                grace_period,
+            )
+        });
+        let liveness_refreshing = liveness_refresh
+            .as_ref()
+            .map(|_| self.cold_store_liveness_refreshing.clone());
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
@@ -2196,13 +2378,49 @@ impl PdRunner {
                         // Log when the server readiness condition changes.
                         info!("ServerReadiness: connected to PD");
                     }
+                    if let Some((pd_client, liveness, store_id, grace_period)) = liveness_refresh {
+                        match pd_client.get_all_stores_async(true).await {
+                            Ok(stores) => liveness.update(store_id, grace_period, &stores),
+                            Err(err) => warn!(
+                                "failed to refresh cold store liveness";
+                                "store_id" => store_id,
+                                "err" => ?err,
+                            ),
+                        }
+                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
                 }
             }
+            if let Some(refreshing) = liveness_refreshing {
+                refreshing.store(false, Ordering::Release);
+            }
         };
         self.remote.spawn(f);
+    }
+
+    fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
+        if let Some(cfg) = self.cold_region_cfg_tracker.any_new() {
+            self.cold_store_down_grace_period = (cfg.cold_region.policy
+                != ColdRegionPolicy::Disabled)
+                .then_some(cfg.cold_region.store_down_grace_period.0);
+        }
+        let grace_period = self.cold_store_down_grace_period?;
+        let refresh_interval = cmp::min(MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL, grace_period);
+        let now = Instant::now();
+        if self
+            .last_cold_store_liveness_refresh
+            .is_some_and(|last| now.saturating_duration_since(last) < refresh_interval)
+            || self
+                .cold_store_liveness_refreshing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return None;
+        }
+        self.last_cold_store_liveness_refresh = Some(now);
+        Some(grace_period)
     }
 
     /// Force to send a special heartbeat to pd when current store is hung on
@@ -2500,6 +2718,18 @@ impl PdRunner {
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
+        // If the keyspace's anchor region is gone from this store (e.g. after
+        // merge or migration), stop the auto-rotate loop here so the new
+        // anchor leader elsewhere can take over without double-driving.
+        if let Some(region) = self.region_map.get(region_id) {
+            if let Some(ks) = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()) {
+                if ks != 0 && ks != NULL_KEYSPACE_ID && Self::is_keyspace_anchor_region(region, ks)
+                {
+                    self.stop_cmek_auto_rotate_task(ks);
+                }
+            }
+        }
+
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
         let removed = remove_peer_stat_from_maps(
@@ -2800,6 +3030,26 @@ impl PdRunner {
             peer_stat.pending_peers.clear();
             self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None)
         }
+
+        // Drive the per-keyspace CMEK auto-rotate loop via the anchor region
+        // leader. Raft election guarantees at most one leader per region at a
+        // time, so the loop runs on a single store per keyspace.
+        let Some(keyspace_id) = keyspace_id else {
+            return;
+        };
+        if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
+            return;
+        }
+        let Some(region) = self.region_map.get(region_id) else {
+            return;
+        };
+        if !Self::is_keyspace_anchor_region(region, keyspace_id) {
+            return;
+        }
+        match role {
+            StateRole::Leader => self.ensure_cmek_auto_rotate_task(keyspace_id),
+            _ => self.stop_cmek_auto_rotate_task(keyspace_id),
+        }
     }
 
     fn handle_inspect_latency(&mut self, factor: InspectFactor) {
@@ -2909,6 +3159,193 @@ fn aggregate_keyspace_storage_size_metrics<'a>(
     aggregated_metrics
 }
 
+/// Per-keyspace background loop that drives the CMEK data-key auto-rotation.
+///
+/// Ownership: spawned only on the keyspace's anchor-region leader; cancelled
+/// via `cancel_rx` when leadership moves away. Each iteration reads the
+/// keyspace encryption state from PD
+/// (`load_keyspace_encryption_status_from_pd`) and acts on
+/// `PdKeyspaceEncryptionStatus::cmek_auto_rotate_action`:
+///
+/// - `Disabled`: the keyspace has not opted in via
+///   `encryption_meta_data_rotation_period` (or encryption is off). Nothing is
+///   done, not even starting a rollout that another flow left pending.
+/// - `GenerateMeta`: calls `handle_gen_meta(RotateDataKey)` — the age check
+///   itself is done server-side by `derive_rotate_data_key` with
+///   `max_data_key_age`, so the loop can safely tick frequently. A newly
+///   generated meta is rolled out right away.
+/// - `StartPendingRollout`: asks the owner store to run the pending rollout via
+///   `request_start_rollout_job_on_owner`. Owner-failover is handled inside the
+///   manager, not here.
+/// - `SkipDisabledKeyspace`: disabled keyspaces without a pending rollout wait
+///   until they are enabled again before generating new meta.
+/// - `SkipTerminalKeyspace`: archived / tombstone keyspaces neither get new
+///   meta nor start pending rollouts.
+///
+/// The loop runs on the single-worker `EncryptionKeyManager` runtime, so the
+/// blocking PD reads on these paths run on the blocking pool, here and inside
+/// `EncryptionConfChangeManager`.
+async fn run_cmek_auto_rotate_loop(
+    mgr: EncryptionConfChangeManager,
+    keyspace_id: u32,
+    local_store_id: u64,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    // Jitter the first check so startup / leadership churn does not hit PD for
+    // every keyspace in the same tokio tick. When tests shorten the check
+    // interval via failpoint, cap this first delay to the same interval.
+    let mut delay = cmp::min(
+        Duration::from_millis(
+            rand::thread_rng()
+                .gen_range(0..CMEK_AUTO_ROTATE_FIRST_CHECK_JITTER_MAX.as_millis() as u64),
+        ),
+        cmek_auto_rotate_check_interval(),
+    );
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel_rx.changed() => return,
+            }
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let regular_interval = cmek_auto_rotate_check_interval();
+        let mut idle_interval = regular_interval;
+
+        // The underlying PD RPC is synchronous/blocking. Offload it to the
+        // tokio blocking pool so a slow PD call for one keyspace cannot starve
+        // other auto-rotate loops.
+        let status_res = {
+            let mgr = mgr.clone();
+            tokio::task::spawn_blocking(move || {
+                mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
+            })
+            .await
+        };
+        let status = match status_res {
+            Ok(Ok(s)) => s,
+            // A region whose start key equals a keyspace prefix can still map
+            // to no registered keyspace (e.g. an empty region in the gap
+            // between keyspaces).
+            Ok(Err(e)) if e.is_keyspace_not_found() => {
+                debug!(
+                    "[CMEK] auto rotate: anchor region maps to no registered keyspace";
+                    "keyspace_id" => keyspace_id,
+                );
+                delay = regular_interval;
+                continue;
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    "[CMEK] auto rotate: failed to load keyspace status from PD";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+                delay = regular_interval;
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "[CMEK] auto rotate: load keyspace status task join failed";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+                delay = regular_interval;
+                continue;
+            }
+        };
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if status.keyspace_name == SYSTEM_KEYSPACE_NAME {
+            return;
+        }
+
+        let action = status.cmek_auto_rotate_action(cmek_auto_rotate_min_rotation_period());
+        let start_rollout = match action {
+            CmekAutoRotateAction::Disabled => false,
+            CmekAutoRotateAction::SkipDisabledKeyspace
+            | CmekAutoRotateAction::SkipTerminalKeyspace => {
+                debug!(
+                    "[CMEK] auto rotate: skip keyspace due to state";
+                    "keyspace_id" => keyspace_id,
+                    "keyspace_state" => ?status.keyspace_state,
+                );
+                false
+            }
+            CmekAutoRotateAction::StartPendingRollout => true,
+            CmekAutoRotateAction::GenerateMeta { rotation_period } => {
+                // NB: we do not gate on `current_file_id != 0` here.
+                // `handle_gen_meta` backfills from the anchor region's in-memory
+                // meta when PD shows 0 (CMEK-born keyspaces), so the auto loop
+                // can drive the first rotation too.
+                idle_interval = cmp::min(rotation_period, regular_interval);
+                let mode = EncryptionMetaGenMode::RotateDataKey {
+                    max_data_key_age: Some(rotation_period.as_secs()),
+                };
+                match mgr
+                    .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+                    .await
+                {
+                    Ok(gen) => {
+                        if gen.pd_updated {
+                            info!(
+                                "[CMEK] auto rotate: generated new encryption meta";
+                                "keyspace_id" => keyspace_id,
+                                "current_file_id" => gen.pd_after.current_file_id,
+                                "next_file_id" => gen.pd_after.next_file_id,
+                                "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                "local_store_id" => local_store_id,
+                            );
+                        }
+                        gen.pd_updated
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[CMEK] auto rotate: handle_gen_meta failed";
+                            "keyspace_id" => keyspace_id,
+                            "err" => %e,
+                        );
+                        false
+                    }
+                }
+            }
+        };
+
+        if !start_rollout {
+            delay = idle_interval;
+            continue;
+        }
+
+        match mgr.request_start_rollout_job_on_owner(keyspace_id).await {
+            Ok(resp) => {
+                info!(
+                    "[CMEK] auto rotate: requested rollout job start on owner";
+                    "keyspace_id" => keyspace_id,
+                    "started" => resp.started,
+                    "running" => resp.running,
+                    "current_file_id" => resp.current_file_id,
+                    "next_file_id" => resp.next_file_id,
+                    "note" => resp.note.clone().unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "[CMEK] auto rotate: failed to request rollout job start on owner";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+            }
+        }
+        delay = regular_interval;
+    }
+}
+
 impl Runnable for PdRunner {
     type Task = PdTask;
 
@@ -2957,15 +3394,16 @@ impl Runnable for PdRunner {
 
                 let f = async move {
                     for split_info in split_infos {
-                        let SplitInfo {
-                            region_id,
-                            split_key,
-                        } = split_info;
-                        let region_id = region_id.into();
+                        let region_id = split_info.region_id().into();
+                        let is_split_key = split_info.is_split_key();
                         let region = match pd_client.get_region_by_id(region_id).await {
                             Ok(Some(region)) => region,
                             Ok(None) => {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                if is_split_key {
+                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                                }
                                 warn!(
                                     "region disappeared before auto split dispatch";
                                     "region_id" => region_id,
@@ -2973,7 +3411,11 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                             Err(e) => {
-                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                if is_split_key {
+                                    LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                } else {
+                                    LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                                }
                                 warn!(
                                     "failed to load region before auto split dispatch";
                                     "region_id" => region_id,
@@ -2982,12 +3424,25 @@ impl Runnable for PdRunner {
                                 continue;
                             }
                         };
-                        if !router.ask_load_split(
-                            region_id,
-                            region.get_region_epoch().clone(),
-                            split_key,
-                        ) {
-                            LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                        let region_epoch = region.get_region_epoch().clone();
+                        let dispatched = match split_info {
+                            SplitInfo::SplitKey { split_key, .. } => {
+                                router.ask_load_split(region_id, region_epoch, split_key)
+                            }
+                            SplitInfo::KeyRange { key_range, .. } => router.try_send(
+                                region_id,
+                                PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+                                    region_epoch,
+                                    key_range,
+                                }),
+                            ),
+                        };
+                        if !dispatched {
+                            if is_split_key {
+                                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                            } else {
+                                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+                            }
                         }
                     }
                 };
@@ -3647,7 +4102,6 @@ mod tests {
         for (start, end) in [(b"a" as &[u8], b"b" as &[u8]), (b"b", b"c")] {
             read_stats.add_query_num(
                 1,
-                &metapb::Peer::default(),
                 util::build_key_range(start, end, false),
                 pdpb::QueryKind::Get,
             );
@@ -3747,12 +4201,62 @@ mod tests {
         assert_eq!(callback_calls.load(AtomicOrdering::SeqCst), 2);
     }
 
+    #[test]
+    fn test_auto_split_schedule_failure_records_candidate_stage() {
+        let _metric_guard = crate::store::LOAD_SPLIT_METRIC_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let config_manager = raftstore::store::SplitConfigManager(Arc::new(VersionTrack::new(
+            enabled_split_config(),
+        )));
+        let mut controller = AutoSplitController::new(config_manager, 0, 0, None);
+        let mut context = AutoSplitControllerContext::new(1);
+        let (read_sender, read_receiver) = mpsc::sync_channel(1);
+        let (_cpu_sender, cpu_receiver) = mpsc::sync_channel(1);
+        read_sender.send(hot_read_stats()).unwrap();
+        let (_, mut split_infos) = controller.flush(
+            &mut context,
+            &read_receiver,
+            &cpu_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &SplitValidator::new(),
+        );
+        assert_eq!(split_infos.len(), 1);
+        let split_key_candidate = split_infos.pop().unwrap();
+        assert!(split_key_candidate.is_split_key());
+        let region_id = split_key_candidate.region_id();
+
+        let (scheduler, receiver) = tikv_util::worker::dummy_scheduler::<PdTask>();
+        let reporter = WrappedScheduler(scheduler);
+        drop(receiver);
+
+        let failed_before = LOAD_BASE_SPLIT_EVENT.split_failed.get();
+        let dispatch_failed_before = LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get();
+        reporter.auto_split(vec![SplitInfo::KeyRange {
+            region_id,
+            key_range: Default::default(),
+        }]);
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
+
+        reporter.auto_split(vec![split_key_candidate]);
+        assert_eq!(LOAD_BASE_SPLIT_EVENT.split_failed.get(), failed_before + 1);
+        assert_eq!(
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.get(),
+            dispatch_failed_before + 1
+        );
+    }
+
     fn tag(store_id: u64, region_id: u64) -> Arc<TagInfos> {
         Arc::new(TagInfos {
             store_id,
             region_id,
             peer_id: region_id + 10,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::default(),
         })
     }
