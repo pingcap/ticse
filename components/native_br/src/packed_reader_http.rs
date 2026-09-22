@@ -51,7 +51,7 @@ struct PackedSampleRange {
     end_key_hex: String,
 }
 
-/// An HTTP/2 server that scans one packed backup over a Unix socket.
+/// An HTTP server that scans one packed backup over a Unix socket.
 pub struct PackedReaderHttpServer {
     reader: PackedBackupReader,
     scan_workers: WorkerPool,
@@ -136,12 +136,12 @@ async fn serve_listener(
         let (stream, _) = listener.accept().await?;
         let server = server.clone();
         tokio::spawn(async move {
-            let connection = Http::new().http2_only(true).serve_connection(
+            let connection = Http::new().serve_connection(
                 stream,
                 service_fn(move |request| handle_request(server.clone(), request)),
             );
             if let Err(error) = connection.await {
-                eprintln!("CSE packed HTTP/2 connection failed: {error}");
+                eprintln!("CSE packed HTTP connection failed: {error}");
             }
         });
     }

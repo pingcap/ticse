@@ -141,7 +141,7 @@ This is the only "map" section; details are elsewhere.
   Throughput limiter and store file existence cache.
 - `packed_reader.rs` and `packed_reader_http.rs`:
   Read-only raw KV range access to one packed backup through kvengine
-  snapshots and its HTTP/2 Unix-socket transport.
+  snapshots and its HTTP Unix-socket transport.
 
 Simple or mechanical modules (`metrics.rs`, `error.rs`) are not expanded
 beyond their interactions with complex flows.
@@ -192,17 +192,16 @@ manifest and its content objects. This keeps the reader's
 callers and integration tests do not depend on cse-ctl. An existing socket path
 is a bind error, regardless of whether its listener is live. An inode-checked
 guard makes a best-effort attempt to remove the socket created by this process
-when serving stops, including graceful SIGINT and SIGTERM shutdown. The socket
-accepts HTTP/2 only. `POST /sample` takes hexadecimal inner range
-keys in a JSON body and returns their ordered intersections with packed shard
-ranges without loading snapshots or content objects. `POST /scan` takes the
-same range body and returns the repeated
-`(u32_le key_len, u32_le value_len, key, value)` frames as the former stdout
-interface. A response is complete only when its HTTP trailer contains
+when serving stops, including graceful SIGINT and SIGTERM shutdown.
+`POST /sample` takes hexadecimal inner range keys in a JSON body and returns
+their ordered intersections with packed shard ranges without loading snapshots
+or content objects. `POST /scan` takes the same range body and returns the
+repeated `(u32_le key_len, u32_le value_len, key, value)` frames as the former
+stdout interface. A response is complete only when its HTTP trailer contains
 `x-cse-scan-status: complete`. Known scan failures use `failed` plus a
 percent-encoded UTF-8 message in `x-cse-scan-error`; a missing trailer is also
 incomplete. `GET /metrics` exposes the process-wide Prometheus registry on the
-same HTTP/2 connection.
+same HTTP connection.
 
 Packed-reader Prometheus counters report scanned shards, emitted KV, SST
 selection and object reads. Histograms report snapshot, object-read and

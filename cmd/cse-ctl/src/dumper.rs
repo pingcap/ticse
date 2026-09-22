@@ -20,7 +20,7 @@ use protobuf::Message;
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Args)]
-/// Serve raw KV scans from one packed backup over an HTTP/2 Unix socket.
+/// Serve raw KV scans from one packed backup over an HTTP Unix socket.
 pub struct DumperArgs {
     /// Packed backup metadata path as
     /// `<bucket-or-container>/<meta-object-key>`. Configure DFS through the
@@ -28,7 +28,7 @@ pub struct DumperArgs {
     #[clap(long)]
     pub metadata_url: String,
 
-    /// Listen for HTTP/2 requests on this Unix socket.
+    /// Listen for HTTP requests on this Unix socket.
     #[clap(long)]
     pub unix_socket: PathBuf,
 
