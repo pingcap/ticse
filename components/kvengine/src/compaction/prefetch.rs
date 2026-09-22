@@ -234,12 +234,9 @@ impl PrefetchBuffer {
         // Read ident before the await so the borrow on `self` ends before
         // we need `self.window[slot]` again for error handling below.
         let ident = self.segments[index];
-        // A finished handle just has not been consumed yet; only an actual
-        // wait means the window was empty.
-        let starved = matches!(&self.window[slot], Slot::InFlight(h) if !h.is_finished());
-        if starved {
-            ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.inc();
-        }
+        // A finished handle just has not been consumed yet; only an unfinished
+        // one means the prefetch was late and the read has to block.
+        let must_wait = matches!(&self.window[slot], Slot::InFlight(h) if !h.is_finished());
         let wait_start = Instant::now_coarse();
         // The handle stays in the slot while we await. If this future is
         // dropped mid-flight, `Drop for PrefetchBuffer` sees InFlight and
@@ -267,7 +264,7 @@ impl PrefetchBuffer {
                 )));
             }
         };
-        if starved {
+        if must_wait {
             ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS
                 .observe(wait_start.saturating_elapsed().as_secs_f64());
         }
@@ -794,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn test_starved_does_not_count_a_finished_fetch() {
+    fn test_consuming_a_finished_fetch_is_not_a_late_prefetch() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let ia_mgr = uncached_manager(&runtime, test_data());
@@ -812,13 +809,13 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
-            let before = ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.get();
+            let before = ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS.get_sample_count();
             let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&data[..], &[0, 1, 2, 3]);
             assert_eq!(
-                ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL.get(),
+                ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS.get_sample_count(),
                 before,
-                "consuming a finished fetch is not starvation"
+                "consuming a finished fetch is not a late prefetch"
             );
         });
     }

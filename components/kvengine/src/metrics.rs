@@ -872,19 +872,14 @@ lazy_static! {
 }
 
 // IA compaction inputs, in their own block because the blocks above are at the
-// macro recursion limit. `starved_total` counts reads that found the window
-// empty and `wait_seconds` how long each waited: many short waits point at a
-// small `prefetch-segments`, long waits at slow S3.
+// macro recursion limit. `wait_seconds` records every read that had to block on
+// a late prefetch: many short waits point at a small `prefetch-segments`, long
+// waits at slow S3.
 lazy_static! {
     pub static ref ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_prefetch_wait_seconds",
-        "Time a compaction read waited for a segment whose fetch had not finished",
+        "Time a compaction read blocked because its segment's prefetch was late",
         exponential_buckets(0.0005, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_STARVED_TOTAL: IntCounter = register_int_counter!(
-        "kv_engine_compaction_prefetch_starved_total",
-        "Times the prefetch window was empty when a compaction read consumed it",
     )
     .unwrap();
     pub static ref ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(

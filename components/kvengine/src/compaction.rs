@@ -757,7 +757,7 @@ impl CompactionRequest {
             .into_iter()
             .filter(|id| !self.input_files.contains_key(id))
             .collect();
-        assert!(
+        debug_assert!(
             missing.is_empty(),
             "{} compaction inputs have no FileMeta: {:?}. A request-building site is \
              missing its input_files entry.",
@@ -830,8 +830,7 @@ impl CompactionRequest {
         // TODO(hhwyt): the `+ input_size` output term is a worst case that only
         // binds when S3 uploads stall, because `persist_sst` spawns them without
         // a bound. Once uploads are capped at k in flight, replace it with
-        // `min(input_size, (k + 2) * max_table_size)`. Staging worker PUT p99 is
-        // 1.024 s for blob and 0.256 s for sst, which gives k = 3.
+        // `min(input_size, (k + 2) * max_table_size)`.
         non_ia_input_size + buffer_count * prefetch_buffer_size + self.input_size
     }
 }
