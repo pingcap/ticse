@@ -38,6 +38,16 @@ PD = 'k8s_cluster="$k8s_cluster",tidb_cluster="$tidb_cluster",keyspace_name=~"$c
 FAIR = TIKV + ',name=~"unified-read.*",keyspace_id=~"$keyspace_id"'
 
 
+def dispatch_wait_rate(suffix: str) -> str:
+    """Prefer dispatch timing per series before aggregating mixed TiKV versions."""
+    prefix = "tikv_yatp_pool_keyspace_"
+    selector = "{" + FAIR + "}[" + RATE + "]"
+    return (
+        f"(rate({prefix}task_dispatch_wait_duration_seconds_{suffix}{selector})"
+        f" or rate({prefix}fair_queue_task_slice_wait_duration_seconds_{suffix}{selector}))"
+    )
+
+
 def target(
     expr: str, legend: str = "", instant: bool = False, ref_id: str = "A"
 ) -> Target:
@@ -627,12 +637,10 @@ def dashboard() -> dict:
             + "])) > 0)",
         ),
         stat(
-            "Slice wait P99",
-            "histogram_quantile(0.99, sum by (le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{"
-            + FAIR
-            + "}["
-            + RATE
-            + "])))",
+            "Dispatch wait P99",
+            "histogram_quantile(0.99, sum by (le) ("
+            + dispatch_wait_rate("bucket")
+            + "))",
             "s",
         ),
         stat(
@@ -708,33 +716,27 @@ def dashboard() -> dict:
             legend_placement="bottom",
         ),
         panel(
-            "Slice wait · P99 / avg",
+            "Dispatch wait · P99 / avg",
             12,
             [
                 target(
-                    "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_bucket{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "]))))",
+                    "topk(10, histogram_quantile(0.99, sum by (keyspace_id, le) ("
+                    + dispatch_wait_rate("bucket")
+                    + ")))",
                     "P99 · KSID-{{keyspace_id}}",
                 ),
                 target(
-                    "topk(10, sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_sum{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "])))",
+                    "topk(10, sum by (keyspace_id) ("
+                    + dispatch_wait_rate("sum")
+                    + ") / sum by (keyspace_id) ("
+                    + dispatch_wait_rate("count")
+                    + "))",
                     "avg · KSID-{{keyspace_id}}",
                     ref_id="B",
                 ),
             ],
             unit="s",
-            description="#5534 P99 and average time from enqueueing a task slice until the fair queue pops it.",
+            description="P99 and average enqueue-to-worker-dispatch wait, including the first dispatch and excluding suspended time. Falls back to fair-queue enqueue-to-pop timing for older TiKV versions.",
             thresholds=latency_thresholds,
         ),
         panel(
@@ -777,7 +779,7 @@ def dashboard() -> dict:
             "#5534 distribution of other successful task-slice pops seen while selected keyspace slices wait. Multiple selected keyspaces are aggregated.",
         ),
         panel(
-            "CPU / wall per slice",
+            "CPU / wall per dispatch",
             12,
             [
                 target(
@@ -785,11 +787,9 @@ def dashboard() -> dict:
                     + FAIR
                     + "}["
                     + RATE
-                    + "])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "]))) * 1000",
+                    + "])) / sum by (keyspace_id) ("
+                    + dispatch_wait_rate("count")
+                    + ")) * 1000",
                     "CPU · KSID-{{keyspace_id}}",
                 ),
                 target(
@@ -797,17 +797,15 @@ def dashboard() -> dict:
                     + FAIR
                     + "}["
                     + RATE
-                    + "])) / sum by (keyspace_id) (rate(tikv_yatp_pool_keyspace_fair_queue_task_slice_wait_duration_seconds_count{"
-                    + FAIR
-                    + "}["
-                    + RATE
-                    + "]))) * 1000",
+                    + "])) / sum by (keyspace_id) ("
+                    + dispatch_wait_rate("count")
+                    + ")) * 1000",
                     "wall · KSID-{{keyspace_id}}",
                     ref_id="B",
                 ),
             ],
             unit="ms",
-            description="#5534 average CPU and wall time consumed by each popped unified-read task slice.",
+            description="Average CPU and wall time per unified-read dispatch. Older TiKV versions use fair-queue pops as the denominator.",
             legend_placement="bottom",
         ),
         panel(

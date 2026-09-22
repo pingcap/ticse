@@ -9,7 +9,7 @@ use std::{
 use bytes::Bytes;
 use hyper::{Body, Request, StatusCode};
 use kvengine::{
-    self, STORAGE_CLASS_KEY, StorageClassStatusResp,
+    self, StorageClassStatusResp,
     table::{BoundedDataSet, DataBound, sstable::BlockCacheType},
     table_id::encode_table_prefix_key,
 };
@@ -37,7 +37,7 @@ use tikv_util::{
 };
 
 use crate::{
-    alloc_node_id,
+    alloc_node_id, alloc_node_id_vec,
     columnar::{gen_row_key, gen_row_val},
     new_security_config,
 };
@@ -47,6 +47,7 @@ const FREQ_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
 
 #[rstest]
 #[case::ordinary(false)]
+#[case::partitioned(true)]
 fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_storage_class_with_schema_manager");
@@ -58,7 +59,7 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
         conf.coprocessor.region_split_size = ReadableSize::kb(512);
         conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16));
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16).into());
         conf.dfs = dfs_config.clone();
         conf.kvengine.ia.segment_size = SEGMENT_SIZE;
         conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);
@@ -98,7 +99,6 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     let table_start_key = encode_table_prefix_key(backend_table_id);
     let table_end_key = encode_table_prefix_key(backend_table_id + 1);
     let table_bound = DataBound::new(table_start_key.as_ref(), table_end_key.as_ref(), false);
-    let table_region_id = client.get_region_id(&gen_row_key(keyspace_id, backend_table_id, 0));
 
     let mut schema_version = 10;
     let mut update_schema = |client: &mut ClusterClient, sc_spec: StorageClassSpec| {
@@ -189,6 +189,19 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         10,
         || "failed to reload ia file".to_string(),
     );
+    must_wait(
+        || {
+            let status = dfs.get_runtime().block_on(request_storage_class_status(
+                &status_addr,
+                keyspace_id,
+                backend_table_id,
+                "IA",
+            ));
+            status.total > 0 && status.ready == status.total
+        },
+        10,
+        || "storage class status did not become IA".to_string(),
+    );
     let ia_status = dfs.get_runtime().block_on(request_storage_class_status(
         &status_addr,
         keyspace_id,
@@ -257,6 +270,8 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         |i: usize| gen_row_key(keyspace_id, backend_table_id, i),
         |i: usize| gen_row_val(&ctx, i),
     );
+    // The IA schema can split the original region at the table boundaries.
+    let table_region_id = client.get_region_id(&gen_row_key(keyspace_id, backend_table_id, 0));
     cluster.flush_memtable(table_region_id).unwrap();
     assert!(cluster.wait_for_memtable_flushed(table_region_id, Duration::from_secs(10)));
     must_wait(
@@ -295,9 +310,8 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
                     {
                         return false;
                     }
-                    if shard.get_schema_file().is_some()
-                        || shard.get_property(STORAGE_CLASS_KEY).is_some()
-                    {
+                    // Empty property values also represent the default tier.
+                    if shard.get_storage_class_spec() != StorageClassSpec::default() {
                         return false;
                     }
                     let (_, sst_ia_file_ids) = shard.get_local_sst_files();
@@ -307,7 +321,20 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             true
         },
         10,
-        || "failed to reload local file or remove storage class property".to_string(),
+        || "failed to reload local files or restore the default storage class".to_string(),
+    );
+    must_wait(
+        || {
+            let status = dfs.get_runtime().block_on(request_storage_class_status(
+                &status_addr,
+                keyspace_id,
+                backend_table_id,
+                "STANDARD",
+            ));
+            status.total > 0 && status.ready == status.total
+        },
+        10,
+        || "storage class status did not become STANDARD".to_string(),
     );
     let standard_status = dfs.get_runtime().block_on(request_storage_class_status(
         &status_addr,
@@ -347,6 +374,19 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
             10,
             || "failed to update schema to auto IA".to_string(),
         );
+        must_wait(
+            || {
+                let status = dfs.get_runtime().block_on(request_storage_class_status(
+                    &status_addr,
+                    keyspace_id,
+                    backend_table_id,
+                    "STANDARD",
+                ));
+                status.total > 0 && status.ready == status.total
+            },
+            10,
+            || "storage class status did not become STANDARD with transition rules".to_string(),
+        );
         client.verify_data_with_ref_store();
     }
     let (_, auto_ia_file_ids_origin) = collect_local_sst_files_by_type(&kvengine);
@@ -375,6 +415,108 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
     oss.shutdown();
 }
 
+#[test]
+fn test_storage_class_status_reports_all_replicas_after_follower_restart() {
+    let node_ids = alloc_node_id_vec(3);
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_storage_class_status_all_replicas");
+    let security_config = new_security_config();
+    let pd_wrapper = PdWrapper::new_test(1, &security_config, None);
+    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        conf.dfs = dfs_config.clone();
+        conf.security = security_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.wait_region_replicated(&[], node_ids.len());
+    cluster.start_schema_manager(alloc_node_id());
+    let dfs = cluster.get_dfs().unwrap();
+    let keyspace_id = 9;
+    let table_ids = dfs
+        .get_runtime()
+        .block_on(create_keyspace_region_without_splitting_table(
+            &mut cluster,
+            keyspace_id,
+            1,
+        ));
+    let table_id = table_ids[0];
+    let table_key = gen_row_key(keyspace_id, table_id, 0);
+    cluster.wait_region_replicated(&table_key, node_ids.len());
+    cluster.get_pd_client().disable_default_operator();
+
+    // Persist table data before changing its storage class on all replicas.
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        0..100,
+        |i: usize| gen_row_key(keyspace_id, table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    let region_id = client.get_region_id(&table_key);
+    cluster.flush_memtable(region_id).unwrap();
+    assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+
+    let wait_for_all_replicas = |cluster: &ServerCluster, target: &str| {
+        must_wait(
+            || {
+                node_ids.iter().all(|&node_id| {
+                    let status = dfs.get_runtime().block_on(request_storage_class_status(
+                        &cluster.status_addr(node_id),
+                        keyspace_id,
+                        table_id,
+                        target,
+                    ));
+                    status.total > 0 && status.ready == status.total
+                })
+            },
+            10,
+            || format!("storage class status did not become {target} on all replicas"),
+        );
+    };
+
+    // Drive the real schema worker and check each store's HTTP response.
+    let mut tables = None;
+    for (schema_version, spec, target) in [
+        (10, StorageClassSpec::from(StorageClass::Ia), "IA"),
+        (
+            11,
+            StorageClassSpec::from(StorageClass::Standard),
+            "STANDARD",
+        ),
+    ] {
+        let kv_pairs = generate_storage_class_schema_data_for_test(
+            keyspace_id,
+            5,
+            table_id,
+            None,
+            None,
+            schema_version,
+            spec,
+            &mut tables,
+        )
+        .unwrap();
+        put_kv_pairs(&mut client, kv_pairs);
+        wait_for_all_replicas(&cluster, target);
+    }
+
+    // Restart a follower and verify readiness without making it the leader.
+    let region_id = client.get_region_id(&table_key);
+    let leader = cluster.leader_of_region(region_id).unwrap();
+    let follower_node_id = node_ids
+        .iter()
+        .copied()
+        .find(|&node_id| cluster.get_store_id(node_id) != leader.get_store_id())
+        .unwrap();
+    cluster.stop_node(follower_node_id);
+    cluster.start_node(follower_node_id, |_, _| {});
+    cluster.wait_region_replicated(&table_key, node_ids.len());
+    wait_for_all_replicas(&cluster, "STANDARD");
+    client.verify_data_with_ref_store();
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 #[rstest]
 #[case::partitioned(true)]
 fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
@@ -389,7 +531,7 @@ fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
         conf.coprocessor.region_split_size = ReadableSize::kb(512);
         conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16));
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16).into());
         conf.dfs = dfs_config.clone();
         conf.kvengine.ia.segment_size = SEGMENT_SIZE;
         conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);
@@ -638,7 +780,7 @@ fn test_global_index_storage_class_follows_table_level_with_schema_manager() {
         conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
         conf.coprocessor.region_split_size = ReadableSize::kb(512);
         conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
-        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16));
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16).into());
         conf.dfs = dfs_config.clone();
         conf.kvengine.ia.segment_size = SEGMENT_SIZE;
         conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);

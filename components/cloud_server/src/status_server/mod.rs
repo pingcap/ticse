@@ -75,7 +75,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClass;
 use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
@@ -885,7 +885,8 @@ impl StatusServer {
 
     // URI: /kvengine/storage_class_status
     // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
-    // Collect the applied storage class status of the local table replicas.
+    // Collect local replicas whose immediate tier matches the target and which
+    // have no pending or transiting entry in the schema worker.
     fn collect_storage_class_status(
         req: Request<Body>,
         ctx: &StatusContext,
@@ -910,9 +911,8 @@ impl StatusServer {
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
         let target = match query_pairs.get("target").unwrap().as_ref() {
-            "IA" => StorageClassSpec::from(StorageClass::Ia),
-            // CSE represents STANDARD by omitting the storage class property.
-            "STANDARD" => StorageClassSpec::default(),
+            "IA" => StorageClass::Ia,
+            "STANDARD" => StorageClass::Standard,
             target => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
@@ -1593,13 +1593,20 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
-                let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
+                let cloud_store = CloudStore::new(
+                    region_snapshot,
+                    start_ts,
+                    TsSet::default(),
+                    TsSet::default(),
+                    true,
+                    false,
+                    Default::default(),
+                );
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-                    .check_locks_in_range(&outer_start, &outer_end, false)
+                    .check_locks_in_range(&outer_start, &outer_end, false, false)
                     .map_err(tikv::coprocessor::Error::from);
                 let lock_check_result = match &lock_check_res {
                     Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
@@ -3247,6 +3254,26 @@ impl StatusServer {
                 encryption_context,
             } => {
                 encryption_meta::derive_enable_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_context,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                encryption_meta::derive_switch_cmek(
                     existing_meta,
                     request.keyspace_id,
                     cmek_id,

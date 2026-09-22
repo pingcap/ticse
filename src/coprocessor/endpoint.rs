@@ -72,7 +72,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
-    deadline::set_deadline_exceeded_busy_error,
+    deadline::{set_deadline_exceeded_busy_error, timeout_at},
     memory::{MemoryQuota, OwnedAllocated},
     metrics::{ServerIsBusyType, new_server_is_busy},
     quota_limiter::QuotaLimiter,
@@ -82,7 +82,7 @@ use tikv_util::{
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use txn_types::Lock;
+use txn_types::{Lock, TsSet};
 
 use crate::{
     coprocessor::{
@@ -113,6 +113,7 @@ use crate::{
         self, Engine, Snapshot,
         config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
+        lock_hints::LockHintConfig,
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
@@ -573,6 +574,7 @@ pub struct Endpoint<E: Engine> {
     status_addr: String,
 
     read_reschedule_config: ReadRescheduleConfig,
+    lock_hint_config: LockHintConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -847,6 +849,7 @@ impl<E: Engine> Endpoint<E> {
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
             read_reschedule_config: ReadRescheduleConfig::default(),
+            lock_hint_config: LockHintConfig::default(),
         }
     }
 
@@ -920,6 +923,11 @@ impl<E: Engine> Endpoint<E> {
         self.read_reschedule_config = config;
     }
 
+    /// Shares storage's atomically updated origin policies for read lock hints.
+    pub fn set_lock_hint_config(&mut self, config: LockHintConfig) {
+        self.lock_hint_config = config;
+    }
+
     /// Installs the resource controller used by the coprocessor endpoint.
     ///
     /// This does not update an existing remote coprocessor context. Use
@@ -978,6 +986,10 @@ impl<E: Engine> Endpoint<E> {
         is_streaming: bool,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
+        // Filter before constructing ReqContext, checking memory locks, or
+        // serializing the request for remote execution. Keep this request's
+        // decision stable across subsequent online configuration changes.
+        self.lock_hint_config.filter(req.mut_context());
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
@@ -1127,12 +1139,13 @@ impl<E: Engine> Endpoint<E> {
                             snap,
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
+                            local_req_ctx.access_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
                             // Only cache-enabled DAG requests need CloudStore to
                             // track hidden newer MVCC data for can_be_cached.
                             local_is_cache_enabled,
-                        )
-                        .with_read_reschedule_options(read_reschedule_options);
+                            read_reschedule_options,
+                        );
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -1540,7 +1553,7 @@ impl<E: Engine> Endpoint<E> {
         keyspace_read_limiter: Option<KeyspaceReadLimiter>,
         resource_dry_run: bool,
         resource_debug: bool,
-    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    ) -> Result<HandlerOutput> {
         with_tls_tracker(|tracker1| {
             record_network_in_bytes(tracker1.metrics.grpc_req_size);
         });
@@ -1762,23 +1775,26 @@ impl<E: Engine> Endpoint<E> {
             local_stats.record_cpu_time(tracker.req_ctx.context.get_keyspace_id(), processed_time);
         });
 
-        let mut resp = match result {
-            Ok(resp) => {
-                let resp_size = resp.data.len() as u64;
+        let mut output = match result {
+            Ok(output) => {
+                let resp_size = output.response.data.len() as u64;
                 COPR_RESP_SIZE.inc_by(resp_size);
                 record_network_out_bytes(resp_size);
-                resp
+                output
             }
-            Err(e) => make_error_response(e).into(),
+            Err(e) => HandlerOutput::ready(make_error_response(e)),
         };
-        resp.set_exec_details(exec_details);
-        if !resp.has_exec_details_v2() {
-            resp.set_exec_details_v2(exec_details_v2);
+        output.response.set_exec_details(exec_details);
+        if !output.response.has_exec_details_v2() {
+            output.response.set_exec_details_v2(exec_details_v2);
         }
         // Fill RUV2 coprocessor-specific fields.
-        let resp_bytes = resp.get_data().len() as u64;
-        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
-        resp.set_latest_buckets_version(buckets_version);
+        let resp_bytes = output.response.get_data().len() as u64;
+        handler.set_ru_v2_metrics(
+            output.response.mut_exec_details_v2().mut_ru_v2(),
+            resp_bytes,
+        );
+        output.response.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher {
             if !final_is_remote
                 && matches!(request_type, RequestType::CoprocessorDag)
@@ -1799,7 +1815,7 @@ impl<E: Engine> Endpoint<E> {
                 }));
             }
         }
-        Ok(resp)
+        Ok(output)
     }
 
     /// Handle a unary request and run on the read pool.
@@ -1809,7 +1825,7 @@ impl<E: Engine> Endpoint<E> {
     fn handle_unary_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
-    ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
+    ) -> impl Future<Output = Result<TracedResponse>> {
         let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let req_tag = r.req_tag;
@@ -1929,7 +1945,11 @@ impl<E: Engine> Endpoint<E> {
         );
         TrackedFuture::new(async move {
             res?;
-            rx.map_err(|_| Error::MaxPendingTasksExceeded).await?
+            let HandlerOutput { response, state } =
+                rx.map_err(|_| Error::MaxPendingTasksExceeded).await??;
+            match state {
+                HandlerOutputState::Ready => Ok(response),
+            }
         })
     }
 
@@ -2381,12 +2401,18 @@ impl<E: Engine> Endpoint<E> {
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
+                        // This legacy path is no longer used in production. Keep access
+                        // locks empty to preserve its previous behavior and avoid expanding
+                        // committed-lock support into this path as part of this change.
+                        TsSet::Empty,
                         !req_ctx.context.get_not_fill_cache(),
                         false,
+                        Default::default(),
                     );
                     cloud_store.check_locks_in_range(
                         &req_ctx.lower_bound,
                         &req_ctx.upper_bound,
+                        false,
                         false,
                     )?;
                     let mut resp = coppb::DelegateResponse::default();
@@ -2483,8 +2509,12 @@ fn check_memory_locks_for_ranges(
                         key,
                         start_ts,
                         &req_ctx.bypass_locks,
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &TsSet::Empty,
                         req_ctx.context.get_isolation_level(),
                     )
+                    .map(|_| ())
                 })
                 .map_err(|e| {
                     MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
@@ -2647,8 +2677,10 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
+                req_ctx.access_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
                 check_has_newer_ts_data,
+                Default::default(),
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -2829,7 +2861,13 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
     let deadline = Deadline::from_now(max_handle_duration);
-    let mut resp = check_deadline(handler.handle_request(), deadline).await??;
+    let HandlerOutput {
+        response: mut resp,
+        state,
+    } = check_deadline(handler.handle_request(), deadline).await??;
+    match state {
+        HandlerOutputState::Ready => {}
+    }
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
@@ -2950,7 +2988,7 @@ pub async fn prefetch_ia_remote_segments(
     }
     drop(_enter);
 
-    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
+    match timeout_at(deadline, try_join_all(tasks)).await {
         Ok(res) => {
             let res = res.map_err(|err| -> Error {
                 box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
@@ -3296,6 +3334,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             snapshot,
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
+            self.req_ctx.access_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
             // If `check_has_newer_ts_data` is enabled, the internal scanner will check if there is
             // newer data in the region to tell the TiDB whether to cache the cop response or not.
@@ -3303,8 +3342,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // So here we force to set it to `false` to avoid caching the cop response when
             // any other region snapshot is accessed in a request.
             false,
-        )
-        .with_read_reschedule_options(self.read_reschedule_options))
+            self.read_reschedule_options,
+        ))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -3383,6 +3422,7 @@ mod tests {
     use ::tracker::{
         GLOBAL_TRACKERS, RequestInfo, RequestType, clear_tls_tracker_token, set_tls_tracker_token,
     };
+    use api_version::ApiV2;
     use cloud_server::mock_kv_engine::TestKvEngine;
     use futures::executor::{block_on, block_on_stream};
     use kvproto::{
@@ -3402,10 +3442,15 @@ mod tests {
         store::{ReadStats, WriteStats},
     };
     use resource_control::CpuThrottleManager;
+    use test_coprocessor::ProductTable;
     use tidb_query_common::util::convert_to_prefix_next;
+    use tidb_query_datatype::{
+        codec::{Datum, table},
+        expr::EvalContext,
+    };
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
     use tikv_util::config::ReadableSize;
-    use tipb::{Executor, Expr};
+    use tipb::{AnalyzeColumnsReq, AnalyzeColumnsResp, AnalyzeReq, AnalyzeType, Executor, Expr};
     use txn_types::{Key, LockType};
 
     use super::*;
@@ -3665,7 +3710,10 @@ mod tests {
             keyspace_read_limiter,
             false,
             false,
-        ));
+        ))
+        .map(|HandlerOutput { response, state }| match state {
+            HandlerOutputState::Ready => response,
+        });
         unsafe { destroy_tls_engine::<BTreeEngine>() };
         clear_tls_tracker_token();
         GLOBAL_TRACKERS.remove(tracker_token);
@@ -3771,7 +3819,7 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for UnaryFixture {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<coppb::Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             if let Some(start_signal) = self.start_signal.take() {
                 let _ = start_signal.send(());
             }
@@ -3786,7 +3834,7 @@ mod tests {
                 thread::sleep(Duration::from_millis(self.handle_duration_millis));
             }
 
-            self.result.take().unwrap().map(|x| x.into())
+            self.result.take().unwrap().map(HandlerOutput::ready)
         }
 
         fn set_copr_runtime_budget(
@@ -4087,6 +4135,93 @@ mod tests {
             ConcurrencyManager::new(1.into()),
             Some(region_info_accessor),
         )
+    }
+
+    #[test]
+    fn test_batched_full_sampling_responses_are_separate_by_default() {
+        let product = ProductTable::new();
+        let mut engine = TestKvEngine::new().unwrap();
+        let column_ids: Vec<_> = product
+            .columns
+            .iter()
+            .map(|(_, column)| column.id)
+            .collect();
+        for (offset, id) in [1, 4, 5, 9, 10, 11].iter().copied().enumerate() {
+            let key = table::encode_row_key(product.id, id);
+            let value = table::encode_row(
+                &mut EvalContext::default(),
+                vec![
+                    Datum::I64(id),
+                    Datum::Bytes(format!("name:{id}").into_bytes()),
+                    Datum::I64(id),
+                ],
+                &column_ids,
+            )
+            .unwrap();
+            let start_ts = 10 + offset as u64 * 2;
+            put_db9_committed_row(&mut engine, key, value, start_ts, start_ts + 1);
+        }
+        let copr = build_db9_test_endpoint(engine);
+
+        let mut columns_req = AnalyzeColumnsReq::default();
+        columns_req.set_columns_info(product.columns_info().into());
+        columns_req.set_sample_rate(1.0);
+        columns_req.set_sketch_size(1_000);
+        let mut analyze_req = AnalyzeReq::default();
+        analyze_req.set_tp(AnalyzeType::TypeFullSampling);
+        analyze_req.set_col_req(columns_req);
+
+        let peer = metapb::Peer {
+            id: DB9_TEST_PEER_ID,
+            store_id: DB9_TEST_STORE_ID,
+            ..Default::default()
+        };
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_ANALYZE);
+        req.set_data(analyze_req.write_to_bytes().unwrap());
+        req.set_start_ts(100);
+        req.mut_context().set_api_version(ApiVersion::V2);
+        req.mut_context().set_keyspace_id(1);
+        req.mut_context().set_region_id(DB9_TEST_REGION_ID);
+        req.mut_context().set_peer(peer.clone());
+
+        let add_keyspace_prefix = |mut range: coppb::KeyRange| {
+            let prefix = ApiV2::get_txn_keyspace_prefix(1);
+            range.set_start([prefix.as_slice(), range.get_start()].concat());
+            range.set_end([prefix.as_slice(), range.get_end()].concat());
+            range
+        };
+        req.set_ranges(vec![add_keyspace_prefix(product.get_record_range(1, 1))].into());
+        for (task_id, (start, end)) in [(1, (4, 5)), (2, (9, 11))] {
+            let mut task = coppb::StoreBatchTask::default();
+            task.set_task_id(task_id);
+            task.set_region_id(DB9_TEST_REGION_ID);
+            task.set_peer(peer.clone());
+            task.set_ranges(vec![add_keyspace_prefix(product.get_record_range(start, end))].into());
+            req.tasks.push(task);
+        }
+        let parse_collector = |data: &[u8]| {
+            let mut response = AnalyzeColumnsResp::default();
+            response.merge_from_bytes(data).unwrap();
+            response.take_row_collector()
+        };
+
+        let mut response = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(response.get_other_error().is_empty(), "{:?}", response);
+        assert_eq!(parse_collector(response.get_data()).get_count(), 1);
+        let batch_responses = response.take_batch_responses();
+        assert_eq!(batch_responses.len(), 2);
+        for (batch_response, (task_id, expected_count)) in
+            batch_responses.iter().zip([(1, 2), (2, 3)])
+        {
+            assert_eq!(batch_response.get_task_id(), task_id);
+            assert!(!batch_response.get_data_merged_into_response());
+            assert_eq!(
+                parse_collector(batch_response.get_data()).get_count(),
+                expected_count
+            );
+        }
     }
 
     fn build_db9_test_endpoint_with_config<E: crate::storage::Engine>(
@@ -7766,8 +7901,30 @@ mod tests {
         dag.mut_executors().push(Executor::default());
         req.set_data(dag.write_to_bytes().unwrap());
 
-        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        let resp = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
         assert_eq!(resp.get_locked().get_key(), b"key");
+
+        req.mut_context().set_resolved_locks(vec![10]);
+        req.mut_context().set_committed_locks(vec![30]);
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
+        assert_eq!(parsed.req_ctx.access_locks, TsSet::Empty);
+        assert!(parsed.req_ctx.context.get_committed_locks().is_empty());
+
+        copr.lock_hint_config
+            .update(Some("*"), Some("*,!unknown"))
+            .unwrap();
+        let resp = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
+        assert_eq!(resp.get_locked().get_key(), b"key");
+        req.mut_context()
+            .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
+        assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
     }
 
     #[test]

@@ -861,6 +861,11 @@ impl SsTableCore {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
 
+    /// Encoded current-version index bytes, excluding the old-version index.
+    pub fn current_index_size(&self) -> u64 {
+        self.footer.index_len() as u64
+    }
+
     fn data_end_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.data_len() as u32
     }

@@ -23,6 +23,12 @@ pub struct Config {
 
     pub s3_region: String,
 
+    /// How to authenticate to GCS: "oauth" sends the caller's own Google access
+    /// token as a bearer token and signs nothing. Anything else falls back to
+    /// the default credential chain, and a static DFS_S3_KEY_ID still wins over
+    /// both.
+    pub gcs_auth_mode: String,
+
     pub remote_compactor_addr: String,
 
     pub zstd_compression_level: String,
@@ -52,6 +58,7 @@ impl Default for Config {
             s3_endpoint: "".to_string(),
             s3_key_id: "".to_string(),
             s3_secret_key: "".to_string(),
+            gcs_auth_mode: "".to_string(),
             s3_bucket: "".to_string(),
             s3_region: "".to_string(),
             remote_compactor_addr: "".to_string(),
@@ -91,6 +98,7 @@ impl Config {
         Self::env_or_default("DFS_PREFIX", &mut self.prefix);
         Self::env_or_default("DFS_S3_KEY_ID", &mut self.s3_key_id);
         Self::env_or_default("DFS_S3_SECRET_KEY", &mut self.s3_secret_key);
+        Self::env_or_default("DFS_GCS_AUTH_MODE", &mut self.gcs_auth_mode);
         Self::env_or_default("DFS_S3_REGION", &mut self.s3_region);
         self.azure.override_from_env();
         Self::env_or_default("DFS_REMOTE_COMPACTOR_ADDR", &mut self.remote_compactor_addr);

@@ -19,6 +19,7 @@ use slog_global::warn;
 use tikv_util::worker::{
     Runnable, ScheduleError, Scheduler as WorkerScheduler, Worker as TaskWorker,
 };
+use txn_types::Key;
 
 use crate::RaftRouter;
 
@@ -30,6 +31,9 @@ pub enum Task {
         region_epoch: RegionEpoch,
         start_key: Vec<u8>,
         end_key: Vec<u8>,
+        /// Encoded Region bucket key used only if SST metadata has no in-span
+        /// candidate. Last-resort liveness split.
+        fallback_key: Option<Vec<u8>>,
     },
 }
 
@@ -130,6 +134,7 @@ impl Runnable for Runner {
                 region_epoch,
                 start_key,
                 end_key,
+                fallback_key,
             } => {
                 let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
                 let Some(shard) = self.current_shard(region_id, &region_epoch) else {
@@ -137,21 +142,52 @@ impl Runnable for Runner {
                     CHECK_SPLIT_COUNTER.ignore.inc();
                     return;
                 };
-                let split_key = match shard.approx_split(&start_key, &end_key) {
-                    Ok(Some(ApproxSplitKey::Sst(key))) => {
+                // With no usable bucket fallback, retain a Region-wide SST key
+                // from the same search instead of running a second index pass.
+                let (candidate, valid_start, valid_end) = if fallback_key.is_none() {
+                    (
+                        shard.approx_split_with_region_fallback(&start_key, &end_key),
+                        shard.outer_start.as_ref(),
+                        shard.outer_end.as_ref(),
+                    )
+                } else {
+                    (
+                        shard.approx_split(&start_key, &end_key),
+                        start_key.as_slice(),
+                        end_key.as_slice(),
+                    )
+                };
+                let split_key = match candidate {
+                    Ok(Some(ApproxSplitKey::Sst(key)))
+                        if outer_key_strictly_inside(&key, valid_start, valid_end) =>
+                    {
                         LOAD_BASE_SPLIT_EVENT.fallback_sst.inc();
                         key
                     }
-                    Ok(Some(ApproxSplitKey::Block(key))) => {
+                    Ok(Some(ApproxSplitKey::Block(key)))
+                        if outer_key_strictly_inside(&key, valid_start, valid_end) =>
+                    {
                         LOAD_BASE_SPLIT_EVENT.fallback_block.inc();
                         key
                     }
-                    Ok(None) => {
-                        LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
-                        CHECK_SPLIT_COUNTER.ignore.inc();
-                        return;
-                    }
+                    Ok(Some(_)) | Ok(None) => match fallback_key {
+                        Some(key) => {
+                            // Last-resort Region-wide bucket split so a still-hot
+                            // Region can keep shrinking when the hot span has no
+                            // usable in-span SST/block start.
+                            LOAD_BASE_SPLIT_EVENT.fallback_bucket.inc();
+                            Key::from_encoded(key)
+                        }
+                        None => {
+                            LOAD_BASE_SPLIT_EVENT.fallback_no_candidate.inc();
+                            CHECK_SPLIT_COUNTER.ignore.inc();
+                            return;
+                        }
+                    },
                     Err(err) => {
+                        // Index-load failures inside `approx_split` are counted by
+                        // `kv_engine_half_split_index_error` and no longer return
+                        // Err, so last-resort bucket fallback can still run.
                         warn!(
                             "failed to load SST index for half split";
                             "region_id" => region_id,
@@ -185,6 +221,13 @@ impl Runner {
     }
 }
 
+fn outer_key_strictly_inside(key: &Key, start: &[u8], end: &[u8]) -> bool {
+    let Ok(raw) = key.to_raw() else {
+        return false;
+    };
+    (start.is_empty() || raw.as_slice() > start) && (end.is_empty() || raw.as_slice() < end)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -205,7 +248,19 @@ mod tests {
             region_epoch: RegionEpoch::default(),
             start_key: Vec::new(),
             end_key: Vec::new(),
+            fallback_key: None,
         }
+    }
+
+    #[test]
+    fn test_outer_key_strictly_inside() {
+        let key = Key::from_raw(b"m");
+        assert!(outer_key_strictly_inside(&key, b"a", b"z"));
+        assert!(!outer_key_strictly_inside(&key, b"m", b"z"));
+        assert!(!outer_key_strictly_inside(&key, b"a", b"m"));
+        assert!(outer_key_strictly_inside(&key, b"", b"z"));
+        assert!(outer_key_strictly_inside(&key, b"a", b""));
+        assert!(!outer_key_strictly_inside(&Key::from_raw(b"a"), b"a", b""));
     }
 
     #[test]
