@@ -204,6 +204,13 @@ Why:
 - Owns global caches (block cache, fd cache, value cache).
 - Owns DFS handle and compaction client.
 - Owns shard registry and keyspace -> shard mapping.
+- Serializes shard lifecycle changes with `shard_lifecycle_lock`. A lifecycle
+  operation updates the canonical shard map, keyspace membership, and
+  encryption registry while holding this lock. `Shard::new` only builds local
+  `EncryptionState`; registration happens when the shard is accepted into the
+  canonical map. KV reads and ordinary writes do not take the lock; publishing
+  `ENCRYPTION_META_KEY` takes the same lock and must no-op if the captured
+  shard is no longer canonical.
 - Runs background workers: flush, compaction, free-mem.
 
 ### 5.2 Shard Structure
@@ -1360,7 +1367,9 @@ Why:
 
 - Merge combines source and target shard data and properties.
 - Data can be cleared for source or target when keyspace boundaries differ.
-- Range bounds are updated to cover both shards.
+- Range bounds are rebuilt from the two adjacent outer ranges so `keyspace_id`
+  follows the merged start. An empty exclusive end is unbounded and must be
+  preserved; byte-wise `max` would shrink it.
 - Base version is advanced to be higher than both source and target.
 
 Why:
