@@ -446,7 +446,8 @@ Key initialization steps.
 Important constraints.
 - `max_mem_table_size` is capped to kvengine maximum.
 - Flow control thresholds are derived from config and must be consistent.
-- Some options are intentionally dynamic (IA capacity is always dynamic).
+- IA capacity defaults to dynamic; an explicit `kvengine.ia.dynamic-capacity`
+  setting is passed through to the engine.
 
 ### DFS selection
 DFS selection is done in `prepare`.

@@ -627,11 +627,10 @@ fn create_ia_ctx(
         let segment_path = ia_path.join("segment");
         fs::create_dir_all(&segment_path)
             .map_err(|err| format!("create segment path failed: {err:?}"))?;
-        let mut opts = config
+        let opts = config
             .ia
             .to_manager_options(vec![segment_path])
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
-        opts.dynamic_capacity = false; // Always disable dynamic capacity.
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
@@ -1066,7 +1065,9 @@ pub struct Config {
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
     /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
-    /// ia.disk_cap > 0`.
+    /// ia.disk_cap > 0`. Worker cache capacity defaults to static because
+    /// workers do not periodically report total IA data size.
+    #[serde(deserialize_with = "deserialize_worker_ia_config")]
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1078,6 +1079,28 @@ pub struct Config {
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+}
+
+// Keep the worker's static default even when a partial [ia] table is present,
+// while sharing all other defaults and preserving explicit overrides.
+fn deserialize_worker_ia_config<'de, D>(deserializer: D) -> Result<IaConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct WorkerIaConfig {
+        #[serde(default)]
+        dynamic_capacity: bool,
+        #[serde(flatten)]
+        ia: IaConfig,
+    }
+
+    let config = <WorkerIaConfig as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(IaConfig {
+        dynamic_capacity: config.dynamic_capacity,
+        ..config.ia
+    })
 }
 
 impl Default for Config {
@@ -1113,7 +1136,10 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
-            ia: IaConfig::default(),
+            ia: IaConfig {
+                dynamic_capacity: false,
+                ..IaConfig::default()
+            },
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
@@ -1260,6 +1286,53 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_ia_config_missing_and_partial_tables_use_static_defaults() {
+        let default_ia = Config::default().ia;
+        assert_eq!(default_ia.mem_cap, AbsoluteOrPercentSize::Percent(15.0));
+        assert_eq!(default_ia.disk_cap, AbsoluteOrPercentSize::Percent(70.0));
+        assert!(!default_ia.dynamic_capacity);
+
+        for content in ["", "[ia]"] {
+            let cfg: Config = toml::from_str(content).unwrap();
+            assert_eq!(cfg.ia, default_ia, "{content}");
+        }
+
+        let cfg: Config = toml::from_str("[ia]\ncache-cap-to-total-data-size-ratio = 0.1").unwrap();
+        assert_eq!(
+            cfg.ia,
+            IaConfig {
+                cache_cap_to_total_data_size_ratio: 0.1,
+                ..default_ia
+            }
+        );
+    }
+
+    #[test]
+    fn test_ia_config_explicit_overrides_are_preserved() {
+        for dynamic_capacity in [false, true] {
+            for (mem_cap, disk_cap) in [("0B", "0B"), ("10%", "80%")] {
+                let content = format!(
+                    r#"
+                    data-dir = "/tmp/tikv-worker"
+                    [ia]
+                    mem-cap = "{mem_cap}"
+                    disk-cap = "{disk_cap}"
+                    dynamic-capacity = {dynamic_capacity}
+                    "#,
+                );
+                let cfg: Config = toml::from_str(&content).unwrap();
+                assert_eq!(cfg.ia.mem_cap, mem_cap.parse().unwrap());
+                assert_eq!(cfg.ia.disk_cap, disk_cap.parse().unwrap());
+                assert_eq!(cfg.ia.dynamic_capacity, dynamic_capacity);
+                assert_eq!(cfg.is_ia_enabled(), mem_cap != "0B");
+
+                let roundtrip: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+                assert_eq!(roundtrip.ia, cfg.ia);
+            }
+        }
     }
 
     #[test]
