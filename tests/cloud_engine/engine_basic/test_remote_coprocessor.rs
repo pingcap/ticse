@@ -351,7 +351,11 @@ fn test_analyze(#[case] enable_ia: bool) {
         let counts = &collector.get_fm_sketch()[2];
         assert_eq!(counts.get_hashset().len(), usize::from(selected == 1));
         assert_eq!(counts.get_multi_hashset().len(), usize::from(selected > 1));
-        assert_eq!(collector.get_total_size()[0], 8 * selected);
+        // Sizes describe all visible rows.
+        assert_eq!(
+            collector.get_total_size()[0],
+            if selected == 0 { 0 } else { 88 }
+        );
     }
 
     // A rate of 1 selects every row, so it is the same as no rate.
