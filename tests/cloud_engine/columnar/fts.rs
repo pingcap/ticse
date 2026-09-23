@@ -2,6 +2,7 @@
 
 use std::{convert::TryInto, sync::Mutex, time::Duration};
 
+use api_version::ApiV2;
 use clara_fts::test_util::{PlainFtsQueryInfo, make_scored_query, make_unscored_query};
 use futures::executor::block_on;
 use kvengine::{
@@ -25,7 +26,7 @@ use tidb_query_datatype::{
     codec::row::v2::encoder_for_test::{Column, RowEncoder},
     expr::EvalContext,
 };
-use tikv_util::{codec::bytes::encode_bytes, store::find_peer};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, store::find_peer};
 
 use crate::{
     alloc_node_id, alloc_node_id_vec,
@@ -460,6 +461,107 @@ fn assert_check_merge_rejects_inconsistent_fts(
             other
         ),
     }
+}
+
+#[test]
+fn test_cross_keyspace_merge_discards_inconsistent_fts_indexes() {
+    let node_id = alloc_node_id();
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_cross_keyspace_merge_discards_inconsistent_fts_indexes");
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(3600);
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.build_fts_index = true;
+        conf.kvengine.fts_build_options.max_l0_files = 1;
+    });
+    let mut client = cluster.new_client();
+    let (left_start, right_start) = ApiV2::get_txn_keyspace_range(100);
+    let (_, right_end) = ApiV2::get_txn_keyspace_range(101);
+    for boundary in [&left_start, &right_start, &right_end] {
+        client.split(boundary);
+    }
+    let left_id = client.get_region_id(&left_start);
+    let right_id = client.get_region_id(&right_start);
+    let engine = cluster.get_kvengine(node_id);
+    let dfs = cluster.get_dfs().unwrap();
+
+    // Leave different tracked FTS layouts on two empty whole-keyspace shards.
+    must_wait(
+        || {
+            [left_id, right_id].iter().all(|&id| {
+                engine
+                    .get_shard(id)
+                    .is_some_and(|shard| shard.get_initial_flushed())
+            })
+        },
+        10,
+        || "whole-keyspace shards did not finish initial flush".to_string(),
+    );
+    for (keyspace_id, file_id, layout) in [
+        (100, 401, FtsFieldLayout::FtsFieldLayoutLegacyBody),
+        (
+            101,
+            402,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString,
+        ),
+    ] {
+        publish_fts_schema(dfs.as_ref(), keyspace_id, 11, 7, file_id, 10, layout);
+        dfs.get_runtime().block_on(send_schema_file_request(
+            &cluster.status_addr(node_id),
+            keyspace_id,
+            file_id,
+        ));
+    }
+
+    let eval_ctx = Mutex::new(EvalContext::default());
+    for keyspace_id in [100, 101] {
+        client.put_kv(
+            0..3,
+            |i| gen_row_key(keyspace_id, 11, i),
+            |i| encode_fts_row_val(&eval_ctx, i as i64, "mergeable"),
+        );
+        cluster
+            .flush_memtable(if keyspace_id == 100 {
+                left_id
+            } else {
+                right_id
+            })
+            .unwrap();
+    }
+    must_wait(
+        || {
+            tracked_fts_field_layout(&engine, left_id, 11, 7)
+                == Some(FtsFieldLayout::FtsFieldLayoutLegacyBody)
+                && tracked_fts_field_layout(&engine, right_id, 11, 7)
+                    == Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString)
+        },
+        10,
+        || "inconsistent FTS metadata was not installed".to_string(),
+    );
+
+    // Unsafe deletion marks row data deleted while intentionally retaining derived
+    // metadata.
+    let store_id = cluster.get_stores()[0];
+    crate::destroy_range(&mut client, store_id, &left_start);
+    crate::destroy_range(&mut client, store_id, &right_start);
+    assert_eq!(
+        tracked_fts_field_layout(&engine, left_id, 11, 7),
+        Some(FtsFieldLayout::FtsFieldLayoutLegacyBody),
+        "left residual FTS metadata should remain after row-data deletion"
+    );
+    assert_eq!(
+        tracked_fts_field_layout(&engine, right_id, 11, 7),
+        Some(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString),
+        "right residual FTS metadata should remain after row-data deletion"
+    );
+
+    assert!(
+        client.try_merge_and_wait(&left_start, &right_start, 10),
+        "cross-keyspace merge must discard incompatible FTS metadata"
+    );
+    cluster.stop();
+    oss.shutdown();
 }
 
 /// Region leaders on different stores must derive the same tracked layout from

@@ -3032,6 +3032,24 @@ impl Shard {
         self.get_estimated_size() == 0
     }
 
+    /// Whether a whole transactional keyspace has no remaining row data.
+    /// Callers must also fence pending Raft application before clearing
+    /// metadata.
+    pub fn is_empty_whole_keyspace(&self) -> bool {
+        if !api_version::api_v2::is_whole_keyspace_range(&self.outer_start, &self.outer_end) {
+            return false;
+        }
+        let data = self.get_data();
+        data.mem_tbls.iter().all(|table| table.is_empty())
+            && data.l0_tbls.is_empty()
+            && data
+                .cfs
+                .iter()
+                .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
+            && data.unloaded_tbls.is_empty()
+            && !data.has_txn_file_locks()
+    }
+
     pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {
         if let Some(val) = self.get_property(TXN_FILE_REF) {
             let mut prop = TxnFileRefPropertyHelper::from_property(Some(val)).unwrap();
