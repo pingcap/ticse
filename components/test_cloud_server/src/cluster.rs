@@ -1055,7 +1055,6 @@ impl ServerCluster {
                 },
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
-                    dynamic_capacity: false,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
