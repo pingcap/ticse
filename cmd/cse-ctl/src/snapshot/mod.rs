@@ -203,7 +203,7 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
     let attempt = field(&task, "attempt_id")?;
     let range_id = field(range, "range_id")?;
     let plan_digest = field(&task, "plan_digest")?;
-    let chunk_limit = task["chunk_bytes"].as_u64().unwrap_or(8 * 1024 * 1024);
+    let chunk_limit = task["chunk_bytes"].as_u64().unwrap_or(64 * 1024 * 1024);
     if !(1024 * 1024..=64 * 1024 * 1024).contains(&chunk_limit) {
         return Err(invalid("demo chunk_bytes must be 1–64 MiB").into());
     }
