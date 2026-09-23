@@ -57,12 +57,12 @@ ENV TIDB_NEXTGEN_BIN=/tidb-server-nextgen
 ENV PD_NEXTGEN_BIN=/pd-server-nextgen
 
 COPY --from=go-tpc /go-tpc /go-tpc
-COPY --from=minio /usr/bin/minio /usr/bin/minio
-COPY --from=mc /usr/bin/mc /usr/bin/mc
 ENV TPC_BIN=/go-tpc
 
 FROM common AS with-tidb
 COPY --from=tiflash /tiflash /tiflash
+COPY --from=minio /usr/bin/minio /usr/bin/minio
+COPY --from=mc /usr/bin/mc /usr/bin/mc
 ENV TIFLASH_BIN=/tiflash/tiflash
 
 FROM common AS replication
