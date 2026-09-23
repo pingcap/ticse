@@ -97,6 +97,37 @@ fn object_ref(path: &Path) -> Result<Value> {
     Ok(json!({"uri":path.to_string_lossy(),"digest":format!("{:x}",hash.finalize()),"size":size}))
 }
 
+/// Hash exactly the bytes accepted by the writer, including partial writes.
+/// Chunk publication still waits for flushing and syncing the underlying file.
+struct ChecksumWriter<W> {
+    inner: W,
+    hash: Sha256,
+    size: u64,
+}
+
+impl<W> ChecksumWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+            size: 0,
+        }
+    }
+}
+
+impl<W: Write> Write for ChecksumWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        self.hash.update(&bytes[..n]);
+        self.size += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn run(args: TaskArgs, planning: bool) -> Result<()> {
     let task = read_json(&args.task_spec)?;
     if number(&task, "protocol_version")? != 1 {
@@ -177,16 +208,18 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
         return Err(invalid("demo chunk_bytes must be 1–64 MiB").into());
     }
     let mut chunks = Vec::new();
-    let mut encoder: Option<Encoder<BufWriter<File>>> = None;
+    let mut encoder: Option<Encoder<ChecksumWriter<BufWriter<File>>>> = None;
     let mut chunk_payload = 0u64;
     let mut count = 0u64;
     let mut last = Vec::new();
     let mut current_path = PathBuf::new();
-    let mut close_chunk = |encoder: Encoder<BufWriter<File>>, path: &Path| -> io::Result<()> {
+    let mut close_chunk = |encoder: Encoder<ChecksumWriter<BufWriter<File>>>,
+                           path: &Path|
+     -> io::Result<()> {
         let (mut writer, footer) = encoder.finish()?;
         writer.flush()?;
-        writer.get_ref().sync_all()?;
-        let mut entry = object_ref(path).map_err(|e| invalid(e.to_string()))?;
+        writer.inner.get_ref().sync_all()?;
+        let mut entry = json!({"uri":path.to_string_lossy(),"digest":format!("{:x}",writer.hash.finalize()),"size":writer.size});
         entry["kv_count"] = footer["kv_count"].clone();
         entry["logical_bytes"] = footer["logical_bytes"].clone();
         entry["first_key"] = footer["first_key"].clone();
@@ -229,7 +262,7 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
                 if encoder.is_none() {
                     current_path = output.join(format!("chunk-{seq:06}.skv"));
                     let file = OpenOptions::new().write(true).create_new(true).open(&current_path)?;
-                    encoder = Some(Encoder::new(BufWriter::new(file), &json!({"chunk_format_version":1,"compression":"none",
+                    encoder = Some(Encoder::new(ChecksumWriter::new(BufWriter::new(file)), &json!({"chunk_format_version":1,"compression":"none",
                         "job_id":job,"snapshot_id":spec["snapshot_id"],"snapshot_ts":packed.backup_ts,
                         "plan_digest":plan_digest,"range_id":range_id,"attempt_id":attempt,"physical_table_id":table,"chunk_seq":seq}))?);
                     seq += 1;
@@ -258,4 +291,28 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
     File::open(&output)?.sync_all()?;
     println!("{}", object_ref(&path)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checksum_tracks_only_accepted_bytes() {
+        let mut writer = ChecksumWriter::new(io::Cursor::new([0u8; 5]));
+        let error = writer.write_all(b"abcdef").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(writer.size, 5);
+        assert_eq!(writer.hash.finalize(), Sha256::digest(b"abcde"));
+    }
+
+    #[test]
+    fn checksum_covers_complete_encoded_chunk() {
+        let mut encoder = Encoder::new(ChecksumWriter::new(Vec::new()), &json!({})).unwrap();
+        encoder.push(b"a", b"value").unwrap();
+        let (writer, _) = encoder.finish().unwrap();
+        assert!(writer.inner.ends_with(codec::END));
+        assert_eq!(writer.size, writer.inner.len() as u64);
+        assert_eq!(writer.hash.finalize(), Sha256::digest(&writer.inner));
+    }
 }
