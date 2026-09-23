@@ -195,14 +195,24 @@ pub struct Config {
     /// The default is 1/16 of process-visible memory, clamped to [2GB, 4GB].
     pub rlog_soft_memory_limit: ReadableSize,
 
-    /// When set, ensure at least one WAL rotation and snapshot upload happens
-    /// within this interval.
+    /// When lightweight backup is enabled, a write after this interval forces
+    /// WAL rotation and requests a snapshot on that rotation.
     ///
-    /// This helps lightweight backup avoid referencing snapshots that may have
-    /// already expired.
+    /// This interval is not a standalone timer. Without writes, it does not
+    /// create new epochs or snapshots by itself.
     ///
     /// Default: None
     pub force_rotate_interval: Option<ReadableDuration>,
+
+    /// When set, DFS-worker initialization refreshes object-storage
+    /// `last_modified` timestamps for the latest snapshot and complete WAL
+    /// chunks after its manifest epoch if they are older than this interval.
+    ///
+    /// Used to keep restore-critical objects ahead of object-storage lifecycle
+    /// expiration. `None` disables the refresh.
+    ///
+    /// Default: None
+    pub snapshot_refresh_interval: Option<ReadableDuration>,
 }
 
 impl<'a> OnlineConfig<'a> for Config {
@@ -276,6 +286,7 @@ impl Default for Config {
             max_batch_size: WAL_BATCH_SIZE_LIMIT,
             rlog_soft_memory_limit: default_rlog_soft_memory_limit(memory_limit_in_bytes),
             force_rotate_interval: None,
+            snapshot_refresh_interval: None,
         }
     }
 }

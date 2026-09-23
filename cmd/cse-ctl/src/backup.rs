@@ -9,7 +9,6 @@ use native_br::{
     backup::{BackupConfig, execute_lightweight_backup},
     common::get_all_incremental_backups,
 };
-use rfengine::parse_delayed_to_epoch_from_snapshot_key;
 use tikv_util::info;
 const BACKUP_INTERVAL: u64 = 30; // seconds.
 
@@ -120,16 +119,14 @@ pub fn execute_show_backup(args: ShowBackupArgs) {
             println!("[Store {}]", store.store_id);
             if cluster_backup.is_lightweight {
                 let object_storage = dfs.clone();
-                let snap_key = rfengine::find_latest_snapshot(
+                let snap_object = rfengine::find_latest_snapshot_delayed_to_epoch(
                     object_storage.clone(),
                     &config.dfs.prefix,
                     store.store_id,
                     store.epoch,
                 )
                 .unwrap();
-                let snap_delayed_to_epoch =
-                    parse_delayed_to_epoch_from_snapshot_key(snap_key.as_deref())
-                        .unwrap_or_default();
+                let snap_delayed_to_epoch = snap_object.unwrap_or_default();
                 println!(
                     "  Backup epoch: {}, latest snapshot epoch: {}, offset: {}, {} epoch need to replay",
                     store.epoch,

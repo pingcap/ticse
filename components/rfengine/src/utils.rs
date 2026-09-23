@@ -113,17 +113,15 @@ pub fn snapshot_rlog_key_prefix(store_id: u64) -> String {
     format!("store_backup/{:016x}/snapshots/r", store_id)
 }
 
-pub fn parse_delayed_to_epoch_from_snapshot_key(key: Option<&str>) -> Option<u32> {
-    key.and_then(|key| {
-        let re = Regex::new(r"r([0-9a-fA-F]+)\.rlog").unwrap();
-        if let Some(captures) = re.captures(key) {
-            if let Some(epoch_hex) = captures.get(1) {
-                let epoch = epoch_hex.as_str();
-                return Some(u32::from_str_radix(epoch, 16).unwrap());
-            }
+pub fn parse_delayed_to_epoch_from_snapshot_key(key: &str) -> Option<u32> {
+    let re = Regex::new(r"r([0-9a-fA-F]+)\.rlog").unwrap();
+    if let Some(captures) = re.captures(key) {
+        if let Some(epoch_hex) = captures.get(1) {
+            let epoch = epoch_hex.as_str();
+            return Some(u32::from_str_radix(epoch, 16).unwrap());
         }
-        None
-    })
+    }
+    None
 }
 
 pub fn parse_wal_chunk_key(
@@ -633,11 +631,10 @@ mod tests {
         ];
         for case in cases {
             assert_eq!(
-                parse_delayed_to_epoch_from_snapshot_key(Some(case.0.as_str())),
+                parse_delayed_to_epoch_from_snapshot_key(case.0.as_str()),
                 case.1
             );
         }
-        assert_eq!(parse_delayed_to_epoch_from_snapshot_key(None), None);
     }
 
     #[test]

@@ -23,6 +23,7 @@ use api_version::ApiV2;
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
 use chrono::Utc;
+use engine_traits::ListObjectContent;
 use file_system::{IoRateLimitMode, IoRateLimiter, open_direct_file};
 use futures::{Future, FutureExt};
 use kvengine::dfs::Dfs;
@@ -342,6 +343,7 @@ impl RfEngineCore {
                             CompressionType::Lz4Compression,
                             cfg.dfs_worker_memory_limit.as_memory_size() as usize,
                             cfg.max_wal_chunk_gap_duration,
+                            cfg.snapshot_refresh_interval,
                         );
                         Some((dfs_worker_cfg, dfs, initially_enabled))
                     }
@@ -786,12 +788,26 @@ fn restore_all_raft_logs_with_snap_rlog_file(
     Ok(())
 }
 
+/// Complete snapshot object discovered in remote lightweight-backup storage.
+#[derive(Clone, Debug)]
+pub struct SnapshotObject {
+    /// Snapshot rlog key relative to the DFS prefix.
+    pub key: String,
+    /// Snapshot delayed_to_epoch parsed from snapshot rlog key
+    pub snap_delayed_to_epoch: u32,
+    /// Object storage last-modified timestamp as returned by DFS list.
+    pub last_modified: String,
+    /// Object size in bytes as returned by DFS list.
+    pub size: u64,
+}
+
+/// Finds the latest complete snapshot before `epoch_id` with object metadata.
 pub fn find_latest_snapshot(
     dfs: Arc<dyn Dfs>,
     prefix: &str,
     store_id: u64,
     epoch_id: u32,
-) -> Result<Option<String>> {
+) -> Result<Option<SnapshotObject>> {
     let start_epoch = if epoch_id > MAX_EPOCH_BACKWARD {
         epoch_id - MAX_EPOCH_BACKWARD
     } else {
@@ -799,33 +815,63 @@ pub fn find_latest_snapshot(
     };
 
     // Find the latest snapshot smaller than cluster_backup epoch.
-    let snapshot = match dfs.list_objects(
-        &snapshot_rlog_key_suffix(start_epoch - 1),
-        Some(&snapshot_rlog_key_prefix(store_id)),
-        Some(MAX_EPOCH_BACKWARD),
-    ) {
-        Ok((objects, _)) => {
-            if objects.is_empty() {
-                None
-            } else {
-                objects.into_iter().rev().find(|obj| {
-                    let snap_delayed_to_epoch =
-                        parse_delayed_to_epoch_from_snapshot_key(Some(obj.key.deref())).unwrap();
-                    snap_delayed_to_epoch < epoch_id
-                })
+    Ok(
+        match dfs.list_objects(
+            &snapshot_rlog_key_suffix(start_epoch - 1),
+            Some(&snapshot_rlog_key_prefix(store_id)),
+            Some(MAX_EPOCH_BACKWARD),
+        ) {
+            Ok((objects, _)) => {
+                if objects.is_empty() {
+                    None
+                } else {
+                    objects
+                        .into_iter()
+                        .rev()
+                        .find_map(|obj: ListObjectContent| {
+                            match parse_delayed_to_epoch_from_snapshot_key(obj.key.deref()) {
+                                Some(snap_delayed_to_epoch) => (snap_delayed_to_epoch < epoch_id)
+                                    .then(|| {
+                                        let key = obj
+                                            .key
+                                            .strip_prefix(&format!("{}/", prefix))
+                                            .unwrap()
+                                            .to_owned();
+                                        SnapshotObject {
+                                            key,
+                                            snap_delayed_to_epoch,
+                                            last_modified: obj.last_modified,
+                                            size: obj.size,
+                                        }
+                                    }),
+                                None => {
+                                    warn!(
+                                        "failed to parse delayed_to_epoch from snapshot key: {}",
+                                        obj.key
+                                    );
+                                    None
+                                }
+                            }
+                        })
+                }
             }
-        }
-        Err(err) => {
-            error!("failed to list snapshot full backup files: {}", err);
-            None
-        }
-    };
-    Ok(snapshot.map(|snap| {
-        snap.key
-            .strip_prefix(&format!("{}/", prefix))
-            .unwrap()
-            .to_owned()
-    }))
+            Err(err) => {
+                error!("failed to list snapshot full backup files: {}", err);
+                None
+            }
+        },
+    )
+}
+
+/// Finds the latest complete snapshot before `epoch_id`.
+pub fn find_latest_snapshot_delayed_to_epoch(
+    dfs: Arc<dyn Dfs>,
+    prefix: &str,
+    store_id: u64,
+    epoch_id: u32,
+) -> Result<Option<u32>> {
+    Ok(find_latest_snapshot(dfs, prefix, store_id, epoch_id)?
+        .map(|snap| snap.snap_delayed_to_epoch))
 }
 
 // For lightweight restore, find a latest snapshot full backup before
