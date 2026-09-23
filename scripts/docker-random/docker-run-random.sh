@@ -40,7 +40,7 @@ show_help() {
 	print_help_option "--tidb-version <v8.5.3/...>" "Set the TiDB version for with_tidb/replication/upgrade image build"
 	print_help_option "--pd-version <v8.5.0/...>" "Set the PD version for with_tidb/replication/upgrade image build"
 	print_help_option "--tikv-version <git_hash>" "Set the version of old TiKV for \"upgrade\" test"
-	print_help_option "--ticdc-version <master-nextgen/...>" "Set the TiCDC version for cdc image build"
+	print_help_option "--ticdc-version <tag>" "Set the TiCDC version for cdc/replication image build"
 	print_help_option "--no-rebuild-image" "Do NOT rebuild the testing Docker image"
 	print_help_option "--keep-tmp-on-error" "Keep temporary data on error for debugging"
 	print_help_option "--memory-profile" "Enable memory profiling"
@@ -263,9 +263,9 @@ if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
 	fi
 	if [ -n "$TICDC_VERSION" ]; then
 		if [ "$TESTNAME" = "replication" ]; then
-			TIDB_BUILD_ARGS+=(--build-arg REP_COMPONENT_VERSION="$TICDC_VERSION")
+			TIDB_BUILD_ARGS+=(--build-arg REP_CDC_VERSION="$TICDC_VERSION")
 		elif [ "$TESTNAME" = "cdc" ]; then
-			TIDB_BUILD_ARGS+=(--build-arg NEXTGEN_VERSION="$TICDC_VERSION")
+			TIDB_BUILD_ARGS+=(--build-arg TICDC_NEXTGEN_VERSION="$TICDC_VERSION")
 		fi
 	fi
 	IMAGE="random-${TESTNAME//_/-}"
