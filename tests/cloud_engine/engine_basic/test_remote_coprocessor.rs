@@ -289,11 +289,41 @@ fn test_analyze(#[case] enable_ia: bool) {
     req.set_tp(REQ_TYPE_ANALYZE);
     req.set_data(analyze_req.write_to_bytes().unwrap());
 
-    let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges);
+    let snapshot =
+        dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
 
-    match dag_test.execute(snapshot, req) {
+    match dag_test.execute(snapshot, req.clone()) {
         Ok(_) => info!("Analyze Ok."),
         Err(e) => panic!("Analyze failed: {:?}!", e),
+    }
+
+    // A tiny rate keeps a row with probability 2^-52, so it exercises empty
+    // samples without a random assertion.
+    analyze_req.set_tp(tipb::AnalyzeType::TypeFullSampling);
+    for (ndv_rate, sample_rate, sample_size, histogram_rows) in [
+        (f64::MIN_POSITIVE, 1.0, 0, 11),
+        (f64::MIN_POSITIVE, f64::MIN_POSITIVE, 0, 0),
+        (0.5, f64::MIN_POSITIVE, 0, 0),
+        (0.5, 0.0, 5, 5),
+    ] {
+        let col_req = analyze_req.mut_col_req();
+        col_req.set_ndv_rate(ndv_rate);
+        col_req.set_sample_rate(sample_rate);
+        col_req.set_sample_size(sample_size);
+        col_req.set_sketch_size(1000);
+        req.set_data(analyze_req.write_to_bytes().unwrap());
+        let snapshot =
+            dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), select_key_ranges.clone());
+        let resp = dag_test.execute(snapshot, req.clone()).unwrap();
+        let mut analyze_resp = tipb::AnalyzeColumnsResp::default();
+        analyze_resp.merge_from_bytes(resp.get_data()).unwrap();
+        let collector = analyze_resp.get_row_collector();
+        assert_eq!(collector.get_count(), 11);
+        assert_eq!(collector.get_samples().len(), histogram_rows);
+        // CSE does not read ndv_rate yet, so every row still feeds the sketches.
+        assert!(!collector.has_ndv_sample_count());
+        assert_eq!(collector.get_fm_sketch()[0].get_hashset().len(), 11);
+        assert_eq!(collector.get_total_size()[0], 88);
     }
     dag_test.check_ia();
 }
