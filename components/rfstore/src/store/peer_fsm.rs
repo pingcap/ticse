@@ -150,15 +150,13 @@ fn tracked_fts_indexes_from_shard_meta(shard_meta: &kvengine::ShardMeta) -> Trac
     tracked_indexes
 }
 
-/// Compare FTS metadata for commit-merge. The source comes from a kvengine
-/// snapshot, whose ShardData fills missing `index_fields` from schema through
-/// `sync_tracked_index_layouts`. The target comes from Raft's preprocessed
-/// `ShardMeta`, which does not persist that runtime enrichment and only holds a
-/// schema reference, not the schema definitions needed to fill missing fields.
+/// Compare FTS indexes for commit merge.
 ///
-/// Unspecified layout is equivalent to legacy body. When both sides use these
-/// layouts and the target fields are empty, allow the source's enriched fields.
-/// Explicit target fields and ordinal layouts still require full equality.
+/// Reading the source snapshot runs `sync_tracked_index_layouts`, which fills
+/// empty legacy `index_fields` from schema and does not persist them. The
+/// target is Raft `ShardMeta`, so the same index can still have empty fields.
+/// `UNSPECIFIED` and `LEGACY_BODY` are one layout: empty target fields match
+/// that fill. Stored target fields and ordinal layouts must match exactly.
 fn has_consistent_commit_merge_fts_indexes(
     mut source: TrackedFtsIndexMap,
     mut target: TrackedFtsIndexMap,
