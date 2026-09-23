@@ -12,7 +12,6 @@ use std::{
 
 use clap::{Args, Subcommand};
 use codec::{Encoder, for_each_record, invalid};
-use cse_ctl::dumper::load_legacy_master_key;
 use futures::TryStreamExt;
 use kvengine::dfs::new_dfs_from_config;
 use kvenginepb::PackedBackup;
@@ -21,6 +20,8 @@ use protobuf::Message;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use source::parse_source;
+
+use crate::dumper::load_legacy_master_key;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -193,7 +194,7 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
                 return Err(invalid("invalid selected span").into());
             }
             let table = number(span, "physical_table_id")?;
-            for range in reader.sample_range(&start, &end)? {
+            for range in reader.shard_ranges(&start, &end)? {
                 ranges.push(
                     json!({"range_id":format!("r{:08}",ranges.len()),"physical_table_id":table,
                     "start_key":base64::encode(&range.start),"end_key":base64::encode(&range.end)}),

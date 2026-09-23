@@ -218,7 +218,7 @@ packed-export hooks.
 
 ### SnapshotKV export for native CDC bootstrap
 
-`cse-ctl snapshot plan` uses `sample_range` to split selected inner-key spans
+`cse-ctl snapshot plan` uses `shard_ranges` to split selected inner-key spans
 and reject incomplete coverage before publishing a plan. `materialize-range`
 consumes the current lazy `scan_range` stream one batch at a time, validating
 record frames and writing bounded SnapshotKV chunks. It preserves the reader's
