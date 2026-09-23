@@ -640,6 +640,8 @@ Why remote compaction exists:
 
 kvengine supports storage classes and an IA tier.
 cloud_worker runs local GC for IA segments when enabled.
+Spawned IA segment reads retain admission until they stop and abort on waiter
+cancellation. See the [IA manager invariants](components/kvengine/MAINTAINER_GUIDE.md#234-ia-manager).
 
 Why IA exists:
 - It reduces cost by migrating cold data to cheaper storage.
