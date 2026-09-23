@@ -6,6 +6,7 @@ FROM $BASE_IMG
 
 RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
         -e 's|^#baseurl=http://dl.rockylinux.org/$contentdir|baseurl=https://mirrors.aliyun.com/rockylinux|g' \
+        -i.bak \
         /etc/yum.repos.d/rocky*.repo && \
     dnf clean all && dnf makecache && \
     dnf update -y && dnf install -y \
