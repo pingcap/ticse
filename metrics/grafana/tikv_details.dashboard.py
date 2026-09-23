@@ -7280,7 +7280,26 @@ def CloudWorkerService(
                         ("tikv_yatp_pool_keyspace_task_wall_seconds_total", "wall"),
                     ]
                 ],
-            )
+            ),
+            graph_panel(
+                title="Worker Synchronous IA Reads",
+                description="Cumulative synchronous IA reads entered on the cop-worker fair pool since process start. Any positive value is unexpected. Uses the total so the first observed event is visible. Zero counters are omitted by /metrics, so no data does not prove zero reads. Check scrape health and metric retention. Keyspace and backtrace are in the worker warning log.",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_cop_worker_sync_read_total",
+                            label_selectors=[
+                                copr_process_selector,
+                                'instance=~"$worker_instance"',
+                            ],
+                            by_labels=["instance"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{instance}}",
+                    )
+                ],
+            ),
         ]
     )
     copr_cpu_quota = expr_operator(
