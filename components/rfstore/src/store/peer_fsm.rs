@@ -3412,7 +3412,10 @@ impl<'a> PeerMsgHandler<'a> {
         let Ok(shard) = self.ctx.global.engines.kv.get_shard_with_ver(meta.id, ver) else {
             return;
         };
-        if shard.get_initial_flushed() && shard.is_empty_whole_keyspace() {
+        // Every live TiDB keyspace contains system-table rows. If this range spans
+        // whole keyspaces but has no row data, its remaining analytical metadata
+        // is stale and can be cleared.
+        if shard.get_initial_flushed() && shard.is_empty_whole_keyspace_range() {
             self.on_clear_columnar(None);
         }
     }

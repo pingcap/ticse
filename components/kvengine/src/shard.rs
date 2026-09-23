@@ -3414,11 +3414,14 @@ impl Shard {
         self.get_estimated_size() == 0
     }
 
-    /// Whether a whole transactional keyspace has no remaining row data.
-    /// Callers must also fence pending Raft application before clearing
-    /// metadata.
-    pub fn is_empty_whole_keyspace(&self) -> bool {
-        if !api_version::api_v2::is_whole_keyspace_range(&self.outer_start, &self.outer_end) {
+    /// Whether a range spanning one or more whole transactional keyspaces has
+    /// no row data. Callers must also fence pending Raft application before
+    /// clearing metadata.
+    pub fn is_empty_whole_keyspace_range(&self) -> bool {
+        if !api_version::api_v2::is_one_or_multi_whole_keyspace_range(
+            &self.outer_start,
+            &self.outer_end,
+        ) {
             return false;
         }
         let data = self.get_data();
