@@ -11,6 +11,7 @@ const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4; // Number of threads for each TPCC workload.
 pub(crate) const TPCC_COMMAND_TIMEOUT_ENV_KEY: &str = "TPCC_COMMAND_TIMEOUT";
+const TPCC_COMMAND_TIMEOUT_DEFAULT: Duration = Duration::from_secs(30);
 const FINAL_CHECK_RETRY_LIMIT: usize = 30;
 const FINAL_CHECK_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -200,24 +201,34 @@ fn final_check_targets(
     })
 }
 
-async fn retry_final_check<F, Fut, E>(tag: &str, mut check: F)
+async fn retry_final_check<F, Fut>(tag: &str, mut check: F)
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<(), E>>,
-    E: std::fmt::Debug,
+    Fut: Future<Output = test_cloud_server::tpc::Result<()>>,
 {
-    let mut retry = 0;
-    while retry <= FINAL_CHECK_RETRY_LIMIT {
-        retry += 1;
+    let mut retries = 0;
+    loop {
         match check().await {
             Ok(()) => return,
+            Err(err) if !should_retry_final_check(err.as_ref()) => {
+                panic!("{} final check timed out: {:?}", tag, err);
+            }
+            Err(err) if retries == FINAL_CHECK_RETRY_LIMIT => {
+                panic!("{} final check retry limit exceeded: {:?}", tag, err);
+            }
             Err(err) => {
+                retries += 1;
                 info!("{} final check failed, retry", tag; "err" => ?err);
                 tokio::time::sleep(FINAL_CHECK_RETRY_INTERVAL).await;
             }
         }
     }
-    panic!("tpcc: final check retry limit exceeded");
+}
+
+fn should_retry_final_check(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_none_or(|err| err.kind() != std::io::ErrorKind::TimedOut)
 }
 
 pub(crate) fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
@@ -227,13 +238,12 @@ pub(crate) fn db_name_by_tpc_idx(tpc_idx: usize) -> String {
 /// Returns the timeout of TPC-C commands (prepare/run/check).
 ///
 /// The timeout can be overridden by the `TPCC_COMMAND_TIMEOUT` env (a readable
-/// duration, e.g. "600s"); otherwise 300 seconds is used.
+/// duration, e.g. "600s"); otherwise 30 seconds is used.
 pub(crate) fn tpcc_command_timeout() -> Duration {
     std::env::var(TPCC_COMMAND_TIMEOUT_ENV_KEY)
         .ok()
-        .map(|value| value.parse::<ReadableDuration>().unwrap())
-        .unwrap_or(ReadableDuration::secs(300))
-        .0
+        .map(|value| value.parse::<ReadableDuration>().unwrap().0)
+        .unwrap_or(TPCC_COMMAND_TIMEOUT_DEFAULT)
 }
 
 pub(crate) fn check_tpc_binary(tpc_bin: &str) {
@@ -258,4 +268,42 @@ pub(crate) fn check_tpc() {
         tpc_txns,
         threshold
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_final_check_timeout_stops_after_one_attempt() {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let task_attempts = attempts.clone();
+        let task = tokio::spawn(async move {
+            retry_final_check("test", || {
+                task_attempts.fetch_add(1, Ordering::Relaxed);
+                std::future::ready(Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "go-tpc timed out",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>))
+            })
+            .await;
+        });
+
+        assert!(task.await.unwrap_err().is_panic());
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_final_check_transient_error_is_retryable() {
+        let transient = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert!(should_retry_final_check(&transient));
+    }
+
+    #[test]
+    fn test_tpcc_command_timeout_default() {
+        assert_eq!(TPCC_COMMAND_TIMEOUT_DEFAULT, Duration::from_secs(30));
+    }
 }
