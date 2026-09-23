@@ -290,8 +290,16 @@ Apply batching.
 - `ApplyFuture` uses explicit yielding to avoid a single region monopolizing apply threads.
 
 IO batching.
-- `IoWorker` merges multiple write batches into one persist call.
+- `IoWorker` merges multiple persistence units into one persist call.
 - This reduces fsync frequency and write amplification.
+- With `io_worker_keyspace_fairness`, `persist_states` splits ordinary work
+  into per-peer `PersistUnit`s and the IO worker selects the smallest
+  keyspace virtual time. Selection immediately charges the full estimated
+  encoded byte size, subject to a small minimum cost.
+- Per-keyspace FIFO order is retained. A finite physical batch bounds how much
+  already-selected work can run ahead of a newly arriving keyspace.
+- Split, commit-merge, dependent-removal, and unknown-keyspace work remain
+  barriers. Work before a barrier drains first, and no work after it can pass.
 
 Backpressure points.
 - Peer and store channels are bounded by `channel_capacity` or worker specific limits.
@@ -466,11 +474,16 @@ Persistence is split between the raft loop and the IO worker.
 
 In raft thread persistence.
 - `RaftContext` collects `raft_wb` and `persist_readies` per batch.
-- `persist_states` applies the write batch to rfengine and sends an `IoTask`.
-- `IoTask` contains persisted readies and merged write batches.
+- `persist_states` applies the write batch to rfengine and sends one or more
+  `PersistUnit`s. A unit owns the write batch fragment, persisted readies,
+  trackers, post-persist dependency work, and a shared pressure ticket.
+- Cross-peer atomic state changes remain one barrier unit.
 
 IO worker flow.
-- `IoWorker` receives `IoTask` and merges write batches.
+- `IoWorker` receives persistence units and merges selected write batches.
+- The default path is FIFO. The optional keyspace-fair path uses byte-based
+  virtual time; idle keyspaces rejoin with bounded credit while oversized
+  units retain their full debt.
 - It persists a combined batch via `rfengine::RfEngine::persist`.
 - It sends raft messages after persistence to avoid sending unpersisted logs.
 - It returns `PeerMsg::Persisted` to the raft worker for each ready.
@@ -484,7 +497,8 @@ Why persistence is split.
 ## Apply pipeline (applier and apply pool)
 
 Adaptive foreground admission observes, but never gates, committed engine work.
-`IoTask` owns a `write_pressure.wal` ticket from enqueue until persistence.
+Each original raft batch owns a `write_pressure.wal` ticket from enqueue until
+all of its persistence units finish. Units share the ticket through clones.
 Immediately before its existing intentional batching sleep, the single IO worker
 records the planned sleep interval in the same tracker. WAL pressure age excludes
 overlap with at most that one interval; older-cycle backlog and oversleep still

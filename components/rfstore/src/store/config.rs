@@ -698,6 +698,20 @@ pub struct Config {
     /// efficiency.
     pub raft_worker_max_batch_size: ReadableSize,
 
+    /// Schedule independently persistable Raft IO work fairly by keyspace.
+    /// This startup-only feature preserves the original FIFO path when off.
+    #[online_config(skip)]
+    pub io_worker_keyspace_fairness: bool,
+
+    /// Minimum byte cost charged to a keyspace for one persistence unit.
+    #[online_config(skip)]
+    pub io_worker_fairness_min_cost: ReadableSize,
+
+    /// Maximum virtual-time credit retained by an idle keyspace when it
+    /// becomes active again.
+    #[online_config(skip)]
+    pub io_worker_fairness_max_vt_lag: ReadableSize,
+
     /// The minimum duration for IO worker to write data (ms).
     /// Used to avoid too frequent writes and reduce write amplification in
     /// next-gen engine.
@@ -902,6 +916,9 @@ impl Default for Config {
             // worker.
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
+            io_worker_keyspace_fairness: false,
+            io_worker_fairness_min_cost: ReadableSize::kb(4),
+            io_worker_fairness_max_vt_lag: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
             channel_capacity: 40960,
             enable_inner_key_offset: false,
@@ -1193,6 +1210,18 @@ impl Config {
             ));
         }
 
+        if self.io_worker_fairness_min_cost.0 == 0 {
+            return Err(box_err!(
+                "io-worker-fairness-min-cost should be greater than 0"
+            ));
+        }
+        if self.io_worker_fairness_max_vt_lag < self.io_worker_fairness_min_cost {
+            return Err(box_err!(
+                "io-worker-fairness-max-vt-lag should be greater than or equal to \
+                 io-worker-fairness-min-cost"
+            ));
+        }
+
         // As the nextgen apply thread does not involve IO anymore, we set the pool size
         // limit to MAX(2, CPU_CORES/2) to avoid creating useless threads.
         let limit = get_max_apply_pool_size();
@@ -1445,6 +1474,37 @@ mod tests {
 
         assert_eq!(cfg.apply_batch_system, default_cfg.apply_batch_system);
         assert_eq!(cfg.store_batch_system, default_cfg.store_batch_system);
+    }
+
+    #[test]
+    fn test_io_worker_keyspace_fairness_defaults_and_validation() {
+        let mut cfg = Config::default();
+        assert!(!cfg.io_worker_keyspace_fairness);
+        assert_eq!(cfg.io_worker_fairness_min_cost, ReadableSize::kb(4));
+        assert_eq!(cfg.io_worker_fairness_max_vt_lag, ReadableSize::mb(1));
+
+        cfg.io_worker_fairness_min_cost = ReadableSize(0);
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("fairness-min-cost"));
+
+        cfg.io_worker_fairness_min_cost = ReadableSize::kb(8);
+        cfg.io_worker_fairness_max_vt_lag = ReadableSize::kb(4);
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("fairness-max-vt-lag"));
     }
 
     #[test]

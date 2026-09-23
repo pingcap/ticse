@@ -2878,6 +2878,7 @@ fn test_preprocess_restore_shard_respects_scene() {
         let router = raft_ctx.global.router.clone();
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = Vec::new();
+        let mut persist_barrier = false;
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
@@ -2898,6 +2899,7 @@ fn test_preprocess_restore_shard_respects_scene() {
             raft: &raft,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
+            persist_barrier: &mut persist_barrier,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,

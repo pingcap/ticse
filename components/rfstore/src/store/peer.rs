@@ -2442,6 +2442,7 @@ impl Peer {
             region_id: self.region_id,
             ready_number: ready.number(),
             peer_id: self.peer_id(),
+            keyspace_id: self.keyspace_id,
             _commit_idx: self.get_store().commit_index(),
             raft_messages: persist_messages,
         });
@@ -3147,6 +3148,9 @@ impl PreprocessRef<'_> {
             shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
+        // A split writes the parent and its new children as one atomic Raft
+        // engine batch. Keep it as an ordering barrier for fair scheduling.
+        *ctx.persist_barrier = true;
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(&split, entry.index, RAFT_INIT_LOG_INDEX);
         let mut cs = shard_meta.to_change_set();
@@ -3367,6 +3371,9 @@ impl PreprocessRef<'_> {
         entry: &Entry,
         req: &RaftCmdRequest,
     ) {
+        // Commit-merge persists the target update and source tombstone
+        // atomically, potentially across keyspaces while metadata converges.
+        *ctx.persist_barrier = true;
         let commit_merge = req.get_admin_request().get_commit_merge();
         let source_region = commit_merge.get_source();
         let source_peer_id = get_peer_id_by_store_id(source_region, self.peer.store_id).unwrap();
@@ -5740,6 +5747,9 @@ pub struct PreprocessContext<'a> {
     pub raft: &'a rfengine::RfEngine,
     pub raft_wb: &'a mut rfengine::WriteBatch,
     pub remove_dependents: &'a mut Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
+    /// Whether this preprocessing batch contains cross-peer state that must be
+    /// persisted without reordering or splitting.
+    pub persist_barrier: &'a mut bool,
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
     pub destroying: &'a mut std::collections::HashSet<u64>,
@@ -5753,6 +5763,7 @@ impl<'a> PreprocessContext<'a> {
             raft: &raft_ctx.global.engines.raft,
             raft_wb: &mut raft_ctx.raft_wb,
             remove_dependents: &mut raft_ctx.remove_dependents,
+            persist_barrier: &mut raft_ctx.persist_barrier,
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
             destroying: &mut raft_ctx.global.destroying,
@@ -5784,6 +5795,7 @@ impl<'a> PreprocessContext<'a> {
     // Remove dependent will be done after preprocess is persisted.
     // See https://github.com/tidbcloud/cloud-storage-engine/issues/1540.
     pub fn add_remove_dependent(&mut self, parent_id: u64, dependent_id: u64) {
+        *self.persist_barrier = true;
         self.remove_dependents.push((parent_id, dependent_id));
     }
 
@@ -5921,6 +5933,7 @@ mod tests {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
         let mut raft_wb = rfengine::WriteBatch::new();
         let mut remove_dependents = vec![];
+        let mut persist_barrier = false;
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
@@ -5931,6 +5944,7 @@ mod tests {
             raft: &engines.raft,
             raft_wb: &mut raft_wb,
             remove_dependents: &mut remove_dependents,
+            persist_barrier: &mut persist_barrier,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
             destroying: &mut destroying,

@@ -579,6 +579,17 @@
 ## `kvengine.enable-crossbeam-memtable = true`.
 # raft-entry-max-size = "16MB"
 
+## Schedule independently persistable Raft IO work fairly across keyspaces.
+## This is a startup-only experimental switch. Unknown or cross-peer lifecycle
+## work remains an ordering barrier.
+# io-worker-keyspace-fairness = false
+
+## Minimum byte cost charged to one keyspace for a persistence unit.
+# io-worker-fairness-min-cost = "4KB"
+
+## Maximum virtual-time credit retained when an idle keyspace becomes active.
+# io-worker-fairness-max-vt-lag = "1MB"
+
 ## Interval to compact unnecessary Raft log.
 # raft-log-compact-sync-interval = "2s"
 

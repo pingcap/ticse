@@ -361,13 +361,17 @@ impl fmt::Debug for StoreMsg {
 pub struct PersistReady {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
+    pub(crate) keyspace_id: u32,
     pub(crate) ready_number: u64,
     pub(crate) _commit_idx: u64,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 
-/// IOTask contains I/O tasks which need to be persisted to raft db.
-pub(crate) struct IoTask {
+/// One independently schedulable unit of Raft persistence work.
+pub(crate) struct PersistUnit {
+    /// `None` marks an ordering barrier that must retain its position relative
+    /// to all surrounding persistence work.
+    pub(crate) keyspace_id: Option<u32>,
     pub(crate) pressure_ticket: kvengine::write_pressure::WorkTicket,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
@@ -377,7 +381,7 @@ pub(crate) struct IoTask {
 }
 
 pub(crate) enum IoWorkerTask {
-    IoTask(IoTask),
+    PersistUnits(Vec<PersistUnit>),
     UpdateConfig {
         max_batch_size: Option<usize>,
         min_write_duration: Option<Duration>,
