@@ -1458,6 +1458,10 @@ Why:
   grows when the periodic reporter applies a memory-cap increase but remains
   at its high-water mark after decreases; active S3-FIFO trimming enforces the
   lower live cache cap without revoking in-use permits.
+- A spawned DFS segment read owns its concurrency permits, memory reservation
+  and IO charge until the download finishes, even if its caller is cancelled.
+  Its result carries the memory permit with the bytes until cache admission or
+  drop. Cancelling a waiter must not refund resources still used by a download.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
