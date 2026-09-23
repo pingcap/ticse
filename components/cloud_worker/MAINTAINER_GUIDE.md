@@ -452,7 +452,9 @@ Key metrics:
 - Request and failure metrics use bounded top-level request types and
   stage-oriented reasons; pre-admission classification only reads `Request::tp`.
 - Fair-execution cancellation uses failure reason `cancelled`, separate from
-  `process_error`. It still contributes to the terminal failure total.
+  `process_error`. Execution and HTTP cancellation share one atomic decision
+  for the terminal outcome and failure reason. The first recorded result wins,
+  even if a disconnect races the final execution poll. OFF records directly.
 - Completed scan work is recorded before RU discounting. HTTP request and stage
   duration histograms retain their success-path semantics.
 

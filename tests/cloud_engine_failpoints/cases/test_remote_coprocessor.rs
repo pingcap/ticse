@@ -820,6 +820,143 @@ fn remote_cop_failures(reason: &str) -> f64 {
         .sum()
 }
 
+fn remote_cop_outcomes(outcome: &str) -> f64 {
+    prometheus::gather()
+        .iter()
+        .filter(|family| family.get_name() == "tikv_worker_remote_cop_requests_total")
+        .flat_map(|family| family.get_metric())
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .all(|label| match label.get_name() {
+                    "request_type" => label.get_value() == "dag",
+                    "outcome" => label.get_value() == outcome,
+                    _ => true,
+                })
+        })
+        .map(|metric| metric.get_counter().get_value())
+        .sum()
+}
+
+#[test]
+fn test_http_worker_disconnect_racing_completion_records_one_outcome() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    for fairness in [false, true] {
+        for (response_error, response_first) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let storage = if response_error {
+                WorkerSnapshot::Ia
+            } else {
+                WorkerSnapshot::Memtable
+            };
+            let fixture = WorkerHttpFixture::with_execution(fairness, storage, 2, 4, REQ_TYPE_DAG);
+            let gate = OperationGate::new();
+            let paused = gate.0.clone();
+            let entered = AtomicBool::new(false);
+            let (started, started_rx) = mpsc::channel();
+            let (disconnected, disconnected_rx) = mpsc::channel();
+            let (cancelled_response, cancelled_response_rx) = mpsc::channel();
+            let guard = FailpointGuard::new()
+                .cfg_callback(
+                    if response_first {
+                        "worker_cop_after_record_outcome"
+                    } else {
+                        "worker_cop_before_record_outcome"
+                    },
+                    move || {
+                        // Pause execution, but allow the competing HTTP
+                        // cancellation branch to make its metric decision.
+                        if !entered.swap(true, Ordering::Relaxed) {
+                            started.send(()).unwrap();
+                            OperationGate::wait(&paused);
+                        }
+                    },
+                )
+                .cfg_callback("worker_cop_http_waiter_dropped", move || {
+                    let _ = disconnected.send(());
+                })
+                .cfg_callback("worker_cop_after_record_execution_error", move || {
+                    let _ = cancelled_response.send(());
+                });
+            let _guard = if response_error {
+                guard.cfg("prefetch_ia_remote_segments_err", "return")
+            } else {
+                guard
+            };
+            let successes = remote_cop_outcomes("success");
+            let failures = remote_cop_outcomes("failure");
+            let cancelled = remote_cop_failures("cancelled");
+            let prefetch_errors = remote_cop_failures("prefetch_error");
+            let request = fixture.connect(1);
+            started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // The task is inside its final poll (after the success-path check).
+            // Let the HTTP handler finish its disconnect branch before this
+            // poll returns, covering either order of terminal accounting.
+            drop(request);
+            disconnected_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            if fairness {
+                cancelled_response_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            gate.release();
+            must_wait(
+                || worker_gauge("tikv_worker_remote_cop_processing_requests_counter") == 0.0,
+                5,
+                || "disconnected request did not finish its final poll".to_owned(),
+            );
+            must_wait(
+                || worker_gauge("tikv_unified_read_pool_running_tasks") == 0.0,
+                5,
+                || "disconnected request remained in the fair pool".to_owned(),
+            );
+            let cancellation_wins = fairness && !response_first;
+            assert_eq!(
+                remote_cop_outcomes("success") - successes,
+                if cancellation_wins || response_error {
+                    0.0
+                } else {
+                    1.0
+                },
+                "fairness={fairness}, response_error={response_error}, response_first={response_first}"
+            );
+            assert_eq!(
+                remote_cop_outcomes("failure") - failures,
+                if cancellation_wins || response_error {
+                    1.0
+                } else {
+                    0.0
+                },
+                "fairness={fairness}, response_error={response_error}, response_first={response_first}"
+            );
+            assert_eq!(
+                remote_cop_failures("cancelled") - cancelled,
+                if cancellation_wins { 1.0 } else { 0.0 },
+                "fairness={fairness}, response_error={response_error}, response_first={response_first}"
+            );
+            assert_eq!(
+                remote_cop_failures("prefetch_error") - prefetch_errors,
+                if !cancellation_wins && response_error {
+                    1.0
+                } else {
+                    0.0
+                },
+                "fairness={fairness}, response_error={response_error}, response_first={response_first}"
+            );
+            assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+        }
+    }
+}
+
 #[test]
 fn test_http_worker_idle_pool_runs_queue_maintenance() {
     let _clock = FailpointGuard::new().cfg("yatp_keyspace_now_secs", "return(100)");
