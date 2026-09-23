@@ -92,8 +92,6 @@ const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
 const TIDB_STATUS_PORT_DEFAULT: u16 = 10080;
-const TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY: &str = "TIDB_CONN_ACQUIRE_TIMEOUT";
-const TIDB_CONN_ACQUIRE_TIMEOUT_DEFAULT: ReadableDuration = ReadableDuration::secs(30);
 pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // TODO: improve the efficiency of TiDB start up.
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
@@ -1112,9 +1110,9 @@ impl ConnectTidbOptions {
 }
 
 fn tidb_conn_acquire_timeout() -> Duration {
-    std::env::var(TIDB_CONN_ACQUIRE_TIMEOUT_ENV_KEY)
+    std::env::var("TIDB_CONN_ACQUIRE_TIMEOUT")
         .map(|value| value.parse::<ReadableDuration>().unwrap())
-        .unwrap_or(TIDB_CONN_ACQUIRE_TIMEOUT_DEFAULT)
+        .unwrap_or(ReadableDuration::secs(30))
         .0
 }
 

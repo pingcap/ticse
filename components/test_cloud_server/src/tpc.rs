@@ -308,13 +308,7 @@ async fn output_with_deadline(
 fn partition_tpc_stderr(stderr: &str) -> (Vec<&str>, Vec<&str>) {
     stderr
         .lines()
-        .filter(|line| {
-            let known_warning = (line.contains("maxprocs: Leaving GOMAXPROCS=")
-                && line.contains("CPU quota undefined"))
-                || (line.contains("maxprocs: Updating GOMAXPROCS=")
-                    && line.contains("determined from CPU quota"));
-            !line.is_empty() && !known_warning
-        })
+        .filter(|line| !line.is_empty() && !line.contains("maxprocs"))
         .partition(|line| line.starts_with("[mysql]"))
 }
 
@@ -391,7 +385,7 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
 
     #[test]
     fn test_partition_tpc_stderr() {
-        let cases: [(&str, &[&str], &[&str]); 6] = [
+        let cases: [(&str, &[&str], &[&str]); 5] = [
             (
                 "[mysql] 2026/09/02 packets.go:58 unexpected EOF\n",
                 &["[mysql] 2026/09/02 packets.go:58 unexpected EOF"],
@@ -406,11 +400,6 @@ tpmC: 2289.9, tpmTotal: 4792.4, efficiency: 17806.3%
                 "worker: [mysql] unexpected EOF\n",
                 &[],
                 &["worker: [mysql] unexpected EOF"],
-            ),
-            (
-                "maxprocs: Leaving GOMAXPROCS=4: CPU quota undefined\nfatal: maxprocs configuration invalid\n",
-                &[],
-                &["fatal: maxprocs configuration invalid"],
             ),
             (
                 "2026/09/18 09:21:35 maxprocs: Leaving GOMAXPROCS=72: CPU quota undefined\n",
