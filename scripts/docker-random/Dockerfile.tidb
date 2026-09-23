@@ -59,7 +59,6 @@ ENV PD_NEXTGEN_BIN=/pd-server-nextgen
 COPY --from=go-tpc /go-tpc /go-tpc
 COPY --from=minio /usr/bin/minio /usr/bin/minio
 COPY --from=mc /usr/bin/mc /usr/bin/mc
-COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
 ENV TPC_BIN=/go-tpc
 
 FROM common AS with-tidb
@@ -69,9 +68,11 @@ ENV TIFLASH_BIN=/tiflash/tiflash
 FROM common AS replication
 COPY --from=rep-cdc /cdc /rep-cdc
 COPY --from=rep-pd /pd-server /rep-pd-server
+COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
 ENV REP_PD_BIN=/rep-pd-server
 ENV REP_CDC_BIN=/rep-cdc
 
 FROM common AS cdc
 COPY --from=ticdc-nextgen /cdc /cdc-nextgen
+COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
 ENV CDC_NEXTGEN_BIN=/cdc-nextgen
