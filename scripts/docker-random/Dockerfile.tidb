@@ -1,7 +1,7 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIFLASH_VERSION=master-nextgen
-ARG REP_COMPONENT_VERSION=v8.5.3
+ARG REP_COMPONENT_VERSION=v8.5.7
 ARG NEXTGEN_VERSION=master-nextgen
 
 # https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
