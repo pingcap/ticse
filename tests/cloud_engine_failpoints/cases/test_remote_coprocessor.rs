@@ -5,6 +5,7 @@ use std::{sync::Mutex, thread::sleep, time::Duration};
 use api_version::ApiV2;
 use kvengine::WRITE_CF;
 use kvproto::coprocessor::KeyRange;
+use pd_client::PdClient;
 use protobuf::Message;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -377,11 +378,16 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let memory_held = gauge("tikv_worker_memory_limiter_current_used");
     assert!(memory_held > 0.0);
+    let cancelled = remote_cop_failures("cancelled");
     drop(stream);
     must_wait(
-        || gauge("tikv_worker_remote_cop_processing_requests_counter") == 0.0,
+        || remote_cop_failures("cancelled") == cancelled + 1.0,
         5,
         || "HTTP disconnect did not cancel the handler".to_string(),
+    );
+    assert_eq!(
+        gauge("tikv_worker_remote_cop_processing_requests_counter"),
+        1.0
     );
     assert_eq!(running(), 1);
     assert_eq!(
@@ -395,6 +401,11 @@ fn test_http_worker_fairness_saturation_and_queued_expiry() {
         || "cancelled fair task did not drain".to_string(),
     );
     assert_eq!(gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    assert_eq!(
+        gauge("tikv_worker_remote_cop_processing_requests_counter"),
+        0.0
+    );
+    assert_eq!(remote_cop_failures("cancelled"), cancelled + 1.0);
     assert_eq!(runtime.block_on(send(30_000)).0.status, StatusCode::OK);
     cluster.stop();
 }
@@ -440,6 +451,14 @@ enum WorkerSnapshot {
     Memtable,
     Sst,
     Ia,
+    IaBlob,
+    IaEncrypted,
+}
+
+impl WorkerSnapshot {
+    fn uses_ia(self) -> bool {
+        matches!(self, Self::Ia | Self::IaBlob | Self::IaEncrypted)
+    }
 }
 
 struct WorkerHttpFixture {
@@ -452,11 +471,41 @@ struct WorkerHttpFixture {
 
 impl WorkerHttpFixture {
     fn new(fairness: bool, storage: WorkerSnapshot, global_concurrency: usize) -> Self {
+        Self::with_execution(
+            fairness,
+            storage,
+            global_concurrency,
+            4,
+            tikv::coprocessor::REQ_TYPE_ANALYZE,
+        )
+    }
+
+    fn with_execution(
+        fairness: bool,
+        storage: WorkerSnapshot,
+        global_concurrency: usize,
+        threads: usize,
+        ia_request_type: i64,
+    ) -> Self {
         let (temp, oss, dfs_config) = prepare_dfs("worker-cancel");
         let node = alloc_node_id();
         let pd = PdWrapper::new_test(1, &SecurityConfig::default(), None);
         let mut cluster = ServerClusterBuilder::new(vec![node], |_, conf| {
             conf.dfs = dfs_config.clone();
+            if storage == WorkerSnapshot::IaEncrypted {
+                conf.security = super::new_security_config();
+            }
+            if storage == WorkerSnapshot::IaBlob {
+                conf.kvengine.blob_table_build_options.min_blob_size = 1;
+                conf.kvengine
+                    .blob_table_build_options
+                    .target_blob_table_size = 1;
+                conf.kvengine.per_keyspace_configs = vec![kvengine::KvEnginePerKeyspaceConfig {
+                    keyspace: 1,
+                    split_size_factor: 1.0,
+                    enable_blob: true,
+                }];
+            }
             if storage != WorkerSnapshot::Memtable {
                 conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(4);
             }
@@ -467,7 +516,7 @@ impl WorkerHttpFixture {
         let mut options = TikvWorkerOptions {
             // Two response encoders may be paused while other handlers wait
             // for permits. These waits must not depend on a free encoder thread.
-            threads_cnt: 4,
+            threads_cnt: threads,
             coprocessor_concurrency_factors: Some((global_concurrency as f64 / cores, 2.0 / cores)),
             coprocessor_keyspace_metrics: true,
             ia_segment_size: 4096,
@@ -475,7 +524,7 @@ impl WorkerHttpFixture {
         };
         options.coprocessor_fairness.enabled = fairness;
         options.coprocessor_fairness.max_tasks_per_keyspace = 2;
-        if storage != WorkerSnapshot::Ia {
+        if !storage.uses_ia() {
             options.disable_ia();
         }
         cluster.start_tikv_workers(alloc_node_id_vec(1), options);
@@ -491,9 +540,42 @@ impl WorkerHttpFixture {
             500
         };
         for keyspace in [1, 2] {
+            if keyspace == 1 && storage == WorkerSnapshot::IaEncrypted {
+                cluster
+                    .get_pd_client()
+                    .set_keyspace_encryption(
+                        keyspace,
+                        cloud_encryption::KeyspaceEncryptionConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
             client.split_keyspace(keyspace);
+            if keyspace == 1 && storage == WorkerSnapshot::IaEncrypted {
+                must_wait(
+                    || {
+                        cluster
+                            .get_kvengine(node)
+                            .get_all_shard_stats()
+                            .iter()
+                            .any(|stats| stats.keyspace == keyspace && stats.encryption)
+                    },
+                    30,
+                    || "encryption must be ready before writing the fixture".to_owned(),
+                );
+            }
+            // Keep the second keyspace in memtables. With IA disabled, a
+            // previous request does not cache full snapshot files, so warming
+            // it cannot make a later request independent of paused DFS IO.
+            let keyspace_rows = if keyspace == 2 && storage != WorkerSnapshot::Memtable {
+                1
+            } else {
+                rows
+            };
             client.put_kv(
-                0..rows,
+                0..keyspace_rows,
                 |i| build_row_key(keyspace, &schema, &mut eval.lock().unwrap(), i),
                 |i| build_row_val(&schema, &mut eval.lock().unwrap(), i),
             );
@@ -502,33 +584,26 @@ impl WorkerHttpFixture {
         if storage != WorkerSnapshot::Memtable {
             must_wait(
                 || {
-                    [1, 2].iter().all(|keyspace| {
-                        engine.get_all_shard_stats().iter().any(|s| {
-                            s.keyspace == *keyspace
-                                && (s.l0_table_count > 0
-                                    || s.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0))
-                        })
+                    engine.get_all_shard_stats().iter().any(|s| {
+                        s.keyspace == 1
+                            && (s.l0_table_count > 0
+                                || s.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0))
                     })
                 },
                 30,
                 || "snapshot has no flushed files".to_owned(),
             );
         }
-        if storage == WorkerSnapshot::Ia {
+        if storage.uses_ia() {
             let dfs = cluster.get_dfs().unwrap();
             let pd = cluster.get_pd_client();
             let ready = || {
-                [1, 2].iter().all(|keyspace| {
-                    engine.get_all_shard_stats().iter().any(|s| {
-                        s.keyspace == *keyspace
-                            && s.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
-                    })
+                engine.get_all_shard_stats().iter().any(|s| {
+                    s.keyspace == 1 && s.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
                 })
             };
             for _ in 0..40 {
-                for keyspace in [1, 2] {
-                    request_major_compaction(dfs.get_runtime(), pd.as_ref(), keyspace);
-                }
+                request_major_compaction(dfs.get_runtime(), pd.as_ref(), 1);
                 sleep(Duration::from_millis(250));
                 if ready() {
                     break;
@@ -549,18 +624,32 @@ impl WorkerHttpFixture {
             let mut range = KeyRange::new();
             range.set_start(start);
             range.set_end(end);
-            if storage == WorkerSnapshot::Ia {
+            if storage.uses_ia() {
                 let shard = engine
                     .get_shard(client.get_region_id(range.get_start()))
                     .unwrap();
                 let class: schema::schema::StorageClassSpec =
                     schema::schema::StorageClass::Ia.into();
                 shard.set_property(kvengine::STORAGE_CLASS_KEY, &class.marshal());
+                if keyspace == 1 && storage == WorkerSnapshot::IaEncrypted {
+                    assert!(
+                        shard.get_property(kvengine::ENCRYPTION_KEY).is_some(),
+                        "fixture must contain encrypted files"
+                    );
+                }
             }
             let ts = client.get_ts().into_inner();
             let (mem, snap, context) = client
                 .get_memtable_snapshot(None, ts, vec![range.clone()])
                 .unwrap();
+            if keyspace == 1 && storage == WorkerSnapshot::IaBlob {
+                let mut changes = kvenginepb::ChangeSet::default();
+                changes.merge_from_bytes(&snap).unwrap();
+                assert!(
+                    !changes.get_snapshot().get_blob_creates().is_empty(),
+                    "fixture must contain blob files"
+                );
+            }
             let mut request = kvproto::coprocessor::Request::new();
             request.set_context(context);
             request.mut_context().set_keyspace_id(keyspace);
@@ -572,7 +661,7 @@ impl WorkerHttpFixture {
             request.set_ranges(vec![range].into());
             request.set_tp(REQ_TYPE_DAG);
             request.set_data(dag.write_to_bytes().unwrap());
-            if storage == WorkerSnapshot::Ia {
+            if storage.uses_ia() && ia_request_type == tikv::coprocessor::REQ_TYPE_ANALYZE {
                 // Analyze skips DAG prefetch, so cold data-segment IO takes
                 // place inside the coprocessor execution future.
                 let columns = dag
@@ -590,6 +679,13 @@ impl WorkerHttpFixture {
                 analyze.set_col_req(column_req);
                 request.set_tp(tikv::coprocessor::REQ_TYPE_ANALYZE);
                 request.set_data(analyze.write_to_bytes().unwrap());
+            }
+            if storage.uses_ia() && ia_request_type == tikv::coprocessor::REQ_TYPE_CHECKSUM {
+                let mut checksum = tipb::ChecksumRequest::default();
+                checksum.set_scan_on(tipb::ChecksumScanOn::Table);
+                checksum.set_algorithm(tipb::ChecksumAlgorithm::Crc64Xor);
+                request.set_tp(tikv::coprocessor::REQ_TYPE_CHECKSUM);
+                request.set_data(checksum.write_to_bytes().unwrap());
             }
             requests.push((request, mem, snap));
         }
@@ -612,18 +708,27 @@ impl WorkerHttpFixture {
     }
 
     fn send(&self, keyspace: u32) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
+        self.send_with_accept(keyspace, false)
+    }
+
+    fn send_with_accept(
+        &self,
+        keyspace: u32,
+        accept_pb: bool,
+    ) -> tokio::task::JoinHandle<(http::StatusCode, bytes::Bytes)> {
         let body = self.body(keyspace);
         let url = format!(
             "http://{}/coprocessor",
             self.cluster.tikv_worker_endpoints()[0]
         );
         self.runtime.spawn(async move {
+            let mut request = http::Request::post(url);
+            if accept_pb {
+                request =
+                    request.header(http::header::ACCEPT, tikv_util::http::CONTENT_TYPE_PROTOBUF);
+            }
             let response = hyper::Client::new()
-                .request(
-                    http::Request::post(url)
-                        .body(hyper::Body::from(body))
-                        .unwrap(),
-                )
+                .request(request.body(hyper::Body::from(body)).unwrap())
                 .await
                 .unwrap();
             let status = response.status();
@@ -799,6 +904,77 @@ fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
 }
 
 #[test]
+fn test_http_worker_snapshot_error_after_cancel_or_deadline_preserves_outcome() {
+    use std::sync::mpsc;
+
+    for deadline in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Sst, 2);
+        if deadline {
+            fixture.requests[0]
+                .0
+                .mut_context()
+                .set_max_execution_duration_ms(500);
+        }
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let (started, started_rx) = mpsc::channel();
+        let (disconnected, disconnected_rx) = mpsc::channel();
+        let _guard = FailpointGuard::new()
+            .cfg_callback("worker_cop_before_snapshot", move || {
+                started.send(()).unwrap();
+                OperationGate::wait(&paused);
+            })
+            .cfg("prepare_file_memory_limit_exceeded", "return")
+            .cfg_callback("worker_cop_http_waiter_dropped", move || {
+                let _ = disconnected.send(());
+            });
+        let cancelled = remote_cop_failures("cancelled");
+        let timeouts = remote_cop_failures("process_timeout");
+        let memory_errors = remote_cop_failures("memory_limiter");
+        let request = (!deadline).then(|| fixture.connect(1));
+        let response = deadline.then(|| fixture.send(1));
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        if deadline {
+            sleep(Duration::from_millis(600));
+        } else {
+            drop(request);
+            disconnected_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            must_wait(
+                || remote_cop_failures("cancelled") == cancelled + 1.0,
+                5,
+                || "disconnect was not counted".to_owned(),
+            );
+        }
+        // Preparation is still protected, even though cancellation or expiry
+        // has already happened. Its later failure must not replace that outcome.
+        assert_eq!(worker_gauge("tikv_unified_read_pool_running_tasks"), 1.0);
+        gate.release();
+        if let Some(response) = response {
+            let (status, body) = fixture.runtime.block_on(response).unwrap();
+            assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
+        }
+        must_wait(
+            || worker_gauge("tikv_unified_read_pool_running_tasks") == 0.0,
+            5,
+            || "failed snapshot preparation did not drain".to_owned(),
+        );
+        assert_eq!(remote_cop_failures("memory_limiter"), memory_errors);
+        assert_eq!(
+            remote_cop_failures("cancelled"),
+            if deadline { cancelled } else { cancelled + 1.0 }
+        );
+        assert_eq!(
+            remote_cop_failures("process_timeout"),
+            if deadline { timeouts + 1.0 } else { timeouts }
+        );
+        assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+    }
+}
+
+#[test]
 fn test_http_worker_permits_cover_response_encoding() {
     use std::sync::{
         Arc,
@@ -818,6 +994,13 @@ fn test_http_worker_permits_cover_response_encoding() {
             let _guard = FailpointGuard::new().cfg_callback(
                 "worker_cop_before_encode_response",
                 move || {
+                    assert_eq!(
+                        std::thread::current()
+                            .name()
+                            .unwrap()
+                            .starts_with("cop-worker"),
+                        fairness
+                    );
                     if observed.fetch_add(1, Ordering::SeqCst) < 2 {
                         entered.send(()).unwrap();
                         OperationGate::wait(&paused);
@@ -829,7 +1012,10 @@ fn test_http_worker_permits_cover_response_encoding() {
             for _ in 0..2 {
                 entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
             }
-            assert_eq!(worker_gauge("tikv_unified_read_pool_running_tasks"), 0.0);
+            assert_eq!(
+                worker_gauge("tikv_unified_read_pool_running_tasks"),
+                if fairness { 2.0 } else { 0.0 }
+            );
             let waiting = fixture.send(waiting_keyspace);
             must_wait(
                 || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
@@ -853,22 +1039,284 @@ fn test_http_worker_permits_cover_response_encoding() {
 }
 
 #[test]
+fn test_http_worker_deadline_at_preparation_boundaries_preserves_off_responses() {
+    use std::sync::mpsc;
+
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(500);
+        for phase in ["worker_cop_before_snapshot", "worker_cop_before_process"] {
+            for accept_pb in [false, true] {
+                let gate = OperationGate::new();
+                let paused = gate.0.clone();
+                let (entered, entered_rx) = mpsc::channel();
+                let _guard = FailpointGuard::new().cfg_callback(phase, move || {
+                    let tracked =
+                        tracker::get_tls_tracker_token() != tracker::INVALID_TRACKER_TOKEN;
+                    assert_eq!(tracked, fairness || phase != "worker_cop_before_snapshot");
+                    entered.send(()).unwrap();
+                    OperationGate::wait(&paused);
+                });
+                let reason = if !fairness && phase == "worker_cop_before_snapshot" {
+                    "snapshot_timeout"
+                } else {
+                    "process_timeout"
+                };
+                let timeouts = remote_cop_failures(reason);
+                let request = fixture.send_with_accept(1, accept_pb);
+                entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                sleep(Duration::from_millis(600));
+                gate.release();
+                let (status, body) = fixture.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(5), request)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                });
+                if fairness {
+                    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+                    if accept_pb {
+                        let mut response = kvproto::coprocessor::Response::default();
+                        response.merge_from_bytes(&body).unwrap();
+                        assert!(
+                            response.get_region_error().has_server_is_busy(),
+                            "{:?}",
+                            response
+                        );
+                    } else {
+                        assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
+                    }
+                } else {
+                    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+                    let expected = if phase == "worker_cop_before_snapshot" {
+                        "construct snapshot timeout"
+                    } else {
+                        "before process timeout"
+                    };
+                    assert_eq!(body.as_ref(), expected.as_bytes());
+                }
+                assert_eq!(remote_cop_failures(reason), timeouts + 1.0);
+                assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+                assert_eq!(
+                    worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
+                    0.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_http_worker_deadline_in_response_encoding_is_not_renewed() {
+    use std::sync::mpsc;
+    let mut fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Memtable, 2);
+    fixture.requests[0]
+        .0
+        .mut_context()
+        .set_max_execution_duration_ms(500);
+    let gate = OperationGate::new();
+    let paused = gate.0.clone();
+    let (encoding, encoding_rx) = mpsc::channel();
+    let _guard =
+        FailpointGuard::new().cfg_callback("worker_cop_before_encode_response", move || {
+            encoding.send(()).unwrap();
+            OperationGate::wait(&paused);
+        });
+    let timeouts = remote_cop_failures("process_timeout");
+    let process_errors = remote_cop_failures("process_error");
+    let request = fixture.send(1);
+    encoding_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    sleep(Duration::from_millis(600));
+    assert_eq!(worker_gauge("tikv_unified_read_pool_running_tasks"), 1.0);
+    gate.release();
+    let (status, body) = fixture.runtime.block_on(request).unwrap();
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
+    assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+    assert_eq!(remote_cop_failures("process_error"), process_errors);
+    must_wait(
+        || worker_gauge("tikv_unified_read_pool_running_tasks") == 0.0,
+        5,
+        || "expired encoder did not drain".to_owned(),
+    );
+    assert_eq!(worker_gauge("tikv_worker_memory_limiter_current_used"), 0.0);
+}
+
+#[test]
+fn test_http_worker_cold_io_leaves_single_yatp_thread_available() {
+    check_http_worker_cold_io(false);
+    check_http_worker_cold_io(true);
+}
+
+fn check_http_worker_cold_io(fairness: bool) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    use tikv::coprocessor::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM};
+
+    for (storage, request_type, phase) in [
+        (
+            WorkerSnapshot::Sst,
+            REQ_TYPE_DAG,
+            "worker_cop_before_snapshot",
+        ),
+        (
+            WorkerSnapshot::Ia,
+            REQ_TYPE_DAG,
+            "worker_cop_before_prefetch",
+        ),
+        (
+            WorkerSnapshot::Ia,
+            REQ_TYPE_ANALYZE,
+            "worker_cop_before_execute",
+        ),
+        (
+            WorkerSnapshot::Ia,
+            REQ_TYPE_CHECKSUM,
+            "worker_cop_before_execute",
+        ),
+        (
+            WorkerSnapshot::IaBlob,
+            REQ_TYPE_DAG,
+            "worker_cop_before_prefetch",
+        ),
+        (
+            WorkerSnapshot::IaBlob,
+            REQ_TYPE_ANALYZE,
+            "worker_cop_before_execute",
+        ),
+        (
+            WorkerSnapshot::IaEncrypted,
+            REQ_TYPE_DAG,
+            "worker_cop_before_prefetch",
+        ),
+        (
+            WorkerSnapshot::IaEncrypted,
+            REQ_TYPE_ANALYZE,
+            "worker_cop_before_execute",
+        ),
+    ] {
+        let fixture = WorkerHttpFixture::with_execution(fairness, storage, 4, 1, request_type);
+        // The victim's snapshot contains only memtables and needs no DFS IO.
+        let mut victim = kvenginepb::ChangeSet::default();
+        victim.merge_from_bytes(&fixture.requests[1].2).unwrap();
+        let snapshot = victim.get_snapshot();
+        assert!(snapshot.get_l0_creates().is_empty());
+        assert!(snapshot.get_table_creates().is_empty());
+        assert!(snapshot.get_blob_creates().is_empty());
+        assert!(!fixture.requests[1].1.is_empty());
+        fixture.finish(fixture.send(2));
+        let gate = OperationGate::new();
+        let paused = gate.0.clone();
+        let active = Arc::new(AtomicBool::new(false));
+        let in_phase = active.clone();
+        let (reading, reading_rx) = mpsc::channel();
+        let sync_reads = kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
+        let prepared = Arc::new(AtomicUsize::new(0));
+        let observed_prepared = prepared.clone();
+        let prefetched = Arc::new(AtomicUsize::new(0));
+        let observed_prefetched = prefetched.clone();
+        let _guard = FailpointGuard::new()
+            .cfg_callback(phase, move || {
+                assert_eq!(
+                    std::thread::current()
+                        .name()
+                        .unwrap()
+                        .starts_with("cop-worker"),
+                    fairness
+                );
+                active.store(true, Ordering::SeqCst);
+            })
+            .cfg_callback("remote_snapshot_prepare_on_caller", move || {
+                assert!(
+                    std::thread::current()
+                        .name()
+                        .unwrap()
+                        .starts_with("cop-worker")
+                );
+                observed_prepared.fetch_add(1, Ordering::SeqCst);
+            })
+            .cfg_callback("cop_prefetch_segment", move || {
+                assert_eq!(
+                    std::thread::current()
+                        .name()
+                        .unwrap()
+                        .starts_with("cop-worker"),
+                    fairness
+                );
+                observed_prefetched.fetch_add(1, Ordering::SeqCst);
+            })
+            .cfg_callback("mock_s3_before_get_object", move || {
+                if in_phase.load(Ordering::SeqCst) {
+                    let _ = reading.send(());
+                    // Pause the mock response without occupying its IO runtime.
+                    tokio::task::block_in_place(|| OperationGate::wait(&paused));
+                }
+            });
+        let cold = fixture.send(1);
+        reading_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            worker_gauge("tikv_unified_read_pool_running_tasks"),
+            if fairness { 1.0 } else { 0.0 }
+        );
+        assert!(worker_gauge("tikv_worker_memory_limiter_current_used") > 0.0);
+        let hot = fixture.send(2);
+        // A synchronous IA fallback would occupy the only YATP thread until
+        // the gate is released, so this request must complete first.
+        let (status, _) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), hot)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::OK);
+        gate.release();
+        fixture.finish(cold);
+        assert_eq!(
+            kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(),
+            sync_reads
+        );
+        assert_eq!(prepared.load(Ordering::SeqCst) > 0, fairness);
+        if storage.uses_ia() && request_type == REQ_TYPE_DAG {
+            assert!(prefetched.load(Ordering::SeqCst) > 0);
+        }
+    }
+}
+
+#[test]
 fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
-    check_http_worker_cancel_during_ia_read(false);
+    check_http_worker_cancel_during_ia_read(false, tikv::coprocessor::REQ_TYPE_ANALYZE);
 }
 
 #[test]
 fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
-    check_http_worker_cancel_during_ia_read(true);
+    check_http_worker_cancel_during_ia_read(true, tikv::coprocessor::REQ_TYPE_ANALYZE);
 }
 
-fn check_http_worker_cancel_during_ia_read(deadline: bool) {
+#[test]
+fn test_http_worker_cancel_during_prefetch_releases_resources_before_io_finishes() {
+    check_http_worker_cancel_during_ia_read(false, REQ_TYPE_DAG);
+}
+
+#[test]
+fn test_http_worker_deadline_during_prefetch_releases_resources_before_io_finishes() {
+    check_http_worker_cancel_during_ia_read(true, REQ_TYPE_DAG);
+}
+
+fn check_http_worker_cancel_during_ia_read(deadline: bool, request_type: i64) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
-    let mut fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Ia, 2);
+    let mut fixture =
+        WorkerHttpFixture::with_execution(true, WorkerSnapshot::Ia, 2, 1, request_type);
     if deadline {
         fixture.requests[0]
             .0
@@ -881,14 +1329,19 @@ fn check_http_worker_cancel_during_ia_read(deadline: bool) {
     let paused = gate.0.clone();
     let (reading, reading_rx) = mpsc::channel();
     let (disconnected, disconnected_rx) = mpsc::channel();
+    let phase = if request_type == REQ_TYPE_DAG {
+        "worker_cop_before_prefetch"
+    } else {
+        "worker_cop_before_execute"
+    };
     let _guard = FailpointGuard::new()
-        .cfg_callback("worker_cop_before_execute", move || {
+        .cfg_callback(phase, move || {
             executing.store(true, Ordering::SeqCst);
         })
         .cfg_callback("mock_s3_before_get_object", move || {
             if in_execution.load(Ordering::SeqCst) {
                 let _ = reading.send(());
-                OperationGate::wait(&paused);
+                tokio::task::block_in_place(|| OperationGate::wait(&paused));
             }
         })
         .cfg_callback("worker_cop_http_waiter_dropped", move || {

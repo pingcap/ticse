@@ -331,11 +331,14 @@ fn test_checksum(#[case] enable_ia: bool) {
     dag_test.check_ia();
 }
 
-#[test]
-fn test_ia_prefetch_on_yatp() {
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_ia_prefetch_on_yatp(#[case] prepare_on_caller: bool) {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(true);
+    dag_test.snap_ctx.prepare_on_caller = prepare_on_caller;
     dag_test.insert_rows(1000);
     dag_test.perform_major_compaction();
 
@@ -2753,6 +2756,7 @@ impl<'a> DagTest<'a> {
             txn_chunk_manager,
             ia_ctx: IaCtx::Disabled(cluster.get_kvengine(node_id).transition_limiter()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),

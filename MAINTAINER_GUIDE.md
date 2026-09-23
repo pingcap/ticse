@@ -324,9 +324,9 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
-The optional startup-only `coprocessor-fairness` executor moves the HTTP cop
-execution stage to a worker-owned keyspace-fair YATP pool with the same effective
-thread count. It keeps preparation and response IO on Tokio and adds no CPU cap.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
 The pool owns cancellation and drains tasks before Tokio/resource-metering
 shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 

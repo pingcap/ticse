@@ -6,14 +6,18 @@ use std::{
     collections::HashMap,
     future::Future,
     panic::AssertUnwindSafe,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
 
 use futures::{
     FutureExt,
-    future::{AbortHandle, Abortable, poll_fn},
+    future::{AbortHandle, Abortable, pending, poll_fn},
 };
 use kvproto::kvrpcpb::CommandPri;
 use tikv::{
@@ -209,24 +213,83 @@ impl Drop for CancelOnDrop {
     }
 }
 
+/// Snapshot construction awaits non-abortable blocking txn-file and IA-meta
+/// operations. Once started, it must drain before releasing resource owners.
+#[derive(Clone)]
+pub(crate) struct ExecutionControl {
+    phase: Arc<AtomicU8>,
+    abort: AbortHandle,
+    deadline: Deadline,
+}
+
+#[repr(u8)]
+// Queued -> Preparing (snapshot only) -> Executing (prefetch, scan, encode)
+// -> Finished. Queued/Executing can be cancelled. Preparing drains and checks
+// cancellation on exit. Finished has already selected its terminal outcome.
+enum ExecutionPhase {
+    Queued,
+    Preparing,
+    Executing,
+    Finished,
+}
+
+impl ExecutionControl {
+    pub fn begin_preparation(&self) {
+        self.phase
+            .store(ExecutionPhase::Preparing as u8, Ordering::Relaxed);
+    }
+
+    pub fn finish_preparation(&self) -> Result<(), ExecutionError> {
+        self.phase
+            .store(ExecutionPhase::Executing as u8, Ordering::Relaxed);
+        self.check()
+    }
+
+    /// The handler has selected a terminal response or error. Do not replace
+    /// it after it has recorded the corresponding outcome.
+    pub fn finish(&self) {
+        self.phase
+            .store(ExecutionPhase::Finished as u8, Ordering::Relaxed);
+    }
+
+    pub fn check(&self) -> Result<(), ExecutionError> {
+        let phase = self.phase.load(Ordering::Relaxed);
+        if phase == ExecutionPhase::Preparing as u8 || phase == ExecutionPhase::Finished as u8 {
+            return Ok(());
+        }
+        if self.abort.is_aborted() {
+            return Err(ExecutionError::Cancelled);
+        }
+        self.deadline
+            .check()
+            .map(|_| ())
+            .map_err(|_| ExecutionError::Deadline)
+    }
+}
+
 impl CoprocessorPoolHandle {
-    /// The submitted future must own snapshot accounting and request permits.
-    /// Dropping this waiter cancels at the next poll, without releasing those
-    /// resources on the caller thread while execution still uses them.
-    /// Scheduling IDs can be shared by tasks in a query; cancellation always
-    /// uses a separate per-submission registration.
-    pub async fn execute<F, T>(
+    /// Schedules the whole request, including preparation. Queued requests can
+    /// be cancelled before their first poll. Started snapshot construction
+    /// retains its owners until it finishes, including during pool shutdown.
+    /// Each submission has independent cancellation even if task IDs coincide.
+    pub async fn execute_request<F, T>(
         &self,
         keyspace_id: u32,
         task_id: u64,
         deadline: Deadline,
-        future: F,
+        build: impl FnOnce(ExecutionControl) -> F,
     ) -> Result<T, ExecutionError>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
         let (abort, registration) = AbortHandle::new_pair();
+        let control = ExecutionControl {
+            phase: Arc::new(AtomicU8::new(ExecutionPhase::Queued as u8)),
+            abort: abort.clone(),
+            deadline,
+        };
+        let future = build(control.clone());
         let (handle, completion) = {
             let mut state = self.shared.state.lock().unwrap();
             let handle = state.handle.clone().ok_or(ExecutionError::Stopped)?;
@@ -248,43 +311,41 @@ impl CoprocessorPoolHandle {
         let expires = tokio::time::Instant::now() + deadline.check().unwrap_or_default();
         let execution = async move {
             let mut future = std::pin::pin!(future);
-            let checked = poll_fn(|cx| {
-                if deadline.check().is_err() {
-                    return std::task::Poll::Ready(Err(ExecutionError::Deadline));
+            let mut cancelled = std::pin::pin!(Abortable::new(pending::<()>(), registration));
+            let mut expired = std::pin::pin!(tokio::time::sleep_until(expires));
+            poll_fn(|cx| {
+                // Register both wakes even while preparation is protected.
+                // Cancellation never interrupts a synchronous poll.
+                let _ = cancelled.as_mut().poll(cx);
+                let _ = expired.as_mut().poll(cx);
+                if let Err(err) = control.check() {
+                    return std::task::Poll::Ready(Err(err));
                 }
-                future.as_mut().poll(cx).map(|result| {
-                    // Tokio's timeout polls the future first. Check again so
-                    // even a final long synchronous poll cannot renew the budget.
-                    deadline
-                        .check()
-                        .map(|_| result)
-                        .map_err(|_| ExecutionError::Deadline)
-                })
-            });
-            tokio::time::timeout_at(expires, checked)
-                .await
-                .map_err(|_| ExecutionError::Deadline)?
+                future
+                    .as_mut()
+                    .poll(cx)
+                    .map(|result| control.check().map(|_| result))
+            })
+            .await
         };
-        let mut execution = Some(Box::pin(
-            AssertUnwindSafe(Abortable::new(execution, registration)).catch_unwind(),
-        ));
+        let mut execution = Some(Box::pin(AssertUnwindSafe(execution).catch_unwind()));
         let task = async move {
             let _completion = completion;
             poll_fn(move |cx| {
                 // This thread-local guard ends after each poll, before a task
                 // can resume on another YATP thread. DFS/IA can use Tokio IO.
                 let _runtime = runtime.enter();
-                let result = execution.as_mut().unwrap().as_mut().poll(cx);
-                if result.is_ready() {
-                    // Abortable retains its inner future when cancelled. Drop
-                    // it with the same Tokio context used for execution polls.
-                    execution.take();
-                }
-                result
+                kvengine::ia::ia_file::with_cop_worker_read_context(keyspace_id, || {
+                    let result = execution.as_mut().unwrap().as_mut().poll(cx);
+                    if result.is_ready() {
+                        // Drop with the same contexts used for execution polls.
+                        execution.take();
+                    }
+                    result
+                })
             })
             .await
             .map_err(|_| ExecutionError::Panicked)?
-            .map_err(|_| ExecutionError::Cancelled)?
         };
         handle
             .spawn_handle(task, CommandPri::Normal, keyspace_id, task_id)
@@ -304,6 +365,23 @@ mod tests {
     };
 
     use super::*;
+
+    impl CoprocessorPoolHandle {
+        async fn execute<F, T>(
+            &self,
+            keyspace_id: u32,
+            task_id: u64,
+            deadline: Deadline,
+            future: F,
+        ) -> Result<T, ExecutionError>
+        where
+            F: Future<Output = T> + Send + 'static,
+            T: Send + 'static,
+        {
+            self.execute_request(keyspace_id, task_id, deadline, |_| future)
+                .await
+        }
+    }
 
     fn runtime(threads: usize) -> tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
@@ -618,6 +696,97 @@ mod tests {
                 .is_some()
         );
         drop(pool);
+    }
+
+    #[test]
+    fn test_preparation_drains_before_cancel_deadline_or_shutdown_releases_resources() {
+        #[derive(Clone, Copy)]
+        enum Stop {
+            Cancel,
+            Deadline,
+            Shutdown,
+        }
+        for stop in [Stop::Cancel, Stop::Deadline, Stop::Shutdown] {
+            let runtime = runtime(1);
+            let pool = pool(&runtime, 1);
+            let handle = pool.handle();
+            let memory = MemoryLimiter::new(1024, None);
+            let memory_guard = memory.acquire(512).unwrap();
+            let permits = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = runtime.block_on(permits.clone().acquire_owned()).unwrap();
+            let (started, started_rx) = mpsc::channel();
+            let (release, release_rx) = tokio::sync::oneshot::channel();
+            let (finished, finished_rx) = mpsc::channel();
+            let request_deadline = if matches!(stop, Stop::Deadline) {
+                Deadline::from_now(Duration::from_millis(250))
+            } else {
+                deadline()
+            };
+            let request_handle = handle.clone();
+            let request = runtime.spawn(async move {
+                request_handle
+                    .execute_request(1, 0, request_deadline, move |control| async move {
+                        let _memory = memory_guard;
+                        let _permit = permit;
+                        control.begin_preparation();
+                        started.send(()).unwrap();
+                        release_rx.await.unwrap();
+                        let error = control.finish_preparation().unwrap_err();
+                        assert!(match stop {
+                            Stop::Deadline => matches!(error, ExecutionError::Deadline),
+                            _ => matches!(error, ExecutionError::Cancelled),
+                        });
+                        finished.send(()).unwrap();
+                        // A cancelled preparation must never enter scan execution.
+                        Err::<(), _>(error)
+                    })
+                    .await
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Pending preparation must leave the sole YATP thread available.
+            runtime
+                .block_on(handle.execute(2, 0, deadline(), async {}))
+                .unwrap();
+            let mut request = Some(request);
+            let mut pool = Some(pool);
+            let shutdown = match stop {
+                Stop::Cancel => {
+                    let request = request.take().unwrap();
+                    request.abort();
+                    assert!(runtime.block_on(request).unwrap_err().is_cancelled());
+                    None
+                }
+                Stop::Deadline => {
+                    thread::sleep(Duration::from_millis(300));
+                    None
+                }
+                Stop::Shutdown => {
+                    let pool = pool.take().unwrap();
+                    let shutdown = thread::spawn(move || drop(pool));
+                    let until = std::time::Instant::now() + Duration::from_secs(5);
+                    while handle.shared.state.lock().unwrap().handle.is_some() {
+                        assert!(std::time::Instant::now() < until);
+                        thread::yield_now();
+                    }
+                    Some(shutdown)
+                }
+            };
+            // Cancellation wakes the task, but its preparation still owns IO.
+            assert!(finished_rx.try_recv().is_err());
+            assert!(memory.acquire(513).is_err());
+            assert_eq!(permits.available_permits(), 0);
+            release.send(()).unwrap();
+            finished_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            wait_tasks(&handle, 0);
+            assert_eq!(permits.available_permits(), 1);
+            memory.acquire(1024).unwrap();
+            if let Some(request) = request {
+                runtime.block_on(request).unwrap().unwrap_err();
+            }
+            if let Some(shutdown) = shutdown {
+                shutdown.join().unwrap();
+            }
+        }
     }
 
     #[test]

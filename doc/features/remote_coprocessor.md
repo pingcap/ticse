@@ -204,12 +204,28 @@ max-tasks-per-keyspace = 65536
 max-read-cpu-ratio = 0.0
 ```
 
-When enabled, the HTTP `/coprocessor` execution stage uses the keyspace-fair
+When enabled, HTTP `/coprocessor` snapshot construction, IA prefetch, scan and
+response encoding run as one request on the keyspace-fair
 `cop-worker` pool, with the same effective thread count as `worker-server`.
 `thread-pool-size-factor` continues to use the existing CPU-quota formula. There
 is no additional thread-count knob or CPU cap. The separate gRPC delegate path
-is unaffected. Snapshot construction, IA prefetch and response encoding use
-Tokio, and the coprocessor limiter retains its existing policy.
+keeps its existing execution policy. Tokio drives network IO and handles initial
+request decoding and admission. The coprocessor limiter retains its policy.
+
+The task owns its permit and tracker through encoding, and snapshot accounting
+until scan finishes. Prefetch and scan IO waits are cancellable. Started snapshot
+construction must drain non-abortable blocking file work before releasing those
+owners. This also applies during shutdown, which has no hard drain deadline.
+See the [worker lifetime rules](../../components/cloud_worker/MAINTAINER_GUIDE.md#optional-keyspace-fair-execution).
+OFF retains eager DFS task spawning, prefetch JoinError handling, timeout
+responses and the tracker boundary after snapshot construction.
+
+Both modes create the deadline before waiting for a permit. ON anchors it to
+the handler start and uses the remaining budget through encoding. Permit wait
+timeout returns HTTP 503 with `wait_timeout`. After admission, ON reports deadline
+failures, including prefetch timeouts, as HTTP 500 with `process_timeout` and
+protobuf `server_is_busy` when requested. ON request statistics include snapshot
+IA reads, while OFF starts tracking after snapshot construction.
 
 Validation requires a time slice of 100-100000 microseconds, precharge at most
 1000000 microseconds and more than one task per keyspace. Any nonzero or nonfinite
@@ -220,6 +236,15 @@ slice, default 1 ms, while the disabled path keeps its legacy 3 ms slice.
 The Cloud Worker Service dashboard reports worker/keyspace queue sampling, slice
 wait, group count and poll CPU/wall time. These metrics do not establish victim
 latency protection by themselves. Use a real OFF/ON workload comparison for that.
+Worker response tracing still shares `ExecDetailsV2.read_pool_task_details` with
+the originating CSE node, which can overwrite it. Worker logs and metrics retain
+worker attribution. A separate protobuf field is deferred.
+
+The Worker Synchronous IA Reads panel shows
+`kv_engine_ia_cop_worker_sync_read_total` per instance since process start. Any
+positive value indicates an unexpected synchronous IA path. Ensure the scraper
+retains this metric. `/metrics` omits zero counters, so missing data does not
+prove zero reads and a rate-only alert can miss the first observed event.
 
 Regression fixtures (repository-pinned Rust toolchain):
 

@@ -315,11 +315,13 @@ based on size or policy.
 ### Optional keyspace fair execution
 
 `coprocessor-fairness.enabled` is a startup-only switch, default off. When on,
-only `parse_request_and_handle_remote_cop` runs on the worker-owned `cop-worker`
-YATP pool. Decode, blacklist, limiter waits, snapshot construction, IA prefetch
-and response encoding stay on Tokio. This includes every request type supported
-by that shared HTTP function (DAG, Analyze and checksum). The separate gRPC
-delegate path keeps its existing execution policy.
+snapshot construction, IA prefetch, coprocessor execution and response encoding
+run in one request on the worker-owned `cop-worker` YATP pool. HTTP IO, initial
+request decode, blacklist and limiter waits stay on Tokio. This covers DAG,
+Analyze and checksum. The separate gRPC delegate path keeps its execution policy.
+`SnapCtx::prepare_on_caller` keeps file preparation and segment prefetch futures
+on the caller. Each poll enters the appropriate Tokio IO runtime. Independent
+downloads and blocking file operations retain their existing executors.
 
 The pool reuses the effective Tokio execution-thread count, including explicit
 `CloudWorker::new` test counts. Production derives that count from CPU quota times
@@ -334,30 +336,57 @@ cap. The existing coprocessor limiter still bounds in-flight requests and memory
 Each execution poll enters the worker Tokio runtime and scopes tracker and
 resource-metering TLS to that poll. This supports Tokio timers and DFS/IA IO
 without keeping thread-local guards across migration. Execution futures are also
-destroyed inside that runtime context on cancellation. Snapshot construction and
-prefetch retain their owners after an HTTP disconnect because they can start
-independent downloads. Cancellation is observed when entering or waiting for fair
-execution. The execution future owns its snapshot accounting and tracker while
-queued or polling. It shares the limiter permit with the handler, retaining
-admission until both execution and response encoding finish. The original
-deadline includes preparation and fair queue wait.
-Pool saturation returns HTTP 503. Deadline errors retain the existing protobuf
-`server_is_busy` mapping when protobuf was requested.
+destroyed inside that runtime context on cancellation. A queued request can be
+cancelled before snapshot construction. Started snapshot construction drains before
+cancellation destroys its owners: txn-file loads and IA-meta reads/writes use
+`spawn_blocking`, whose work can outlive a dropped join handle. Prefetch uses
+caller-owned async DFS futures and is cancellable, as are scan and encoding.
+Cancellation is checked at poll boundaries, after preparation drains (including
+errors), and before publishing a success. The task
+owns the permit and tracker through encoding and owns snapshot accounting until
+scan ends. The processing gauge counts started tasks until they finish, even
+after an HTTP disconnect. Queue wait and preparation consume the original deadline.
+Preparation and scan reach cooperative checkpoints, but individual synchronous operations,
+including protobuf encoding and local file reads, cannot be preempted.
+Pool saturation returns HTTP 503. Both modes create the deadline before waiting
+for a permit. ON anchors it to `handle_start` and uses the remaining budget for
+permit acquisition and execution through encoding. Permit wait timeout remains
+HTTP 503 with `wait_timeout`. After admission, ON deadline failures use
+`process_timeout` and HTTP 500, with protobuf `server_is_busy` when requested.
+OFF retains its existing stage-specific timeout responses and starts tracker
+accounting after snapshot construction. ON includes caller-polled snapshot work
+in request accounting.
 
 The service owner closes admission, cancels and drains tasks, stops the periodic
 maintenance thread, and joins YATP before Tokio and resource metering shut down.
 Idle maintenance uses the existing shared queue/metric cleanup intervals without
 TiKV's automatic scaling manager. Request handles cannot submit after owner
-shutdown.
+shutdown. Snapshot draining has no hard time bound: neither per-chunk S3 timeouts
+nor retry limits bound every admission wait or blocking file operation. A shutdown
+timeout must not release resource accounting while those operations still run.
+
+`kv_engine_ia_cop_worker_sync_read_total` records entry into the synchronous IA
+bridge during a fair-pool poll, before it can block. One warning includes keyspace,
+file ID and backtrace. It detects missing async paths without changing read
+results. Ordinary local file reads are still synchronous. The Cloud Worker
+Service dashboard shows this counter per instance as a cumulative total. Any
+positive value is unexpected. `/metrics` omits zero counters, so a rate-only
+alert can miss the first observed read. The scraper must retain
+`kv_engine_ia_cop_worker_sync_read_total`. Missing data is not proof of zero reads.
 
 `coprocessor-keyspace-metrics` is a separate startup-only switch, default false.
 Enable it for the Cloud Worker Service fairness panels, which select
 `name="cop-worker"` and the worker instance/keyspace. Cardinality grows with the
 active worker/keyspace pairs. The scraper must retain `tikv_yatp_.*` and
 `tikv_unified_read_pool_.*`. Queue length is sampled on enqueue and group count
-includes idle groups until cleanup. Finished logs report cumulative queue wait,
-poll wall and poll CPU durations separately. `process_duration` remains stage
-wall time, including queue and asynchronous IO waits.
+includes idle groups until cleanup. Response details and finished logs report
+cumulative queue wait, poll wall and poll CPU durations through scan completion.
+Pool metrics also include encoding. `process_duration` remains scan-stage wall
+time, including rescheduling and asynchronous IO waits.
+The response uses the existing `ExecDetailsV2.read_pool_task_details` field.
+The originating CSE node can overwrite it with its own read-pool details, so use
+worker logs and metrics for worker attribution. A separate protobuf field is
+deferred.
 
 ### Timeouts, response size, and DFS cache
 
