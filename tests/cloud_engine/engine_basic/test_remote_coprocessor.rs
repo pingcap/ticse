@@ -346,6 +346,11 @@ fn test_analyze(#[case] enable_ia: bool) {
             collector.get_fm_sketch()[0].get_hashset().len(),
             selected as usize
         );
+        assert!(collector.get_fm_sketch()[0].get_multi_hashset().is_empty());
+        // Every row has count 0, so a second selected row makes its hash repeated.
+        let counts = &collector.get_fm_sketch()[2];
+        assert_eq!(counts.get_hashset().len(), usize::from(selected == 1));
+        assert_eq!(counts.get_multi_hashset().len(), usize::from(selected > 1));
         assert_eq!(collector.get_total_size()[0], 8 * selected);
     }
 
