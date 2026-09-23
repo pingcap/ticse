@@ -46,6 +46,7 @@ use tikv_util::{
     info,
     sys::SysQuota,
     time::Instant,
+    warn,
 };
 use tokio::runtime::Runtime;
 
@@ -96,6 +97,7 @@ pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // T
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
 pub(crate) const TIDB_GC_LIFETIME: &str = "90s";
+const TIDB_POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
 pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";
@@ -1163,17 +1165,28 @@ pub(crate) async fn connect_tidb_opts(
     }
 }
 
-/// Closes and removes all cached TiDB pools, so a later TiDB shutdown has no
-/// client connections to drain and exits before the supervisor's stop
-/// timeout. A later `connect_tidb*` call creates a fresh pool instead of
-/// failing on a closed one. Call this only once all TiDB traffic is done;
-/// a concurrent `connect_tidb*` may race and insert a pool that stays open.
+/// Best-effort close of cached TiDB pools before shutting down TiDB. An
+/// outstanding connection can prevent a pool from closing, so the total wait
+/// is bounded and shutdown proceeds even when a close times out. A later
+/// `connect_tidb*` call creates a fresh pool instead of using a closed one.
+/// Call this only once all TiDB traffic is done; a concurrent `connect_tidb*`
+/// may race and insert a pool that stays open.
 pub(crate) async fn close_all_tidb_pools() {
     let keyspace_ids = POOLS.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+    let mut pools = Vec::with_capacity(keyspace_ids.len());
     for keyspace_id in keyspace_ids {
         if let Some((_, pool)) = POOLS.remove(&keyspace_id) {
-            pool.close().await;
+            pools.push(pool);
         }
+    }
+    if tokio::time::timeout(
+        TIDB_POOL_CLOSE_TIMEOUT,
+        futures::future::join_all(pools.iter().map(|pool| pool.close())),
+    )
+    .await
+    .is_err()
+    {
+        warn!("timed out closing TiDB pools; proceeding with shutdown"; "timeout" => ?TIDB_POOL_CLOSE_TIMEOUT);
     }
 }
 
