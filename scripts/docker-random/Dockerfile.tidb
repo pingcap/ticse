@@ -9,34 +9,34 @@ ARG NEXTGEN_VERSION=master-nextgen
 ARG BASE_IMG=ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3
 
 # CSE images.
-FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
-FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
+FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} AS tidb
+FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} AS pd
 
 # Nextgen images.
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} as tidb-nextgen
-FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} as pd-nextgen
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} as tiflash
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${NEXTGEN_VERSION} as ticdc-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} AS tidb-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} AS pd-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} AS tiflash
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${NEXTGEN_VERSION} AS ticdc-nextgen
 
 # Upstream (non nextgen) images for replication.
-FROM hub-zot.pingcap.net/mirrors/hub/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
-FROM hub-zot.pingcap.net/mirrors/hub/pingcap/ticdc/image:${REP_COMPONENT_VERSION} as rep-cdc
+FROM hub-zot.pingcap.net/mirrors/hub/tikv/pd/image:${REP_COMPONENT_VERSION} AS rep-pd
+FROM hub-zot.pingcap.net/mirrors/hub/pingcap/ticdc/image:${REP_COMPONENT_VERSION} AS rep-cdc
 
 # Tools.
-FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
+FROM hub.pingcap.net/kvaas/go-tpc:small-size AS go-tpc
 # Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
 # Source code: https://github.com/pingcap/tidb-tools/pull/884
 # Original image: hub.pingcap.net/pingcap/tidb-tools/image:${REP_COMPONENT_VERSION} as tidb-tools
-FROM hub.pingcap.net/kvaas/tidb-tools:latest as tidb-tools
+FROM hub.pingcap.net/kvaas/tidb-tools:latest AS tidb-tools
 # To sync the external images:
 #   1. brew install skopeo (macOS)
 #   2. skopeo copy --all docker://minio/minio:latest docker://hub.pingcap.net/kvaas/minio:latest
 #   3. skopeo copy --all docker://minio/mc:latest docker://hub.pingcap.net/kvaas/mc:latest
 #   4. skopeo copy --all docker://amazonlinux:2023.5.20241001.1 docker://hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
-FROM hub.pingcap.net/kvaas/minio:latest as minio
-FROM hub.pingcap.net/kvaas/mc:latest as mc
+FROM hub.pingcap.net/kvaas/minio:latest AS minio
+FROM hub.pingcap.net/kvaas/mc:latest AS mc
 
-FROM $BASE_IMG
+FROM $BASE_IMG AS common
 RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
         -e 's|^#baseurl=http://dl.rockylinux.org/$contentdir|baseurl=https://mirrors.aliyun.com/rockylinux|g' \
         /etc/yum.repos.d/rocky*.repo && \
@@ -47,29 +47,30 @@ RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
-COPY --from=tiflash /tiflash /tiflash
+ENV TIDB_BIN=/tidb-server
+ENV PD_BIN=/pd-server
 
 COPY --from=tidb-nextgen /tidb-server /tidb-server-nextgen
 COPY --from=pd-nextgen /pd-server /pd-server-nextgen
-COPY --from=ticdc-nextgen /cdc /cdc-nextgen
-
-COPY --from=rep-cdc /cdc /rep-cdc
-COPY --from=rep-pd /pd-server /rep-pd-server
+ENV TIDB_NEXTGEN_BIN=/tidb-server-nextgen
+ENV PD_NEXTGEN_BIN=/pd-server-nextgen
 
 COPY --from=go-tpc /go-tpc /go-tpc
 COPY --from=minio /usr/bin/minio /usr/bin/minio
 COPY --from=mc /usr/bin/mc /usr/bin/mc
 COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
+ENV TPC_BIN=/go-tpc
 
-ENV TIDB_BIN=/tidb-server
-ENV PD_BIN=/pd-server
+FROM common AS with-tidb
+COPY --from=tiflash /tiflash /tiflash
 ENV TIFLASH_BIN=/tiflash/tiflash
 
-ENV TIDB_NEXTGEN_BIN=/tidb-server-nextgen
-ENV PD_NEXTGEN_BIN=/pd-server-nextgen
-ENV CDC_NEXTGEN_BIN=/cdc-nextgen
-
+FROM common AS replication
+COPY --from=rep-cdc /cdc /rep-cdc
+COPY --from=rep-pd /pd-server /rep-pd-server
 ENV REP_PD_BIN=/rep-pd-server
 ENV REP_CDC_BIN=/rep-cdc
 
-ENV TPC_BIN=/go-tpc
+FROM common AS cdc
+COPY --from=ticdc-nextgen /cdc /cdc-nextgen
+ENV CDC_NEXTGEN_BIN=/cdc-nextgen

@@ -268,10 +268,10 @@ if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
 			TIDB_BUILD_ARGS+=(--build-arg NEXTGEN_VERSION="$TICDC_VERSION")
 		fi
 	fi
-	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-tidb \
+	IMAGE="random-${TESTNAME//_/-}"
+	docker build "${BUILD_IMAGE_ARGS[@]}" --target "${TESTNAME//_/-}" -t "$IMAGE" \
 		"${TIDB_BUILD_ARGS[@]}" \
 		- <Dockerfile.tidb
-	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
 	if [ -z "$TIKV_VERSION" ]; then
 		echo "ERROR: --tikv-version is required for upgrade test"
