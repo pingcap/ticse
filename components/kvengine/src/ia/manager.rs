@@ -2,14 +2,17 @@
 
 use std::{
     convert::TryFrom,
+    future::Future,
     io::{Read, Write},
     ops,
     ops::Deref,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
     },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -24,7 +27,10 @@ use tikv_util::{
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::{JoinError, JoinHandle},
+};
 use tracker::with_tls_tracker;
 
 use crate::{
@@ -62,6 +68,23 @@ pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10;
+
+/// Requests cancellation on drop. The task owns its resources until it stops.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
 
 /// Return the dynamic small-queue capacity floor for the given segment size.
 #[inline]
@@ -691,7 +714,7 @@ impl IaManagerCore {
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
     ) -> Result<(Bytes, OwnedSemaphorePermit)> {
-        let _permit = self.acquire_concurrency_permit(keyspace_id).await;
+        let permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "acquire concurrency permit timeout: {ident}"
@@ -728,20 +751,26 @@ impl IaManagerCore {
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
-        let data = if let Some(dfs) = dfs {
-            dfs.read_file(ident.file_id, opts).await?
+        // Keep admission and IO charge in the read until it finishes or is
+        // cancelled. Return the memory permit with the bytes so a completed
+        // but unreceived result remains accounted.
+        let read = async move |dfs: &dyn Dfs| {
+            let _permit = permit;
+            let data = dfs.read_file(ident.file_id, opts).await?;
+            if let Some(remote_read_charge) = remote_read_charge {
+                remote_read_charge.commit();
+            }
+            Ok::<_, Error>((data, memory_permit))
+        };
+        if let Some(dfs) = dfs {
+            read(dfs).await
         } else {
             let dfs = self.fs.clone();
             let runtime = dfs.get_runtime().handle().clone();
-            runtime
-                .spawn(async move { dfs.read_file(ident.file_id, opts).await })
+            AbortOnDrop(runtime.spawn(async move { read(dfs.as_ref()).await }))
                 .await
-                .map_err(|err| Error::Other(err.to_string()))??
-        };
-        if let Some(remote_read_charge) = remote_read_charge {
-            remote_read_charge.commit();
+                .map_err(|err| Error::Other(err.to_string()))?
         }
-        Ok((data, memory_permit))
     }
 
     async fn acquire_remote_read_memory(
@@ -1518,6 +1547,8 @@ impl Manifest {
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 pub mod tests {
+    use std::sync::atomic::AtomicUsize;
+
     use futures::FutureExt;
     use tikv_util::config::ReadableSize;
 
@@ -1529,6 +1560,386 @@ pub mod tests {
             util::{IaCapacity, IaManagerOptionsBuilder},
         },
     };
+
+    struct GatedReadDfs {
+        inner: InMemFs,
+        started: tokio::sync::mpsc::UnboundedSender<u64>,
+        gate: Semaphore,
+        completed: AtomicUsize,
+        dropped: AtomicUsize,
+    }
+
+    struct CountReadDrop<'a>(&'a AtomicUsize);
+
+    impl Drop for CountReadDrop<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct ReleaseGatedReads(Arc<GatedReadDfs>);
+
+    impl Drop for ReleaseGatedReads {
+        fn drop(&mut self) {
+            self.0.gate.add_permits(64);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Dfs for GatedReadDfs {
+        async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
+            self.inner.exists(file_id, opts).await
+        }
+
+        async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
+            self.inner.size(file_id, opts).await
+        }
+
+        async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
+            let _dropped = CountReadDrop(&self.dropped);
+            self.started.send(file_id).unwrap();
+            self.gate.acquire().await.unwrap().forget();
+            let result = self.inner.read_file(file_id, opts).await;
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            result
+        }
+
+        async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
+            self.inner.create(file_id, data, opts).await
+        }
+
+        async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+            self.inner.remove(file_id, file_len, opts).await;
+        }
+
+        async fn permanently_remove(&self, file_id: u64, opts: Options) -> dfs::Result<()> {
+            self.inner.permanently_remove(file_id, opts).await
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            self.inner.get_runtime()
+        }
+
+        fn get_prefix(&self) -> String {
+            self.inner.get_prefix()
+        }
+    }
+
+    fn gated_read_manager() -> (
+        IaManager,
+        Arc<GatedReadDfs>,
+        tokio::sync::mpsc::UnboundedReceiver<u64>,
+    ) {
+        let (started, reads) = tokio::sync::mpsc::unbounded_channel();
+        let fs = Arc::new(GatedReadDfs {
+            inner: InMemFs::new(),
+            started,
+            gate: Semaphore::new(0),
+            completed: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+        });
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 64,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs.clone(), None, runtime.into()).unwrap();
+        assert_eq!(mgr.core.local_segment_memory_cap(), 128);
+        (mgr, fs, reads)
+    }
+
+    async fn wait_remote_read_admission(
+        mgr: &IaManager,
+        concurrency: usize,
+        memory: usize,
+        charged: usize,
+    ) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mgr.core.dfs_concurrency.available_permits() != concurrency
+                || mgr.core.local_segment_memory_limiter.available_permits() != memory
+                || mgr.remote_read_total_bytes_consumed() != charged
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("remote read admission did not reach the expected state");
+    }
+
+    // Pause the single DFS runtime thread so cancellation cannot finish
+    // before admission is checked. Dropping the sender resumes the runtime,
+    // including when an assertion fails.
+    async fn pause_dfs_runtime(fs: &GatedReadDfs) -> (std::sync::mpsc::Sender<()>, JoinHandle<()>) {
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let (paused, paused_rx) = tokio::sync::oneshot::channel();
+        let pause = fs.get_runtime().spawn(async move {
+            paused.send(()).unwrap();
+            let _ = resume_rx.recv();
+        });
+        tokio::time::timeout(Duration::from_secs(5), paused_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        (resume, pause)
+    }
+
+    fn check_cancelled_remote_read_admission(timeout: bool) {
+        let (mgr, fs, mut reads) = gated_read_manager();
+        let _release_on_failure = ReleaseGatedReads(fs.clone());
+        let read_mgr = mgr.clone();
+        let read_fs = fs.clone();
+        mgr.runtime_handle().block_on(async move {
+            let mgr = read_mgr;
+            let fs = read_fs;
+            fs.create(1, Bytes::from_static(&[7; 64]), Options::default())
+                .await
+                .unwrap();
+            let ident = FileSegmentIdent::new(1, 0, 64);
+            let mut buf = [0; 64];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            for cancelled in 0..16 {
+                let mut read = Box::pin(mgr.read_segment(
+                    ident,
+                    FileType::Sst,
+                    Some(9),
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                ));
+                assert!(futures::poll!(read.as_mut()).is_pending());
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), reads.recv())
+                        .await
+                        .unwrap(),
+                    Some(1)
+                );
+
+                let (resume, pause) = pause_dfs_runtime(&fs).await;
+                if timeout {
+                    // The timeout owns the future and drops it on expiry.
+                    tokio::time::timeout(Duration::from_millis(10), read)
+                        .await
+                        .expect_err("in-flight remote read must time out");
+                } else {
+                    drop(read);
+                }
+
+                assert_eq!(mgr.core.dfs_concurrency.available_permits(), 0);
+                assert_eq!(
+                    mgr.core
+                        .dfs_keyspace_concurrency
+                        .get(&9)
+                        .unwrap()
+                        .available_permits(),
+                    0
+                );
+                assert_eq!(
+                    mgr.core.local_segment_memory_limiter.available_permits(),
+                    64
+                );
+                assert_eq!(mgr.remote_read_total_bytes_consumed(), 64);
+                assert_eq!(fs.dropped.load(Ordering::SeqCst), cancelled);
+
+                let mut retry = Box::pin(mgr.read_segment(
+                    ident,
+                    FileType::Sst,
+                    Some(9),
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                ));
+                assert!(futures::poll!(retry.as_mut()).is_pending());
+                drop(retry);
+                assert!(matches!(
+                    reads.try_recv(),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+                ));
+
+                drop(resume);
+                pause.await.unwrap();
+                // The DFS gate stays closed. Only cancellation can release
+                // admission, and every started read must have been dropped.
+                wait_remote_read_admission(&mgr, 1, 128, 0).await;
+                assert_eq!(
+                    mgr.core
+                        .dfs_keyspace_concurrency
+                        .get(&9)
+                        .unwrap()
+                        .available_permits(),
+                    1
+                );
+                assert_eq!(fs.dropped.load(Ordering::SeqCst), cancelled + 1);
+                assert_eq!(fs.completed.load(Ordering::SeqCst), 0);
+                assert!(!mgr.contains_segment(ident));
+            }
+
+            // A new reader of the same segment can still finish and cache it.
+            fs.gate.add_permits(1);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                mgr.read_segment(
+                    ident,
+                    FileType::Sst,
+                    Some(9),
+                    None,
+                    &mut read_at,
+                    None,
+                    true,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(buf, [7; 64]);
+            assert!(mgr.contains_segment(ident));
+            assert_eq!(fs.completed.load(Ordering::SeqCst), 1);
+            assert_eq!(fs.dropped.load(Ordering::SeqCst), 17);
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 64);
+        });
+    }
+
+    #[test]
+    fn test_cancelled_remote_read_aborts_download_before_releasing_admission() {
+        check_cancelled_remote_read_admission(false);
+    }
+
+    #[test]
+    fn test_timed_out_remote_read_aborts_download_before_releasing_admission() {
+        check_cancelled_remote_read_admission(true);
+    }
+
+    #[test]
+    fn test_cancelled_remote_read_before_download_starts_releases_admission() {
+        let (mgr, fs, mut reads) = gated_read_manager();
+        let _release_on_failure = ReleaseGatedReads(fs.clone());
+        let read_mgr = mgr.clone();
+        let read_fs = fs.clone();
+        mgr.runtime_handle().block_on(async move {
+            let mgr = read_mgr;
+            let fs = read_fs;
+            let (resume, pause) = pause_dfs_runtime(&fs).await;
+            let ident = FileSegmentIdent::new(1, 0, 64);
+            let mut buf = [0; 64];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            let mut read = Box::pin(mgr.read_segment(
+                ident,
+                FileType::Sst,
+                None,
+                None,
+                &mut read_at,
+                None,
+                true,
+            ));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            drop(read);
+            assert_eq!(mgr.core.dfs_concurrency.available_permits(), 0);
+            assert_eq!(
+                mgr.core.local_segment_memory_limiter.available_permits(),
+                64
+            );
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 64);
+
+            drop(resume);
+            pause.await.unwrap();
+            wait_remote_read_admission(&mgr, 1, 128, 0).await;
+            assert!(matches!(
+                reads.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+            assert_eq!(fs.completed.load(Ordering::SeqCst), 0);
+            assert_eq!(fs.dropped.load(Ordering::SeqCst), 0);
+            assert!(!mgr.contains_segment(ident));
+        });
+    }
+
+    #[test]
+    fn test_failed_remote_read_releases_admission() {
+        let (mgr, fs, mut reads) = gated_read_manager();
+        let _release_on_failure = ReleaseGatedReads(fs.clone());
+        let read_mgr = mgr.clone();
+        let read_fs = fs.clone();
+        mgr.runtime_handle().block_on(async move {
+            let mgr = read_mgr;
+            let fs = read_fs;
+            let ident = FileSegmentIdent::new(1, 0, 64);
+            let mut buf = [0; 64];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            fs.gate.add_permits(1);
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                mgr.read_segment(ident, FileType::Sst, None, None, &mut read_at, None, true),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+
+            wait_remote_read_admission(&mgr, 1, 128, 0).await;
+            assert_eq!(reads.try_recv().unwrap(), 1);
+            assert_eq!(fs.completed.load(Ordering::SeqCst), 1);
+            assert_eq!(fs.dropped.load(Ordering::SeqCst), 1);
+            assert!(!mgr.contains_segment(ident));
+        });
+    }
+
+    #[test]
+    fn test_unreceived_remote_read_result_keeps_memory_admission() {
+        let (mgr, fs, mut reads) = gated_read_manager();
+        let _release_on_failure = ReleaseGatedReads(fs.clone());
+        let read_mgr = mgr.clone();
+        let read_fs = fs.clone();
+        mgr.runtime_handle().block_on(async move {
+            let mgr = read_mgr;
+            let fs = read_fs;
+            fs.create(1, Bytes::from_static(&[7; 64]), Options::default())
+                .await
+                .unwrap();
+            let ident = FileSegmentIdent::new(1, 0, 64);
+            let mut buf = [0; 64];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            let mut read = Box::pin(mgr.read_segment(
+                ident,
+                FileType::Sst,
+                None,
+                None,
+                &mut read_at,
+                None,
+                true,
+            ));
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), reads.recv())
+                    .await
+                    .unwrap(),
+                Some(1)
+            );
+            fs.gate.add_permits(1);
+            // Do not poll the waiter. The completed JoinHandle owns the bytes.
+            wait_remote_read_admission(&mgr, 1, 64, 64).await;
+            drop(read);
+            wait_remote_read_admission(&mgr, 1, 128, 64).await;
+            assert_eq!(fs.completed.load(Ordering::SeqCst), 1);
+            assert_eq!(fs.dropped.load(Ordering::SeqCst), 1);
+            assert!(!mgr.contains_segment(ident));
+        });
+    }
 
     fn insert_cached_segment(mgr: &IaManager, ident: FileSegmentIdent, insert_main: bool) {
         let memory_permit = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
