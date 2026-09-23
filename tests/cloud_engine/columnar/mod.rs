@@ -1509,7 +1509,7 @@ fn test_empty_whole_keyspace_clears_stale_schema_automatic() {
     must_wait(
         || {
             let shard = engine.get_shard(shard_id).unwrap();
-            shard.is_empty_whole_keyspace() && shard.get_schema_file().is_none()
+            shard.is_empty_whole_keyspace_range() && shard.get_schema_file().is_none()
         },
         10,
         || "periodic cleanup did not clear an empty whole keyspace".to_string(),
