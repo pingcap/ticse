@@ -284,11 +284,6 @@ elif [ "$TESTNAME" = "upgrade" ]; then
 		"${UPGRADE_BUILD_ARGS[@]}" \
 		- <Dockerfile.upgrade
 	IMAGE="random-upgrade"
-elif [ "$MEMORY_PROFILE" -eq 1 ]; then
-	# Parse profile dumps in an environment different with container for random test would fail to translate the addresses to symbols.
-	# So provide an image with tools.
-	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-profile - <Dockerfile.profile
-	IMAGE="random-profile"
 fi
 
 declare -a LOG_VOLUME_ARGS
