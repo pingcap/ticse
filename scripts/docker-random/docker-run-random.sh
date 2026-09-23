@@ -249,7 +249,9 @@ if [ "$REBUILD_IMAGE" -eq 1 ]; then
 	BUILD_IMAGE_ARGS+=(--pull --no-cache)
 fi
 
-IMAGE="amazonlinux:2023.5.20241001.1"
+# https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
+# Based on Rocky Linux 9
+IMAGE="ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3"
 if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
 	declare -a TIDB_BUILD_ARGS
 	TIDB_BUILD_ARGS=()
