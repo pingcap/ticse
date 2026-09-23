@@ -13,7 +13,7 @@ use test_cloud_server::{
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{CDC_BIN_ENV_KEY, CdcServer, CdcServerConfig, validate_cdc_binary},
+    ticdc::{CdcServer, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
 };
