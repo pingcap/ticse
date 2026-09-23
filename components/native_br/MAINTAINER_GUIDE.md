@@ -164,7 +164,7 @@ maps and reads content objects; it must not own the manager, which holds a DFS
 reference and would create a strong reference cycle.
 
 The scan must preserve three invariants. Packed shards must cover the entire
-requested range without a gap. Reads use `WRITE_CF` and the manifest timestamp
+requested range without a gap. Reads use `WRITE_CF` and the selected timestamp
 through `SnapAccess`, so file lookup, decompression, checksums, and MVCC
 visibility stay in kvengine. Snapshot construction receives the current
 shard-local scan range as a hint and prepares only overlapping SSTs; SSTs with
@@ -225,7 +225,8 @@ record frames and writing bounded SnapshotKV chunks. It preserves the reader's
 snapshot/resource ownership and releases the scan on output or source errors.
 `new_with_file_memory_limit` supplies a shared strict file-memory quota across
 reader clones and snapshot contexts. The existing constructor preserves its
-allowance; the SnapshotKV exporter explicitly selects a 512 MiB quota.
+allowance; the SnapshotKV exporter defaults to 512 MiB per process and accepts
+`--file-memory-limit-mib` for larger packed shards.
 
 Both commands verify the exact manifest SHA-256, keyspace and timestamp from
 the versioned JSON task spec. Chunks have mandatory headers, footers and

@@ -43,6 +43,9 @@ enum Command {
 struct TaskArgs {
     #[clap(long)]
     task_spec: PathBuf,
+    /// Maximum packed-file memory retained by this export process.
+    #[clap(long, default_value_t = 512)]
+    file_memory_limit_mib: usize,
 }
 
 pub fn execute(args: SnapshotArgs) -> Result<()> {
@@ -163,12 +166,19 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
     if !packed.content_bucket.is_empty() {
         content.s3_bucket = packed.content_bucket.clone();
     }
+    if args.file_memory_limit_mib == 0 {
+        return Err(invalid("file memory limit must be positive").into());
+    }
+    let file_memory_limit = args
+        .file_memory_limit_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| invalid("file memory limit exceeds usize"))?;
     let reader = PackedBackupReader::new_with_file_memory_limit(
         &packed,
         new_dfs_from_config(content),
         master,
         Some(packed.backup_ts),
-        512 * 1024 * 1024,
+        file_memory_limit,
     )?;
     let job = field(spec, "job_id")?;
     if planning {
