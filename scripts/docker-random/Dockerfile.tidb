@@ -2,7 +2,9 @@ ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIFLASH_VERSION=master-nextgen
 ARG REP_COMPONENT_VERSION=v8.5.7
+ARG REP_CDC_VERSION=v8.5.7
 ARG NEXTGEN_VERSION=master-nextgen
+ARG TICDC_NEXTGEN_VERSION=master-nextgen
 
 # https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
 # Based on Rocky Linux 9
@@ -16,11 +18,11 @@ FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} AS pd
 FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} AS tidb-nextgen
 FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} AS pd-nextgen
 FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} AS tiflash
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${NEXTGEN_VERSION} AS ticdc-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${TICDC_NEXTGEN_VERSION} AS ticdc-nextgen
 
 # Upstream (non nextgen) images for replication.
 FROM hub-zot.pingcap.net/mirrors/hub/tikv/pd/image:${REP_COMPONENT_VERSION} AS rep-pd
-FROM hub-zot.pingcap.net/mirrors/hub/pingcap/ticdc/image:${REP_COMPONENT_VERSION} AS rep-cdc
+FROM hub-zot.pingcap.net/mirrors/hub/pingcap/ticdc/image:${REP_CDC_VERSION} AS rep-cdc
 
 # Tools.
 FROM hub.pingcap.net/kvaas/go-tpc:small-size AS go-tpc
