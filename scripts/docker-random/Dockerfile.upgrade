@@ -7,13 +7,13 @@ ARG TIFLASH_VERSION=master-nextgen
 # Based on Rocky Linux 9
 ARG BASE_IMG=ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3
 
-FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
-FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
-FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:${TIKV_VERSION} as tikv-server
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} as tiflash
-FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-FROM hub.pingcap.net/kvaas/minio:latest as minio
-FROM hub.pingcap.net/kvaas/mc:latest as mc
+FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} AS tidb
+FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} AS pd
+FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:${TIKV_VERSION} AS tikv-server
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} AS tiflash
+FROM hub.pingcap.net/kvaas/go-tpc:small-size AS go-tpc
+FROM hub.pingcap.net/kvaas/minio:latest AS minio
+FROM hub.pingcap.net/kvaas/mc:latest AS mc
 
 FROM $BASE_IMG
 RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
