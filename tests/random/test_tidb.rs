@@ -209,6 +209,10 @@ fn test_random_with_tidb() {
         for handle in async_handles {
             handle.await.unwrap();
         }
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY).await;
+        }
 
         // Make stats stable
         info!("stop TiDB and schedulers");
