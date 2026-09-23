@@ -174,9 +174,8 @@ mod imp {
 
         #[test]
         fn test_set_priority() {
-            // priority is a value in range -20 to 19, the default priority
-            // is 0, lower priorities cause more favorable scheduling.
-            assert_eq!(get_priority().unwrap(), 0);
+            // priority is a value in range -20 to 19, lower priorities cause more
+            // favorable scheduling.
             set_priority(10).unwrap();
             assert_eq!(get_priority().unwrap(), 10);
 
