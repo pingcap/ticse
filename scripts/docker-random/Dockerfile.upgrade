@@ -1,23 +1,29 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
 ARG TIKV_VERSION
-ARG TIFLASH_VERSION=v8.5.0
+ARG TIFLASH_VERSION=master-nextgen
+
+# https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
+# Based on Rocky Linux 9
+ARG BASE_IMG=ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3
 
 FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
 FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
-FROM hub.pingcap.net/keyspace/tikv-cse:${TIKV_VERSION} as tikv-server
-FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
+FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:${TIKV_VERSION} as tikv-server
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} as tiflash
 FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
 FROM hub.pingcap.net/kvaas/minio:latest as minio
 FROM hub.pingcap.net/kvaas/mc:latest as mc
 
-FROM hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
-RUN dnf update -y && dnf install -y \
+FROM $BASE_IMG
+RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
+         -e 's|^#baseurl=http://dl.rockylinux.org/$contentdir|baseurl=https://mirrors.aliyun.com/rockylinux|g' \
+         -i.bak \
+         /etc/yum.repos.d/rocky*.repo && \
+    dnf clean all && dnf makecache && \
+    dnf update -y && dnf install -y \
     procps-ng \
-    binutils \
-    jemalloc-devel \
-    graphviz \
-    ghostscript
+    binutils
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
