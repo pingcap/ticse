@@ -1,8 +1,7 @@
 services:
   tikv-worker:
-    # Keep the default worker config untouched. This override is accepted only
-    # by a debug build because it enables an unauthenticated test endpoint.
-    image: ${TIKV_COMPOSE_IMAGE:?set TIKV_COMPOSE_IMAGE to a local debug image}
+    # Keep Restore disabled in the default config; opt in for this local cluster.
+    image: ${TIKV_COMPOSE_IMAGE:?set TIKV_COMPOSE_IMAGE to a Classic Restore image}
     command: ["-ec", "mkdir -p /var/lib/tikv-worker /var/log/tikv-worker && exec /tikv-worker --config /etc/tikv-worker/classic-restore.toml --log-file /var/log/tikv-worker/tikv-worker.log"]
     # Source access must come from PrepareTaskRequest. Keep ambient AWS values
     # unusable while the explicit [dfs] target configuration remains valid.

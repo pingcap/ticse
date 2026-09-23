@@ -1390,7 +1390,6 @@ mod tests {
             wait_timeout: ReadableDuration::secs(11),
             target_sst_size: ReadableSize::mb(48),
             test_only_allow_local_source: true,
-            test_only_allow_unauthenticated_http: true,
         };
         let mut config = Config::default();
         config.classic_restore = classic_restore.clone();

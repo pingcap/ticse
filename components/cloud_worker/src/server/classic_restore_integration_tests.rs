@@ -291,7 +291,6 @@ impl RuntimeHarness {
         config.staging_dir = staging_root.to_str().unwrap().to_owned();
         config.target_sst_size = ReadableSize(1);
         config.test_only_allow_local_source = true;
-        config.test_only_allow_unauthenticated_http = true;
 
         let worker_runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()

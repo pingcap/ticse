@@ -57,9 +57,9 @@ TIKV_COMPOSE_BASE_IMAGE=hub-zot.pingcap.net/mirrors/tidbx/tikv/tikv/image:releas
 ## Classic Restore Prepare Smoke
 
 The Classic Restore Prepare endpoint is disabled in the default worker config.
-Its current HTTP transport is intentionally available only in debug and test
-builds, so the repository keeps a separate Compose override instead of making
-the unauthenticated endpoint part of the normal local cluster.
+It shares the Worker's HTTP/TLS listener with compaction. The separate Compose
+override opts in for an isolated local cluster and works with debug or release
+images. Local source backends remain restricted to debug and test builds.
 
 Build and verify an explicitly named debug image from the repository root:
 
@@ -87,8 +87,10 @@ TIKV_COMPOSE_IMAGE="$TIKV_COMPOSE_IMAGE" docker compose \
 ```
 
 The override exposes only `127.0.0.1:${CLASSIC_RESTORE_WORKER_PORT:-19000}` and
-mounts `configs/tikv-worker-classic-restore.toml`. A release binary rejects
-that config; always set `TIKV_COMPOSE_IMAGE` to the locally built debug image.
+mounts `configs/tikv-worker-classic-restore.toml`. Set `TIKV_COMPOSE_IMAGE` to the
+image under test; the build command above produces a debug image, so use an
+optimized release image when measuring performance. Remove the obsolete
+`test-only-allow-unauthenticated-http` setting from older override configs.
 
 Once the cluster is healthy, run the real MinIO source-to-target smoke test
 from the repository root:

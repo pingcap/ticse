@@ -14,13 +14,12 @@ s3-bucket = "tidbcloud-local-dfs"
 s3-region = "us-west-2"
 allow-fallback-local = false
 
-# This profile is only for an isolated local debug build. Release binaries
-# reject the unauthenticated HTTP capability below.
+# This profile enables Restore on the shared Worker HTTP listener in an
+# isolated local cluster. Local source backends remain disabled.
 [classic-restore]
 enabled = true
 staging-dir = "/var/lib/tikv-worker/classic-restore"
 test-only-allow-local-source = false
-test-only-allow-unauthenticated-http = true
 
 [pd]
 endpoints = ["http://pd:2379"]

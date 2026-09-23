@@ -783,11 +783,12 @@ cleanup must never race a live owner.
 
 The Worker has no durable completion checkpoint. End-to-end deduplication and
 exactly-once apply belong to the Store/Raft receipt boundary, not this HTTP
-service. The current unauthenticated HTTP capability and Local source backend
-are limited to debug/test builds. Owner-only staging directories are
-containment, not application-level encryption: authenticated transport, staging
-at-rest encryption, and DFS GC protection remain prerequisites before production
-enablement. The implementation lives under
+service. Prepare shares the Worker's HTTP/TLS listener and security configuration
+with compaction; it has no separate transport opt-in. The Local source backend
+remains limited to debug/test builds. Owner-only staging directories are
+containment, not application-level encryption; staging at-rest encryption and
+DFS GC protection must be evaluated separately from transport enablement.
+The implementation lives under
 `components/cloud_worker/src/classic_restore`; keep HTTP routing in `server.rs`
 thin and preserve this ownership boundary.
 

@@ -36,6 +36,7 @@ const DEFAULT_TARGET_SST_SIZE: u64 = 16 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct ClassicRestoreConfig {
     /// Enables the Classic Restore Prepare endpoint and its process resources.
+    /// The endpoint shares the Worker's HTTP/TLS transport with compaction.
     pub enabled: bool,
     /// Absolute local root whose `v1` and `v2` children the service owns.
     pub staging_dir: String,
@@ -49,10 +50,6 @@ pub struct ClassicRestoreConfig {
     pub target_sst_size: ReadableSize,
     /// Allows Local source backends in debug and test builds only.
     pub test_only_allow_local_source: bool,
-    /// Allows the current unauthenticated Worker HTTP listener in debug and
-    /// test builds only. Production must provide an authenticated transport
-    /// before this endpoint can be enabled.
-    pub test_only_allow_unauthenticated_http: bool,
 }
 
 impl Default for ClassicRestoreConfig {
@@ -65,7 +62,6 @@ impl Default for ClassicRestoreConfig {
             wait_timeout: ReadableDuration(DEFAULT_WAIT_TIMEOUT),
             target_sst_size: ReadableSize(DEFAULT_TARGET_SST_SIZE),
             test_only_allow_local_source: false,
-            test_only_allow_unauthenticated_http: false,
         }
     }
 }
@@ -93,9 +89,7 @@ impl ClassicRestoreConfig {
         if self.target_sst_size.0 == 0 || usize::try_from(self.target_sst_size.0).is_err() {
             return Err("classic restore target SST size must fit in usize and be nonzero".into());
         }
-        if (self.test_only_allow_local_source || self.test_only_allow_unauthenticated_http)
-            && !cfg!(any(test, debug_assertions))
-        {
+        if self.test_only_allow_local_source && !cfg!(any(test, debug_assertions)) {
             return Err(
                 "classic restore test-only capabilities are unavailable in release builds".into(),
             );
@@ -103,12 +97,6 @@ impl ClassicRestoreConfig {
         if !self.enabled {
             return Ok(());
         }
-        if !self.test_only_allow_unauthenticated_http {
-            return Err(
-                "classic restore requires an authenticated HTTP transport in production".into(),
-            );
-        }
-
         let staging_dir = Path::new(&self.staging_dir);
         if self.staging_dir.is_empty()
             || !staging_dir.is_absolute()
@@ -582,7 +570,6 @@ mod tests {
             enabled: true,
             staging_dir: "/tmp/classic-restore-service-test".to_owned(),
             wait_timeout: ReadableDuration::millis(100),
-            test_only_allow_unauthenticated_http: true,
             ..ClassicRestoreConfig::default()
         }
     }
@@ -672,6 +659,7 @@ mod tests {
     #[test]
     fn test_config_validation() {
         ClassicRestoreConfig::default().validate().unwrap();
+        test_config().validate().unwrap();
 
         let mut config = test_config();
         config.staging_dir = "relative".to_owned();
@@ -695,10 +683,6 @@ mod tests {
         config.validate().unwrap_err();
         let mut config = test_config();
         config.target_sst_size = ReadableSize(0);
-        config.validate().unwrap_err();
-
-        let mut config = test_config();
-        config.test_only_allow_unauthenticated_http = false;
         config.validate().unwrap_err();
     }
 
