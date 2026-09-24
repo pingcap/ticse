@@ -2248,7 +2248,8 @@ mod tests {
                     actual.push((key.into_raw().unwrap(), value));
                 }
                 let mut expected = [0, 2, 3]
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .map(|index| (keys[index].clone(), large_value.clone()))
                     .collect::<Vec<_>>();
                 if desc {
