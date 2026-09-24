@@ -325,8 +325,8 @@ async fn handle_compaction_internal(
 /// this, so admission and routing can never disagree.
 fn pick_ia_mgr(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
     // Require an explicit `uncached` mode so a cop-worker configured for the
-    // read cache doesn't silently spend its DFS concurrency and rate-limit
-    // budget on IA compaction.
+    // read cache doesn't silently spend its DFS concurrency budget on IA
+    // compaction.
     if ctx.config.effective_ia_mode() != IaMode::Uncached {
         return None;
     }

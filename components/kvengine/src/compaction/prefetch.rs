@@ -654,6 +654,7 @@ mod tests {
 
     use cloud_encryption::EncryptionState;
     use futures::FutureExt;
+    use tikv_util::config::ReadableSize;
 
     use super::*;
     use crate::{
@@ -1220,5 +1221,49 @@ mod tests {
                 err
             );
         });
+    }
+
+    #[test]
+    fn test_fetch_segment_ignores_remote_read_throttle() {
+        let _serial = metrics_test_lock();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        const SEGMENT_SIZE: u64 = 64 * 1024;
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from(vec![0u8; SEGMENT_SIZE as usize]),
+                dfs::Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+
+        let mgr = new_uncached_manager_for_test(fs, SEGMENT_SIZE as i64, &runtime);
+        // Lower the remote-read cap to 1 KiB/s; the old throttle would have
+        // slept ~64 s on a 64 KiB segment, far beyond the 2 s timeout below.
+        mgr.update_remote_read_rate_limit(ReadableSize::kb(1));
+
+        let ident = FileSegmentIdent::new(1, 0, SEGMENT_SIZE);
+        let before = ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get();
+
+        runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                mgr.fetch_segment(ident, FileType::Sst),
+            )
+            .await
+            .expect("fetch_segment must not be throttled by remote-read limiter")
+            .unwrap();
+        });
+
+        assert_eq!(
+            ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get(),
+            before + SEGMENT_SIZE,
+        );
     }
 }

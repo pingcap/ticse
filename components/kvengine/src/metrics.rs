@@ -126,7 +126,6 @@ make_static_metric! {
     pub label_enum IaIoType {
         remote_read,
         local_write,
-        compaction_read,
     }
 
     pub struct IaIoThrottleDurationVec: Histogram {
@@ -913,4 +912,10 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
+    pub static ref ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL: IntCounter =
+        register_int_counter!(
+            "kv_engine_compaction_prefetch_fetched_bytes_total",
+            "Bytes fetched from DFS by IA compaction segment reads",
+        )
+        .unwrap();
 }

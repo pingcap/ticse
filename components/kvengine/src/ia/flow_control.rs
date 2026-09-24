@@ -22,7 +22,6 @@ pub(crate) struct IaIoCharge {
 enum IaIoType {
     RemoteRead,
     LocalWrite,
-    CompactionRead,
 }
 
 impl IaIoCharge {
@@ -40,9 +39,6 @@ impl IaIoCharge {
         match self.kind {
             IaIoType::RemoteRead => ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.inc_by(self.bytes),
             IaIoType::LocalWrite => ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.inc_by(self.bytes),
-            IaIoType::CompactionRead => ENGINE_IA_IO_THROUGHPUT_BYTES
-                .compaction_read
-                .inc_by(self.bytes),
         }
     }
 }
@@ -111,22 +107,6 @@ impl IaIoRateLimiter {
             sleep_async(duration).await;
             ENGINE_IA_IO_THROTTLE_DURATION
                 .remote_read
-                .observe(duration.as_secs_f64());
-        }
-        charge
-    }
-
-    /// Throttles a compaction segment read against the same token bucket as
-    /// tenant reads, but records bytes and duration under `compaction_read` so
-    /// the two traffic types can be separated in dashboards.
-    pub(crate) async fn throttle_compaction_read(&self, bytes: u64) -> IaIoCharge {
-        let limiter = self.remote_read.clone();
-        let duration = limiter.consume_duration(bytes as usize);
-        let charge = IaIoCharge::new(limiter, IaIoType::CompactionRead, bytes);
-        if !duration.is_zero() {
-            sleep_async(duration).await;
-            ENGINE_IA_IO_THROTTLE_DURATION
-                .compaction_read
                 .observe(duration.as_secs_f64());
         }
         charge

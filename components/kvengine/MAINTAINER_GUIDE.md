@@ -1004,6 +1004,9 @@ How it fits together:
 - Back-out: `[compaction-limiter] ia-prefetch-segments = 0`, or per input via
   `ia-min-input-size`. Both feed `pick_ia_mgr` in
   cloud_worker, the one place that decides admission and routing together.
+- `IaManager::fetch_segment` is not rate-limited by `remote-read-max-throughput`;
+  it is bounded instead by the DFS concurrency permit, the prefetch window size,
+  and the worker memory limiter.
 
 ## 17. Columnar Pipeline And Schema Files
 

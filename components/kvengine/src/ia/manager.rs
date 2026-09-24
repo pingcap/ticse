@@ -41,7 +41,8 @@ use crate::{
         util::{IaCapacity, LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
+        ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL, ENGINE_IA_MAIN_QUEUE_CAPACITY,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
         ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
         ENGINE_IA_SMALL_QUEUE_CAPACITY,
@@ -454,8 +455,8 @@ impl IaManager {
     }
 
     /// An `IaManager` that fetches segments and caches nothing: no S3-FIFO
-    /// thread, no local store, no GC. Keeps the concurrency permits, the
-    /// remote-read throttle and the segment size.
+    /// thread, no local store, no GC. Keeps the DFS concurrency permits and
+    /// the segment size.
     pub fn new_uncached(
         opts: IaManagerOptions,
         fs: Arc<dyn dfs::Dfs>,
@@ -662,28 +663,23 @@ impl IaManagerCore {
         })
     }
 
-    /// Fetches one segment straight from DFS, bypassing the cache both ways;
-    /// used by compaction, which reads each byte once. No per-keyspace
-    /// permit and no read-segment stats: compaction is not a tenant read,
-    /// and counting it as cache misses would dilute the IA hit rate.
-    /// Bytes and throttle duration are recorded under `compaction_read`, not
-    /// `remote_read`, so the two traffic types remain separable in dashboards.
+    /// Fetches one segment straight from DFS, bypassing the cache; used by
+    /// compaction, which reads each byte once. No per-keyspace permit, no read
+    /// stats and no remote-read throttle: compaction is not a tenant read, and
+    /// the whole-file compaction read is not throttled either. Bytes go to
+    /// `kv_engine_compaction_prefetch_fetched_bytes_total`.
     pub(crate) async fn fetch_segment(
         &self,
         ident: FileSegmentIdent,
         ftype: FileType,
     ) -> Result<Bytes> {
         let _permit = self.acquire_concurrency_permit(None).await;
-        // Compaction shares the remote-read token bucket with tenant reads.
-        // The default is 500 MiB/s, which a fast blob compaction can exceed;
-        // the whole-file path does not go through this limiter.
-        let charge = self.io_limiter.throttle_compaction_read(ident.size()).await;
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
         let data = self.fs.read_file(ident.file_id, opts).await?;
-        charge.commit();
+        ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.inc_by(ident.size());
         Ok(data)
     }
 
