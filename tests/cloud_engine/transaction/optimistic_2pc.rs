@@ -91,7 +91,7 @@ fn test_committed_put_locks_read_through_get_and_batch_get_for_all_value_sizes()
     );
     let start_ts = client.get_ts();
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             primary_key.clone().into(),
             None,
             TxnMutations::from_normal(mutations),
@@ -119,7 +119,7 @@ fn test_committed_put_locks_read_through_get_and_batch_get_for_all_value_sizes()
     let conflicting_key = i_to_key(5);
     let conflicting_start_ts = client.get_ts();
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             conflicting_key.clone().into(),
             None,
             TxnMutations::from_normal(vec![new_put_mutation(
@@ -241,7 +241,7 @@ fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
     let primary = new_put_mutation(primary_key.clone(), b"primary".to_vec());
     let start_ts = client.get_ts();
     client
-        .kv_prewrite(
+        .kv_prewrite_with_retry(
             primary_key.clone().into(),
             None,
             TxnMutations::from_normal(vec![

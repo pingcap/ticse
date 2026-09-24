@@ -10128,7 +10128,7 @@ version = "8.5.0"
 dependencies = [
  "anyhow",
  "api_version",
- "arc-swap",
+ "arc-swap 0.4.8",
  "async-stream 0.2.0",
  "async-trait",
  "backtrace",
