@@ -98,13 +98,14 @@ fn discover_local_device_from_sysfs(
     sysfs_block_root: &Path,
 ) -> Result<LocalDevice> {
     let block_path = sysfs_block_root.join(format!("{major}:{minor}"));
-    let serial = fs::read_to_string(block_path.join("device/serial"))
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
     let kernel_device = fs::canonicalize(&block_path).ok().and_then(|path| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
+    });
+    let serial = read_sysfs_value(block_path.join("device/serial")).or_else(|| {
+        let block_device = top_level_block_device(&block_path)?;
+        let sysfs_root = sysfs_block_root.parent()?.parent()?;
+        read_sysfs_value(sysfs_root.join("block").join(block_device).join("serial"))
     });
     Ok(LocalDevice {
         path: path.to_owned(),
@@ -113,6 +114,27 @@ fn discover_local_device_from_sysfs(
         serial,
         kernel_device,
     })
+}
+
+fn read_sysfs_value(path: impl AsRef<Path>) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn top_level_block_device(block_path: &Path) -> Option<String> {
+    let canonical_path = fs::canonicalize(block_path).ok()?;
+    let mut current = canonical_path.as_path();
+    while let Some(parent) = current.parent() {
+        if parent.file_name().is_some_and(|name| name == "block") {
+            return current
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+        }
+        current = parent;
+    }
+    None
 }
 
 /// Capacity reported for aggregate, read, and write directions.
@@ -268,5 +290,30 @@ mod tests {
 
         assert_eq!(device.serial.as_deref(), Some("vol0123"));
         assert_eq!(device.kernel_device.as_deref(), Some("nvme0n1"));
+    }
+
+    #[test]
+    fn resolves_serial_from_block_device_sysfs_for_virtio() {
+        let temp = TempDir::new().unwrap();
+        let sysfs_root = temp.path().join("sys");
+        let block_root = sysfs_root.join("dev/block");
+        let target = sysfs_root.join("block/vdb/vdb1");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.parent().unwrap().join("serial"), "virtio-disk-1\n").unwrap();
+        fs::create_dir_all(&block_root).unwrap();
+        symlink(&target, block_root.join("8:1")).unwrap();
+
+        let device = discover_local_device_from_sysfs(
+            Path::new("/data"),
+            LocalDeviceRole::Data,
+            99,
+            8,
+            1,
+            &block_root,
+        )
+        .unwrap();
+
+        assert_eq!(device.serial.as_deref(), Some("virtio-disk-1"));
+        assert_eq!(device.kernel_device.as_deref(), Some("vdb1"));
     }
 }

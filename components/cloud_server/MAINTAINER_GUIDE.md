@@ -1282,6 +1282,11 @@ capacity and specification-change facts, and publishes the result through logs
 and metrics. It has no reference to `IoRateLimiter` and does not make admission,
 pacing, or rate-setting decisions.
 
+Provider volume identity must be established through a stable serial or disk
+identifier. Kernel device names are not authoritative across re-attachment or
+CSI layouts; an unresolved or ambiguous mapping must produce a partial snapshot
+and must not publish capacity as complete.
+
 AWS currently uses instance metadata only to identify the environment and
 region, then calls `DescribeVolumes` and `DescribeVolumesModifications`. Aliyun
 currently calls `ecs:DescribeDisks` and `ecs:DescribeTasks`; its task API proves

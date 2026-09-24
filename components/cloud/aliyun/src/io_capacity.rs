@@ -1,7 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{collections::HashMap, sync::Arc, time::SystemTime};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::SystemTime,
+};
 
 use async_trait::async_trait;
 use cloud::{
@@ -75,36 +79,26 @@ impl AliyunIoCapacityProvider {
         serde_json::from_slice(&body).map_err(other)
     }
 
+    /// Matches a local device only through a stable serial or disk identifier.
+    /// Kernel device names can change when a volume is re-attached and are not
+    /// safe to use for publishing provider capacity.
     fn disk_id(device: &LocalDevice, disks: &[Disk]) -> Option<String> {
-        if let Some(serial) = device.serial.as_deref() {
-            let serial = serial.trim();
-            let expected = serial
-                .strip_prefix("d-")
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| serial.to_owned());
-            if let Some(disk) = disks.iter().find(|disk| {
-                disk.serial_number
-                    .as_deref()
-                    .is_some_and(|serial| serial.trim_start_matches("d-") == expected)
-                    || disk.disk_id.trim_start_matches("d-") == expected
-            }) {
-                return Some(disk.disk_id.clone());
-            }
+        let serial = device.serial.as_deref()?.trim();
+        if serial.is_empty() {
+            return None;
         }
-        let kernel_device = device.kernel_device.as_deref()?;
-        disks
-            .iter()
-            .find(|disk| {
-                disk.device
-                    .as_deref()
-                    .and_then(|path| path.rsplit('/').next())
-                    .is_some_and(|name| {
-                        name == kernel_device
-                            || name.trim_start_matches("xvd")
-                                == kernel_device.trim_start_matches("vd")
-                    })
-            })
-            .map(|disk| disk.disk_id.clone())
+        let expected = normalize_disk_identifier(serial);
+        let mut matches = disks.iter().filter(|disk| {
+            disk.serial_number
+                .as_deref()
+                .is_some_and(|serial| normalize_disk_identifier(serial) == expected)
+                || normalize_disk_identifier(&disk.disk_id) == expected
+        });
+        let disk = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(disk.disk_id.clone())
     }
 }
 
@@ -185,12 +179,27 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
                 ),
             }
         };
-        let issues = modification_issues;
+        let mut issues = modification_issues;
+        let mut matched_disk_ids = HashSet::new();
         let mut volumes = Vec::new();
         for device in devices {
             let Some(disk_id) = Self::disk_id(device, &disks.disks.disk) else {
+                issues.push(CapacityProbeIssue::new(
+                    "device_mapping",
+                    format!(
+                        "could not uniquely match local device {:?} by serial",
+                        device.kernel_device
+                    ),
+                ));
                 continue;
             };
+            if !matched_disk_ids.insert(disk_id.clone()) {
+                issues.push(CapacityProbeIssue::new(
+                    "device_mapping",
+                    format!("multiple local devices matched disk {disk_id}"),
+                ));
+                continue;
+            }
             let disk = disks_by_id[&disk_id];
             let (baseline, sustained, burst) = disk_capacities(disk);
             let modification = modifying_disks.get(&disk_id).cloned();
@@ -211,6 +220,11 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
             issues,
         })
     }
+}
+
+fn normalize_disk_identifier(value: &str) -> &str {
+    let value = value.trim();
+    value.strip_prefix("d-").unwrap_or(value)
 }
 
 #[derive(Deserialize)]
@@ -308,7 +322,6 @@ struct Disk {
     category: String,
     size: u64,
     serial_number: Option<String>,
-    device: Option<String>,
     #[serde(rename = "IOPS")]
     iops: Option<u64>,
     #[serde(rename = "IOPSRead")]
@@ -407,7 +420,55 @@ fn other(error: impl std::error::Error + Send + Sync + 'static) -> Error {
 
 #[cfg(test)]
 mod tests {
+    use cloud::LocalDeviceRole;
+
     use super::*;
+
+    fn matching_disk(disk_id: &str, serial_number: Option<&str>) -> Disk {
+        Disk {
+            disk_id: disk_id.into(),
+            category: "cloud_auto".into(),
+            size: 100,
+            serial_number: serial_number.map(str::to_owned),
+            iops: None,
+            iops_read: None,
+            iops_write: None,
+            provisioned_iops: Some(3_000),
+            throughput: None,
+            throughput_read: None,
+            throughput_write: None,
+            bursting_enabled: Some(true),
+        }
+    }
+
+    #[test]
+    fn disk_matching_requires_a_unique_serial() {
+        let local = LocalDevice {
+            path: "/data".into(),
+            role: LocalDeviceRole::Data,
+            st_dev: 1,
+            serial: None,
+            kernel_device: Some("vdb".into()),
+        };
+        let disk = matching_disk("d-1", None);
+        assert_eq!(AliyunIoCapacityProvider::disk_id(&local, &[disk]), None);
+
+        let local = LocalDevice {
+            serial: Some("d-1".into()),
+            ..local
+        };
+        let disk = matching_disk("d-1", None);
+        assert_eq!(
+            AliyunIoCapacityProvider::disk_id(&local, &[disk]),
+            Some("d-1".into())
+        );
+
+        let disks = vec![
+            matching_disk("d-1", Some("d-1")),
+            matching_disk("d-2", Some("d-1")),
+        ];
+        assert_eq!(AliyunIoCapacityProvider::disk_id(&local, &disks), None);
+    }
 
     fn auto_disk(size: u64, provisioned_iops: u64, bursting_enabled: bool) -> Disk {
         Disk {
@@ -415,7 +476,6 @@ mod tests {
             category: "cloud_auto".into(),
             size,
             serial_number: None,
-            device: None,
             iops: None,
             iops_read: None,
             iops_write: None,
