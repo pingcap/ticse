@@ -2,12 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use async_trait::async_trait;
+use futures::lock::Mutex;
 use schema::{
-    db_tables_start_key, dbs_range_keys,
-    schema::{ColumnInfo, DbInfo, IndexInfo, STATE_PUBLIC, TableInfo},
+    KvScanner, load_tables_by_name,
+    schema::{ColumnInfo, IndexInfo, STATE_PUBLIC, TableInfo},
 };
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
-use tikv_util::codec::bytes::decode_bytes;
+use txn_types::TimeStamp;
 
 use crate::{
     Error, Result, UpdateTarget, executor::Reader, invalid, storage::UpdateSession, unsupported,
@@ -29,80 +31,24 @@ pub async fn load_tables<S: UpdateSession>(
     reader: &mut Reader<'_, S>,
     targets: &[UpdateTarget],
 ) -> Result<Vec<Table>> {
-    let (mut start, end) = dbs_range_keys(&[]);
-    let mut databases = HashMap::new();
-    loop {
-        let pairs = reader.scan(&start, &end).await?;
-        if pairs.is_empty() {
-            break;
-        }
-        start = next_page(&pairs);
-        for (_, value) in pairs {
-            let db: DbInfo =
-                serde_json::from_slice(&value).map_err(|_| invalid("database metadata"))?;
-            if targets
-                .iter()
-                .any(|target| db.name.o.eq_ignore_ascii_case(&target.schema_name))
-            {
-                if db.state != STATE_PUBLIC {
-                    return Err(unsupported("database is not Public"));
-                }
-                databases.insert(db.name.o.to_ascii_lowercase(), db.id);
-            }
-        }
-    }
-    let mut tables = HashMap::new();
-    let mut grouped = HashMap::<i64, Vec<&UpdateTarget>>::new();
-    for target in targets {
-        let id = databases
-            .get(&target.schema_name.to_ascii_lowercase())
-            .ok_or_else(|| Error::NotFound(target.schema_name.clone()))?;
-        grouped.entry(*id).or_default().push(target);
-    }
-    for (db_id, db_targets) in grouped {
-        let prefix = db_tables_start_key(&[], db_id);
-        let mut start = prefix.clone();
-        let end = prefix_end(&prefix)?;
-        loop {
-            let pairs = reader.scan(&start, &end).await?;
-            if pairs.is_empty() {
-                break;
-            }
-            start = next_page(&pairs);
-            for (key, value) in pairs {
-                let mut suffix = key
-                    .strip_prefix(prefix.as_slice())
-                    .ok_or_else(|| invalid("meta range"))?;
-                let field = decode_bytes(&mut suffix, false).map_err(|_| invalid("meta field"))?;
-                if !field.starts_with(b"Table:") {
-                    continue;
-                }
-                // Only deserialize the requested table definitions; other tables
-                // may contain metadata outside this component's supported scope.
-                let json: serde_json::Value =
-                    serde_json::from_slice(&value).map_err(|_| invalid("table metadata JSON"))?;
-                let name = json
-                    .get("name")
-                    .and_then(|name| name.get("O"))
-                    .and_then(|name| name.as_str())
-                    .ok_or_else(|| invalid("table metadata name"))?;
-                if db_targets
-                    .iter()
-                    .any(|target| name.eq_ignore_ascii_case(&target.table_name))
-                {
-                    let table: TableInfo =
-                        serde_json::from_value(json).map_err(|_| invalid("table metadata"))?;
-                    tables.insert((db_id, table.name.o.to_ascii_lowercase()), table);
-                }
-            }
-        }
-    }
+    let mut tables_by_db = HashMap::new();
     let mut seen = HashSet::new();
     let mut result = Vec::with_capacity(targets.len());
     for target in targets {
-        let db_id = databases[&target.schema_name.to_ascii_lowercase()];
-        let table = tables
-            .get(&(db_id, target.table_name.to_ascii_lowercase()))
+        let db_name = target.schema_name.to_ascii_lowercase();
+        if !tables_by_db.contains_key(&db_name) {
+            // Load all targets of this database together to scan its metadata once.
+            let table_names = targets
+                .iter()
+                .filter(|other| other.schema_name.eq_ignore_ascii_case(&db_name))
+                .map(|other| other.table_name.as_str())
+                .collect::<Vec<_>>();
+            let tables = load_db_tables(reader, &db_name, &table_names).await?;
+            tables_by_db.insert(db_name.clone(), tables);
+        }
+        let table = tables_by_db[&db_name]
+            .iter()
+            .find(|table| table.name.o.eq_ignore_ascii_case(&target.table_name))
             .ok_or_else(|| {
                 Error::NotFound(format!("{}.{}", target.schema_name, target.table_name))
             })?;
@@ -112,6 +58,55 @@ pub async fn load_tables<S: UpdateSession>(
         result.push(validate(table.clone(), &target.column_names)?);
     }
     Ok(result)
+}
+
+/// Loads table metadata through the update session, sharing its snapshot and
+/// memory budget. Storage errors, such as RPC and budget failures, stay typed.
+async fn load_db_tables<S: UpdateSession>(
+    reader: &mut Reader<'_, S>,
+    db_name: &str,
+    table_names: &[&str],
+) -> Result<Vec<TableInfo>> {
+    let scanner = SessionScanner {
+        state: Mutex::new(SessionScanState {
+            reader,
+            error: None,
+        }),
+    };
+    // The session's fixed snapshot ignores the requested `start_ts`.
+    let result = load_tables_by_name(&scanner, &[], TimeStamp::zero(), db_name, table_names).await;
+    result.map_err(|message| {
+        let error = scanner.state.into_inner().error;
+        error.unwrap_or_else(|| invalid(message))
+    })
+}
+
+/// Adapts the update session to `KvScanner`, which reports errors as strings.
+struct SessionScanner<'r, 'a, S> {
+    state: Mutex<SessionScanState<'r, 'a, S>>,
+}
+
+struct SessionScanState<'r, 'a, S> {
+    reader: &'r mut Reader<'a, S>,
+    /// The typed error behind the message of a failed scan.
+    error: Option<Error>,
+}
+
+#[async_trait]
+impl<S: UpdateSession> KvScanner for SessionScanner<'_, '_, S> {
+    async fn scan(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        _start_ts: TimeStamp,
+    ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+        let mut state = self.state.lock().await;
+        state.reader.scan(start, end).await.map_err(|error| {
+            let message = error.to_string();
+            state.error = Some(error);
+            message
+        })
+    }
 }
 
 fn validate(info: TableInfo, target_names: &[String]) -> Result<Table> {

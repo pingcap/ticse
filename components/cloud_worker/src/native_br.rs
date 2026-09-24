@@ -74,7 +74,7 @@ const ONLINE_SNAPSHOT_ATTEMPT_PATH: &str = "online-snapshot-attempt";
 ///    point_in_time for pitr. Online snapshot branch must be selected
 ///    explicitly with restore_mode=online_snapshot and does not accept backup
 ///    parameters. Set rewrite_mysql_users=true to rename MySQL account prefixes
-///    before success; callers must keep that target isolated until success.
+///    before success; the target must stay unpublished until then.
 ///   * PUT    /api/v1/restore_keyspace/<restore_id>?cluster_id=%d&keyspace=%s&
 ///     backup_id=%d&backup_name=%s[&source_keyspace=%s]&
 ///     point_in_time=<JSON_TIME_FORMAT>
@@ -696,8 +696,7 @@ struct RestoreParams {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_keyspace: Option<String>,
 
-    /// Rewrite account prefixes after online restore, before reporting success.
-    /// The caller must isolate the target from TiDB and other writers.
+    /// Rewrite MySQL account prefixes after online restore, before success.
     rewrite_mysql_users: bool,
 }
 
@@ -1058,29 +1057,23 @@ impl BrContext {
             )?;
             if rewrite_mysql_users {
                 progress_reporter.report_step(RestoreStep::RewriteMysqlUsers);
-                let remaining = config
+                let timeout = config
                     .native_br
                     .online_snapshot_attempt_timeout
                     .0
-                    .checked_sub(started.elapsed())
-                    .ok_or_else(|| {
-                        Error::CheckError(
-                            "online snapshot deadline exceeded before MySQL user rewrite".into(),
-                        )
-                    })?;
-                // Never retry this transform in place. A timeout can interrupt commit:
-                // keep the target unpublished until its outcome is resolved; any
-                // subsequent retry must start a fresh full restore attempt.
-                self.runtime.block_on(async {
-                    tokio::time::timeout(remaining, rewrite_mysql_user_prefixes(
-                        &config,
-                        restored.target_keyspace_id,
-                        keyspace_name,
-                        target_keyspace_name,
-                    )).await.map_err(|_| Error::CheckError(
-                        "MySQL user rewrite timed out; keep target isolated, resolve the commit outcome, then retry only the full restore".into(),
-                    ))?
-                })?;
+                    .saturating_sub(started.elapsed());
+                let rewrite = rewrite_mysql_user_prefixes(
+                    &config,
+                    restored.target_keyspace_id,
+                    keyspace_name,
+                    target_keyspace_name,
+                );
+                // A timeout may interrupt the commit, so the target must stay
+                // unpublished and a retry must restore the full snapshot again.
+                // The timer must be created inside the runtime.
+                self.runtime
+                    .block_on(async { tokio::time::timeout(timeout, rewrite).await })
+                    .map_err(|_| Error::CheckError("MySQL user rewrite timed out".into()))??;
             }
             return Ok(restored);
         }
@@ -1706,9 +1699,30 @@ impl NativeBrManager {
     }
 }
 
-/// Rewrites all supported account references in one transaction after restore.
-/// The target must remain unpublished, without TiDB bootstrap/DDL or writers,
-/// until the caller receives a determined successful result.
+/// Returns the MySQL system table columns that store account names.
+pub fn mysql_account_targets() -> Vec<UpdateTarget> {
+    [
+        ("user", &["User"][..]),
+        ("global_priv", &["User"]),
+        ("global_grants", &["User"]),
+        ("db", &["User"]),
+        ("tables_priv", &["User"]),
+        ("columns_priv", &["User"]),
+        ("role_edges", &["FROM_USER", "TO_USER"]),
+        ("default_roles", &["User", "DEFAULT_ROLE_USER"]),
+        ("password_history", &["User"]),
+    ]
+    .iter()
+    .map(|(table, columns)| UpdateTarget {
+        schema_name: "mysql".into(),
+        table_name: (*table).into(),
+        column_names: columns.iter().map(|name| (*name).into()).collect(),
+    })
+    .collect()
+}
+
+/// Replaces the source keyspace account prefix in one transaction; see
+/// [`tidb_table_mutation`] for the isolation it requires.
 async fn rewrite_mysql_user_prefixes(
     config: &Config,
     keyspace_id: u32,
@@ -1725,30 +1739,12 @@ async fn rewrite_mysql_user_prefixes(
             client_config.with_security(&security.ca_path, &security.cert_path, &security.key_path);
     }
     let mut storage = RemoteStorage::connect(config.pd.endpoints.clone(), client_config).await?;
-    let targets = [
-        ("user", &["User"][..]),
-        ("global_priv", &["User"]),
-        ("global_grants", &["User"]),
-        ("db", &["User"]),
-        ("tables_priv", &["User"]),
-        ("columns_priv", &["User"]),
-        ("role_edges", &["FROM_USER", "TO_USER"]),
-        ("default_roles", &["User"]),
-        ("password_history", &["User"]),
-    ]
-    .iter()
-    .map(|(table, columns)| UpdateTarget {
-        schema_name: "mysql".into(),
-        table_name: (*table).into(),
-        column_names: columns.iter().map(|name| (*name).into()).collect(),
-    })
-    .collect::<Vec<_>>();
     let old_prefix = format!("{source_name}.");
     let new_prefix = format!("{target_name}.");
     let outcome = update_columns(
         &mut storage,
         keyspace_id,
-        &targets,
+        &mysql_account_targets(),
         |value| {
             Ok(match value.strip_prefix(&old_prefix) {
                 Some(suffix) => format!("{new_prefix}{suffix}"),
@@ -4312,9 +4308,8 @@ pub mod test_utils {
                 .await
         }
 
-        /// Restores a live snapshot. Enable `rewrite_mysql_users` only for an
-        /// unpublished TiDB target isolated from DDL and other writes. Success
-        /// includes the account rewrite; errors must never publish the target.
+        /// Restores a live snapshot, optionally rewriting MySQL account
+        /// prefixes.
         pub async fn restore_keyspace_from_online_snapshot(
             &self,
             restore_id: u64,

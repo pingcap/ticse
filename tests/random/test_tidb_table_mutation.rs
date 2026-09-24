@@ -4,7 +4,7 @@ use std::{net::TcpListener, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use cloud_worker::native_br::{
-    RestoreProgressResponse, RestoreState, test_utils::NativeBrSvcClient,
+    RestoreProgressResponse, RestoreState, mysql_account_targets, test_utils::NativeBrSvcClient,
 };
 use futures::executor::block_on;
 use pd_client::pd_control::PdScheduleConfig;
@@ -16,8 +16,9 @@ use test_cloud_server::{
     oss::prepare_dfs,
     tidb::{PdServerMode, StartTidbOptions, TidbCluster},
 };
+use tidb_query_datatype::codec::datum::VAR_INT_FLAG;
 use tidb_table_mutation::{
-    Error, UpdateOptions, UpdateTarget,
+    Error, UpdateOptions,
     storage::{RemoteStorage, UpdateSession, UpdateStorage},
     update_columns,
 };
@@ -29,17 +30,6 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(180);
-const TABLES: &[(&str, &[&str])] = &[
-    ("user", &["User"]),
-    ("global_priv", &["User"]),
-    ("global_grants", &["User"]),
-    ("db", &["User"]),
-    ("tables_priv", &["User"]),
-    ("columns_priv", &["User"]),
-    ("role_edges", &["FROM_USER", "TO_USER"]),
-    ("default_roles", &["User"]),
-    ("password_history", &["User"]),
-];
 
 #[test]
 fn test_mysql_user_prefix_update_allows_login_and_write_after_tidb_restart() {
@@ -128,11 +118,7 @@ fn run_test(online_snapshot: bool) {
     result.unwrap();
 }
 
-async fn connect(tc: &TidbCluster, user: &str, password: &str) -> sqlx::Result<MySqlConnection> {
-    connect_at(tc, 1, user, password).await
-}
-
-async fn connect_at(
+async fn connect(
     tc: &TidbCluster,
     idx: u16,
     user: &str,
@@ -157,17 +143,10 @@ async fn exercise(
     let old_prefix = format!("{old_name}.");
     let new_prefix = "renamed.";
     let writer = format!("{old_prefix}writer");
-    let before = prepare_accounts(tc).await?;
+    let before = prepare_accounts(tc, keyspace_id).await?;
 
     // Rewrite through the Rust client, without a SQL mutation or TiDB restart hook.
-    let targets = TABLES
-        .iter()
-        .map(|(table, columns)| UpdateTarget {
-            schema_name: "mysql".into(),
-            table_name: (*table).into(),
-            column_names: columns.iter().map(|column| (*column).into()).collect(),
-        })
-        .collect::<Vec<_>>();
+    let targets = mysql_account_targets();
     let mut store =
         RemoteStorage::connect(tc.pd.endpoints(), tikv_client::Config::default()).await?;
     let transform = |value: &str| {
@@ -188,7 +167,7 @@ async fn exercise(
 
     // TiDB generates this fixture's real general-ci index. Reject its U+FFFD
     // before committing any of the earlier tables in the same update plan.
-    let mut admin = connect(tc, &tc.tidb.root(1), "").await?;
+    let mut admin = connect(tc, 1, &tc.tidb.root(1), "").await?;
     sqlx::query("SET SESSION tidb_row_format_version = 2")
         .execute(&mut admin)
         .await?;
@@ -231,7 +210,7 @@ async fn exercise(
 
     let result = update_columns(&mut store, keyspace_id, &targets, transform, &options).await?;
     assert!(result.commit_ts.is_some());
-    assert_eq!(result.tables.len(), TABLES.len());
+    assert_eq!(result.tables.len(), targets.len());
     assert!(result.tables.iter().all(|table| table.changed_rows > 0));
     let unchanged = update_columns(&mut store, keyspace_id, &targets, transform, &options).await?;
     assert!(unchanged.commit_ts.is_none());
@@ -250,7 +229,7 @@ async fn exercise_online_snapshot(
     br_client: &NativeBrSvcClient,
     start_options: StartTidbOptions,
 ) -> anyhow::Result<()> {
-    let before = prepare_accounts(tc).await?;
+    let before = prepare_accounts(tc, source_id).await?;
     let source_name = TidbCluster::keyspace_name(1);
     let target_name = TidbCluster::keyspace_name(2);
     let target_id = tc
@@ -259,10 +238,8 @@ async fn exercise_online_snapshot(
         .get_keyspace_by_name(&target_name)
         .await?
         .id;
-    let mut admin = connect(tc, &tc.tidb.root(1), "").await?;
-    let table_id: i64 = sqlx::query_scalar(
-        "SELECT CAST(TIDB_TABLE_ID AS SIGNED) FROM information_schema.tables WHERE table_schema = 'mysql' AND table_name = 'user'",
-    ).fetch_one(&mut admin).await?;
+    let mut admin = connect(tc, 1, &tc.tidb.root(1), "").await?;
+    let table_id = mysql_table_id(&mut admin, "user").await?;
 
     // Force a collision in the last table, after mysql.user has been planned.
     sqlx::query("SET SESSION tidb_row_format_version = 2")
@@ -299,7 +276,7 @@ async fn exercise_online_snapshot(
         read_table_kvs(tc, source_id, table_id).await?,
         original_users
     );
-    connect(tc, &format!("{source_name}.writer"), "test-pass")
+    connect(tc, 1, &format!("{source_name}.writer"), "test-pass")
         .await?
         .close()
         .await?;
@@ -315,7 +292,7 @@ async fn exercise_online_snapshot(
         &before,
     )
     .await?;
-    let mut source = connect(tc, &format!("{source_name}.writer"), "test-pass").await?;
+    let mut source = connect(tc, 1, &format!("{source_name}.writer"), "test-pass").await?;
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mutation_test.items")
         .fetch_one(&mut source)
         .await?;
@@ -339,6 +316,15 @@ async fn restore_online_snapshot(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+async fn mysql_table_id(admin: &mut MySqlConnection, table: &str) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT CAST(TIDB_TABLE_ID AS SIGNED) FROM information_schema.tables WHERE table_schema = 'mysql' AND table_name = ?",
+    )
+    .bind(table)
+    .fetch_one(admin)
+    .await
 }
 
 async fn read_table_kvs(
@@ -368,15 +354,13 @@ async fn read_table_kvs(
     Ok(rows)
 }
 
-async fn prepare_accounts(tc: &TidbCluster) -> anyhow::Result<String> {
+async fn prepare_accounts(tc: &TidbCluster, keyspace_id: u32) -> anyhow::Result<String> {
     let old_prefix = format!("{}.", TidbCluster::keyspace_name(1));
     let writer = format!("{old_prefix}writer");
     let role = format!("{old_prefix}reader");
-    let mut admin = connect(tc, &tc.tidb.root(1), "").await?;
-    sqlx::query("SET GLOBAL tidb_row_format_version = 2")
-        .execute(&mut admin)
-        .await?;
-    sqlx::query("SET SESSION tidb_row_format_version = 2")
+    let mut admin = connect(tc, 1, &tc.tidb.root(1), "").await?;
+    // TiDB bootstrap writes its accounts in row v1, so do the same here.
+    sqlx::query("SET SESSION tidb_row_format_version = 1")
         .execute(&mut admin)
         .await?;
 
@@ -389,6 +373,9 @@ async fn prepare_accounts(tc: &TidbCluster) -> anyhow::Result<String> {
         format!("GRANT SELECT ON mutation_test.items TO '{writer}'@'%'"),
         format!("GRANT BACKUP_ADMIN ON *.* TO '{writer}'@'%'"),
         format!("CREATE ROLE '{role}'@'%'"),
+        "CREATE DATABASE role_test".to_owned(),
+        "CREATE TABLE role_test.items (id INT PRIMARY KEY)".to_owned(),
+        format!("GRANT SELECT ON role_test.* TO '{role}'@'%'"),
         format!("GRANT '{role}'@'%' TO '{writer}'@'%'"),
         format!("SET DEFAULT ROLE '{role}'@'%' TO '{writer}'@'%'"),
         format!(
@@ -407,24 +394,13 @@ async fn prepare_accounts(tc: &TidbCluster) -> anyhow::Result<String> {
             .await
             .context("prepare account fixture")?;
     }
-    // Bootstrap/internal SQL sessions can have written row v1. Change then
-    // restore fixture values through this row-v2 session, before taking the
-    // baseline. An identity UPDATE would be optimized away by TiDB.
-    for (table, columns) in TABLES {
-        for column in *columns {
-            for expression in [
-                format!("CONCAT(`{column}`, '~')"),
-                format!("LEFT(`{column}`, CHAR_LENGTH(`{column}`) - 1)"),
-            ] {
-                sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE mysql.{table} SET `{column}` = {expression}"
-                )))
-                .execute(&mut admin)
-                .await
-                .context("prepare row-v2 fixture")?;
-            }
-        }
-    }
+    let table_id = mysql_table_id(&mut admin, "password_history").await?;
+    let kvs = read_table_kvs(tc, keyspace_id, table_id).await?;
+    assert!(
+        kvs.iter()
+            .any(|(key, value)| key[9..].starts_with(b"_r") && value.first() == Some(&VAR_INT_FLAG)),
+        "no row v1 account record"
+    );
     let before: String = sqlx::query_scalar(
         "SELECT authentication_string FROM mysql.user WHERE User = ? AND Host = '%'",
     )
@@ -432,7 +408,7 @@ async fn prepare_accounts(tc: &TidbCluster) -> anyhow::Result<String> {
     .fetch_one(&mut admin)
     .await?;
     admin.close().await?;
-    connect(tc, &writer, "test-pass").await?.close().await?;
+    connect(tc, 1, &writer, "test-pass").await?.close().await?;
 
     Ok(before)
 }
@@ -446,11 +422,15 @@ async fn verify_accounts(
 ) -> anyhow::Result<()> {
     let writer = format!("{old_prefix}writer");
     let new_writer = format!("{new_prefix}writer");
-    let mut user = connect_at(tc, idx, &new_writer, "test-pass").await?;
+    let mut user = connect(tc, idx, &new_writer, "test-pass").await?;
     let identity: String = sqlx::query_scalar("SELECT CURRENT_USER()")
         .fetch_one(&mut user)
         .await?;
     assert_eq!(identity, format!("{new_writer}@%"));
+    // This privilege comes only from the renamed default role.
+    sqlx::query("SELECT COUNT(*) FROM role_test.items")
+        .execute(&mut user)
+        .await?;
     sqlx::query("INSERT INTO mutation_test.items VALUES (1, 'after-restart')")
         .execute(&mut user)
         .await?;
@@ -467,7 +447,7 @@ async fn verify_accounts(
         .downcast_ref::<sqlx::mysql::MySqlDatabaseError>();
     assert_eq!(denied.number(), 1044);
     user.close().await?;
-    let mut user = connect_at(tc, idx, &new_writer, "test-pass").await?;
+    let mut user = connect(tc, idx, &new_writer, "test-pass").await?;
     let value: String = sqlx::query_scalar("SELECT value FROM mutation_test.items WHERE id = 1")
         .fetch_one(&mut user)
         .await?;
@@ -479,7 +459,7 @@ async fn verify_accounts(
         (&writer, "test-pass", old_name_error),
         (&new_writer, "wrong-password", 1045),
     ] {
-        let error = connect_at(tc, idx, name, password)
+        let error = connect(tc, idx, name, password)
             .await
             .expect_err("unexpected successful authentication");
         let error = error
@@ -490,7 +470,7 @@ async fn verify_accounts(
     }
 
     // Verify the real TiDB decoder and index checker for every modified table.
-    let mut admin = connect_at(tc, idx, &format!("{new_prefix}root"), "").await?;
+    let mut admin = connect(tc, idx, &format!("{new_prefix}root"), "").await?;
     let after: String = sqlx::query_scalar(
         "SELECT authentication_string FROM mysql.user WHERE User = ? AND Host = '%'",
     )
@@ -498,12 +478,13 @@ async fn verify_accounts(
     .fetch_one(&mut admin)
     .await?;
     assert_eq!(before, after);
-    for (table, columns) in TABLES {
+    for target in mysql_account_targets() {
+        let table = &target.table_name;
         sqlx::query(AssertSqlSafe(format!("ADMIN CHECK TABLE mysql.{table}")))
             .execute(&mut admin)
             .await
             .with_context(|| format!("index consistency in mysql.{table}"))?;
-        for column in *columns {
+        for column in &target.column_names {
             let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM mysql.{table} WHERE `{column}` LIKE ?"
             )))
@@ -524,7 +505,7 @@ async fn verify_accounts(
             .bind(&new_writer)
             .fetch_one(&mut admin)
             .await?;
-    assert_eq!(default_role, format!("{old_prefix}reader"));
+    assert_eq!(default_role, format!("{new_prefix}reader"));
     let history = sqlx::query("SELECT DATE_FORMAT(Password_timestamp, '%Y-%m-%d %H:%i:%s.%f'), Password FROM mysql.password_history WHERE User = ? ORDER BY Password_timestamp")
         .bind(&new_writer).fetch_all(&mut admin).await?;
     assert_eq!(history.len(), 2);
@@ -539,40 +520,9 @@ async fn verify_accounts(
 fn switches() -> Switches {
     Switches {
         for_serverless: true,
-        remote_cop_min_block_size: 0,
-        columnar_switch_on: false,
-        tiflash_switch_on: false,
-        tpc_switch_on: false,
-        jepsen_switch_on: false,
-        jepsen_use_txn_file: false,
-        unique_workload_switch_on: false,
-        unique_ddl_switch_on: false,
-        global_use_txn_file: false,
-        restart_tso_svc: false,
-        async_commit_switch_on: false,
-        ia_table_ratio: 0.0,
-        vector_common_handle: false,
-        txn_check_backup_ts: false,
-        enable_tiflash_write_node: false,
-        enable_value_cache: false,
-        tidb_next_gen: false,
         tidb_gc_lifetime: "1h".into(),
         rfengine_target_file_size: ReadableSize::mb(8),
-        enable_oss_chaos: false,
-        enable_columnar_normal_workload: false,
-        enable_columnar_dynamic_workload: false,
-        enable_columnar_partition_workload: false,
-        enable_columnar_vector_workload: false,
-        enable_columnar_fulltext_workload: false,
-        enable_columnar_multi_column_fulltext_workload: false,
-        enable_blob: false,
-        enable_tikv_cdc: false,
-        enable_pd_microservices: false,
-        enable_keyspace_group: false,
         rep_log_level: "info".into(),
-        rep_resolve_locks_fp_ratio: 0.0,
-        rep_lazy_load_shards: false,
-        rep_cdc_newarch: false,
-        cdc_keyspace_count: 0,
+        ..Default::default()
     }
 }

@@ -13,15 +13,10 @@ use crate::{
 
 /// Applies all targets atomically, transforming each column from its old value.
 ///
-/// For this independent API, guarantee unchanged schema from before this call
-/// until the transaction outcome is determined, and exclude other writes to
-/// these tables. This function does not coordinate with TiDB DDL; a fixed
-/// snapshot and atomic commit do not provide schema protection. See the
-/// [crate-level contract](crate) for permitted usage. New-collation encoding
-/// must be enabled. The transform must be deterministic and free of external
-/// side effects. This function does not retry transactions or
-/// refresh SQL privilege caches. Cancellation during commit has an unknown
-/// outcome, just like `Error::CommitUnknown`, and must not trigger replay.
+/// Requires the isolation of the [crate-level contract](crate). The transform
+/// must be deterministic and free of side effects. Nothing is retried: an
+/// `Error::CommitUnknown`, or cancellation during commit, has an unknown
+/// outcome and must not trigger a replay.
 pub async fn update_columns<S, F>(
     store: &mut S,
     keyspace_id: u32,
@@ -166,11 +161,11 @@ where
                 let mut changed = false;
                 for &offset in &table.targets {
                     let column = &table.columns()[offset];
-                    let old = index::string_value(column, row.get(column.id)?)?;
+                    let old = index::string_value(column, row.get_bytes(column.id)?)?;
                     let output = transform(old)?;
                     let new = index::string_value(column, output.as_bytes())?;
                     if old != new {
-                        row.set(column.id, new.as_bytes().to_vec())?;
+                        row.set_bytes(column.id, new.as_bytes().to_vec())?;
                         changed = true;
                     }
                 }

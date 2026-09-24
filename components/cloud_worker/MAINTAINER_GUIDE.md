@@ -783,12 +783,10 @@ When instant backup is taken:
 
 OnlineSnapshot is the exception: it skips instant backup and rfengine/WAL
 reconstruction, then enters the shared native BR pipeline with captured leader
-snapshots. Opt-in `rewrite_mysql_users=true` rewrites the nine supported MySQL
-account tables through `tidb_table_mutation` after retention and before success.
-The caller must keep the target unpublished and free of TiDB bootstrap/DDL and
-other writes. A mutation error or timeout fails the restore. Resolve unknown
-commits under isolation before retrying the full snapshot; never replay just
-the transform. Task metadata preserves this option across restart and retry.
+snapshots. Opt-in `rewrite_mysql_users=true` rewrites MySQL account prefixes
+through `tidb_table_mutation` before success, so the target must stay
+unpublished until then. Any rewrite error or timeout fails the task; a retry
+restores the full snapshot again and never replays just the transform.
 
 ### Restore task state machine
 

@@ -11013,6 +11013,7 @@ dependencies = [
  "api_version",
  "async-trait",
  "crc32fast",
+ "futures 0.3.28",
  "schema",
  "serde_json",
  "thiserror 1.0.69",
@@ -11020,6 +11021,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "txn_types",
  "workspace-hack",
 ]
 

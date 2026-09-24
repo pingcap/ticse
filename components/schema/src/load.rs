@@ -121,6 +121,98 @@ async fn load_db_tables(
     Ok(tables)
 }
 
+/// Loads a table definition by database and table name at `start_ts`.
+///
+/// See [`load_tables_by_name`] for name matching and table states.
+pub async fn load_table_by_name(
+    kv_scanner: &dyn KvScanner,
+    keyspace: &[u8],
+    start_ts: TimeStamp,
+    db_name: &str,
+    table_name: &str,
+) -> Result<Option<TableInfo>, String> {
+    let mut tables =
+        load_tables_by_name(kv_scanner, keyspace, start_ts, db_name, &[table_name]).await?;
+    Ok(tables.pop())
+}
+
+/// Loads the definitions of `table_names` in database `db_name` at `start_ts`,
+/// scanning the database's metadata once.
+///
+/// Returns the found tables in metadata order, omitting absent ones. Names are
+/// matched ASCII case-insensitively against their original spelling; TiDB keeps
+/// them unique until a dropped object's metadata is removed. Database and table
+/// states are not checked, so callers check the returned `state` themselves.
+/// Only matching definitions are deserialized, so unrelated tables may contain
+/// metadata that [`TableInfo`] cannot represent.
+pub async fn load_tables_by_name(
+    kv_scanner: &dyn KvScanner,
+    keyspace: &[u8],
+    start_ts: TimeStamp,
+    db_name: &str,
+    table_names: &[&str],
+) -> Result<Vec<TableInfo>, String> {
+    let Some(db_id) = find_db_id(kv_scanner, keyspace, start_ts, db_name).await? else {
+        return Ok(vec![]);
+    };
+    let start_key = db_tables_start_key(keyspace, db_id);
+    let prefix_len = start_key.len();
+    let (mut start, end) = get_range_keys(start_key);
+    let mut tables = vec![];
+    loop {
+        let pairs = kv_scanner.scan(&start, &end, start_ts).await?;
+        if pairs.is_empty() {
+            break;
+        }
+        start = next_scan_start_key(&pairs);
+
+        for (key, value) in pairs {
+            let mut suffix = &key[prefix_len..];
+            let field = decode_bytes(&mut suffix, false)
+                .map_err(|err| format!("decode db {db_id} meta field failed: {err:?}"))?;
+            if !field.starts_with(M_TABLE_PREFIX) {
+                continue;
+            }
+            let parse_err = |err| format!("parse table meta in db {db_id} failed: {err}");
+            let json: serde_json::Value = serde_json::from_slice(&value).map_err(parse_err)?;
+            let name = json
+                .pointer("/name/O")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| format!("table meta in db {db_id} has no name"))?;
+            if table_names
+                .iter()
+                .any(|table_name| name.eq_ignore_ascii_case(table_name))
+            {
+                tables.push(serde_json::from_value(json).map_err(parse_err)?);
+            }
+        }
+    }
+    Ok(tables)
+}
+
+async fn find_db_id(
+    kv_scanner: &dyn KvScanner,
+    keyspace: &[u8],
+    start_ts: TimeStamp,
+    db_name: &str,
+) -> Result<Option<i64>, String> {
+    let (mut start, end) = dbs_range_keys(keyspace);
+    loop {
+        let pairs = kv_scanner.scan(&start, &end, start_ts).await?;
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        start = next_scan_start_key(&pairs);
+
+        for (key, value) in pairs {
+            let db = parse_db_info(&key, &value)?;
+            if db.name.o.eq_ignore_ascii_case(db_name) {
+                return Ok(Some(db.id));
+            }
+        }
+    }
+}
+
 fn parse_db_info(key: &[u8], value: &[u8]) -> Result<DbInfo, String> {
     serde_json::from_slice(value).map_err(|err| {
         let key = log_wrappers::hex_encode_upper(key);
@@ -133,8 +225,7 @@ fn parse_db_info(key: &[u8], value: &[u8]) -> Result<DbInfo, String> {
     })
 }
 
-/// Returns the meta range containing database definitions in a keyspace.
-pub fn dbs_range_keys(keyspace: &[u8]) -> (Vec<u8>, Vec<u8>) {
+fn dbs_range_keys(keyspace: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut start = Vec::with_capacity(keyspace.len() + M_DBS.len());
     start.extend_from_slice(keyspace);
     start.extend_from_slice(M_DBS);
@@ -295,6 +386,70 @@ mod tests {
         assert_eq!(dbs[0].id, 163);
         assert_eq!(dbs[0].tables.len(), 1);
         assert_eq!(dbs[0].tables[0].id, 502);
+    }
+
+    #[test]
+    fn test_load_tables_by_name_returns_matching_tables_regardless_of_state() {
+        let keyspace_id = 53;
+        let mut kv = MockKvScanner {
+            scan_batch_size: 1,
+            ..Default::default()
+        };
+        // Tables of a non-Public database, such as one being dropped, are still
+        // returned.
+        kv.data.insert(
+            dbs_db_key(keyspace_id, 163),
+            serde_json::to_vec(&DbInfo {
+                state: Default::default(),
+                ..public_db(163)
+            })
+            .unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, 163, 501),
+            serde_json::to_vec(&public_table(501)).unwrap(),
+        );
+        kv.data.insert(
+            schema_data_key(keyspace_id, 163, 502),
+            serde_json::to_vec(&TableInfo {
+                state: Default::default(),
+                ..public_table(502)
+            })
+            .unwrap(),
+        );
+        // Unrelated tables are matched by name only and never fully deserialized.
+        kv.data.insert(
+            schema_data_key(keyspace_id, 163, 503),
+            br#"{"id":"unsupported","name":{"O":"t_503","L":"t_503"}}"#.to_vec(),
+        );
+
+        let keyspace = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let tables = block_on(load_tables_by_name(
+            &kv,
+            &keyspace,
+            TimeStamp::default(),
+            "DB_163",
+            &["t_502", "missing", "T_501"],
+        ))
+        .unwrap();
+        let tables = tables
+            .iter()
+            .map(|table| (table.id, table.state == STATE_PUBLIC))
+            .collect::<Vec<_>>();
+        assert_eq!(tables, vec![(501, true), (502, false)]);
+
+        let load_table = |db_name, table_name| {
+            let table = block_on(load_table_by_name(
+                &kv,
+                &keyspace,
+                TimeStamp::default(),
+                db_name,
+                table_name,
+            ));
+            table.unwrap().map(|table| table.id)
+        };
+        assert_eq!(load_table("db_163", "t_501"), Some(501));
+        assert_eq!(load_table("missing", "t_501"), None);
     }
 
     fn public_db(id: i64) -> DbInfo {

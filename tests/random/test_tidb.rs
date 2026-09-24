@@ -1262,7 +1262,7 @@ async fn query_table_meta(
     ))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Switches {
     pub for_serverless: bool,
     pub remote_cop_min_block_size: usize,

@@ -97,13 +97,25 @@ fn test_row_and_index_match_tidb_generated_fixtures() {
         serde_json::from_str(include_str!("../tests/fixtures.json")).unwrap();
     for fixture in fixtures.as_array().unwrap() {
         let kind = fixture["name"].as_str().unwrap();
-        let mut info = table_info(42, 1);
-        let column = &mut info.cols.as_mut().unwrap()[0];
-        if kind.starts_with("char_ci") {
-            column.field_type.collate = "utf8mb4_general_ci".into();
+        let timestamp = kind.ends_with("timestamp");
+        let mut info = table_info(42, if timestamp { 2 } else { 1 });
+        let columns = info.cols.as_mut().unwrap();
+        let string_kind = kind.trim_start_matches("v1_");
+        if string_kind.starts_with("char_ci") {
+            columns[0].field_type.collate = "utf8mb4_general_ci".into();
         }
-        if kind.starts_with("varchar_bin") {
-            column.field_type.tp = 15;
+        if string_kind.starts_with("varchar_bin") {
+            columns[0].field_type.tp = 15;
+        }
+        if timestamp {
+            columns[1].field_type = FieldType {
+                tp: 7,
+                flag: 1,
+                decimal: 6,
+                charset: "binary".into(),
+                collate: "binary".into(),
+                ..Default::default()
+            };
         }
         let index = &mut info.index_info.as_mut().unwrap()[0];
         index.is_unique = !kind.ends_with("nonunique");
@@ -115,9 +127,9 @@ fn test_row_and_index_match_tidb_generated_fixtures() {
         };
         let original = decoded_hex(&fixture["row"]);
         let mut row = Row::decode(&original).unwrap();
-        let old = std::str::from_utf8(row.get(1).unwrap()).unwrap();
+        let old = std::str::from_utf8(row.get_bytes(1).unwrap()).unwrap();
         let updated = old.replacen("old.", "new.", 1).into_bytes();
-        row.set(1, updated).unwrap();
+        row.set_bytes(1, updated).unwrap();
         let row_key = table::encode_row_key(42, -17);
         assert_eq!(
             row.encode(&row_key).unwrap(),
@@ -142,7 +154,7 @@ fn test_row_rewrite_preserves_nulls_and_large_unknown_cells() {
     ]);
     let encoded = encode_cells(&cells).unwrap();
     let mut row = Row::decode(&encoded).unwrap();
-    row.set(1, b"new.account".to_vec()).unwrap();
+    row.set_bytes(1, b"new.account".to_vec()).unwrap();
     cells.insert(1, Some(Cow::Borrowed(b"new.account")));
     assert_eq!(
         row.encode(&table::encode_row_key(42, 1)).unwrap(),
@@ -154,6 +166,23 @@ fn test_row_rewrite_preserves_nulls_and_large_unknown_cells() {
     let mut invalid = encoded.clone();
     invalid[1] = 128;
     assert!(Row::decode(&invalid).is_err());
+}
+
+#[test]
+fn test_row_v1_rewrite_preserves_column_order_nulls_and_other_datums() {
+    // Column 1 is the string "old.a", column 3 is NULL and column 2 is the
+    // unsigned value 5, in this encoded order.
+    let row_v1 = |value: &[u8]| [&[8, 2, 2, 10][..], value, &[8, 6, 0, 8, 4, 9, 5]].concat();
+    let encoded = row_v1(b"old.a");
+    let mut row = Row::decode(&encoded).unwrap();
+    assert_eq!(row.get_bytes(1).unwrap(), b"old.a");
+    assert_eq!(row.get_u64(2).unwrap(), 5);
+    row.get_bytes(3).unwrap_err();
+    row.set_bytes(1, b"new.a".to_vec()).unwrap();
+    assert_eq!(
+        row.encode(&table::encode_row_key(42, 1)).unwrap(),
+        row_v1(b"new.a")
+    );
 }
 
 #[test]
@@ -350,8 +379,8 @@ async fn test_multi_column_and_multi_table_update_commits_once() {
         let memory = store.0.lock().unwrap();
         assert_eq!(memory.commits, 1);
         let row = Row::decode(&memory.data[&table::encode_row_key(42, 1)]).unwrap();
-        assert_eq!(row.get(1).unwrap(), b"new.role");
-        assert_eq!(row.get(2).unwrap(), b"new.user");
+        assert_eq!(row.get_bytes(1).unwrap(), b"new.role");
+        assert_eq!(row.get_bytes(2).unwrap(), b"new.user");
         assert_eq!(
             memory.data[&table::encode_row_key(43, 3)],
             before[&table::encode_row_key(43, 3)]
@@ -394,7 +423,7 @@ async fn test_late_unique_conflict_rolls_back_all_tables() {
 }
 
 #[tokio::test]
-async fn test_internal_duplicate_and_row_v1_are_not_committed() {
+async fn test_internal_duplicate_and_unknown_row_format_are_not_committed() {
     let mut store = Store::new();
     let targets = vec![store.add_table(&table_info(42, 1), &[(1, &["old.a"]), (2, &["old.b"])])];
     let result = update_columns(
@@ -406,6 +435,7 @@ async fn test_internal_duplicate_and_row_v1_are_not_committed() {
     )
     .await;
     assert!(matches!(result, Err(Error::DuplicateKey { .. })));
+    // Neither row v1, which starts with a column ID datum, nor row v2.
     store
         .0
         .lock()

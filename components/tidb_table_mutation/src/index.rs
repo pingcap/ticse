@@ -7,16 +7,14 @@ use tidb_query_datatype::{
     FieldTypeTp,
     codec::{
         collation::{Collator, collator::CollatorUtf8Mb4GeneralCi},
-        datum,
-        row::v2::decode_v2_u64,
-        table,
+        datum, table,
     },
 };
 use tikv_util::codec::bytes::encode_bytes;
 
 use crate::{
     Result, invalid,
-    row::{Row, encode_cells},
+    row::{Row, encode_cells, encode_v2_u64},
     schema::Table,
     unsupported,
 };
@@ -54,14 +52,13 @@ pub fn entry(
     let mut needs_restored = false;
     for indexed in &index.idx_cols {
         let column = &table.columns()[indexed.offset as usize];
-        let cell = row.get(column.id)?;
         if column.field_type.tp == FieldTypeTp::Timestamp as i32 {
-            let packed = decode_v2_u64(cell).map_err(|_| invalid("timestamp cell"))?;
+            let packed = row.get_u64(column.id)?;
             encoded.push(datum::UINT_FLAG);
             encoded.extend_from_slice(&packed.to_be_bytes());
-            restored.insert(column.id as u32, Some(Cow::Borrowed(cell)));
+            restored.insert(column.id as u32, Some(Cow::Owned(encode_v2_u64(packed))));
         } else {
-            let value = string_value(column, cell)?;
+            let value = string_value(column, row.get_bytes(column.id)?)?;
             let sort_key = if column.field_type.collate == "utf8mb4_general_ci" {
                 // TiDB's general-ci collator stops at U+FFFD, whereas the shared
                 // Rust collator emits its weight and continues. Reject this

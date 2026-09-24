@@ -2,22 +2,14 @@
 
 //! Restricted TiDB table updates without a SQL server.
 //!
-//! The current independent API requires unchanged target schema from before the
-//! first schema read until the transaction outcome is determined, as in
-//! isolated branch initialization. Autonomous TiKV DML exposed to concurrent
-//! TiDB DDL is unsafe: this adapter provides no MDL registration, DDL fence or
-//! schema-version commit check. Snapshot reads, Public metadata and 1PC/2PC
-//! cannot replace them.
-//!
-//! Future TiDB pushdown runs within the TiDB transaction registered with MDL
-//! and relies on TiDB's DDL coordination, without an additional schema-freeze
-//! requirement. A separate transaction opened by this adapter does not inherit
-//! that protection merely because its request originated from TiDB.
-//!
-//! Independent callers must also exclude concurrent writes and confirm
-//! new-collation encoding. An unknown commit must be resolved before releasing
-//! schema protection. This crate does not integrate branch/pushdown execution,
-//! refresh TiDB's privilege cache or manage TiDB's lifetime.
+//! [`update_columns`] runs in an independent transaction that is not registered
+//! with TiDB's MDL, so it has no DDL coordination; snapshot reads and an atomic
+//! commit cannot replace it. Callers must keep target schemas unchanged and
+//! exclude other writes from before the first schema read until the commit
+//! outcome is determined, as in isolated branch initialization, and must
+//! confirm new-collation encoding. A future TiDB pushdown must instead run
+//! within TiDB's MDL-registered transaction. This crate neither refreshes
+//! TiDB's privilege cache nor manages TiDB's lifetime.
 
 mod executor;
 mod index;

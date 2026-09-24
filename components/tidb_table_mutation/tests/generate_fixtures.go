@@ -2,7 +2,7 @@
 
 // Run from the deployed TiDB source checkout:
 // go run /path/to/tidb_table_mutation/tests/generate_fixtures.go > fixtures.json
-// Initial fixtures: tidb-cse f917a6027109f1c84c88cd8292224f543d40f24c.
+// Current fixtures: tidb-cse edf6e21a4d1e8f4eb5f139c9807f3cf1a9af8bd1.
 package main
 
 import (
@@ -43,14 +43,20 @@ func main() {
 		tp              byte
 		checksum        bool
 		unique          bool
+		rowV1           bool
+		timestamp       bool
 	}{
-		{"char_bin", "utf8mb4_bin", mysql.TypeString, false, true},
-		{"char_ci", "utf8mb4_general_ci", mysql.TypeString, false, true},
-		{"varchar_bin", "utf8mb4_bin", mysql.TypeVarchar, false, true},
-		{"checksum", "utf8mb4_bin", mysql.TypeString, true, true},
-		{"char_bin_nonunique", "utf8mb4_bin", mysql.TypeString, false, false},
-		{"char_ci_nonunique", "utf8mb4_general_ci", mysql.TypeString, false, false},
-		{"varchar_bin_nonunique", "utf8mb4_bin", mysql.TypeVarchar, false, false},
+		{"char_bin", "utf8mb4_bin", mysql.TypeString, false, true, false, false},
+		{"char_ci", "utf8mb4_general_ci", mysql.TypeString, false, true, false, false},
+		{"varchar_bin", "utf8mb4_bin", mysql.TypeVarchar, false, true, false, false},
+		{"checksum", "utf8mb4_bin", mysql.TypeString, true, true, false, false},
+		{"char_bin_nonunique", "utf8mb4_bin", mysql.TypeString, false, false, false, false},
+		{"char_ci_nonunique", "utf8mb4_general_ci", mysql.TypeString, false, false, false, false},
+		{"varchar_bin_nonunique", "utf8mb4_bin", mysql.TypeVarchar, false, false, false, false},
+		{"varchar_bin_timestamp", "utf8mb4_bin", mysql.TypeVarchar, false, true, false, true},
+		{"v1_char_bin", "utf8mb4_bin", mysql.TypeString, false, true, true, false},
+		{"v1_char_ci_nonunique", "utf8mb4_general_ci", mysql.TypeString, false, false, true, false},
+		{"v1_varchar_bin_timestamp", "utf8mb4_bin", mysql.TypeVarchar, false, true, true, true},
 	} {
 		ft := types.NewFieldType(spec.tp)
 		ft.SetCharset("utf8mb4")
@@ -58,24 +64,48 @@ func main() {
 		ft.SetFlen(80)
 		ft.SetFlag(mysql.NotNullFlag)
 		col := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("User"), Offset: 0, FieldType: *ft, State: model.StatePublic}
-		idx := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("idx"), Unique: spec.unique, State: model.StatePublic, Columns: []*model.IndexColumn{{Name: col.Name, Offset: 0, Length: -1}}}
-		tbl := &model.TableInfo{ID: 42, Columns: []*model.ColumnInfo{col}, Indices: []*model.IndexInfo{idx}}
-		h := kv.IntHandle(-17)
-		var checksum rowcodec.Checksum
-		if spec.checksum {
-			checksum = rowcodec.RawChecksum{Handle: h}
-		}
-		encoder := rowcodec.Encoder{Enable: true}
+		cols := []*model.ColumnInfo{col}
+		colIDs := []int64{1}
 		old := []types.Datum{types.NewStringDatum("old.Àlice ")}
 		updated := []types.Datum{types.NewStringDatum("new.Àlice ")}
 		if spec.tp == mysql.TypeString {
 			old[0] = types.NewStringDatum("old.Àlice")
 			updated[0] = types.NewStringDatum("new.Àlice")
 		}
-		row, err := encoder.Encode(time.UTC, []int64{1}, old, checksum, nil)
-		must(err)
-		newRow, err := encoder.Encode(time.UTC, []int64{1}, updated, checksum, nil)
-		must(err)
+		if spec.timestamp {
+			tsFt := types.NewFieldType(mysql.TypeTimestamp)
+			tsFt.SetDecimal(6)
+			tsFt.SetFlag(mysql.NotNullFlag)
+			cols = append(cols, &model.ColumnInfo{ID: 2, Name: ast.NewCIStr("Password_timestamp"), Offset: 1, FieldType: *tsFt, State: model.StatePublic})
+			colIDs = append(colIDs, 2)
+			ts := types.NewTimeDatum(types.NewTime(types.FromDate(2026, 1, 1, 0, 0, 0, 123456), mysql.TypeTimestamp, 6))
+			old = append(old, ts)
+			updated = append(updated, ts)
+		}
+		idxCols := make([]*model.IndexColumn, 0, len(cols))
+		for _, c := range cols {
+			idxCols = append(idxCols, &model.IndexColumn{Name: c.Name, Offset: c.Offset, Length: -1})
+		}
+		idx := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("idx"), Unique: spec.unique, State: model.StatePublic, Columns: idxCols}
+		tbl := &model.TableInfo{ID: 42, Columns: cols, Indices: []*model.IndexInfo{idx}}
+		h := kv.IntHandle(-17)
+		var checksum rowcodec.Checksum
+		if spec.checksum {
+			checksum = rowcodec.RawChecksum{Handle: h}
+		}
+		encoder := rowcodec.Encoder{Enable: true}
+		encodeRow := func(values []types.Datum) []byte {
+			if spec.rowV1 {
+				row, err := tablecodec.EncodeOldRow(time.UTC, values, colIDs, nil, nil)
+				must(err)
+				return row
+			}
+			row, err := encoder.Encode(time.UTC, colIDs, values, checksum, nil)
+			must(err)
+			return row
+		}
+		row := encodeRow(old)
+		newRow := encodeRow(updated)
 		updated[0].SetCollation(spec.collation)
 		key, _, err := tablecodec.GenIndexKey(time.UTC, tbl, idx, 42, updated, h, nil)
 		must(err)
