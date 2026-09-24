@@ -1360,6 +1360,9 @@ fn check_http_worker_cold_io(fairness: bool) {
         let prefetched = Arc::new(AtomicUsize::new(0));
         let observed_prefetched = prefetched.clone();
         let _guard = FailpointGuard::new()
+            // Catch accidental sync routing before it can block on IO, even
+            // if cop-worker TLS attribution or its counter also regresses.
+            .cfg("ia_file_sync_read", "panic")
             .cfg_callback(phase, move || {
                 assert_eq!(
                     std::thread::current()
