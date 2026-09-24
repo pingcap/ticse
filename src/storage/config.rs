@@ -30,6 +30,7 @@ use tikv_util::{
     sys::SysQuota,
 };
 
+use super::lock_hints::{LockHintConfig, LockHintPolicy};
 use crate::config::BLOCK_CACHE_RATE;
 
 pub const DEFAULT_DATA_DIR: &str = "./";
@@ -44,6 +45,48 @@ const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
 const MAX_SCHED_CONCURRENCY: usize = 2 * 1024 * 1024;
 // the minimal thread count of scheduler-worker-pool
 pub const SCHED_MIN_WORKER_POOL_SIZE: usize = 4;
+
+/// Startup policy for fairness in the separated YATP write scheduler.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct SchedulerKeyspaceFairnessConfig {
+    pub enabled: bool,
+    /// Charge poll wall time instead of thread CPU time, matching the read
+    /// pool.
+    pub use_wall_time: bool,
+    /// Small reservation charged before each poll and reconciled afterward.
+    pub slice_precharge_us: u64,
+    /// Cooperative poll slice. Zero disables checkpoints for queue-only tests.
+    pub max_time_slice_us: u64,
+}
+
+impl Default for SchedulerKeyspaceFairnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            use_wall_time: true,
+            slice_precharge_us: 100,
+            max_time_slice_us: tikv_util::task_reschedule::DEFAULT_MAX_TIME_SLICE_US,
+        }
+    }
+}
+
+impl SchedulerKeyspaceFairnessConfig {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        // Keep concurrent reservations small relative to the fair queue's
+        // one-second virtual-time lag. Corrections cannot undo its watermark.
+        if self.slice_precharge_us > 10_000 {
+            return Err(
+                "storage.scheduler-keyspace-fairness.slice-precharge-us must be at most 10000"
+                    .into(),
+            );
+        }
+        if self.max_time_slice_us != 0 && !(100..=100_000).contains(&self.max_time_slice_us) {
+            return Err("storage.scheduler-keyspace-fairness.max-time-slice-us must be 0 or between 100 and 100000".into());
+        }
+        Ok(())
+    }
+}
 
 // According to "Little's law", assuming you can write 100MB per
 // second, and it takes about 100ms to process the write requests
@@ -205,6 +248,7 @@ impl Default for ReadRescheduleConfig {
 pub struct StorageRuntimeConfig {
     read_reschedule: ReadRescheduleConfig,
     enable_get_in_read_pool: Arc<AtomicBool>,
+    lock_hints: LockHintConfig,
 }
 
 impl StorageRuntimeConfig {
@@ -213,12 +257,23 @@ impl StorageRuntimeConfig {
         Self {
             read_reschedule: ReadRescheduleConfig::new(config),
             enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+            lock_hints: LockHintConfig::new(
+                &config.committed_locks_allowed_origins,
+                &config.resolved_locks_allowed_origins,
+            )
+            .expect("storage lock hint policies must be validated"),
         }
     }
 
     /// Returns the shared online read-reschedule configuration.
     pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
         &self.read_reschedule
+    }
+
+    /// Returns the lock-hint policy shared with coprocessor and the config
+    /// manager.
+    pub fn lock_hints(&self) -> &LockHintConfig {
+        &self.lock_hints
     }
 
     /// Whether a transactional point get should run entirely on the read pool
@@ -345,9 +400,20 @@ pub struct Config {
     pub use_separated_scheduler_pool: bool,
     #[online_config(skip)]
     pub scheduler_use_tokio: bool,
+    /// Enables per-keyspace metrics for the separated YATP scheduler,
+    /// independently of fairness. Startup-only and off by default because
+    /// histogram cardinality scales with the number of active keyspaces.
+    #[online_config(skip)]
+    pub scheduler_enable_yatp_keyspace_metrics: bool,
     /// Runs the entire storage-side transactional KvGet task on the read pool.
     /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
+    /// Comma-separated request origins allowed to use committed-lock hints.
+    /// Supports `tidb`, `unknown`, and `*`; `!` excludes an origin and always
+    /// wins. Empty denies all; a deny-only list implicitly allows others.
+    pub committed_locks_allowed_origins: String,
+    /// Origin policy for resolved-lock hints, with the same syntax as above.
+    pub resolved_locks_allowed_origins: String,
     #[online_config(skip)]
     // Reserve disk space to make tikv would have enough space to compact when disk is full.
     pub reserve_space: ReadableSize,
@@ -380,6 +446,9 @@ pub struct Config {
     pub ttl_check_poll_interval: ReadableDuration,
     #[online_config(skip)]
     pub txn_status_cache_capacity: usize,
+    /// Startup-only fairness policy, independent of read-pool scheduling.
+    #[online_config(skip)]
+    pub scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig,
     // TODO: next-gen's flow-control parameters (for kvengine) does not
     // support online config currently.
     #[online_config(submodule)]
@@ -414,7 +483,11 @@ impl Default for Config {
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
+            scheduler_enable_yatp_keyspace_metrics: false,
+            scheduler_keyspace_fairness: SchedulerKeyspaceFairnessConfig::default(),
             enable_get_in_read_pool: false,
+            committed_locks_allowed_origins: "tidb".to_owned(),
+            resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
@@ -485,6 +558,10 @@ impl Config {
             return Err("storage.api_version can only be set to 1 or 2.".into());
         }
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())?;
+        LockHintPolicy::parse(
+            &self.committed_locks_allowed_origins,
+            &self.resolved_locks_allowed_origins,
+        )?;
         if self.api_version == 2 && !self.enable_ttl {
             return Err(
                 "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
@@ -512,6 +589,17 @@ impl Config {
             BlockCacheConfig::validate_capacity(capacity)?;
         }
         self.flow_control.validate()?;
+        if self.scheduler_enable_yatp_keyspace_metrics
+            && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
+        {
+            return Err("storage.scheduler-enable-yatp-keyspace-metrics requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
+        }
+        self.scheduler_keyspace_fairness.validate()?;
+        if self.scheduler_keyspace_fairness.enabled
+            && (!self.use_separated_scheduler_pool || self.scheduler_use_tokio)
+        {
+            return Err("storage.scheduler-keyspace-fairness requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
+        }
         self.io_rate_limit.validate()?;
 
         if self.scheduler_background_worker_pool_size == 0
@@ -880,6 +968,66 @@ impl MaxTsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_scheduler_keyspace_metrics_are_opt_in_and_require_separated_yatp() {
+        assert!(!Config::default().scheduler_enable_yatp_keyspace_metrics);
+        for fairness in [false, true] {
+            for (separated, tokio) in [(false, false), (true, true), (true, false)] {
+                let mut config = Config::default();
+                config.use_separated_scheduler_pool = separated;
+                config.scheduler_use_tokio = tokio;
+                config.scheduler_keyspace_fairness.enabled = fairness;
+                config.scheduler_enable_yatp_keyspace_metrics = true;
+                assert_eq!(config.validate().is_ok(), separated && !tokio);
+                let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+                assert!(decoded.scheduler_enable_yatp_keyspace_metrics);
+            }
+        }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_requires_separated_yatp() {
+        assert!(!Config::default().scheduler_keyspace_fairness.enabled);
+        for (separated, tokio, valid) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let mut config = Config::default();
+            config.use_separated_scheduler_pool = separated;
+            config.scheduler_use_tokio = tokio;
+            config.scheduler_keyspace_fairness.enabled = true;
+            assert_eq!(config.validate().is_ok(), valid);
+        }
+    }
+
+    #[test]
+    fn test_scheduler_keyspace_fairness_validation_and_roundtrip() {
+        let mut config = Config::default();
+        config.scheduler_use_tokio = false;
+        config.scheduler_keyspace_fairness.enabled = true;
+        for slice in [0, 100, 1_000, 100_000] {
+            config.scheduler_keyspace_fairness.max_time_slice_us = slice;
+            config.validate().unwrap();
+        }
+        for slice in [1, 99, 100_001, u64::MAX] {
+            config.scheduler_keyspace_fairness.max_time_slice_us = slice;
+            assert!(config.validate().is_err());
+        }
+        config.scheduler_keyspace_fairness.max_time_slice_us = 1_000;
+        config.scheduler_keyspace_fairness.slice_precharge_us = 10_001;
+        assert!(config.validate().is_err());
+        config.scheduler_keyspace_fairness.slice_precharge_us = 100;
+        config.scheduler_keyspace_fairness.use_wall_time = false;
+        config.validate().unwrap();
+        let decoded: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(
+            decoded.scheduler_keyspace_fairness,
+            config.scheduler_keyspace_fairness
+        );
+    }
 
     #[test]
     fn test_block_cache_capacity() {

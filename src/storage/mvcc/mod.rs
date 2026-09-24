@@ -502,8 +502,6 @@ pub fn default_not_found_error(key: Vec<u8>, hint: &str) -> Error {
 }
 
 pub mod tests {
-    use std::borrow::Cow;
-
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::Context;
     use txn_types::Key;
@@ -585,11 +583,13 @@ pub mod tests {
         ts: TimeStamp,
     ) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
-            if let Err(e) = txn_types::check_ts_conflict(
-                Cow::Owned(lock),
+            if let Err(e) = txn_types::check_lock_for_read(
+                lock.into(),
                 key,
                 ts,
                 &Default::default(),
+                &Default::default(),
+                false,
                 IsolationLevel::Si,
             ) {
                 return Err(e.into());

@@ -948,6 +948,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
+            self.maybe_clear_empty_keyspace_columnar();
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
@@ -2086,12 +2087,19 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_outer_end_key(target_meta.range.outer_end.as_ref()),
                 true,
             );
-            if !has_consistent_tracked_fts_indexes(
-                &source_fts_indexes,
-                &target_fts_indexes,
-                source_data_bound,
-                target_data_bound,
-            ) {
+            let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
+                source_snap.get_outer_start(),
+                target_meta.range.outer_start.as_ref(),
+            );
+            if !clear_source
+                && !clear_target
+                && !has_consistent_tracked_fts_indexes(
+                    &source_fts_indexes,
+                    &target_fts_indexes,
+                    source_data_bound,
+                    target_data_bound,
+                )
+            {
                 return Err(box_err!("source and target have inconsistent FTS indexes"));
             }
         }
@@ -3144,7 +3152,19 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.has_value() {
+        if !shard_meta.schema.has_value()
+            && shard_meta.columnar_table_ids.is_empty()
+            && shard_meta.unconverted_l0s.is_empty()
+            && shard_meta.columnar_l2_snap_version.is_zero()
+            && shard_meta.vector_indexes.is_empty()
+            && shard_meta.fts_indexes.is_empty()
+            && shard_meta.fts_index_metas.is_empty()
+            && shard_meta.fts_l0_snap_version.is_zero()
+            && shard_meta.fts_pending_l0_ids.is_empty()
+            && shard_meta.fts_l0_files.is_empty()
+            && shard_meta.fts_l1_files.is_empty()
+            && shard_meta.fts_l2_files.is_empty()
+        {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
@@ -3371,8 +3391,33 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
+        self.maybe_clear_empty_keyspace_columnar();
         self.fsm.peer.clear_region_meta_heartbeat_pending();
         self.fsm.peer.heartbeat_pd(self.ctx, true);
+    }
+
+    fn maybe_clear_empty_keyspace_columnar(&mut self) {
+        // Include unpersisted proposals: a locally empty shard may have queued writes.
+        if self.peer.pending_merge_state.is_some()
+            || self.peer.get_store().is_applying_snapshot()
+            || self.peer.get_store().applied_index()
+                != self.peer.raft_group.raft.raft_log.last_index()
+        {
+            return;
+        }
+        let Some(meta) = self.peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
+        let ver = meta.ver;
+        let Ok(shard) = self.ctx.global.engines.kv.get_shard_with_ver(meta.id, ver) else {
+            return;
+        };
+        // Every live TiDB keyspace contains system-table rows. If this range spans
+        // whole keyspaces but has no row data, its remaining analytical metadata
+        // is stale and can be cleared.
+        if shard.get_initial_flushed() && shard.is_empty_whole_keyspace_range() {
+            self.on_clear_columnar(None);
+        }
     }
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {

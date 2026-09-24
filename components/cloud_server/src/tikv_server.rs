@@ -1046,6 +1046,8 @@ impl TikvServer {
                     flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-yatp-pool",
+                    self.config.storage.scheduler_keyspace_fairness,
+                    self.config.storage.scheduler_enable_yatp_keyspace_metrics,
                 )
             };
             tikv::storage::txn::SchedulerPool::Separated(pool)
@@ -1146,6 +1148,7 @@ impl TikvServer {
             self.legacy_admission.overload_protector.clone(),
         );
         copr.set_read_reschedule_config(storage.get_read_reschedule_config());
+        copr.set_lock_hint_config(storage.get_runtime_config().lock_hints().clone());
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
