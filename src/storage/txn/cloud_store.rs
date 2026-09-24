@@ -558,6 +558,7 @@ fn mark_met_newer_ts_data(met_newer_ts_data: &mut NewerTsCheckState) {
         *met_newer_ts_data = NewerTsCheckState::Met;
     }
 }
+
 fn check_current_lock(
     lock_iter: &mut read::Iterator,
     bypass_locks: &TsSet,
@@ -601,6 +602,7 @@ fn check_current_lock(
     }
     Ok(action)
 }
+
 fn verify_range(
     snap: &SnapAccess,
     lower_bound: Option<Key>,
@@ -1248,6 +1250,494 @@ impl LockScanner {
         }
     }
 
+    /// Checks every lock before any entry can be returned. Repeated calls
+    /// replace the current range; a conflict leaves the scanner invalid.
+    #[maybe_async::both]
+    pub async fn begin_scan(
+        &mut self,
+        load_commit_ts: bool,
+        lower_bound: Bytes,
+        upper_bound: Bytes,
+        statistics: &mut Statistics,
+        met_newer_ts_data: &mut NewerTsCheckState,
+    ) -> Result<()> {
+        self.stop();
+        let iter = &mut self.remain_read_through_locks;
+        iter.is_revisit = false;
+        iter.begin_scan(
+            load_commit_ts,
+            lower_bound,
+            upper_bound,
+            statistics,
+            met_newer_ts_data,
+        )
+        .await?;
+
+        // Publish the cache only after the entire range has been validated. An
+        // error must not expose a partially collected read-through prefix.
+        let mut cached_read_through_locks = VecDeque::new();
+        let mut total_cached_size: usize = 0;
+        // First and last uncached read-through keys in scan order.
+        let mut uncached_range: Option<(Vec<u8>, Vec<u8>)> = None;
+        while iter.valid() {
+            let cache_key = if let Some((_, last_key)) = &mut uncached_range {
+                last_key.clear();
+                last_key.extend_from_slice(iter.key());
+                None
+            } else {
+                Some(iter.key().to_vec())
+            };
+
+            let entry = iter
+                .next_with_take_current_value(statistics, met_newer_ts_data)
+                .await?;
+
+            let Some(raw_key) = cache_key else {
+                continue;
+            };
+
+            let cached_entry =
+                (entry.len() <= self.max_cached_read_through_value_bytes).then_some(entry);
+            total_cached_size +=
+                raw_key.len() + cached_entry.as_ref().map_or(0, |entry| entry.len());
+            cached_read_through_locks.push_back((raw_key, cached_entry));
+            // Keep the entry that crosses the soft limit. The next entry starts
+            // the uncached suffix, which is revisited only when consumed.
+            if iter.valid() && total_cached_size > self.max_read_through_lock_cache_bytes {
+                let key = iter.key().to_vec();
+                uncached_range = Some((key.clone(), key));
+            }
+        }
+
+        self.pending_uncached_range = uncached_range;
+        self.cached_read_through_locks = cached_read_through_locks;
+        Ok(())
+    }
+
+    /// Whether a cached or uncached read-through entry is available.
+    #[inline]
+    pub fn valid(&self) -> bool {
+        !self.cached_read_through_locks.is_empty()
+            || self.pending_uncached_range.is_some()
+            || self.remain_read_through_locks.valid()
+    }
+
+    /// Returns the current key, or an empty slice when invalid.
+    #[inline]
+    pub fn key(&self) -> &[u8] {
+        if let Some((key, _)) = self.cached_read_through_locks.front() {
+            key
+        } else if let Some((first_key, _)) = &self.pending_uncached_range {
+            first_key
+        } else {
+            self.remain_read_through_locks.key()
+        }
+    }
+
+    /// Consumes and returns the current entry, then advances to the next one.
+    /// Oversized cached values are loaded from the same snapshot on demand.
+    /// The uncached suffix is positioned only when its first entry is consumed.
+    #[maybe_async::both]
+    pub async fn next_read_through_with_take_current(
+        &mut self,
+        statistics: &mut Statistics,
+        met_newer_ts_data: &mut NewerTsCheckState,
+    ) -> mvcc::Result<(Vec<u8>, Value)> {
+        if let Some((key, entry)) = self.cached_read_through_locks.pop_front() {
+            let entry = match entry {
+                Some(entry) => entry,
+                None => {
+                    let entry = self.read_through_from_snapshot(&key, statistics).await?;
+                    statistics.lock.readthrough_reread += 1;
+                    entry
+                }
+            };
+            statistics.lock.readthrough_used += 1;
+            return Ok((key, entry));
+        }
+
+        if let Some((mut first_key, mut last_key)) = self.pending_uncached_range.take() {
+            let iter = &mut self.remain_read_through_locks;
+            let (lower, upper) = if iter.is_reverse() {
+                // The upper bound is exclusive; appending 0x00 includes `first_key`.
+                first_key.push(0);
+                (Bytes::from(last_key), Bytes::from(first_key))
+            } else {
+                // The upper bound is exclusive; appending 0x00 includes `last_key`.
+                last_key.push(0);
+                (Bytes::from(first_key), Bytes::from(last_key))
+            };
+            iter.is_revisit = true;
+            iter.begin_scan(
+                iter.load_commit_ts,
+                lower,
+                upper,
+                statistics,
+                met_newer_ts_data,
+            )
+            .await?;
+        }
+
+        let key = self.remain_read_through_locks.key().to_vec();
+        let entry = self
+            .remain_read_through_locks
+            .next_with_take_current_value(statistics, met_newer_ts_data)
+            .await?;
+        // Count only the consumed entry, not the next lock read ahead by the
+        // iterator or the initial suffix positioning.
+        statistics.lock.readthrough_used += 1;
+        statistics.lock.readthrough_reread += 1;
+        Ok((key, entry))
+    }
+
+    #[maybe_async::both]
+    async fn read_through_from_snapshot(
+        &mut self,
+        raw_key: &[u8],
+        statistics: &mut Statistics,
+    ) -> mvcc::Result<Value> {
+        let item = self
+            .snap
+            .get(
+                LOCK_CF,
+                raw_key,
+                self.snap.get_mem_table_snap_version().into_inner(),
+            )
+            .await;
+        statistics.lock.get += 1;
+        statistics.lock.flow_stats.read_keys += 1;
+        statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
+        statistics.lock.processed_keys += 1;
+        statistics.total_size += raw_key.len() + item.value_len();
+        if item.value_len() == 0 {
+            return Err(mvcc::ErrorInner::Other(box_err!(
+                "cached read-through lock is missing from the snapshot"
+            ))
+            .into());
+        }
+
+        // The initial scan validated this lock in the same snapshot. Only its
+        // value needs to be decoded again when the cached key is consumed.
+        let lock = txn_types::parse_non_shared_lock(item.get_value())?;
+        match lock.lock_type {
+            LockType::Put => {
+                let Some(value) = lock.short_value else {
+                    return Err(mvcc::ErrorInner::Other(box_err!(
+                        "cached read-through Put lock is missing its value"
+                    ))
+                    .into());
+                };
+                Ok(value)
+            }
+            LockType::Delete => Ok(Vec::new()),
+            lock_type => Err(mvcc::ErrorInner::Other(box_err!(
+                "cached read-through lock has unexpected type {:?}",
+                lock_type
+            ))
+            .into()),
+        }
+    }
+
+    /// Ends the current scan and discards cached entries. Call `begin_scan`
+    /// before reading again.
+    #[inline]
+    pub fn stop(&mut self) {
+        self.cached_read_through_locks.clear();
+        self.pending_uncached_range = None;
+        self.remain_read_through_locks.stop();
+    }
+
+    /// Returns the underlying lock iterator's visited-key count.
+    #[inline]
+    pub fn scanned_entries(&self) -> usize {
+        self.remain_read_through_locks.scanned_entries()
+    }
+
+    /// Drains iterator statistics and rebases its reschedule checkpoint.
+    #[inline]
+    pub fn take_iter_stats(&mut self) -> (usize, usize) {
+        self.remain_read_through_locks.take_iter_stats()
+    }
+
+    /// Returns the underlying lock iterator's visited byte count.
+    #[inline]
+    pub fn iter_total_size(&self) -> usize {
+        self.remain_read_through_locks.iter_total_size()
+    }
+}
+
+enum CloudStoreScanItem {
+    CommittedLock {
+        key: Key,
+        entry: Value,
+    },
+    Write {
+        key: Key,
+        user_meta: UserMeta,
+        value: Value,
+    },
+}
+
+pub struct CloudStoreScanner {
+    snap: SnapAccess,
+    lock_scanner: LockScanner,
+    start_ts: u64,
+    iter: kvengine::read::Iterator,
+    stats: Statistics,
+    is_started: bool,
+    // Defer advancing the write iterator until the caller requests another
+    // item, avoiding unnecessary read-ahead when the scan stops early.
+    advance_write_on_next: bool,
+    lower_bound: Bytes,
+    upper_bound: Bytes,
+    output_delete: bool,
+    met_newer_ts_data: NewerTsCheckState,
+    load_commit_ts: bool,
+    rescheduler: IterRescheduler,
+}
+
+impl CloudStoreScanner {
+    #[maybe_async::both]
+    pub async fn new(
+        snap: SnapAccess,
+        desc: bool,
+        fill_cache: bool,
+        bypass_locks: TsSet,
+        access_locks: TsSet,
+        start_ts: u64,
+        lower_bound: Option<Key>,
+        upper_bound: Option<Key>,
+        output_delete: bool,
+        check_has_newer_ts_data: bool,
+        load_commit_ts: bool,
+        fair_cpu_checkpoint_entries: usize,
+    ) -> Result<Self> {
+        let stats = Statistics::default();
+        let iter = snap
+            .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
+            .await;
+        let (lower_bound, upper_bound) = verify_range(&snap, lower_bound, upper_bound)?;
+        let lock_scanner = LockScanner::new(
+            &snap,
+            desc,
+            fill_cache,
+            bypass_locks,
+            access_locks,
+            start_ts,
+            IterRescheduler::new(fair_cpu_checkpoint_entries),
+        );
+        Ok(Self {
+            snap,
+            lock_scanner,
+            start_ts,
+            iter,
+            stats,
+            is_started: false,
+            advance_write_on_next: false,
+            lower_bound,
+            upper_bound,
+            output_delete,
+            met_newer_ts_data: if check_has_newer_ts_data {
+                NewerTsCheckState::NotMetYet
+            } else {
+                NewerTsCheckState::Unknown
+            },
+            load_commit_ts,
+            rescheduler: IterRescheduler::new(fair_cpu_checkpoint_entries),
+        })
+    }
+
+    #[maybe_async::both]
+    async fn init(&mut self) -> Result<()> {
+        // Check the entire lock range before exposing any write row. A later
+        // conflicting lock must fail the scan even if an earlier write exists.
+        self.lock_scanner
+            .begin_scan(
+                self.load_commit_ts,
+                self.lower_bound.clone(),
+                self.upper_bound.clone(),
+                &mut self.stats,
+                &mut self.met_newer_ts_data,
+            )
+            .await?;
+        if self
+            .iter
+            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
+            .await
+        {
+            self.stats.write.seek += 1;
+        }
+        // Positioning can discover a newer version before the first next().
+        if self.iter.met_newer_ts() {
+            mark_met_newer_ts_data(&mut self.met_newer_ts_data);
+        }
+        Ok(())
+    }
+
+    #[maybe_async::both]
+    async fn write_iter_next(&mut self) {
+        self.iter.next().await;
+        // Advancing may find newer data even if it leaves the iterator invalid.
+        if self.iter.met_newer_ts() {
+            mark_met_newer_ts_data(&mut self.met_newer_ts_data);
+        }
+    }
+
+    #[inline]
+    fn scanned_entries(&self) -> usize {
+        self.lock_scanner
+            .scanned_entries()
+            .saturating_add(self.iter.iter_stats().keys)
+    }
+
+    #[maybe_async::both]
+    async fn next_inner(&mut self) -> Result<Option<CloudStoreScanItem>> {
+        if !self.is_started {
+            self.init().await?;
+            self.is_started = true;
+            self.advance_write_on_next = false;
+        }
+
+        loop {
+            if !self.iter.valid() && !self.lock_scanner.valid() {
+                return Ok(None);
+            }
+
+            if self.advance_write_on_next {
+                // A returned write remains current until the caller asks for the
+                // next item; advancing here avoids reading ahead on a short scan.
+                self.write_iter_next().await;
+                self.advance_write_on_next = false;
+            }
+
+            self.rescheduler.may_yield(self.scanned_entries()).await;
+            if self.lock_scanner.valid() {
+                // Merge the current lock and write keys in scan order. A lock
+                // at the same key takes precedence over the write version.
+                match self.try_read_through_from_lock().await? {
+                    Some((_, val)) if val.is_empty() && !self.output_delete => {
+                        // The matching write, if any, will be skipped at the
+                        // start of the next iteration, before comparing keys.
+                        // Do not expose an older value behind this Delete lock.
+                        continue;
+                    }
+                    Some((raw_key, val)) => {
+                        self.stats.processed_size += raw_key.len() + val.len();
+                        return Ok(Some(CloudStoreScanItem::CommittedLock {
+                            key: Key::from_raw(&raw_key),
+                            entry: val,
+                        }));
+                    }
+                    // A write key comes first, so leave the lock current for
+                    // a later iteration and return that write below.
+                    None => {}
+                }
+            }
+
+            if self.iter.valid() {
+                let iter_key = self.iter.key();
+                let key_len = iter_key.len();
+                let key = Key::from_raw(iter_key);
+                let user_meta = UserMeta::from_slice(self.iter.user_meta());
+                let value = self.iter.val().to_vec();
+                self.stats.write.flow_stats.read_keys += 1;
+                self.stats.write.flow_stats.read_bytes += key_len + value.len();
+                if !value.is_empty() || self.output_delete {
+                    // Tick processed_key because it's visible to user.
+                    self.stats.write.processed_keys += 1;
+                    self.stats.processed_size += key_len + value.len();
+                    self.advance_write_on_next = true;
+                    return Ok(Some(CloudStoreScanItem::Write {
+                        key,
+                        user_meta,
+                        value,
+                    }));
+                }
+                self.stats.write.next_tombstone += 1;
+                self.write_iter_next().await;
+            }
+        }
+    }
+
+    #[maybe_async::both]
+    async fn try_read_through_from_lock(&mut self) -> Result<Option<(Vec<u8>, Value)>> {
+        if !self.lock_scanner.valid() {
+            return Ok(None);
+        }
+
+        if self.iter.valid() {
+            let write_key_order = self.iter.key().cmp(self.lock_scanner.key());
+            let write_precedes_lock = if self.iter.is_reverse() {
+                write_key_order.is_gt()
+            } else {
+                write_key_order.is_lt()
+            };
+            if write_precedes_lock {
+                // Keep both cursors in place; the caller will emit the write
+                // before reconsidering this lock on its next iteration.
+                return Ok(None);
+            }
+            if write_key_order.is_eq() {
+                // The read-through lock supplies this key's visible value.
+                // Count but discard the write candidate, including a prior
+                // tombstone, so it cannot be returned a second time.
+                let w_key_len = self.iter.key().len();
+                let w_val_len = self.iter.val().len();
+                self.stats.write.flow_stats.read_keys += 1;
+                self.stats.write.flow_stats.read_bytes += w_key_len + w_val_len;
+                if w_val_len == 0 {
+                    self.stats.write.next_tombstone += 1;
+                }
+                // lazy advance the write CF if necessary
+                self.advance_write_on_next = true;
+            }
+        }
+
+        Ok(Some(
+            self.lock_scanner
+                .next_read_through_with_take_current(&mut self.stats, &mut self.met_newer_ts_data)
+                .await?,
+        ))
+    }
+
+    pub fn next_with_user_meta(&mut self) -> Result<Option<(Key, UserMeta, Value)>> {
+        self.next_inner()?.map_or(Ok(None), |item| match item {
+            CloudStoreScanItem::Write {
+                key,
+                user_meta,
+                value,
+            } => Ok(Some((key, user_meta, value))),
+            // The committed-lock hint has no commit ts or complete UserMeta.
+            CloudStoreScanItem::CommittedLock { .. } => Err(ErrorInner::Other(box_err!(
+                "committed lock hint cannot provide user metadata"
+            ))
+            .into()),
+        })
+    }
+}
+
+#[maybe_async::async_trait]
+impl super::Scanner for CloudStoreScanner {
+    #[maybe_async]
+    async fn next(&mut self) -> Result<Option<(Key, Value)>> {
+        let result = self.next_inner().await?.map(|item| match item {
+            CloudStoreScanItem::CommittedLock { key, entry } => (key, entry),
+            CloudStoreScanItem::Write { key, value, .. } => (key, value),
+        });
+
+        txn_debug!(trace_event::types::Category::ReadDetails,
+            "CloudStoreScanner::next";
+            "start_ts" => ?self.start_ts,
+            "keyspace_id" => self.snap.get_keyspace_id(),
+            "region_id" => self.snap.get_id(),
+            "result" => ?result.as_ref().map(|(key, value)| {
+                (key, log_wrappers::Value::value(value))
+            })
+        );
+
+        Ok(result)
+    }
+
     fn is_snapshot_sync(&self) -> bool {
         self.snap.is_sync()
     }
@@ -1746,7 +2236,7 @@ mod tests {
         assert_eq!(
             iter.next_with_take_current_value(&mut stats, &mut newer)
                 .unwrap()
-                .value,
+                ,
             b"value"
         );
         assert_eq!(iter.key(), second);
@@ -1786,7 +2276,7 @@ mod tests {
         assert!(
             iter.next_with_take_current_value(&mut stats, &mut newer)
                 .unwrap()
-                .value
+                
                 .is_empty()
         );
         assert!(!iter.valid());
@@ -1866,7 +2356,7 @@ mod tests {
             assert_eq!(
                 iter.next_with_take_current_value(&mut stats, &mut newer)
                     .unwrap()
-                    .value,
+                    ,
                 b"value"
             );
             assert_eq!(iter.key(), first);
@@ -1941,14 +2431,14 @@ mod tests {
         let put = iter
             .next_with_take_current_value(&mut stats, &mut newer)
             .unwrap();
-        assert_eq!(put.value, b"value");
+        assert_eq!(put, b"value");
         assert_eq!(iter.key(), keys[3]);
         assert_eq!(stats.lock.processed_keys, 4);
 
         let delete = iter
             .next_with_take_current_value(&mut stats, &mut newer)
             .unwrap();
-        assert!(delete.value.is_empty());
+        assert!(delete.is_empty());
         assert_eq!(iter.key(), keys[5]);
         assert_eq!(stats.lock.processed_keys, 6);
 
@@ -2005,7 +2495,7 @@ mod tests {
             assert_eq!(
                 iter.next_with_take_current_value(&mut stats, &mut newer)
                     .unwrap()
-                    .value,
+                    ,
                 b"value"
             );
             assert_eq!(iter.key(), if desc { &keys[1] } else { &keys[2] });
@@ -2591,7 +3081,7 @@ mod tests {
         let (_, small) = scanner
             .next_read_through_with_take_current(&mut stats, &mut newer)
             .unwrap();
-        assert_eq!(small.value, b"value");
+        assert_eq!(small, b"value");
         assert_eq!(stats.lock.get, 0);
         assert_eq!(stats.lock.readthrough_used, 1);
         assert_eq!(stats.lock.readthrough_reread, 0);
@@ -2599,7 +3089,7 @@ mod tests {
             .next_read_through_with_take_current(&mut stats, &mut newer)
             .unwrap();
         assert_eq!(key, keys[1]);
-        assert_eq!(large.value, b"123456");
+        assert_eq!(large, b"123456");
         assert_eq!(stats.lock.readthrough_used, 2);
         assert_eq!(stats.lock.readthrough_reread, 1);
         assert_eq!(stats.lock.get, 1);
@@ -2611,7 +3101,7 @@ mod tests {
         let (_, deleted) = scanner
             .next_read_through_with_take_current(&mut stats, &mut newer)
             .unwrap();
-        assert!(deleted.value.is_empty());
+        assert!(deleted.is_empty());
         assert_eq!(stats.lock.get, 1);
         assert_eq!(stats.lock.readthrough_used, 3);
         assert_eq!(stats.lock.readthrough_reread, 1);
