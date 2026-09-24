@@ -4208,7 +4208,6 @@ mod tests {
                         scanner
                             .reset_range(
                                 desc,
-                                false,
                                 Some(Key::from_raw(&tombstone_lower)),
                                 Some(Key::from_raw(&tombstone_upper)),
                             )
