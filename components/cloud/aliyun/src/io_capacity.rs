@@ -25,6 +25,7 @@ use super::{
 const ECS_VERSION: &str = "2014-05-26";
 const DECIMAL_MB: u64 = 1_000_000;
 const MAX_RPC_ERROR_MESSAGE_CHARS: usize = 512;
+const MAX_TASK_RESOURCE_IDS: usize = 100;
 
 /// Discovers provisioned ECS disk capacity using the existing Aliyun credential
 /// chain and RPC signer.
@@ -100,6 +101,67 @@ impl AliyunIoCapacityProvider {
         }
         Some(disk.disk_id.clone())
     }
+
+    async fn disk_modifications(
+        &self,
+        disk_ids: &[String],
+    ) -> (
+        HashMap<String, CapacityModification>,
+        Vec<CapacityProbeIssue>,
+    ) {
+        let mut modifications = HashMap::new();
+        let mut issues = Vec::new();
+        for disk_id_chunk in task_resource_id_chunks(disk_ids) {
+            let mut task_params = vec![
+                ("TaskAction".to_owned(), "ModifyDiskSpec".to_owned()),
+                ("TaskStatus".to_owned(), "Processing".to_owned()),
+                ("PageSize".to_owned(), "100".to_owned()),
+            ];
+            for (index, disk_id) in disk_id_chunk.iter().enumerate() {
+                task_params.push((format!("ResourceIds.{}", index + 1), disk_id.clone()));
+            }
+            let tasks = match self
+                .rpc::<DescribeTasksResponse>("DescribeTasks", task_params)
+                .await
+            {
+                Ok(tasks) => tasks,
+                Err(error) => {
+                    issues.push(CapacityProbeIssue::new(
+                        "modification",
+                        format!("DescribeTasks failed: {error}"),
+                    ));
+                    continue;
+                }
+            };
+            if tasks
+                .total_count
+                .is_some_and(|total| total > tasks.task_set.task.len() as u64)
+            {
+                issues.push(CapacityProbeIssue::new(
+                    "modification",
+                    "DescribeTasks returned a truncated page",
+                ));
+                continue;
+            }
+            let requested_ids: HashSet<_> = disk_id_chunk.iter().map(String::as_str).collect();
+            for task in tasks.task_set.task {
+                if !requested_ids.contains(task.resource_id.as_str()) {
+                    issues.push(CapacityProbeIssue::new(
+                        "modification",
+                        format!(
+                            "DescribeTasks returned unexpected disk {}",
+                            task.resource_id
+                        ),
+                    ));
+                    continue;
+                }
+                if let Some(modification) = task_modification(&task) {
+                    modifications.insert(task.resource_id, modification);
+                }
+            }
+        }
+        (modifications, issues)
+    }
 }
 
 #[async_trait]
@@ -127,61 +189,10 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
             .iter()
             .map(|disk| (disk.disk_id.clone(), disk))
             .collect();
-        let mut task_params = vec![
-            ("TaskAction".to_owned(), "ModifyDiskSpec".to_owned()),
-            ("TaskStatus".to_owned(), "Processing".to_owned()),
-            ("PageSize".to_owned(), "100".to_owned()),
-        ];
-        for (index, disk) in disks.disks.disk.iter().enumerate() {
-            task_params.push((format!("ResourceIds.{}", index + 1), disk.disk_id.clone()));
-        }
-        let (modifying_disks, modification_issues): (
-            HashMap<String, CapacityModification>,
-            Vec<CapacityProbeIssue>,
-        ) = if task_params.len() == 3 {
-            (HashMap::new(), Vec::new())
-        } else {
-            match self
-                .rpc::<DescribeTasksResponse>("DescribeTasks", task_params)
-                .await
-            {
-                Ok(tasks)
-                    if tasks
-                        .total_count
-                        .is_none_or(|total| total <= tasks.task_set.task.len() as u64) =>
-                {
-                    (
-                        tasks
-                            .task_set
-                            .task
-                            .into_iter()
-                            .filter_map(|task| {
-                                task_modification(&task)
-                                    .map(|modification| (task.resource_id, modification))
-                            })
-                            .collect(),
-                        Vec::new(),
-                    )
-                }
-                Ok(_) => (
-                    HashMap::new(),
-                    vec![CapacityProbeIssue::new(
-                        "modification",
-                        "DescribeTasks returned a truncated page",
-                    )],
-                ),
-                Err(error) => (
-                    HashMap::new(),
-                    vec![CapacityProbeIssue::new(
-                        "modification",
-                        format!("DescribeTasks failed: {error}"),
-                    )],
-                ),
-            }
-        };
-        let mut issues = modification_issues;
+        let mut issues = Vec::new();
         let mut matched_disk_ids = HashSet::new();
-        let mut volumes = Vec::new();
+        let mut matched_disk_id_list = Vec::new();
+        let mut matched_devices = Vec::new();
         for device in devices {
             let Some(disk_id) = Self::disk_id(device, &disks.disks.disk) else {
                 issues.push(CapacityProbeIssue::new(
@@ -200,6 +211,15 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
                 ));
                 continue;
             }
+            matched_disk_id_list.push(disk_id.clone());
+            matched_devices.push((device, disk_id));
+        }
+
+        let (modifying_disks, modification_issues) =
+            self.disk_modifications(&matched_disk_id_list).await;
+        issues.extend(modification_issues);
+        let mut volumes = Vec::new();
+        for (device, disk_id) in matched_devices {
             let disk = disks_by_id[&disk_id];
             let (baseline, sustained, burst) = disk_capacities(disk);
             let modification = modifying_disks.get(&disk_id).cloned();
@@ -220,6 +240,10 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
             issues,
         })
     }
+}
+
+fn task_resource_id_chunks(disk_ids: &[String]) -> impl Iterator<Item = &[String]> {
+    disk_ids.chunks(MAX_TASK_RESOURCE_IDS)
 }
 
 fn normalize_disk_identifier(value: &str) -> &str {
@@ -468,6 +492,16 @@ mod tests {
             matching_disk("d-2", Some("d-1")),
         ];
         assert_eq!(AliyunIoCapacityProvider::disk_id(&local, &disks), None);
+    }
+
+    #[test]
+    fn task_resource_ids_are_chunked_at_api_limit() {
+        let disk_ids: Vec<_> = (0..201).map(|id| format!("d-{id}")).collect();
+        let chunks: Vec<_> = task_resource_id_chunks(&disk_ids)
+            .map(|chunk| chunk.len())
+            .collect();
+
+        assert_eq!(chunks, vec![100, 100, 1]);
     }
 
     fn auto_disk(size: u64, provisioned_iops: u64, bursting_enabled: bool) -> Disk {
