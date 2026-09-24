@@ -13,8 +13,9 @@ use aws_config::{
 use aws_sdk_ec2::{Client, config::HttpClient, types::Filter};
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use cloud::{
-    CapacityModification, CapacityModificationState, Error, IoCapacity, IoCapacityProvider,
-    IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity, VolumeStorageKind,
+    CapacityModification, CapacityModificationState, CapacityProbeIssue, Error, IoCapacity,
+    IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, Result, VolumeCapacity,
+    VolumeStorageKind,
 };
 use serde::Deserialize;
 
@@ -129,7 +130,24 @@ fn new_imds_client(http_client: impl HttpClient + 'static) -> ImdsClient {
 #[async_trait]
 impl IoCapacityProvider for AwsIoCapacityProvider {
     async fn detect(&self, devices: &[LocalDevice]) -> Result<IoCapacitySnapshot> {
-        let volume_ids: Vec<_> = devices.iter().filter_map(Self::volume_id).collect();
+        let mut volume_ids = Vec::new();
+        let mut requested_ids = HashSet::new();
+        let mut issues = Vec::new();
+        for device in devices {
+            let Some(volume_id) = Self::volume_id(device) else {
+                issues.push(CapacityProbeIssue::new(
+                    "device_mapping",
+                    format!(
+                        "could not derive an AWS volume ID for local device {:?}",
+                        device.kernel_device
+                    ),
+                ));
+                continue;
+            };
+            if requested_ids.insert(volume_id.clone()) {
+                volume_ids.push(volume_id);
+            }
+        }
         let (volume_output, modifications) = if volume_ids.is_empty() {
             (None, HashMap::new())
         } else {
@@ -143,38 +161,86 @@ impl IoCapacityProvider for AwsIoCapacityProvider {
             let modifications = self.volume_modifications(&volume_ids).await?;
             (Some(volumes), modifications)
         };
-        let volumes_by_id: HashMap<_, _> = volume_output
-            .iter()
-            .flat_map(|output| output.volumes())
-            .filter_map(|volume| volume.volume_id().map(|id| (id.to_owned(), volume)))
-            .collect();
-        let mut volumes = Vec::new();
-        for device in devices {
-            let Some(volume_id) = Self::volume_id(device) else {
-                continue;
-            };
-            let Some(volume) = volumes_by_id.get(&volume_id) else {
-                continue;
-            };
-            let sustained = volume_capacity(volume.iops(), volume.throughput());
-            let modification = modifications.get(&volume_id).cloned();
-            volumes.push(VolumeCapacity {
-                st_dev: device.st_dev,
-                volume_id,
-                storage_kind: VolumeStorageKind::CloudBlock,
-                baseline: IoCapacity::default(),
-                sustained,
-                burst: IoCapacity::default(),
-                modification,
-            });
-        }
+        let provider_volumes = volume_output
+            .as_ref()
+            .map_or(&[][..], |output| output.volumes());
+        let (volumes, mapping_issues) = map_volumes(devices, provider_volumes, &modifications);
+        issues.extend(mapping_issues);
         Ok(IoCapacitySnapshot {
             provider: "aws".to_owned(),
             observed_at: SystemTime::now(),
             volumes,
-            issues: Vec::new(),
+            issues,
         })
     }
+}
+
+fn map_volumes(
+    devices: &[LocalDevice],
+    provider_volumes: &[aws_sdk_ec2::types::Volume],
+    modifications: &HashMap<String, CapacityModification>,
+) -> (Vec<VolumeCapacity>, Vec<cloud::CapacityProbeIssue>) {
+    let requested_ids: HashSet<_> = devices
+        .iter()
+        .filter_map(AwsIoCapacityProvider::volume_id)
+        .collect();
+    let mut volumes_by_id = HashMap::new();
+    let mut issues = Vec::new();
+    for volume in provider_volumes {
+        let Some(volume_id) = volume.volume_id() else {
+            issues.push(cloud::CapacityProbeIssue::new(
+                "device_mapping",
+                "DescribeVolumes returned an entry without a volume ID",
+            ));
+            continue;
+        };
+        if !requested_ids.contains(volume_id) {
+            issues.push(cloud::CapacityProbeIssue::new(
+                "device_mapping",
+                format!("DescribeVolumes returned unexpected volume {volume_id}"),
+            ));
+        }
+        if volumes_by_id.insert(volume_id.to_owned(), volume).is_some() {
+            issues.push(cloud::CapacityProbeIssue::new(
+                "device_mapping",
+                format!("DescribeVolumes returned duplicate volume {volume_id}"),
+            ));
+        }
+    }
+
+    let mut mapped_ids = HashSet::new();
+    let mut volumes = Vec::new();
+    for device in devices {
+        let Some(volume_id) = AwsIoCapacityProvider::volume_id(device) else {
+            continue;
+        };
+        if !mapped_ids.insert(volume_id.clone()) {
+            issues.push(cloud::CapacityProbeIssue::new(
+                "device_mapping",
+                format!("multiple local devices matched volume {volume_id}"),
+            ));
+            continue;
+        }
+        let Some(volume) = volumes_by_id.get(&volume_id) else {
+            issues.push(cloud::CapacityProbeIssue::new(
+                "device_mapping",
+                format!("DescribeVolumes did not return requested volume {volume_id}"),
+            ));
+            continue;
+        };
+        let sustained = volume_capacity(volume.iops(), volume.throughput());
+        let modification = modifications.get(&volume_id).cloned();
+        volumes.push(VolumeCapacity {
+            st_dev: device.st_dev,
+            volume_id,
+            storage_kind: VolumeStorageKind::CloudBlock,
+            baseline: IoCapacity::default(),
+            sustained,
+            burst: IoCapacity::default(),
+            modification,
+        });
+    }
+    (volumes, issues)
 }
 
 fn volume_capacity(iops: Option<i32>, throughput_mib: Option<i32>) -> IoCapacity {
@@ -345,6 +411,38 @@ mod tests {
             AwsIoCapacityProvider::volume_id(&device).as_deref(),
             Some("vol-012345")
         );
+    }
+
+    #[test]
+    fn incomplete_volume_response_is_reported_as_a_mapping_issue() {
+        let devices = vec![
+            LocalDevice {
+                path: "/data".into(),
+                role: cloud::LocalDeviceRole::Data,
+                st_dev: 1,
+                serial: Some("vol-data".into()),
+                kernel_device: Some("nvme0n1".into()),
+            },
+            LocalDevice {
+                path: "/raft".into(),
+                role: cloud::LocalDeviceRole::Raft,
+                st_dev: 2,
+                serial: Some("vol-raft".into()),
+                kernel_device: Some("nvme1n1".into()),
+            },
+        ];
+        let provider_volumes = vec![
+            aws_sdk_ec2::types::Volume::builder()
+                .volume_id("vol-data")
+                .iops(4_000)
+                .throughput(300)
+                .build(),
+        ];
+
+        let (volumes, issues) = map_volumes(&devices, &provider_volumes, &HashMap::new());
+
+        assert_eq!(volumes.len(), 1);
+        assert!(issues.iter().any(|issue| issue.error.contains("vol-raft")));
     }
 
     #[test]
