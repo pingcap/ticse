@@ -2235,8 +2235,7 @@ mod tests {
         assert_eq!(iter.key(), first);
         assert_eq!(
             iter.next_with_take_current_value(&mut stats, &mut newer)
-                .unwrap()
-                ,
+                .unwrap(),
             b"value"
         );
         assert_eq!(iter.key(), second);
@@ -2276,7 +2275,6 @@ mod tests {
         assert!(
             iter.next_with_take_current_value(&mut stats, &mut newer)
                 .unwrap()
-                
                 .is_empty()
         );
         assert!(!iter.valid());
@@ -2355,8 +2353,7 @@ mod tests {
             assert_eq!(iter.iter_total_size(), 0);
             assert_eq!(
                 iter.next_with_take_current_value(&mut stats, &mut newer)
-                    .unwrap()
-                    ,
+                    .unwrap(),
                 b"value"
             );
             assert_eq!(iter.key(), first);
@@ -2494,8 +2491,7 @@ mod tests {
             assert_eq!(iter.key(), if desc { &keys[2] } else { &keys[1] });
             assert_eq!(
                 iter.next_with_take_current_value(&mut stats, &mut newer)
-                    .unwrap()
-                    ,
+                    .unwrap(),
                 b"value"
             );
             assert_eq!(iter.key(), if desc { &keys[1] } else { &keys[2] });
