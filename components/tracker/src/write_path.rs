@@ -53,6 +53,8 @@ macro_rules! stages {
 stages! {
     Rpc => "rpc",
     ResponseQueue => "response_queue",
+    AdmissionWait => "admission_wait",
+    AdmissionRejectWait => "admission_reject_wait",
     SchedulerFirstPoll => "scheduler_first_poll",
     SchedulerWake => "scheduler_wake",
     SchedulerPollWall => "scheduler_poll_wall",
@@ -100,6 +102,8 @@ pub enum Event {
     RpcResponse,
     WriteStarted,
     WriteApplied,
+    AdmissionGranted,
+    AdmissionRejected,
 }
 
 impl Event {
@@ -109,6 +113,8 @@ impl Event {
             Self::RpcResponse => "rpc_response",
             Self::WriteStarted => "write_started",
             Self::WriteApplied => "write_applied",
+            Self::AdmissionGranted => "admission_granted",
+            Self::AdmissionRejected => "admission_rejected",
         }
     }
 }
@@ -144,7 +150,7 @@ pub struct WritePathMetrics {
     kind: &'static str,
     durations: [OnceLock<Histogram>; STAGES.len()],
     sizes: [OnceLock<Histogram>; 3],
-    events: [OnceLock<IntCounter>; 4],
+    events: [OnceLock<IntCounter>; 6],
 }
 
 impl WritePathMetrics {

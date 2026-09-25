@@ -180,6 +180,7 @@ lazy_static! {
 }
 
 pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
+    let reserved = c.reserved_head_status(now);
     for (name, mode) in [
         ("off", Mode::Off),
         ("dryrun", Mode::DryRun),
@@ -225,6 +226,22 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
         ("inflight_bytes", c.inflight_bytes as f64),
         ("inflight_count", c.inflight_count as f64),
         ("active_keyspaces", c.active_tenants() as f64),
+        (
+            "reserved_head_count",
+            if reserved.is_some() { 1.0 } else { 0.0 },
+        ),
+        (
+            "reserved_head_age_seconds",
+            reserved.map_or(0.0, |(_, _, age)| age.as_secs_f64()),
+        ),
+        (
+            "reserved_head_cost",
+            reserved.map_or(0.0, |(_, cost, _)| cost as f64),
+        ),
+        (
+            "reserved_head_keyspace_id",
+            reserved.map_or(f64::NAN, |(keyspace, ..)| keyspace as f64),
+        ),
     ] {
         RESOURCES.with_label_values(&[name]).set(value);
     }

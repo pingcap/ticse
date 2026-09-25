@@ -141,6 +141,14 @@ encode Unknown=-1, Healthy=0, Hold=0.5, Pressured=1. Optional detailed diagnosti
 epochs, budget transitions, and independent B/K/N with bounded keyspace labels for
 calibration only.
 
+For keyspaces selected by `storage.write-path-metrics-keyspaces`, the write-path
+histogram separately records `admission_wait` for granted Auto commands and
+`admission_reject_wait` for rejected commands, with matching lifecycle events.
+The Store-wide `resources` gauge also exposes a token-blocked reserved head's
+presence, keyspace ID, cost and age. These observations do not change admission
+policy. The proposed tenant ceiling, guarantee and burst policy is described in
+[`tenant-write-admission-proposal.md`](tenant-write-admission-proposal.md).
+
 ## Validation and evolution
 
 Deterministic controller tests cover cost fairness, idle rejoin, queue/in-flight

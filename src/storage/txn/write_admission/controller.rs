@@ -204,6 +204,7 @@ pub struct Controller<T> {
     tenants: BTreeMap<u32, Tenant>,
     ready: BTreeSet<(u128, u32)>,
     reserved_head: Option<u64>,
+    reserved_since: Option<Instant>,
     floor: u128,
     next_id: u64,
     last_refill: Instant,
@@ -242,6 +243,7 @@ impl<T> Controller<T> {
             tenants: BTreeMap::new(),
             ready: BTreeSet::new(),
             reserved_head: None,
+            reserved_since: None,
             floor: 0,
             next_id: 0,
             last_refill: now,
@@ -321,6 +323,19 @@ impl<T> Controller<T> {
 
     pub fn active_tenants(&self) -> usize {
         self.tenants.len()
+    }
+
+    /// The currently token-blocked head, if any. Its age measures the
+    /// Store-wide reservation, not the tenant's total admission wait.
+    pub fn reserved_head_status(&self, now: Instant) -> Option<(u32, u64, Duration)> {
+        let id = self.reserved_head?;
+        let pending = self.requests.get(&id)?;
+        let since = self.reserved_since?;
+        Some((
+            pending.request.tenant,
+            pending.request.cost,
+            now.saturating_duration_since(since),
+        ))
     }
 
     /// Latest nonempty cost observation window used when entering regulation.
@@ -430,6 +445,7 @@ impl<T> Controller<T> {
         }
         if self.reserved_head == Some(id) {
             self.reserved_head = None;
+            self.reserved_since = None;
         }
         pending
     }
@@ -536,6 +552,9 @@ impl<T> Controller<T> {
             let capacity = self.rate.unwrap() * BURST.as_secs_f64();
             let needed = (request.cost as f64).min(capacity);
             if self.tokens < needed {
+                if self.reserved_head != Some(id) {
+                    self.reserved_since = Some(now);
+                }
                 self.reserved_head = Some(id);
                 self.token_bound = true;
                 return None;
@@ -1009,11 +1028,17 @@ mod tests {
         c.rate = Some(1000.0);
         c.enqueue(request(1, 80, now), 1, now).unwrap();
         assert!(c.poll(now).is_none());
+        assert_eq!(c.reserved_head_status(now), Some((1, 80, Duration::ZERO)));
         c.enqueue(request(2, 10, now), 2, now).unwrap();
         assert!(c.poll(now + Duration::from_millis(20)).is_none());
+        assert_eq!(
+            c.reserved_head_status(now + Duration::from_millis(20)),
+            Some((1, 80, Duration::from_millis(20)))
+        );
         let at = now + BURST;
         let (id, p) = run(&mut c, at);
         assert_eq!(id, 1);
+        assert_eq!(c.reserved_head_status(at), None);
         c.complete(p, true, at);
         let (_, p) = run(&mut c, at);
         c.complete(p, true, at);

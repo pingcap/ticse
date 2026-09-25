@@ -390,6 +390,25 @@ struct PendingCommand {
 }
 
 impl PendingCommand {
+    fn record_admission(
+        &self,
+        outcome: &str,
+        diagnostic: Option<(tracker::write_path::Stage, tracker::write_path::Event)>,
+    ) {
+        let waited = self.queued_at.elapsed();
+        write_admission::outcome(outcome, waited);
+        if let Some((stage, event)) = diagnostic {
+            if let Some(metrics) = self
+                .task
+                .as_ref()
+                .and_then(|(task, ..)| task.write_path.as_ref())
+            {
+                metrics.observe(stage, waited);
+                metrics.event(event);
+            }
+        }
+    }
+
     fn reject(mut self, reason: Rejection) {
         let outcome = match reason {
             Rejection::Deadline => "deadline",
@@ -397,7 +416,13 @@ impl PendingCommand {
             Rejection::ModeChange => "mode_change",
             Rejection::Closed => "closed",
         };
-        write_admission::outcome(outcome, self.queued_at.elapsed());
+        self.record_admission(
+            outcome,
+            Some((
+                tracker::write_path::Stage::AdmissionRejectWait,
+                tracker::write_path::Event::AdmissionRejected,
+            )),
+        );
         if let Some((_, callback, _)) = self.task.take() {
             let err = if reason == Rejection::Deadline {
                 StorageErrorInner::DeadlineExceeded
@@ -2739,14 +2764,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn dispatch_admission(&self, action: AdmissionAction<PendingCommand>) {
         match action {
             AdmissionAction::Run(mut pending, permit) => {
-                write_admission::outcome(
-                    if permit.is_some() {
-                        "admitted"
-                    } else {
-                        "bypass"
-                    },
-                    pending.queued_at.elapsed(),
-                );
+                if permit.is_some() {
+                    pending.record_admission(
+                        "admitted",
+                        Some((
+                            tracker::write_path::Stage::AdmissionWait,
+                            tracker::write_path::Event::AdmissionGranted,
+                        )),
+                    );
+                } else {
+                    pending.record_admission("bypass", None);
+                }
                 let (task, callback, lock) = pending.task.take().unwrap();
                 let previous_tracker = get_tls_tracker_token();
                 let previous_trace = get_tls_trace_ctx();
