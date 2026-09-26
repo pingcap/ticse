@@ -1114,7 +1114,7 @@ fn tidb_conn_acquire_timeout() -> Duration {
 
 pub(crate) fn tidb_pool_options() -> sqlx::mysql::MySqlPoolOptions {
     sqlx::mysql::MySqlPoolOptions::new()
-        .acquire_timeout(ConnectTidbOptions::default().acquire_timeout)
+        .connect_timeout(ConnectTidbOptions::default().acquire_timeout)
 }
 
 async fn connect_tidb_impl(
@@ -1133,7 +1133,7 @@ async fn connect_tidb_impl(
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
-        .acquire_timeout(tidb_opts.acquire_timeout)
+        .connect_timeout(tidb_opts.acquire_timeout)
         .connect_with(opts)
         .await
         .unwrap()
