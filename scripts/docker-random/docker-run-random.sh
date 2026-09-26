@@ -15,10 +15,10 @@ TMP_PATH=""
 LOG_PATH=""
 PATH_SUFFIX=""
 TESTNAME="all"
-TIDB_VERSION="v8.5.3"
-PD_VERSION="v8.5.0"
+TIDB_VERSION=""
+PD_VERSION=""
 TIKV_VERSION=""
-TICDC_VERSION="v8.5"
+TICDC_VERSION=""
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
 RUN_ARGS=()
@@ -40,12 +40,13 @@ show_help() {
 	print_help_option "--tidb-version <v8.5.3/...>" "Set the TiDB version for with_tidb/replication/upgrade image build"
 	print_help_option "--pd-version <v8.5.0/...>" "Set the PD version for with_tidb/replication/upgrade image build"
 	print_help_option "--tikv-version <git_hash>" "Set the version of old TiKV for \"upgrade\" test"
-	print_help_option "--ticdc-version <v8.5/...>" "Set the TiCDC version for cdc image build"
+	print_help_option "--ticdc-version <tag>" "Set the TiCDC version for cdc/replication image build"
 	print_help_option "--no-rebuild-image" "Do NOT rebuild the testing Docker image"
 	print_help_option "--keep-tmp-on-error" "Keep temporary data on error for debugging"
 	print_help_option "--memory-profile" "Enable memory profiling"
 	print_help_option "--serverless <0/1>" "Set FOR_SERVERLESS for random tests (default: 1)"
 	print_help_option "--test-duration 600" "Set the duration of test in seconds"
+	print_help_option "--tidb-conn-acquire-timeout <duration>" "Set the TiDB connection acquire timeout (default: 30s)"
 	print_help_option "--tpcc-command-timeout <duration>" "Set the TPC-C command timeout (default: 30s)"
 	print_help_option "--cdc-keyspace-count <N>" "Set CDC keyspace count (default: 2)"
 	print_help_option "--enable-columnar-multi-column-fulltext-workload" "Force multi-column FTS workload"
@@ -210,6 +211,10 @@ while [[ $# -gt 0 ]]; do
 	--tidb-next-gen)
 		RUN_ARGS+=("--tidb-next-gen")
 		;;
+	--tidb-conn-acquire-timeout)
+		RUN_ARGS+=("--tidb-conn-acquire-timeout" "$2")
+		shift
+		;;
 	--rep-debug-log)
 		RUN_ARGS+=("--rep-debug-log")
 		;;
@@ -249,34 +254,46 @@ if [ "$REBUILD_IMAGE" -eq 1 ]; then
 	BUILD_IMAGE_ARGS+=(--pull --no-cache)
 fi
 
-IMAGE="amazonlinux:2023.5.20241001.1"
+# https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
+# Based on Rocky Linux 9
+IMAGE="ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3"
 if [[ "$TESTNAME" =~ ^(with_tidb|replication|cdc)$ ]]; then
 	declare -a TIDB_BUILD_ARGS
-	TIDB_BUILD_ARGS=(
-		--build-arg TIDB_VERSION="$TIDB_VERSION"
-		--build-arg PD_VERSION="$PD_VERSION"
-		--build-arg TICDC_VERSION="$TICDC_VERSION"
-	)
-	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-tidb \
+	TIDB_BUILD_ARGS=()
+	if [ -n "$TIDB_VERSION" ]; then
+		TIDB_BUILD_ARGS+=(--build-arg TIDB_VERSION="$TIDB_VERSION")
+	fi
+	if [ -n "$PD_VERSION" ]; then
+		TIDB_BUILD_ARGS+=(--build-arg PD_VERSION="$PD_VERSION")
+	fi
+	if [ -n "$TICDC_VERSION" ]; then
+		if [ "$TESTNAME" = "replication" ]; then
+			TIDB_BUILD_ARGS+=(--build-arg REP_CDC_VERSION="$TICDC_VERSION")
+		elif [ "$TESTNAME" = "cdc" ]; then
+			TIDB_BUILD_ARGS+=(--build-arg TICDC_NEXTGEN_VERSION="$TICDC_VERSION")
+		fi
+	fi
+	IMAGE="random-${TESTNAME//_/-}"
+	docker build "${BUILD_IMAGE_ARGS[@]}" --target "${TESTNAME//_/-}" -t "$IMAGE" \
 		"${TIDB_BUILD_ARGS[@]}" \
 		- <Dockerfile.tidb
-	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
 	if [ -z "$TIKV_VERSION" ]; then
 		echo "ERROR: --tikv-version is required for upgrade test"
 		exit 1
 	fi
+	declare -a UPGRADE_BUILD_ARGS
+	UPGRADE_BUILD_ARGS=(--build-arg TIKV_VERSION="$TIKV_VERSION")
+	if [ -n "$TIDB_VERSION" ]; then
+		UPGRADE_BUILD_ARGS+=(--build-arg TIDB_VERSION="$TIDB_VERSION")
+	fi
+	if [ -n "$PD_VERSION" ]; then
+		UPGRADE_BUILD_ARGS+=(--build-arg PD_VERSION="$PD_VERSION")
+	fi
 	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-upgrade \
-		--build-arg TIDB_VERSION="$TIDB_VERSION" \
-		--build-arg PD_VERSION="$PD_VERSION" \
-		--build-arg TIKV_VERSION="$TIKV_VERSION" \
+		"${UPGRADE_BUILD_ARGS[@]}" \
 		- <Dockerfile.upgrade
 	IMAGE="random-upgrade"
-elif [ "$MEMORY_PROFILE" -eq 1 ]; then
-	# Parse profile dumps in an environment different with container for random test would fail to translate the addresses to symbols.
-	# So provide an image with tools.
-	docker build "${BUILD_IMAGE_ARGS[@]}" -t random-profile - <Dockerfile.profile
-	IMAGE="random-profile"
 fi
 
 declare -a LOG_VOLUME_ARGS

@@ -125,6 +125,7 @@ ENABLE_CMEK=1
 ENABLE_KEYSPACE_GROUP=1
 
 TIDB_NEXT_GEN=0
+TIDB_CONN_ACQUIRE_TIMEOUT="30s"
 REP_LOG_LEVEL="info"
 REP_LAZY_LOAD_SHARDS_RATIO=0.5
 REP_CDC_NEWARCH=0
@@ -251,6 +252,10 @@ while [ $# -gt 0 ]; do
     --tidb-next-gen)
         TIDB_NEXT_GEN=1
         ;;
+    --tidb-conn-acquire-timeout)
+        TIDB_CONN_ACQUIRE_TIMEOUT="$2"
+        shift
+        ;;
     --rep-debug-log)
         RUST_LOG="info,merged_engine=debug,replication_worker=debug"
         REP_LOG_LEVEL="debug"
@@ -323,6 +328,7 @@ export ENABLE_BLOB
 export ENABLE_CMEK
 export ENABLE_KEYSPACE_GROUP
 export TIDB_NEXT_GEN
+export TIDB_CONN_ACQUIRE_TIMEOUT
 export REP_LOG_LEVEL
 export REP_LAZY_LOAD_SHARDS_RATIO
 export REP_CDC_NEWARCH
