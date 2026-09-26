@@ -5450,7 +5450,7 @@ mod tests {
             default_ia.disk_cap,
             config::AbsoluteOrPercentSize::Percent(70.0)
         );
-        assert!(default_ia.dynamic_capacity);
+        assert!(!default_ia.dynamic_capacity);
 
         for content in ["", "[kvengine]", "[kvengine.ia]"] {
             let cfg: TikvConfig = toml::from_str(content).unwrap();
@@ -5476,18 +5476,20 @@ mod tests {
     #[test]
     fn test_ia_config_explicit_overrides_are_preserved() {
         for (mem_cap, disk_cap) in [("0B", "0B"), ("10%", "80%")] {
-            let content = format!(
-                r#"
+            for dynamic_capacity in [false, true] {
+                let content = format!(
+                    r#"
                 [kvengine.ia]
                 mem-cap = "{mem_cap}"
                 disk-cap = "{disk_cap}"
-                dynamic-capacity = false
+                dynamic-capacity = {dynamic_capacity}
                 "#,
-            );
-            let cfg: TikvConfig = toml::from_str(&content).unwrap();
-            assert_eq!(cfg.kvengine.ia.mem_cap, mem_cap.parse().unwrap());
-            assert_eq!(cfg.kvengine.ia.disk_cap, disk_cap.parse().unwrap());
-            assert!(!cfg.kvengine.ia.dynamic_capacity);
+                );
+                let cfg: TikvConfig = toml::from_str(&content).unwrap();
+                assert_eq!(cfg.kvengine.ia.mem_cap, mem_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.disk_cap, disk_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.dynamic_capacity, dynamic_capacity);
+            }
         }
     }
 
