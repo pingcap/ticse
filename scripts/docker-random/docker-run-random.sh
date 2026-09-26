@@ -224,6 +224,10 @@ if [ "$MEMORY_PROFILE" -eq 1 ] && [ "$KEEP_TMP_ON_ERROR" -ne 1 ]; then
 	echo "WARNING: --keep-tmp-on-error is not enabled. The profile dumps will be removed after each test."
 fi
 
+if [ "$TESTNAME" = "replication" ]; then
+	RUN_ARGS+=(--no-tiflash)
+fi
+
 declare -a BUILD_IMAGE_ARGS
 BUILD_IMAGE_ARGS=()
 if [ "$REBUILD_IMAGE" -eq 1 ]; then
