@@ -228,6 +228,20 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
     result
 }
 
+/// The largest capacity a reused per-peer encryption or decryption buffer
+/// keeps between uses.
+const MAX_RETAINED_CRYPT_BUF_CAPACITY: usize = 64 * 1024;
+
+/// Frees a reused per-peer encryption or decryption buffer after a large
+/// entry. Otherwise every peer keeps the largest entry it ever handled, which
+/// slowly adds up on a store with many small regions. Small entries still reuse
+/// the buffer.
+pub(crate) fn release_oversized_crypt_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > MAX_RETAINED_CRYPT_BUF_CAPACITY {
+        *buf = Vec::new();
+    }
+}
+
 pub fn try_parse_raft_cmd_with_encryption_state(
     tag: PeerTag,
     entry: &eraftpb::Entry,
@@ -249,7 +263,9 @@ pub fn try_parse_raft_cmd_with_encryption_state(
                 .decrypt
                 .observe(timer.saturating_elapsed().as_secs_f64());
         }
-        Ok(parse_data_at(decryption_buf, index, tag))
+        let cmd = parse_data_at(decryption_buf, index, tag);
+        release_oversized_crypt_buf(decryption_buf);
+        Ok(cmd)
     } else {
         Ok(parse_data_at(data, index, tag))
     }
@@ -626,6 +642,17 @@ mod tests {
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
+
+    #[test]
+    fn test_release_oversized_crypt_buf() {
+        let mut buf = Vec::with_capacity(MAX_RETAINED_CRYPT_BUF_CAPACITY);
+        release_oversized_crypt_buf(&mut buf);
+        assert_eq!(buf.capacity(), MAX_RETAINED_CRYPT_BUF_CAPACITY);
+
+        let mut buf = Vec::with_capacity(MAX_RETAINED_CRYPT_BUF_CAPACITY + 1);
+        release_oversized_crypt_buf(&mut buf);
+        assert_eq!(buf.capacity(), 0);
+    }
 
     #[test]
     #[ignore]
