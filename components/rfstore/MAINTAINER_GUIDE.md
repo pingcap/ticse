@@ -1429,10 +1429,10 @@ Key rfstore specific metrics.
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
 - The storage-stats task runs once before the first store heartbeat and then
-  periodically. It samples IA paths and passes their physical disk total to
-  the manager before reporting IA size, rather than the global capacity limited
-  by store configuration. A failed refresh retains the last valid capacity and
-  still reports IA size. This report is the sole runtime path that reconciles
+  periodically. It samples IA paths and passes their physical total, available
+  bytes, and IA data size into one manager call, rather than using the global
+  capacity limited by store configuration. A failed sample skips IA capacity
+  reconciliation, preserving the live caps. This report is the sole runtime path that reconciles
   desired IA cache settings into live queue caps. Dynamic-capacity mode uses
   the reported IA size and configured ratio; fixed-capacity mode targets the
   configured memory and disk capacities.
