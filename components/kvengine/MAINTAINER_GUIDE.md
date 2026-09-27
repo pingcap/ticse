@@ -1459,6 +1459,11 @@ Why:
   grows when the periodic reporter applies a memory-cap increase but remains
   at its high-water mark after decreases; active S3-FIFO trimming enforces the
   lower live cache cap without revoking in-use permits.
+- Dropping a DFS segment-read waiter requests cancellation of its spawned
+  download. The task owns its concurrency permits, memory reservation and IO
+  charge until it actually stops. Successful reads commit the charge. Failed or
+  cancelled reads refund it. Completed results carry the memory permit with
+  the bytes until cache admission or drop, even if cancellation races completion.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1498,9 +1503,8 @@ Why:
 Why:
 
 - Segment-level caching enables consistent performance without keeping full files locally.
-- Explicit runtime ownership avoids hidden ambient-runtime requirements while
-  keeping caller-side work and existing child-task lifecycle semantics on their
-  intended executors.
+- Explicit runtime ownership keeps caller-side work executor-neutral and puts
+  DFS tasks on the runtime they require.
 
 ### 23.5 Storage Class Updates
 
