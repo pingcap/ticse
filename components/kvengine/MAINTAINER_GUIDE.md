@@ -1402,6 +1402,10 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- Server `kvengine.ia` defaults to a 90% disk cap. Worker configuration keeps
+  its 70% default because workers do not reconcile disk budgets periodically.
+  Missing, empty, and partial IA tables retain the respective defaults;
+  explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and
   `cache-cap-to-total-data-size-ratio`, then scale the small target
