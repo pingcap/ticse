@@ -8,7 +8,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicI64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
@@ -37,8 +37,6 @@ const MAIN_STORE_REMOVE_BATCH_SIZE: usize = 1024;
 pub(crate) struct S3FifoHandle {
     task_tx: crossbeam::channel::Sender<FifoTask>,
     handle: Option<JoinHandle<()>>,
-    main_queue_size: Arc<AtomicI64>,
-    restore_finished: Arc<AtomicBool>,
 }
 
 impl S3FifoHandle {
@@ -53,8 +51,6 @@ impl S3FifoHandle {
     ) -> Self {
         let (task_tx, task_rx) = crossbeam::channel::unbounded();
         let task_tx_clone = task_tx.clone();
-        let main_queue_size = Arc::new(AtomicI64::new(0));
-        let queue_size = main_queue_size.clone();
         let handle = std::thread::Builder::new()
             .name("s3fifo".to_string())
             .spawn_wrapper(move || {
@@ -68,15 +64,12 @@ impl S3FifoHandle {
                     runtime,
                     segment_data_ctx,
                 );
-                fifo.queue_state.main_queue.total_size = queue_size;
                 fifo.run()
             })
             .unwrap();
         Self {
             task_tx,
             handle: Some(handle),
-            main_queue_size,
-            restore_finished: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -92,22 +85,6 @@ impl S3FifoHandle {
         self.task_tx
             .send(FifoTask::Read { ident, insert_main })
             .map_err(|e| Error::IaMgr(format!("read: send failed: {ident}: {e:?}")))?;
-        Ok(())
-    }
-
-    /// Sample cache size after startup restoration, without waiting for queued
-    /// tasks or asynchronous file writes and deletions.
-    pub(crate) fn main_queue_size(&self) -> Option<u64> {
-        self.restore_finished
-            .load(Ordering::Acquire)
-            .then(|| self.main_queue_size.load(Ordering::Relaxed).max(0) as u64)
-    }
-
-    /// Publish readiness after all preceding startup restoration requests.
-    pub(crate) fn finish_restore(&self) -> Result<()> {
-        self.task_tx
-            .send(FifoTask::FinishRestore(self.restore_finished.clone()))
-            .map_err(|e| Error::IaMgr(format!("finish restore: send failed: {e:?}")))?;
         Ok(())
     }
 
@@ -156,7 +133,6 @@ enum FifoTask {
         insert_main: bool,
     },
     TrimToCapacity,
-    FinishRestore(Arc<AtomicBool>),
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Stop,
 
@@ -178,7 +154,6 @@ impl fmt::Debug for FifoTask {
                 .field("insert_main", insert_main)
                 .finish(),
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
-            FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
             FifoTask::SavedToMainStore(ident, _) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
@@ -244,7 +219,6 @@ impl S3Fifo {
                     debug!("read"; "ident" => %ident, "pos" => ?pos);
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
-                FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
                 }
@@ -537,8 +511,7 @@ struct Queue {
     items: HashMap<FileSegmentIdent, QueueItemMeta>,
     queue: VecDeque<FileSegmentIdent>,
     cap: Arc<AtomicI64>,
-    // Only the owning FIFO thread writes this counter; handles may sample it.
-    total_size: Arc<AtomicI64>,
+    total_size: i64,
 }
 
 impl Queue {
@@ -547,7 +520,7 @@ impl Queue {
             items: HashMap::new(),
             queue: VecDeque::with_capacity((cap.load(Ordering::Relaxed) / item_size) as usize),
             cap,
-            total_size: Arc::new(AtomicI64::new(0)),
+            total_size: 0,
         }
     }
 
@@ -556,16 +529,14 @@ impl Queue {
     }
 
     fn push(&mut self, ident: FileSegmentIdent) {
-        let size = self.total_size.load(Ordering::Relaxed) + ident.size() as i64;
-        self.total_size.store(size, Ordering::Relaxed);
+        self.total_size += ident.size() as i64;
         self.items.insert(ident, QueueItemMeta::default());
         self.queue.push_back(ident);
     }
 
     fn pop(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
         let ident = self.queue.pop_front()?;
-        let size = self.total_size.load(Ordering::Relaxed) - ident.size() as i64;
-        self.total_size.store(size, Ordering::Relaxed);
+        self.total_size -= ident.size() as i64;
         let item = self.items.remove(&ident).unwrap();
         Some((ident, item))
     }
@@ -579,8 +550,7 @@ impl Queue {
                 item.freq_desc();
                 self.queue.push_back(ident);
             } else {
-                let size = self.total_size.load(Ordering::Relaxed) - ident.size() as i64;
-                self.total_size.store(size, Ordering::Relaxed);
+                self.total_size -= ident.size() as i64;
                 let item = self.items.remove(&ident).unwrap();
                 return Some((ident, item));
             }
@@ -589,7 +559,7 @@ impl Queue {
     }
 
     fn is_oversize(&self) -> bool {
-        self.total_size.load(Ordering::Relaxed) > self.capacity()
+        self.total_size > self.capacity()
     }
 
     fn capacity(&self) -> i64 {
@@ -732,7 +702,7 @@ impl QueueState {
     }
 
     fn main_queue_total_size(&self) -> i64 {
-        self.main_queue.total_size.load(Ordering::Relaxed)
+        self.main_queue.total_size
     }
 }
 
@@ -830,52 +800,6 @@ mod tests {
 
         drop(fifo);
         drop(runtime);
-    }
-
-    #[test]
-    fn test_main_queue_size_tracks_cached_bytes_and_eviction() {
-        let runtime = Runtime::new().unwrap();
-        let main_cap = Arc::new(AtomicI64::new(35));
-        let segment_data_ctx = SegmentDataContext::new_for_test();
-        let worker_pool = WorkerPool::from(runtime.handle().clone());
-        let mut fifo = S3FifoHandle::new(
-            Arc::new(AtomicI64::new(2)),
-            main_cap.clone(),
-            1,
-            Duration::ZERO,
-            worker_pool.handle(),
-            segment_data_ctx.clone(),
-        );
-
-        let small = test_ident(100);
-        insert_in_mem_segment(&segment_data_ctx, small);
-        fifo.read(small, false).unwrap();
-        runtime.block_on(wait_for_fifo_idle(&fifo));
-        assert_eq!(fifo.main_queue_size(), None);
-        let restored = FileSegmentIdent::new(10, 0, 10);
-        segment_data_ctx.set_segment_data_for_test(restored, FileSegmentData::InStore);
-        fifo.read(restored, true).unwrap();
-        fifo.finish_restore().unwrap();
-        runtime.block_on(wait_for_fifo_idle(&fifo));
-        assert_eq!(fifo.main_queue_size(), Some(10));
-
-        // Different segment lengths verify byte accounting rather than item count.
-        for (size, expected) in [(20, 30), (30, 30)] {
-            let ident = FileSegmentIdent::new(size, 0, size);
-            segment_data_ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
-            fifo.read(ident, true).unwrap();
-            runtime.block_on(wait_for_fifo_idle(&fifo));
-            assert_eq!(fifo.main_queue_size(), Some(expected));
-        }
-
-        main_cap.store(0, Ordering::Relaxed);
-        fifo.trim_to_capacity().unwrap();
-        runtime.block_on(wait_for_fifo_idle(&fifo));
-        assert_eq!(fifo.main_queue_size(), Some(0));
-
-        // Sampling does not require the FIFO thread to process another task.
-        fifo.stop();
-        assert_eq!(fifo.main_queue_size(), Some(0));
     }
 
     #[test]
