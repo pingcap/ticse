@@ -10990,6 +10990,7 @@ dependencies = [
  "log_wrappers",
  "match-template",
  "protobuf 2.8.0",
+ "rand 0.8.5",
  "slog",
  "slog-global",
  "smallvec",

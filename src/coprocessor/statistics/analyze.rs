@@ -464,6 +464,7 @@ struct RowSampleBuilder<S: Snapshot, F: KvFormat> {
     max_sample_size: usize,
     max_fm_sketch_size: usize,
     sample_rate: f64,
+    ndv_rate: Option<f64>,
     columns_info: Vec<tipb::ColumnInfo>,
     column_groups: Vec<tipb::AnalyzeColumnGroup>,
     quota_limiter: Option<Arc<QuotaLimiter>>,
@@ -484,13 +485,23 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             return Err(box_err!("empty columns_info"));
         }
         let common_handle_ids = req.take_primary_column_ids();
+        // TiDB sends a rate in (0, 1].
+        debug_assert!(
+            !req.has_ndv_rate() || (req.get_ndv_rate() > 0.0 && req.get_ndv_rate() <= 1.0)
+        );
+        // A rate of 1 selects every row, so it is the same as no rate.
+        let ndv_rate = if req.has_ndv_rate() && req.get_ndv_rate() < 1.0 {
+            Some(req.get_ndv_rate())
+        } else {
+            None
+        };
         let snap = storage.get_kvengine_snap();
         let table_scan = new_table_scan(
             columns_info.clone(),
             common_handle_ids.clone(),
             req.take_primary_prefix_column_ids(),
         );
-        let table_scanner = BatchTableScanExecutor::new(
+        let mut table_scanner = BatchTableScanExecutor::new(
             storage,
             Arc::new(EvalConfig::default()),
             table_scan,
@@ -500,11 +511,15 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
             true,
             reschedule,
         )?;
+        if let Some(rate) = ndv_rate {
+            table_scanner.sample_rows(rate);
+        }
         Ok(Self {
             data: table_scanner,
             max_sample_size: req.get_sample_size() as usize,
             max_fm_sketch_size: req.get_sketch_size() as usize,
             sample_rate: req.get_sample_rate(),
+            ndv_rate,
             columns_info,
             column_groups: req.take_column_groups().into(),
             quota_limiter,
@@ -514,19 +529,30 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
 
     fn new_collector(&mut self) -> Box<dyn RowSampleCollector> {
         let col_and_group_len = self.columns_info.len() + self.column_groups.len();
-        if self.max_sample_size > 0 {
+        let mut collector: Box<dyn RowSampleCollector> = if self.max_sample_size > 0 {
             Box::new(ReservoirRowSampleCollector::new(
                 self.max_sample_size,
                 self.max_fm_sketch_size,
                 col_and_group_len,
             ))
         } else {
+            // The histogram is sampled from the rows kept for NDV, so the
+            // total chance of a row is the product of the two rates:
+            //     ndv_rate * (sample_rate / ndv_rate) = sample_rate
+            // TiDB sends `sample_rate <= ndv_rate`.
+            let histogram_rate = self.sample_rate / self.ndv_rate.unwrap_or(1.0);
             Box::new(BernoulliRowSampleCollector::new(
-                self.sample_rate,
+                histogram_rate,
                 self.max_fm_sketch_size,
                 col_and_group_len,
             ))
+        };
+        if self.ndv_rate.is_some() {
+            // `Some` makes the response a sampled one: it sends the count of
+            // selected rows also when that count is 0.
+            collector.mut_base().ndv_sample_count = Some(0);
         }
+        collector
     }
 
     async fn collect_column_stats(&mut self) -> Result<AnalyzeSamplingResult> {
@@ -556,9 +582,13 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 let _guard = quota_sample.as_mut().map(|sample| sample.observe_cpu());
                 is_drained = result.is_drained?.stop();
                 self.data.collect_exec_stats(&mut exec_stats);
-                collector.mut_base().count +=
-                    exec_stats.scanned_rows_per_range.iter().sum::<usize>() as u64;
+                let base = collector.mut_base();
+                base.count += exec_stats.scanned_rows_per_range.iter().sum::<usize>() as u64;
                 exec_stats.clear();
+                if let Some(count) = &mut base.ndv_sample_count {
+                    // A sampled batch has only the rows selected for NDV.
+                    *count += result.logical_rows.len() as u64;
+                }
 
                 let columns_slice = result.physical_columns.as_slice();
                 let mut column_vals: Vec<Vec<u8>> = vec![vec![]; self.columns_info.len()];
@@ -677,6 +707,7 @@ struct BaseRowSampleCollector {
     null_count: Vec<i64>,
     count: u64,
     fm_sketches: Vec<FmSketch>,
+    ndv_sample_count: Option<u64>,
     rng: StdRng,
     total_sizes: Vec<i64>,
     memory_usage: usize,
@@ -689,6 +720,7 @@ impl Default for BaseRowSampleCollector {
             null_count: vec![],
             count: 0,
             fm_sketches: vec![],
+            ndv_sample_count: None,
             rng: StdRng::from_entropy(),
             total_sizes: vec![],
             memory_usage: 0,
@@ -707,6 +739,7 @@ impl BaseRowSampleCollector {
             null_count: vec![0; col_and_group_len],
             count: 0,
             fm_sketches: vec![FmSketch::new(max_fm_sketch_size); col_and_group_len],
+            ndv_sample_count: None,
             rng: StdRng::from_entropy(),
             total_sizes: vec![0; col_and_group_len],
             memory_usage: 0,
@@ -721,6 +754,11 @@ impl BaseRowSampleCollector {
         debug_assert_eq!(self.total_sizes.len(), other.total_sizes.len());
         debug_assert_eq!(self.fm_sketches.len(), other.fm_sketches.len());
         self.count += other.count;
+        if let Some(count) = &mut self.ndv_sample_count {
+            *count += other
+                .ndv_sample_count
+                .expect("collectors of one request should have the same NDV sampling mode");
+        }
         for (dst, src) in self.null_count.iter_mut().zip(&other.null_count) {
             *dst += src;
         }
@@ -791,6 +829,9 @@ impl BaseRowSampleCollector {
     pub fn fill_proto(&mut self, proto_collector: &mut tipb::RowSampleCollector) {
         proto_collector.set_null_counts(self.null_count.clone());
         proto_collector.set_count(self.count as i64);
+        if let Some(count) = self.ndv_sample_count {
+            proto_collector.set_ndv_sample_count(count as i64);
+        }
         let pb_fm_sketches = mem::take(&mut self.fm_sketches)
             .into_iter()
             .map(|fm_sketch| fm_sketch.into_proto())
@@ -1716,11 +1757,13 @@ mod tests {
         total_size: i64,
         samples: &[u8],
         hashes: &[u64],
+        ndv_sample_count: Option<u64>,
     ) -> AnalyzeSamplingResult {
         let mut collector = BernoulliRowSampleCollector::new(1.0, 100, 1);
         collector.base.count = count;
         collector.base.null_count[0] = null_count;
         collector.base.total_sizes[0] = total_size;
+        collector.base.ndv_sample_count = ndv_sample_count;
         for hash in hashes {
             collector.base.fm_sketches[0].insert_hash_value(*hash);
         }
@@ -1734,8 +1777,8 @@ mod tests {
 
     #[test]
     fn test_bernoulli_sampling_merge_and_memory_accounted() {
-        let mut result = bernoulli_sampling_result(2, 1, 10, &[1, 3], &[10, 20]);
-        let mut other = bernoulli_sampling_result(2, 2, 20, &[4], &[10, 30]);
+        let mut result = bernoulli_sampling_result(2, 1, 10, &[1, 3], &[10, 20], None);
+        let mut other = bernoulli_sampling_result(2, 2, 20, &[4], &[10, 30], None);
         assert!(result.row_sample_collector.get_reported_memory_usage() > 0);
         assert!(other.row_sample_collector.get_reported_memory_usage() > 0);
 
@@ -1759,6 +1802,34 @@ mod tests {
             .collect();
         samples.sort_unstable();
         assert_eq!(samples, vec![1, 3, 4]);
+        assert_eq!(
+            sorted_hashes(&collector.get_fm_sketch()[0]),
+            vec![10, 20, 30]
+        );
+    }
+
+    #[test]
+    fn test_sampled_ndv_sampling_merge() {
+        let mut result = bernoulli_sampling_result(20, 1, 12, &[], &[10, 20], Some(3));
+        result.merge(Box::new(bernoulli_sampling_result(
+            20,
+            2,
+            20,
+            &[],
+            &[10, 30],
+            Some(4),
+        )));
+
+        let data = Box::new(result).into_data().unwrap();
+        let mut response = tipb::AnalyzeColumnsResp::default();
+        response.merge_from_bytes(&data).unwrap();
+        let collector = response.get_row_collector();
+        // `count` has all visible rows; the merge adds the selected rows
+        // separately.
+        assert_eq!(collector.get_count(), 40);
+        assert_eq!(collector.get_ndv_sample_count(), 7);
+        assert_eq!(collector.get_null_counts(), &[3]);
+        assert_eq!(collector.get_total_size(), &[32]);
         assert_eq!(
             sorted_hashes(&collector.get_fm_sketch()[0]),
             vec![10, 20, 30]
