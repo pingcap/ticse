@@ -255,6 +255,17 @@
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
 
+## Online origin policies for read lock hints, evaluated before memory and persisted lock checks.
+## Rules: comma-separated `tidb`, `unknown`, or *; prefix ! to deny. Denials override allows,
+## regardless of order. Unsupported names are rejected. A nonempty deny-only list implicitly allows
+## all other origins.
+## "" denies all; "*" includes unset/unknown origins; "*,!unknown" excludes them.
+## Origin is client metadata, not authentication.
+## Updates apply to new requests; in-flight requests retain their original policy.
+## This release's TiDB does not set request_origin, so the default accepts its Unknown origin.
+# committed-locks-allowed-origins = "*"
+# resolved-locks-allowed-origins = "*"
+
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
 # scheduler-pending-write-threshold = "100MB"
 

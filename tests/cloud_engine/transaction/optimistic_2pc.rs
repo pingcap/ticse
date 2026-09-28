@@ -2,11 +2,12 @@
 
 use std::{thread, time::Duration};
 
+use kvproto::kvrpcpb::{BatchGetRequest, GetRequest, ScanRequest};
 use test_cloud_server::{
     client::{ClusterClient, Error, TxnMutations},
     ServerCluster,
 };
-use txn_types::{LockType, TimeStamp, WriteType};
+use txn_types::{LockType, TimeStamp, WriteType, SHORT_VALUE_MAX_LEN};
 
 use super::helper::*;
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
@@ -63,6 +64,240 @@ fn test_opt_commit_single_new_key() {
         .expect("Get failed for T2")
         .expect("Value not found for K1 by T2");
     assert_eq!(val_read_by_t2, v1, "T2 Get(K1) should return V1");
+
+    cluster.stop();
+}
+
+#[test]
+fn test_committed_put_locks_read_through_get_and_batch_get_for_all_value_sizes() {
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(1);
+    let primary_mutation = new_put_mutation(primary_key.clone(), b"primary".to_vec());
+    let secondary = [
+        (i_to_key(2), b"short".to_vec()),
+        (i_to_key(3), vec![b'm'; SHORT_VALUE_MAX_LEN + 1]),
+        (i_to_key(4), vec![b'l'; SHORT_VALUE_MAX_LEN * 2]),
+    ];
+    let mut mutations = vec![primary_mutation.clone()];
+    mutations.extend(
+        secondary
+            .iter()
+            .map(|(key, value)| new_put_mutation(key.clone(), value.clone())),
+    );
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite_with_retry(
+            primary_key.clone().into(),
+            None,
+            TxnMutations::from_normal(mutations),
+            start_ts,
+        )
+        .expect("prewrite Put locks");
+
+    // Keep the secondary Put locks while making the transaction committed.
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(
+            TxnMutations::from_normal(vec![primary_mutation]),
+            start_ts,
+            commit_ts,
+            false,
+        )
+        .expect("commit primary");
+    for (key, value) in &secondary {
+        let lock =
+            must_locked_with_properties(&mut client, key, &primary_key, start_ts, LockType::Put);
+        assert_eq!(lock.get_short_value(), value.as_slice());
+    }
+
+    // A separate uncommitted lock must still conflict with the committed hint.
+    let conflicting_key = i_to_key(5);
+    let conflicting_start_ts = client.get_ts();
+    client
+        .kv_prewrite_with_retry(
+            conflicting_key.clone().into(),
+            None,
+            TxnMutations::from_normal(vec![new_put_mutation(
+                conflicting_key.clone(),
+                b"pending".to_vec(),
+            )]),
+            conflicting_start_ts,
+        )
+        .expect("prewrite unrelated conflicting lock");
+
+    let read_ts = client.get_ts().into_inner();
+    let region_id = client.get_region_id(&secondary[0].0);
+    let mut context = client.new_rpc_ctx(region_id, &secondary[0].0).unwrap();
+    context.set_committed_locks(vec![start_ts.into_inner()]);
+    // Leave request_origin unset to match this release's TiDB.
+    let rpc = client.get_kv_client(context.get_peer().get_store_id());
+
+    // Get and BatchGet both read the full values from the committed Put locks.
+    for (key, value) in &secondary {
+        let mut request = GetRequest::default();
+        request.set_context(context.clone());
+        request.set_key(key.clone());
+        request.set_version(read_ts);
+        let response = rpc.kv_get(&request).expect("Get secondary Put lock");
+        assert!(!response.has_region_error(), "{:?}", response);
+        assert!(!response.has_error(), "{:?}", response);
+        assert!(!response.get_not_found(), "{:?}", response);
+        assert_eq!(response.get_value(), value.as_slice());
+    }
+
+    let mut request = GetRequest::default();
+    request.set_context(context.clone());
+    request.set_key(conflicting_key.clone());
+    request.set_version(read_ts);
+    let response = rpc
+        .kv_get(&request)
+        .expect("Get unrelated conflicting lock");
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(response.has_error(), "{:?}", response);
+    assert!(response.get_error().has_locked(), "{:?}", response);
+    assert_eq!(response.get_error().get_locked().get_key(), conflicting_key);
+
+    let mut request = BatchGetRequest::default();
+    request.set_context(context.clone());
+    request.set_keys(secondary.iter().map(|(key, _)| key.clone()).collect());
+    request.set_version(read_ts);
+    let response = rpc
+        .kv_batch_get(&request)
+        .expect("BatchGet secondary Put locks");
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(!response.has_error(), "{:?}", response);
+    assert_eq!(response.get_pairs().len(), secondary.len());
+    for (key, value) in &secondary {
+        let pair = response
+            .get_pairs()
+            .iter()
+            .find(|pair| pair.get_key() == key.as_slice())
+            .expect("BatchGet must return each secondary key");
+        assert!(!pair.has_error(), "{:?}", pair);
+        assert_eq!(pair.get_value(), value.as_slice());
+    }
+
+    // BatchGet reports the unrelated conflict on its pair without dropping
+    // successes.
+    let mut request = BatchGetRequest::default();
+    request.set_context(context);
+    let mut keys = secondary
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    keys.push(conflicting_key.clone());
+    request.set_keys(keys.into());
+    request.set_version(read_ts);
+    let response = rpc
+        .kv_batch_get(&request)
+        .expect("BatchGet with an unrelated conflicting lock");
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(!response.has_error(), "{:?}", response);
+    assert_eq!(response.get_pairs().len(), secondary.len() + 1);
+    for (key, value) in &secondary {
+        let pair = response
+            .get_pairs()
+            .iter()
+            .find(|pair| pair.get_key() == key.as_slice())
+            .expect("BatchGet must keep successful read-through pairs");
+        assert!(!pair.has_error(), "{:?}", pair);
+        assert_eq!(pair.get_value(), value.as_slice());
+    }
+    let errors = response
+        .get_pairs()
+        .iter()
+        .filter(|pair| pair.has_error())
+        .collect::<Vec<_>>();
+    assert_eq!(errors.len(), 1, "{:?}", response);
+    assert!(errors[0].get_error().has_locked(), "{:?}", errors[0]);
+    assert_eq!(
+        errors[0].get_error().get_locked().get_key(),
+        conflicting_key
+    );
+
+    cluster.stop();
+}
+
+#[test]
+fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(1);
+    let put_key = i_to_key(2);
+    let delete_key = i_to_key(3);
+    let following_key = i_to_key(4);
+    setup_initial_value(&mut client, &delete_key, b"old".to_vec());
+    setup_initial_value(&mut client, &following_key, b"following".to_vec());
+
+    let primary = new_put_mutation(primary_key.clone(), b"primary".to_vec());
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite_with_retry(
+            primary_key.clone().into(),
+            None,
+            TxnMutations::from_normal(vec![
+                primary.clone(),
+                new_put_mutation(put_key.clone(), b"committed".to_vec()),
+                new_delete_mutation(delete_key.clone()),
+            ]),
+            start_ts,
+        )
+        .expect("prewrite Put and Delete locks");
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(
+            TxnMutations::from_normal(vec![primary]),
+            start_ts,
+            commit_ts,
+            false,
+        )
+        .expect("commit primary only");
+    must_locked_with_properties(&mut client, &put_key, &primary_key, start_ts, LockType::Put);
+    must_locked_with_properties(
+        &mut client,
+        &delete_key,
+        &primary_key,
+        start_ts,
+        LockType::Delete,
+    );
+
+    let region_id = client.get_region_id(&primary_key);
+    let mut context = client.new_rpc_ctx(region_id, &primary_key).unwrap();
+    context.set_committed_locks(vec![start_ts.into_inner()]);
+    // Leave request_origin unset to match this release's TiDB.
+    let rpc = client.get_kv_client(context.get_peer().get_store_id());
+    let mut request = ScanRequest::default();
+    request.set_context(context);
+    request.set_start_key(primary_key.clone());
+    request.set_end_key(i_to_key(5));
+    request.set_limit(10);
+    request.set_version(client.get_ts().into_inner());
+    let response = rpc.kv_scan(&request).expect("scan with committed locks");
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(!response.has_error(), "{:?}", response);
+    let pairs = response.get_pairs();
+    assert!(pairs.iter().all(|pair| !pair.has_error()), "{:?}", pairs);
+    let actual = pairs
+        .iter()
+        .map(|pair| (pair.get_key().to_vec(), pair.get_value().to_vec()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        actual,
+        vec![
+            (primary_key, b"primary".to_vec()),
+            (put_key, b"committed".to_vec()),
+            (following_key, b"following".to_vec()),
+        ]
+    );
 
     cluster.stop();
 }

@@ -35,9 +35,11 @@ pub(crate) fn new_scanner(
         desc,
         true,
         TsSet::Empty,
+        TsSet::Empty,
         read_ts,
         lower_bound,
         upper_bound,
+        false,
         false,
         false,
     )

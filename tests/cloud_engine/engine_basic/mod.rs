@@ -565,9 +565,11 @@ fn test_cloud_store_reverse_scan() {
             rev,
             true,
             TsSet::Empty,
+            TsSet::Empty,
             u64::MAX,
             lower_bound,
             upper_bound,
+            false,
             false,
             false,
         )
@@ -808,9 +810,11 @@ fn new_scanner(snap: &SnapAccess, desc: bool, read_ts: u64) -> CloudStoreScanner
         desc,
         true,
         TsSet::Empty,
+        TsSet::Empty,
         read_ts,
         None,
         None,
+        false,
         false,
         false,
     )

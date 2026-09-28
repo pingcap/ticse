@@ -896,6 +896,9 @@ impl RemoteDagDispatcher {
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
+                // Remote coprocessor does not read through committed lock hints yet.
+                &TsSet::Empty,
+                false,
                 self.req.start_ts,
                 &mut stats,
                 &mut met_uncacheable_lock,

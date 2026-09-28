@@ -407,6 +407,10 @@ impl<S: Snapshot> ScanPolicy<S> for LatestKvPolicy {
             &current_user_key,
             cfg.ts,
             &cfg.bypass_locks,
+            // CloudStore uses its own read path. This classic reader handles
+            // access_locks below only after Err. It would treat Ok(CommittedLock)
+            // as a bypass and could read an older version, so keep this set empty.
+            &Default::default(),
             cfg.isolation_level,
         ) {
             statistics.lock.processed_keys += 1;
@@ -648,6 +652,10 @@ fn scan_latest_handle_lock<S: Snapshot, T>(
         &current_user_key,
         cfg.ts,
         &cfg.bypass_locks,
+        // CloudStore uses its own entry scanner. This policy needs the real
+        // commit timestamp and does not handle Ok(CommittedLock); accepting
+        // committed hints here would silently bypass a conflicting lock.
+        &Default::default(),
         cfg.isolation_level,
     )
     .or_else(|e| {

@@ -203,6 +203,10 @@ impl<S: Snapshot> PointGetter<S> {
                 user_key,
                 self.ts,
                 &self.bypass_locks,
+                // CloudStore uses its own read path. This classic reader handles
+                // access_locks below only after Err. It would treat Ok(CommittedLock)
+                // as a bypass and could read an older version, so keep this set empty.
+                &Default::default(),
                 self.isolation_level,
             ) {
                 self.statistics.lock.processed_keys += 1;

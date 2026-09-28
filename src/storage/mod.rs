@@ -51,6 +51,7 @@ pub mod config;
 pub mod config_manager;
 pub mod errors;
 pub mod kv;
+pub mod lock_hints;
 pub mod lock_manager;
 pub(crate) mod metrics;
 pub use metrics::SCHED_WRITE_FLOW_GAUGE;
@@ -181,6 +182,8 @@ pub struct Storage<E: Engine, L: LockManager, F: KvFormat> {
     // TODO: This should be implemented in thread pool and worker.
     refs: Arc<atomic::AtomicUsize>,
 
+    lock_hint_config: lock_hints::LockHintConfig,
+
     // Fields below are storage configurations.
     max_key_size: usize,
 
@@ -214,6 +217,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Clone for Storage<E, L, F> {
             read_pool: self.read_pool.clone(),
             refs: self.refs.clone(),
             max_key_size: self.max_key_size,
+            lock_hint_config: self.lock_hint_config.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
             api_version: self.api_version,
             causal_ts_provider: self.causal_ts_provider.clone(),
@@ -301,12 +305,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             concurrency_manager,
             refs: Arc::new(atomic::AtomicUsize::new(1)),
             max_key_size: config.max_key_size,
+            lock_hint_config: lock_hints::LockHintConfig::new(
+                &config.committed_locks_allowed_origins,
+                &config.resolved_locks_allowed_origins,
+            )
+            .expect("storage lock hint policies must be validated"),
             api_version: config.api_version(),
             causal_ts_provider,
             resource_tag_factory,
             quota_limiter,
             _phantom: PhantomData,
         })
+    }
+
+    /// Returns the shared online lock-hint policy for coprocessor and config
+    /// updates.
+    pub fn get_lock_hint_config(&self) -> lock_hints::LockHintConfig {
+        self.lock_hint_config.clone()
     }
 
     /// Get the underlying `Engine` of the `Storage`.
@@ -596,6 +611,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key: Key,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
+        self.lock_hint_config.filter(&mut ctx);
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::get entry";
             "key" => %key,
@@ -645,6 +661,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 // The bypass_locks and access_locks set will be checked at most once.
                 // `TsSet::vec` is more efficient here.
                 let bypass_locks = TsSet::vec_from_u64s(ctx.take_resolved_locks());
+                let access_locks = TsSet::vec_from_u64s(ctx.take_committed_locks());
 
                 let snap_ctx = prepare_snap_ctx(
                     &ctx,
@@ -667,6 +684,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snapshot,
                             start_ts.into_inner(),
                             bypass_locks,
+                            access_locks,
                             !ctx.get_not_fill_cache(),
                             false,
                         );
@@ -781,6 +799,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         begin_instant: Instant,
     ) -> impl Future<Output = Result<()>> {
         const CMD: CommandKind = CommandKind::batch_get_command;
+        let lock_hint_policy = self.lock_hint_config.snapshot();
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
         let concurrency_manager = self.concurrency_manager.clone();
@@ -812,6 +831,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
                     set_tls_tracker_token(tracker);
                     let mut ctx = req.take_context();
+                    lock_hint_policy.filter(&mut ctx);
                     let source = ctx.take_request_source();
                     let region_id = ctx.get_region_id();
                     let peer = ctx.get_peer();
@@ -896,6 +916,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     snapshot,
                                     start_ts.into_inner(),
                                     bypass_locks,
+                                    access_locks,
                                     fill_cache,
                                     false,
                                 );
@@ -982,6 +1003,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         keys: Vec<Key>,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
+        self.lock_hint_config.filter(&mut ctx);
         let keys_count = keys.len();
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::batch_get entry";
@@ -1036,6 +1058,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let command_duration = Instant::now();
 
                 let bypass_locks = TsSet::from_u64s(ctx.take_resolved_locks());
+                let access_locks = TsSet::from_u64s(ctx.take_committed_locks());
 
                 let snap_ctx = prepare_snap_ctx(
                     &ctx,
@@ -1058,6 +1081,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             snapshot,
                             start_ts.into_inner(),
                             bypass_locks,
+                            access_locks,
                             !ctx.get_not_fill_cache(),
                             false,
                         );
@@ -1197,6 +1221,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key_only: bool,
         reverse_scan: bool,
     ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
+        self.lock_hint_config.filter(&mut ctx);
         let start_key_clone = start_key.clone();
         let end_key_clone = end_key.clone();
         txn_debug!(trace_event::types::Category::ReqResp,
@@ -1266,6 +1291,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let command_duration = Instant::now();
 
                 let bypass_locks = TsSet::from_u64s(ctx.take_resolved_locks());
+                let access_locks = TsSet::from_u64s(ctx.take_committed_locks());
 
                 // Update max_ts and check the in-memory lock table before getting the snapshot
                 if !ctx.get_stale_read() {
@@ -1282,8 +1308,12 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                 key,
                                 start_ts,
                                 &bypass_locks,
+                                // Committed locks cannot be in the memory lock table,
+                                // so no committed_locks hints are needed.
+                                &TsSet::Empty,
                                 ctx.get_isolation_level(),
                             )
+                            .map(|_| ())
                         })
                         .map_err(|e| {
                             CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC
@@ -1324,6 +1354,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         snapshot,
                         start_ts.into_inner(),
                         bypass_locks,
+                        access_locks,
                         !ctx.get_not_fill_cache(),
                         false,
                     );
@@ -3176,15 +3207,17 @@ fn prepare_snap_ctx<'a>(
         for key in keys.clone() {
             concurrency_manager
                 .read_key_check(key, |lock| {
-                    // No need to check access_locks because they are committed which means they
-                    // can't be in memory lock table.
                     Lock::check_ts_conflict(
                         Cow::Borrowed(lock),
                         key,
                         start_ts,
                         bypass_locks,
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &TsSet::Empty,
                         isolation_level,
                     )
+                    .map(|_| ())
                 })
                 .map_err(|e| {
                     CHECK_MEM_LOCK_DURATION_HISTOGRAM_VEC
@@ -9730,6 +9763,23 @@ mod tests {
         res[0].as_ref().unwrap();
         res[1].as_ref().unwrap();
         req2.mut_context().take_resolved_locks();
+
+        // An online denial must apply before memory-lock checks on every API.
+        storage
+            .lock_hint_config
+            .update(None, Some("*,!unknown"))
+            .unwrap();
+        let mut denied = Context::default();
+        denied.set_resolved_locks(vec![10]);
+        block_on(storage.get(denied.clone(), key.clone(), 100.into())).unwrap_err();
+        batch_get(denied.clone()).unwrap_err();
+        scan(denied.clone(), Key::from_raw(b"a"), None, false).unwrap_err();
+        req2.set_context(denied.clone());
+        batch_get_command(req2.clone())[1].as_ref().unwrap_err();
+
+        // Removing the exclusion restores bypass without rebuilding Storage.
+        storage.lock_hint_config.update(None, Some("*")).unwrap();
+        block_on(storage.get(denied, key, 100.into())).unwrap();
     }
 
     #[test]
@@ -9759,6 +9809,69 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_isolation_level(IsolationLevel::Si);
         ctx.set_committed_locks(vec![100]);
+        ctx.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+        let mut unknown = ctx.clone();
+        unknown.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginUnknown);
+
+        // The default accepts hints from this release's TiDB without an origin.
+        assert_eq!(
+            block_on(storage.get(unknown.clone(), Key::from_raw(&k1), 110.into()))
+                .unwrap()
+                .0,
+            Some(v1.clone())
+        );
+        storage.lock_hint_config.update(Some("tidb"), None).unwrap();
+        block_on(storage.get(unknown.clone(), Key::from_raw(&k1), 110.into())).unwrap_err();
+        let rejected =
+            block_on(storage.batch_get(unknown.clone(), vec![Key::from_raw(&k1)], 110.into()))
+                .unwrap()
+                .0;
+        rejected[0].as_ref().unwrap_err();
+        block_on(storage.scan(
+            unknown.clone(),
+            Key::from_raw(b"\x00"),
+            None,
+            10,
+            0,
+            110.into(),
+            false,
+            false,
+        ))
+        .unwrap_err();
+
+        // A batch uses one policy snapshot, but each request's own origin.
+        let mut known_req = GetRequest::default();
+        known_req.set_context(ctx.clone());
+        known_req.set_key(k1.clone());
+        known_req.set_version(110);
+        let mut unknown_req = known_req.clone();
+        unknown_req.set_context(unknown.clone());
+        let consumer = GetConsumer::new();
+        block_on(storage.batch_get_command(
+            vec![known_req, unknown_req],
+            vec![1, 2],
+            vec![INVALID_TRACKER_TOKEN; 2],
+            consumer.clone(),
+            Instant::now(),
+        ))
+        .unwrap();
+        let result = consumer.take_data();
+        assert_eq!(result[0].as_ref().unwrap(), &Some(v1.clone()));
+        result[1].as_ref().unwrap_err();
+
+        // The request is filtered when it enters Storage, not when polled.
+        let pending = storage.get(ctx.clone(), Key::from_raw(&k1), 110.into());
+        storage.lock_hint_config.update(Some(""), None).unwrap();
+        assert_eq!(block_on(pending).unwrap().0, Some(v1.clone()));
+        block_on(storage.get(ctx.clone(), Key::from_raw(&k1), 110.into())).unwrap_err();
+        storage.lock_hint_config.update(Some("*"), None).unwrap();
+        assert_eq!(
+            block_on(storage.get(unknown, Key::from_raw(&k1), 110.into()))
+                .unwrap()
+                .0,
+            Some(v1.clone())
+        );
+        storage.lock_hint_config.update(Some("tidb"), None).unwrap();
         // get
         assert_eq!(
             block_on(storage.get(ctx.clone(), Key::from_raw(&k1), 110.into()))

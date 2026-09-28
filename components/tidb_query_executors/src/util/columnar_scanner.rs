@@ -394,6 +394,7 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
             &key,
             read_ts.into(),
             &TsSet::default(),
+            &TsSet::default(),
             IsolationLevel::Si,
         )
         .map_err(|e| match *e.0 {
