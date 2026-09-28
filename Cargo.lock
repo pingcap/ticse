@@ -11012,6 +11012,7 @@ version = "26.3.99"
 dependencies = [
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "async-channel",
  "async-stream 0.2.0",
  "async-trait",
@@ -12033,6 +12034,7 @@ dependencies = [
  "panic_hook",
  "rand 0.8.5",
  "slog",
+ "slog-global",
  "thiserror 1.0.69",
  "tikv_alloc",
  "tikv_util",

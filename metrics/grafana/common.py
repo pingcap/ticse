@@ -439,6 +439,7 @@ def expr_sum_rate(
     by_labels: list[str] = ["instance"],
     skip_default_instance=False,
     use_shared_pool=False,
+    fallback_metric: Optional[str] = None,
 ) -> Expr:
     """
     Calculate the sum of rate of a metric.
@@ -451,6 +452,26 @@ def expr_sum_rate(
         [$__rate_interval]
     )) by (instance)
     """
+    if fallback_metric is not None:
+        # Select per original series before aggregation so mixed-version stores
+        # contribute exactly once. `rate` drops the metric name for matching.
+        def rate(metric_name):
+            expr = Expr(metric=metric_name).function(
+                "rate",
+                label_selectors=label_selectors,
+                range_selector="$__rate_interval",
+            )
+            expr.skip_default_instance = skip_default_instance
+            expr.use_shared_pool = use_shared_pool
+            return expr
+
+        return Expr(
+            metric=f"{rate(metric)} or {rate(fallback_metric)}",
+            aggr_op="sum",
+            by_labels=by_labels,
+            default_label_selectors=[],
+        )
+
     # $__rate_interval is a Grafana variable that is specialized for Prometheus
     # rate and increase function.
     # See https://grafana.com/blog/2020/09/28/new-in-grafana-7.2-__rate_interval-for-prometheus-rate-queries-that-just-work/
@@ -650,6 +671,7 @@ def expr_histogram_quantile(
     is_optional_quantile=False,
     skip_default_instance=False,
     use_shared_pool=False,
+    fallback_metric: Optional[str] = None,
 ) -> Expr:
     """
     Query a quantile of a histogram metric.
@@ -669,6 +691,7 @@ def expr_histogram_quantile(
     by_labels = list(filter(lambda label: label != "le", by_labels))
     sum_rate_of_buckets = expr_sum_rate(
         metrics + "_bucket",
+        fallback_metric=fallback_metric + "_bucket" if fallback_metric else None,
         label_selectors=label_selectors,
         by_labels=by_labels + ["le"],
         skip_default_instance=skip_default_instance,
@@ -725,6 +748,7 @@ def expr_histogram_avg(
     label_selectors: list[str] = [],
     by_labels: list[str] = ["instance"],
     skip_default_instance: bool = False,
+    fallback_metric: Optional[str] = None,
 ) -> OpExpr:
     """
     Query the avg of a histogram metric.
@@ -749,6 +773,7 @@ def expr_histogram_avg(
     return OpExpr(
         expr_sum_rate(
             metrics + "_sum",
+            fallback_metric=fallback_metric + "_sum" if fallback_metric else None,
             label_selectors=label_selectors,
             by_labels=by_labels,
             skip_default_instance=skip_default_instance,
@@ -756,6 +781,7 @@ def expr_histogram_avg(
         "/",
         expr_sum_rate(
             metrics + "_count",
+            fallback_metric=fallback_metric + "_count" if fallback_metric else None,
             label_selectors=label_selectors,
             by_labels=by_labels,
             skip_default_instance=skip_default_instance,
@@ -1189,6 +1215,7 @@ def graph_panel_histogram_quantiles(
     additional_groupby=True,
     skip_default_instance=False,
     legend_label_prefix="",
+    fallback_metric: Optional[str] = None,
 ) -> Panel:
     """
     Return a graph panel that shows histogram quantiles of a metric.
@@ -1217,6 +1244,7 @@ def graph_panel_histogram_quantiles(
                 expr=expr_histogram_quantile(
                     0.9999,
                     f"{metric}",
+                    fallback_metric=fallback_metric,
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1229,6 +1257,7 @@ def graph_panel_histogram_quantiles(
                 expr=expr_histogram_quantile(
                     0.99,
                     f"{metric}",
+                    fallback_metric=fallback_metric,
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1239,6 +1268,7 @@ def graph_panel_histogram_quantiles(
             target(
                 expr=expr_histogram_avg(
                     metric,
+                    fallback_metric=fallback_metric,
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,
@@ -1250,6 +1280,9 @@ def graph_panel_histogram_quantiles(
             target(
                 expr=expr_sum_rate(
                     f"{metric}_count",
+                    fallback_metric=(
+                        f"{fallback_metric}_count" if fallback_metric else None
+                    ),
                     label_selectors=label_selectors,
                     by_labels=by_labels,
                     skip_default_instance=skip_default_instance,

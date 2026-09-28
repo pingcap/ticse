@@ -2,7 +2,10 @@
 
 use std::sync::Arc;
 
-use cloud_encryption::master_key_encryption_context;
+use cloud_encryption::{
+    EncryptionKeyError, master_key_encryption_context, probe_current_data_key_from_encryption_meta,
+    validate_data_key_ciphertexts,
+};
 use hyper::{self, Body, Request, Response, StatusCode, header};
 use kvengine::{ENCRYPTION_META_KEY, Shard, dfs};
 use kvproto::metapb;
@@ -23,6 +26,7 @@ enum SyncLatestError {
     NotFound(String),
     BadRequest(String),
     PreconditionFailed(String),
+    ServiceUnavailable(String),
     Internal(String),
 }
 
@@ -32,6 +36,7 @@ impl SyncLatestError {
             SyncLatestError::NotFound(_) => StatusCode::NOT_FOUND,
             SyncLatestError::BadRequest(_) => StatusCode::BAD_REQUEST,
             SyncLatestError::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
+            SyncLatestError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             SyncLatestError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -43,6 +48,7 @@ impl std::fmt::Display for SyncLatestError {
             SyncLatestError::NotFound(msg)
             | SyncLatestError::BadRequest(msg)
             | SyncLatestError::PreconditionFailed(msg)
+            | SyncLatestError::ServiceUnavailable(msg)
             | SyncLatestError::Internal(msg) => write!(f, "{}", msg),
         }
     }
@@ -52,49 +58,6 @@ impl std::fmt::Display for SyncLatestError {
 enum SyncCheck {
     AlreadySynced { file_id: u64, data_key_id: u32 },
     ReadyToSync,
-}
-
-#[derive(Debug)]
-struct DataKeysValidationError {
-    missing: Vec<u32>,
-    ciphertext_mismatch: Vec<u32>,
-}
-
-impl DataKeysValidationError {
-    fn is_empty(&self) -> bool {
-        self.missing.is_empty() && self.ciphertext_mismatch.is_empty()
-    }
-}
-
-/// Validates that all data keys from `old_meta` exist in `new_meta`, and their
-/// ciphertext matches.
-fn validate_data_keys_subset(
-    old_meta: &kvenginepb::EncryptionMeta,
-    new_meta: &kvenginepb::EncryptionMeta,
-) -> Result<(), DataKeysValidationError> {
-    let mut err = DataKeysValidationError {
-        missing: Vec::new(),
-        ciphertext_mismatch: Vec::new(),
-    };
-
-    for (&key_id, old_key) in old_meta.get_data_keys().iter() {
-        match new_meta.get_data_keys().get(&key_id) {
-            None => err.missing.push(key_id),
-            Some(new_key) => {
-                if old_key.get_ciphertext() != new_key.get_ciphertext() {
-                    err.ciphertext_mismatch.push(key_id);
-                }
-            }
-        }
-    }
-
-    if err.is_empty() {
-        Ok(())
-    } else {
-        err.missing.sort_unstable();
-        err.ciphertext_mismatch.sort_unstable();
-        Err(err)
-    }
 }
 
 fn validate_master_key_equivalence(
@@ -218,6 +181,10 @@ impl StatusServer {
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
+        if let Err(err) = Self::resolve_current_data_key(&ctx, &request, &new_meta) {
+            return Ok(make_response(err.status_code(), err.to_string()));
+        }
+
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(ENCRYPTION_META_KEY.to_string());
         cs.set_property_value(new_meta_bytes.to_vec());
@@ -316,6 +283,43 @@ impl StatusServer {
             })?;
 
         Ok((shard, Some(existing_meta)))
+    }
+
+    fn resolve_current_data_key(
+        ctx: &StatusContext,
+        request: &EncryptionMetaSyncLatestRequest,
+        meta: &kvenginepb::EncryptionMeta,
+    ) -> Result<(), SyncLatestError> {
+        probe_current_data_key_from_encryption_meta(
+            ctx.kvengine.get_encryption_key_manager(),
+            meta,
+            request.keyspace_id,
+        )
+        .map(|_| ())
+        .map_err(|err| Self::key_resolution_error(ctx.kvengine.get_engine_id(), request, meta, err))
+    }
+
+    fn key_resolution_error(
+        store_id: u64,
+        request: &EncryptionMetaSyncLatestRequest,
+        meta: &kvenginepb::EncryptionMeta,
+        err: EncryptionKeyError,
+    ) -> SyncLatestError {
+        let master_key = meta.get_master_key();
+        let message = format!(
+            "failed to resolve current data key: keyspace_id={}, region_id={}, store_id={}, vendor={}, cmek_id={}, reason={}",
+            request.keyspace_id,
+            request.region_id,
+            store_id,
+            master_key.get_vendor(),
+            master_key.get_cmek_id(),
+            err.reason_label(),
+        );
+        if err.is_retryable() {
+            SyncLatestError::ServiceUnavailable(message)
+        } else {
+            SyncLatestError::BadRequest(message)
+        }
     }
 
     fn validate_request(
@@ -475,14 +479,11 @@ impl StatusServer {
                 )));
             }
 
-            // Validate that all existing data keys exist in new meta, and their ciphertext
-            // matches.
-            if let Err(err) = validate_data_keys_subset(existing_meta, new_meta) {
-                return Err(SyncLatestError::BadRequest(format!(
-                    "new encryption meta has incompatible data keys: missing={:?}, ciphertext_mismatch={:?}",
-                    err.missing, err.ciphertext_mismatch
-                )));
-            }
+            validate_data_key_ciphertexts(existing_meta, new_meta).map_err(|err| {
+                SyncLatestError::BadRequest(format!(
+                    "new encryption meta has incompatible data keys: {err}"
+                ))
+            })?;
 
             validate_master_key_equivalence(existing_meta, new_meta, encryption_key_manager)?;
         }
@@ -500,7 +501,7 @@ mod tests {
         master_key_encryption_context, set_master_key_encryption_context,
     };
     use futures::executor::block_on;
-    use kvenginepb::EncryptionEpoch;
+    use kvenginepb::{EncryptionEpoch, MasterKey};
 
     use super::*;
 
@@ -617,6 +618,40 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
         assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[test]
+    fn test_key_resolution_error_preserves_retry_semantics_and_safe_context() {
+        let request = request_with_ids(7, 11, 9, 10);
+        let mut meta = build_meta(7, 10, 99);
+        let mut master_key = MasterKey::default();
+        master_key.set_vendor("aws".to_string());
+        master_key.set_cmek_id("test-cmk".to_string());
+        master_key.set_ciphertext(b"secret-ciphertext".to_vec());
+        meta.set_master_key(master_key);
+
+        let retryable = StatusServer::key_resolution_error(
+            42,
+            &request,
+            &meta,
+            EncryptionKeyError::MasterKeyUnavailable("transient".to_string()),
+        );
+        assert_eq!(retryable.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        let message = retryable.to_string();
+        assert!(message.contains("keyspace_id=7"));
+        assert!(message.contains("region_id=11"));
+        assert!(message.contains("store_id=42"));
+        assert!(message.contains("vendor=aws"));
+        assert!(message.contains("cmek_id=test-cmk"));
+        assert!(!message.contains("secret-ciphertext"));
+
+        let non_retryable = StatusServer::key_resolution_error(
+            42,
+            &request,
+            &meta,
+            EncryptionKeyError::UnsupportedVendor("unknown".to_string()),
+        );
+        assert_eq!(non_retryable.status_code(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

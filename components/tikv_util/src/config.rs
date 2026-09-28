@@ -2044,7 +2044,7 @@ mod tests {
             .prefix("test-canonicalize")
             .tempdir()
             .unwrap();
-        let tmp_dir = tmp.path();
+        let tmp_dir = tmp.path().canonicalize().unwrap();
 
         let res_path1 = canonicalize_sub_path(tmp_dir.to_str().unwrap(), "test1.dump").unwrap();
         assert!(!Path::new(&res_path1).exists());

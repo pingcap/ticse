@@ -77,7 +77,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
         let mut released_locks = ReleasedLocks::new();
         let mut result = SecondaryLocksStatus::Locked(Vec::new());
         let mut result_size: u64 = 0;
-        for key in self.keys {
+        for (index, key) in self.keys.into_iter().enumerate() {
             let mut released_lock = None;
             let mut mismatch_lock = None;
             // Checks whether the given secondary lock exists.
@@ -220,6 +220,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                     break;
                 }
             }
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
         record_network_out_bytes(result_size);
