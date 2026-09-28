@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use super::BlobRef;
 use crate::table::{
-    ChecksumType, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, Value, ZSTD_COMPRESSION,
+    ChecksumType, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION, Result, Value,
+    ZSTD_COMPRESSION,
     compression::{lz4_compress_append, zstd_compress_append},
-    sstable::{PROP_KEY_ENCRYPTION_VER, key_diff_idx},
+    sstable::{PROP_KEY_ENCRYPTION_VER, PROP_KEY_MAX_TS, key_diff_idx},
 };
 
 pub type ValueLength = u32; // Max value length is 4GB
@@ -105,6 +106,22 @@ impl BlobFooter {
     pub fn is_match(&self) -> bool {
         self.magic == BLOB_MAGIC_NUMBER && self.blob_format_version == BLOB_FORMAT_V1
     }
+
+    /// Validates the footer of a table of `table_size` bytes, so that the meta
+    /// ranges derived from it stay within the table.
+    pub fn validate(&self, table_size: u64) -> Result<()> {
+        if !self.is_match() {
+            return Err(Error::InvalidMagicNumber);
+        }
+        let footer_off = table_size
+            .checked_sub(BLOB_TABLE_FOOTER_SIZE as u64)
+            .ok_or(Error::InvalidFileSize)?;
+        if self.index_offset > self.properties_offset || self.properties_offset as u64 > footer_off
+        {
+            return Err(Error::InvalidFileSize);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default, Clone)]
@@ -151,6 +168,9 @@ pub struct BlobTableBuilder {
     total_blob_size: u64,
     smallest_key: Vec<u8>,
     biggest_key: Vec<u8>,
+    /// The maximum version of the values added, recorded as the `max_ts`
+    /// property like SSTs do, so that IA can tell how cold the table is.
+    max_ts: u64,
     encryption_key: Option<EncryptionKey>,
     compressed_buf: Vec<u8>,
     table_meta_off: u32,
@@ -171,10 +191,7 @@ impl BlobTableBuilder {
             block_indexes: vec![],
             current_block_size: 0,
             block_size,
-            // TODO(xxx): Enabling checksum is recommended in the future, as it is a crucial data
-            // integrity feature that must be adopted by the storage format.
-            // The likely reason it is currently disabled is the lack of blob cache, which could
-            // cause performance degradation when checksum is enabled.
+            // Tables built by compaction carry checksums, see `new_with_checksum_type`.
             checksum_tp: 0,
             compression_tp,
             compression_lvl,
@@ -182,6 +199,7 @@ impl BlobTableBuilder {
             total_blob_size: 0,
             smallest_key: vec![],
             biggest_key: vec![],
+            max_ts: 0,
             encryption_key,
             compressed_buf: vec![],
             table_meta_off: 0,
@@ -209,6 +227,7 @@ impl BlobTableBuilder {
             total_blob_size: 0,
             smallest_key: vec![],
             biggest_key: vec![],
+            max_ts: 0,
             block_size,
             encryption_key,
             compressed_buf: vec![],
@@ -224,24 +243,26 @@ impl BlobTableBuilder {
         self.total_blob_size = 0;
         self.smallest_key.clear();
         self.biggest_key.clear();
-        self.smallest_key.clear();
+        self.max_ts = 0;
         self.compressed_buf.clear();
         self.table_meta_off = 0;
     }
 
-    /// Adds a blob record and returns its [`BlobRef`].
+    /// Adds the blob record of the value of `inner_key` at `version` and
+    /// returns its [`BlobRef`].
     ///
     /// Note: on error, the buffer content is unspecified/invalid.
     /// Callers must reset (or drop) the builder before reusing it.
     pub fn add_blob(
         &mut self,
         inner_key: InnerKey<'_>,
+        version: u64,
         blob: &[u8],
         already_compressed: Option<ValueLength>,
     ) -> Result<BlobRef> {
         let key = inner_key.deref();
         assert!(blob.len() <= ValueLength::MAX as usize);
-        assert!(self.total_blob_size as usize + blob.len() <= BlobOffset::MAX as usize);
+        self.max_ts = self.max_ts.max(version);
         if self.smallest_key.is_empty() || self.smallest_key.as_slice() > key {
             self.smallest_key.clear();
             self.smallest_key.extend_from_slice(key);
@@ -250,7 +271,6 @@ impl BlobTableBuilder {
             self.biggest_key.clear();
             self.biggest_key.extend_from_slice(key);
         }
-        self.total_blob_size += blob.len() as u64;
         self.current_block_size += blob.len() as u32;
         if self.buf.is_empty() || self.current_block_size >= self.block_size {
             self.block_indexes.push(BlobTableIndexEntry {
@@ -289,6 +309,18 @@ impl BlobTableBuilder {
             self.buf.extend_from_slice(compressed_blob);
         }
         let data_len = self.buf.len() - begin_off - BLOB_ENTRY_VALUE_OFFSET;
+        // Offsets in `BlobRef`, the index and the footer are `BlobOffset`s.
+        // Compaction rotates tables far below this limit.
+        if self.buf.len() > BlobOffset::MAX as usize {
+            return Err(Error::Other(format!(
+                "blob table {} exceeds {} bytes",
+                self.fid,
+                BlobOffset::MAX
+            )));
+        }
+        // Count stored bytes, the same unit as the `BlobRef::len` sums recorded
+        // in SSTs, so blob GC compares like with like.
+        self.total_blob_size += data_len as u64;
         let checksum = ChecksumType::from(self.checksum_tp)
             .checksum(&self.buf[(begin_off + BLOB_ENTRY_VALUE_OFFSET)..]);
         let slice = self.buf.as_mut_slice();
@@ -307,7 +339,7 @@ impl BlobTableBuilder {
 
     /// Convenience wrapper for adding `value.get_value()` as a blob record.
     pub fn add(&mut self, key: InnerKey<'_>, value: &Value) -> Result<BlobRef> {
-        self.add_blob(key, value.get_value(), None)
+        self.add_blob(key, value.version, value.get_value(), None)
     }
 
     fn compress_lz4(uncompressed: &[u8], compressed_buf: &mut Vec<u8>) -> Result<()> {
@@ -357,6 +389,7 @@ impl BlobTableBuilder {
         let properties_offset = self.buf.len();
         BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_SMALLEST, &self.smallest_key);
         BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_BIGGEST, &self.biggest_key);
+        BlobTableBuilder::add_property(&mut self.buf, PROP_KEY_MAX_TS, &self.max_ts.to_le_bytes());
         if let Some(encryption_key) = &self.encryption_key {
             BlobTableBuilder::add_property(
                 &mut self.buf,
@@ -394,6 +427,7 @@ impl BlobTableBuilder {
         (&self.smallest_key, &self.biggest_key)
     }
 
+    /// Returns the stored (compressed) size of the blobs added so far.
     pub fn total_blob_size(&self) -> u64 {
         self.total_blob_size
     }
@@ -448,8 +482,10 @@ impl BlobTableBuilder {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::table::{Value, blobtable::blobtable::BlobTable};
+    use crate::table::{Value, blobtable::blobtable::BlobTable, file::InMemFile};
 
     #[test]
     fn test_blob_index() {
@@ -507,7 +543,7 @@ mod tests {
         let table_data = builder.finish();
 
         // Verify the format can be parsed
-        let table = BlobTable::from_bytes(table_data).unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, table_data))).unwrap();
         assert_eq!(table.version(), BLOB_FORMAT_V1);
         assert!(table.index().num_blocks() > 0);
         assert!(table.index().num_blocks() <= keys.len());
@@ -603,8 +639,8 @@ mod tests {
         let small_key = InnerKey::from_inner_buf(b"aaa_key");
         let big_key = InnerKey::from_inner_buf(b"zzz_key");
 
-        builder.add(big_key, &value).unwrap();
-        builder.add(small_key, &value).unwrap();
+        let big_ref = builder.add(big_key, &value).unwrap();
+        let small_ref = builder.add(small_key, &value).unwrap();
 
         // Test getters
         assert_eq!(
@@ -614,8 +650,8 @@ mod tests {
         );
         assert_eq!(
             builder.total_blob_size(),
-            test_data.len() as u64 * 2,
-            "total_blob_size() should reflect sum of all blob sizes"
+            big_ref.len as u64 + small_ref.len as u64,
+            "total_blob_size() should reflect sum of all stored blob sizes"
         );
         assert!(
             !builder.is_empty(),

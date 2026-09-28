@@ -10,6 +10,7 @@ use std::{
 
 use chrono::Utc;
 use cloud_encryption::MasterKey;
+use engine_traits::GetObjectOptions;
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
@@ -910,7 +911,8 @@ impl UnpackRun {
                 file.get_file_abs_path()
             );
             let file_size = self.menv.estimate_file_size(file);
-            let new_id = if file.file_type == FileType::Blob as u32 {
+            let is_blob = file.file_type == FileType::Blob as u32;
+            let new_id = if is_blob {
                 file.file_id
             } else {
                 self.id_remap.insert(file.file_id, *new_id);
@@ -928,6 +930,20 @@ impl UnpackRun {
             futures.push(async move {
                 if let Some(limiter) = limiter.as_ref() {
                     limiter.consume(file_size).await;
+                }
+                // Blob files keep their IDs, see `rewrite_changeset`, so one
+                // may already be in place: copied by a failed attempt or an
+                // earlier restore of this backup, or the original in the
+                // source cluster. Keep it only if it holds the same bytes; the
+                // final retain of the restore clears any removal mark on it.
+                if is_blob && dfs.exist(target_key.clone(), target_key.clone()).await? {
+                    if !is_same_object(dfs, &source_key, &target_key).await? {
+                        return Err(Error::Incompatible(format!(
+                            "blob file {} conflicts with a different existing file",
+                            target_key
+                        )));
+                    }
+                    return Ok(());
                 }
                 dfs.raw_copy_object(&source_key, &target_key, None, None)
                     .await?;
@@ -973,21 +989,6 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_columnar_compaction());
         zz_compatible_check!(!changeset.has_update_vector_index());
         zz_compatible_check!(!changeset.clear_columnar);
-
-        // NOTE: maybe parallelize this? this might be slow once there are many blob
-        // files.
-        for blob_file in changeset.get_snapshot().get_blob_creates() {
-            let key = self.menv.dfs.file_key(blob_file.id, FileType::Blob);
-            let conflicting_blob = self.menv.dfs.exist(key.clone(), key).await?;
-            if conflicting_blob {
-                // Note: after a failed restoration this may make the backup cannot be
-                // restored forever, perhaps we need to compare the sha256 between the files.
-                return Err(Error::Incompatible(format!(
-                    "the blob create {:?} conflicts",
-                    blob_file
-                )));
-            }
-        }
         Ok(())
     }
 
@@ -1309,6 +1310,54 @@ pub mod offline_pd {
             }
         }
     }
+}
+
+/// The chunk size to compare objects in, bounding the memory of one comparison.
+const OBJECT_COMPARE_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+
+/// Returns whether the object at `target_key` holds the same bytes as the one
+/// at `source_key`. The source may be in another bucket, which only copies can
+/// read, so it is copied next to the target first.
+async fn is_same_object(dfs: &dyn Dfs, source_key: &str, target_key: &str) -> Result<bool> {
+    let tmp_key = packed_backup_prefixed(
+        &dfs.get_prefix(),
+        &format!(
+            "unpack_tmp/{}/{}.compare",
+            Utc::now().format("%Y%m%d"),
+            Uuid::new_v4()
+        ),
+    );
+    dfs.raw_copy_object(source_key, &tmp_key, None, None)
+        .await?;
+    let same = is_same_object_in_bucket(dfs, &tmp_key, target_key).await;
+    if let Err(err) = dfs.delete_object(tmp_key.clone(), tmp_key).await {
+        warn!("failed to delete tempfile after comparing objects"; "err" => ?err);
+    }
+    same
+}
+
+async fn is_same_object_in_bucket(dfs: &dyn Dfs, key_a: &str, key_b: &str) -> Result<bool> {
+    let size = dfs.object_size(key_a.to_owned(), key_a.to_owned()).await?;
+    if dfs.object_size(key_b.to_owned(), key_b.to_owned()).await? != size {
+        return Ok(false);
+    }
+    let mut off = 0;
+    while off < size {
+        let end_off = size.min(off + OBJECT_COMPARE_CHUNK_SIZE);
+        let range = || GetObjectOptions {
+            start_off: Some(off),
+            end_off: Some(end_off),
+        };
+        let (chunk_a, chunk_b) = futures::try_join!(
+            dfs.get_object(key_a.to_owned(), key_a.to_owned(), range()),
+            dfs.get_object(key_b.to_owned(), key_b.to_owned(), range()),
+        )?;
+        if chunk_a != chunk_b {
+            return Ok(false);
+        }
+        off = end_off;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

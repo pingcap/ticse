@@ -109,6 +109,12 @@ const MAJOR_COMPACTION_MIN_REQUEST_VERSION: u32 = 3;
 // Do not skip L1 tables if there are too many small L1 tables.
 const MAX_SKIP_L1_TABLES: usize = 16;
 
+/// Returns whether `tbl` is smaller than half of `max_table_size`. Blob bytes
+/// referenced by the table count, as output SSTs rotate by that logical size.
+fn is_small_table(tbl: &sstable::SsTable, max_table_size: usize) -> bool {
+    tbl.size() + tbl.total_blob_size() < max_table_size as u64 / 2
+}
+
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
 fn fulltext_index_from_schema(
@@ -658,6 +664,11 @@ pub struct CompactionRequest {
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
+
+    /// The threshold of the `blob_eligible_inline_size` property recorded in
+    /// output WRITE_CF SSTs. `None` from older requesters leaves the property
+    /// out, and readers fall back to estimating it.
+    pub min_blob_size: Option<u32>,
 }
 
 impl std::fmt::Debug for CompactionRequest {
@@ -682,6 +693,7 @@ impl std::fmt::Debug for CompactionRequest {
                 &hex::encode(&self.exported_encryption_meta),
             )
             .field("input_size", &self.input_size)
+            .field("min_blob_size", &self.min_blob_size)
             .finish()
     }
 }
@@ -752,6 +764,10 @@ pub struct L1PlusCompaction {
     /// to `l1_plus` for requests from older compactors.
     #[serde(default)]
     metrics_type: String,
+    /// Set to separate large values into blob tables. Older compactors ignore
+    /// it and keep values inline.
+    #[serde(default)]
+    bt_config: Option<BlobTableBuildOptions>,
 }
 
 /// Intra-columnar leveled compaction.
@@ -1590,6 +1606,7 @@ impl Engine {
             exported_encryption_key,
             exported_encryption_meta,
             input_size: 0,
+            min_blob_size: Some(self.opts.blob_table_build_options.min_blob_size),
         }
     }
 
@@ -2062,16 +2079,6 @@ impl Engine {
         Ok(res_cs)
     }
 
-    fn get_blob_table_build_options_or_none(&self, shard: &Shard) -> Option<BlobTableBuildOptions> {
-        if shard.keyspace_id > 0 {
-            let conf = self.per_keyspace_configs.get(&shard.keyspace_id)?;
-            if conf.enable_blob {
-                return Some(self.opts.blob_table_build_options);
-            }
-        }
-        None
-    }
-
     pub(crate) fn trigger_gc_lock_file(&self, shard: &Shard) -> Result<Option<pb::ChangeSet>> {
         if !shard.get_initial_flushed() {
             // For commit merge, the persisted_version may increased by source region and do
@@ -2330,6 +2337,7 @@ impl Engine {
         let mut multi_cfs_l1_tbls = vec![];
         let mut total_size = 0u64;
         let mut estimated_blob_size = 0u64;
+        let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
         let first_input = &data.l0_tbls[l0_input_indices[0]];
         let mut smallest = first_input.smallest();
         let mut biggest = first_input.biggest();
@@ -2342,20 +2350,26 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            if l0.size() > l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64 {
-                estimated_blob_size += l0.size()
-                    - l0.entries() * self.opts.blob_table_build_options.min_blob_size as u64;
+            if let Some(tbl) = l0.get_cf(WRITE_CF) {
+                estimated_blob_size += estimate_blob_size(tbl, min_blob_size);
             }
             total_size += l0.size();
         }
 
+        let max_table_size = self.opts.table_builder_options.max_table_size;
         for cf in 0..NUM_CFS {
             let lh = data.get_cf(cf).get_level(1);
+            let num_small_tables = lh
+                .tables
+                .iter()
+                .filter(|t| is_small_table(t, max_table_size))
+                .count();
             let mut l1_tbls = vec![];
             for tbl in lh.tables.as_slice() {
                 let non_overlapping = tbl.biggest() < smallest || tbl.smallest() > biggest;
-                // Do not skip if there are too many L1 tables.
-                if lh.tables.len() < MAX_SKIP_L1_TABLES && non_overlapping {
+                // Do not skip if there are too many small L1 tables, so that they
+                // are merged.
+                if num_small_tables < MAX_SKIP_L1_TABLES && non_overlapping {
                     info!(
                         "{} skip L1 table {} for L0 compaction, tbl smallest {:?}, tbl biggest {:?}, L0 smallest {:?}, L0 biggest {:?}",
                         tag,
@@ -2369,12 +2383,8 @@ impl Engine {
                 }
                 l1_tbls.push(tbl.id());
                 total_size += tbl.size();
-                if tbl.size()
-                    > tbl.entries as u64 * self.opts.blob_table_build_options.min_blob_size as u64
-                {
-                    estimated_blob_size += tbl.size()
-                        - tbl.entries as u64
-                            * self.opts.blob_table_build_options.min_blob_size as u64;
+                if cf == WRITE_CF {
+                    estimated_blob_size += estimate_blob_size(tbl, min_blob_size);
                 }
             }
             multi_cfs_l1_tbls.push(l1_tbls);
@@ -2382,17 +2392,7 @@ impl Engine {
         let sst_config = self.opts.table_builder_options;
 
         // Only opt-in users will use blob store.
-        let mut bt_config = self.get_blob_table_build_options_or_none(shard);
-        if let Some(build_opts) = &bt_config {
-            if estimated_blob_size < build_opts.target_blob_table_size as u64 {
-                bt_config = None;
-            } else {
-                info!(
-                    "{} build blob in L0 compaction, estimated blob size {}, blob table build options {:?}",
-                    tag, estimated_blob_size, bt_config
-                );
-            }
-        }
+        let bt_config = self.get_blob_table_build_options_for_inputs(shard, estimated_blob_size);
         let estimated_num_files = total_size as usize
             / bt_config.map_or(sst_config.max_table_size, |c| {
                 std::cmp::min(c.max_blob_table_size, sst_config.max_table_size)
@@ -2423,6 +2423,7 @@ impl Engine {
         }
         let mut move_down_l0s = vec![];
         let tag = shard.tag();
+        let bt_config = self.get_blob_table_build_options_or_none(shard);
         let unconverted_l0s: HashSet<u64> =
             shard_data.get_unconverted_l0s().iter().cloned().collect();
         for (i, l0_tbl) in shard_data.l0_tbls.iter().enumerate() {
@@ -2435,6 +2436,14 @@ impl Engine {
                 continue;
             }
             let l0_write_cf_tbl = l0_tbl.get_cf(WRITE_CF).as_ref().unwrap();
+            // A moved-down table keeps its large values inline until some L1+
+            // compaction happens to rewrite it, so compact it now instead.
+            if bt_config.is_some_and(|c| {
+                estimate_blob_size(l0_write_cf_tbl, c.min_blob_size)
+                    >= c.target_blob_table_size as u64
+            }) {
+                continue;
+            }
             let l0_write_cf_bound = l0_write_cf_tbl.data_bound();
             let overlap_below_l0 = shard_data.l0_tbls[i + 1..].iter().any(|below_l0| {
                 if let Some(below_write_cf) = below_l0.get_cf(WRITE_CF) {
@@ -2609,6 +2618,17 @@ impl Engine {
                 has_overlap = true;
             }
         }
+        let bt_config = if cf as usize == WRITE_CF {
+            let min_blob_size = self.opts.blob_table_build_options.min_blob_size;
+            let estimated_blob_size = upper_level_candidates[upper_left_idx..upper_right_idx]
+                .iter()
+                .chain(&lower_tables[lower_left_idx..lower_right_idx])
+                .map(|t| estimate_blob_size(t, min_blob_size))
+                .sum();
+            self.get_blob_table_build_options_for_inputs(shard, estimated_blob_size)
+        } else {
+            None
+        };
         let mut req = self.new_compact_request_with_shard(shard);
         let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
@@ -2639,6 +2659,7 @@ impl Engine {
             sst_config,
             metrics_type: l1_plus_compaction_metrics_type(file_gc, level, bottommost_level)
                 .to_string(),
+            bt_config,
         };
         shard.record_max_used_gc_safe_point(l1_plus.gc_safe_point.into());
         req.input_size = upper_size + lower_size;
@@ -4581,34 +4602,111 @@ fn files_to_columnar_tables(
         .collect()
 }
 
+/// Estimates the bytes of inline values at least `min_blob_size` long in `tbl`,
+/// the bytes a compaction would separate into blob tables.
+///
+/// Tables without the `blob_eligible_inline_size` property fall back to the
+/// uncompressed KV size beyond `min_blob_size` per latest version, which nets
+/// small values against large ones and counts values already in blob tables.
+fn estimate_blob_size(tbl: &sstable::SsTable, min_blob_size: u32) -> u64 {
+    tbl.blob_eligible_inline_size.unwrap_or_else(|| {
+        tbl.kv_size
+            .saturating_sub(tbl.entries as u64 * min_blob_size as u64)
+    })
+}
+
+/// Loads blob tables the same way as SSTs: local files first, then DFS. A
+/// local file that fails to open as a blob table is also loaded from DFS.
 async fn load_blob_tables(
-    fs: Arc<dyn dfs::Dfs>,
+    ctx: &CompactionCtx,
     blob_table_ids: &[u64],
-    mut opts: dfs::Options,
+    opts: dfs::Options,
 ) -> Result<HashMap<u64, BlobTable>> {
-    opts.file_type = FileType::Blob;
-    let mut tasks = Vec::with_capacity(blob_table_ids.len());
-    for &id in blob_table_ids {
-        let afs = fs.clone();
-        let task = fs.get_runtime().spawn(async move {
-            afs.read_file(id, opts.with_type(FileType::Blob))
-                .await
-                .map(|data| (id, data))
-                .map_err(|e| Error::DfsError(e))
-        });
-        tasks.push(task);
+    let opts = opts.with_type(FileType::Blob);
+    let files = load_table_files(
+        blob_table_ids,
+        ctx.dfs.clone(),
+        opts,
+        ctx.local_dirs.as_ref(),
+        ctx.for_restore,
+    )
+    .await?;
+    let mut blob_tables = HashMap::with_capacity(files.len());
+    let mut corrupted_local_ids = vec![];
+    for file in files {
+        match BlobTable::new(file.clone()) {
+            Ok(blob_table) => {
+                blob_tables.insert(file.id(), blob_table);
+            }
+            Err(err) if file.path().is_some() => {
+                warn!("load_blob_tables: local blob file {} is corrupted, load it from DFS", file.id();
+                    "err" => ?err);
+                corrupted_local_ids.push(file.id());
+            }
+            Err(err) => return Err(err.into()),
+        }
     }
-    let results = try_join_all(tasks)
-        .await
-        .map_err(|e| -> Error { box_err!("load_blob_tables: {:?}", e) })?
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
-    let mut blob_tables = HashMap::new();
-    for (id, data) in results {
-        blob_tables.insert(id, BlobTable::from_bytes(data)?);
+    for file in load_table_files_from_dfs(&corrupted_local_ids, ctx.dfs.clone(), opts).await? {
+        blob_tables.insert(file.id(), BlobTable::new(file)?);
     }
     debug_assert_eq!(blob_tables.len(), blob_table_ids.len());
     Ok(blob_tables)
+}
+
+impl EngineCore {
+    /// Returns the blob table build options if blob storage is enabled for the
+    /// shard's keyspace.
+    fn get_blob_table_build_options_or_none(&self, shard: &Shard) -> Option<BlobTableBuildOptions> {
+        if shard.keyspace_id > 0 {
+            let conf = self.per_keyspace_configs.get(&shard.keyspace_id)?;
+            if conf.enable_blob {
+                return Some(self.opts.blob_table_build_options);
+            }
+        }
+        None
+    }
+
+    /// Schedules a major compaction for a shard that still holds blob tables
+    /// while blob storage is disabled for its keyspace. Without blob build
+    /// options, major compaction inlines every referenced value and drops the
+    /// blob tables, which no other compaction does.
+    pub fn schedule_blob_inline_compaction(&self, shard: &Shard) {
+        if self.get_blob_table_build_options_or_none(shard).is_some() {
+            return;
+        }
+        let data = shard.get_data();
+        if data.blob_tbl_map.is_empty() || data.has_unconverted_l0s() {
+            return;
+        }
+        let mut priority = shard.compaction_priority.write().unwrap();
+        if priority.is_none() {
+            *priority = Some(CompactionPriority::Major {
+                score: 1.0,
+                is_manual: false,
+            });
+        }
+    }
+
+    /// Returns the blob table build options for a compaction whose inputs hold
+    /// `estimated_blob_size` bytes of large values, or `None` if blob storage
+    /// is disabled or the inputs are too small to fill a blob table.
+    fn get_blob_table_build_options_for_inputs(
+        &self,
+        shard: &Shard,
+        estimated_blob_size: u64,
+    ) -> Option<BlobTableBuildOptions> {
+        let build_opts = self.get_blob_table_build_options_or_none(shard)?;
+        if estimated_blob_size < build_opts.target_blob_table_size as u64 {
+            return None;
+        }
+        info!(
+            "{} build blob in compaction, estimated blob size {}, blob table build options {:?}",
+            shard.tag(),
+            estimated_blob_size,
+            build_opts
+        );
+        Some(build_opts)
+    }
 }
 
 pub struct CompactionCtx {
@@ -5139,6 +5237,9 @@ async fn compact_destroy_range(
                 checksum_type,
                 ctx.encryption_key.clone(),
             );
+            if let Some(min_blob_size) = req.min_blob_size {
+                builder.set_min_blob_size(min_blob_size);
+            }
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
@@ -5174,6 +5275,9 @@ async fn compact_destroy_range(
                 ctx.checksum_type,
                 ctx.encryption_key.clone(),
             );
+            if let (WRITE_CF, Some(min_blob_size)) = (cf as usize, req.min_blob_size) {
+                builder.set_min_blob_size(min_blob_size);
+            }
             let mut iter = t.new_iterator(false, false);
             iter.seek(req.inner_start());
             while iter.valid() {
@@ -5435,6 +5539,9 @@ async fn compact_truncate_ts(
                 checksum_type,
                 ctx.encryption_key.clone(),
             );
+            if let Some(min_blob_size) = req.min_blob_size {
+                builder.set_min_blob_size(min_blob_size);
+            }
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
@@ -5470,6 +5577,9 @@ async fn compact_truncate_ts(
                 checksum_type,
                 ctx.encryption_key.clone(),
             );
+            if let (WRITE_CF, Some(min_blob_size)) = (cf as usize, req.min_blob_size) {
+                builder.set_min_blob_size(min_blob_size);
+            }
             let mut iter = t.new_iterator(false, false);
             iter.rewind();
             while iter.valid() {
@@ -5714,6 +5824,9 @@ async fn compact_trim_over_bound(
                 checksum_tp,
                 ctx.encryption_key.clone(),
             );
+            if let Some(min_blob_size) = req.min_blob_size {
+                builder.set_min_blob_size(min_blob_size);
+            }
             for cf in 0..NUM_CFS {
                 if let Some(cf_t) = t.get_cf(cf) {
                     let mut iter = cf_t.new_iterator(false, false);
@@ -5747,6 +5860,9 @@ async fn compact_trim_over_bound(
                 checksum_tp,
                 ctx.encryption_key.clone(),
             );
+            if let (WRITE_CF, Some(min_blob_size)) = (cf as usize, req.min_blob_size) {
+                builder.set_min_blob_size(min_blob_size);
+            }
             let mut iter = t.new_iterator(false, false);
             iter.seek(req.inner_start());
             while iter.valid() {
@@ -6262,9 +6378,14 @@ async fn compact_for_cf(
     if cf == LOCK_CF {
         sst_builder.set_is_lock_cf();
     }
+    if let (WRITE_CF, Some(min_blob_size)) = (cf, ctx.req.min_blob_size) {
+        sst_builder.set_min_blob_size(min_blob_size);
+    }
     let mut cur_blob_table_id = 0;
-    // Owns the decompressed blob value while reading from the original blob
-    // table, to reduce the memory re-allocation.
+    // Own the blob record read from the original blob table and its decoded
+    // value. `Value::fill_in_blob` only keeps a pointer, so they must outlive
+    // the `sst_builder.add` call of the entry.
+    let mut blob_entry: Bytes;
     let mut decompressed_blob_buf = vec![];
     let mut decryption_buf = vec![];
     let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
@@ -6272,13 +6393,14 @@ async fn compact_for_cf(
         cur_blob_table_id = id_allocator.alloc_id().await?;
         Some((
             config,
-            BlobTableBuilder::new(
+            BlobTableBuilder::new_with_checksum_type(
                 cur_blob_table_id,
                 config.compression_type,
                 compression_lvl,
                 config.min_blob_size,
                 config.block_size,
                 ctx.encryption_key.clone(),
+                checksum_tp,
             ),
         ))
     } else {
@@ -6307,8 +6429,12 @@ async fn compact_for_cf(
         } else {
             // A new key is met.
             if !last_key.is_empty() {
-                // Check if we need to rotate to a new SST or blob table.
-                if sst_builder.estimated_size() > sst_config.max_table_size {
+                // Check if we need to rotate to a new SST. Blob bytes referenced
+                // by the SST count toward its size, because split keys and
+                // buckets are sampled at SST boundaries.
+                let sst_logical_size =
+                    sst_builder.estimated_size() as u64 + sst_builder.get_total_blob_size();
+                if sst_logical_size > sst_config.max_table_size as u64 {
                     // Rotation happens only here, in the new-key branch, so the
                     // persisted SST's biggest key (`last_key`) never equals the
                     // next SST's smallest (`key`): a key's versions stay in one
@@ -6330,20 +6456,6 @@ async fn compact_for_cf(
                     );
                     cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
-                }
-                if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
-                    if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
-                        cnt += 1;
-                        persist_blob_table(
-                            cur_blob_table_id,
-                            bt_builder,
-                            tx.clone(),
-                            fs.clone(),
-                            opts.with_type(FileType::Blob),
-                        );
-                        cur_blob_table_id = id_allocator.alloc_id().await?;
-                        bt_builder.reset(cur_blob_table_id);
-                    }
                 }
             }
             last_key.clear();
@@ -6388,6 +6500,21 @@ async fn compact_for_cf(
             }
         }
         if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
+            // Unlike SSTs, blob tables rotate between the versions of a key
+            // too: a key can retain any number of large versions, and a blob
+            // table must stay below 4GiB.
+            if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
+                cnt += 1;
+                persist_blob_table(
+                    cur_blob_table_id,
+                    bt_builder,
+                    tx.clone(),
+                    fs.clone(),
+                    opts.with_type(FileType::Blob),
+                );
+                cur_blob_table_id = id_allocator.alloc_id().await?;
+                bt_builder.reset(cur_blob_table_id);
+            }
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
                 if blob_tables.is_empty() {
@@ -6410,15 +6537,15 @@ async fn compact_for_cf(
                     }
                     // The blob value is either the original blob value or the compressed blob
                     // depending on whether need_recompress_blob is true.
-                    let blob_or_compressed_blob = blob_table
-                        .get_from_preloaded(
-                            &blob_ref,
-                            need_recompress_blob,
-                            &mut decompressed_blob_buf,
-                            &mut decryption_buf,
-                            ctx.encryption_key.clone(),
-                        )
-                        .unwrap();
+                    blob_entry = blob_table.read_entry(&blob_ref)?;
+                    let blob_or_compressed_blob = blob_table.decode_entry(
+                        &blob_ref,
+                        &blob_entry,
+                        need_recompress_blob,
+                        &mut decompressed_blob_buf,
+                        &mut decryption_buf,
+                        ctx.encryption_key.clone(),
+                    )?;
                     // The value needs to be added to the blob table, if:
                     //   1. need_recompress_blob is false, which means the val was already in the
                     //      blob table, and it is guaranteed that the blob size is larger than
@@ -6435,6 +6562,7 @@ async fn compact_for_cf(
                         };
                         let new_blob_ref = bt_builder.add_blob(
                             key,
+                            val.version,
                             blob_or_compressed_blob,
                             already_compressed,
                         )?;
@@ -6467,15 +6595,15 @@ async fn compact_for_cf(
                         shard_id, blob_ref.fid, key,
                     )
                 });
-                let blob = blob_table
-                    .get_from_preloaded(
-                        &blob_ref,
-                        true,
-                        &mut decompressed_blob_buf,
-                        &mut decryption_buf,
-                        ctx.encryption_key.clone(),
-                    )
-                    .unwrap();
+                blob_entry = blob_table.read_entry(&blob_ref)?;
+                let blob = blob_table.decode_entry(
+                    &blob_ref,
+                    &blob_entry,
+                    true,
+                    &mut decompressed_blob_buf,
+                    &mut decryption_buf,
+                    ctx.encryption_key.clone(),
+                )?;
                 val.fill_in_blob(blob);
             }
             sst_builder.add(key, &val, None)?;
@@ -6668,7 +6796,7 @@ async fn l1_plus_compact(
     let lower_iter = Box::new(ConcatIterator::new_with_tables(lower_tables, false, false));
     let mut iter = table::new_merge_iterator(vec![upper_iter, lower_iter], false);
 
-    let (sst_creates, _) = compact_for_cf(
+    let (sst_creates, bt_creates) = compact_for_cf(
         ctx,
         &mut iter,
         l1_plus_compaction.gc_safe_point,
@@ -6676,7 +6804,7 @@ async fn l1_plus_compact(
         l1_plus_compaction.cf as usize,
         l1_plus_compaction.level as u32 + 1,
         &l1_plus_compaction.sst_config,
-        None,
+        l1_plus_compaction.bt_config,
         l1_plus_compaction.keep_latest_obsolete_tombstone,
         &HashMap::new(),
         id_allocator,
@@ -6688,6 +6816,7 @@ async fn l1_plus_compact(
     comp.set_cf(l1_plus_compaction.cf as i32);
     comp.set_level(l1_plus_compaction.level as u32);
     comp.set_table_creates(sst_creates.into());
+    comp.set_blob_tables(bt_creates.into());
     comp.set_bottom_deletes(l1_plus_compaction.lower_level.clone());
     let metrics_type = if l1_plus_compaction.metrics_type.is_empty() {
         COMPACTION_TYPE_L1_PLUS
@@ -6714,7 +6843,7 @@ async fn major_compact(
     // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
-    let blob_tables = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
+    let blob_tables = load_blob_tables(ctx, &major_compaction.blob_tables, opts).await?;
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
         fs.clone(),
@@ -7068,7 +7197,7 @@ async fn columnar_major_compact_for_add_tables(
     let mut table_changes = pb::TableChange::new();
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(ctx.req.shard_id, ctx.req.shard_ver);
-    let blob_tbls = load_blob_tables(fs.clone(), &major_compaction.blob_tables, opts).await?;
+    let blob_tbls = load_blob_tables(ctx, &major_compaction.blob_tables, opts).await?;
     let opts = opts.with_type(FileType::Sst);
     let l0_files = load_table_files(
         &major_compaction.l0_tables,

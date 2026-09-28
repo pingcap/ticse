@@ -84,7 +84,13 @@ pub struct Options {
 
     pub allow_fallback_local: bool,
 
-    pub blob_table_gc_ratio: f64,
+    /// Blob garbage is reclaimed only by a major compaction, which rewrites
+    /// every SST and blob table of the shard. It is triggered when the garbage
+    /// reaches `blob_gc_min_garbage_size` bytes and `blob_gc_garbage_ratio` of
+    /// the shard's SST plus blob bytes, so that a small blob table cannot pull
+    /// a rewrite of a shard whose data is mostly inline.
+    pub blob_gc_garbage_ratio: f64,
+    pub blob_gc_min_garbage_size: u64,
 
     pub blob_prefetch_size: usize,
 
@@ -172,7 +178,10 @@ impl Default for Options {
             max_mem_table_size: 96 << 20,
             enable_crossbeam_memtable: true,
             allow_fallback_local: true,
-            blob_table_gc_ratio: 0.5,
+            // Reclaiming 30% of the shard costs about 2.3 bytes written per
+            // byte freed, in line with the old-data major compaction trigger.
+            blob_gc_garbage_ratio: 0.3,
+            blob_gc_min_garbage_size: 64 << 20,
             blob_prefetch_size: 256 * 1024,
             max_del_range_delay: Duration::from_secs(3600),
             for_restore: false,
