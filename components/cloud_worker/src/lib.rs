@@ -1067,6 +1067,10 @@ pub struct Config {
 
     /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
     /// ia.disk_cap > 0`.
+    #[serde(
+        default = "default_worker_ia",
+        deserialize_with = "deserialize_worker_ia"
+    )]
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1078,6 +1082,35 @@ pub struct Config {
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+}
+
+// Workers keep more disk headroom because they do not reconcile IA capacity
+// against other files through the server's periodic storage reports.
+fn default_worker_ia() -> IaConfig {
+    IaConfig {
+        disk_cap: AbsoluteOrPercentSize::Percent(70.0),
+        ..IaConfig::default()
+    }
+}
+
+fn deserialize_worker_ia<'de, D>(deserializer: D) -> Result<IaConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct WorkerIa {
+        disk_cap: Option<AbsoluteOrPercentSize>,
+        #[serde(flatten)]
+        config: IaConfig,
+    }
+
+    let WorkerIa {
+        disk_cap,
+        mut config,
+    } = <WorkerIa as serde::Deserialize>::deserialize(deserializer)?;
+    config.disk_cap = disk_cap.unwrap_or_else(|| default_worker_ia().disk_cap);
+    Ok(config)
 }
 
 impl Default for Config {
@@ -1113,7 +1146,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
-            ia: IaConfig::default(),
+            ia: default_worker_ia(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
@@ -1226,6 +1259,45 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[test]
+    fn test_ia_config_missing_and_partial_tables_keep_worker_defaults() {
+        let default_ia = Config::default().ia;
+        assert_eq!(default_ia.disk_cap, AbsoluteOrPercentSize::Percent(70.0));
+        for content in ["", "[ia]"] {
+            let cfg: Config = toml::from_str(content).unwrap();
+            assert_eq!(cfg.ia, default_ia, "{content}");
+        }
+
+        let cfg: Config = toml::from_str("[ia]\ncache-cap-to-total-data-size-ratio = 0.1").unwrap();
+        assert_eq!(
+            cfg.ia,
+            IaConfig {
+                cache_cap_to_total_data_size_ratio: 0.1,
+                ..default_ia
+            }
+        );
+    }
+
+    #[test]
+    fn test_ia_config_preserves_explicit_worker_limits() {
+        for (mem_cap, disk_cap) in [
+            ("0B", "0B"),
+            ("10%", "70%"),
+            ("10%", "90%"),
+            ("1GB", "10GB"),
+        ] {
+            for dynamic_capacity in [false, true] {
+                let content = format!(
+                    "[ia]\nmem-cap = \"{mem_cap}\"\ndisk-cap = \"{disk_cap}\"\ndynamic-capacity = {dynamic_capacity}"
+                );
+                let cfg: Config = toml::from_str(&content).unwrap();
+                assert_eq!(cfg.ia.mem_cap, mem_cap.parse().unwrap());
+                assert_eq!(cfg.ia.disk_cap, disk_cap.parse().unwrap());
+                assert_eq!(cfg.ia.dynamic_capacity, dynamic_capacity);
+            }
+        }
+    }
 
     #[test]
     fn test_apply_redact_info_log() {

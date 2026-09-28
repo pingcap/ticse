@@ -1402,6 +1402,10 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- Server `kvengine.ia` defaults to a 90% disk cap. Worker configuration keeps
+  its 70% default because workers do not reconcile disk budgets periodically.
+  Missing, empty, and partial IA tables retain the respective defaults;
+  explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and
   `cache-cap-to-total-data-size-ratio`, then scale the small target
@@ -1409,26 +1413,27 @@ Why:
   configured memory and disk capacities as the queue targets. Cloud worker does
   not run the reporting task and therefore keeps its fixed startup caps.
 - Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
-  `cache-capacity-shrink-step` updates publish one immutable desired
-  configuration snapshot. They do not immediately change live queue caps,
-  grow memory admission, schedule a trim, or persist the IA manifest. The
-  periodic data-size reporter loads one complete snapshot and is the sole
-  runtime writer that performs those effects. Multiple updates before a report
-  coalesce into the latest snapshot without a capacity-state mutex.
-- Manager options retain the original `IaCapacity`; creating the manager
-  resolves initial queue capacities and samples percentage disk limits after
-  creating the IA directories. The runtime snapshot retains only the raw disk
-  limit and last accepted physical capacity of the IA segment paths. Each cap
-  calculation resolves the limit from that snapshot, without a stored byte
-  limit to keep in sync. The existing rfstore storage-stats task samples the
-  IA paths and passes their physical total to the manager before reporting IA
-  data size. Online percentage updates use the cached total without filesystem
-  I/O and fail if no sample exists. Refresh and config publication retry against
-  the latest snapshot. Failed validation publishes nothing, and a completed
-  sample cannot restore
-  a replaced percentage setting. Absolute limits stay fixed; refresh still
-  caches their disk total for a later percentage update. Manual and memory-only
-  initialization does not opt into sampling.
+  `cache-capacity-shrink-step` updates write individual atomic fields in
+  `IaManagerOptions`. A report may observe a mixture of old and new fields;
+  subsequent reports pick up the remaining updates. The periodic data-size
+  reporter is the sole runtime writer of live caps, memory admission, trim
+  requests, and the IA manifest.
+- The options builder resolves `IaCapacity` into memory/disk limits and store
+  paths without filesystem IO. Disk percentages remain unresolved in options;
+  online validation does not depend on a disk sample. The existing rfstore
+  storage-stats task passes physical total, available bytes, and IA data size
+  into one reconciliation call. Failed sampling or invalid percentage-budget
+  calculation leaves live capacities unchanged; no old sample is retained.
+- Percentage disk caps initially use `ratio * total`. Queue restoration runs
+  in the background. Only dynamic managers with a restored queue subtract
+  estimated non-IA usage, using
+  `max(0, ratio * total - max(0, total - available - cache))`. Cache size comes
+  from the main queue's shared byte counter. Before restoration, and whenever
+  dynamic capacity is disabled, reports keep using `ratio * total`. Absolute
+  caps remain IA-only byte limits and require no startup disk sample.
+  Asynchronous file IO and gradual shrink make the dynamic percentage limit a
+  best-effort watermark. Zero disk budget preserves the memory queue for remote
+  reads.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
