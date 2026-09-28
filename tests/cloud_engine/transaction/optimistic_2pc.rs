@@ -134,7 +134,7 @@ fn test_committed_put_locks_read_through_get_and_batch_get_for_all_value_sizes()
     let region_id = client.get_region_id(&secondary[0].0);
     let mut context = client.new_rpc_ctx(region_id, &secondary[0].0).unwrap();
     context.set_committed_locks(vec![start_ts.into_inner()]);
-    context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+    // Leave request_origin unset to match this release's TiDB.
     let rpc = client.get_kv_client(context.get_peer().get_store_id());
 
     // Get and BatchGet both read the full values from the committed Put locks.
@@ -273,7 +273,7 @@ fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
     let region_id = client.get_region_id(&primary_key);
     let mut context = client.new_rpc_ctx(region_id, &primary_key).unwrap();
     context.set_committed_locks(vec![start_ts.into_inner()]);
-    context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+    // Leave request_origin unset to match this release's TiDB.
     let rpc = client.get_kv_client(context.get_peer().get_store_id());
     let mut request = ScanRequest::default();
     request.set_context(context);

@@ -172,6 +172,9 @@ impl<S: Snapshot> BackwardKvScanner<S> {
                         &current_user_key,
                         ts,
                         &self.cfg.bypass_locks,
+                        // CloudStore uses its own read path. This classic reader handles
+                        // access_locks below only after Err. It would treat Ok(CommittedLock)
+                        // as a bypass and could read an older version, so keep this set empty.
                         &Default::default(),
                         self.cfg.isolation_level,
                     )

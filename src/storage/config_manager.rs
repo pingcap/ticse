@@ -129,6 +129,7 @@ mod tests {
     #[test]
     fn test_online_lock_hint_policies_validate_and_replace_together() {
         let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.storage.committed_locks_allowed_origins = "tidb".to_owned();
         cfg.validate().unwrap();
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .config(cfg.storage.clone())

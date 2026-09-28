@@ -3780,6 +3780,14 @@ mod tests {
             .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
             .unwrap();
         assert_eq!(parsed.1.bypass_locks, TsSet::from_u64s(vec![10]));
+        assert_eq!(parsed.1.access_locks, TsSet::from_u64s(vec![30]));
+        assert_eq!(parsed.1.context.get_committed_locks(), &[30]);
+
+        copr.lock_hint_config.update(Some("tidb"), None).unwrap();
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.1.bypass_locks, TsSet::from_u64s(vec![10]));
         assert_eq!(parsed.1.access_locks, TsSet::Empty);
         assert!(parsed.1.context.get_committed_locks().is_empty());
 

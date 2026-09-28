@@ -9812,6 +9812,15 @@ mod tests {
         ctx.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
         let mut unknown = ctx.clone();
         unknown.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginUnknown);
+
+        // The default accepts hints from this release's TiDB without an origin.
+        assert_eq!(
+            block_on(storage.get(unknown.clone(), Key::from_raw(&k1), 110.into()))
+                .unwrap()
+                .0,
+            Some(v1.clone())
+        );
+        storage.lock_hint_config.update(Some("tidb"), None).unwrap();
         block_on(storage.get(unknown.clone(), Key::from_raw(&k1), 110.into())).unwrap_err();
         let rejected =
             block_on(storage.batch_get(unknown.clone(), vec![Key::from_raw(&k1)], 110.into()))

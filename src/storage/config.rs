@@ -227,7 +227,9 @@ impl Default for Config {
             scheduler_pending_write_threshold: ReadableSize::mb(DEFAULT_SCHED_PENDING_WRITE_MB),
             use_separated_scheduler_pool: true,
             scheduler_use_tokio: true,
-            committed_locks_allowed_origins: "tidb".to_owned(),
+            // This release's TiDB does not set request_origin, so accept its hints
+            // with the default Unknown origin.
+            committed_locks_allowed_origins: "*".to_owned(),
             resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),

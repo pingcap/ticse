@@ -159,7 +159,7 @@ impl LockHintConfig {
 
 impl Default for LockHintConfig {
     fn default() -> Self {
-        Self::new("tidb", "*").unwrap()
+        Self::new("*", "*").unwrap()
     }
 }
 
@@ -251,7 +251,7 @@ mod tests {
 
     #[test]
     fn test_online_policy_replacement_preserves_request_snapshot() {
-        let config = LockHintConfig::default();
+        let config = LockHintConfig::new("tidb", "*").unwrap();
         let shared = config.clone();
         let old = config.snapshot();
         config.update(Some("*"), Some("")).unwrap();
@@ -297,6 +297,11 @@ mod tests {
             context.set_resolved_locks(vec![2]);
             let mut filtered = context.clone();
             LockHintConfig::default().filter(&mut filtered);
+            assert_eq!(filtered.get_committed_locks(), &[1]);
+            assert_eq!(filtered.get_resolved_locks(), &[2]);
+            LockHintConfig::new("tidb", "*")
+                .unwrap()
+                .filter(&mut filtered);
             assert!(filtered.get_committed_locks().is_empty());
             assert_eq!(filtered.get_resolved_locks(), &[2]);
             let policy = LockHintConfig::new("*", "*,!unknown").unwrap();
