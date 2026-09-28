@@ -186,9 +186,6 @@ IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
   `data_dir` is set, and IA mem/disk caps are non-zero.
 - This avoids IA overhead when the worker is not serving cop requests.
-- Worker IA defaults to a 70% disk cap, including partial `[ia]` tables;
-  explicit limits are preserved. Workers use fixed capacity and do not run
-  the server's periodic reconciliation against other disk usage.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch

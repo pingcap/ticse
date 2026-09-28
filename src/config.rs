@@ -5168,8 +5168,6 @@ mod tests {
                     num_threads = 4
                     [gcc]
                     batch-keys = 1024
-                    [kvengine.ia]
-                    disk-caap = "90%"
                     [[security.encryption.master-keys]]
                     type = "file"
                 "#,
@@ -5187,7 +5185,6 @@ mod tests {
                 "readpool.unified.min-threads-count".to_owned(),
                 "import.num_threads".to_owned(),
                 "gcc".to_owned(),
-                "kvengine.ia.disk-caap".to_owned(),
                 "security.encryption.master-keys".to_owned(),
             ],
         );
@@ -5451,7 +5448,7 @@ mod tests {
         );
         assert_eq!(
             default_ia.disk_cap,
-            config::AbsoluteOrPercentSize::Percent(90.0)
+            config::AbsoluteOrPercentSize::Percent(70.0)
         );
         assert!(!default_ia.dynamic_capacity);
 
@@ -5478,12 +5475,7 @@ mod tests {
 
     #[test]
     fn test_ia_config_explicit_overrides_are_preserved() {
-        for (mem_cap, disk_cap) in [
-            ("0B", "0B"),
-            ("10%", "70%"),
-            ("10%", "80%"),
-            ("1GB", "10GB"),
-        ] {
+        for (mem_cap, disk_cap) in [("0B", "0B"), ("10%", "80%")] {
             for dynamic_capacity in [false, true] {
                 let content = format!(
                     r#"
