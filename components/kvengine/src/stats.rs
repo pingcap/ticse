@@ -585,10 +585,10 @@ impl super::Engine {
     ) -> crate::Result<Vec<super::ColumnarIndexStats>> {
         let mut res_map = super::ColumnarIndexStatsByTableIndex::default();
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
-            for shard_id in shard_ids.iter() {
-                if let Some(shard) = self.get_shard(*shard_id) {
+            for shard_id in shard_ids {
+                if let Some(shard) = self.get_shard(shard_id) {
                     if shard.is_active() {
-                        set_current_region(*shard_id);
+                        set_current_region(shard_id);
                         res_map.merge_from(shard.collect_columnar_index_stats()?);
                     }
                 }
