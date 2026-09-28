@@ -1219,11 +1219,13 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        let has_cache_cap = !self.ia.mem_cap.is_zero() || !self.ia.disk_cap.is_zero();
         match self.ia.mode {
             // Explicit `cached` must be fully configured; no silent fallback.
+            // `uncached` and `disabled` never read the caps, so they are not
+            // checked: the defaults are non-zero and would reject every
+            // uncached worker that does not spell out a zero cap.
             Some(IaMode::Cached) => {
-                if !has_cache_cap {
+                if self.ia.mem_cap.is_zero() && self.ia.disk_cap.is_zero() {
                     return Err(
                         "ia.mode = \"cached\" requires ia.mem-cap and ia.disk-cap to be set".into(),
                     );
@@ -1237,12 +1239,6 @@ impl Config {
                             .into(),
                     );
                 }
-            }
-            // `uncached` and `disabled` carry no local data, so caps must be 0.
-            Some(IaMode::Uncached) | Some(IaMode::Disabled) if has_cache_cap => {
-                return Err(
-                    "ia.mem-cap and ia.disk-cap must be 0 unless ia.mode = \"cached\"".into(),
-                );
             }
             // An uncached manager serves compaction fetches only; zero permits
             // would hang every IA compaction on its first segment.
@@ -1442,23 +1438,12 @@ report-wru = false
     }
 
     #[test]
-    fn test_validate_uncached_and_disabled_reject_caps() {
-        let mut cfg = config_with_ia("uncached", "15%", "0%");
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("must be 0 unless"),
-            "unexpected error: {}",
-            err
-        );
-        let mut cfg = config_with_ia("uncached", "0%", "0%");
-        cfg.validate().unwrap();
-        let mut cfg = config_with_ia("disabled", "0%", "70%");
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(
-            err.contains("must be 0 unless"),
-            "unexpected error: {}",
-            err
-        );
+    fn test_validate_accepts_uncached_and_disabled_whatever_the_caps() {
+        // The caps default to non-zero and neither mode reads them.
+        for mode in ["uncached", "disabled"] {
+            config_with_ia(mode, "0%", "0%").validate().unwrap();
+            config_with_ia(mode, "15%", "70%").validate().unwrap();
+        }
     }
 
     #[test]

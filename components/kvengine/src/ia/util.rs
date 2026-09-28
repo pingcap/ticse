@@ -648,8 +648,8 @@ impl Default for IaConfig {
     fn default() -> Self {
         Self {
             mode: None,
-            mem_cap: Default::default(),
-            disk_cap: Default::default(),
+            mem_cap: AbsoluteOrPercentSize::Percent(15.0),
+            disk_cap: AbsoluteOrPercentSize::Percent(70.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
             dfs_concurrency: IA_DFS_CONCURRENCY_DEF,

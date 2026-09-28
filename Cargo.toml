@@ -50,6 +50,7 @@ name = "tikv"
 [dependencies]
 anyhow = { workspace = true }
 api_version = { workspace = true }
+arc-swap = { workspace = true }
 async-stream = { workspace = true }
 async-trait = { workspace = true }
 backtrace = { workspace = true }

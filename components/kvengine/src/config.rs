@@ -337,12 +337,7 @@ impl Default for Config {
             block_cache_type: BlockCacheType::Quick,
             blob_table_build_options: Default::default(),
             per_keyspace_configs: vec![],
-            ia: IaConfig {
-                mem_cap: AbsoluteOrPercentSize::Percent(15.0),
-                disk_cap: AbsoluteOrPercentSize::Percent(70.0),
-                dynamic_capacity: true,
-                ..Default::default()
-            },
+            ia: IaConfig::default(),
             extra_dirs: vec![],
             columnar_table_build_options: Default::default(),
             vector_index_build_options: Default::default(),

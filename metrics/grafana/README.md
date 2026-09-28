@@ -113,8 +113,9 @@ select the physical `tidb_cluster`, then narrow with `instance` and
 `keyspace_id` as needed. `keyspace_id` is the numeric keyspace identifier, not
 a tenant display name.
 
-The panels are emitted only when the YATP keyspace-fair queue and its metrics
-are enabled. A typical configuration is:
+Task CPU/wall usage and dispatch-wait metrics require YATP keyspace metrics;
+queue depth, waited slices and groups additionally require fairness. A typical
+configuration is:
 
 ```toml
 [readpool.unified]
@@ -128,7 +129,7 @@ enabled = true
 use-separated-scheduler-pool = true
 ```
 
-The section shows poll CPU/wall-time rate, fair-queue slice wait duration,
+The section shows poll CPU/wall-time rate, dispatch queue wait duration,
 queue depth, waited task slices, and active groups per TiKV. Use a single
 keyspace and a bounded set of instances for drill-down. For a tenant overview,
 aggregate by `keyspace_id` and apply a Top-N limit; do not render every
@@ -138,3 +139,40 @@ These metrics identify the keyspace and TiKV instance consuming or waiting for
 read-pool time. They do not identify an SQL digest. Correlate a selected time
 range with TiDB TopSQL, statement summary, tracing, or exemplars rather than
 adding SQL-digest labels to Prometheus metrics.
+
+## Keyspace scheduler panels
+
+The **Scheduler Keyspace Metrics** row in TiKV Details and its serverless variant
+uses `name="sched-yatp-pool"` and preserves instance and keyspace attribution.
+Enable it with:
+
+```toml
+[storage]
+use-separated-scheduler-pool = true
+scheduler-use-tokio = false
+scheduler-enable-yatp-keyspace-metrics = true
+```
+
+This startup-only metrics switch is independent of scheduler fairness. Poll
+CPU/wall usage, dispatch queue wait and completed-task active wall time are
+available for ordinary YATP too; fair-queue metrics require
+`storage.scheduler-keyspace-fairness.enabled=true`.
+
+Dispatch wait measures queue enqueue to worker dispatch, including the first
+dispatch, wakeups and cooperative requeues. It excludes time suspended on I/O
+or latches and does not count immediate repolls as new dispatches. Read-pool,
+scheduler and shared-resource panels prefer this metric and fall back to the
+old enqueue-to-fair-queue-pop histogram per original series before aggregation,
+so a mixed-version deployment includes each store once.
+
+Task active wall time sums time inside every poll and records one histogram
+sample when the task finishes, including work after an early RPC response.
+Cancelled, unfinished tasks have no completed-task sample. The poll wall counter
+continues updating after each poll for resource-occupancy rates; a completed-task
+histogram's `_sum` cannot replace it over short windows. Older TiKV versions do
+not provide the completed-task distribution.
+
+Queue-depth histograms sample before push; registered group counts include idle
+groups awaiting cleanup. Poll counts, dispatch counts, completed-task counts and
+RPC counts are different quantities. Keep the same metrics switch and
+instance/keyspace selection for off/on comparisons.

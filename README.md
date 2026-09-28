@@ -107,6 +107,16 @@ And for a deeper internal component view:
 - `components/rfengine/MAINTAINER_GUIDE.md`
 - `components/cloud_worker/MAINTAINER_GUIDE.md`
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development and pull request
+workflow.
+
+## Code of Conduct
+
+Participation in this project is governed by the
+[Code of Conduct](CODE_OF_CONDUCT.md).
+
 ## Licensing
 
 - The original top-level license text is now preserved in [`THIRD-PARTY-LICENSE`](THIRD-PARTY-LICENSE).

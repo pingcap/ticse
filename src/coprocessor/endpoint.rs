@@ -82,7 +82,7 @@ use tikv_util::{
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use txn_types::Lock;
+use txn_types::{Lock, TsSet};
 
 use crate::{
     coprocessor::{
@@ -113,6 +113,7 @@ use crate::{
         self, Engine, Snapshot,
         config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
+        lock_hints::LockHintConfig,
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
@@ -573,6 +574,7 @@ pub struct Endpoint<E: Engine> {
     status_addr: String,
 
     read_reschedule_config: ReadRescheduleConfig,
+    lock_hint_config: LockHintConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -847,6 +849,7 @@ impl<E: Engine> Endpoint<E> {
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
             read_reschedule_config: ReadRescheduleConfig::default(),
+            lock_hint_config: LockHintConfig::default(),
         }
     }
 
@@ -920,6 +923,11 @@ impl<E: Engine> Endpoint<E> {
         self.read_reschedule_config = config;
     }
 
+    /// Shares storage's atomically updated origin policies for read lock hints.
+    pub fn set_lock_hint_config(&mut self, config: LockHintConfig) {
+        self.lock_hint_config = config;
+    }
+
     /// Installs the resource controller used by the coprocessor endpoint.
     ///
     /// This does not update an existing remote coprocessor context. Use
@@ -978,6 +986,10 @@ impl<E: Engine> Endpoint<E> {
         is_streaming: bool,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
+        // Filter before constructing ReqContext, checking memory locks, or
+        // serializing the request for remote execution. Keep this request's
+        // decision stable across subsequent online configuration changes.
+        self.lock_hint_config.filter(req.mut_context());
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
@@ -1127,12 +1139,13 @@ impl<E: Engine> Endpoint<E> {
                             snap,
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
+                            local_req_ctx.access_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
                             // Only cache-enabled DAG requests need CloudStore to
                             // track hidden newer MVCC data for can_be_cached.
                             local_is_cache_enabled,
-                        )
-                        .with_read_reschedule_options(read_reschedule_options);
+                            read_reschedule_options,
+                        );
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -2388,12 +2401,18 @@ impl<E: Engine> Endpoint<E> {
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
+                        // This legacy path is no longer used in production. Keep access
+                        // locks empty to preserve its previous behavior and avoid expanding
+                        // committed-lock support into this path as part of this change.
+                        TsSet::Empty,
                         !req_ctx.context.get_not_fill_cache(),
                         false,
+                        Default::default(),
                     );
                     cloud_store.check_locks_in_range(
                         &req_ctx.lower_bound,
                         &req_ctx.upper_bound,
+                        false,
                         false,
                     )?;
                     let mut resp = coppb::DelegateResponse::default();
@@ -2490,8 +2509,12 @@ fn check_memory_locks_for_ranges(
                         key,
                         start_ts,
                         &req_ctx.bypass_locks,
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &TsSet::Empty,
                         req_ctx.context.get_isolation_level(),
                     )
+                    .map(|_| ())
                 })
                 .map_err(|e| {
                     MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
@@ -2654,8 +2677,10 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
+                req_ctx.access_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
                 check_has_newer_ts_data,
+                Default::default(),
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -3309,6 +3334,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             snapshot,
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
+            self.req_ctx.access_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
             // If `check_has_newer_ts_data` is enabled, the internal scanner will check if there is
             // newer data in the region to tell the TiDB whether to cache the cop response or not.
@@ -3316,8 +3342,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // So here we force to set it to `false` to avoid caching the cop response when
             // any other region snapshot is accessed in a request.
             false,
-        )
-        .with_read_reschedule_options(self.read_reschedule_options))
+            self.read_reschedule_options,
+        ))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -7875,8 +7901,30 @@ mod tests {
         dag.mut_executors().push(Executor::default());
         req.set_data(dag.write_to_bytes().unwrap());
 
-        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        let resp = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
         assert_eq!(resp.get_locked().get_key(), b"key");
+
+        req.mut_context().set_resolved_locks(vec![10]);
+        req.mut_context().set_committed_locks(vec![30]);
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
+        assert_eq!(parsed.req_ctx.access_locks, TsSet::Empty);
+        assert!(parsed.req_ctx.context.get_committed_locks().is_empty());
+
+        copr.lock_hint_config
+            .update(Some("*"), Some("*,!unknown"))
+            .unwrap();
+        let resp = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
+        assert_eq!(resp.get_locked().get_key(), b"key");
+        req.mut_context()
+            .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
+        assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
     }
 
     #[test]
