@@ -634,10 +634,29 @@ The scaler adds extra PVC templates:
 ### Tracking and cleanup logic
 
 The scaler tracks each task in memory using `WorkerPod`:
-- `started_at` is set when the pod becomes Ready.
+- A dedicated worker starts in `Pending` and becomes `Ready` only after the
+  current Pod is Ready and not terminating. The Ready state records the Pod UID
+  so a replacement Pod is initialized as a new ready instance.
+- `started_at` is set from the Ready transition time. If Kubernetes omits that
+  timestamp, initialization uses the local time when Ready is observed so the
+  cleanup warm-up window is not shortened.
 - `updated_at` is refreshed when progress changes.
 - `stopped_at` is set when the task is canceled.
-- `cleanup` flag determines whether resources are deleted.
+- The `cleanup` flag makes the entry immediately non-routable and drives
+  resource deletion retries.
+- If a Ready Pod becomes unready, terminating, or missing, its cached Service
+  address is invalidated by the next background reconciliation and the entry
+  returns to `Pending`.
+- Request-side address lookup reads only the in-memory state. It does not query
+  Kubernetes, so Kubernetes API latency does not enter the load-data request path.
+- A newly reserved worker starts its Pending deadline immediately. An entry
+  recovered after scaler restart starts the deadline only after reconciliation
+  definitively observes that its Pod is missing or unready.
+- A continuously Pending entry is removed after ten minutes. Kubernetes API
+  errors preserve the reservation and do not advance it into cleanup.
+- Cleanup retains the Service, PVCs, and reservation until Kubernetes confirms
+  that the StatefulSet is gone. A delete response that only starts termination
+  keeps the entry non-routable and is retried by the next reconciliation.
 
 A task is cleaned up when:
 - The worker reports no tasks (GCed by worker).
@@ -667,6 +686,22 @@ Reasoning:
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
+- Worker creation completes only when the dedicated pod's Ready condition is
+  true and the pod is not terminating. Pod phase alone does not guarantee that
+  the worker can serve requests.
+- StatefulSet or Service creation failure cleans the new reservation and any
+  partially created resources. If StatefulSet deletion fails or remains in
+  progress, the reservation and dependent resources stay intact and cleanup is
+  retried so another worker cannot receive the same task.
+- While a dedicated entry is Pending, retries remain on the dedicated path and
+  do not fall back to the shared pool or local execution. This ownership rule
+  applies even when the shared pool is disabled and the current local task load
+  no longer meets the dedicated-worker threshold. After the bounded Pending
+  deadline, resources and the entry are cleaned up only after StatefulSet
+  deletion is confirmed, allowing assignment to be retried without racing a
+  terminating StatefulSet.
+- Task initialization performs a single immediate cache probe before assignment,
+  so a Pending worker does not consume two consecutive readiness wait windows.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder

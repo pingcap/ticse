@@ -75,11 +75,19 @@ For small tasks, the worker scaler schedules the task onto a shared pool of Stat
 The pool keeps `shared-min-replicas` ready and scales based on total running tasks and `shared-max-tasks-per-pod`.
 With the default `shared-min-replicas = 0`, the pool can stay at zero replicas until a small task arrives.
 
-When the load-data-worker pod is running, we return the pod's address to the client and the client will send the load_data
-request to the new pod.
+When the load-data-worker Pod is Ready and not terminating, we return its address to the client and the client will send the
+load_data request to the new Pod.
 
 The worker-scaler periodically checks the per-task `load-data-worker` pods, if the pod is not used for `expire-seconds`, we will
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
+Background reconciliation revalidates that the current dedicated Pod is Ready and not terminating. A missing, unready, or
+terminating Pod invalidates the cached address while the StatefulSet is allowed to recover. Request-side address lookup uses only
+this cache and does not call the Kubernetes API. Once a task starts dedicated-worker creation, retries remain on that dedicated path
+for up to ten minutes, without falling back to shared or local execution. Entries recovered after a scaler restart start this
+deadline only after a missing or unready Pod is observed; Kubernetes API errors preserve the reservation. If no Ready Pod appears,
+cleanup makes the reservation non-routable and requests StatefulSet deletion.
+The Service, PVCs, and reservation are retained until Kubernetes confirms that the StatefulSet is gone; failed or in-progress
+deletions are retried instead of assigning the task to another worker.
 
 ### Shared pool scaling behavior
 

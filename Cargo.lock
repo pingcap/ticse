@@ -2318,6 +2318,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml",
+ "tower",
  "tracker",
  "url",
  "workspace-hack",

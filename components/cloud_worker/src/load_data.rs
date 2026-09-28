@@ -229,10 +229,27 @@ pub(crate) async fn handle_load_data(
                 info!("{} init task with data size {}", task_id, data_size);
 
                 if let Some(worker_scaler) = &manager.worker_scaler {
-                    let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
+                    let worker_addr = worker_scaler.try_get_worker_addr_by_task_id(&task_id).await;
                     if let Some(addr) = worker_addr {
                         info!("{} get worker addr from cache: {}", task_id, addr);
                         return Ok(make_redirect_response(addr));
+                    }
+                    match worker_scaler
+                        .wait_for_existing_dedicated_worker(&task_id)
+                        .await
+                    {
+                        Ok(Some(addr)) => {
+                            info!("{} get dedicated worker addr: {}", task_id, addr);
+                            return Ok(make_redirect_response(addr));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!("{} wait for dedicated worker failed: {:?}", task_id, err);
+                            return Ok(make_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("{:?}", err),
+                            ));
+                        }
                     }
                     let current_running_tasks = manager.running_tasks.len();
                     let shared_pool_enabled = manager.worker_scaler_conf.shared_pool_enabled;
