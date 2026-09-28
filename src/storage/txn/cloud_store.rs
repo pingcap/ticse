@@ -1598,9 +1598,9 @@ impl CloudStoreScanner {
             self.advance_write_on_next = false;
         }
 
-        self.rescheduler.may_yield(self.scanned_entries()).await;
         loop {
             if !self.iter.valid() && !self.lock_scanner.valid() {
+                self.rescheduler.may_yield(self.scanned_entries()).await;
                 return Ok(None);
             }
 
