@@ -154,6 +154,23 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
     )
 }
 
+/// Builds an API V2 test engine whose shard 1 covers `KEYSPACE_ID` with blob
+/// storage enabled for that keyspace.
+#[cfg(test)]
+pub(crate) fn new_test_engine_with_blob(
+    customize: impl FnOnce(&mut Options),
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let mut tester = EngineTester::new_with_custom_options(true, DEF_BLOCK_SIZE, customize);
+    let mut config = KvEngineConfig::default();
+    config.per_keyspace_configs.push(KvEnginePerKeyspaceConfig {
+        keyspace: KEYSPACE_ID,
+        enable_blob: true,
+        ..Default::default()
+    });
+    Arc::get_mut(&mut tester.core).unwrap().config = config;
+    build_test_engine_from_tester(tester, true, "", None, MasterKey::new(&[1u8; 32]))
+}
+
 #[cfg(test)]
 pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
     enable_inner_key_off: bool,

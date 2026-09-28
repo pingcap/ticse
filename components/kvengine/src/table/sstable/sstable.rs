@@ -329,6 +329,12 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
+    /// The references to each blob file, sorted by blob file ID. Empty for
+    /// tables built before the property existed even if they reference blobs.
+    pub blob_refs: Vec<BlobFileRefs>,
+    /// The bytes of inline values at least `min_blob_size` long, or `None` for
+    /// tables whose builder did not record it.
+    pub blob_eligible_inline_size: Option<u64>,
     encryption_state: EncryptionState,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
@@ -388,6 +394,8 @@ impl SsTableCore {
         let mut tombs = 0;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
+        let mut blob_refs = vec![];
+        let mut blob_eligible_inline_size = None;
         let mut encryption_ver = 0;
         let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
@@ -411,6 +419,10 @@ impl SsTableCore {
                 kv_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = parse_u64_property(val)?;
+            } else if key == PROP_KEY_BLOB_REFS {
+                blob_refs = BlobFileRefs::decode_all(val)?;
+            } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
+                blob_eligible_inline_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = parse_u32_property(val)?;
             } else if key == PROP_KEY_SNAP_VERSION {
@@ -433,6 +445,8 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
+            blob_refs,
+            blob_eligible_inline_size,
             encryption_ver,
             encryption_state,
             snap_version,
@@ -906,6 +920,11 @@ impl SsTableCore {
 
     pub fn total_blob_size(&self) -> u64 {
         self.in_use_total_blob_size
+    }
+
+    /// Returns the references to each blob file, sorted by blob file ID.
+    pub fn blob_refs(&self) -> &[BlobFileRefs] {
+        &self.blob_refs
     }
 
     pub fn encryption_ver(&self) -> u32 {
@@ -1508,7 +1527,9 @@ pub fn parse_file_id(path: &Path) -> Result<u64> {
     Err(table::Error::InvalidFileName)
 }
 
-fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+/// Parses one `(key, value)` property from the front of `prop_data` and returns
+/// it with the remaining bytes. Fails if the lengths overrun `prop_data`.
+pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     let key_len = prop_data
         .get(..2)
         .map(LittleEndian::read_u16)
@@ -1752,6 +1773,119 @@ mod tests {
     fn rewrite_test_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
         let checksum = ChecksumType::from(checksum_type).checksum(&data[start + 4..end]);
         LittleEndian::write_u32(&mut data[start..start + 4], checksum);
+    }
+
+    #[test]
+    fn test_blob_refs_property_counts_references_per_blob_file() {
+        use crate::table::blobtable::BlobRef;
+
+        let mut builder = new_table_builder_for_test(1);
+        // Two versions of key `a` are separated into blob file 7 by this build.
+        for (version, offset) in [(20, 0), (10, 100)] {
+            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+            val.set_blob_ref();
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"a"),
+                    &val,
+                    Some(BlobRef::new(7, offset, 100, 200)),
+                )
+                .unwrap();
+        }
+        // Two versions of key `b` are `BlobRef`s to blob file 3 passed through.
+        for (version, offset) in [(20, 0), (10, 50)] {
+            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+            val.set_blob_ref();
+            let mut buf = vec![0; val.encoded_size_with_blob_ref()];
+            val.encode_with_blob_ref(&mut buf, BlobRef::new(3, offset, 50, 50));
+            builder
+                .add(InnerKey::from_inner_buf(b"b"), &Value::decode(&buf), None)
+                .unwrap();
+        }
+        // An inline value references no blob file.
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"c"),
+                &Value::new_with_meta_version(0, 20, 0, b"inline"),
+                None,
+            )
+            .unwrap();
+        let mut buf = vec![];
+        builder.finish(0, &mut buf).unwrap();
+
+        let sst = SsTable::new(
+            Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+
+        assert_eq!(
+            sst.blob_refs(),
+            &[
+                BlobFileRefs {
+                    fid: 3,
+                    ref_count: 2,
+                    ref_bytes: 100,
+                },
+                BlobFileRefs {
+                    fid: 7,
+                    ref_count: 2,
+                    ref_bytes: 200,
+                },
+            ]
+        );
+        assert_eq!(sst.total_blob_size(), 300);
+    }
+
+    #[test]
+    fn test_blob_eligible_inline_size_counts_large_inline_values() {
+        use crate::table::blobtable::BlobRef;
+
+        let build = |min_blob_size: Option<u32>| {
+            let mut builder = new_table_builder_for_test(1);
+            if let Some(min_blob_size) = min_blob_size {
+                builder.set_min_blob_size(min_blob_size);
+            }
+            // Both versions of key `a` are inline and at least the threshold.
+            for (version, len) in [(20, 150), (10, 120)] {
+                let val_buf = vec![b'a'; len];
+                let val = Value::new_with_meta_version(0, version, 0, &val_buf);
+                builder
+                    .add(InnerKey::from_inner_buf(b"a"), &val, None)
+                    .unwrap();
+            }
+            // A small inline value stays below the threshold.
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"b"),
+                    &Value::new_with_meta_version(0, 20, 0, &[b'b'; 50]),
+                    None,
+                )
+                .unwrap();
+            // A value in a blob table is already separated.
+            let mut val = Value::new_with_meta_version(0, 20, 0, &[]);
+            val.set_blob_ref();
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"c"),
+                    &val,
+                    Some(BlobRef::new(7, 0, 300, 300)),
+                )
+                .unwrap();
+            let mut buf = vec![];
+            builder.finish(0, &mut buf).unwrap();
+            SsTable::new(
+                Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
+        // Without the threshold the size is unknown rather than zero.
+        assert_eq!(build(None).blob_eligible_inline_size, None);
     }
 
     #[test]

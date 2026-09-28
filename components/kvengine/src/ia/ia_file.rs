@@ -37,7 +37,7 @@ use crate::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, FileMmapGuard, InMemFile, MmapData},
         search, sstable,
-        sstable::{Index, SsTable},
+        sstable::SsTable,
         tiny_meta::{SstTinyMeta, TypedTinyMeta},
         vector_index::VectorIndexFileFooter,
     },
@@ -431,6 +431,7 @@ impl IaFile {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.index_offset as u64;
+        footer.validate(table_meta_off + meta_size)?;
         let segment_size = mgr.segment_size() as u64;
         let mut f = Self {
             id,
@@ -445,7 +446,7 @@ impl IaFile {
 
         let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
         let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        let index = Index::new_for_blob(table_offsets_data)?;
+        let index = BlobTable::parse_index(&footer, table_offsets_data)?;
         for pos in 0..index.num_blocks() {
             builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
         }

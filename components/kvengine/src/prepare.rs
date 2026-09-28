@@ -44,6 +44,7 @@ use crate::{
     metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC, observe_materialization_remote_read},
     table::{
         BoundedDataSet, Error as TableError,
+        blobtable::blobtable::BlobTable,
         file::{FdCache, File, InMemFile, LocalFile},
         fts::FtsCache,
         get_local_dir,
@@ -1263,17 +1264,13 @@ impl EngineCore {
         Option<IaAutoFile>,
         Option<Arc<dyn File>>, // table_meta_file
     )> {
-        debug_assert_eq!(fm.file_type, FileType::Sst);
         let ia_file =
             self.try_open_local_ia_file(tag, id, fm, use_direct_io, io_type, tiny_meta)?;
         let Some(ia_file) = ia_file else {
             return Ok((None, None));
         };
 
-        let SsTableProperty::MaxTs(max_ts) = SsTableCore::extract_property_from_table_meta_file(
-            ia_file.table_meta_file().as_ref(),
-            PROP_KEY_MAX_TS,
-        )?;
+        let max_ts = read_max_ts_from_table_meta_file(fm, ia_file.table_meta_file().as_ref())?;
         let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         Ok(if target_sc.is_ia() {
@@ -1300,8 +1297,6 @@ impl EngineCore {
         current_ts: u64,
         spec: StorageClassSpec,
     ) -> Result<PreparedFileResult> {
-        debug_assert_eq!(fm.file_type, FileType::Sst);
-
         let table_meta_file = if let Some(table_meta_file) = table_meta_file {
             table_meta_file
         } else {
@@ -1309,10 +1304,7 @@ impl EngineCore {
             Arc::new(InMemFile::new(id, table_meta.clone()))
         };
 
-        let SsTableProperty::MaxTs(max_ts) = SsTableCore::extract_property_from_table_meta_file(
-            table_meta_file.as_ref(),
-            PROP_KEY_MAX_TS,
-        )?;
+        let max_ts = read_max_ts_from_table_meta_file(fm, table_meta_file.as_ref())?;
         let elapsed = TimeStamp::new(current_ts).duration_since(max_ts.into());
         let target_sc = spec.target_storage_class(elapsed);
         let table_data = if target_sc.is_ia() {
@@ -1484,6 +1476,25 @@ pub fn collect_snap_lock_txn_file_refs(snap: &kvenginepb::Snapshot) -> Vec<TxnFi
 
 // For safety. Table meta offset should have been fixed. See
 // `ShardMeta::fix_table_meta_offset`.
+/// Reads the `max_ts` property of an auto IA file from its table meta file.
+/// Only L1+ WRITE_CF SSTs and blob tables are auto IA files.
+fn read_max_ts_from_table_meta_file(fm: &FileMeta, table_meta_file: &dyn File) -> Result<u64> {
+    match fm.file_type {
+        FileType::Sst => {
+            let SsTableProperty::MaxTs(max_ts) =
+                SsTableCore::extract_property_from_table_meta_file(
+                    table_meta_file,
+                    PROP_KEY_MAX_TS,
+                )?;
+            Ok(max_ts)
+        }
+        FileType::Blob => Ok(BlobTable::read_max_ts_from_table_meta_file(
+            table_meta_file,
+        )?),
+        file_type => unreachable!("{:?} files are never auto IA", file_type),
+    }
+}
+
 fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -> Result<Bytes> {
     debug_assert!(fm.can_use_ia(), "{}: {}: {:?}", tag, id, fm);
     if fm.table_meta_off > 0 {
@@ -1502,6 +1513,11 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
             debug_assert!(false);
             Ok(data)
         }
+        FileType::Blob => BlobTable::get_meta_data(&data).map_err(|err| {
+            error!("{} validate_table_meta_off: get blob meta data failed", tag;
+                "err" => ?err, "id" => id, "fm" => ?fm);
+            Error::TableError(err)
+        }),
         FileType::VectorIndex => VectorIndexFile::get_meta_data(&data).map_err(|err| {
             error!("{} validate_table_meta_off: vector index must have meta offset", tag;
                 "id" => id, "fm" => ?fm);
@@ -1600,7 +1616,7 @@ impl FilePrepareType {
 
     pub fn convert_for_prepare_table(&self, fm: &FileMeta, force_ia: bool) -> Self {
         match fm.file_type {
-            FileType::Sst if fm.can_use_ia() => {
+            FileType::Sst | FileType::Blob if fm.can_use_ia() => {
                 if force_ia {
                     Self::Ia
                 } else {
