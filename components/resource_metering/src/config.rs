@@ -20,7 +20,7 @@ const MAX_PRECISION: ReadableDuration = ReadableDuration::hours(1);
 const MAX_MAX_RESOURCE_GROUPS: usize = 5_000;
 const MIN_REPORT_RECEIVER_INTERVAL: ReadableDuration = ReadableDuration::millis(500);
 const DEFAULT_ENABLE_NETWORK_IO_COLLECTION: bool = true;
-const DEFAULT_ENABLE_DETAILED_IO_COLLECTION: bool = false;
+const DEFAULT_ENABLE_DETAILED_IO_COLLECTION: bool = true;
 const NETWORK_IO_COLLECTION_ENABLED: u8 = 1 << 0;
 const DETAILED_IO_COLLECTION_ENABLED: u8 = 1 << 1;
 
@@ -110,8 +110,7 @@ pub struct Config {
     /// This controls KV engine backing block-read attribution and separate
     /// Top-N selection for logical reads, logical writes, and block reads.
     /// It is effective only when `enable_network_io_collection` is also
-    /// enabled. Disabled by default to keep collection cost, candidate
-    /// counts, and Top-N behavior unchanged across upgrades.
+    /// enabled. Enabled by default.
     pub enable_detailed_io_collection: bool,
 }
 
@@ -259,20 +258,20 @@ mod tests {
     }
 
     #[test]
-    fn test_network_io_enabled_and_detailed_io_disabled_by_default() {
+    fn test_io_collection_enabled_by_default() {
         let cfg = Config::default();
         assert!(cfg.enable_network_io_collection);
-        assert!(!cfg.enable_detailed_io_collection);
-        assert!(!cfg.detailed_io_collection_enabled());
+        assert!(cfg.enable_detailed_io_collection);
+        assert!(cfg.detailed_io_collection_enabled());
     }
 
     #[test]
     fn test_io_collection_defaults_when_deserializing_legacy_config() {
         for (input, network, detailed, effective_detailed) in [
-            ("", true, false, false),
-            ("enable-network-io-collection = false", false, false, false),
-            ("enable-network-io-collection = true", true, false, false),
-            ("enable-detailed-io-collection = true", true, true, true),
+            ("", true, true, true),
+            ("enable-network-io-collection = false", false, true, false),
+            ("enable-network-io-collection = true", true, true, true),
+            ("enable-detailed-io-collection = false", true, false, false),
         ] {
             let cfg: Config = toml::from_str(input).unwrap();
             assert_eq!(cfg.enable_network_io_collection, network);
