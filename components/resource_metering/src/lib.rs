@@ -194,7 +194,7 @@ impl Drop for Guard {
             }
             if block_read_count != 0 && io_collection_config().detailed_io_collection_enabled() {
                 ls.summary_cur_record
-                    .rocksdb_block_read_count
+                    .kv_engine_block_read_count
                     .fetch_add(block_read_count, Relaxed);
             }
             let cur_record = ls.summary_cur_record.take_and_reset();
@@ -478,7 +478,7 @@ mod tests {
                             records
                                 .get(&tag.infos)
                                 .unwrap()
-                                .rocksdb_block_read_count
+                                .kv_engine_block_read_count
                                 .load(Relaxed),
                             expected
                         );

@@ -81,7 +81,7 @@ pub fn find_kth_detailed_io_values<'a, T: 'a>(
         network_buf.push(record.network_in_bytes + record.network_out_bytes);
         logical_read_buf.push(record.logical_read_bytes);
         logical_write_buf.push(record.logical_write_bytes);
-        rocksdb_block_read_buf.push(record.rocksdb_block_read_count);
+        rocksdb_block_read_buf.push(record.kv_engine_block_read_count);
     }
     pdqselect::select_by(&mut cpu_buf, k, |a, b| b.cmp(a));
     let kth_cpu = cpu_buf[k];
@@ -187,14 +187,14 @@ pub fn get_iter_for_detailed_io<'a, T: 'a>(
                 || v.network_in_bytes + v.network_out_bytes > kth_network
                 || v.logical_read_bytes > kth_logical_read
                 || v.logical_write_bytes > kth_logical_write
-                || v.rocksdb_block_read_count > kth_rocksdb_block_read
+                || v.kv_engine_block_read_count > kth_rocksdb_block_read
         }),
         records.iter().filter(move |(_, v)| {
             v.cpu_time <= kth_cpu
                 && v.network_in_bytes + v.network_out_bytes <= kth_network
                 && v.logical_read_bytes <= kth_logical_read
                 && v.logical_write_bytes <= kth_logical_write
-                && v.rocksdb_block_read_count <= kth_rocksdb_block_read
+                && v.kv_engine_block_read_count <= kth_rocksdb_block_read
         }),
     )
 }
@@ -218,7 +218,7 @@ where
                 logical_write_bytes_list: vec![raw_record.logical_write_bytes],
                 network_in_bytes_list: vec![raw_record.network_in_bytes],
                 network_out_bytes_list: vec![raw_record.network_out_bytes],
-                rocksdb_block_read_count_list: vec![raw_record.rocksdb_block_read_count],
+                kv_engine_block_read_count_list: vec![raw_record.kv_engine_block_read_count],
             },
         );
         return;
@@ -233,8 +233,8 @@ where
         *record.logical_write_bytes_list.last_mut().unwrap() += raw_record.logical_write_bytes;
         *record.network_in_bytes_list.last_mut().unwrap() += raw_record.network_in_bytes;
         *record.network_out_bytes_list.last_mut().unwrap() += raw_record.network_out_bytes;
-        *record.rocksdb_block_read_count_list.last_mut().unwrap() +=
-            raw_record.rocksdb_block_read_count;
+        *record.kv_engine_block_read_count_list.last_mut().unwrap() +=
+            raw_record.kv_engine_block_read_count;
     } else {
         record.timestamps.push(ts);
         record.cpu_time_list.push(raw_record.cpu_time);
@@ -253,8 +253,8 @@ where
             .network_out_bytes_list
             .push(raw_record.network_out_bytes);
         record
-            .rocksdb_block_read_count_list
-            .push(raw_record.rocksdb_block_read_count);
+            .kv_engine_block_read_count_list
+            .push(raw_record.kv_engine_block_read_count);
     }
 }
 
@@ -351,9 +351,9 @@ pub struct RawRecord {
     pub network_in_bytes: u64,
     pub network_out_bytes: u64,
     /// KV engine backing block reads reported through the wire-compatible
-    /// `rocksdb_block_read_count` field. This is a relative attribution signal,
-    /// not device-level IOPS.
-    pub rocksdb_block_read_count: u64,
+    /// `kv_engine_block_read_count` field. This is a relative attribution
+    /// signal, not device-level IOPS.
+    pub kv_engine_block_read_count: u64,
 }
 
 impl RawRecord {
@@ -381,7 +381,7 @@ impl RawRecord {
         self.logical_write_bytes += other.logical_write_bytes;
         self.network_in_bytes += other.network_in_bytes;
         self.network_out_bytes += other.network_out_bytes;
-        self.rocksdb_block_read_count += other.rocksdb_block_read_count;
+        self.kv_engine_block_read_count += other.kv_engine_block_read_count;
     }
 
     pub fn merge_summary(&mut self, r: &SummaryRecord) {
@@ -391,7 +391,7 @@ impl RawRecord {
         self.logical_write_bytes += r.logical_write_bytes.load(Relaxed);
         self.network_in_bytes += r.network_in_bytes.load(Relaxed);
         self.network_out_bytes += r.network_out_bytes.load(Relaxed);
-        self.rocksdb_block_read_count += r.rocksdb_block_read_count.load(Relaxed);
+        self.kv_engine_block_read_count += r.kv_engine_block_read_count.load(Relaxed);
     }
 }
 
@@ -489,7 +489,7 @@ pub struct Record {
     pub logical_write_bytes_list: Vec<u64>,
     pub network_in_bytes_list: Vec<u64>,
     pub network_out_bytes_list: Vec<u64>,
-    pub rocksdb_block_read_count_list: Vec<u64>,
+    pub kv_engine_block_read_count_list: Vec<u64>,
     pub total_cpu_time: u32,
 }
 
@@ -506,7 +506,7 @@ impl From<Record> for Vec<GroupTagRecordItem> {
             item.set_logical_write_bytes(record.logical_write_bytes_list[n]);
             item.set_network_in_bytes(record.network_in_bytes_list[n]);
             item.set_network_out_bytes(record.network_out_bytes_list[n]);
-            item.set_rocksdb_block_read_count(record.rocksdb_block_read_count_list[n]);
+            item.set_rocksdb_block_read_count(record.kv_engine_block_read_count_list[n]);
             items.push(item);
         }
         items
@@ -522,7 +522,7 @@ impl Record {
             && self.timestamps.len() == self.logical_write_bytes_list.len()
             && self.timestamps.len() == self.network_in_bytes_list.len()
             && self.timestamps.len() == self.network_out_bytes_list.len()
-            && self.timestamps.len() == self.rocksdb_block_read_count_list.len()
+            && self.timestamps.len() == self.kv_engine_block_read_count_list.len()
     }
 }
 
@@ -578,7 +578,7 @@ impl From<Records> for Vec<ResourceUsageRecord> {
                     logical_write_bytes,
                     network_in_bytes,
                     network_out_bytes,
-                    rocksdb_block_read_count,
+                    kv_engine_block_read_count,
                     ..
                 },
             ) in records.others
@@ -592,7 +592,7 @@ impl From<Records> for Vec<ResourceUsageRecord> {
                 item.set_logical_write_bytes(logical_write_bytes);
                 item.set_network_in_bytes(network_in_bytes);
                 item.set_network_out_bytes(network_out_bytes);
-                item.set_rocksdb_block_read_count(rocksdb_block_read_count);
+                item.set_rocksdb_block_read_count(kv_engine_block_read_count);
                 items.push(item);
             }
             let mut tag_record = GroupTagRecord::new();
@@ -748,7 +748,7 @@ impl From<RegionRecords> for Vec<ResourceUsageRecord> {
                     logical_write_bytes,
                     network_in_bytes,
                     network_out_bytes,
-                    rocksdb_block_read_count,
+                    kv_engine_block_read_count,
                     ..
                 },
             ) in records.others
@@ -762,7 +762,7 @@ impl From<RegionRecords> for Vec<ResourceUsageRecord> {
                 item.set_logical_write_bytes(logical_write_bytes);
                 item.set_network_in_bytes(network_in_bytes);
                 item.set_network_out_bytes(network_out_bytes);
-                item.set_rocksdb_block_read_count(rocksdb_block_read_count);
+                item.set_rocksdb_block_read_count(kv_engine_block_read_count);
                 items.push(item);
             }
             let mut region_record = RegionRecord::new();
@@ -852,9 +852,9 @@ pub struct SummaryRecord {
     pub network_out_bytes: AtomicU64,
 
     /// KV engine backing block reads reported through the wire-compatible
-    /// `rocksdb_block_read_count` field. This is a relative attribution signal,
-    /// not device-level IOPS.
-    pub rocksdb_block_read_count: AtomicU64,
+    /// `kv_engine_block_read_count` field. This is a relative attribution
+    /// signal, not device-level IOPS.
+    pub kv_engine_block_read_count: AtomicU64,
 }
 
 impl Clone for SummaryRecord {
@@ -866,7 +866,9 @@ impl Clone for SummaryRecord {
             logical_write_bytes: AtomicU64::new(self.logical_write_bytes.load(Relaxed)),
             network_in_bytes: AtomicU64::new(self.network_in_bytes.load(Relaxed)),
             network_out_bytes: AtomicU64::new(self.network_out_bytes.load(Relaxed)),
-            rocksdb_block_read_count: AtomicU64::new(self.rocksdb_block_read_count.load(Relaxed)),
+            kv_engine_block_read_count: AtomicU64::new(
+                self.kv_engine_block_read_count.load(Relaxed),
+            ),
         }
     }
 }
@@ -880,7 +882,7 @@ impl SummaryRecord {
         self.logical_write_bytes.store(0, Relaxed);
         self.network_in_bytes.store(0, Relaxed);
         self.network_out_bytes.store(0, Relaxed);
-        self.rocksdb_block_read_count.store(0, Relaxed);
+        self.kv_engine_block_read_count.store(0, Relaxed);
     }
 
     /// Add two items.
@@ -897,8 +899,8 @@ impl SummaryRecord {
             .fetch_add(other.network_in_bytes.load(Relaxed), Relaxed);
         self.network_out_bytes
             .fetch_add(other.network_out_bytes.load(Relaxed), Relaxed);
-        self.rocksdb_block_read_count
-            .fetch_add(other.rocksdb_block_read_count.load(Relaxed), Relaxed);
+        self.kv_engine_block_read_count
+            .fetch_add(other.kv_engine_block_read_count.load(Relaxed), Relaxed);
     }
 
     /// Gets the value and writes it to zero.
@@ -911,8 +913,8 @@ impl SummaryRecord {
             logical_write_bytes: AtomicU64::new(self.logical_write_bytes.swap(0, Relaxed)),
             network_in_bytes: AtomicU64::new(self.network_in_bytes.swap(0, Relaxed)),
             network_out_bytes: AtomicU64::new(self.network_out_bytes.swap(0, Relaxed)),
-            rocksdb_block_read_count: AtomicU64::new(
-                self.rocksdb_block_read_count.swap(0, Relaxed),
+            kv_engine_block_read_count: AtomicU64::new(
+                self.kv_engine_block_read_count.swap(0, Relaxed),
             ),
         }
     }
@@ -925,7 +927,7 @@ impl SummaryRecord {
             && self.logical_write_bytes.load(Relaxed) == 0
             && self.network_in_bytes.load(Relaxed) == 0
             && self.network_out_bytes.load(Relaxed) == 0
-            && self.rocksdb_block_read_count.load(Relaxed) == 0
+            && self.kv_engine_block_read_count.load(Relaxed) == 0
     }
 }
 
@@ -948,7 +950,7 @@ mod tests {
             logical_write_bytes_list: vec![6],
             network_in_bytes_list: vec![7],
             network_out_bytes_list: vec![8],
-            rocksdb_block_read_count_list: vec![block_read_count],
+            kv_engine_block_read_count_list: vec![block_read_count],
             total_cpu_time: 2,
         }
     }
@@ -962,7 +964,7 @@ mod tests {
             network_out_bytes: AtomicU64::new(20),
             logical_read_bytes: AtomicU64::new(100),
             logical_write_bytes: AtomicU64::new(200),
-            rocksdb_block_read_count: AtomicU64::new(300),
+            kv_engine_block_read_count: AtomicU64::new(300),
         };
         assert_eq!(record.read_keys.load(Relaxed), 1);
         assert_eq!(record.write_keys.load(Relaxed), 2);
@@ -970,7 +972,7 @@ mod tests {
         assert_eq!(record.network_out_bytes.load(Relaxed), 20);
         assert_eq!(record.logical_read_bytes.load(Relaxed), 100);
         assert_eq!(record.logical_write_bytes.load(Relaxed), 200);
-        assert_eq!(record.rocksdb_block_read_count.load(Relaxed), 300);
+        assert_eq!(record.kv_engine_block_read_count.load(Relaxed), 300);
         let record2 = record.clone();
         assert_eq!(record2.read_keys.load(Relaxed), 1);
         assert_eq!(record2.write_keys.load(Relaxed), 2);
@@ -978,7 +980,7 @@ mod tests {
         assert_eq!(record2.network_out_bytes.load(Relaxed), 20);
         assert_eq!(record2.logical_read_bytes.load(Relaxed), 100);
         assert_eq!(record2.logical_write_bytes.load(Relaxed), 200);
-        assert_eq!(record2.rocksdb_block_read_count.load(Relaxed), 300);
+        assert_eq!(record2.kv_engine_block_read_count.load(Relaxed), 300);
         record.merge(&SummaryRecord {
             read_keys: AtomicU32::new(3),
             write_keys: AtomicU32::new(4),
@@ -986,7 +988,7 @@ mod tests {
             network_out_bytes: AtomicU64::new(40),
             logical_read_bytes: AtomicU64::new(300),
             logical_write_bytes: AtomicU64::new(400),
-            rocksdb_block_read_count: AtomicU64::new(500),
+            kv_engine_block_read_count: AtomicU64::new(500),
         });
         assert_eq!(record.read_keys.load(Relaxed), 4);
         assert_eq!(record.write_keys.load(Relaxed), 6);
@@ -994,7 +996,7 @@ mod tests {
         assert_eq!(record.network_out_bytes.load(Relaxed), 60);
         assert_eq!(record.logical_read_bytes.load(Relaxed), 400);
         assert_eq!(record.logical_write_bytes.load(Relaxed), 600);
-        assert_eq!(record.rocksdb_block_read_count.load(Relaxed), 800);
+        assert_eq!(record.kv_engine_block_read_count.load(Relaxed), 800);
         let record2 = record.take_and_reset();
         assert_eq!(record.read_keys.load(Relaxed), 0);
         assert_eq!(record.write_keys.load(Relaxed), 0);
@@ -1002,14 +1004,14 @@ mod tests {
         assert_eq!(record.network_out_bytes.load(Relaxed), 0);
         assert_eq!(record.logical_read_bytes.load(Relaxed), 0);
         assert_eq!(record.logical_write_bytes.load(Relaxed), 0);
-        assert_eq!(record.rocksdb_block_read_count.load(Relaxed), 0);
+        assert_eq!(record.kv_engine_block_read_count.load(Relaxed), 0);
         assert_eq!(record2.read_keys.load(Relaxed), 4);
         assert_eq!(record2.write_keys.load(Relaxed), 6);
         assert_eq!(record2.network_in_bytes.load(Relaxed), 40);
         assert_eq!(record2.network_out_bytes.load(Relaxed), 60);
         assert_eq!(record2.logical_read_bytes.load(Relaxed), 400);
         assert_eq!(record2.logical_write_bytes.load(Relaxed), 600);
-        assert_eq!(record2.rocksdb_block_read_count.load(Relaxed), 800);
+        assert_eq!(record2.kv_engine_block_read_count.load(Relaxed), 800);
         record2.reset();
         assert_eq!(record2.read_keys.load(Relaxed), 0);
         assert_eq!(record2.write_keys.load(Relaxed), 0);
@@ -1017,7 +1019,7 @@ mod tests {
         assert_eq!(record2.network_out_bytes.load(Relaxed), 0);
         assert_eq!(record2.logical_read_bytes.load(Relaxed), 0);
         assert_eq!(record2.logical_write_bytes.load(Relaxed), 0);
-        assert_eq!(record2.rocksdb_block_read_count.load(Relaxed), 0);
+        assert_eq!(record2.kv_engine_block_read_count.load(Relaxed), 0);
     }
 
     #[test]
@@ -1043,7 +1045,7 @@ mod tests {
         record.network_out_bytes.store(1, Relaxed);
         assert!(!record.is_empty());
         record.reset();
-        record.rocksdb_block_read_count.store(1, Relaxed);
+        record.kv_engine_block_read_count.store(1, Relaxed);
         assert!(!record.is_empty());
     }
 
@@ -1053,7 +1055,7 @@ mod tests {
         records.others.insert(
             1,
             RawRecord {
-                rocksdb_block_read_count: 11,
+                kv_engine_block_read_count: 11,
                 ..Default::default()
             },
         );
@@ -1069,7 +1071,7 @@ mod tests {
         regions.others.insert(
             1,
             RawRecord {
-                rocksdb_block_read_count: 33,
+                kv_engine_block_read_count: 33,
                 ..Default::default()
             },
         );
@@ -1123,7 +1125,7 @@ mod tests {
                 network_out_bytes: 2222,
                 logical_read_bytes: 3333,
                 logical_write_bytes: 4444,
-                rocksdb_block_read_count: 55,
+                kv_engine_block_read_count: 55,
                 ..Default::default()
             },
         );
@@ -1137,7 +1139,7 @@ mod tests {
                 network_out_bytes: 5555,
                 logical_read_bytes: 6666,
                 logical_write_bytes: 7777,
-                rocksdb_block_read_count: 66,
+                kv_engine_block_read_count: 66,
                 ..Default::default()
             },
         );
@@ -1151,7 +1153,7 @@ mod tests {
                 network_out_bytes: 8888,
                 logical_read_bytes: 9999,
                 logical_write_bytes: 11110,
-                rocksdb_block_read_count: 77,
+                kv_engine_block_read_count: 77,
                 ..Default::default()
             },
         );
@@ -1189,7 +1191,7 @@ mod tests {
             records.insert(
                 Arc::new(tag.to_vec()),
                 RawRecord {
-                    rocksdb_block_read_count: block_read_count,
+                    kv_engine_block_read_count: block_read_count,
                     ..Default::default()
                 },
             );
@@ -1283,7 +1285,7 @@ mod tests {
         raw.insert(
             Arc::new(b"block".to_vec()),
             RawRecord {
-                rocksdb_block_read_count: 1_000,
+                kv_engine_block_read_count: 1_000,
                 ..Default::default()
             },
         );
