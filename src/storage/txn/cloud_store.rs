@@ -25,7 +25,7 @@ enum PointGetResult<'a> {
     Write(Item<'a>),
 }
 
-impl<'a> PointGetResult<'a> {
+impl PointGetResult<'_> {
     fn into_value(self) -> Option<Value> {
         match self {
             Self::CommittedLock(entry) if !entry.is_empty() => Some(entry),
