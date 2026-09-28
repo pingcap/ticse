@@ -1598,10 +1598,8 @@ impl CloudStoreScanner {
             self.advance_write_on_next = false;
         }
 
+        self.rescheduler.may_yield(self.scanned_entries()).await;
         loop {
-            // Account for work completed by initialization or the previous lock advance
-            // before returning at the end of the range.
-            self.rescheduler.may_yield(self.scanned_entries()).await;
             if !self.iter.valid() && !self.lock_scanner.valid() {
                 return Ok(None);
             }
