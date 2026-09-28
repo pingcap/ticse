@@ -2465,7 +2465,7 @@ impl Peer {
             .get_store()
             .restored_snapshot
             .as_ref()
-            .map(|(_, number)| *number == ready_number)
+            .map(|snapshot| snapshot.1 == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
             let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
@@ -4811,6 +4811,7 @@ impl Peer {
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            release_oversized_crypt_buf(buf);
             if !encryption_key.is_noop() {
                 RAFT_ENTRY_CRYPT_DURATION
                     .encrypt
