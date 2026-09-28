@@ -16,9 +16,12 @@ use kvproto::{
 use mur3::Hasher128;
 use protobuf::Message;
 use rand::{Rng, rngs::StdRng};
-use tidb_query_common::storage::{
-    Range,
-    scanner::{RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
+use tidb_query_common::{
+    execute_stats::ExecuteStats,
+    storage::{
+        Range,
+        scanner::{RangesScanner, RangesScannerOptions, ScanRescheduleOptions},
+    },
 };
 use tidb_query_datatype::{
     FieldTypeAccessor,
@@ -531,6 +534,7 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
         let mut is_drained = false;
         let mut collector = self.new_collector();
         let mut ctx = EvalContext::default();
+        let mut exec_stats = ExecuteStats::new(0);
         while !is_drained {
             let quota_limiter = self.quota_limiter.clone();
             let mut quota_sample = quota_limiter
@@ -550,6 +554,10 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                 };
                 let _guard = quota_sample.as_mut().map(|sample| sample.observe_cpu());
                 is_drained = result.is_drained?.stop();
+                self.data.collect_exec_stats(&mut exec_stats);
+                collector.mut_base().count +=
+                    exec_stats.scanned_rows_per_range.iter().sum::<usize>() as u64;
+                exec_stats.clear();
 
                 let columns_slice = result.physical_columns.as_slice();
                 let mut column_vals: Vec<Vec<u8>> = vec![vec![]; self.columns_info.len()];
@@ -585,7 +593,6 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
                             read_size += column_vals[i].len();
                         }
                     }
-                    collector.mut_base().count += 1;
                     collector.collect_column_group(
                         &column_vals,
                         &collation_key_vals,
