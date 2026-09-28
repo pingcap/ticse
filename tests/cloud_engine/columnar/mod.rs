@@ -45,6 +45,7 @@ use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
 use rand::Rng;
+use rfstore::store::{Callback, StoreMsg};
 use schema::schema::{StorageClass, StorageClassSpec};
 use test_cloud_server::{
     ServerCluster,
@@ -1513,6 +1514,66 @@ fn test_empty_whole_keyspace_clears_stale_schema_automatic() {
         },
         10,
         || "periodic cleanup did not clear an empty whole keyspace".to_string(),
+    );
+}
+
+#[test]
+fn test_empty_whole_keyspace_clears_fts_without_schema_automatic() {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(5);
+    });
+    let mut client = cluster.new_client();
+    let (start, end) = ApiV2::get_txn_keyspace_range(100);
+    client.split(&start);
+    client.split(&end);
+    let shard_id = client.get_region_id(&start);
+    let engine = cluster.get_kvengine(node_id);
+
+    // Install residual FTS metadata on an empty whole-keyspace shard with no
+    // schema.
+    must_wait(
+        || engine.get_shard(shard_id).unwrap().get_initial_flushed(),
+        10,
+        || "whole-keyspace shard did not finish initial flush".to_string(),
+    );
+    let shard = engine.get_shard(shard_id).unwrap();
+    assert!(shard.get_schema_file().is_none());
+    let mut change_set = kvengine::new_change_set(shard_id, shard.ver);
+    let mut index = kvenginepb::fts::TableIndexId::default();
+    index.table_id = 11;
+    index.index_id = 7;
+    change_set
+        .mut_fts_update()
+        .mut_add_tracked_indexes()
+        .push(index);
+    cluster.send_store_msg(
+        node_id,
+        StoreMsg::GenerateEngineChangeSet(change_set, Callback::None),
+    );
+    must_wait(
+        || {
+            engine
+                .get_shard(shard_id)
+                .unwrap()
+                .get_tracked_fts_field_layout(11, 7)
+                .is_some()
+        },
+        3,
+        || "residual FTS metadata was not installed".to_string(),
+    );
+
+    // The heartbeat must clear the FTS metadata even though schema is absent.
+    must_wait(
+        || {
+            engine
+                .get_shard(shard_id)
+                .unwrap()
+                .get_tracked_fts_field_layout(11, 7)
+                .is_none()
+        },
+        15,
+        || "periodic cleanup did not clear schema-less FTS metadata".to_string(),
     );
 }
 

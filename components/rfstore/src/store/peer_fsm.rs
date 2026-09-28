@@ -2892,7 +2892,19 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.has_value() {
+        if !shard_meta.schema.has_value()
+            && shard_meta.columnar_table_ids.is_empty()
+            && shard_meta.unconverted_l0s.is_empty()
+            && shard_meta.columnar_l2_snap_version.is_zero()
+            && shard_meta.vector_indexes.is_empty()
+            && shard_meta.fts_indexes.is_empty()
+            && shard_meta.fts_index_metas.is_empty()
+            && shard_meta.fts_l0_snap_version.is_zero()
+            && shard_meta.fts_pending_l0_ids.is_empty()
+            && shard_meta.fts_l0_files.is_empty()
+            && shard_meta.fts_l1_files.is_empty()
+            && shard_meta.fts_l2_files.is_empty()
+        {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
@@ -2911,19 +2923,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.has_value()
-            && shard_meta.columnar_table_ids.is_empty()
-            && shard_meta.unconverted_l0s.is_empty()
-            && shard_meta.columnar_l2_snap_version.is_zero()
-            && shard_meta.vector_indexes.is_empty()
-            && shard_meta.fts_indexes.is_empty()
-            && shard_meta.fts_index_metas.is_empty()
-            && shard_meta.fts_l0_snap_version.is_zero()
-            && shard_meta.fts_pending_l0_ids.is_empty()
-            && shard_meta.fts_l0_files.is_empty()
-            && shard_meta.fts_l1_files.is_empty()
-            && shard_meta.fts_l2_files.is_empty()
-        {
+        if !shard_meta.schema.has_value() {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
