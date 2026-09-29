@@ -2914,6 +2914,16 @@ mod tests {
             .unwrap();
         assert_eq!(tracker::finish_kv_engine_block_read_collection(), 1);
 
+        let token = tracker::GLOBAL_TRACKERS.insert(tracker::Tracker::new(Default::default()));
+        let prev_token = tracker::get_tls_tracker_token();
+        tracker::set_tls_tracker_token(token);
+        tikv_util::defer! {{
+            tracker::finish_kv_engine_block_read_collection();
+            tracker::set_tls_tracker_token(prev_token);
+            tracker::GLOBAL_TRACKERS.remove(token);
+        }};
+
+        // Uncached loads count as backing reads without charging cache misses to RU.
         let disabled_cache = BlockCache::None;
         tracker::begin_kv_engine_block_read_collection();
         disabled_cache
@@ -2923,5 +2933,11 @@ mod tests {
             .try_get_with(key, || Ok(Bytes::from_static(b"block")))
             .unwrap();
         assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
+        assert_eq!(
+            tracker::GLOBAL_TRACKERS
+                .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)
+                .unwrap(),
+            0
+        );
     }
 }
