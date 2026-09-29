@@ -176,6 +176,10 @@ impl S3FsCore {
         let mut http_connector = hyper::client::connect::HttpConnector::new();
         http_connector.set_connect_timeout(Some(CONNECTION_TIMEOUT));
         let s3c = if use_tls {
+            // `HttpsConnector::new_with_connector` does not disable `enforce_http`
+            // on the inner connector, so https requests would be rejected with
+            // "invalid URL, scheme is not http" unless we opt out explicitly.
+            http_connector.enforce_http(false);
             let https_connector = HttpsConnector::new_with_connector(http_connector);
             let http_client = HttpClient::from_connector_with_config(https_connector, config);
             if key_id.is_empty() {
