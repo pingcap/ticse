@@ -37,10 +37,6 @@ const ERR_CHANGEFEED_NOT_EXISTS: &str = "CDC:ErrChangeFeedNotExists";
 const ERR_OWNER_NOT_FOUND: &str = "CDC:ErrOwnerNotFound";
 const MSG_COORDINATOR_NOT_INITIALIZED: &str = "coordinator is not fully initialized, wait a moment";
 
-/// Environment variable that points to the TiCDC binary used by integration
-/// tests.
-pub const CDC_BIN_ENV_KEY: &str = "CDC_BIN";
-
 const CDC_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const CHANGEFEED_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -88,8 +84,8 @@ pub struct ChangefeedFilter {
 /// Validates that a TiCDC binary exists and supports the required server flags.
 pub fn validate_cdc_binary(cdc_bin: &str) {
     let meta =
-        fs::metadata(cdc_bin).unwrap_or_else(|e| panic!("CDC_BIN {} is invalid: {}", cdc_bin, e));
-    assert!(meta.is_file(), "CDC_BIN {} is not a file", cdc_bin);
+        fs::metadata(cdc_bin).unwrap_or_else(|e| panic!("cdc_bin {} is invalid: {}", cdc_bin, e));
+    assert!(meta.is_file(), "cdc_bin {} is not a file", cdc_bin);
 
     let output = Command::new(cdc_bin)
         .arg("server")
