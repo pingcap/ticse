@@ -241,7 +241,7 @@ impl<L: ApiLayout> KeyRewriter<L> {
             } else {
                 Some(self.encode_key_with_identity(TXN_KEY_PREFIX, identity, end_rpc))
             };
-            return (start_key, end_key);
+            (start_key, end_key)
         }
 
         #[cfg(not(feature = "api-v3-only"))]

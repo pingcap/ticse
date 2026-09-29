@@ -659,7 +659,7 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_api_version(ApiVersion::V3);
 
-        assert!(ActiveLayout::check_request(&ctx).is_err());
+        ActiveLayout::check_request(&ctx).unwrap_err();
     }
 
     #[cfg(feature = "api-v3-only")]
@@ -685,16 +685,16 @@ mod tests {
 
         let mut wrong_api_version = ctx.clone();
         wrong_api_version.set_api_version(ApiVersion::V2);
-        assert!(ActiveLayout::check_request(&wrong_api_version).is_err());
+        ActiveLayout::check_request(&wrong_api_version).unwrap_err();
 
         let mut missing_identity = Context::default();
         missing_identity.set_api_version(ApiVersion::V3);
-        assert!(ActiveLayout::identity_from_context(&missing_identity).is_err());
-        assert!(ActiveLayout::check_request(&missing_identity).is_err());
+        ActiveLayout::identity_from_context(&missing_identity).unwrap_err();
+        ActiveLayout::check_request(&missing_identity).unwrap_err();
 
-        assert!(ActiveLayout::identity_from_context(&v3_context(0, 42)).is_err());
-        assert!(ActiveLayout::identity_from_context(&v3_context(7, 0)).is_err());
-        assert!(ActiveLayout::identity_from_context(&v3_context(7, 0x0100_0000)).is_err());
+        ActiveLayout::identity_from_context(&v3_context(0, 42)).unwrap_err();
+        ActiveLayout::identity_from_context(&v3_context(7, 0)).unwrap_err();
+        ActiveLayout::identity_from_context(&v3_context(7, 0x0100_0000)).unwrap_err();
     }
 
     #[cfg(feature = "api-v3-only")]
