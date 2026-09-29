@@ -1367,7 +1367,7 @@ mod tests {
             "disk-cap = []",
             "segment-size = 'invalid'",
         ] {
-            assert!(toml::from_str::<Config>(&format!("[ia]\n{invalid}")).is_err());
+            toml::from_str::<Config>(&format!("[ia]\n{invalid}")).unwrap_err();
         }
     }
 
