@@ -3,6 +3,22 @@
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+use tikv_util::memory_budget::MemoryBudget;
+
+use crate::coprocessor_input::MEMTRACE_COP_INPUT;
+
+/// Samples overlapping accounting views; admission does not read these gauges.
+pub fn record_cop_input_memory(budget: &MemoryBudget) {
+    COP_INPUT_MEMORY_BYTES
+        .with_label_values(&["reserved"])
+        .set(budget.in_use() as i64);
+    COP_INPUT_MEMORY_BYTES
+        .with_label_values(&["unclassified_reserved"])
+        .set(budget.unclassified_in_use() as i64);
+    COP_INPUT_MEMORY_BYTES
+        .with_label_values(&["live"])
+        .set(MEMTRACE_COP_INPUT.sum() as i64);
+}
 
 make_static_metric! {
     pub label_enum RemoteCompactFailureType {
@@ -251,6 +267,18 @@ lazy_static! {
     pub static ref WORKER_MEMORY_LIMITER_CURRENT_USED: IntGauge = register_int_gauge!(
         "tikv_worker_memory_limiter_current_used",
         "Current used memory reported by worker memory limiter",
+    ).unwrap();
+
+    pub static ref COP_INPUT_MEMORY_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_cop_input_memory_bytes",
+        "Raw COP HTTP input bytes sampled at scrape time; live and unclassified are included in reserved",
+        &["kind"],
+    ).unwrap();
+
+    pub static ref COP_INPUT_REJECTED_COUNTER: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_cop_input_rejected_total",
+        "COP HTTP inputs rejected before entering the worker runtime",
+        &["reason"],
     ).unwrap();
 
     pub static ref SCHEMA_MANAGER_SYNC_LOOP_COUNT: IntCounter = register_int_counter!(

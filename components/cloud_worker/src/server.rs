@@ -56,6 +56,7 @@ use tikv_util::{
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
     memory::MemoryLimiter,
+    memory_budget::MemoryBudget,
     metrics::{dump, dump_to},
     time::Instant,
     warn,
@@ -69,6 +70,7 @@ use tracker::{
 
 use crate::{
     Config,
+    coprocessor_input::read_coprocessor_input,
     encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
     metrics::*,
@@ -114,6 +116,7 @@ pub(crate) struct Context {
     pub rsmeter_pubsub_service: resource_metering::PubSubService,
     pub strict_file_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
     pub strict_file_memory_quota_wait_timeout: Duration,
+    pub cop_input_memory_budget: Option<MemoryBudget>,
 }
 
 impl Context {
@@ -198,7 +201,12 @@ where
                         }
                         "/coprocessor" => handle_coprocessor(ctx, req).await,
                         "/load_data" => handle_load_data(ctx, req).await,
-                        "/metrics" => handle_get_metrics(req).await,
+                        "/metrics" => {
+                            if let Some(budget) = &ctx.cop_input_memory_budget {
+                                record_cop_input_memory(budget);
+                            }
+                            handle_get_metrics(req).await
+                        }
                         "/debug/pprof/profile" => {
                             StatusServer::<u8, u8>::dump_cpu_prof_to_resp(req).await
                         }
@@ -489,10 +497,30 @@ async fn handle_coprocessor(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
-    let body = hyper::body::to_bytes(body).await?;
+    let (body, decoded_request) = if let Some(budget) = &ctx.cop_input_memory_budget {
+        let config = &ctx.config.cop_input_memory;
+        match read_coprocessor_input(
+            body,
+            budget,
+            config.max_body_size.0 as usize,
+            config.read_timeout.0,
+        )
+        .await
+        {
+            Ok(input) => (input.body, Some(input.request)),
+            Err(err) => {
+                COP_INPUT_REJECTED_COUNTER
+                    .with_label_values(&[err.metric_label()])
+                    .inc();
+                return http_response!(err.status_code(), err.to_string());
+            }
+        }
+    } else {
+        (hyper::body::to_bytes(body).await?, None)
+    };
     spawn_and_await(
         ctx.thread_pool.clone(),
-        handle_remote_coprocessor(ctx, parts, body),
+        handle_remote_coprocessor(ctx, parts, body, decoded_request),
     )
     .await
 }
@@ -579,6 +607,7 @@ async fn handle_remote_coprocessor(
     ctx: Arc<Context>,
     parts: Parts,
     req_body: Bytes,
+    decoded_request: Option<kvproto::coprocessor::Request>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let accept_pb = parts.headers.is_accept_protobuf();
     let decode_res = decode_remote_cop_request(req_body.chunk());
@@ -586,10 +615,18 @@ async fn handle_remote_coprocessor(
         return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
     }
     let (req_data, mem_data, snap_data) = decode_res.unwrap();
-    let mut cop_req = kvproto::coprocessor::Request::default();
-    if let Err(err) = cop_req.merge_from_bytes(req_data) {
-        return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
-    }
+    // The admitted path decodes only the bounded prefix before receiving the
+    // bulk input. The legacy path still decodes on the worker runtime.
+    let cop_req = match decoded_request {
+        Some(request) => request,
+        None => {
+            let mut request = kvproto::coprocessor::Request::default();
+            if let Err(err) = request.merge_from_bytes(req_data) {
+                return http_response!(http::StatusCode::BAD_REQUEST, format!("{:?}", err));
+            }
+            request
+        }
+    };
     let cop_ctx = cop_req.get_context();
     let keyspace_id = cop_ctx.get_keyspace_id();
     let handle_start = Instant::now_coarse();
