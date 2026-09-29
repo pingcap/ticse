@@ -5,6 +5,7 @@ edition = "2018"
 publish = false
 
 [features]
+api-v3-only = []
 failpoints = ["fail/failpoints"]
 testexport = []
 

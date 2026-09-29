@@ -1958,6 +1958,35 @@ impl PdClient for RpcClient {
         Ok(resp.take_keyspaces().into_vec())
     }
 
+    #[cfg(feature = "api-v3-only")]
+    fn watch_keyspace_identities(
+        &self,
+        on_update: Box<dyn Fn(Vec<apipb::KeyspaceIdentity>) + Send>,
+    ) -> PdFuture<()> {
+        let mut req = keyspacepb::WatchKeyspacesRequest::default();
+        req.set_header(self.header());
+        // A watch has no unary-request deadline. Reconnect on stream failure.
+        let stream = sync_request(&self.pd_client, LEADER_CHANGE_RETRY, |client, _| {
+            KeyspaceClient::new(client.client.channel().clone()).watch_keyspaces(&req)
+        });
+        Box::pin(async move {
+            let mut stream = stream?;
+            while let Some(response) = stream.next().await {
+                let mut response = response?;
+                check_resp_header(response.get_header())?;
+                on_update(
+                    response
+                        .take_keyspaces()
+                        .into_iter()
+                        .filter(|meta| meta.has_keyspace_identity())
+                        .map(|mut meta| meta.take_keyspace_identity())
+                        .collect(),
+                );
+            }
+            Err(Error::Other(box_err!("keyspace identity watch ended")))
+        })
+    }
+
     fn patch_keyspace_config(
         &self,
         keyspace_id: u32,

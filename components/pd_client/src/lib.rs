@@ -844,6 +844,19 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Watch existing V3 identities and subsequent metadata updates.
+    #[cfg(feature = "api-v3-only")]
+    fn watch_keyspace_identities(
+        &self,
+        _on_update: Box<dyn Fn(Vec<kvproto::apipb::KeyspaceIdentity>) + Send>,
+    ) -> PdFuture<()> {
+        Box::pin(async {
+            Err(Error::Other(tikv_util::box_err!(
+                "V3 metadata watch is unsupported"
+            )))
+        })
+    }
+
     /// Patch keyspace config in PD.
     ///
     /// The config is a string map stored in PD keyspace meta.

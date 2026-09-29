@@ -145,14 +145,73 @@ struct KeyspaceSizeMetric {
 static KEYSPACE_SIZE_METRIC: OnceLock<KeyspaceSizeMetric> = OnceLock::new();
 
 // Starter/Essential: keyspace_id label schema (legacy).
+#[cfg(not(feature = "api-v3-only"))]
 const STORE_SIZE_LABELS_KEYSPACE_ID: &[&str] =
     &["type", "region_id", "keyspace_id", "storage_class"];
 // Premium: keyspace_name label schema.
 const STORE_SIZE_LABELS_KEYSPACE_NAME: &[&str] =
     &["type", "region_id", "keyspace_name", "storage_class"];
 
+#[cfg(not(feature = "api-v3-only"))]
 const KEYSPACE_SIZE_LABELS_KEYSPACE_ID: &[&str] = &["type", "keyspace_id", "storage_class"];
 const KEYSPACE_SIZE_LABELS_KEYSPACE_NAME: &[&str] = &["type", "keyspace_name", "storage_class"];
+
+// V3 uses stable IDs even in name-label mode. Names can repeat across
+// namespaces, and the legacy name lookup uses V2-only PD requests.
+#[cfg(feature = "api-v3-only")]
+const STORE_SIZE_LABELS_KEYSPACE_ID: &[&str] = &[
+    "type",
+    "region_id",
+    "keyspace_id",
+    "storage_class",
+    "namespace_id",
+];
+#[cfg(feature = "api-v3-only")]
+const KEYSPACE_SIZE_LABELS_KEYSPACE_ID: &[&str] =
+    &["type", "keyspace_id", "storage_class", "namespace_id"];
+
+/// Build store-size labels using the schema selected by the API build.
+pub fn store_size_label_values<'a>(
+    metric_type: &'a str,
+    region_id: &'a str,
+    keyspace: &'a str,
+    storage_class: &'a str,
+    namespace_id: &'a str,
+) -> impl AsRef<[&'a str]> {
+    #[cfg(feature = "api-v3-only")]
+    {
+        [
+            metric_type,
+            region_id,
+            keyspace,
+            storage_class,
+            namespace_id,
+        ]
+    }
+    #[cfg(not(feature = "api-v3-only"))]
+    {
+        let _ = namespace_id;
+        [metric_type, region_id, keyspace, storage_class]
+    }
+}
+
+/// Build keyspace-size labels using the schema selected by the API build.
+pub fn keyspace_size_label_values<'a>(
+    metric_type: &'a str,
+    keyspace: &'a str,
+    storage_class: &'a str,
+    namespace_id: &'a str,
+) -> impl AsRef<[&'a str]> {
+    #[cfg(feature = "api-v3-only")]
+    {
+        [metric_type, keyspace, storage_class, namespace_id]
+    }
+    #[cfg(not(feature = "api-v3-only"))]
+    {
+        let _ = namespace_id;
+        [metric_type, keyspace, storage_class]
+    }
+}
 
 fn register_store_size(use_keyspace_name: bool) -> StoreSizeMetric {
     let labels = if use_keyspace_name {
@@ -186,8 +245,9 @@ fn register_keyspace_size(use_keyspace_name: bool) -> KeyspaceSizeMetric {
 /// Initialize `tikv_store_size_bytes` with the configured label schema. Must
 /// be called before any emit. Calling twice with the same mode is a no-op;
 /// calling with a different mode after init panics, because Prometheus has
-/// already frozen the descriptor.
+/// already frozen the descriptor. V3 always uses namespace and keyspace IDs.
 pub fn init_store_size_metric(use_keyspace_name: bool) {
+    let use_keyspace_name = use_keyspace_name && !cfg!(feature = "api-v3-only");
     let actual = STORE_SIZE_METRIC.get_or_init(|| register_store_size(use_keyspace_name));
     assert_eq!(
         actual.use_keyspace_name, use_keyspace_name,
@@ -198,8 +258,10 @@ pub fn init_store_size_metric(use_keyspace_name: bool) {
 /// Initialize `tikv_keyspace_size_bytes` with the configured label schema.
 /// Must be called before any emit. Calling twice with the same mode is a
 /// no-op; calling with a different mode after init panics, because Prometheus
-/// has already frozen the descriptor.
+/// has already frozen the descriptor. V3 always uses namespace and keyspace
+/// IDs.
 pub fn init_keyspace_size_metric(use_keyspace_name: bool) {
+    let use_keyspace_name = use_keyspace_name && !cfg!(feature = "api-v3-only");
     let actual = KEYSPACE_SIZE_METRIC.get_or_init(|| register_keyspace_size(use_keyspace_name));
     assert_eq!(
         actual.use_keyspace_name, use_keyspace_name,
@@ -251,22 +313,32 @@ mod tests {
         assert!(!store_size_uses_keyspace_name());
         assert!(!keyspace_size_uses_keyspace_name());
         store_size_gauge_vec()
-            .get_metric_with_label_values(&["used", "1", "5", "standard"])
+            .get_metric_with_label_values(
+                store_size_label_values("used", "1", "5", "standard", "2").as_ref(),
+            )
             .unwrap();
         keyspace_size_gauge_vec()
-            .get_metric_with_label_values(&["used", "5", "standard"])
+            .get_metric_with_label_values(
+                keyspace_size_label_values("used", "5", "standard", "2").as_ref(),
+            )
+            .unwrap();
+
+        // Node-level samples in this family have no tenant identity.
+        store_size_gauge_vec()
+            .get_metric_with_label_values(
+                store_size_label_values("capacity", "", "", "", "").as_ref(),
+            )
             .unwrap();
 
         // Same mode is idempotent.
         init_store_size_metric(false);
         init_keyspace_size_metric(false);
 
-        // Switching modes after registration must fail loudly; Prometheus has
-        // already frozen the descriptor and emitters would otherwise drift.
+        // V2 rejects schema changes; V3 uses physical IDs in either mode.
         let res = std::panic::catch_unwind(|| init_store_size_metric(true));
-        assert!(res.is_err(), "switching schema after init must panic");
+        assert_eq!(res.is_err(), !cfg!(feature = "api-v3-only"));
         let res = std::panic::catch_unwind(|| init_keyspace_size_metric(true));
-        assert!(res.is_err(), "switching schema after init must panic");
+        assert_eq!(res.is_err(), !cfg!(feature = "api-v3-only"));
         assert!(!store_size_uses_keyspace_name());
         assert!(!keyspace_size_uses_keyspace_name());
     }

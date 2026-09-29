@@ -37,7 +37,7 @@ use pd_client::{
     PdClient,
     metrics::{
         STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
-        store_size_gauge_vec,
+        store_size_gauge_vec, store_size_label_values,
     },
 };
 use protobuf::Message;
@@ -787,33 +787,37 @@ impl RaftBatchSystem {
     ) {
         let metric = store_size_gauge_vec();
         metric
-            .with_label_values(&["capacity", "", "", ""])
+            .with_label_values(store_size_label_values("capacity", "", "", "", "").as_ref())
             .set(capacity as i64);
         metric
-            .with_label_values(&["available", "", "", ""])
+            .with_label_values(store_size_label_values("available", "", "", "", "").as_ref())
             .set(available as i64);
         // disk used size
         metric
-            .with_label_values(&["all_used", "", "", ""])
+            .with_label_values(store_size_label_values("all_used", "", "", "", "").as_ref())
             .set(used_size as i64);
         // Row size (local SST, all peers). Part of all_used together with raft.
         metric
-            .with_label_values(&["row_size", "", "", ""])
+            .with_label_values(store_size_label_values("row_size", "", "", "", "").as_ref())
             .set(kv_store_usage_stats.row_size as i64);
         // Leader-only physical sizes (S3-unique when summed across stores).
         // Columnar/FTS/vector are excluded from all_used; local cache is tracked
         // separately via the IA path.
         metric
-            .with_label_values(&["leader_row_size", "", "", ""])
+            .with_label_values(store_size_label_values("leader_row_size", "", "", "", "").as_ref())
             .set(kv_store_usage_stats.leader_row_size as i64);
         metric
-            .with_label_values(&["leader_columnar_size", "", "", ""])
+            .with_label_values(
+                store_size_label_values("leader_columnar_size", "", "", "", "").as_ref(),
+            )
             .set(kv_store_usage_stats.leader_columnar_size as i64);
         metric
-            .with_label_values(&["leader_fts_size", "", "", ""])
+            .with_label_values(store_size_label_values("leader_fts_size", "", "", "", "").as_ref())
             .set(kv_store_usage_stats.leader_fts_size as i64);
         metric
-            .with_label_values(&["leader_vector_size", "", "", ""])
+            .with_label_values(
+                store_size_label_values("leader_vector_size", "", "", "", "").as_ref(),
+            )
             .set(kv_store_usage_stats.leader_vector_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
@@ -3319,12 +3323,11 @@ impl<'a> StoreMsgHandler<'a> {
             let peer_id = peer_fsm.peer_id();
             meta.on_peer_destroyed(peer_id, peer_fsm.peer.busy_on_apply.is_some());
         }
-        let keyspace_id =
-            ActiveLayout::parse_keyspace_identity(peer_fsm.peer.region().get_start_key())
-                .map(|identity| identity.keyspace_id().get());
+        let keyspace_identity =
+            ActiveLayout::parse_keyspace_identity(peer_fsm.peer.region().get_start_key());
         let task = PdTask::DestroyPeer {
             region_id,
-            keyspace_id,
+            keyspace_identity,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule_force(task) {
             error!(
