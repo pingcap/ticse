@@ -1402,10 +1402,7 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Server `kvengine.ia` defaults to a 90% disk cap. Worker configuration keeps
-  its 70% default because workers do not reconcile disk budgets periodically.
-  Missing, empty, and partial IA tables retain the respective defaults;
-  explicit caps remain unchanged.
+- `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and
   `cache-cap-to-total-data-size-ratio`, then scale the small target
@@ -1433,7 +1430,8 @@ Why:
   caps remain IA-only byte limits and require no startup disk sample.
   Asynchronous file IO and gradual shrink make the dynamic percentage limit a
   best-effort watermark. Zero disk budget preserves the memory queue for remote
-  reads.
+  reads. Promotion skips writes for in-memory segments larger than the live
+  main-queue capacity; already-stored segments still enter the queue for trimming.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small

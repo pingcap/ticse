@@ -286,13 +286,31 @@ impl S3Fifo {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertMain);
 
-        let current = self.move_item_to_store(ident);
-        if current.is_some() {
-            self.queue_state.insert_main(ident);
-            self.trim_main_queue();
-        } else {
-            warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
+        match self.segment_data_ctx.get_segment_data(ident) {
+            Some(FileSegmentData::InMem(_))
+                if ident.size() > self.queue_state.main_queue.capacity() as u64 =>
+            {
+                // Do not write a segment that the main queue cannot retain.
+                self.segment_data_ctx.remove_segment_data(ident);
+                return;
+            }
+            Some(FileSegmentData::InMem(data)) => {
+                self.spawn_save_to_main_store(ident, data.bytes().clone());
+            }
+            Some(FileSegmentData::InStore) => {
+                // Restored files still need insertion and trimming to reclaim disk.
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_segment_action(ident, SegmentAction::SkipMoveAlreadyInStore);
+            }
+            None => {
+                warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_segment_action(ident, SegmentAction::SkipMoveNotCached);
+                return;
+            }
         }
+        self.queue_state.insert_main(ident);
+        self.trim_main_queue();
     }
 
     fn trim_to_capacity(&mut self) {
@@ -369,27 +387,6 @@ impl S3Fifo {
 
             drop(task_counter);
         });
-    }
-
-    // Return current segment data before move.
-    fn move_item_to_store(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
-        let segment_data = self.segment_data_ctx.get_segment_data(ident);
-        match &segment_data {
-            Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
-            }
-            Some(FileSegmentData::InStore) => {
-                debug!("move item: skip, already in main store"; "ident" => %ident);
-                #[cfg(feature = "debug-trace-ia-segments")]
-                trace_segment_action(ident, SegmentAction::SkipMoveAlreadyInStore);
-            }
-            None => {
-                warn!("move item: skip, not cached"; "ident" => %ident);
-                #[cfg(feature = "debug-trace-ia-segments")]
-                trace_segment_action(ident, SegmentAction::SkipMoveNotCached);
-            }
-        }
-        segment_data
     }
 
     fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
@@ -830,6 +827,90 @@ mod tests {
 
         drop(fifo);
         drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_skips_save_when_segment_exceeds_live_main_capacity() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        for main_capacity in [0, 1] {
+            for promote_hot in [false, true] {
+                let ctx = SegmentDataContext::new_for_test();
+                let main_cap = Arc::new(AtomicI64::new(4));
+                let (tx, rx) = crossbeam::channel::unbounded();
+                let mut fifo = S3Fifo::new(
+                    Arc::new(AtomicI64::new(2)),
+                    main_cap.clone(),
+                    2,
+                    Duration::ZERO,
+                    tx,
+                    rx,
+                    worker_pool.handle(),
+                    ctx.clone(),
+                );
+                let ident = FileSegmentIdent::new(42, 0, 2);
+                let permit = Arc::new(tokio::sync::Semaphore::new(2))
+                    .try_acquire_many_owned(2)
+                    .unwrap();
+                ctx.set_segment_data_for_test(
+                    ident,
+                    FileSegmentData::in_memory(Bytes::from_static(b"xx"), permit),
+                );
+
+                if promote_hot {
+                    for _ in 0..3 {
+                        fifo.read(ident, false);
+                    }
+                }
+                main_cap.store(main_capacity, Ordering::Relaxed);
+                if promote_hot {
+                    let incoming = test_ident(2);
+                    insert_in_mem_segment(&ctx, incoming);
+                    fifo.read(incoming, false);
+                } else {
+                    fifo.read(ident, true);
+                }
+
+                // A save retains its task counter until the completion is consumed.
+                // This core does not process completions, so zero proves no save
+                // was submitted, even if a background write would finish quickly.
+                assert_eq!(fifo.pending_tasks(), 0);
+                assert!(ctx.get_segment_data(ident).is_none());
+                assert!(fifo.get_item(ident).is_none());
+
+                // A recovered budget that fits exactly must allow saving again.
+                main_cap.store(2, Ordering::Relaxed);
+                let permit = Arc::new(tokio::sync::Semaphore::new(2))
+                    .try_acquire_many_owned(2)
+                    .unwrap();
+                ctx.set_segment_data_for_test(
+                    ident,
+                    FileSegmentData::in_memory(Bytes::from_static(b"xx"), permit),
+                );
+                fifo.read(ident, true);
+                assert_eq!(fifo.pending_tasks(), 1);
+                assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Main);
+            }
+        }
+    }
+
+    #[test]
+    fn test_s3fifo_trims_stored_segment_exceeding_main_capacity() {
+        let runtime = Runtime::new().unwrap();
+        for main_capacity in [0, 1] {
+            let (fifo, ctx) = test_fifo(&runtime, 2, main_capacity);
+            let ident = FileSegmentIdent::new(42, 0, 2);
+            ctx.save_to_main_store(ident, Bytes::from_static(b"xx"))
+                .unwrap();
+            ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+
+            fifo.read(ident, true).unwrap();
+            runtime.block_on(wait_for_fifo_idle(&fifo));
+
+            assert!(ctx.get_segment_data(ident).is_none());
+            assert!(runtime.block_on(fifo.get_item(ident)).unwrap().is_none());
+            assert!(ctx.remove_from_main_store(ident).unwrap().is_none());
+        }
     }
 
     #[test]
