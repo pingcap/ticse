@@ -449,6 +449,18 @@ Bucket statistics.
 - Bucket metadata and stats are tracked per peer.
 - They are updated on apply and reported to PD by the leader.
 
+Per-peer memory.
+- A store can host tens of thousands of small keyspaces, one peer each, so
+  per-peer fixed cost and retained capacity dominate process memory.
+- Per-peer buffers and queues must not keep their high-water capacity: reused
+  encryption/decryption buffers are dropped after large entries, rarely used
+  change-set maps are freed once empty, and raft-rs inflight buffers are freed
+  on the maintenance tick.
+- Rarely set large fields are boxed to keep `PeerFsm` within its allocation
+  size class.
+- `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
+  retained capacity after a write burst.
+
 ## Raft ready pipeline
 `Peer::handle_raft_ready` is the core raft loop entry point.
 It is called from the raft worker after processing peer inbox messages.
@@ -950,6 +962,7 @@ Maintenance is handled via ticks to avoid polling overhead.
 Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
+- Frees idle raft-rs inflight buffers.
 - Triggers memtable switching when size thresholds are met.
 - Calls `check_gc_compaction` to request compaction if safe.
 - `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
@@ -1429,10 +1442,10 @@ Key rfstore specific metrics.
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
 - The storage-stats task runs once before the first store heartbeat and then
-  periodically. It samples IA paths and passes their physical disk total to
-  the manager before reporting IA size, rather than the global capacity limited
-  by store configuration. A failed refresh retains the last valid capacity and
-  still reports IA size. This report is the sole runtime path that reconciles
+  periodically. It samples IA paths and passes their physical total, available
+  bytes, and IA data size into one manager call, rather than using the global
+  capacity limited by store configuration. A failed sample skips IA capacity
+  reconciliation, preserving the live caps. This report is the sole runtime path that reconciles
   desired IA cache settings into live queue caps. Dynamic-capacity mode uses
   the reported IA size and configured ratio; fixed-capacity mode targets the
   configured memory and disk capacities.
