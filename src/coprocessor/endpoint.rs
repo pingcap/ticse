@@ -4033,7 +4033,7 @@ mod tests {
     }
 
     #[test]
-    fn test_api_v3_request_is_rejected() {
+    fn test_api_v3_request_reaches_request_parser() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let read_pool = ReadPool::from(build_read_pool_for_test(
             &CoprReadPoolConfig::default_for_test(),
@@ -4050,14 +4050,14 @@ mod tests {
         );
 
         let mut req = coppb::Request::default();
+        req.set_tp(9999);
         req.mut_context().set_api_version(ApiVersion::V3);
 
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(
+            resp.get_other_error().contains("unsupported tp 9999"),
+            "unexpected error: {}",
             resp.get_other_error()
-                .contains("API V3 is not supported on the cloud-engine branch"),
-            "unexpected response: {:?}",
-            resp
         );
     }
 

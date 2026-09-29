@@ -164,6 +164,76 @@ pub fn to_keyspace_name(keyspace_id: u32) -> Option<Arc<String>> {
     manager.get_keyspace_name(keyspace_id)
 }
 
+#[cfg(feature = "api-v3-only")]
+#[derive(Default)]
+struct NamespaceCacheState {
+    identities: HashMap<u32, u32>,
+    last_watch_attempt: Option<std::time::Instant>,
+    watching: bool,
+}
+
+/// Per-store V3 namespace cache, populated by PD's identity metadata watch.
+#[cfg(feature = "api-v3-only")]
+pub struct KeyspaceNamespaceCache {
+    pd_client: Arc<dyn PdClient>,
+    state: std::sync::Mutex<NamespaceCacheState>,
+}
+
+#[cfg(feature = "api-v3-only")]
+impl KeyspaceNamespaceCache {
+    /// Construct an empty cache; the first lookup starts the watch.
+    pub fn new(pd_client: Arc<dyn PdClient>) -> Self {
+        Self {
+            pd_client,
+            state: Default::default(),
+        }
+    }
+
+    /// Resolve the namespace of a globally allocated V3 physical keyspace ID.
+    /// The first miss starts a background watch (initial metadata then
+    /// updates). Failed watches restart on a miss, at most once every 30
+    /// seconds. Scrapes do not query PD, and unresolved IDs must not be
+    /// published as namespace zero.
+    pub fn get(self: &Arc<Self>, keyspace_id: u32) -> Option<u32> {
+        let manager = self.clone();
+        let mut cache = manager.state.lock().unwrap();
+        if let Some(namespace) = cache.identities.get(&keyspace_id) {
+            return Some(*namespace);
+        }
+        if cache.watching
+            || cache
+                .last_watch_attempt
+                .is_some_and(|last| last.elapsed().as_secs() < 30)
+        {
+            return None;
+        }
+        let pd_client = manager.pd_client.clone();
+        cache.watching = true;
+        cache.last_watch_attempt = Some(std::time::Instant::now());
+        drop(cache);
+        std::thread::spawn(move || {
+            let update_manager = manager.clone();
+            let on_update = Box::new(move |identities: Vec<kvproto::apipb::KeyspaceIdentity>| {
+                let mut cache = update_manager.state.lock().unwrap();
+                for identity in identities {
+                    if identity.get_namespace_id() != 0 && identity.get_keyspace_id() != 0 {
+                        cache
+                            .identities
+                            .insert(identity.get_keyspace_id(), identity.get_namespace_id());
+                    }
+                }
+            });
+            if let Err(err) =
+                futures::executor::block_on(pd_client.watch_keyspace_identities(on_update))
+            {
+                warn!("V3 metric identity watch stopped"; "err" => ?err);
+            }
+            manager.state.lock().unwrap().watching = false;
+        });
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, atomic::AtomicU32};

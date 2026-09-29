@@ -9,7 +9,7 @@ publish = false
 [features]
 testexport = ["cloud_encryption/testexport", "kvengine/testexport"]
 failpoints = ["fail/failpoints"]
-api-v3-only = ["api_version/api-v3-only"]
+api-v3-only = ["api_version/api-v3-only", "pd_client/api-v3-only"]
 
 [dependencies]
 anyhow = { workspace = true }

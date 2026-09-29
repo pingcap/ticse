@@ -1525,3 +1525,22 @@ References in code.
 - `components/rfstore/src/store/apply.rs` for apply state machine.
 - `components/rfstore/src/store/peer_storage.rs` for snapshot restore details.
 - `components/rfstore/src/store/read.rs` and `components/rfstore/src/store/read_queue.rs` for read index logic.
+
+### Storage metric identity in API V3
+
+V3 physical keys contain globally allocated keyspace IDs, not namespace IDs.
+The PD worker resolves namespaces through the PD client's background metadata
+cache before updating `tikv_store_size_bytes` and `tikv_keyspace_size_bytes`.
+Both families export `namespace_id` and `keyspace_id`; unresolved identities
+are omitted rather than assigned namespace zero. A cache miss starts PD's
+`WatchKeyspaces` stream (initial metadata followed by updates). A stopped watch
+restarts on a miss, at most once every 30 seconds per process; cache hits and
+HTTP scrapes do not query PD. The first heartbeat after resolution
+publishes the sample. The values still come from TiKV's region statistics.
+V3 uses ID labels; V2 keeps its existing ID/name schemas. Node-wide samples
+have empty identity labels. Aggregation and lifecycle cleanup retain the full
+resolved identity. GC metric selection continues to use global keyspace IDs.
+This does not change the small-keyspace skip policy or size estimation.
+Queries must retain both IDs and the external cluster label. Older binaries'
+missing namespace labels cannot be interpreted as namespace zero. The push
+collector exports the same updated region labels.

@@ -2962,7 +2962,7 @@ fn test_db9_named_table(columns: &[(&str, Db9TypeKind)]) -> Db9TableInfo {
 
 #[cfg(test)]
 #[test]
-fn encode_response_row_allows_short_physical_rows() {
+fn encode_response_row_pads_short_physical_rows_with_null() {
     let row = StoredRow {
         values: vec![StoredValue::Int64(7)],
     };
@@ -2972,8 +2972,9 @@ fn encode_response_row_allows_short_physical_rows() {
     )
     .unwrap();
 
-    assert_eq!(encoded.get_values().len(), 1);
+    assert_eq!(encoded.get_values().len(), 2);
     assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
+    assert!(encoded.get_values()[1].has_null_value());
 }
 
 #[cfg(test)]
@@ -3129,23 +3130,42 @@ fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
 
 #[cfg(test)]
 #[test]
-fn abs_saturates_min_signed_values() {
-    let row = StoredRow { values: vec![] };
-    let mut call = Db9FuncCallExpr::default();
-    call.set_function_name("abs".to_owned());
-    let mut arg = Db9Expr::default();
-    arg.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
-    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
-    let mut value = Db9Value::default();
-    value.set_int64_value(i64::MIN);
-    constant.set_value(value);
-    arg.set_constant(constant);
-    call.mut_args().push(arg);
+fn abs_rejects_min_signed_values() {
+    for (kind, input, message) in [
+        (
+            Db9TypeKind::Db9TypeKindInt32,
+            i64::from(i32::MIN),
+            "integer out of range",
+        ),
+        (
+            Db9TypeKind::Db9TypeKindInt64,
+            i64::MIN,
+            "bigint out of range",
+        ),
+    ] {
+        let row = StoredRow { values: vec![] };
+        let mut call = Db9FuncCallExpr::default();
+        call.set_function_name("abs".to_owned());
+        let mut arg = Db9Expr::default();
+        arg.set_return_type(test_db9_type(kind));
+        let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+        let mut value = Db9Value::default();
+        if kind == Db9TypeKind::Db9TypeKindInt32 {
+            value.set_int32_value(input as i32);
+        } else {
+            value.set_int64_value(input);
+        }
+        constant.set_value(value);
+        arg.set_constant(constant);
+        call.mut_args().push(arg);
 
-    assert_eq!(
-        eval_function_call(&call, &test_db9_table(&[]), &row).unwrap(),
-        StoredValue::Int64(i64::MAX)
-    );
+        let err = eval_function_call(&call, &test_db9_table(&[]), &row).unwrap_err();
+        assert!(
+            matches!(err, Error::Other(ref actual) if actual == message),
+            "unexpected error: {:?}",
+            err
+        );
+    }
 }
 
 #[cfg(test)]

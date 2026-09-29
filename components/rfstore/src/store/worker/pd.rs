@@ -15,7 +15,7 @@ use std::{
 };
 
 use anyhow::Context;
-use api_version::ActiveLayout;
+use api_version::{ActiveLayout, KeyspaceIdentity};
 use cloud_encryption::{
     EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig,
     set_master_key_encryption_context,
@@ -185,7 +185,7 @@ pub enum PdTask {
     },
     DestroyPeer {
         region_id: u64,
-        keyspace_id: Option<u32>,
+        keyspace_identity: Option<KeyspaceIdentity>,
     },
     UpdateMaxTimestamp {
         region_id: u64,
@@ -195,7 +195,7 @@ pub enum PdTask {
     UpdateGcSafePoint,
     RoleChanged {
         region_id: u64,
-        keyspace_id: Option<u32>,
+        keyspace_identity: Option<KeyspaceIdentity>,
         role: StateRole,
     },
     UpdateRaftCpuUtil,
@@ -266,7 +266,7 @@ impl StorageSizeMetricValues {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RegionStorageSizeMetric {
-    keyspace_id: u32,
+    keyspace_identity: KeyspaceIdentity,
     values: StorageSizeMetricValues,
 }
 
@@ -284,11 +284,16 @@ impl KeyspaceMetricLabel {
     }
 }
 
-fn keyspace_metric_label(keyspace_id: u32, use_keyspace_name: bool) -> Option<KeyspaceMetricLabel> {
+fn keyspace_metric_label(
+    keyspace_identity: KeyspaceIdentity,
+    use_keyspace_name: bool,
+) -> Option<KeyspaceMetricLabel> {
     if use_keyspace_name {
-        to_keyspace_name(keyspace_id).map(KeyspaceMetricLabel::Name)
+        to_keyspace_name(keyspace_identity.keyspace_id().get()).map(KeyspaceMetricLabel::Name)
     } else {
-        Some(KeyspaceMetricLabel::Id(keyspace_id.to_string()))
+        Some(KeyspaceMetricLabel::Id(
+            keyspace_identity.keyspace_id().get().to_string(),
+        ))
     }
 }
 
@@ -299,13 +304,16 @@ fn gc_safe_point_metric_label(keyspace_id: u32) -> String {
 }
 
 fn reportable_gc_safe_point_keyspaces(
-    keyspace_storage_size_metrics: &HashMap<u32, StorageSizeMetricValues>,
+    keyspace_storage_size_metrics: &HashMap<KeyspaceIdentity, StorageSizeMetricValues>,
     threshold: u64,
 ) -> HashSet<u32> {
     keyspace_storage_size_metrics
         .iter()
-        .filter_map(|(&keyspace_id, values)| {
-            values.reaches_threshold(threshold).then_some(keyspace_id)
+        .filter_map(|(&keyspace_identity, values)| {
+            // V3 physical keyspace IDs are globally allocated.
+            values
+                .reaches_threshold(threshold)
+                .then_some(keyspace_identity.keyspace_id().get())
         })
         .collect()
 }
@@ -376,8 +384,8 @@ fn upsert_region_storage_size_metric_cache(
 }
 
 fn add_keyspace_storage_size_metric(
-    keyspace_storage_size_metrics: &mut HashMap<u32, StorageSizeMetricValues>,
-    keyspace_id: u32,
+    keyspace_storage_size_metrics: &mut HashMap<KeyspaceIdentity, StorageSizeMetricValues>,
+    keyspace_identity: KeyspaceIdentity,
     values: &StorageSizeMetricValues,
 ) {
     if values.is_empty() {
@@ -385,21 +393,21 @@ fn add_keyspace_storage_size_metric(
     }
 
     keyspace_storage_size_metrics
-        .entry(keyspace_id)
+        .entry(keyspace_identity)
         .or_default()
         .accumulate(values);
 }
 
 fn subtract_keyspace_storage_size_metric(
-    keyspace_storage_size_metrics: &mut HashMap<u32, StorageSizeMetricValues>,
-    keyspace_id: u32,
+    keyspace_storage_size_metrics: &mut HashMap<KeyspaceIdentity, StorageSizeMetricValues>,
+    keyspace_identity: KeyspaceIdentity,
     values: &StorageSizeMetricValues,
 ) {
     if values.is_empty() {
         return;
     }
 
-    let Some(aggregated_values) = keyspace_storage_size_metrics.get_mut(&keyspace_id) else {
+    let Some(aggregated_values) = keyspace_storage_size_metrics.get_mut(&keyspace_identity) else {
         debug_assert!(
             false,
             "missing keyspace aggregate for region storage size metric"
@@ -414,7 +422,7 @@ fn subtract_keyspace_storage_size_metric(
         .tiflash_used_standard
         .saturating_sub(values.tiflash_used_standard);
     if aggregated_values.is_empty() {
-        keyspace_storage_size_metrics.remove(&keyspace_id);
+        keyspace_storage_size_metrics.remove(&keyspace_identity);
     }
 }
 
@@ -633,12 +641,12 @@ impl Display for PdTask {
             }
             PdTask::DestroyPeer {
                 ref region_id,
-                keyspace_id,
+                keyspace_identity,
             } => {
                 write!(
                     f,
-                    "destroy peer of region {} keyspace_id {:?}",
-                    region_id, keyspace_id
+                    "destroy peer of region {} keyspace {:?}",
+                    region_id, keyspace_identity
                 )
             }
             PdTask::UpdateMaxTimestamp { region_id, .. } => write!(
@@ -649,15 +657,13 @@ impl Display for PdTask {
             PdTask::UpdateGcSafePoint => write!(f, "update GC safe point"),
             PdTask::RoleChanged {
                 region_id,
-                keyspace_id,
+                keyspace_identity,
                 role,
             } => {
                 write!(
                     f,
-                    "region {} keyspace {} change role to {:?}",
-                    region_id,
-                    keyspace_id.unwrap_or_default(),
-                    role
+                    "region {} keyspace {:?} change role to {:?}",
+                    region_id, keyspace_identity, role
                 )
             }
             PdTask::UpdateRaftCpuUtil => write!(f, "update raft cpu utilization"),
@@ -1110,13 +1116,15 @@ where
 }
 
 pub struct PdRunner {
+    #[cfg(feature = "api-v3-only")]
+    keyspace_namespaces: Arc<pd_client::keyspace::KeyspaceNamespaceCache>,
     store_id: u64,
     pd_client: Arc<dyn PdClient>,
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
     region_storage_size_metrics: HashMap<u64, RegionStorageSizeMetric>,
-    keyspace_storage_size_metrics: HashMap<u32, StorageSizeMetricValues>,
+    keyspace_storage_size_metrics: HashMap<KeyspaceIdentity, StorageSizeMetricValues>,
     region_map: RegionMap,
     region_buckets: HashMap<u64, ReportBucket>,
     store_heartbeat_interval: Duration,
@@ -1454,6 +1462,10 @@ impl PdRunner {
 
         let health_reporter = RfStoreReporter::new(&health_controller, health_reporter_config);
         PdRunner {
+            #[cfg(feature = "api-v3-only")]
+            keyspace_namespaces: Arc::new(pd_client::keyspace::KeyspaceNamespaceCache::new(
+                pd_client.clone(),
+            )),
             store_id,
             pd_client,
             router,
@@ -1817,21 +1829,33 @@ impl PdRunner {
             None
         };
         // For Starter/Essential, update the storage_size metrics for metering
-        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
-            .map(|identity| identity.keyspace_id().get());
+        let keyspace_identity = ActiveLayout::parse_keyspace_identity(region.get_start_key());
+        #[cfg(feature = "api-v3-only")]
+        let keyspace_identity = keyspace_identity
+            .filter(|identity| !skip_storage_size_metric && !identity.keyspace_id().is_default())
+            .and_then(|identity| {
+                self.keyspace_namespaces
+                    .get(identity.keyspace_id().get())
+                    .map(|namespace| {
+                        KeyspaceIdentity::new(
+                            api_version::NamespaceId::new(namespace),
+                            identity.keyspace_id(),
+                        )
+                    })
+            });
         if !skip_storage_size_metric {
             let ia_kv_size = region_stat.approximate_ia_kv_size;
             let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
 
             self.update_region_storage_size_metric(
                 region.id,
-                keyspace_id,
+                keyspace_identity,
                 Some(standard_kv_size),
                 Some(ia_kv_size),
                 columnar_kv_size,
             );
         } else {
-            self.update_region_storage_size_metric(region.id, keyspace_id, None, None, None);
+            self.update_region_storage_size_metric(region.id, keyspace_identity, None, None, None);
         }
 
         let changed = self
@@ -1881,12 +1905,12 @@ impl PdRunner {
 
     pub fn set_region_storage_size_metric(
         region_id: u64,
-        keyspace_id: Option<u32>,
+        keyspace_identity: Option<KeyspaceIdentity>,
         standard_kv_size: u64,
         ia_kv_size: u64,
         columnar_kv_size: u64,
     ) {
-        let Some(keyspace_id) = keyspace_id else {
+        let Some(keyspace_identity) = keyspace_identity else {
             return;
         };
 
@@ -1894,7 +1918,7 @@ impl PdRunner {
         // keyspace_name (resolved through PD; skip on cache miss so we don't
         // emit a misleading empty label).
         let Some(keyspace_label) =
-            keyspace_metric_label(keyspace_id, store_size_uses_keyspace_name())
+            keyspace_metric_label(keyspace_identity, store_size_uses_keyspace_name())
         else {
             return;
         };
@@ -1903,24 +1927,33 @@ impl PdRunner {
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
         let metric = store_size_gauge_vec();
+        let namespace_id = keyspace_identity.namespace_id().get().to_string();
 
         let report_size = |size: u64, type_label: &str, storage_class_label: &str| {
             if size > 0 {
                 metric
-                    .with_label_values(&[
+                    .with_label_values(
+                        store_size_label_values(
+                            type_label,
+                            region_id_str,
+                            keyspace_label_str,
+                            storage_class_label,
+                            &namespace_id,
+                        )
+                        .as_ref(),
+                    )
+                    .set(size as i64);
+            } else {
+                let _ = metric.remove_label_values(
+                    store_size_label_values(
                         type_label,
                         region_id_str,
                         keyspace_label_str,
                         storage_class_label,
-                    ])
-                    .set(size as i64);
-            } else {
-                let _ = metric.remove_label_values(&[
-                    type_label,
-                    region_id_str,
-                    keyspace_label_str,
-                    storage_class_label,
-                ]);
+                        &namespace_id,
+                    )
+                    .as_ref(),
+                );
             }
         };
 
@@ -1938,16 +1971,17 @@ impl PdRunner {
     }
 
     fn apply_keyspace_storage_size_metric_values(
-        keyspace_id: u32,
+        keyspace_identity: KeyspaceIdentity,
         values: &StorageSizeMetricValues,
     ) {
         let Some(keyspace_label) =
-            keyspace_metric_label(keyspace_id, keyspace_size_uses_keyspace_name())
+            keyspace_metric_label(keyspace_identity, keyspace_size_uses_keyspace_name())
         else {
             return;
         };
         let keyspace_label_str = keyspace_label.as_str();
         let metric = keyspace_size_gauge_vec();
+        let namespace_id = keyspace_identity.namespace_id().get().to_string();
         for (metric_type, storage_class, value) in [
             ("used", "standard", values.used_standard),
             ("used", "ia", values.used_ia),
@@ -1955,19 +1989,34 @@ impl PdRunner {
         ] {
             if value > 0 {
                 metric
-                    .with_label_values(&[metric_type, keyspace_label_str, storage_class])
+                    .with_label_values(
+                        keyspace_size_label_values(
+                            metric_type,
+                            keyspace_label_str,
+                            storage_class,
+                            &namespace_id,
+                        )
+                        .as_ref(),
+                    )
                     .set(value as i64);
             } else {
-                let _ =
-                    metric.remove_label_values(&[metric_type, keyspace_label_str, storage_class]);
+                let _ = metric.remove_label_values(
+                    keyspace_size_label_values(
+                        metric_type,
+                        keyspace_label_str,
+                        storage_class,
+                        &namespace_id,
+                    )
+                    .as_ref(),
+                );
             }
         }
     }
 
-    fn update_keyspace_storage_size_metric(&self, keyspace_id: u32) {
-        let values = self.keyspace_storage_size_metrics.get(&keyspace_id);
+    fn update_keyspace_storage_size_metric(&self, keyspace_identity: KeyspaceIdentity) {
+        let values = self.keyspace_storage_size_metrics.get(&keyspace_identity);
         Self::apply_keyspace_storage_size_metric_values(
-            keyspace_id,
+            keyspace_identity,
             values.unwrap_or(&StorageSizeMetricValues::default()),
         );
     }
@@ -1975,24 +2024,24 @@ impl PdRunner {
     fn update_region_storage_size_metric(
         &mut self,
         region_id: u64,
-        keyspace_id: Option<u32>,
+        keyspace_identity: Option<KeyspaceIdentity>,
         standard_kv_size: Option<u64>,
         ia_kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
     ) {
         let previous = self.region_storage_size_metrics.remove(&region_id);
-        let previous_keyspace_id = previous.as_ref().map(|metric| metric.keyspace_id);
+        let previous_keyspace_identity = previous.as_ref().map(|metric| metric.keyspace_identity);
 
         if let Some(previous) = &previous {
             subtract_keyspace_storage_size_metric(
                 &mut self.keyspace_storage_size_metrics,
-                previous.keyspace_id,
+                previous.keyspace_identity,
                 &previous.values,
             );
-            if keyspace_id != Some(previous.keyspace_id) {
+            if keyspace_identity != Some(previous.keyspace_identity) {
                 Self::set_region_storage_size_metric(
                     region_id,
-                    Some(previous.keyspace_id),
+                    Some(previous.keyspace_identity),
                     0,
                     0,
                     0,
@@ -2000,9 +2049,9 @@ impl PdRunner {
             }
         }
 
-        let Some(keyspace_id) = keyspace_id else {
-            if let Some(previous_keyspace_id) = previous_keyspace_id {
-                self.update_keyspace_storage_size_metric(previous_keyspace_id);
+        let Some(keyspace_identity) = keyspace_identity else {
+            if let Some(previous_keyspace_identity) = previous_keyspace_identity {
+                self.update_keyspace_storage_size_metric(previous_keyspace_identity);
             }
             return;
         };
@@ -2010,7 +2059,7 @@ impl PdRunner {
         debug!(
             "update STORE_SIZE_GAUGE_VEC";
             "region_id" => region_id,
-            "keyspace_id" => keyspace_id,
+            "keyspace" => ?keyspace_identity,
             "standard_kv_size" => standard_kv_size,
             "ia_kv_size" => ia_kv_size,
             "columnar_kv_size" => columnar_kv_size,
@@ -2023,30 +2072,30 @@ impl PdRunner {
         );
         Self::set_region_storage_size_metric(
             region_id,
-            Some(keyspace_id),
+            Some(keyspace_identity),
             values.used_standard,
             values.used_ia,
             values.tiflash_used_standard,
         );
         add_keyspace_storage_size_metric(
             &mut self.keyspace_storage_size_metrics,
-            keyspace_id,
+            keyspace_identity,
             &values,
         );
         upsert_region_storage_size_metric_cache(
             &mut self.region_storage_size_metrics,
             region_id,
             RegionStorageSizeMetric {
-                keyspace_id,
+                keyspace_identity,
                 values,
             },
         );
-        if previous_keyspace_id
-            .is_some_and(|previous_keyspace_id| previous_keyspace_id != keyspace_id)
-        {
-            self.update_keyspace_storage_size_metric(previous_keyspace_id.unwrap());
+        if previous_keyspace_identity.is_some_and(|previous_keyspace_identity| {
+            previous_keyspace_identity != keyspace_identity
+        }) {
+            self.update_keyspace_storage_size_metric(previous_keyspace_identity.unwrap());
         }
-        self.update_keyspace_storage_size_metric(keyspace_id);
+        self.update_keyspace_storage_size_metric(keyspace_identity);
     }
 
     fn handle_store_heartbeat(
@@ -2582,7 +2631,7 @@ impl PdRunner {
         );
     }
 
-    fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
+    fn handle_destroy_peer(&mut self, region_id: u64, keyspace_identity: Option<KeyspaceIdentity>) {
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
         let removed = remove_peer_stat_from_maps(
@@ -2595,7 +2644,7 @@ impl PdRunner {
             let tag = PeerTag::new(self.store_id, RegionIdVer::new(region_id, 0));
             info!("remove peer statistic record in pd"; "region" => tag)
         }
-        self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None);
+        self.update_region_storage_size_metric(region_id, keyspace_identity, None, None, None);
     }
 
     fn handle_store_infos(
@@ -2875,13 +2924,18 @@ impl PdRunner {
             .or_insert_with(|| ReportBucket::new(buckets));
     }
 
-    fn handle_role_changed(&mut self, region_id: u64, keyspace_id: Option<u32>, role: StateRole) {
+    fn handle_role_changed(
+        &mut self,
+        region_id: u64,
+        keyspace_identity: Option<KeyspaceIdentity>,
+        role: StateRole,
+    ) {
         let peer_stat = self.region_peers.entry(region_id).or_default();
         peer_stat.role = role;
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None)
+            self.update_region_storage_size_metric(region_id, keyspace_identity, None, None, None)
         }
     }
 
@@ -2981,11 +3035,11 @@ fn mixed_batch_split_encryption_intents(
 #[cfg(test)]
 fn aggregate_keyspace_storage_size_metrics<'a>(
     region_metrics: impl Iterator<Item = &'a RegionStorageSizeMetric>,
-) -> HashMap<u32, StorageSizeMetricValues> {
-    let mut aggregated_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+) -> HashMap<KeyspaceIdentity, StorageSizeMetricValues> {
+    let mut aggregated_metrics = HashMap::<KeyspaceIdentity, StorageSizeMetricValues>::default();
     for region_metric in region_metrics {
         aggregated_metrics
-            .entry(region_metric.keyspace_id)
+            .entry(region_metric.keyspace_identity)
             .or_default()
             .accumulate(&region_metric.values);
     }
@@ -3239,8 +3293,8 @@ impl Runnable for PdRunner {
             PdTask::WriteStats { write_stats } => self.handle_write_stats(write_stats),
             PdTask::DestroyPeer {
                 region_id,
-                keyspace_id,
-            } => self.handle_destroy_peer(region_id, keyspace_id),
+                keyspace_identity,
+            } => self.handle_destroy_peer(region_id, keyspace_identity),
             PdTask::UpdateMaxTimestamp {
                 region_id,
                 initial_status,
@@ -3249,10 +3303,10 @@ impl Runnable for PdRunner {
             PdTask::UpdateGcSafePoint => self.handle_update_gc_safe_point(),
             PdTask::RoleChanged {
                 region_id,
-                keyspace_id,
+                keyspace_identity,
                 role,
             } => {
-                self.handle_role_changed(region_id, keyspace_id, role);
+                self.handle_role_changed(region_id, keyspace_identity, role);
             }
             PdTask::UpdateRaftCpuUtil => {
                 self.raft_cpu_collector.update();
@@ -4396,10 +4450,11 @@ mod tests {
     #[test]
     fn test_gc_safe_point_metric_reportable_keyspaces_use_storage_threshold() {
         let threshold = 50 * 1024 * 1024;
-        let mut keyspace_storage_size_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+        let mut keyspace_storage_size_metrics =
+            HashMap::<KeyspaceIdentity, StorageSizeMetricValues>::default();
 
         keyspace_storage_size_metrics.insert(
-            1,
+            KeyspaceIdentity::from_keyspace_id(1).unwrap(),
             StorageSizeMetricValues {
                 used_standard: threshold - 1,
                 used_ia: 0,
@@ -4407,7 +4462,7 @@ mod tests {
             },
         );
         keyspace_storage_size_metrics.insert(
-            2,
+            KeyspaceIdentity::from_keyspace_id(2).unwrap(),
             StorageSizeMetricValues {
                 used_standard: threshold,
                 used_ia: 0,
@@ -4415,7 +4470,7 @@ mod tests {
             },
         );
         keyspace_storage_size_metrics.insert(
-            3,
+            KeyspaceIdentity::from_keyspace_id(3).unwrap(),
             StorageSizeMetricValues {
                 used_standard: 1,
                 used_ia: threshold - 1,
@@ -4423,7 +4478,7 @@ mod tests {
             },
         );
         keyspace_storage_size_metrics.insert(
-            4,
+            KeyspaceIdentity::from_keyspace_id(4).unwrap(),
             StorageSizeMetricValues {
                 used_standard: u64::MAX,
                 used_ia: 1,
@@ -4561,7 +4616,7 @@ mod tests {
     fn test_aggregate_keyspace_storage_size_metrics() {
         let region_metrics = [
             RegionStorageSizeMetric {
-                keyspace_id: 7,
+                keyspace_identity: KeyspaceIdentity::from_keyspace_id(7).unwrap(),
                 values: StorageSizeMetricValues {
                     used_standard: 10,
                     used_ia: 5,
@@ -4569,7 +4624,7 @@ mod tests {
                 },
             },
             RegionStorageSizeMetric {
-                keyspace_id: 7,
+                keyspace_identity: KeyspaceIdentity::from_keyspace_id(7).unwrap(),
                 values: StorageSizeMetricValues {
                     used_standard: 8,
                     used_ia: 0,
@@ -4577,7 +4632,7 @@ mod tests {
                 },
             },
             RegionStorageSizeMetric {
-                keyspace_id: 9,
+                keyspace_identity: KeyspaceIdentity::from_keyspace_id(9).unwrap(),
                 values: StorageSizeMetricValues {
                     used_standard: 0,
                     used_ia: 11,
@@ -4588,7 +4643,7 @@ mod tests {
 
         let aggregated = aggregate_keyspace_storage_size_metrics(region_metrics.iter());
         assert_eq!(
-            aggregated.get(&7),
+            aggregated.get(&KeyspaceIdentity::from_keyspace_id(7).unwrap()),
             Some(&StorageSizeMetricValues {
                 used_standard: 18,
                 used_ia: 5,
@@ -4596,7 +4651,7 @@ mod tests {
             })
         );
         assert_eq!(
-            aggregated.get(&9),
+            aggregated.get(&KeyspaceIdentity::from_keyspace_id(9).unwrap()),
             Some(&StorageSizeMetricValues {
                 used_standard: 0,
                 used_ia: 11,
@@ -4609,7 +4664,7 @@ mod tests {
     fn test_incremental_keyspace_storage_size_metrics_match_full_aggregation() {
         let region_metrics = [
             RegionStorageSizeMetric {
-                keyspace_id: 7,
+                keyspace_identity: KeyspaceIdentity::from_keyspace_id(7).unwrap(),
                 values: StorageSizeMetricValues {
                     used_standard: 10,
                     used_ia: 5,
@@ -4617,7 +4672,7 @@ mod tests {
                 },
             },
             RegionStorageSizeMetric {
-                keyspace_id: 7,
+                keyspace_identity: KeyspaceIdentity::from_keyspace_id(7).unwrap(),
                 values: StorageSizeMetricValues {
                     used_standard: 8,
                     used_ia: 0,
@@ -4625,7 +4680,7 @@ mod tests {
                 },
             },
             RegionStorageSizeMetric {
-                keyspace_id: 9,
+                keyspace_identity: KeyspaceIdentity::from_keyspace_id(9).unwrap(),
                 values: StorageSizeMetricValues {
                     used_standard: 0,
                     used_ia: 11,
@@ -4635,11 +4690,12 @@ mod tests {
         ];
         let expected = aggregate_keyspace_storage_size_metrics(region_metrics.iter());
 
-        let mut aggregated_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+        let mut aggregated_metrics =
+            HashMap::<KeyspaceIdentity, StorageSizeMetricValues>::default();
         for region_metric in &region_metrics {
             add_keyspace_storage_size_metric(
                 &mut aggregated_metrics,
-                region_metric.keyspace_id,
+                region_metric.keyspace_identity,
                 &region_metric.values,
             );
         }
@@ -4654,18 +4710,30 @@ mod tests {
             used_ia: 0,
             tiflash_used_standard: 0,
         };
-        let mut aggregated_metrics = HashMap::<u32, StorageSizeMetricValues>::default();
+        let mut aggregated_metrics =
+            HashMap::<KeyspaceIdentity, StorageSizeMetricValues>::default();
 
-        add_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
-        assert_eq!(aggregated_metrics.get(&7), Some(&values));
+        add_keyspace_storage_size_metric(
+            &mut aggregated_metrics,
+            KeyspaceIdentity::from_keyspace_id(7).unwrap(),
+            &values,
+        );
+        assert_eq!(
+            aggregated_metrics.get(&KeyspaceIdentity::from_keyspace_id(7).unwrap()),
+            Some(&values)
+        );
 
-        subtract_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
-        assert!(!aggregated_metrics.contains_key(&7));
+        subtract_keyspace_storage_size_metric(
+            &mut aggregated_metrics,
+            KeyspaceIdentity::from_keyspace_id(7).unwrap(),
+            &values,
+        );
+        assert!(!aggregated_metrics.contains_key(&KeyspaceIdentity::from_keyspace_id(7).unwrap()));
     }
 
     #[test]
     fn test_apply_keyspace_storage_size_metric_uses_dedicated_metric() {
-        let keyspace_id = 700_001;
+        let keyspace_identity = KeyspaceIdentity::from_keyspace_id(700_001).unwrap();
         let values = StorageSizeMetricValues {
             used_standard: 123,
             used_ia: 45,
@@ -4673,32 +4741,36 @@ mod tests {
         };
 
         PdRunner::apply_keyspace_storage_size_metric_values(
-            keyspace_id,
+            keyspace_identity,
             &StorageSizeMetricValues::default(),
         );
-        PdRunner::apply_keyspace_storage_size_metric_values(keyspace_id, &values);
+        PdRunner::apply_keyspace_storage_size_metric_values(keyspace_identity, &values);
 
         assert_eq!(
             keyspace_size_gauge_vec()
-                .with_label_values(&["used", "700001", "standard"])
+                .with_label_values(
+                    keyspace_size_label_values("used", "700001", "standard", "0").as_ref()
+                )
                 .get(),
             123
         );
         assert_eq!(
             keyspace_size_gauge_vec()
-                .with_label_values(&["used", "700001", "ia"])
+                .with_label_values(keyspace_size_label_values("used", "700001", "ia", "0").as_ref())
                 .get(),
             45
         );
         assert_eq!(
             keyspace_size_gauge_vec()
-                .with_label_values(&["tiflash_used", "700001", ""])
+                .with_label_values(
+                    keyspace_size_label_values("tiflash_used", "700001", "", "0").as_ref()
+                )
                 .get(),
             67
         );
 
         PdRunner::apply_keyspace_storage_size_metric_values(
-            keyspace_id,
+            keyspace_identity,
             &StorageSizeMetricValues::default(),
         );
     }

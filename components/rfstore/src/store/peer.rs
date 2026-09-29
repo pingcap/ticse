@@ -1947,11 +1947,11 @@ impl Peer {
     }
 
     pub fn notify_role_changed(&self, pd_scheduler: &Scheduler<PdTask>, role: StateRole) {
-        let keyspace_id = ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
-            .map(|identity| identity.keyspace_id().get());
+        let keyspace_identity =
+            ActiveLayout::parse_keyspace_identity(self.region().get_start_key());
         if let Err(e) = pd_scheduler.schedule_force(PdTask::RoleChanged {
             region_id: self.region_id,
-            keyspace_id,
+            keyspace_identity,
             role,
         }) {
             error!(
