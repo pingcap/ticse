@@ -174,7 +174,6 @@ scripts/
 │   ├── run-random.sh          # In-container random test worker loop
 │   ├── Dockerfile.tidb        # TiDB/PD/TiFlash/TiCDC test image
 │   ├── Dockerfile.upgrade     # Upgrade test image
-│   ├── Dockerfile.profile     # Heap profile analysis image
 │   └── README.md              # Docker random test operator docs
 ├── env                        # Tiny `make run` wrapper
 ├── gen-tikv-details-dashboard # Regenerates Grafana dashboard JSON + SHA256
