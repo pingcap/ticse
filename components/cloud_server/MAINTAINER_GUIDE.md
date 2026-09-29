@@ -166,6 +166,8 @@ These are configured to isolate workloads and avoid starvation.
 
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
+- Optional Raft gRPC threads (`server.raft-grpc-concurrency`, startup-only,
+  default off). See "Dedicated Raft gRPC threads".
 - Read pools (unified read pool, tokio or yatp based).
 - Scheduler worker pool, which defaults to a dedicated pool and only reuses
   the unified read pool when `storage.use-separated-scheduler-pool` is false.
@@ -873,6 +875,26 @@ Behavior summary.
 - If allowlist is empty, all stores are allowed.
 - If allowlist is non empty, others are paused.
 - Paused stores return DiscardReason::Paused on send.
+
+### Dedicated Raft gRPC threads
+Large KV requests and responses are decoded and encoded on the gRPC worker
+thread that owns their call, which delays every other call bound to that
+thread, including Raft streams. `server.raft-grpc-concurrency` moves Raft
+traffic to a separate grpcio environment without a new port.
+- RaftClient channels are created on that environment, so the send side of
+  `BatchRaft`/`Raft` runs on its threads.
+- The server routes the `Raft` and `BatchRaft` method paths to the same
+  environment with `ServerBuilder::route_methods`. gRPC Core binds these calls
+  to its completion queues before any handler runs. The receive side cannot be
+  moved later in cloud_server, because completions of a call always arrive on
+  the completion queue it was bound to.
+- The environment is non-listening, so it never accepts connections.
+  Incoming Raft streams are not balanced across its threads.
+- Wire format and addresses do not change. Each store isolates only its own
+  send and receive sides, so the setting can be rolled out store by store.
+- Threads are named `grpc-raft` and have their own load statistics, which
+  RaftClient batching reads. gRPC Core socket polling may still be shared,
+  depending on the polling engine.
 
 ### Raft message send sequence (simplified)
 This illustrates the interaction between rfstore and RaftClient.

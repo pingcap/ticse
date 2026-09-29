@@ -107,7 +107,7 @@ use tikv_util::{
     quota_limiter::{QuotaLimitConfigManager, QuotaLimiter},
     sys::{
         SysQuota, register_memory_usage_high_water,
-        thread::{GRPC_SERVER_THREAD, StdThreadBuildWrapper, ThreadBuildWrapper},
+        thread::{GRPC_RAFT_THREAD, GRPC_SERVER_THREAD, StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
     time::{Duration, Instant, Monitor},
@@ -354,23 +354,13 @@ impl TikvServer {
             SecurityManager::new(&config.security)
                 .unwrap_or_else(|e| fatal!("failed to create security manager: {}", e)),
         );
-        let props = tikv_util::thread_group::current_properties();
         let env = Arc::new(
-            EnvBuilder::new()
-                .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
-                .after_start(move || {
-                    tikv_util::thread_group::set_properties(props.clone());
-                    // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
-                    unsafe {
-                        tikv_alloc::add_thread_memory_accessor();
-                    };
-                    tikv_alloc::thread_allocate_exclusive_arena().unwrap();
-                })
-                .before_stop(|| {
-                    tikv_alloc::remove_thread_memory_accessor();
-                })
-                .build(),
+            with_tikv_thread_hooks(
+                EnvBuilder::new()
+                    .cq_count(config.server.grpc_concurrency)
+                    .name_prefix(thd_name!(GRPC_SERVER_THREAD)),
+            )
+            .build(),
         );
         let pd_client =
             TikvServer::connect_to_pd_cluster(config, env.clone(), Arc::clone(&security_mgr));
@@ -1145,6 +1135,7 @@ impl TikvServer {
         ));
 
         // Create server
+        let raft_grpc_env = build_raft_grpc_env(&server_config.value());
         let server = Server::new(
             node.id(),
             &server_config,
@@ -1154,6 +1145,7 @@ impl TikvServer {
             self.router.clone(),
             self.resolver.clone(),
             self.env.clone(),
+            raft_grpc_env,
             unified_read_pool,
             debug_thread_pool,
             check_leader_scheduler,
@@ -2184,6 +2176,40 @@ fn _get_store_regions(
         };
     }
     None
+}
+
+/// Makes the polling threads of `builder` join the current thread group and
+/// use exclusive allocator arenas, like other TiKV threads.
+fn with_tikv_thread_hooks(builder: EnvBuilder) -> EnvBuilder {
+    let props = tikv_util::thread_group::current_properties();
+    builder
+        .after_start(move || {
+            tikv_util::thread_group::set_properties(props.clone());
+            // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
+            unsafe {
+                tikv_alloc::add_thread_memory_accessor();
+            };
+            tikv_alloc::thread_allocate_exclusive_arena().unwrap();
+        })
+        .before_stop(|| {
+            tikv_alloc::remove_thread_memory_accessor();
+        })
+}
+
+/// Builds the gRPC environment dedicated to Raft messages, or returns `None`
+/// if `server.raft-grpc-concurrency` is 0.
+///
+/// Its completion queues are non-listening, so the gRPC server never uses them
+/// to accept connections and they only serve the Raft methods routed to them.
+fn build_raft_grpc_env(config: &ServerConfig) -> Option<Arc<Environment>> {
+    if config.raft_grpc_concurrency == 0 {
+        return None;
+    }
+    let builder = EnvBuilder::new()
+        .cq_count(config.raft_grpc_concurrency)
+        .non_listening(true)
+        .name_prefix(thd_name!(GRPC_RAFT_THREAD));
+    Some(Arc::new(with_tikv_thread_hooks(builder).build()))
 }
 
 /// Various sanity-checks and logging before running a server.

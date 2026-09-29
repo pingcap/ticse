@@ -453,6 +453,12 @@ pub(crate) fn remove_thread_name_from_map() {
 /// Thread prefix for gRPC server worker threads.
 pub const GRPC_SERVER_THREAD: &str = "grpc-server";
 
+/// Thread prefix for gRPC threads dedicated to Raft messages.
+///
+/// It must not start with [`GRPC_SERVER_THREAD`], otherwise these threads are
+/// counted in the load of the gRPC server threads.
+pub const GRPC_RAFT_THREAD: &str = "grpc-raft";
+
 /// Thread prefix for unified read pool worker threads.
 pub const UNIFIED_READ_POOL_THREAD: &str = "unified-read-pool";
 
