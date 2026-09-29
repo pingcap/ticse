@@ -1068,7 +1068,7 @@ pub struct Config {
     /// IA is disabled unless both capacities are explicitly nonzero, a data
     /// directory is set, and remote cop is enabled.
     #[serde(
-        default = "worker_ia_defaults",
+        default = "IaConfig::disabled",
         deserialize_with = "deserialize_worker_ia"
     )]
     pub ia: IaConfig,
@@ -1084,12 +1084,6 @@ pub struct Config {
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
 }
 
-// Keep all worker-specific IA defaults in one place for both direct
-// construction and deserialization, including empty or partial [ia] tables.
-fn worker_ia_defaults() -> IaConfig {
-    IaConfig::disabled()
-}
-
 fn deserialize_worker_ia<'de, D>(deserializer: D) -> Result<IaConfig, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1097,7 +1091,7 @@ where
     use serde::de::Error;
 
     let supplied: toml::value::Table = serde::Deserialize::deserialize(deserializer)?;
-    let mut defaults = toml::Value::try_from(worker_ia_defaults()).map_err(D::Error::custom)?;
+    let mut defaults = toml::Value::try_from(IaConfig::disabled()).map_err(D::Error::custom)?;
     // IaConfig is a struct whose fields serialize to a TOML table. Overlay only
     // supplied keys so explicit zero and false values override the defaults too.
     defaults
@@ -1140,7 +1134,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
-            ia: worker_ia_defaults(),
+            ia: IaConfig::disabled(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
