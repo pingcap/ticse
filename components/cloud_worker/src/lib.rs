@@ -1065,8 +1065,9 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
-    /// ia.disk_cap > 0`.
+    /// IA is disabled unless both capacities are explicitly nonzero, a data
+    /// directory is set, and remote cop is enabled.
+    #[serde(deserialize_with = "deserialize_ia_config")]
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1078,6 +1079,31 @@ pub struct Config {
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
+}
+
+// Worker capacities default to zero even for an empty or partial [ia] table.
+// All other IA fields keep their shared defaults and deserialization rules.
+fn deserialize_ia_config<'de, D>(deserializer: D) -> Result<IaConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    struct WorkerIaConfig {
+        #[serde(default)]
+        mem_cap: AbsoluteOrPercentSize,
+        #[serde(default)]
+        disk_cap: AbsoluteOrPercentSize,
+        #[serde(flatten)]
+        config: IaConfig,
+    }
+
+    let cfg: WorkerIaConfig = serde::Deserialize::deserialize(deserializer)?;
+    Ok(IaConfig {
+        mem_cap: cfg.mem_cap,
+        disk_cap: cfg.disk_cap,
+        ..cfg.config
+    })
 }
 
 impl Default for Config {
@@ -1113,7 +1139,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
-            ia: IaConfig::default(),
+            ia: IaConfig::disabled(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
@@ -1260,6 +1286,89 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_ia_defaults_remain_disabled() {
+        let mut default = Config::default();
+        default.data_dir = "worker-data".to_owned();
+        assert!(default.is_remote_cop_enabled());
+        assert_eq!(default.ia, IaConfig::disabled());
+        assert!(!default.is_ia_enabled());
+
+        for ia in ["", "[ia]", "[ia]\ncache-cap-to-total-data-size-ratio = 0.1"] {
+            let cfg: Config = toml::from_str(&format!("data-dir = 'worker-data'\n{ia}")).unwrap();
+            assert!(cfg.ia.mem_cap.is_zero(), "{}", ia);
+            assert!(cfg.ia.disk_cap.is_zero(), "{}", ia);
+            assert!(!cfg.is_ia_enabled(), "{}", ia);
+        }
+    }
+
+    #[test]
+    fn test_ia_explicit_capacities_control_enablement() {
+        for (caps, mem_cap, disk_cap, enabled) in [
+            ("mem-cap = '1GiB'", "1GiB", "0B", false),
+            ("disk-cap = '10GiB'", "0B", "10GiB", false),
+            ("mem-cap = '0B'\ndisk-cap = '10GiB'", "0B", "10GiB", false),
+            ("mem-cap = '1GiB'\ndisk-cap = '0B'", "1GiB", "0B", false),
+            (
+                "mem-cap = '1GiB'\ndisk-cap = '10GiB'",
+                "1GiB",
+                "10GiB",
+                true,
+            ),
+            ("mem-cap = '15%'\ndisk-cap = '70%'", "15%", "70%", true),
+        ] {
+            let cfg: Config =
+                toml::from_str(&format!("data-dir = 'worker-data'\n[ia]\n{caps}")).unwrap();
+            assert_eq!(cfg.ia.mem_cap, mem_cap.parse().unwrap(), "{caps}");
+            assert_eq!(cfg.ia.disk_cap, disk_cap.parse().unwrap(), "{caps}");
+            assert_eq!(cfg.is_ia_enabled(), enabled, "{caps}");
+
+            let round_trip: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+            assert_eq!(round_trip.ia, cfg.ia, "{caps}");
+
+            if enabled {
+                let mut without_dir = cfg.clone();
+                without_dir.data_dir.clear();
+                assert!(!without_dir.is_ia_enabled());
+
+                let mut without_remote_cop = cfg;
+                without_remote_cop.addr.clear();
+                without_remote_cop.cop_addr.clear();
+                assert!(!without_remote_cop.is_ia_enabled());
+            }
+        }
+    }
+
+    #[test]
+    fn test_ia_other_settings_are_preserved() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [ia]
+            cache-cap-to-total-data-size-ratio = 0.25
+            remote-read-max-throughput = "64MiB"
+            dynamic-capacity = true
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.ia,
+            IaConfig {
+                cache_cap_to_total_data_size_ratio: 0.25,
+                remote_read_max_throughput: ReadableSize::mb(64),
+                dynamic_capacity: true,
+                ..IaConfig::disabled()
+            }
+        );
+
+        for invalid in [
+            "mem-cap = 'invalid'",
+            "disk-cap = []",
+            "segment-size = 'invalid'",
+        ] {
+            assert!(toml::from_str::<Config>(&format!("[ia]\n{invalid}")).is_err());
+        }
     }
 
     #[test]
