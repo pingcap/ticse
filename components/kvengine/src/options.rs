@@ -196,7 +196,7 @@ impl Default for Options {
             file_gc_compaction_allow_l3: AtomicBool::new(false),
             flow_control: Default::default(),
             txn_file_worker_pool_size: 16,
-            ia: Default::default(),
+            ia: IaConfig::disabled(),
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(false),

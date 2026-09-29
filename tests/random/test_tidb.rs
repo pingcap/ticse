@@ -81,14 +81,14 @@ pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
-const PD_NEXT_GEN_BIN_ENV_KEY: &str = "PD_NEXT_GEN_BIN";
+const PD_NEXTGEN_BIN_ENV_KEY: &str = "PD_NEXTGEN_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
 pub(crate) const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
-const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
+const TIDB_NEXTGEN_BIN_ENV_KEY: &str = "TIDB_NEXTGEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
@@ -214,6 +214,10 @@ fn test_random_with_tidb() {
         for handle in async_handles {
             handle.await.unwrap();
         }
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY).await;
+        }
 
         // Make stats stable
         info!("stop TiDB and schedulers");
@@ -255,7 +259,7 @@ pub(crate) fn prepare_tidb_cluster(
     let pd_bin_env = if !switches.tidb_next_gen {
         PD_BIN_ENV_KEY
     } else {
-        PD_NEXT_GEN_BIN_ENV_KEY
+        PD_NEXTGEN_BIN_ENV_KEY
     };
     let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
@@ -265,7 +269,7 @@ pub(crate) fn prepare_tidb_cluster(
     let tidb_bin_env = if !switches.tidb_next_gen {
         TIDB_BIN_ENV_KEY
     } else {
-        TIDB_NEXT_GEN_BIN_ENV_KEY
+        TIDB_NEXTGEN_BIN_ENV_KEY
     };
     let tidb_bin = std::env::var(tidb_bin_env).expect("env TIDB_BIN is not set");
     let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)

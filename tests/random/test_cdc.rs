@@ -13,14 +13,14 @@ use test_cloud_server::{
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{CDC_BIN_ENV_KEY, CdcServer, CdcServerConfig, validate_cdc_binary},
+    ticdc::{CdcServer, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
 };
 use test_pd_client::PdClientExt;
 use tikv_util::{info, time::Instant};
 
-use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
+use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::*, *};
 
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -59,7 +59,7 @@ fn test_random_cdc() {
     let _guard = runtime.enter();
 
     // Validate the external binaries required by the CDC scenario.
-    let cdc_bin = std::env::var(CDC_BIN_ENV_KEY).expect("env CDC_BIN is not set");
+    let cdc_bin = std::env::var("CDC_NEXTGEN_BIN").expect("env CDC_NEXTGEN_BIN is not set");
     validate_cdc_binary(&cdc_bin);
     let tidb_bin = PathBuf::from(
         std::env::var(crate::test_tidb::TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set"),
@@ -402,7 +402,7 @@ async fn prepare_tpcc_for_keyspace(
 
     let tpc = new_tpcc(case, tpc_bin);
     tpc.prepare(TPCC_THREADS).await.unwrap();
-    tpc.check().await.unwrap();
+    tpc.check(false).await.unwrap();
 }
 
 async fn check_tpcc_for_keyspace(
@@ -412,7 +412,7 @@ async fn check_tpcc_for_keyspace(
 ) {
     let lock = keyspace_manager.get_keyspace_lock(case.keyspace_id);
     let _guard = lock.shared_lock().await;
-    new_tpcc(case, tpc_bin).check().await.unwrap();
+    new_tpcc(case, tpc_bin).check(false).await.unwrap();
 }
 
 fn spawn_tpcc_for_keyspace(
@@ -435,7 +435,7 @@ fn spawn_tpcc_for_keyspace(
                 .await
                 .unwrap();
             TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-            tpc.check().await.unwrap();
+            tpc.check(true).await.unwrap();
         }
         info!("cdc tpcc workload exit"; "keyspace_id" => case.keyspace_id, "dur" => ?start_time.saturating_elapsed());
     })
@@ -470,6 +470,7 @@ fn new_tpcc(case: &CdcKeyspaceCase, tpc_bin: &str) -> Tpc {
         .password(&case.upstream_conn.password)
         .db(&case.tpcc_database)
         .warehouses(TPCC_WAREHOUSES)
-        .max_procs(TPCC_MAX_PROCS);
+        .max_procs(TPCC_MAX_PROCS)
+        .command_timeout(tpcc_command_timeout());
     tpc
 }

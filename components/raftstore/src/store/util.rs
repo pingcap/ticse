@@ -1397,6 +1397,9 @@ pub struct RegionReadProgressCore {
     leader_info: LocalLeaderInfo,
     // `pending_items` is a *sorted* list of `(apply_index, safe_ts)` item
     pending_items: VecDeque<ReadState>,
+    // The max length of `pending_items`. The capacity grows on demand because
+    // most peers of a store with many small regions rarely queue an item.
+    pending_items_cap: usize,
     // After the region commit merged, the region's key range is extended and the region's
     // `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`, and start reject stale
     // `read_state` item with index smaller than `last_merge_index` to avoid `safe_ts` undo the
@@ -1480,7 +1483,8 @@ impl RegionReadProgressCore {
             applied_index,
             read_state: ReadState::default(),
             leader_info: LocalLeaderInfo::new(region),
-            pending_items: VecDeque::with_capacity(cap),
+            pending_items: VecDeque::new(),
+            pending_items_cap: cap,
             last_merge_index: 0,
             pause: is_witness,
             discard: is_witness,
@@ -1580,7 +1584,7 @@ impl RegionReadProgressCore {
     }
 
     fn push_back(&mut self, item: ReadState) {
-        if self.pending_items.len() >= self.pending_items.capacity() {
+        if self.pending_items.len() >= self.pending_items_cap {
             // Stepping by one to evently remove pending items, so the follower can keep
             // the old items and use them to update the `safe_ts` even when the follower
             // not catch up new enough data

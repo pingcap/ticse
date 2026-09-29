@@ -568,6 +568,16 @@ fn test_random_replication() {
         }
     }
 
+    if switches.tpc_switch_on {
+        let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+        runtime.block_on(test_tpc::final_check_tpcc(
+            &tc,
+            &keyspace_manager,
+            &tpc_bin,
+            TPCC_WORKLOAD_CONCURRENCY,
+        ));
+    }
+
     // Verify.
     let verify_ts = client.get_ts().into_inner();
     sync_differ.must_wait_sync_to(
