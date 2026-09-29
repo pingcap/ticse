@@ -48,7 +48,7 @@ use tikv_util::{
     Either,
     codec::Error as CodecError,
     config::VersionTrack,
-    sys::thread::{GRPC_SERVER_THREAD, ThreadBuildWrapper},
+    sys::thread::{GRPC_RAFT_THREAD, GRPC_SERVER_THREAD, ThreadBuildWrapper},
     timer::GLOBAL_TIMER_HANDLE,
     worker::Scheduler,
     yatp_pool::ScalableTokioRuntime,
@@ -66,6 +66,11 @@ const LOAD_STATISTICS_SLOTS: usize = 4;
 const LOAD_STATISTICS_INTERVAL: Duration = Duration::from_millis(100);
 pub const READPOOL_NORMAL_THREAD_PREFIX: &str = "store-read-norm";
 pub const STATS_THREAD_PREFIX: &str = "transport-stats";
+
+/// Paths of the gRPC methods that carry Raft messages between stores.
+///
+/// kvproto keeps its method descriptors private, so the paths are spelled out.
+const RAFT_METHODS: &[&str] = &["/tikvpb.Tikv/Raft", "/tikvpb.Tikv/BatchRaft"];
 
 fn duration_to_i32_ms(duration: Duration) -> Option<i32> {
     let ms = duration.as_millis();
@@ -138,12 +143,20 @@ impl From<RaftServerError> for Error {
 
 pub type Result<T> = result::Result<T, Error>;
 
+/// The gRPC environment dedicated to Raft messages, see
+/// `server.raft-grpc-concurrency`.
+struct RaftGrpcEnv {
+    env: Arc<Environment>,
+    thread_load: Arc<ThreadLoadPool>,
+}
+
 /// The TiKV server
 ///
 /// It hosts various internal components, including gRPC, the raftstore router
 /// and a snapshot worker.
 pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> {
     env: Arc<Environment>,
+    raft_grpc: Option<RaftGrpcEnv>,
     /// A GrpcServer builder or a GrpcServer.
     ///
     /// If the listening port is configured, the server will be started lazily.
@@ -175,6 +188,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         raft_router: T,
         resolver: S,
         env: Arc<Environment>,
+        raft_grpc_env: Option<Arc<Environment>>,
         read_pool: ReadPool,
         debug_thread_pool: Arc<Runtime>,
         check_leader_scheduler: Option<Scheduler<CheckLeaderTask>>,
@@ -197,6 +211,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let grpc_thread_load = Arc::new(ThreadLoadPool::with_threshold(
             cfg.value().heavy_load_threshold,
         ));
+        let raft_grpc = raft_grpc_env.map(|env| RaftGrpcEnv {
+            env,
+            thread_load: Arc::new(ThreadLoadPool::with_threshold(
+                cfg.value().heavy_load_threshold,
+            )),
+        });
 
         let health_feedback_interval = if cfg.value().health_feedback_interval.0.is_zero() {
             None
@@ -257,23 +277,31 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service))
                 .register_service(create_health(health_controller.get_grpc_health_service()));
+            if let Some(raft_grpc) = &raft_grpc {
+                sb = sb.route_methods(raft_grpc.env.clone(), RAFT_METHODS);
+            }
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)
         };
 
+        let (raft_client_env, raft_client_load) = match &raft_grpc {
+            Some(raft_grpc) => (raft_grpc.env.clone(), raft_grpc.thread_load.clone()),
+            None => (env.clone(), grpc_thread_load.clone()),
+        };
         let conn_builder = ConnectionBuilder::new(
-            env.clone(),
+            raft_client_env,
             cfg.clone(),
             security_mgr.clone(),
             resolver,
             raft_router.clone(),
-            grpc_thread_load.clone(),
+            raft_client_load,
         );
         let raft_client = RaftClient::new(conn_builder);
         let trans = ServerTransport::new(raft_client);
 
         let svr = Server {
             env: Arc::clone(&env),
+            raft_grpc,
             builder_or_server: Some(builder),
             grpc_mem_quota: mem_quota,
             local_addr: addr,
@@ -351,6 +379,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             let tl = Arc::clone(&self.grpc_thread_load);
             ThreadLoadStatistics::new(LOAD_STATISTICS_SLOTS, GRPC_SERVER_THREAD, tl)
         };
+        let mut raft_grpc_load_stats = self.raft_grpc.as_ref().map(|raft_grpc| {
+            let tl = Arc::clone(&raft_grpc.thread_load);
+            ThreadLoadStatistics::new(LOAD_STATISTICS_SLOTS, GRPC_RAFT_THREAD, tl)
+        });
         if let Some(ref p) = self.stats_pool {
             let mut delay = self
                 .timer
@@ -359,6 +391,9 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             p.spawn(async move {
                 while let Some(Ok(i)) = delay.next().await {
                     grpc_load_stats.record(i);
+                    if let Some(stats) = raft_grpc_load_stats.as_mut() {
+                        stats.record(i);
+                    }
                 }
             });
         };
@@ -408,14 +443,131 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::CString, sync::Arc, time::Duration};
+    use std::{
+        collections::HashMap,
+        ffi::CString,
+        sync::{Arc, mpsc},
+        thread,
+        time::Duration,
+    };
 
-    use futures::executor::block_on;
-    use grpcio::{ChannelBuilder, ConnectivityState, EnvBuilder, ServerBuilder};
+    use futures::{SinkExt, TryStreamExt, executor::block_on, future};
+    use grpcio::{
+        ChannelBuilder, ClientStreamingSink, ConnectivityState, EnvBuilder, RequestStream,
+        RpcContext, ServerBuilder, UnarySink, WriteFlags,
+    };
     use grpcio_health::{HealthClient, create_health, proto::HealthCheckRequest};
     use health_controller::HealthController;
+    use kvproto::{
+        kvrpcpb::{GetRequest, GetResponse},
+        raft_serverpb::{Done, RaftMessage},
+        tikvpb::{BatchRaftMessage, Tikv, TikvClient, create_tikv},
+    };
+    use tikv_util::sys::thread::{GRPC_RAFT_THREAD, GRPC_SERVER_THREAD};
 
-    use super::duration_to_i32_ms;
+    use super::{RAFT_METHODS, duration_to_i32_ms};
+
+    /// A Tikv service that reports the thread handling each call.
+    #[derive(Clone)]
+    struct ThreadRecorder {
+        tx: mpsc::Sender<(&'static str, String)>,
+    }
+
+    impl ThreadRecorder {
+        fn record(&self, method: &'static str) {
+            let thread_name = thread::current().name().unwrap_or_default().to_owned();
+            self.tx.send((method, thread_name)).unwrap();
+        }
+    }
+
+    impl Tikv for ThreadRecorder {
+        fn kv_get(&mut self, ctx: RpcContext<'_>, _: GetRequest, sink: UnarySink<GetResponse>) {
+            self.record("KvGet");
+            ctx.spawn(async move {
+                let _ = sink.success(GetResponse::default()).await;
+            });
+        }
+
+        fn raft(
+            &mut self,
+            ctx: RpcContext<'_>,
+            stream: RequestStream<RaftMessage>,
+            sink: ClientStreamingSink<Done>,
+        ) {
+            self.record("Raft");
+            ctx.spawn(async move {
+                let _ = stream.try_for_each(|_| future::ok(())).await;
+                let _ = sink.success(Done::default()).await;
+            });
+        }
+
+        fn batch_raft(
+            &mut self,
+            ctx: RpcContext<'_>,
+            stream: RequestStream<BatchRaftMessage>,
+            sink: ClientStreamingSink<Done>,
+        ) {
+            self.record("BatchRaft");
+            ctx.spawn(async move {
+                let _ = stream.try_for_each(|_| future::ok(())).await;
+                let _ = sink.success(Done::default()).await;
+            });
+        }
+    }
+
+    #[test]
+    fn test_raft_methods_served_by_raft_grpc_threads() {
+        let env = Arc::new(
+            EnvBuilder::new()
+                .cq_count(1)
+                .name_prefix(GRPC_SERVER_THREAD)
+                .build(),
+        );
+        let raft_env = Arc::new(
+            EnvBuilder::new()
+                .cq_count(1)
+                .non_listening(true)
+                .name_prefix(GRPC_RAFT_THREAD)
+                .build(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut server = ServerBuilder::new(env.clone())
+            .register_service(create_tikv(ThreadRecorder { tx }))
+            .route_methods(raft_env, RAFT_METHODS)
+            .bind("127.0.0.1", 0)
+            .build()
+            .unwrap();
+        let addr = server
+            .bind_addrs()
+            .next()
+            .map(|(host, port)| format!("{}:{}", host, port))
+            .unwrap();
+        server.start();
+        let client = TikvClient::new(ChannelBuilder::new(env).connect(&addr));
+
+        let (mut sink, receiver) = client.batch_raft().unwrap();
+        block_on(async {
+            let msg = BatchRaftMessage::default();
+            sink.send((msg, WriteFlags::default())).await.unwrap();
+            sink.close().await.unwrap();
+            receiver.await.unwrap();
+        });
+        let (mut sink, receiver) = client.raft().unwrap();
+        block_on(async {
+            let msg = RaftMessage::default();
+            sink.send((msg, WriteFlags::default())).await.unwrap();
+            sink.close().await.unwrap();
+            receiver.await.unwrap();
+        });
+        client.kv_get(&GetRequest::default()).unwrap();
+
+        let served_by: HashMap<_, _> = rx.try_iter().collect();
+        assert_eq!(served_by.len(), 3, "{:?}", served_by);
+        assert!(served_by["BatchRaft"].starts_with(GRPC_RAFT_THREAD));
+        assert!(served_by["Raft"].starts_with(GRPC_RAFT_THREAD));
+        assert!(served_by["KvGet"].starts_with(GRPC_SERVER_THREAD));
+        server.shutdown();
+    }
 
     #[test]
     fn test_grpc_connection_idle_closes() {

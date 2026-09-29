@@ -91,6 +91,7 @@ fn test_serde_custom_tikv_config() {
         grpc_compression_type: GrpcCompressionType::Gzip,
         raft_client_grpc_compression_type: GrpcCompressionType::None,
         grpc_concurrency: 123,
+        raft_grpc_concurrency: 12,
         grpc_concurrent_stream: 1_234,
         grpc_memory_pool_quota: ReadableSize(123_456),
         grpc_raft_conn_num: 123,

@@ -40,8 +40,8 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/hujiatao0/grpc-rs", rev = "b78542032f7f7eabd42bc4457ebc3d51efe2e266", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs", rev = "b78542032f7f7eabd42bc4457ebc3d51efe2e266", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
@@ -135,8 +135,8 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { version = "0.10", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { version = "0.10", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/hujiatao0/grpc-rs", rev = "b78542032f7f7eabd42bc4457ebc3d51efe2e266", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs", rev = "b78542032f7f7eabd42bc4457ebc3d51efe2e266", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
