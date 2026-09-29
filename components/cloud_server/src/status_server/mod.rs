@@ -2428,17 +2428,13 @@ impl StatusServer {
                 );
 
                 keyspace_shards
-                    .iter()
-                    .map(|r| *r)
+                    .into_iter()
                     .filter_map(|shard_id| ctx.kvengine.get_shard(shard_id))
                     .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
                     .map(|shard| shard.id)
                     .collect::<Vec<_>>()
             } else {
                 keyspace_shards
-                    .iter()
-                    .map(|shard_id| *shard_id)
-                    .collect::<Vec<_>>()
             }
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
@@ -2535,7 +2531,7 @@ impl StatusServer {
             ));
         };
         let mut table_key = Vec::new();
-        for shard_id in ks_shards.iter().map(|r| *r) {
+        for shard_id in ks_shards {
             let Some(shard) = ctx.kvengine.get_shard(shard_id) else {
                 continue;
             };
