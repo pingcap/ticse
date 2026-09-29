@@ -5,7 +5,7 @@ use std::{future::Future, path::PathBuf, str::FromStr, sync::atomic::Ordering, t
 use test_cloud_server::{keyspace::KeyspaceManager, tidb::TidbCluster, tpc::Tpc};
 use tikv_util::{config::ReadableDuration, info, time::Instant};
 
-use crate::{Running, TPCC_COUNTER, env_param};
+use crate::{Running, TPCC_COUNTER, env_param, test_tidb::tidb_pool_options};
 
 const TPCC_WAREHOUSES: usize = 2;
 const TPCC_MAX_PROCS: usize = 1;
@@ -65,7 +65,7 @@ pub(crate) async fn prepare_tpcc(
                     .command_timeout(tpcc_command_timeout());
 
                 let conn_string = params.conn_string("test");
-                let pool = sqlx::MySqlPool::connect(&conn_string).await.unwrap();
+                let pool = tidb_pool_options().connect(&conn_string).await.unwrap();
 
                 info!("{} prepare_tpcc", tag; "use_txn_file" => use_txn_file);
 
