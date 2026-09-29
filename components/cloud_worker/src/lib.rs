@@ -1067,7 +1067,10 @@ pub struct Config {
 
     /// IA is disabled unless both capacities are explicitly nonzero, a data
     /// directory is set, and remote cop is enabled.
-    #[serde(deserialize_with = "deserialize_ia_config")]
+    #[serde(
+        default = "worker_ia_defaults",
+        deserialize_with = "deserialize_worker_ia"
+    )]
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1081,29 +1084,27 @@ pub struct Config {
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
 }
 
-// Worker capacities default to zero even for an empty or partial [ia] table.
-// All other IA fields keep their shared defaults and deserialization rules.
-fn deserialize_ia_config<'de, D>(deserializer: D) -> Result<IaConfig, D::Error>
+// Keep all worker-specific IA defaults in one place for both direct
+// construction and deserialization, including empty or partial [ia] tables.
+fn worker_ia_defaults() -> IaConfig {
+    IaConfig::disabled()
+}
+
+fn deserialize_worker_ia<'de, D>(deserializer: D) -> Result<IaConfig, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "kebab-case")]
-    struct WorkerIaConfig {
-        #[serde(default)]
-        mem_cap: AbsoluteOrPercentSize,
-        #[serde(default)]
-        disk_cap: AbsoluteOrPercentSize,
-        #[serde(flatten)]
-        config: IaConfig,
-    }
+    use serde::de::Error;
 
-    let cfg: WorkerIaConfig = serde::Deserialize::deserialize(deserializer)?;
-    Ok(IaConfig {
-        mem_cap: cfg.mem_cap,
-        disk_cap: cfg.disk_cap,
-        ..cfg.config
-    })
+    let supplied: toml::value::Table = serde::Deserialize::deserialize(deserializer)?;
+    let mut defaults = toml::Value::try_from(worker_ia_defaults()).map_err(D::Error::custom)?;
+    // IaConfig is a struct whose fields serialize to a TOML table. Overlay only
+    // supplied keys so explicit zero and false values override the defaults too.
+    defaults
+        .as_table_mut()
+        .ok_or_else(|| D::Error::custom("worker IA defaults must serialize to a table"))?
+        .extend(supplied);
+    defaults.try_into().map_err(D::Error::custom)
 }
 
 impl Default for Config {
@@ -1139,7 +1140,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
-            ia: IaConfig::disabled(),
+            ia: worker_ia_defaults(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
@@ -1301,6 +1302,9 @@ mod tests {
             assert!(cfg.ia.mem_cap.is_zero(), "{}", ia);
             assert!(cfg.ia.disk_cap.is_zero(), "{}", ia);
             assert!(!cfg.is_ia_enabled(), "{}", ia);
+            if ia.is_empty() || ia == "[ia]" {
+                assert_eq!(cfg.ia, default.ia);
+            }
         }
     }
 
@@ -1349,6 +1353,9 @@ mod tests {
             cache-cap-to-total-data-size-ratio = 0.25
             remote-read-max-throughput = "64MiB"
             dynamic-capacity = true
+            disable-sync-read = false
+            dfs-concurrency = 0
+            sync-read-timeout = "2s"
             "#,
         )
         .unwrap();
@@ -1358,6 +1365,9 @@ mod tests {
                 cache_cap_to_total_data_size_ratio: 0.25,
                 remote_read_max_throughput: ReadableSize::mb(64),
                 dynamic_capacity: true,
+                disable_sync_read: false,
+                dfs_concurrency: 0,
+                sync_read_timeout: ReadableDuration::secs(2),
                 ..IaConfig::disabled()
             }
         );
@@ -1366,6 +1376,9 @@ mod tests {
             "mem-cap = 'invalid'",
             "disk-cap = []",
             "segment-size = 'invalid'",
+            "dynamic-capacity = 'false'",
+            "dfs-concurrency = -1",
+            "sync-read-timeout = false",
         ] {
             toml::from_str::<Config>(&format!("[ia]\n{invalid}")).unwrap_err();
         }
