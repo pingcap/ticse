@@ -10615,6 +10615,7 @@ dependencies = [
  "tidb_query_expr",
  "tikv",
  "tikv-client",
+ "tikv_alloc",
  "tikv_kv",
  "tikv_util",
  "time 0.1.43",

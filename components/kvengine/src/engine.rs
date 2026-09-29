@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -20,7 +20,7 @@ use bytes::BufMut;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
-use dashmap::{DashMap, DashSet};
+use dashmap::DashMap;
 use fail::fail_point;
 use file_system::IoRateLimiter;
 use fslock;
@@ -490,11 +490,17 @@ impl Engine {
     }
 }
 
+/// The shard IDs of a keyspace.
+///
+/// Each keyspace has its own lock, so operations on different keyspaces never
+/// contend. Readers take a snapshot and don't hold the lock while processing
+/// the shards, which can be thousands for a large keyspace.
+type KeyspaceShardIds = RwLock<HashSet<u64 /* shard_id */>>;
+
 pub struct EngineCore {
     pub(crate) engine_id: AtomicU64,
     pub(crate) shards: papaya::HashMap<u64, Arc<Shard>>,
-    pub(crate) keyspace_shards:
-        DashMap<u32 /* keyspace id */, Arc<DashSet<u64 /* shard_id */>>>,
+    pub(crate) keyspace_shards: DashMap<u32 /* keyspace id */, Arc<KeyspaceShardIds>>,
     pub opts: Arc<Options>,
     pub per_keyspace_configs: Arc<HashMap<u32, PerKeyspaceConfig>>,
     pub(crate) flush_tx: mpsc::Sender<FlushMsg>,
@@ -831,13 +837,8 @@ impl EngineCore {
         let x = shards.remove(&shard_id).cloned();
         drop(shards);
         if let Some(shard) = x {
-            let keyspace_id = shard.keyspace_id;
-            let shards_entry = self
-                .keyspace_shards
-                .get(&keyspace_id)
-                .map(|r| r.value().clone());
-            if let Some(shards) = shards_entry {
-                shards.remove(&shard_id);
+            if let Some(shards) = self.keyspace_shard_ids(shard.keyspace_id) {
+                shards.wl().remove(&shard_id);
             }
 
             self.encryption_key_manager
@@ -849,7 +850,7 @@ impl EngineCore {
 
     pub fn remove_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
         let (_, shards) = self.keyspace_shards.remove(&keyspace_id)?;
-        let shard_ids: Vec<u64> = shards.iter().map(|r| *r).collect();
+        let shard_ids: Vec<u64> = shards.rl().iter().copied().collect();
 
         let shards = self.shards.pin();
         for shard_id in &shard_ids {
@@ -880,19 +881,23 @@ impl EngineCore {
     // `insert_keyspace_shard` is used by `insert_shard` and using entry to insert
     // shard in `split` and `ingest`.
     pub fn insert_keyspace_shard(&self, keyspace_id: u32, shard_id: u64) {
-        if let Some(shards) = self.get_keyspace_shards(keyspace_id) {
-            shards.insert(shard_id);
-            return;
-        }
-        let shards_entry = self
-            .keyspace_shards
-            .entry(keyspace_id)
-            .or_insert_with(|| Arc::new(DashSet::default()))
-            .clone();
-        shards_entry.insert(shard_id);
+        let shards = match self.keyspace_shard_ids(keyspace_id) {
+            Some(shards) => shards,
+            None => self.keyspace_shards.entry(keyspace_id).or_default().clone(),
+        };
+        shards.wl().insert(shard_id);
     }
 
-    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Arc<DashSet<u64>>> {
+    /// Returns a snapshot of the shard IDs of the keyspace.
+    pub fn get_keyspace_shards(&self, keyspace_id: u32) -> Option<Vec<u64>> {
+        let shards = self.keyspace_shard_ids(keyspace_id)?;
+        let shard_ids = shards.rl().iter().copied().collect();
+        Some(shard_ids)
+    }
+
+    /// Clones the keyspace entry so the map lock is released before the
+    /// keyspace lock is taken.
+    fn keyspace_shard_ids(&self, keyspace_id: u32) -> Option<Arc<KeyspaceShardIds>> {
         self.keyspace_shards
             .get(&keyspace_id)
             .map(|r| r.value().clone())
@@ -1909,6 +1914,28 @@ mod tests {
             parse_file_id_from_path(std::path::Path::new("deadbeefdeadbeef.blob")),
             Some(0xdeadbeefdeadbeef)
         );
+    }
+
+    #[test]
+    fn test_keyspace_shards_returns_detached_snapshot() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+        assert!(engine.get_keyspace_shards(7).is_none());
+        engine.insert_keyspace_shard(7, 100);
+        engine.insert_keyspace_shard(7, 101);
+        engine.insert_keyspace_shard(8, 200);
+
+        let mut shard_ids = engine.get_keyspace_shards(7).unwrap();
+        shard_ids.sort_unstable();
+        assert_eq!(shard_ids, vec![100, 101]);
+        // Later updates don't change a taken snapshot.
+        engine.insert_keyspace_shard(7, 102);
+        assert_eq!(shard_ids.len(), 2);
+
+        let mut removed = engine.remove_keyspace_shards(7).unwrap();
+        removed.sort_unstable();
+        assert_eq!(removed, vec![100, 101, 102]);
+        assert!(engine.get_keyspace_shards(7).is_none());
+        assert_eq!(engine.get_keyspace_shards(8).unwrap(), vec![200]);
     }
 
     #[test]
