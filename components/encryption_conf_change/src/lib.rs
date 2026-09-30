@@ -1948,7 +1948,10 @@ pub async fn sync_region_encryption_meta(
             .map_err(|e| EncryptionSyncError::failed(format!("failed to parse response: {}", e)));
     }
 
-    if status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND {
+    if matches!(
+        status,
+        StatusCode::CONFLICT | StatusCode::NOT_FOUND | StatusCode::SERVICE_UNAVAILABLE
+    ) {
         return Err(EncryptionSyncError::retryable(format!(
             "encryption/sync-latest failed ({}): {}",
             status,

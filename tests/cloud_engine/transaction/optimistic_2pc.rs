@@ -227,6 +227,9 @@ fn test_committed_put_locks_read_through_get_and_batch_get_for_all_value_sizes()
 }
 
 #[test]
+// TODO: remove this ignore after cloud-storage-engine#6439 is fixed and
+// committed-lock read-through is restored for scans.
+#[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
 fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
@@ -301,6 +304,69 @@ fn test_kv_scan_reads_through_committed_put_and_delete_locks() {
             (following_key, b"following".to_vec()),
         ]
     );
+
+    cluster.stop();
+}
+
+#[test]
+// Temporary regression guard for cloud-storage-engine#6439. Remove this test
+// when scan committed-lock read-through is restored.
+fn test_kv_scan_committed_locks_are_temporarily_ignored() {
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+    let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.split_keyspace(keyspace_id);
+
+    let primary_key = i_to_key(1);
+    let locked_key = i_to_key(2);
+    let primary = new_put_mutation(primary_key.clone(), b"primary".to_vec());
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite(
+            primary_key.clone().into(),
+            None,
+            TxnMutations::from_normal(vec![
+                primary.clone(),
+                new_put_mutation(locked_key.clone(), b"locked".to_vec()),
+            ]),
+            start_ts,
+        )
+        .expect("prewrite primary and secondary rows");
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(
+            TxnMutations::from_normal(vec![primary]),
+            start_ts,
+            commit_ts,
+            false,
+        )
+        .expect("commit primary row");
+    must_locked_with_properties(
+        &mut client,
+        &locked_key,
+        &primary_key,
+        start_ts,
+        LockType::Put,
+    );
+
+    let region_id = client.get_region_id(&primary_key);
+    let mut context = client.new_rpc_ctx(region_id, &primary_key).unwrap();
+    context.set_committed_locks(vec![start_ts.into_inner()]);
+    context.set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+    let rpc = client.get_kv_client(context.get_peer().get_store_id());
+    let mut request = ScanRequest::default();
+    request.set_context(context);
+    request.set_start_key(primary_key);
+    request.set_end_key(i_to_key(3));
+    request.set_limit(10);
+    request.set_version(client.get_ts().into_inner());
+
+    let response = rpc.kv_scan(&request).expect("scan with committed lock");
+    assert!(!response.has_region_error(), "{:?}", response);
+    assert!(response.has_error(), "{:?}", response);
+    assert!(response.get_error().has_locked(), "{:?}", response);
+    assert_eq!(response.get_error().get_locked().get_key(), locked_key);
 
     cluster.stop();
 }

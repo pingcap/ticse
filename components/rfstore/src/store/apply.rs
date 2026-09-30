@@ -463,6 +463,15 @@ impl ChangeSetType {
     }
 }
 
+/// Frees the table of an emptied map holding change sets. Such maps are used
+/// only around split, merge and change set apply, so on a store with many
+/// small regions an idle table of large entries per peer adds up.
+fn release_if_empty<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.is_empty() {
+        map.shrink_to_fit();
+    }
+}
+
 fn is_storage_class_change_set(cs: &kvenginepb::ChangeSet) -> bool {
     cs.get_property_key() == STORAGE_CLASS_KEY
 }
@@ -1780,6 +1789,7 @@ impl Applier {
         // Write the engine before run finish split, or we will get shard not match
         // error.
         let pending_split = self.pending_split.remove(&ctx.exec_log_index);
+        release_if_empty(&mut self.pending_split);
         if pending_split.is_none() {
             return Err(box_err!("split conflict with conf change"));
         }
@@ -1907,6 +1917,7 @@ impl Applier {
             .commit_merge_source_tables
             .remove(&source_id)
             .unwrap_or_else(|| panic!("{} source_id not exists {}", self.tag(), source_id));
+        release_if_empty(&mut self.commit_merge_source_tables);
         let region_ver = self.region.get_region_epoch().get_version();
         ctx.engine.commit_merge(
             self.region_id(),
@@ -2304,6 +2315,7 @@ impl Applier {
             }
 
             if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
+                release_if_empty(&mut self.prepared_change_sets);
                 self.scheduled_change_sets.pop_front();
                 return Some(cs);
             }

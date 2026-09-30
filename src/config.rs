@@ -5168,6 +5168,8 @@ mod tests {
                     num_threads = 4
                     [gcc]
                     batch-keys = 1024
+                    [kvengine.ia]
+                    disk-caap = "90%"
                     [[security.encryption.master-keys]]
                     type = "file"
                 "#,
@@ -5185,6 +5187,7 @@ mod tests {
                 "readpool.unified.min-threads-count".to_owned(),
                 "import.num_threads".to_owned(),
                 "gcc".to_owned(),
+                "kvengine.ia.disk-caap".to_owned(),
                 "security.encryption.master-keys".to_owned(),
             ],
         );
@@ -5437,6 +5440,65 @@ mod tests {
             ),
             RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
         );
+    }
+
+    #[test]
+    fn test_ia_config_missing_and_partial_tables_preserve_defaults() {
+        let default_ia = TikvConfig::default().kvengine.ia;
+        assert_eq!(
+            default_ia.mem_cap,
+            config::AbsoluteOrPercentSize::Percent(15.0)
+        );
+        assert_eq!(
+            default_ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(90.0)
+        );
+        assert!(!default_ia.dynamic_capacity);
+
+        for content in ["", "[kvengine]", "[kvengine.ia]"] {
+            let cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert_eq!(cfg.kvengine.ia, default_ia, "{content}");
+        }
+
+        let cfg: TikvConfig = toml::from_str(
+            r#"
+            [kvengine.ia]
+            cache-cap-to-total-data-size-ratio = 0.1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.kvengine.ia,
+            kvengine::ia::util::IaConfig {
+                cache_cap_to_total_data_size_ratio: 0.1,
+                ..default_ia
+            }
+        );
+    }
+
+    #[test]
+    fn test_ia_config_explicit_overrides_are_preserved() {
+        for (mem_cap, disk_cap) in [
+            ("0B", "0B"),
+            ("10%", "70%"),
+            ("10%", "80%"),
+            ("1GB", "10GB"),
+        ] {
+            for dynamic_capacity in [false, true] {
+                let content = format!(
+                    r#"
+                [kvengine.ia]
+                mem-cap = "{mem_cap}"
+                disk-cap = "{disk_cap}"
+                dynamic-capacity = {dynamic_capacity}
+                "#,
+                );
+                let cfg: TikvConfig = toml::from_str(&content).unwrap();
+                assert_eq!(cfg.kvengine.ia.mem_cap, mem_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.disk_cap, disk_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.dynamic_capacity, dynamic_capacity);
+            }
+        }
     }
 
     #[test]
