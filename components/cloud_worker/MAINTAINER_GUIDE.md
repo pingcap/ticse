@@ -612,17 +612,17 @@ Why a StatefulSet:
 - It avoids complex Deployment rollouts for ephemeral pods.
 
 Shared pool specifics:
-- The pool uses a dedicated StatefulSet and headless Service.
+- aws-shared-cd provisions the StatefulSet and headless Service before `tikv-api`
+  starts and owns images, resources, placement, environment and PVC templates.
+- The scaler requires both resources to exist and only patches the StatefulSet
+  `scale` subresource. Missing resources are errors, never recreated by CSE.
+- Existing shared resources must be imported into deployment state before a CSE
+  upgrade. Dedicated task StatefulSets still use the startup-cached template.
 - Tasks are routed to a specific shared pod to preserve per-task state.
-- The pool scales based on total running tasks and per-pod capacity.
-- The default minimum replica count is zero, so the pool can scale to zero after
-  all shared pods are idle for `shared_idle_pod_expire_sec`; set
-  `worker_scaler.shared_min_replicas = 1` or higher to keep warm replicas.
-- `worker_scaler.shared_sts_config` can override shared-pool pod resources and placement.
-  If it is unset (or invalid), shared pool creation falls back to built-in shared defaults
-  (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`,
-  `storage-size-gb=64`, `worker-num=1`).
-- Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
+- The pool scales based on total running tasks and per-pod capacity, defaulting to
+  zero minimum replicas after all pods are idle for `shared_idle_pod_expire_sec`.
+- Deployment preserves `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`
+  so Kubernetes deletes PVCs for scaled-down replicas.
 
 ### Per-task volume layout
 
