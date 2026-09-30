@@ -34,6 +34,10 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::PackedBackup;
+use tikv_util::{
+    config::{AbsoluteOrPercentSize, ReadableDuration},
+    memory::MemoryQuota,
+};
 use txn_types::TimeStamp;
 
 use crate::error::{Error, Result};
@@ -42,6 +46,30 @@ use crate::error::{Error, Result};
 pub const DEFAULT_PACKED_SCAN_CONCURRENCY: usize = 4;
 
 const PACKED_SCAN_BATCH_TARGET_BYTES: usize = 256 * 1024;
+
+/// Snapshot resource settings for [`PackedBackupReader`].
+///
+/// The strict file memory quota bounds the heap-resident SST `Bytes` held by
+/// the reader's snapshots. It is resolved once when the reader is created and
+/// the same quota is shared across every shard snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedReaderConfig {
+    /// Hard upper bound on heap-resident SST `Bytes`, written as an absolute
+    /// size (e.g. `"10GiB"`) or a percentage of total memory (e.g. `"80%"`).
+    pub strict_file_memory_quota: AbsoluteOrPercentSize,
+    /// Max time a file read waits for the strict file memory quota to free
+    /// before failing.
+    pub strict_file_memory_quota_wait_timeout: ReadableDuration,
+}
+
+impl Default for PackedReaderConfig {
+    fn default() -> Self {
+        Self {
+            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
+            strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
+        }
+    }
+}
 
 /// A read-only view of the snapshot described by one packed backup manifest.
 #[derive(Clone)]
@@ -60,6 +88,8 @@ pub struct PackedBackupReader {
     /// reference their shard by id regardless of the range-ordered position.
     shard_index_by_id: Arc<HashMap<u64, usize>>,
     observation: Arc<PackedReaderObservation>,
+    strict_file_memory_quota: Arc<MemoryQuota>,
+    strict_file_memory_quota_wait_timeout: Duration,
 }
 
 mod observability;
@@ -71,12 +101,14 @@ impl PackedBackupReader {
     /// store that contains every `content_file_refs` object. The legacy master
     /// key is used only for shards carrying the legacy exported-key property;
     /// CMEK shards resolve their keys from the manifest metadata. `snapshot_ts`
-    /// defaults to `backup_ts` and must be in `[safe_ts, backup_ts]`.
+    /// defaults to `backup_ts` and must be in `[safe_ts, backup_ts]`. `config`
+    /// controls the shared snapshot resource limits.
     pub fn new(
         packed: &PackedBackup,
         object_dfs: Arc<dyn Dfs>,
         legacy_master_key: MasterKey,
         snapshot_ts: Option<u64>,
+        config: PackedReaderConfig,
     ) -> Result<Self> {
         if packed.shards.is_empty() {
             return Err(invalid_data("packed backup contains no shards"));
@@ -154,6 +186,9 @@ impl PackedBackupReader {
             }
         }
         let keyspace_id = packed.keyspace_id;
+        let strict_file_memory_quota = Arc::new(MemoryQuota::new(
+            config.strict_file_memory_quota.as_memory_size() as usize,
+        ));
         Ok(Self {
             keyspace_id,
             read_ts: TimeStamp::new(read_ts),
@@ -165,6 +200,8 @@ impl PackedBackupReader {
             shard_metas: shard_metas.into(),
             shard_index_by_id: Arc::new(shard_index_by_id),
             observation: Arc::new(PackedReaderObservation::new(packed)),
+            strict_file_memory_quota,
+            strict_file_memory_quota_wait_timeout: config.strict_file_memory_quota_wait_timeout.0,
         })
     }
 
@@ -291,8 +328,8 @@ impl PackedBackupReader {
             meta_file_cache: new_meta_file_cache(0),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: self.encryption_key_manager.clone(),
-            strict_file_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-            strict_file_memory_quota_wait_timeout: Duration::from_secs(2),
+            strict_file_memory_quota: self.strict_file_memory_quota.clone(),
+            strict_file_memory_quota_wait_timeout: self.strict_file_memory_quota_wait_timeout,
         }
     }
 
@@ -513,6 +550,7 @@ mod tests {
         table::{ChecksumType, InnerKey, SnapVersion, Value, sstable::L0Builder},
     };
     use kvenginepb::{ChangeSet, FileRef, L0Create};
+    use tikv_util::config::ReadableSize;
     use tokio::sync::Barrier;
 
     use super::*;
@@ -646,7 +684,13 @@ mod tests {
     }
 
     fn reader_error(packed: &PackedBackup) -> String {
-        match PackedBackupReader::new(packed, Arc::new(InMemFs::new()), MasterKey::new(&[]), None) {
+        match PackedBackupReader::new(
+            packed,
+            Arc::new(InMemFs::new()),
+            MasterKey::new(&[]),
+            None,
+            PackedReaderConfig::default(),
+        ) {
             Ok(_) => panic!("malformed packed backup was accepted"),
             Err(err) => err.to_string(),
         }
@@ -801,6 +845,7 @@ mod tests {
                 object_dfs.clone(),
                 MasterKey::new(&[]),
                 snapshot_ts,
+                PackedReaderConfig::default(),
             )
             .unwrap();
             assert_eq!(reader.read_ts(), expected_ts);
@@ -822,6 +867,7 @@ mod tests {
                 object_dfs.clone(),
                 MasterKey::new(&[]),
                 Some(snapshot_ts),
+                PackedReaderConfig::default(),
             )
             .err()
             .expect("out-of-range snapshot timestamp must be rejected");
@@ -875,8 +921,14 @@ mod tests {
             read_barrier: Some(Arc::new(Barrier::new(2))),
             barrier_reads: 2,
         });
-        let reader =
-            PackedBackupReader::new(&packed, object_dfs.clone(), master_key, None).unwrap();
+        let reader = PackedBackupReader::new(
+            &packed,
+            object_dfs.clone(),
+            master_key,
+            None,
+            PackedReaderConfig::default(),
+        )
+        .unwrap();
         assert_eq!(
             reader.shard_ranges(b"b", b"d5").unwrap(),
             vec![
@@ -989,9 +1041,14 @@ mod tests {
             read_barrier: None,
             barrier_reads: 0,
         });
-        let reader =
-            PackedBackupReader::new(&packed, object_dfs.clone(), MasterKey::new(&[]), None)
-                .unwrap();
+        let reader = PackedBackupReader::new(
+            &packed,
+            object_dfs.clone(),
+            MasterKey::new(&[]),
+            None,
+            PackedReaderConfig::default(),
+        )
+        .unwrap();
         let mut rows = Vec::new();
         object_dfs
             .get_runtime()
@@ -1048,6 +1105,7 @@ mod tests {
             dfs.clone(),
             MasterKey::new(&[]),
             None,
+            PackedReaderConfig::default(),
         )
         .unwrap();
         for (start, end) in [
@@ -1080,12 +1138,40 @@ mod tests {
             biggest: b"b".to_vec(),
             ..Default::default()
         });
-        let reader =
-            PackedBackupReader::new(&packed, dfs.clone(), MasterKey::new(&[]), None).unwrap();
+        let reader = PackedBackupReader::new(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[]),
+            None,
+            PackedReaderConfig::default(),
+        )
+        .unwrap();
         let err = dfs
             .get_runtime()
             .block_on(collect_scan(&reader, b"a", b"b", |_, _| Ok(())))
             .unwrap_err();
         assert!(err.to_string().contains("no object key for file 99"));
+    }
+
+    #[test]
+    fn test_reader_uses_configured_strict_file_memory_quota() {
+        let config = PackedReaderConfig {
+            strict_file_memory_quota: AbsoluteOrPercentSize::Abs(ReadableSize::mb(16)),
+            strict_file_memory_quota_wait_timeout: ReadableDuration::millis(1234),
+        };
+        let reader = PackedBackupReader::new(
+            &manifest_covering_range(b"a", b"b"),
+            Arc::new(InMemFs::new()),
+            MasterKey::new(&[]),
+            None,
+            config,
+        )
+        .unwrap();
+
+        assert_eq!(reader.strict_file_memory_quota.capacity(), 16 * 1024 * 1024);
+        assert_eq!(
+            reader.strict_file_memory_quota_wait_timeout,
+            Duration::from_millis(1234)
+        );
     }
 }

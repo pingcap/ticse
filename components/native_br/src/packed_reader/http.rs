@@ -324,7 +324,7 @@ mod tests {
     use kvenginepb::{ChangeSet, L0Create, PackedBackup};
     use tokio::net::UnixStream;
 
-    use super::*;
+    use super::{super::PackedReaderConfig, *};
 
     fn test_server(with_missing_file: bool) -> Arc<PackedReaderHttpServer> {
         let keyspace_id = 2;
@@ -368,9 +368,14 @@ mod tests {
         packed.backup_ts = 10;
         packed.shards.push(shard);
         packed.shards.push(next_shard);
-        let reader =
-            PackedBackupReader::new(&packed, Arc::new(InMemFs::new()), MasterKey::new(&[]), None)
-                .unwrap();
+        let reader = PackedBackupReader::new(
+            &packed,
+            Arc::new(InMemFs::new()),
+            MasterKey::new(&[]),
+            None,
+            PackedReaderConfig::default(),
+        )
+        .unwrap();
         Arc::new(PackedReaderHttpServer::new(reader, 2).unwrap())
     }
 

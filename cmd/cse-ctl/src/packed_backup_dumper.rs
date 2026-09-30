@@ -12,9 +12,11 @@ use engine_traits::GetObjectOptions;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
 use native_br::packed_reader::{
-    DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader, http::PackedReaderHttpServer,
+    DEFAULT_PACKED_SCAN_CONCURRENCY, PackedBackupReader, PackedReaderConfig,
+    http::PackedReaderHttpServer,
 };
 use protobuf::Message;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -45,6 +47,17 @@ pub struct PackedBackupDumperArgs {
     /// This limits parallel execution, not the number of live snapshots.
     #[clap(long, default_value_t = DEFAULT_PACKED_SCAN_CONCURRENCY)]
     pub scan_concurrency: usize,
+
+    /// Hard upper bound on heap-resident SST bytes held by scans, written as an
+    /// absolute size (e.g. "10GiB") or a percentage of total memory (e.g.
+    /// "80%").
+    #[clap(long, default_value = "80%")]
+    pub strict_file_memory_quota: AbsoluteOrPercentSize,
+
+    /// Max time a file read waits for `--strict-file-memory-quota` before the
+    /// scan fails.
+    #[clap(long, default_value_t = ReadableDuration::secs(2))]
+    pub strict_file_memory_quota_wait_timeout: ReadableDuration,
 }
 
 /// Serve packed-backup ranges as repeated
@@ -88,7 +101,11 @@ fn initialize_server(args: &PackedBackupDumperArgs) -> Result<PackedReaderHttpSe
     let metadata_key = metadata_object_key(&args.metadata_url, &dfs.get_storage_name())?;
     let packed = load_manifest(dfs.as_ref(), metadata_key)?;
     let legacy_master_key = load_legacy_master_key(dfs.as_ref(), args.legacy_encryption)?;
-    let reader = PackedBackupReader::new(&packed, dfs, legacy_master_key, args.snapshot)?;
+    let config = PackedReaderConfig {
+        strict_file_memory_quota: args.strict_file_memory_quota,
+        strict_file_memory_quota_wait_timeout: args.strict_file_memory_quota_wait_timeout,
+    };
+    let reader = PackedBackupReader::new(&packed, dfs, legacy_master_key, args.snapshot, config)?;
     Ok(PackedReaderHttpServer::new(reader, args.scan_concurrency)?)
 }
 
@@ -223,6 +240,8 @@ mod tests {
             legacy_encryption: false,
             snapshot: None,
             scan_concurrency: 0,
+            strict_file_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
+            strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
         })
         .unwrap_err();
         assert!(

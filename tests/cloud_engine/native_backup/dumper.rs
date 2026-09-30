@@ -8,7 +8,7 @@ use hyper::{Body, Request, StatusCode, body::HttpBody};
 use kvengine::dfs::new_dfs_from_config;
 use native_br::{
     backup::{self, BackupType},
-    packed_reader::{PackedBackupReader, http::PackedReaderHttpServer},
+    packed_reader::{PackedBackupReader, PackedReaderConfig, http::PackedReaderHttpServer},
     packing::{PackContext, PackEnv, offline_pd::OfflinePd},
 };
 use pd_client::pd_control::KeyspaceMeta;
@@ -95,7 +95,14 @@ fn test_dump_real_packed_backup_over_http2_unix_socket() {
     let (_, packed) = runtime.block_on(pack.execute(&backup_path)).unwrap();
 
     // Serve the packed backup through the same native_br HTTP server as cse-ctl.
-    let reader = PackedBackupReader::new(&packed, content_dfs, MasterKey::new(&[]), None).unwrap();
+    let reader = PackedBackupReader::new(
+        &packed,
+        content_dfs,
+        MasterKey::new(&[]),
+        None,
+        PackedReaderConfig::default(),
+    )
+    .unwrap();
     let server = PackedReaderHttpServer::new(reader, 2).unwrap();
     let socket_dir = TempDir::new().unwrap();
     let socket_path = socket_dir.path().join("packed.sock");

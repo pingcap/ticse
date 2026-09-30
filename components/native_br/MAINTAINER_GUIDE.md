@@ -179,7 +179,9 @@ number of snapshots retained by tasks waiting on I/O or HTTP backpressure.
 `cse-ctl packed-backup-dumper` loads one fixed metadata path, manifest, legacy master key, and
 reader before starting native_br's `PackedReaderHttpServer`. Its optional
 `--snapshot` argument selects a timestamp in the manifest's inclusive
-`[safe_ts, backup_ts]` range. The metadata path
+`[safe_ts, backup_ts]` range. `--strict-file-memory-quota` and
+`--strict-file-memory-quota-wait-timeout` set the reader's shared snapshot
+memory bound, defaulting to 80% of total memory and 2 s. The metadata path
 uses the same `<bucket-or-container>/<meta-object-key>` format as cloud_worker's
 copy-packed and restore-packed APIs. Its storage name must match the DFS
 environment configuration; the object key includes any DFS prefix. The DFS

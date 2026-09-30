@@ -331,6 +331,7 @@ fn execute_show(args: ShowArgs) {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
+    use native_br::packed_reader::PackedReaderConfig;
 
     use super::{Cli, Commands};
 
@@ -371,6 +372,30 @@ mod tests {
         assert_eq!(
             cli.tls_override_values().unwrap_err(),
             "--ca-path, --cert-path, and --key-path must be set together"
+        );
+    }
+
+    #[test]
+    fn test_cli_packed_backup_dumper_memory_defaults_match_reader_config() {
+        let cli = Cli::parse_from([
+            "cse-ctl",
+            "packed-backup-dumper",
+            "--metadata-url",
+            "bucket/backup.meta",
+            "--unix-socket",
+            "/tmp/packed.sock",
+        ]);
+        let Commands::PackedBackupDumper(args) = cli.command else {
+            panic!("expected packed-backup-dumper command");
+        };
+        let defaults = PackedReaderConfig::default();
+        assert_eq!(
+            args.strict_file_memory_quota,
+            defaults.strict_file_memory_quota
+        );
+        assert_eq!(
+            args.strict_file_memory_quota_wait_timeout,
+            defaults.strict_file_memory_quota_wait_timeout
         );
     }
 
