@@ -538,19 +538,17 @@ pub fn restore_keyspace_with_cfg(
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
 ) -> Result<RestoredKeyspace> {
-    let load_keyspace_id = |name: &str| {
-        pd_client
-            .load_keyspace(name.to_owned())
-            .map(|keyspace| keyspace.get_id())
-    };
-
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
-    let keyspace_id = load_keyspace_id(keyspace_name)?;
+    let keyspace_id = runtime
+        .block_on(pd_control.get_keyspace_by_name(keyspace_name))?
+        .id;
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
     let target_keyspace_id = if keyspace_name != target_keyspace_name {
-        let target_id = load_keyspace_id(target_keyspace_name)?;
+        let target_id = runtime
+            .block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?
+            .id;
         step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
         target_id
     } else {
