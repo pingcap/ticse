@@ -2,7 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use tikv_util::codec::number::NumberEncoder;
 
 pub const WRITE_CF: usize = 0;
@@ -54,38 +54,16 @@ impl UserMeta {
     }
 }
 
-/// Encode EXTRA_CF key using the default write-path encoding.
-///
-/// Uses TiKV-style descending timestamp encoding (`!start_ts` as big-endian).
-/// Read path remains backward-compatible with the legacy `reverse_bits` format.
-pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
-    encode_extra_txn_status_key_desc(key, start_ts)
-}
-
-/// Encode EXTRA_CF key using the legacy (pre-#3484) format.
-///
-/// The suffix is `start_ts.reverse_bits()` stored as big-endian u64.
-pub fn encode_extra_txn_status_key_revbits(key: &[u8], start_ts: u64) -> Bytes {
-    let mut buf = BytesMut::with_capacity(key.len() + 8);
-    buf.extend_from_slice(key);
-    buf.put_u64(start_ts.reverse_bits());
-    buf.freeze()
-}
-
 /// Encode EXTRA_CF key using TiKV-style descending timestamp encoding.
 ///
 /// The suffix is `<BigEndian>::(!start_ts)` (see `encode_u64_desc`).
-///
-/// NOTE: This function must be used in write path only after every TiKV server
-/// in the cluster has been upgraded to a version that can decode both legacy
-/// and new EXTRA_CF encodings.
-pub fn encode_extra_txn_status_key_desc(key: &[u8], start_ts: u64) -> Bytes {
+pub fn encode_extra_txn_status_key(key: &[u8], start_ts: u64) -> Bytes {
     // Attention: make the encoding format of txn key consistent with the
     // implementation in TiKV, the format should be `[raw_key +
     // <BigEndian>::(!ts)]`.
     //
     // Ref: https://github.com/tikv/tikv/blob/1deb3a135dc41c3ca227e3d5a29712526b492a4c/components/tikv_util/src/codec/number.rs#L73.
-    let mut buf = vec![];
+    let mut buf = Vec::with_capacity(key.len() + 8);
     buf.extend_from_slice(key);
     buf.encode_u64_desc(start_ts).unwrap();
     buf.into()
@@ -94,7 +72,7 @@ pub fn encode_extra_txn_status_key_desc(key: &[u8], start_ts: u64) -> Bytes {
 #[cfg(test)]
 mod tests {
 
-    use tikv_util::{codec::number::decode_u64_desc, time::Instant};
+    use tikv_util::codec::number::decode_u64_desc;
 
     use super::*;
 
@@ -102,11 +80,18 @@ mod tests {
     fn test_extra_txn_status_key_encoding() {
         let raw_key = b"test_tidb_123";
 
-        let ts = Instant::now();
-        let encoded_key = encode_extra_txn_status_key_desc(raw_key, ts.second() as u64);
-        let len = encoded_key.len();
-        let mut decoded_key = &encoded_key[(len - 8)..];
-        let decoded_ts = decode_u64_desc(&mut decoded_key).unwrap();
-        assert_eq!(decoded_ts, ts.second() as u64);
+        let timestamps = [0, 1, 255, 256, 1 << 63, u64::MAX];
+        let mut previous_key = None;
+        for start_ts in timestamps {
+            let encoded_key = encode_extra_txn_status_key(raw_key, start_ts);
+            assert_eq!(encoded_key.len(), raw_key.len() + 8);
+            assert_eq!(&encoded_key[..raw_key.len()], raw_key);
+            let mut suffix = &encoded_key[raw_key.len()..];
+            assert_eq!(decode_u64_desc(&mut suffix).unwrap(), start_ts);
+            if let Some(previous_key) = previous_key {
+                assert!(encoded_key < previous_key);
+            }
+            previous_key = Some(encoded_key);
+        }
     }
 }

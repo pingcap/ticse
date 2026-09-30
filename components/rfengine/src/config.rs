@@ -5,6 +5,7 @@ use std::path::Path;
 use online_config::{ConfigChange, ConfigValue, OnlineConfig};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    sys::SysQuota,
     warn,
 };
 
@@ -20,6 +21,16 @@ use crate::{
 /// Tests can override the corresponding private config field with a smaller
 /// value.
 pub const WAL_BATCH_SIZE_LIMIT: ReadableSize = ReadableSize::mb(256);
+
+const MIN_DEFAULT_RLOG_SOFT_MEMORY_LIMIT: u64 = ReadableSize::gb(2).0;
+const MAX_DEFAULT_RLOG_SOFT_MEMORY_LIMIT: u64 = ReadableSize::gb(4).0;
+
+fn default_rlog_soft_memory_limit(memory_limit_in_bytes: u64) -> ReadableSize {
+    ReadableSize((memory_limit_in_bytes / 16).clamp(
+        MIN_DEFAULT_RLOG_SOFT_MEMORY_LIMIT,
+        MAX_DEFAULT_RLOG_SOFT_MEMORY_LIMIT,
+    ))
+}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
@@ -133,6 +144,7 @@ pub struct Config {
     /// The number of threads to compact WAL concurrently.
     ///
     /// Must be non-zero.
+    /// Default: 2
     pub compaction_concurrency: usize,
 
     /// The target peer count of each balanced subcompaction task when
@@ -180,7 +192,7 @@ pub struct Config {
     /// Smaller values are allowed, but rlog offloading may be delayed until the
     /// corresponding rlog files are generated (i.e., after WAL compaction).
     ///
-    /// Default: "4GB"
+    /// The default is 1/16 of process-visible memory, clamped to [2GB, 4GB].
     pub rlog_soft_memory_limit: ReadableSize,
 
     /// When set, ensure at least one WAL rotation and snapshot upload happens
@@ -229,6 +241,7 @@ impl<'a> OnlineConfig<'a> for Config {
 #[allow(deprecated)]
 impl Default for Config {
     fn default() -> Self {
+        let memory_limit_in_bytes = SysQuota::memory_limit_in_bytes();
         Self {
             batch_compression_threshold: ReadableSize::kb(8),
             target_file_size: ReadableSize::mb(512),
@@ -261,7 +274,7 @@ impl Default for Config {
             delay_compaction_epoches: 0,
             max_wal_chunk_gap_duration: None,
             max_batch_size: WAL_BATCH_SIZE_LIMIT,
-            rlog_soft_memory_limit: ReadableSize::gb(4),
+            rlog_soft_memory_limit: default_rlog_soft_memory_limit(memory_limit_in_bytes),
             force_rotate_interval: None,
         }
     }
@@ -402,7 +415,28 @@ mod tests {
             ReadableSize::mb(64)
         );
         assert_eq!(cfg.snapshot_rlog_multipart_upload_concurrency, 4);
+        assert_eq!(cfg.compaction_concurrency, 2);
+        assert_eq!(
+            cfg.rlog_soft_memory_limit,
+            default_rlog_soft_memory_limit(SysQuota::memory_limit_in_bytes())
+        );
         assert_eq!(cfg.snapshot_rlog_max_object_size, ReadableSize::gb(10));
+    }
+
+    #[test]
+    fn test_memory_adaptive_rlog_soft_limit() {
+        for (memory_gib, expected_gib) in [(16, 2), (32, 2), (48, 3), (64, 4), (128, 4)] {
+            assert_eq!(
+                default_rlog_soft_memory_limit(memory_gib * ReadableSize::gb(1).0),
+                ReadableSize::gb(expected_gib),
+                "memory quota: {memory_gib} GiB"
+            );
+        }
+
+        assert_eq!(
+            default_rlog_soft_memory_limit(8 * ReadableSize::gb(1).0),
+            ReadableSize::gb(2)
+        );
     }
 
     #[test]

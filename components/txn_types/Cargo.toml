@@ -14,6 +14,7 @@ farmhash = { workspace = true }
 kvproto = { workspace = true }
 log_wrappers = { workspace = true }
 slog = { workspace = true }
+slog-global = { workspace = true }
 thiserror = { workspace = true }
 tikv_alloc = { workspace = true }
 tikv_util = { workspace = true }

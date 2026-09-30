@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use tikv_util::{config::ReadableSize, time::Limiter};
+use tikv_util::{config::ReadableSize, retry::sleep_async, time::Limiter};
 
 use crate::metrics::{
     ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_BYTES,
@@ -71,16 +71,17 @@ impl TransitionLimiter {
     /// Throttles one remote file read by the file size known before reading.
     pub async fn throttle_remote_read(&self, bytes: u64) -> TransitionRemoteReadCharge {
         let duration = self.inner.remote_read.consume_duration(bytes as usize);
-        if !duration.is_zero() {
-            tokio::time::sleep(duration).await;
-            ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION
-                .inc_by(duration.as_secs_f64());
-        }
-        TransitionRemoteReadCharge {
+        let charge = TransitionRemoteReadCharge {
             inner: self.inner.clone(),
             bytes,
             committed: false,
+        };
+        if !duration.is_zero() {
+            sleep_async(duration).await;
+            ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION
+                .inc_by(duration.as_secs_f64());
         }
+        charge
     }
 
     /// Updates the per-store remote-read throughput cap. `0` means unlimited.
@@ -177,7 +178,7 @@ mod tests {
 
     #[test]
     fn test_transition_remote_read_charge_unconsumes_until_committed() {
-        let limiter = TransitionLimiter::new(ReadableSize(0), 4, Duration::from_secs(60));
+        let limiter = TransitionLimiter::new(ReadableSize::kb(100), 4, Duration::from_secs(60));
 
         let charge = futures::executor::block_on(limiter.throttle_remote_read(1024));
         assert_eq!(limiter.remote_read_total_bytes_consumed(), 1024);
@@ -187,5 +188,17 @@ mod tests {
         let charge = futures::executor::block_on(limiter.throttle_remote_read(2048));
         charge.commit();
         assert_eq!(limiter.remote_read_total_bytes_consumed(), 2048);
+    }
+
+    #[test]
+    fn test_transition_remote_read_cancellation_refunds_charge() {
+        let limiter = TransitionLimiter::new(ReadableSize::kb(1), 4, Duration::from_secs(60));
+
+        let result = futures::executor::block_on(tikv_util::deadline::timeout_at(
+            tikv_util::deadline::Deadline::from_now(Duration::from_millis(10)),
+            limiter.throttle_remote_read(1024),
+        ));
+        assert!(result.is_err());
+        assert_eq!(limiter.remote_read_total_bytes_consumed(), 0);
     }
 }
