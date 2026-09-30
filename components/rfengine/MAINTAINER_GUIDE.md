@@ -993,9 +993,16 @@ durability and retention implications.
 - Only used when lightweight backup / DFS worker initialization runs.
 - When set, initialization refreshes object-storage `last_modified` timestamps
   for the latest discovered snapshot and complete WAL chunks after its manifest
-  epoch if they are older than this interval.
-- Refresh uses same-bucket server-side copy. Snapshot rlog objects larger than
-  the single-copy size limit fail initialization instead of refreshing.
+  epoch if they are older than this interval. Snapshot meta and rlog are
+  evaluated independently (meta can be older when rlog upload is slow): meta
+  freshness comes from DFS `head_object`; rlog uses the list-discovered
+  timestamp.
+- Refresh uses DFS `refresh_object_timestamp` (same-object server-side
+  self-copy). On GCS this is a generation-pinned rewrite so lifecycle age /
+  Custom-Time clocks reset; a plain same-key copy would only update
+  `LastModified`. Objects above the backend single-copy limit (S3/GCS 5 GB,
+  Azure sync Copy Blob From URL 256 MiB) fail initialization instead of
+  refreshing.
 - `None` (default) disables the refresh.
 
 ### `snapshot_rlog_multipart_upload_threshold`

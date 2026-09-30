@@ -49,8 +49,6 @@ use crate::{
 pub(crate) const DEFAULT_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE: usize =
     MAX_SNAPSHOT_RLOG_MULTIPART_UPLOAD_PART_SIZE as usize;
 
-const SINGLE_COPY_OBJECT_SIZE_LIMIT: u64 = 5_000_000_000;
-
 /// DFS request statistics meter.
 /// Used to observe the uploaded bytes and request count.
 #[derive(Default)]
@@ -490,22 +488,33 @@ impl ObjectStorageWorker {
         let Some(snapshot) = snapshot else {
             return Ok(());
         };
-        // Meta is uploaded before rlog, so rlog last_modified is a sufficient
-        // freshness signal for both snapshot objects.
-        if !self.object_exceeds_refresh_interval(&snapshot.last_modified) {
-            return Ok(());
-        }
-        if snapshot.size > SINGLE_COPY_OBJECT_SIZE_LIMIT {
-            return Err(Error::Dfs(format!(
-                "snapshot rlog {} is too large to refresh by single copy, size {}, limit {}",
-                snapshot.key, snapshot.size, SINGLE_COPY_OBJECT_SIZE_LIMIT
-            )));
-        }
         let meta_key =
             snapshot_store_meta_key(self.get_engine_id(), snapshot.snap_delayed_to_epoch);
-        self.refresh_object(&meta_key)?;
-        self.refresh_object(&snapshot.key)?;
+        // Meta is uploaded before rlog and can be older when rlog upload is
+        // slow, so evaluate each object's last_modified independently.
+        let meta_last_modified = self.object_last_modified(&meta_key)?;
+        if self.object_exceeds_refresh_interval(&meta_last_modified) {
+            // Meta is tiny; pass size 0 for the backend check.
+            self.refresh_object(&meta_key, 0)?;
+        }
+        if self.object_exceeds_refresh_interval(&snapshot.last_modified) {
+            self.refresh_object(&snapshot.key, snapshot.size)?;
+        }
         Ok(())
+    }
+
+    /// Returns object `last_modified` for `relative_key`, or errors if missing.
+    fn object_last_modified(&self, relative_key: &str) -> Result<String> {
+        self.dfs
+            .get_runtime()
+            .block_on(self.dfs.head_object(relative_key))
+            .map(|head| head.last_modified)
+            .map_err(|err| {
+                Error::Dfs(format!(
+                    "failed to head object {} for refresh freshness: {:?}",
+                    relative_key, err
+                ))
+            })
     }
 
     fn snapshot_wal_check_start_epoch(&self, snapshot: Option<&SnapshotObject>) -> Result<u32> {
@@ -541,6 +550,9 @@ impl ObjectStorageWorker {
         integral_chunks: &[WalChunkMeta],
         listed_objects: &[ListObjectContent],
     ) -> Result<()> {
+        if self.config.snapshot_refresh_interval.is_none() {
+            return Ok(());
+        }
         let integral_keys = integral_chunks
             .iter()
             .map(|chunk| chunk.key.as_str())
@@ -550,13 +562,13 @@ impl ObjectStorageWorker {
             if integral_keys.contains(object.key.as_str())
                 && self.object_exceeds_refresh_interval(&object.last_modified)
             {
-                // List returns keys with the DFS prefix; refresh expects a
+                // List returns keys with the DFS prefix; DFS refresh takes a
                 // relative key and prepends the prefix itself.
                 let relative_key = object
                     .key
                     .strip_prefix(&format!("{dfs_prefix}/"))
                     .unwrap_or(&object.key);
-                self.refresh_object(relative_key)?;
+                self.refresh_object(relative_key, object.size)?;
             }
         }
         Ok(())
@@ -600,43 +612,15 @@ impl ObjectStorageWorker {
             );
             return false;
         };
-        let need_refresh = age > refresh_interval.0;
-        if need_refresh {
-            info!(
-                "{}: object exceeds refresh interval",
-                self.get_engine_id();
-                "age" => ?age,
-                "refresh_interval" => ?refresh_interval.0,
-            );
-        }
-        need_refresh
+        age > refresh_interval.0
     }
 
-    fn refresh_object(&self, key: &str) -> Result<()> {
-        let target_key = format!("{}/{}", self.dfs.get_prefix(), key);
-        let storage_name = self.dfs.get_storage_name();
-        if storage_name.is_empty() {
-            return Err(Error::Dfs(format!(
-                "failed to refresh object {}: dfs storage name is empty",
-                target_key
-            )));
-        }
-        // Same format as packed-backup migrate/unpack copy sources:
-        // `{bucket_or_container}/{object_key}` with no leading slash.
-        let source_key = format!("{}/{}", storage_name.trim_matches('/'), target_key);
-        info!("{}: refresh object last_modified", self.get_engine_id(); "key" => &target_key);
+    fn refresh_object(&self, key: &str, size: u64) -> Result<()> {
+        info!("{}: refresh object last_modified", self.get_engine_id(); "key" => key, "size" => size);
         self.dfs
             .get_runtime()
-            .block_on(
-                self.dfs
-                    .raw_copy_object(&source_key, &target_key, None, None),
-            )
-            .map_err(|err| {
-                Error::Dfs(format!(
-                    "failed to refresh object {} from {}: {:?}",
-                    target_key, source_key, err
-                ))
-            })
+            .block_on(self.dfs.refresh_object_timestamp(key, size))
+            .map_err(|err| Error::Dfs(format!("failed to refresh object {}: {:?}", key, err)))
     }
 
     fn wait_for_bootstrapped(&self) -> u64 {
@@ -1307,9 +1291,9 @@ impl ObjectStorageWorker {
 
     /// Wait all background uploads to finish.
     fn wait_uploads(&mut self) {
-        while let Some(upload) = self.background_uploads.pop_front() {
-            self.wait_upload(upload);
-        }
+        std::mem::take(&mut self.background_uploads)
+            .into_iter()
+            .for_each(|upload| self.wait_upload(upload));
     }
 
     fn new_wal_chunk(&self, rotate: bool) -> WalChunkMeta {
@@ -1657,7 +1641,9 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use engine_traits::ListObjectContent;
-    use kvengine::dfs::{DFSConfig, MultipartUploadPart, Options, new_dfs_from_config};
+    use kvengine::dfs::{
+        DFSConfig, MultipartUploadPart, Options, S3_REFRESH_OBJECT_SIZE_LIMIT, new_dfs_from_config,
+    };
     use rand::prelude::*;
 
     use super::*;
@@ -1687,9 +1673,8 @@ mod tests {
             key: String,
             parts: Vec<MultipartUploadPart>,
         },
-        Copy {
-            source_key: String,
-            target_key: String,
+        Refresh {
+            key: String,
         },
     }
 
@@ -1781,10 +1766,6 @@ mod tests {
             TEST_DFS_PREFIX.to_string()
         }
 
-        fn get_storage_name(&self) -> String {
-            "bucket".to_string()
-        }
-
         fn put_objects(&self, objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
             for (key, data) in objects {
                 self.record(UploadCall::Put {
@@ -1801,14 +1782,16 @@ mod tests {
             prefix: Option<&str>,
             max_keys: Option<u32>,
         ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
-            // Match real S3/Azure: callers pass relative prefixes, returned keys
-            // include the DFS prefix.
+            // Match real S3: StartAfter is `{prefix}{start_after}` and exclusive.
+            // Callers pass relative prefixes; returned keys include the DFS prefix.
+            let list_prefix = prefix.unwrap_or("");
+            let exclusive_after = format!("{list_prefix}{start_after}");
             let mut objects = self
                 .objects
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|object| object.key.as_str() > start_after)
+                .filter(|object| object.key.as_str() > exclusive_after.as_str())
                 .filter(|object| prefix.is_none_or(|prefix| object.key.starts_with(prefix)))
                 .cloned()
                 .map(|mut object| {
@@ -1823,16 +1806,27 @@ mod tests {
             Ok((objects, None))
         }
 
-        async fn raw_copy_object(
+        async fn head_object(&self, key: &str) -> kvengine::dfs::Result<kvengine::dfs::HeadObject> {
+            self.objects
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|object| object.key == key)
+                .map(|object| kvengine::dfs::HeadObject {
+                    last_modified: object.last_modified.clone(),
+                    size: object.size,
+                })
+                .ok_or_else(|| kvengine::dfs::Error::NoSuchKey(key.to_string()))
+        }
+
+        async fn refresh_object_timestamp(
             &self,
-            source_key: &str,
-            target_key: &str,
-            _target_tagging: Option<&kvengine::dfs::Tagging>,
-            _target_storage_class: Option<&str>,
+            key: &str,
+            size: u64,
         ) -> kvengine::dfs::Result<()> {
-            self.record(UploadCall::Copy {
-                source_key: source_key.to_string(),
-                target_key: target_key.to_string(),
+            kvengine::dfs::check_refresh_object_size(key, size, S3_REFRESH_OBJECT_SIZE_LIMIT)?;
+            self.record(UploadCall::Refresh {
+                key: key.to_string(),
             });
             Ok(())
         }
@@ -2024,32 +2018,14 @@ mod tests {
         assert!(worker.healthy.is_healthy());
         let mut expected_calls = wal_keys
             .into_iter()
-            .map(|wal| {
-                let target_key = test_full_object_key(&wal);
-                UploadCall::Copy {
-                    source_key: format!("bucket/{target_key}"),
-                    target_key,
-                }
-            })
+            .map(|wal| UploadCall::Refresh { key: wal })
             .collect::<Vec<_>>();
         expected_calls.extend([
-            {
-                let target_key = test_full_object_key(&crate::snapshot_store_meta_key(
-                    1,
-                    snapshot_delayed_to_epoch,
-                ));
-                UploadCall::Copy {
-                    source_key: format!("bucket/{target_key}"),
-                    target_key,
-                }
+            UploadCall::Refresh {
+                key: crate::snapshot_store_meta_key(1, snapshot_delayed_to_epoch),
             },
-            {
-                let target_key =
-                    test_full_object_key(&crate::snapshot_rlog_key(1, snapshot_delayed_to_epoch));
-                UploadCall::Copy {
-                    source_key: format!("bucket/{target_key}"),
-                    target_key,
-                }
+            UploadCall::Refresh {
+                key: crate::snapshot_rlog_key(1, snapshot_delayed_to_epoch),
             },
         ]);
         assert_eq!(dfs.calls(), expected_calls);
@@ -2086,7 +2062,7 @@ mod tests {
             ListObjectContent {
                 key: crate::snapshot_rlog_key(1, snapshot_epoch),
                 last_modified: old_last_modified,
-                size: SINGLE_COPY_OBJECT_SIZE_LIMIT + 1,
+                size: S3_REFRESH_OBJECT_SIZE_LIMIT + 1,
                 ..Default::default()
             },
         ]);
@@ -2096,7 +2072,56 @@ mod tests {
         take_snapshot_request(&compact_rx);
         assert!(!worker.healthy.is_healthy());
         assert_eq!(worker.persisted_snap_delayed_to_epoch, snapshot_epoch);
+        // Fresh meta is skipped; oversized rlog fails size check before copy.
         assert!(dfs.calls().is_empty());
+    }
+
+    #[test]
+    fn test_init_refreshes_stale_snapshot_meta_when_rlog_is_fresh() {
+        let (mut worker, compact_rx, dfs) = new_snapshot_lifecycle_test_worker();
+        worker.config.snapshot_refresh_interval = Some(ReadableDuration::secs(24 * 60 * 60));
+        let snapshot_epoch = EPOCH_SNAPSHOT_LEN - 1;
+        let current_epoch = snapshot_epoch + 1;
+        worker.epoch_id = current_epoch;
+        worker
+            .service_worker_epoch
+            .store(current_epoch, Ordering::SeqCst);
+        let mut manifest = rfenginepb::ChangeSet::default();
+        manifest.set_epoch_id(snapshot_epoch);
+        let mut store_meta = StoreBackupMeta::default();
+        store_meta.set_store_id(1);
+        store_meta.set_epoch(snapshot_epoch);
+        store_meta.set_manifest(manifest);
+        dfs.set_object_data(
+            crate::snapshot_store_meta_key(1, snapshot_epoch),
+            Bytes::from(store_meta.write_to_bytes().unwrap()),
+        );
+        let old_last_modified = (chrono::Utc::now() - chrono::Duration::hours(25)).to_rfc3339();
+        let fresh_last_modified = chrono::Utc::now().to_rfc3339();
+        dfs.set_objects(vec![
+            ListObjectContent {
+                key: crate::snapshot_store_meta_key(1, snapshot_epoch),
+                last_modified: old_last_modified,
+                ..Default::default()
+            },
+            ListObjectContent {
+                key: crate::snapshot_rlog_key(1, snapshot_epoch),
+                last_modified: fresh_last_modified,
+                ..Default::default()
+            },
+        ]);
+
+        worker.start(current_epoch);
+
+        assert!(compact_rx.try_recv().is_err());
+        assert!(worker.healthy.is_healthy());
+        assert_eq!(worker.persisted_snap_delayed_to_epoch, snapshot_epoch);
+        assert_eq!(
+            dfs.calls(),
+            vec![UploadCall::Refresh {
+                key: crate::snapshot_store_meta_key(1, snapshot_epoch),
+            }]
+        );
     }
 
     fn pause_background_completion(
