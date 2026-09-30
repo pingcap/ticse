@@ -523,25 +523,6 @@ fn check_restore_deadline(deadline: Option<RestoreDeadline>, phase: &str) -> Res
     Ok(())
 }
 
-/// Resolves a keyspace name to its ID through the PD HTTP control endpoint.
-///
-/// Rejects metadata returned for a different keyspace name before exposing its
-/// ID to the restore.
-fn resolve_keyspace_id(
-    runtime: &Runtime,
-    pd_control: &PdControl,
-    keyspace_name: &str,
-) -> Result<u32> {
-    let keyspace = runtime.block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
-    if keyspace.name != keyspace_name {
-        return Err(Error::Other(box_err!(
-            "PD returned keyspace {} for requested keyspace {keyspace_name}",
-            keyspace.name
-        )));
-    }
-    Ok(keyspace.id)
-}
-
 pub fn restore_keyspace_with_cfg(
     config: RestoreConfig,
     keyspace_name: &str,
@@ -559,11 +540,15 @@ pub fn restore_keyspace_with_cfg(
 ) -> Result<RestoredKeyspace> {
     let mut pd_control = PdControl::new(config.pd.clone(), pd_client.get_security_mgr())?;
     pd_control.set_timeout(config.timeout_pd_control.0);
-    let keyspace_id = resolve_keyspace_id(runtime, &pd_control, keyspace_name)?;
+    let keyspace_id = runtime
+        .block_on(pd_control.get_keyspace_by_name(keyspace_name))?
+        .id;
     step!("Keyspace name {keyspace_name}'s id is {keyspace_id}");
 
     let target_keyspace_id = if keyspace_name != target_keyspace_name {
-        let target_id = resolve_keyspace_id(runtime, &pd_control, target_keyspace_name)?;
+        let target_id = runtime
+            .block_on(pd_control.get_keyspace_by_name(target_keyspace_name))?
+            .id;
         step!("Target keyspace name {target_keyspace_name}'s id is {target_id}");
         target_id
     } else {

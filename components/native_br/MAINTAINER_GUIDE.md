@@ -374,8 +374,7 @@ catastrophic misrouting of data.
 
 Source and target names are resolved through the PD HTTP control endpoint
 (`PdControl::get_keyspace_by_name`), like the other restore control-plane
-operations. The returned metadata is rejected if its name does not match the
-requested one before its ID is used.
+operations.
 
 For metadata-based CMEK, restore outside the same-cluster in-place path
 republishes the source encryption meta under a new file ID allocated by the
