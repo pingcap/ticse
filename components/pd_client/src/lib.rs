@@ -798,9 +798,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     /// Load exactly one keyspace by name from PD.
-    ///
-    /// The returned keyspace meta must have the requested name. Mismatched
-    /// names are returned as errors.
     fn load_keyspace(&self, _keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
         unimplemented!();
     }

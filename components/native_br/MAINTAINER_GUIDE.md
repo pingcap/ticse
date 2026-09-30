@@ -372,11 +372,9 @@ and shard metadata.
 It is intentionally blocked for the default keyspace to avoid
 catastrophic misrouting of data.
 
-Source and target names are resolved with `PdClient::load_keyspace`, which
-rejects returned metadata with a different name before its ID is exposed. This
-keeps restore independent of the PD HTTP control endpoint; `PdControl` remains
-responsible for operations that only have a REST control-plane API, such as
-region and placement changes.
+Source and target names are resolved through the PD HTTP control endpoint
+(`PdControl::get_keyspace_by_name`), like the other restore control-plane
+operations.
 
 For metadata-based CMEK, restore outside the same-cluster in-place path
 republishes the source encryption meta under a new file ID allocated by the

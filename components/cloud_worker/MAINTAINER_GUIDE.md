@@ -839,8 +839,8 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Resolve source and target keyspace names through the injected `PdClient`,
-   which rejects mismatched returned names.
+1. Resolve source and target keyspace names through the PD HTTP control
+   endpoint.
 2. Query each TiKV's DFS-worker status and run instant backup unless every
    worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).

@@ -117,19 +117,6 @@ fn keyspace_not_found(keyspace_id: u32) -> Error {
     Error::KeyspaceNotFound(keyspace_id)
 }
 
-fn ensure_exact_keyspace_name(
-    keyspace_name: &str,
-    meta: kvproto::keyspacepb::KeyspaceMeta,
-) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
-    if meta.get_name() != keyspace_name {
-        return Err(Error::Other(box_err!(
-            "PD returned keyspace {} for requested keyspace {keyspace_name}",
-            meta.get_name()
-        )));
-    }
-    Ok(meta)
-}
-
 fn ensure_exact_keyspace(
     keyspace_id: u32,
     meta: kvproto::keyspacepb::KeyspaceMeta,
@@ -1748,7 +1735,7 @@ impl PdClient for RpcClient {
             keyspace_client.load_keyspace_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
-        ensure_exact_keyspace_name(req.get_name(), resp.take_keyspace())
+        Ok(resp.take_keyspace())
     }
 
     fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -2093,25 +2080,6 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("keyspace not found: requested 10, got 11")
-        );
-    }
-
-    #[test]
-    fn test_ensure_exact_keyspace_name_rejects_mismatch() {
-        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
-        meta.set_name("requested".to_owned());
-        assert_eq!(
-            ensure_exact_keyspace_name("requested", meta.clone())
-                .unwrap()
-                .get_name(),
-            "requested"
-        );
-
-        meta.set_name("returned".to_owned());
-        let err = ensure_exact_keyspace_name("requested", meta).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("PD returned keyspace returned for requested keyspace requested")
         );
     }
 }
