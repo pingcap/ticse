@@ -304,7 +304,10 @@ earlier restore of the same backup, or the original in the source cluster. It
 keeps the file without copying only when its bytes equal the backup's, and fails
 otherwise, since file IDs are not unique across clusters. The final retain
 clears any removal mark on it, and DFS GC is cluster-wide, so a blob shared by
-keyspaces stays while any references it.
+keyspaces stays while any references it. Installs of the same blob key are
+serialized within the process. This relies on restores running in one process
+(a single-replica StatefulSet): unpacks from other processes into the same
+cluster could both find a file absent and overwrite each other.
 
 ## Full restore: store and PD recovery
 
