@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 #[derive(Args)]
 /// Serve raw KV scans from one packed backup over an HTTP Unix socket.
-pub struct DumperArgs {
+pub struct PackedBackupDumperArgs {
     /// Packed backup metadata path as
     /// `<bucket-or-container>/<meta-object-key>`. Configure DFS through the
     /// DFS_* environment variables.
@@ -49,7 +49,7 @@ pub struct DumperArgs {
 
 /// Serve packed-backup ranges as repeated
 /// `(u32_le key_len, u32_le value_len, key, value)` frames.
-pub fn execute_dumper(args: DumperArgs) -> Result<()> {
+pub fn execute_packed_backup_dumper(args: PackedBackupDumperArgs) -> Result<()> {
     let server = initialize_server(&args)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .thread_name("packed-http")
@@ -73,7 +73,7 @@ async fn shutdown_signal() -> io::Result<()> {
     }
 }
 
-fn initialize_server(args: &DumperArgs) -> Result<PackedReaderHttpServer> {
+fn initialize_server(args: &PackedBackupDumperArgs) -> Result<PackedReaderHttpServer> {
     if args.scan_concurrency == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -216,8 +216,8 @@ mod tests {
     }
 
     #[test]
-    fn dumper_rejects_zero_scan_concurrency_before_loading_dfs() {
-        let err = execute_dumper(DumperArgs {
+    fn packed_backup_dumper_rejects_zero_scan_concurrency_before_loading_dfs() {
+        let err = execute_packed_backup_dumper(PackedBackupDumperArgs {
             metadata_url: "bucket/backup.meta".to_owned(),
             unix_socket: PathBuf::from("/tmp/cse-packed-test.sock"),
             legacy_encryption: false,

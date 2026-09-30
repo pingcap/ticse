@@ -176,7 +176,7 @@ background shard task. HTTP scan consumers run on a dedicated Tokio runtime.
 Its worker-thread count limits parallel execution across requests, not the
 number of snapshots retained by tasks waiting on I/O or HTTP backpressure.
 
-`cse-ctl dumper` loads one fixed metadata path, manifest, legacy master key, and
+`cse-ctl packed-backup-dumper` loads one fixed metadata path, manifest, legacy master key, and
 reader before starting native_br's `PackedReaderHttpServer`. Its optional
 `--snapshot` argument selects a timestamp in the manifest's inclusive
 `[safe_ts, backup_ts]` range. The metadata path
