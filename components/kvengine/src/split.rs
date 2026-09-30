@@ -323,12 +323,17 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        if !has_consistent_tracked_fts_indexes(
-            source_shard.get_data().fts_levels.tracked_indexes_ref(),
-            target_shard.get_data().fts_levels.tracked_indexes_ref(),
-            source_shard.data_bound(),
-            target_shard.data_bound(),
-        ) {
+        let (clear_source, clear_target) =
+            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
+        if !clear_source
+            && !clear_target
+            && !has_consistent_tracked_fts_indexes(
+                source_shard.get_data().fts_levels.tracked_indexes_ref(),
+                target_shard.get_data().fts_levels.tracked_indexes_ref(),
+                source_shard.data_bound(),
+                target_shard.data_bound(),
+            )
+        {
             return Err(Error::CheckMerge(
                 "source and target have inconsistent FTS indexes".to_string(),
             ));
@@ -381,8 +386,6 @@ impl Engine {
             source_sc_spec.is_specified() || target_sc_spec.is_specified()
         };
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
         let shard_is_empty = |shard: &Shard| -> bool {
             shard.is_empty()
                 || shard.get_del_prefixes().cover_full_keyspace(

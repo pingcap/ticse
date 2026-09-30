@@ -191,6 +191,12 @@ fn test_random_upgrade() {
 
     // NOTE: Start cluster for verify it's NOT up.
     runtime.block_on(async {
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            test_tpc::final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY)
+                .await;
+        }
+
         // Make stats stable
         info!("stop TiDB and schedulers");
         check_and_stop_components(&tc).await;

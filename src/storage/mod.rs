@@ -7633,6 +7633,9 @@ mod tests {
     }
 
     #[test]
+    // TODO: remove this ignore after cloud-storage-engine#6439 is fixed and
+    // committed-lock read-through is restored for scans.
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_read_access_locks() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()

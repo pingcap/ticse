@@ -1583,7 +1583,7 @@ impl CloudStoreScanner {
         desc: bool,
         fill_cache: bool,
         bypass_locks: TsSet,
-        access_locks: TsSet,
+        _access_locks: TsSet,
         start_ts: u64,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
@@ -1602,7 +1602,12 @@ impl CloudStoreScanner {
             desc,
             fill_cache,
             bypass_locks,
-            access_locks,
+            // Temporary workaround for https://github.com/tidbcloud/cloud-storage-engine/issues/6439:
+            // a mutable memtable-backed Lock CF suffix iterator can become
+            // inconsistent with the already-positioned Write CF iterator.
+            // NOTICE: keep `TsSet::Empty` here until #6439 is fixed; only then should
+            // this be changed back to the `access_locks` parameter.
+            TsSet::Empty,
             start_ts,
             IterRescheduler::new(fair_cpu_checkpoint_entries),
         );
@@ -3570,6 +3575,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_committed_locks_overlay_consecutive_write_keys() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -3656,6 +3662,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_defers_uncached_suffix_until_consumed() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -3756,6 +3763,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_cache_overflow_still_reports_later_conflict() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -3900,6 +3908,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_commit_ts_and_bypass_lock_matrix() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -4047,7 +4056,43 @@ mod tests {
         }
     }
 
+    // TODO: remove this test after #6439 fixed
     #[test]
+    fn test_cloud_store_scanner_temporarily_rejects_committed_lock_readthrough() {
+        // Temporary regression guard for #6439. Remove this test when the
+        // scanner can safely restore committed-lock read-through.
+        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let key = engine.key_builder().i_to_outer_key(420);
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &key, &lock_bytes(&key, 10), 0, &[], 0);
+        write_data(wb, &applier_tx);
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let mut upper = key.clone();
+        upper.push(0);
+        let mut scanner = CloudStoreScanner::new(
+            snap,
+            false,
+            false,
+            TsSet::Empty,
+            TsSet::from_u64s(vec![10]),
+            20,
+            Some(Key::from_raw(&key)),
+            Some(Key::from_raw(&upper)),
+            false,
+            false,
+            false,
+            0,
+        )
+        .unwrap();
+
+        let error = scanner.next().unwrap_err();
+        assert_scan_key_is_locked(error, &key, 10);
+    }
+
+    #[test]
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_reset_range_discards_read_through_cache() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -4144,6 +4189,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_statistics_can_be_taken_mid_scan() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
