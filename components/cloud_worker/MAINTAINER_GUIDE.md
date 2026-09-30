@@ -828,13 +828,13 @@ Why persistence is needed:
 ### Restore execution
 
 Main steps (simplified):
-1. Resolve source and target keyspace names through the injected `PdClient`,
-   which rejects mismatched returned names, and register rfengine cache if
-   enabled.
+1. For PiTR with rfengine cache enabled, resolve the source keyspace through
+   the PD HTTP control endpoint and register it with the cache.
 2. Query each TiKV's DFS-worker status and run instant backup unless every
    worker is disabled.
 3. Resolve restore source and truncate timestamp (PiTR).
-4. Build restore config and start restore core.
+4. Resolve source and target keyspace names through the PD HTTP control
+   endpoint, build restore config, and start restore core.
 5. Update progress reporter at key steps.
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.

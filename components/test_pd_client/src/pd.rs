@@ -2680,10 +2680,6 @@ impl PdClient for TestPdClient {
     }
 
     fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
-        fail_point!("test_pd::load_keyspace", |_| Err(Error::Other(
-            "injected load keyspace failure".into()
-        )));
-
         let keyspace = self
             .cluster
             .rl()

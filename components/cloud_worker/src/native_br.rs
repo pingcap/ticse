@@ -1030,7 +1030,7 @@ impl BrContext {
         // We need to register rfengine cache first, so when the instant backup is done
         // and we fill the cache, the registered keyspace id can be used to load
         // related rfengines to the cache.
-        self.register_rfengine_cache(keyspace_name, &restore_source)?;
+        self.register_rfengine_cache(&config, keyspace_name, &restore_source)?;
         // Preserve the current data for PiTR while DFS workers maintain a continuous
         // recovery chain. When every worker is disabled, that guarantee is already
         // unavailable, so an instant backup would provide no additional protection.
@@ -1111,6 +1111,7 @@ impl BrContext {
 
     fn register_rfengine_cache(
         &self,
+        config: &Config,
         keyspace_name: &str,
         restore_source: &RestoreSource,
     ) -> Result<()> {
@@ -1122,8 +1123,12 @@ impl BrContext {
             RestoreSource::Normal(_) | RestoreSource::OnlineSnapshot => return Ok(()),
         };
         let truncate_ts = TimeStamp::compose(utc_time.timestamp_millis() as u64, 0).into_inner();
-        let keyspace = self.pd_client.load_keyspace(keyspace_name.to_owned())?;
-        rfengine_cache.register_keyspace(keyspace.get_id(), truncate_ts);
+        let mut pd_control = PdControl::new(config.pd.clone(), self.pd_client.get_security_mgr())?;
+        pd_control.set_timeout(config.native_br.restore_timeout_pd_control.0);
+        let keyspace = self
+            .runtime
+            .block_on(pd_control.get_keyspace_by_name(keyspace_name))?;
+        rfengine_cache.register_keyspace(keyspace.id, truncate_ts);
         Ok(())
     }
 
