@@ -1,5 +1,8 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 #![feature(let_chains)]
+// The packed scan streams expand through async-stream 0.2 recursive macros.
+#![recursion_limit = "400"]
+
 #[macro_use]
 extern crate serde_derive;
 
@@ -12,6 +15,7 @@ pub mod limiter;
 pub mod lock;
 pub mod metrics;
 pub mod online_snapshot;
+pub mod packed_reader;
 pub mod packing;
 pub mod pd_meta;
 pub mod restore;

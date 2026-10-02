@@ -11,6 +11,7 @@ use test_cloud_server::{ServerCluster, must_wait};
 
 mod archive;
 mod backup;
+mod dumper;
 mod limiter;
 mod restore_keyspace;
 
