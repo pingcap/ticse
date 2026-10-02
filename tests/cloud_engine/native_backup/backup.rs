@@ -66,10 +66,26 @@ fn start_cluster_and_backup(
     client.split(&i_to_key(DATA_SIZE / 3));
     client.split(&i_to_key(DATA_SIZE * 2 / 3));
     cluster.wait_pd_region_count(3);
+    let region_keys = [
+        i_to_key(0),
+        i_to_key(DATA_SIZE / 3 + 1),
+        i_to_key(DATA_SIZE * 2 / 3 + 1),
+    ];
+    for key in &region_keys {
+        cluster.wait_region_replicated(key, 3);
+    }
 
     // import data
     client.put_kv(0..DATA_SIZE, i_to_key, i_to_val);
     client.verify_data_with_ref_store();
+    for key in &region_keys {
+        let region_id = client.get_region_by_key(key).id;
+        cluster.flush_memtable(region_id).unwrap();
+        assert!(
+            cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)),
+            "memtable flush timed out for region {region_id}"
+        );
+    }
 
     // execute backup
     // `skip_keyspace_meta: true` as there is no ETCD in CI.
