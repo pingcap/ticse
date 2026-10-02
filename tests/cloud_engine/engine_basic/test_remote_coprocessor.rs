@@ -2986,7 +2986,7 @@ impl<'a> DagTest<'a> {
         self.perform_major_compaction_with(Self::expect_compacted);
     }
 
-    fn perform_major_compaction_for_ia_scan(&self, key_range: &coppb::KeyRange) {
+    fn perform_major_compaction_for_ia_scan(&mut self, key_range: &coppb::KeyRange) {
         let region_id = self
             .fetch_snapshot(self.get_ts().into_inner(), vec![key_range.clone()])
             .ctx
