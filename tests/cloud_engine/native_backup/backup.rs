@@ -83,7 +83,8 @@ fn start_cluster_and_backup(
         cluster.flush_memtable(region_id).unwrap();
         assert!(
             cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)),
-            "memtable flush timed out for region {region_id}"
+            "memtable flush timed out for region {}",
+            region_id
         );
     }
 

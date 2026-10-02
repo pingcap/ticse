@@ -2995,7 +2995,8 @@ impl<'a> DagTest<'a> {
         assert!(
             self.cluster
                 .wait_for_memtable_flushed(region_id, MAJOR_COMPACTION_DEFAULT_TIMEOUT),
-            "memtable flush timed out for region {region_id}"
+            "memtable flush timed out for region {}",
+            region_id
         );
         self.perform_major_compaction_with(Self::expect_ia_scan_ready);
     }
