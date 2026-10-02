@@ -34,7 +34,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     alloc_node_id,
-    native_backup::{DummyStepReporter, random_value},
+    native_backup::{DummyStepReporter, random_value, wait_all_dfs_workers_healthy},
 };
 
 const CLUSTER_ID: u64 = 10000;
@@ -74,6 +74,7 @@ fn start_cluster_and_backup(
     // execute backup
     // `skip_keyspace_meta: true` as there is no ETCD in CI.
     // TODO: support testing for keyspace meta backup.
+    wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before lightweight backup");
     let backup_config = backup::BackupConfig {
         dfs: dfs_config,
         backup_delay: ReadableDuration::secs(1),

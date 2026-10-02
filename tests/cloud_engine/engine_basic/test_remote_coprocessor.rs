@@ -2995,7 +2995,7 @@ impl<'a> DagTest<'a> {
     }
 
     pub fn expect_compacted(stats: &ShardStats) -> bool {
-        stats.compaction_score < 1.0 && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
+        stats.is_major_compacted()
     }
 
     fn set_memory_limiter_cap(&mut self, cap: u64) {
