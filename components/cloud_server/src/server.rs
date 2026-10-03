@@ -5,7 +5,7 @@ use std::{
     error::Error as StdError,
     ffi::CString,
     io::Error as IoError,
-    net::{AddrParseError, IpAddr, SocketAddr},
+    net::{AddrParseError, SocketAddr},
     result,
     str::FromStr,
     sync::Arc,
@@ -144,6 +144,7 @@ pub type Result<T> = result::Result<T, Error>;
 /// and a snapshot worker.
 pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> {
     env: Arc<Environment>,
+    security_mgr: Arc<SecurityManager>,
     /// A GrpcServer builder or a GrpcServer.
     ///
     /// If the listening port is configured, the server will be started lazily.
@@ -219,7 +220,6 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
-        let ip = format!("{}", addr.ip());
         let mem_quota = ResourceQuota::new(Some("ServerMemQuota"))
             .resize_memory(cfg.value().grpc_memory_pool_quota.0 as usize);
 
@@ -258,7 +258,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service))
                 .register_service(create_health(health_controller.get_grpc_health_service()));
-            sb = security_mgr.bind(sb, &ip, addr.port());
+            sb = security_mgr.configure_server(sb);
             Either::Left(sb)
         };
 
@@ -278,6 +278,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
         let svr = Server {
             env: Arc::clone(&env),
+            security_mgr: Arc::clone(security_mgr),
             builder_or_server: Some(builder),
             grpc_mem_quota: mem_quota,
             local_addr: addr,
@@ -336,9 +337,12 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
     /// Build gRPC server and bind to address.
     pub fn build_and_bind(&mut self) -> Result<SocketAddr> {
         let sb = self.builder_or_server.take().unwrap().left().unwrap();
-        let server = sb.build()?;
-        let (host, port) = server.bind_addrs().next().unwrap();
-        let addr = SocketAddr::new(IpAddr::from_str(host)?, port);
+        let mut server = sb.build()?;
+        let ip = self.local_addr.ip();
+        let port = self
+            .security_mgr
+            .bind(&mut server, &ip.to_string(), self.local_addr.port())?;
+        let addr = SocketAddr::new(ip, port);
         self.local_addr = addr;
         self.builder_or_server = Some(Either::Right(server));
         Ok(addr)
@@ -442,14 +446,12 @@ mod tests {
         let mut server = ServerBuilder::new(env.clone())
             .channel_args(channel_args)
             .register_service(create_health(health_controller.get_grpc_health_service()))
-            .bind("127.0.0.1", 0)
             .build()
             .unwrap();
-        let addr = server
-            .bind_addrs()
-            .next()
-            .map(|(host, port)| format!("{}:{}", host, port))
+        let port = server
+            .add_listening_port("127.0.0.1:0", grpcio::ServerCredentials::insecure())
             .unwrap();
+        let addr = format!("127.0.0.1:{}", port);
         server.start();
 
         let channel = ChannelBuilder::new(env).connect(&addr);

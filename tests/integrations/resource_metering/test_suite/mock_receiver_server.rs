@@ -44,7 +44,6 @@ impl MockReceiverServer {
 
         let server = ServerBuilder::new(env)
             .channel_args(channel_args)
-            .bind("127.0.0.1", port)
             .register_service(create_resource_usage_agent(MockReceiverService {
                 should_block: self.should_block.clone(),
                 tx: self.tx.clone(),
@@ -53,6 +52,12 @@ impl MockReceiverServer {
         let mut server = server
             .build()
             .expect("failed to build mock receiver server");
+        server
+            .add_listening_port(
+                format!("127.0.0.1:{}", port),
+                grpcio::ServerCredentials::insecure(),
+            )
+            .expect("failed to bind mock receiver server");
         server.start();
         self.server = Some(server);
     }

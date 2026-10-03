@@ -1,7 +1,12 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 
 use fail::fail_point;
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
@@ -18,6 +23,7 @@ use super::mocker::*;
 pub struct Server<C: PdMocker> {
     server: Option<GrpcServer>,
     mocker: PdMock<C>,
+    bind_addrs: Vec<(String, u16)>,
 }
 
 impl Server<Service> {
@@ -57,6 +63,7 @@ impl<C: PdMocker + Send + Sync + 'static> Server<C> {
         let mut server = Server {
             server: None,
             mocker,
+            bind_addrs: Vec::new(),
         };
         server.start(mgr, eps);
         server
@@ -70,24 +77,30 @@ impl<C: PdMocker + Send + Sync + 'static> Server<C> {
                 .name_prefix(thd_name!("mock-server"))
                 .build(),
         );
-        let mut sb = ServerBuilder::new(env).register_service(service);
-        for (host, port) in eps {
-            sb = mgr.bind(sb, &host, port);
-        }
-
+        let sb = mgr.configure_server(ServerBuilder::new(env).register_service(service));
         let mut server = sb.build().unwrap();
-        {
-            let addrs: Vec<String> = server
-                .bind_addrs()
-                .map(|(host, port)| format!("{}:{}", host, port))
-                .collect();
-            self.mocker.default_handler.set_endpoints(addrs.clone());
-            if let Some(case) = self.mocker.case.as_ref() {
-                case.set_endpoints(addrs);
-            }
+        let mut addrs = Vec::with_capacity(eps.len());
+        for (host, port) in eps {
+            let port = mgr.bind(&mut server, &host, port).unwrap();
+            addrs.push((host, port));
+        }
+        let endpoints: Vec<String> = addrs
+            .iter()
+            .map(|(host, port)| {
+                if let Ok(ip) = host.parse::<IpAddr>() {
+                    SocketAddr::new(ip, *port).to_string()
+                } else {
+                    format!("{}:{}", host, port)
+                }
+            })
+            .collect();
+        self.mocker.default_handler.set_endpoints(endpoints.clone());
+        if let Some(case) = self.mocker.case.as_ref() {
+            case.set_endpoints(endpoints);
         }
 
         server.start();
+        self.bind_addrs = addrs;
         self.server = Some(server);
         // Ensure that server is ready.
         thread::sleep(Duration::from_secs(1));
@@ -101,12 +114,7 @@ impl<C: PdMocker + Send + Sync + 'static> Server<C> {
     }
 
     pub fn bind_addrs(&self) -> Vec<(String, u16)> {
-        self.server
-            .as_ref()
-            .unwrap()
-            .bind_addrs()
-            .map(|(host, port)| (host.clone(), port))
-            .collect()
+        self.bind_addrs.clone()
     }
 }
 

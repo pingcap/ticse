@@ -402,8 +402,11 @@ impl ReplicationWorker {
             .register_service(create_change_data(service.clone()))
             .register_service(create_tikv(service))
             .register_service(create_health(health_service.clone()));
-        let sb = security_mgr.bind(sb, &addr.ip().to_string(), addr.port());
+        let sb = security_mgr.configure_server(sb);
         let mut grpc_server = sb.build().unwrap();
+        security_mgr
+            .bind(&mut grpc_server, &addr.ip().to_string(), addr.port())
+            .unwrap();
         grpc_server.start();
         health_service.set_serving_status("", ServingStatus::Serving);
         worker.grpc_server = Some(grpc_server);

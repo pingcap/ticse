@@ -505,9 +505,11 @@ mod tests {
         let env = Arc::new(EnvBuilder::new().build());
         let builder =
             ServerBuilder::new(env.clone()).register_service(create_change_data(cdc_service));
-        let mut server = builder.bind("127.0.0.1", 0).build().unwrap();
+        let mut server = builder.build().unwrap();
+        let port = server
+            .add_listening_port("127.0.0.1:0", grpcio::ServerCredentials::insecure())
+            .unwrap();
         server.start();
-        let (_, port) = server.bind_addrs().next().unwrap();
         let addr = format!("127.0.0.1:{}", port);
         let channel = ChannelBuilder::new(env).connect(&addr);
         let client = ChangeDataClient::new(channel);
@@ -570,11 +572,15 @@ mod tests {
         // Fill gRPC window.
         let window_size = must_fill_window();
         assert_ne!(window_size, 0);
-        // After receiving a message, sink should be able to send again.
-        recv_timeout(&mut rx, Duration::from_millis(100))
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        // Drain the messages that filled the gRPC window. Newer gRPC core
+        // versions may wait for a larger batch of received bytes before
+        // advertising additional window capacity.
+        for _ in 1..window_size {
+            recv_timeout(&mut rx, Duration::from_millis(100))
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
         block_on_timeout(send(), Duration::from_millis(100))
             .unwrap()
             .unwrap();

@@ -430,12 +430,12 @@ trace_event = { path = "components/trace_event" }
 tracker = { path = "components/tracker" }
 txn_types = { path = "components/txn_types", default-features = false }
 # External libs
-grpcio = { version = "0.10.4", features = [
+grpcio = { version = "0.13.0", features = [
     "nightly",
     "openssl-vendored",
     "protobuf-codec",
 ], default-features = false }
-grpcio-health = { version = "0.10.4", features = [
+grpcio-health = { version = "0.13.0", features = [
     "protobuf-codec",
 ], default-features = false }
 slog = { version = "2.3", features = [

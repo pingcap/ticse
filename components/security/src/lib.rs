@@ -15,6 +15,7 @@ use std::{
     error::Error,
     fs::{self, File},
     io::Read,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
@@ -24,8 +25,8 @@ use collections::HashSet;
 use encryption::EncryptionConfig;
 use grpcio::{
     CertificateRequestType, Channel, ChannelBuilder, ChannelCredentialsBuilder, CheckResult,
-    RpcContext, RpcStatus, RpcStatusCode, ServerBuilder, ServerChecker, ServerCredentialsBuilder,
-    ServerCredentialsFetcher,
+    RpcContext, RpcStatus, RpcStatusCode, Server, ServerBuilder, ServerChecker, ServerCredentials,
+    ServerCredentialsBuilder, ServerCredentialsFetcher,
 };
 use tikv_util::config::ReadableDuration;
 
@@ -210,31 +211,46 @@ impl SecurityManager {
                 .root_cert(ca)
                 .cert(cert, key)
                 .build();
-            cb.secure_connect(addr, cred)
+            cb.set_credentials(cred).connect(addr)
         }
     }
 
-    pub fn bind(&self, mut sb: ServerBuilder, addr: &str, port: u16) -> ServerBuilder {
-        if self.cfg.ca_path.is_empty() {
-            sb.bind(addr, port)
+    /// Add certificate common-name validation to a server before it is built.
+    pub fn configure_server(&self, mut sb: ServerBuilder) -> ServerBuilder {
+        if !self.cfg.ca_path.is_empty() && !self.cfg.cert_allowed_cn.is_empty() {
+            let cn_checker = CnChecker {
+                allowed_cn: Arc::new(self.cfg.cert_allowed_cn.clone()),
+            };
+            sb = sb.add_checker(cn_checker);
+        }
+        sb
+    }
+
+    /// Bind a built server and return the port selected by gRPC.
+    pub fn bind(&self, server: &mut Server, addr: &str, port: u16) -> grpcio::Result<u16> {
+        let creds = if self.cfg.ca_path.is_empty() {
+            ServerCredentials::insecure()
         } else {
-            if !self.cfg.cert_allowed_cn.is_empty() {
-                let cn_checker = CnChecker {
-                    allowed_cn: Arc::new(self.cfg.cert_allowed_cn.clone()),
-                };
-                sb = sb.add_checker(cn_checker);
-            }
             let fetcher = Box::new(Fetcher {
                 cfg: self.cfg.clone(),
                 last_modified_time: Arc::new(Mutex::new(None)),
             });
-            sb.bind_with_fetcher(
-                addr,
-                port,
+            ServerCredentials::with_fetcher(
                 fetcher,
                 CertificateRequestType::RequestAndRequireClientCertificateAndVerify,
             )
-        }
+        };
+        server.add_listening_port(join_host_port(addr, port), creds)
+    }
+}
+
+fn join_host_port(host: &str, port: u16) -> String {
+    if host.starts_with("unix:") || host.starts_with("unix-abstract:") {
+        host.to_owned()
+    } else if let Ok(ip) = host.parse::<IpAddr>() {
+        SocketAddr::new(ip, port).to_string()
+    } else {
+        format!("{}:{}", host, port)
     }
 }
 
