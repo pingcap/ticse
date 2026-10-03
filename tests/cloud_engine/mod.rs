@@ -254,20 +254,29 @@ fn wait_for_keyspace_stats(
         ))
         .unwrap();
     info!("regions {:?}", regions);
-    let node_ids = cluster.get_nodes();
-    let get_stats = |region_id: u64| -> Vec<ShardStats> {
-        node_ids
+    if regions.is_empty() {
+        return Err(format!("no regions found for keyspace {}", keyspace_id));
+    }
+    let get_stats = |region: &kvproto::metapb::Region| -> Vec<ShardStats> {
+        region
+            .get_peers()
             .iter()
-            .filter_map(|id| cluster.get_kvengine(*id).get_shard_stat_opt(region_id))
+            .filter_map(|peer| cluster.get_server_node_id(peer.store_id))
+            .filter_map(|id| cluster.get_kvengine(id).get_shard_stat_opt(region.id))
             .collect()
     };
     for region in regions {
         let region_id = region.get_region().id;
         let ok = try_wait(
             || {
-                let stats = get_stats(region_id);
+                let stats = get_stats(region.get_region());
                 if expect_all {
-                    stats.iter().all(|stats| expect(stats))
+                    !stats.is_empty()
+                        && stats.len() == region.get_region().get_peers().len()
+                        && stats.iter().all(|stats| {
+                            stats.ver == region.get_region().get_region_epoch().get_version()
+                                && expect(stats)
+                        })
                 } else {
                     stats.iter().any(|stats| expect(stats))
                 }
@@ -279,7 +288,7 @@ fn wait_for_keyspace_stats(
             let err = format!(
                 "wait_for_keyspace_stats timeout, region_id: {}, stats: {:?}",
                 region_id,
-                get_stats(region_id),
+                get_stats(region.get_region()),
             );
             return Err(err);
         }

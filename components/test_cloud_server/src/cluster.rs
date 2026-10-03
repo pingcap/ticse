@@ -911,6 +911,80 @@ impl ServerCluster {
         }
     }
 
+    /// Flush a quiescent region and wait for every peer to apply and flush its
+    /// data.
+    ///
+    /// Capture the highest write sequence after the leader acknowledges the
+    /// flush. A lagging follower can have an empty memtable before applying
+    /// those writes, so emptiness is only sufficient once it reaches the
+    /// captured sequence. All peers must be hosted by this cluster; client
+    /// writes and topology changes must remain stopped until this method
+    /// returns.
+    pub fn flush_memtable_and_wait(
+        &self,
+        region_id: u64,
+        timeout: Duration,
+    ) -> std::result::Result<(), Error> {
+        let Some(region) = block_on(self.pd_client.get_region_by_id(region_id))? else {
+            return Err(box_err!("region {} not found", region_id));
+        };
+        if region.get_peers().is_empty() {
+            return Err(box_err!("region {} has no peers", region_id));
+        }
+        let version = region.get_region_epoch().get_version();
+        self.flush_memtable(region_id)?;
+        let stats = self.get_shard_stats(region_id);
+        let Some(sequence) = region
+            .get_peers()
+            .iter()
+            .filter_map(|peer| stats.shard_stats.get(&peer.store_id))
+            .filter(|shard| shard.ver == version)
+            .map(|shard| shard.write_sequence)
+            .max()
+        else {
+            return Err(box_err!(
+                "region {}:{} has no shard stats",
+                region_id,
+                version
+            ));
+        };
+        try_wait_result(
+            || {
+                for peer in region.get_peers() {
+                    let shard = self.get_server_node_id(peer.store_id).and_then(|node_id| {
+                        self.get_kvengine(node_id)
+                            .get_shard_with_ver(region_id, version)
+                            .ok()
+                    });
+                    // Read the sequence before inspecting memtables: ShardStats
+                    // reads them in the opposite order and can mix old memtable
+                    // data with a newly advanced write sequence.
+                    let applied = shard
+                        .as_ref()
+                        .is_some_and(|shard| shard.get_write_sequence() >= sequence);
+                    let stats = shard.map(|shard| shard.get_stats());
+                    if !applied
+                        || !stats
+                            .as_ref()
+                            .is_some_and(|stats| stats.mem_table_is_empty())
+                    {
+                        return Err(box_err!(
+                            "region {}:{} peer {} on store {} has not flushed through sequence {}: {:?}",
+                            region_id,
+                            version,
+                            peer.id,
+                            peer.store_id,
+                            sequence,
+                            stats
+                        ));
+                    }
+                }
+                Ok(())
+            },
+            timeout.as_secs() as usize,
+        )
+    }
+
     /// NOTE: Used only when there is no writes.
     pub fn wait_for_memtable_flushed(&self, region_id: u64, timeout: Duration) -> bool {
         try_wait(

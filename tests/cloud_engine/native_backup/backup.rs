@@ -16,6 +16,7 @@ use native_br::{
     backup, backup_worker, common::get_all_incremental_backups, error::Error as BrError, restore,
     restore::RestoreConfig, restore_keyspace,
 };
+use pd_client::PdClient;
 use rand::prelude::*;
 use security::SecurityConfig;
 use test_cloud_server::{
@@ -40,6 +41,7 @@ use crate::{
 const CLUSTER_ID: u64 = 10000;
 const NODES_SIZE: usize = 3;
 const DATA_SIZE: usize = 2000;
+const RESTORED_STORE_ID_DELTA: u64 = 100;
 
 const WAL_TARGET_SIZE: ReadableSize = ReadableSize::mb(1);
 
@@ -80,12 +82,10 @@ fn start_cluster_and_backup(
     client.verify_data_with_ref_store();
     for key in &region_keys {
         let region_id = client.get_region_by_key(key).id;
-        cluster.flush_memtable(region_id).unwrap();
-        assert!(
-            cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)),
-            "memtable flush timed out for region {}",
-            region_id
-        );
+        // Empty memtables alone do not prove that followers applied the writes.
+        cluster
+            .flush_memtable_and_wait(region_id, Duration::from_secs(10))
+            .unwrap();
     }
 
     // execute backup
@@ -110,6 +110,7 @@ fn start_cluster_and_backup(
     .expect("backup::backup_cluster");
     info!("backup_cluster result: {:?}", backup_meta);
 
+    // Graceful shutdown drains the DFS WAL tail before the offline restore.
     cluster.stop();
 
     let ref_store = client.dump_ref_store();
@@ -143,19 +144,44 @@ fn restore_cluster(
             &restore_config,
             backup_name.to_string(),
             store.get_store_id(),
-            100,
+            RESTORED_STORE_ID_DELTA,
             raft_db_path.to_str().unwrap(),
         );
     }
 
     let pd = PdWrapper::new_test(0, &SecurityConfig::default(), Some(CLUSTER_ID));
+    // Real full restore bootstraps PD before starting TiKV. Without this, the
+    // fresh mock PD creates an empty full-range region alongside restored data.
+    let pd_client = pd.test_client().unwrap();
+    pd_client.set_bootstrap(true);
+    let max_restored_store_id =
+        backup_meta.alloc_id + RESTORED_STORE_ID_DELTA + backup_meta.get_stores().len() as u64;
+    while pd_client.alloc_id().unwrap() < max_restored_store_id {}
+
     let mut cluster = ServerClusterBuilder::new(nodes, |node_id, conf: &mut TikvConfig| {
         conf.storage.data_dir = get_storage_path(node_id).to_str().unwrap().to_string();
         conf.dfs = dfs_config.clone();
     })
     .pd(pd)
     .build();
-    cluster.wait_region_replicated(&[], 3);
+    cluster.wait_pd_region_count(3);
+    for key in [
+        i_to_key(0),
+        i_to_key(DATA_SIZE / 3 + 1),
+        i_to_key(DATA_SIZE * 2 / 3 + 1),
+    ] {
+        cluster.wait_region_replicated(&key, 3);
+    }
+    // Also check local shards: PD heartbeats can hide an overlapping bootstrap
+    // region, making data verification alone dependent on heartbeat order.
+    for node_id in cluster.get_nodes() {
+        assert_eq!(
+            cluster.get_kvengine(node_id).get_all_shard_id_vers().len(),
+            3,
+            "unexpected region created during restore on node {}",
+            node_id
+        );
+    }
 
     let mut client = cluster.new_client();
     client.ingest_ref_store(ref_store);

@@ -354,11 +354,7 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
 
     let select_key_range = dag_test.get_key_range_all();
     if enable_ia {
-        if use_txn_file {
-            dag_test.perform_major_compaction_for_ia_scan(&select_key_range);
-        } else {
-            dag_test.perform_major_compaction();
-        }
+        dag_test.perform_major_compaction_for_ia_scan(&select_key_range);
     }
 
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
@@ -2991,13 +2987,9 @@ impl<'a> DagTest<'a> {
             .fetch_snapshot(self.get_ts().into_inner(), vec![key_range.clone()])
             .ctx
             .get_region_id();
-        self.cluster.flush_memtable(region_id).unwrap();
-        assert!(
-            self.cluster
-                .wait_for_memtable_flushed(region_id, MAJOR_COMPACTION_DEFAULT_TIMEOUT),
-            "memtable flush timed out for region {}",
-            region_id
-        );
+        self.cluster
+            .flush_memtable_and_wait(region_id, MAJOR_COMPACTION_DEFAULT_TIMEOUT)
+            .unwrap();
         self.perform_major_compaction_with(Self::expect_ia_scan_ready);
     }
 
@@ -3023,14 +3015,10 @@ impl<'a> DagTest<'a> {
 
     fn expect_ia_scan_ready(stats: &ShardStats) -> bool {
         let write_cf_levels = &stats.cfs[WRITE_CF].levels;
+        // Per-CF levels start at L1; L0 is recorded separately.
         stats.mem_table_is_empty()
-            && write_cf_levels
-                .first()
-                .is_some_and(|level| level.num_tables == 0)
-            && write_cf_levels
-                .iter()
-                .skip(1)
-                .any(|level| level.num_tables > 0)
+            && stats.l0_cf_table_size[WRITE_CF] == 0
+            && write_cf_levels.iter().any(|level| level.num_tables > 0)
     }
 
     fn set_memory_limiter_cap(&mut self, cap: u64) {
