@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use cloud::{
@@ -15,9 +15,8 @@ use cloud::{
     LocalDeviceRole, discover_local_device,
     metrics::{
         IO_CAPACITY_BYTES_PER_SECOND, IO_CAPACITY_DEVICE_INFO, IO_CAPACITY_IOPS,
-        IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS, IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS,
-        IO_CAPACITY_MODIFICATION_INFO, IO_CAPACITY_OBSERVE_ENABLED, IO_CAPACITY_PROBE_TOTAL,
-        IO_CAPACITY_SNAPSHOT_COMPLETE,
+        IO_CAPACITY_LAST_SUCCESS_TIMESTAMP_SECONDS, IO_CAPACITY_MODIFICATION_INFO,
+        IO_CAPACITY_PROBE_TOTAL, IO_CAPACITY_SNAPSHOT_STATE,
     },
 };
 use futures::{StreamExt, stream::FuturesUnordered};
@@ -29,6 +28,7 @@ const HEALTHY_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MODIFYING_INTERVAL: Duration = Duration::from_secs(30);
 const INITIAL_FAILURE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_FAILURE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const SNAPSHOT_STATES: [&str; 3] = ["complete", "partial", "error"];
 
 type CreateProviderFuture =
     Pin<Box<dyn Future<Output = cloud::Result<Arc<dyn IoCapacityProvider>>> + Send + 'static>>;
@@ -85,7 +85,7 @@ async fn initialize_provider() -> cloud::Result<(&'static str, Arc<dyn IoCapacit
                 warn!("failed to initialize I/O capacity provider candidate";
                     "provider" => factory.name, "error" => ?error);
                 IO_CAPACITY_PROBE_TOTAL
-                    .with_label_values(&[factory.name, "error", "initialize"])
+                    .with_label_values(&[factory.name, "error"])
                     .inc();
                 failures.push(format!("{}: {error}", factory.name));
             }
@@ -93,7 +93,7 @@ async fn initialize_provider() -> cloud::Result<(&'static str, Arc<dyn IoCapacit
                 warn!("I/O capacity provider candidate initialization timed out";
                     "provider" => factory.name);
                 IO_CAPACITY_PROBE_TOTAL
-                    .with_label_values(&[factory.name, "timeout", "initialize"])
+                    .with_label_values(&[factory.name, "timeout"])
                     .inc();
                 failures.push(format!("{}: timeout", factory.name));
             }
@@ -114,7 +114,6 @@ pub fn spawn(
     data_paths: Vec<PathBuf>,
     raft_paths: Vec<PathBuf>,
 ) {
-    IO_CAPACITY_OBSERVE_ENABLED.set(i64::from(enabled));
     if !enabled {
         return;
     }
@@ -129,15 +128,17 @@ pub fn spawn(
                         warn!("failed to initialize I/O capacity provider";
                             "provider" => "auto", "error" => ?error);
                         IO_CAPACITY_PROBE_TOTAL
-                            .with_label_values(&["auto", "error", "initialize_exhausted"])
+                            .with_label_values(&["auto", "error"])
                             .inc();
+                        record_snapshot_state("auto", "error");
                         wait_after_failure(&mut failure_interval).await;
                         continue;
                     }
                     Err(_) => {
                         IO_CAPACITY_PROBE_TOTAL
-                            .with_label_values(&["auto", "timeout", "initialize_exhausted"])
+                            .with_label_values(&["auto", "timeout"])
                             .inc();
+                        record_snapshot_state("auto", "error");
                         wait_after_failure(&mut failure_interval).await;
                         continue;
                     }
@@ -153,7 +154,7 @@ pub fn spawn(
                     warn!("failed to resolve local I/O devices"; "error" => ?error);
                     record_probe_failure(provider_name);
                     IO_CAPACITY_PROBE_TOTAL
-                        .with_label_values(&[provider_name, "error", "device"])
+                        .with_label_values(&[provider_name, "error"])
                         .inc();
                     wait_after_failure(&mut failure_interval).await;
                     continue;
@@ -175,7 +176,7 @@ pub fn spawn(
                             "issue_count" => snapshot.issues.len());
                         record_snapshot(&snapshot, &devices);
                         IO_CAPACITY_PROBE_TOTAL
-                            .with_label_values(&[snapshot.provider.as_str(), "success", "round"])
+                            .with_label_values(&[snapshot.provider.as_str(), "success"])
                             .inc();
                         failure_interval = INITIAL_FAILURE_INTERVAL;
                         if modifying {
@@ -193,7 +194,7 @@ pub fn spawn(
                         record_probe_issues(&snapshot);
                         record_partial_snapshot(&snapshot);
                         IO_CAPACITY_PROBE_TOTAL
-                            .with_label_values(&[snapshot.provider.as_str(), "partial", "round"])
+                            .with_label_values(&[snapshot.provider.as_str(), "partial"])
                             .inc();
                         wait_after_failure(&mut failure_interval).await;
                     }
@@ -203,14 +204,14 @@ pub fn spawn(
                         "provider" => provider_name, "error" => ?error);
                     record_probe_failure(provider_name);
                     IO_CAPACITY_PROBE_TOTAL
-                        .with_label_values(&[provider_name, "error", "round"])
+                        .with_label_values(&[provider_name, "error"])
                         .inc();
                     wait_after_failure(&mut failure_interval).await;
                 }
                 Err(_) => {
                     record_probe_failure(provider_name);
                     IO_CAPACITY_PROBE_TOTAL
-                        .with_label_values(&[provider_name, "timeout", "round"])
+                        .with_label_values(&[provider_name, "timeout"])
                         .inc();
                     wait_after_failure(&mut failure_interval).await;
                 }
@@ -275,28 +276,21 @@ fn snapshot_timestamp(snapshot: &IoCapacitySnapshot) -> i64 {
         .as_secs() as i64
 }
 
+fn record_snapshot_state(provider: &str, state: &str) {
+    for candidate in SNAPSHOT_STATES {
+        IO_CAPACITY_SNAPSHOT_STATE
+            .with_label_values(&[provider, candidate])
+            .set(i64::from(candidate == state));
+    }
+}
+
 fn record_probe_failure(provider: &str) {
-    IO_CAPACITY_SNAPSHOT_COMPLETE
-        .with_label_values(&[provider])
-        .set(0);
-    IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
-        .with_label_values(&[provider])
-        .set(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64,
-        );
+    record_snapshot_state(provider, "error");
 }
 
 fn record_partial_snapshot(snapshot: &IoCapacitySnapshot) {
     let provider = snapshot.provider.as_str();
-    IO_CAPACITY_SNAPSHOT_COMPLETE
-        .with_label_values(&[provider])
-        .set(0);
-    IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
-        .with_label_values(&[provider])
-        .set(snapshot_timestamp(snapshot));
+    record_snapshot_state(provider, "partial");
 }
 
 fn record_probe_issues(snapshot: &IoCapacitySnapshot) {
@@ -305,9 +299,6 @@ fn record_probe_issues(snapshot: &IoCapacitySnapshot) {
             "provider" => snapshot.provider.as_str(),
             "stage" => issue.stage.as_str(),
             "error" => issue.error.as_str());
-        IO_CAPACITY_PROBE_TOTAL
-            .with_label_values(&[snapshot.provider.as_str(), "error", issue.stage.as_str()])
-            .inc();
     }
 }
 
@@ -364,13 +355,8 @@ fn record_snapshot(snapshot: &IoCapacitySnapshot, devices: &[LocalDevice]) {
         }
     }
     let timestamp = snapshot_timestamp(snapshot);
-    IO_CAPACITY_SNAPSHOT_COMPLETE
-        .with_label_values(&[provider])
-        .set(1);
-    IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
-        .with_label_values(&[provider])
-        .set(timestamp);
-    IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS
+    record_snapshot_state(provider, "complete");
+    IO_CAPACITY_LAST_SUCCESS_TIMESTAMP_SECONDS
         .with_label_values(&[provider])
         .set(timestamp);
 }
@@ -558,20 +544,20 @@ mod tests {
             8_000
         );
         assert_eq!(
-            IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS
+            IO_CAPACITY_LAST_SUCCESS_TIMESTAMP_SECONDS
                 .with_label_values(&[provider])
                 .get(),
             100
         );
         assert_eq!(
-            IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS
-                .with_label_values(&[provider])
+            IO_CAPACITY_SNAPSHOT_STATE
+                .with_label_values(&[provider, "partial"])
                 .get(),
-            200
+            1
         );
         assert_eq!(
-            IO_CAPACITY_SNAPSHOT_COMPLETE
-                .with_label_values(&[provider])
+            IO_CAPACITY_SNAPSHOT_STATE
+                .with_label_values(&[provider, "complete"])
                 .get(),
             0
         );

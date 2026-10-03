@@ -1295,6 +1295,14 @@ the original or target capacity. Incomplete AWS modification responses make the
 observation round fail because the snapshot could otherwise claim complete
 transition facts.
 
+The capacity metrics keep one source of truth for each concern: capacity and
+device gauges describe the latest complete snapshot,
+`tikv_io_capacity_probe_total` counts probe outcomes by provider and result,
+`tikv_io_capacity_snapshot_state` exposes the current `complete`/`partial`/`error`
+state, and `tikv_io_capacity_last_success_timestamp_seconds` provides freshness.
+Detailed failure stages remain in structured logs rather than becoming metric
+labels.
+
 Instance-level capacity and cross-volume coordination are deferred. A future
 Aliyun implementation may require `ecs:DescribeInstanceAttribute` and
 `ecs:DescribeInstanceTypes`. CloudLens event observation would separately

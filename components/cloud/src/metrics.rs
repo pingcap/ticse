@@ -32,32 +32,20 @@ lazy_static! {
     pub static ref IO_CAPACITY_PROBE_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_io_capacity_probe_total",
         "I/O capacity discovery attempts",
-        &["provider", "result", "stage"]
+        &["provider", "result"]
     )
     .unwrap();
-    pub static ref IO_CAPACITY_LAST_OBSERVED_TIMESTAMP_SECONDS: IntGaugeVec =
+    pub static ref IO_CAPACITY_LAST_SUCCESS_TIMESTAMP_SECONDS: IntGaugeVec =
         register_int_gauge_vec!(
-            "tikv_io_capacity_last_observed_timestamp_seconds",
+            "tikv_io_capacity_last_success_timestamp_seconds",
             "Unix timestamp of the last successful I/O capacity snapshot",
             &["provider"]
         )
         .unwrap();
-    pub static ref IO_CAPACITY_LAST_ATTEMPT_TIMESTAMP_SECONDS: IntGaugeVec =
-        register_int_gauge_vec!(
-            "tikv_io_capacity_last_attempt_timestamp_seconds",
-            "Unix timestamp of the last I/O capacity probe attempt",
-            &["provider"]
-        )
-        .unwrap();
-    pub static ref IO_CAPACITY_SNAPSHOT_COMPLETE: IntGaugeVec = register_int_gauge_vec!(
-        "tikv_io_capacity_snapshot_complete",
-        "Whether the latest I/O capacity snapshot is complete",
-        &["provider"]
-    )
-    .unwrap();
-    pub static ref IO_CAPACITY_OBSERVE_ENABLED: IntGauge = register_int_gauge!(
-        "tikv_io_capacity_observe_enabled",
-        "Whether cloud I/O capacity discovery is enabled"
+    pub static ref IO_CAPACITY_SNAPSHOT_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_io_capacity_snapshot_state",
+        "Current I/O capacity snapshot state; exactly one state is 1",
+        &["provider", "state"]
     )
     .unwrap();
     pub static ref IO_CAPACITY_DEVICE_INFO: IntGaugeVec = register_int_gauge_vec!(
