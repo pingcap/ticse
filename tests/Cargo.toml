@@ -237,6 +237,7 @@ test_storage = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv-client = { workspace = true }
+tikv_alloc = { workspace = true }
 tikv_kv = { workspace = true }
 tipb_helper = { workspace = true }
 tokio = { workspace = true }

@@ -2729,6 +2729,9 @@ impl<'a> PeerMsgHandler<'a> {
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
         self.check_gc_compaction();
+        // A leader allocates an inflight buffer of `max_inflight_msgs` entries
+        // for every follower and raft-rs never frees it by itself.
+        self.fsm.peer.raft_group.raft.maybe_free_inflight_buffers();
     }
 
     fn on_prepare_split_region(
