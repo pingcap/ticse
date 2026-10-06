@@ -173,20 +173,25 @@ fn test_init() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 1000.into());
-        let options = IaManagerOptionsBuilder::default()
-            .capacity(ia_cap)
-            .segment_size(SEGMENT_SIZE)
-            .freq_update_interval(FREQ_UPDATE_INTERVAL)
-            .build()
-            .unwrap();
+        let build_options = || {
+            IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    0.into(),
+                    vec![local_path.clone()],
+                    1000.into(),
+                ))
+                .segment_size(SEGMENT_SIZE)
+                .freq_update_interval(FREQ_UPDATE_INTERVAL)
+                .build()
+                .unwrap()
+        };
 
         let file_type = FileType::Sst;
         let fm = make_file_meta(file_type);
 
         {
             let mgr =
-                IaManager::new(options.clone(), s3fs.clone(), None, rt.clone().into()).unwrap();
+                IaManager::new(build_options(), s3fs.clone(), None, rt.clone().into()).unwrap();
 
             let mut files = Vec::with_capacity(10);
             for i in 1..10 {
@@ -233,7 +238,7 @@ fn test_init() {
         }
 
         {
-            let mgr = IaManager::new(options, s3fs.clone(), None, rt.into()).unwrap();
+            let mgr = IaManager::new(build_options(), s3fs.clone(), None, rt.into()).unwrap();
 
             let mut segments_ident = mgr.get_local_segments().await;
             segments_ident.sort_by(|(m_ident, ..), (n_ident, ..)| m_ident.cmp(n_ident));
@@ -614,7 +619,7 @@ fn test_blob_ia() {
             .build()
             .unwrap();
 
-        let mgr = IaManager::new(options.clone(), s3fs.clone(), None, rt.clone().into()).unwrap();
+        let mgr = IaManager::new(options, s3fs.clone(), None, rt.clone().into()).unwrap();
 
         let kvs = generate_key_values("key", 1024);
         let (sst_data, sst_meta_off, blob_data, blob_meta_off) =

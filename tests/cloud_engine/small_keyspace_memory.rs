@@ -1,0 +1,325 @@
+// Copyright 2026 PingCAP, Inc.
+
+//! Memory footprint harness for stores hosting many small keyspaces.
+//!
+//! Every keyspace is its own Region/Shard, so the per-peer fixed cost of
+//! rfstore, rfengine and kvengine dominates the process memory. The harness
+//! records jemalloc `allocated` bytes at these checkpoints:
+//!
+//! - `created`: the fixed cost of an empty keyspace.
+//! - `first_write` and `round_*`: the steady cost of a keyspace with small
+//!   writes, reads, memtable flushes and leader transfers. Raft and PD ticks of
+//!   the test cluster are accelerated, so a few rounds cover many hours of
+//!   production ticking.
+//! - `burst` and `post_burst_*`: one large transaction per keyspace, then small
+//!   writes again. Memory kept after the burst is high-water capacity retained
+//!   by per-peer buffers, which is how memory slowly rises in long-running
+//!   stores.
+//! - `idle`: only ticks and background workers.
+//!
+//! It is ignored by default because the numbers are only meaningful with the
+//! jemalloc allocator. Run it alone:
+//!
+//! ```sh
+//! SMALL_KS_MEM_KEYSPACES=1024 SMALL_KS_MEM_ROUNDS=4 \
+//! cargo test -p tests --test cloud_engine --features testexport,jemalloc,mem-profiling \
+//!     test_small_keyspace_memory_footprint -- --ignored --nocapture
+//! ```
+//!
+//! `SMALL_KS_MEM_ENCRYPTION=false` disables keyspace encryption. With
+//! `SMALL_KS_MEM_PROFILE_DIR` set and `MALLOC_CONF=prof:true`, a heap profile
+//! is dumped at every checkpoint, so two checkpoints can be diffed with
+//! `jeprof --base`.
+
+use std::{
+    collections::VecDeque,
+    env,
+    str::FromStr,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+use api_version::ApiV2;
+use cloud_encryption::KeyspaceEncryptionConfig;
+use futures::executor::block_on;
+use pd_client::PdClient;
+use test_cloud_server::{ServerCluster, alloc_node_id_vec, client::ClusterClient};
+use test_pd_client::{PdClientExt, TestPdClient};
+use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize, info};
+
+use crate::i_to_key_with_keyspace;
+
+const NODE_COUNT: usize = 3;
+const SPLIT_BATCH: usize = 64;
+const CLIENT_THREADS: usize = 8;
+const KEYS_PER_TXN: usize = 4;
+const BURST_KEYS: usize = 32;
+const BURST_VALUE_SIZE: usize = 4096;
+const POST_BURST_ROUNDS: usize = 2;
+const SETTLE_MIN_DURATION: Duration = Duration::from_secs(3);
+const SETTLE_MAX_DURATION: Duration = Duration::from_secs(30);
+const SETTLE_SAMPLE_INTERVAL: Duration = Duration::from_millis(500);
+const SETTLE_WINDOW: usize = 6;
+
+fn env_or<T: FromStr>(name: &str, default: T) -> T {
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn allocated_bytes() -> u64 {
+    let stats = tikv_alloc::fetch_stats()
+        .unwrap()
+        .expect("jemalloc is required");
+    stats.iter().find(|(k, _)| *k == "allocated").unwrap().1 as u64
+}
+
+/// Records allocated memory at named checkpoints.
+struct MemoryRecorder {
+    peer_count: usize,
+    profile_dir: Option<String>,
+    checkpoints: Vec<(String, u64)>,
+}
+
+impl MemoryRecorder {
+    fn new(profile_dir: Option<String>) -> Self {
+        if let Some(dir) = &profile_dir {
+            std::fs::create_dir_all(dir).unwrap();
+            if let Err(err) = tikv_alloc::activate_prof() {
+                panic!(
+                    "activate heap profiling failed, set MALLOC_CONF=prof:true: {:?}",
+                    err
+                );
+            }
+        }
+        Self {
+            peer_count: 0,
+            profile_dir,
+            checkpoints: vec![],
+        }
+    }
+
+    /// Waits until allocated memory stops moving, so in-flight flushes and
+    /// compactions are not counted, then records the minimum of the stable
+    /// window as the retained memory.
+    fn checkpoint(&mut self, name: &str) {
+        thread::sleep(SETTLE_MIN_DURATION);
+        let start = Instant::now();
+        let mut window = VecDeque::with_capacity(SETTLE_WINDOW);
+        let allocated = loop {
+            thread::sleep(SETTLE_SAMPLE_INTERVAL);
+            if window.len() == SETTLE_WINDOW {
+                window.pop_front();
+            }
+            window.push_back(allocated_bytes());
+            let min = *window.iter().min().unwrap();
+            let max = *window.iter().max().unwrap();
+            let stable = window.len() == SETTLE_WINDOW && (max - min) * 100 < min;
+            if stable || start.elapsed() > SETTLE_MAX_DURATION {
+                break min;
+            }
+        };
+        if let Some(dir) = &self.profile_dir {
+            let path = format!("{dir}/{:02}_{name}.heap", self.checkpoints.len());
+            tikv_alloc::dump_prof(&path).unwrap();
+        }
+        let prev = self.checkpoints.last().map_or(allocated, |(_, v)| *v);
+        let delta = allocated as i64 - prev as i64;
+        info!("small keyspace memory checkpoint";
+            "name" => name, "allocated_mb" => allocated / 1024 / 1024,
+            "delta_kb" => delta / 1024, "delta_per_peer" => self.per_peer(delta));
+        self.checkpoints.push((name.to_string(), allocated));
+    }
+
+    fn per_peer(&self, delta: i64) -> i64 {
+        if self.peer_count == 0 {
+            0
+        } else {
+            delta / self.peer_count as i64
+        }
+    }
+
+    fn report(&self) -> String {
+        let mut out = format!(
+            "\n{:<24} {:>14} {:>14} {:>16}\n",
+            "checkpoint", "allocated(MB)", "delta(KB)", "delta/peer(B)"
+        );
+        let mut prev = None;
+        for (name, allocated) in &self.checkpoints {
+            let delta = prev.map_or(0, |p| *allocated as i64 - p as i64);
+            out.push_str(&format!(
+                "{:<24} {:>14.1} {:>14} {:>16}\n",
+                name,
+                *allocated as f64 / 1024.0 / 1024.0,
+                delta / 1024,
+                self.per_peer(delta),
+            ));
+            prev = Some(*allocated);
+        }
+        out
+    }
+}
+
+fn keyspace_region_key(keyspace_id: u32) -> Vec<u8> {
+    encode_bytes(&ApiV2::get_txn_keyspace_prefix(keyspace_id))
+}
+
+fn split_keyspaces(pd: &TestPdClient, keyspace_ids: &[u32]) {
+    let mut split_keys: Vec<Vec<u8>> = keyspace_ids
+        .iter()
+        .map(|id| keyspace_region_key(*id))
+        .collect();
+    split_keys.push(keyspace_region_key(*keyspace_ids.last().unwrap() + 1));
+    for batch in split_keys.chunks(SPLIT_BATCH) {
+        block_on(pd.split_regions_with_retry(batch.to_vec(), Duration::from_secs(120))).unwrap();
+    }
+}
+
+fn region_id_of(pd: &TestPdClient, keyspace_id: u32) -> u64 {
+    pd.get_region(&keyspace_region_key(keyspace_id))
+        .unwrap()
+        .get_id()
+}
+
+/// Runs `f` for every keyspace on a small pool of client threads.
+fn for_each_keyspace(
+    client: &ClusterClient,
+    keyspace_ids: &[u32],
+    f: impl Fn(&mut ClusterClient, u32) + Sync,
+) {
+    let chunk = keyspace_ids.len().div_ceil(CLIENT_THREADS);
+    thread::scope(|s| {
+        for ids in keyspace_ids.chunks(chunk) {
+            let mut client = client.clone();
+            let f = &f;
+            s.spawn(move || {
+                for id in ids {
+                    f(&mut client, *id);
+                }
+            });
+        }
+    });
+}
+
+/// Writes one small transaction to the keyspace. Each round overwrites the
+/// same keys so the data size of a keyspace stays small, as in production.
+fn write_small_txn(client: &mut ClusterClient, keyspace_id: u32, round: usize) {
+    client.put_kv(0..KEYS_PER_TXN, i_to_key_with_keyspace(keyspace_id), |i| {
+        format!("value_{round}_{i}").into_bytes()
+    });
+}
+
+/// Writes one large transaction, like an occasional batch import, so every
+/// per-peer buffer sees a high-water mark once. The keys are then overwritten
+/// with small values so the reference store of the test client stays small.
+fn write_large_txn(client: &mut ClusterClient, keyspace_id: u32) {
+    let keys = KEYS_PER_TXN..KEYS_PER_TXN + BURST_KEYS;
+    client.put_kv(keys.clone(), i_to_key_with_keyspace(keyspace_id), |_| {
+        vec![b'v'; BURST_VALUE_SIZE]
+    });
+    client.put_kv(keys, i_to_key_with_keyspace(keyspace_id), |_| b"v".to_vec());
+}
+
+/// Moves the leaders of a rotating subset of regions to another peer.
+fn transfer_some_leaders(pd: &Arc<TestPdClient>, region_ids: &[u64], round: usize) {
+    for region_id in region_ids.iter().skip(round % 4).step_by(4) {
+        let Ok(Some((region, leader))) = block_on(pd.get_region_leader_by_id(*region_id)) else {
+            continue;
+        };
+        if let Some(target) = region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() != leader.get_id())
+        {
+            pd.transfer_leader(*region_id, target.clone(), vec![]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "memory measurement harness, requires the jemalloc feature"]
+fn test_small_keyspace_memory_footprint() {
+    test_util::init_log_for_test();
+    let keyspace_count: u32 = env_or("SMALL_KS_MEM_KEYSPACES", 256);
+    let rounds: usize = env_or("SMALL_KS_MEM_ROUNDS", 8);
+    let idle_secs: u64 = env_or("SMALL_KS_MEM_IDLE_SECS", 30);
+    let encryption: bool = env_or("SMALL_KS_MEM_ENCRYPTION", true);
+    let mut recorder = MemoryRecorder::new(env::var("SMALL_KS_MEM_PROFILE_DIR").ok());
+
+    let profiling = recorder.profile_dir.is_some();
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(NODE_COUNT), |_, conf| {
+        if profiling {
+            // Server start resets the sample rate; a fine rate attributes small
+            // per-peer allocations precisely.
+            conf.memory.profiling_sample_per_bytes = ReadableSize::kb(32);
+        }
+    });
+    cluster.wait_region_replicated(&[], NODE_COUNT);
+    let pd = cluster.get_pd_client();
+    recorder.checkpoint("boot");
+
+    // Create the keyspaces, one Region each.
+    let start = Instant::now();
+    let keyspace_ids: Vec<u32> = (1..=keyspace_count).collect();
+    if encryption {
+        for id in &keyspace_ids {
+            let cfg = KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            pd.set_keyspace_encryption(*id, cfg).unwrap();
+        }
+    }
+    split_keyspaces(&pd, &keyspace_ids);
+    for id in &keyspace_ids {
+        cluster.wait_region_replicated(&keyspace_region_key(*id), NODE_COUNT);
+    }
+    let region_ids: Vec<u64> = keyspace_ids
+        .iter()
+        .map(|id| region_id_of(&pd, *id))
+        .collect();
+    recorder.peer_count = region_ids.len() * NODE_COUNT;
+    info!("keyspaces created"; "count" => keyspace_count, "elapsed" => ?start.elapsed());
+    recorder.checkpoint("created");
+
+    // The first write makes every Shard own a memtable with data.
+    let client = cluster.new_client();
+    for_each_keyspace(&client, &keyspace_ids, |c, id| write_small_txn(c, id, 0));
+    recorder.checkpoint("first_write");
+
+    // Aging: small writes and reads, memtable flushes and leader transfers.
+    let run_aging_round = |round: usize| {
+        let start = Instant::now();
+        for_each_keyspace(&client, &keyspace_ids, |c, id| {
+            write_small_txn(c, id, round)
+        });
+        for region_id in region_ids.iter().skip(round % 2).step_by(2) {
+            let _ = cluster.flush_memtable(*region_id);
+        }
+        transfer_some_leaders(&pd, &region_ids, round);
+        info!("aging round done"; "round" => round, "elapsed" => ?start.elapsed());
+    };
+    for round in 1..=rounds {
+        run_aging_round(round);
+        recorder.checkpoint(&format!("round_{round}"));
+    }
+
+    // Burst: one large write per keyspace, then back to small writes. Memory
+    // that stays after the burst is capacity retained by per-peer buffers.
+    for_each_keyspace(&client, &keyspace_ids, write_large_txn);
+    recorder.checkpoint("burst");
+    for i in 1..=POST_BURST_ROUNDS {
+        run_aging_round(rounds + i);
+        recorder.checkpoint(&format!("post_burst_{i}"));
+    }
+
+    // Idle: only ticks, heartbeats and background workers run.
+    thread::sleep(Duration::from_secs(idle_secs));
+    recorder.checkpoint("idle");
+
+    println!("{}", recorder.report());
+    info!("small keyspace memory report"; "report" => recorder.report());
+    cluster.stop();
+}

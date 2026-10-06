@@ -46,6 +46,7 @@ use tikv_util::{
     info,
     sys::SysQuota,
     time::Instant,
+    warn,
 };
 use tokio::runtime::Runtime;
 
@@ -80,14 +81,14 @@ pub(crate) const TIKV_WORKERS_COUNT: usize = 5;
 
 const PD_COUNT: usize = 1;
 const PD_BIN_ENV_KEY: &str = "PD_BIN";
-const PD_NEXT_GEN_BIN_ENV_KEY: &str = "PD_NEXT_GEN_BIN";
+const PD_NEXTGEN_BIN_ENV_KEY: &str = "PD_NEXTGEN_BIN";
 const PD_PORT_ENV_KEY: &str = "PD_PORT";
 const PD_PORT_DEFAULT: u16 = 2379;
 const PD_HEALTHY_TIMEOUT: Duration = Duration::from_secs(30);
 const PD_TSO_SVC_COUNT: usize = 2;
 
 pub(crate) const TIDB_BIN_ENV_KEY: &str = "TIDB_BIN";
-const TIDB_NEXT_GEN_BIN_ENV_KEY: &str = "TIDB_NEXT_GEN_BIN";
+const TIDB_NEXTGEN_BIN_ENV_KEY: &str = "TIDB_NEXTGEN_BIN";
 const TIDB_PORT_ENV_KEY: &str = "TIDB_PORT";
 const TIDB_PORT_DEFAULT: u16 = 4000;
 const TIDB_STATUS_PORT_ENV_KEY: &str = "TIDB_STATUS_PORT";
@@ -96,6 +97,7 @@ pub(crate) const TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(600); // T
 pub(crate) const TIDB_LOG_LEVEL: &str = "info";
 pub(crate) const TIDB_GC_INTERVAL: &str = "60s";
 pub(crate) const TIDB_GC_LIFETIME: &str = "90s";
+const TIDB_POOL_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) const TIKV_SERVER_BIN_ENV_KEY: &str = "TIKV_SERVER_BIN";
 pub(crate) const TIKV_WORKER_BIN_ENV_KEY: &str = "TIKV_WORKER_BIN";
@@ -142,6 +144,9 @@ const DFS_LOAD_MEMORY_USAGE: u64 = 256 * 1024 * 1024; // 256MB
 #[test]
 fn test_random_with_tidb() {
     init_logger();
+    let temp_dir = std::env::temp_dir();
+    tikv_util::set_panic_hook(false, temp_dir.to_str().unwrap()); // To prevent temp dirs from being dropped on error.
+
     let prepare_time = Instant::now_coarse();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -209,6 +214,10 @@ fn test_random_with_tidb() {
         for handle in async_handles {
             handle.await.unwrap();
         }
+        if switches.tpc_switch_on {
+            let tpc_bin = std::env::var(TPC_BIN_ENV_KEY).expect("env TPC_BIN is not set");
+            final_check_tpcc(&tc, &keyspace_manager, &tpc_bin, TPCC_WORKLOAD_CONCURRENCY).await;
+        }
 
         // Make stats stable
         info!("stop TiDB and schedulers");
@@ -250,7 +259,7 @@ pub(crate) fn prepare_tidb_cluster(
     let pd_bin_env = if !switches.tidb_next_gen {
         PD_BIN_ENV_KEY
     } else {
-        PD_NEXT_GEN_BIN_ENV_KEY
+        PD_NEXTGEN_BIN_ENV_KEY
     };
     let pd_bin = std::env::var(pd_bin_env).expect("env PD_BIN is not set");
     let pd_port_base = std::env::var(PD_PORT_ENV_KEY)
@@ -260,7 +269,7 @@ pub(crate) fn prepare_tidb_cluster(
     let tidb_bin_env = if !switches.tidb_next_gen {
         TIDB_BIN_ENV_KEY
     } else {
-        TIDB_NEXT_GEN_BIN_ENV_KEY
+        TIDB_NEXTGEN_BIN_ENV_KEY
     };
     let tidb_bin = std::env::var(tidb_bin_env).expect("env TIDB_BIN is not set");
     let tidb_port_base = std::env::var(TIDB_PORT_ENV_KEY)
@@ -987,6 +996,7 @@ pub(crate) async fn stop_schedulers(pd_ctl: Arc<pd_control::PdControl>) {
 pub(crate) async fn check_and_stop_components(tc: &TidbCluster) {
     tc.pd.must_healthy(VERIFY_HEALTHY_TIMEOUT).await;
     tc.tidb.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
+    close_all_tidb_pools().await;
     tc.tidb.stop_all(); // To stop background tasks.
     if let Some(tiflash) = tc.tiflash.as_ref() {
         tiflash.must_all_healthy(VERIFY_HEALTHY_TIMEOUT).await;
@@ -1080,12 +1090,14 @@ pub(crate) fn get_tidb_conn_params(
 #[derive(Clone, Copy)]
 pub(crate) struct ConnectTidbOptions {
     pub statements_log_level: log::LevelFilter,
+    acquire_timeout: Duration,
 }
 
 impl Default for ConnectTidbOptions {
     fn default() -> Self {
         Self {
             statements_log_level: log::LevelFilter::Debug,
+            acquire_timeout: tidb_conn_acquire_timeout(),
         }
     }
 }
@@ -1094,8 +1106,21 @@ impl ConnectTidbOptions {
     pub(crate) fn log_statements() -> Self {
         Self {
             statements_log_level: log::LevelFilter::Info,
+            ..Default::default()
         }
     }
+}
+
+fn tidb_conn_acquire_timeout() -> Duration {
+    std::env::var("TIDB_CONN_ACQUIRE_TIMEOUT")
+        .map(|value| value.parse::<ReadableDuration>().unwrap())
+        .unwrap_or(ReadableDuration::secs(30))
+        .0
+}
+
+pub(crate) fn tidb_pool_options() -> sqlx::mysql::MySqlPoolOptions {
+    sqlx::mysql::MySqlPoolOptions::new()
+        .acquire_timeout(ConnectTidbOptions::default().acquire_timeout)
 }
 
 async fn connect_tidb_impl(
@@ -1114,9 +1139,14 @@ async fn connect_tidb_impl(
         .log_slow_statements(log::LevelFilter::Warn, Duration::from_secs(30));
     sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(100)
+        .acquire_timeout(tidb_opts.acquire_timeout)
         .connect_with(opts)
         .await
         .unwrap()
+}
+
+lazy_static::lazy_static! {
+    static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
 }
 
 pub(crate) async fn connect_tidb_opts(
@@ -1125,10 +1155,6 @@ pub(crate) async fn connect_tidb_opts(
     keyspace_id: u32,
     tidb_opts: ConnectTidbOptions,
 ) -> sqlx::MySqlPool {
-    lazy_static::lazy_static! {
-        static ref POOLS: DashMap<u32 /* keyspace_id */, sqlx::MySqlPool> = DashMap::new();
-    }
-
     match POOLS.entry(keyspace_id) {
         DashMapEntry::Occupied(entry) => entry.get().clone(),
         DashMapEntry::Vacant(entry) => {
@@ -1136,6 +1162,31 @@ pub(crate) async fn connect_tidb_opts(
             entry.insert(pool.clone());
             pool
         }
+    }
+}
+
+/// Best-effort close of cached TiDB pools before shutting down TiDB. An
+/// outstanding connection can prevent a pool from closing, so the total wait
+/// is bounded and shutdown proceeds even when a close times out. A later
+/// `connect_tidb*` call creates a fresh pool instead of using a closed one.
+/// Call this only once all TiDB traffic is done; a concurrent `connect_tidb*`
+/// may race and insert a pool that stays open.
+pub(crate) async fn close_all_tidb_pools() {
+    let keyspace_ids = POOLS.iter().map(|kv| *kv.key()).collect::<Vec<_>>();
+    let mut pools = Vec::with_capacity(keyspace_ids.len());
+    for keyspace_id in keyspace_ids {
+        if let Some((_, pool)) = POOLS.remove(&keyspace_id) {
+            pools.push(pool);
+        }
+    }
+    if tokio::time::timeout(
+        TIDB_POOL_CLOSE_TIMEOUT,
+        futures::future::join_all(pools.iter().map(|pool| pool.close())),
+    )
+    .await
+    .is_err()
+    {
+        warn!("timed out closing TiDB pools; proceeding with shutdown"; "timeout" => ?TIDB_POOL_CLOSE_TIMEOUT);
     }
 }
 

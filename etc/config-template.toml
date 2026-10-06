@@ -181,7 +181,7 @@
 # use-wall-time = true
 
 ## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
-# max-tasks-per-keyspace = 2048
+# max-tasks-per-keyspace = 65536
 
 ## Wall time a read-pool task may poll before it cooperatively reschedules.
 ## A shorter slice lets a keyspace that is behind on virtual time reach the
