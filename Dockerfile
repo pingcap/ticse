@@ -19,7 +19,7 @@
 
 
 # The prepare image avoid ruining the cache of the builder
-FROM amazonlinux:2023.12.20260918.0 as prepare
+FROM amazonlinux:2023.12.20260930.0 as prepare
 WORKDIR /tikv
 
 RUN yum install -y findutils
@@ -35,7 +35,7 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM amazonlinux:2023.12.20260918.0 as builder
+FROM amazonlinux:2023.12.20260930.0 as builder
 
 ARG GITHUB_TOKEN=
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -111,7 +111,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
   && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM amazonlinux:2023.12.20260918.0
+FROM amazonlinux:2023.12.20260930.0
 
 RUN dnf update -y && dnf install -y procps-ng
 
