@@ -11,12 +11,17 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use async_trait::async_trait;
 
 use crate::Result;
+
+/// Bounds each provider query stage below the observer's overall round timeout.
+/// Capacity and modification stages each get a budget, so a stalled optional
+/// query can return an issue without discarding an already fetched capacity.
+pub const CAPACITY_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalDeviceRole {
@@ -224,28 +229,35 @@ pub struct IoCapacitySnapshot {
     pub provider: String,
     pub observed_at: SystemTime,
     pub volumes: Vec<VolumeCapacity>,
-    /// Non-fatal failures while reading optional facts.
+    /// Failed observation stages; mapping failures invalidate capacity
+    /// publication.
     pub issues: Vec<CapacityProbeIssue>,
 }
 
-/// A non-fatal failure from an optional provider subprobe.
+/// Mapping failures invalidate capacity; modification failures leave it usable.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CapacityProbeIssue {
-    pub stage: String,
-    pub error: String,
-}
-
-impl CapacityProbeIssue {
-    /// Creates an issue that can be logged and counted by the refresh loop.
-    pub fn new(stage: impl Into<String>, error: impl Into<String>) -> Self {
-        Self {
-            stage: stage.into(),
-            error: error.into(),
-        }
-    }
+pub enum CapacityProbeIssue {
+    DeviceMapping(String),
+    Modification(String),
 }
 
 impl IoCapacitySnapshot {
+    /// Capacity is publishable only when every device mapping is trustworthy.
+    pub fn capacity_complete(&self) -> bool {
+        !self
+            .issues
+            .iter()
+            .any(|issue| matches!(issue, CapacityProbeIssue::DeviceMapping(_)))
+    }
+
+    /// A failed modification query means unknown, not an absence of changes.
+    pub fn modifications_complete(&self) -> bool {
+        !self
+            .issues
+            .iter()
+            .any(|issue| matches!(issue, CapacityProbeIssue::Modification(_)))
+    }
+
     pub fn modification_in_progress(&self) -> bool {
         self.volumes.iter().any(|volume| {
             volume

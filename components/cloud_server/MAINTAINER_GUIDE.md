@@ -1276,37 +1276,22 @@ cloud_server emits metrics and logs for critical paths.
 
 ### Cloud volume capacity observation
 
-The restart-only `storage.io-capacity` observer maps configured DATA and Raft
-paths to physical devices through `st_dev`, queries the provider for volume
-capacity and specification-change facts, and publishes the result through logs
-and metrics. It has no reference to `IoRateLimiter` and does not make admission,
-pacing, or rate-setting decisions.
+The opt-in, restart-only observer maps DATA/Raft paths to devices, queries the
+selected cloud provider, and publishes capacity and specification-change facts.
+It has no limiter dependency; instance budgets and cross-volume coordination
+remain outside its scope. See [the observer](src/io_capacity.rs) and
+[provider contracts](../cloud/src/io_capacity.rs).
 
-Provider volume identity must be established through a stable serial or disk
-identifier. Kernel device names are not authoritative across re-attachment or
-CSI layouts; an unresolved or ambiguous mapping must produce a partial snapshot
-and must not publish capacity as complete.
-
-AWS currently uses instance metadata only to identify the environment and
-region, then calls `DescribeVolumes` and `DescribeVolumesModifications`. Aliyun
-currently calls `ecs:DescribeDisks` and `ecs:DescribeTasks`; its task API proves
-only whether a disk-spec change is processing, so it must not be used to infer
-the original or target capacity. Incomplete AWS modification responses make the
-observation round fail because the snapshot could otherwise claim complete
-transition facts.
-
-The capacity metrics keep one source of truth for each concern: capacity and
-device gauges describe the latest complete snapshot,
-`tikv_io_capacity_probe_total` counts probe outcomes by provider and result,
-`tikv_io_capacity_snapshot_state` exposes the current `complete`/`partial`/`error`
-state, and `tikv_io_capacity_last_success_timestamp_seconds` provides freshness.
-Detailed failure stages remain in structured logs rather than becoming metric
-labels.
-
-Instance-level capacity and cross-volume coordination are deferred. A future
-Aliyun implementation may require `ecs:DescribeInstanceAttribute` and
-`ecs:DescribeInstanceTypes`. CloudLens event observation would separately
-require `ebs:DescribeEvents`; this observer does not call that API today.
+- Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
+  prevent snapshot replacement; kernel device names are not authoritative.
+- Modification-query failure preserves newly fetched capacity, clears old
+  transition facts, and publishes modification state as `unknown`. The round
+  stays partial; the last-success timestamp advances only for a complete round.
+- Keep provider semantics: AWS reports original/target capacity; Aliyun reports
+  processing state only. Unknown dimensions stay absent and burst stays separate
+  from sustained capacity.
+- Query stages have bounded timeouts. The observer owns outcome metrics and
+  refresh/backoff scheduling; detailed errors stay in logs.
 
 Key metric groups.
 - Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients

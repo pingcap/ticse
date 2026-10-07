@@ -83,7 +83,7 @@ impl AliyunIoCapacityProvider {
     /// Matches a local device only through a stable serial or disk identifier.
     /// Kernel device names can change when a volume is re-attached and are not
     /// safe to use for publishing provider capacity.
-    fn disk_id(device: &LocalDevice, disks: &[Disk]) -> Option<String> {
+    fn matching_disk<'a>(device: &LocalDevice, disks: &'a [Disk]) -> Option<&'a Disk> {
         let serial = device.serial.as_deref()?.trim();
         if serial.is_empty() {
             return None;
@@ -99,7 +99,7 @@ impl AliyunIoCapacityProvider {
         if matches.next().is_some() {
             return None;
         }
-        Some(disk.disk_id.clone())
+        Some(disk)
     }
 
     async fn disk_modifications(
@@ -126,10 +126,9 @@ impl AliyunIoCapacityProvider {
             {
                 Ok(tasks) => tasks,
                 Err(error) => {
-                    issues.push(CapacityProbeIssue::new(
-                        "modification",
-                        format!("DescribeTasks failed: {error}"),
-                    ));
+                    issues.push(CapacityProbeIssue::Modification(format!(
+                        "DescribeTasks failed: {error}"
+                    )));
                     continue;
                 }
             };
@@ -137,22 +136,18 @@ impl AliyunIoCapacityProvider {
                 .total_count
                 .is_some_and(|total| total > tasks.task_set.task.len() as u64)
             {
-                issues.push(CapacityProbeIssue::new(
-                    "modification",
-                    "DescribeTasks returned a truncated page",
+                issues.push(CapacityProbeIssue::Modification(
+                    "DescribeTasks returned a truncated page".to_owned(),
                 ));
                 continue;
             }
             let requested_ids: HashSet<_> = disk_id_chunk.iter().map(String::as_str).collect();
             for task in tasks.task_set.task {
                 if !requested_ids.contains(task.resource_id.as_str()) {
-                    issues.push(CapacityProbeIssue::new(
-                        "modification",
-                        format!(
-                            "DescribeTasks returned unexpected disk {}",
-                            task.resource_id
-                        ),
-                    ));
+                    issues.push(CapacityProbeIssue::Modification(format!(
+                        "DescribeTasks returned unexpected disk {}",
+                        task.resource_id
+                    )));
                     continue;
                 }
                 if let Some(modification) = task_modification(&task) {
@@ -167,15 +162,18 @@ impl AliyunIoCapacityProvider {
 #[async_trait]
 impl IoCapacityProvider for AliyunIoCapacityProvider {
     async fn detect(&self, devices: &[LocalDevice]) -> Result<IoCapacitySnapshot> {
-        let disks: DescribeDisksResponse = self
-            .rpc(
+        let disks: DescribeDisksResponse = tokio::time::timeout(
+            cloud::io_capacity::CAPACITY_QUERY_TIMEOUT,
+            self.rpc(
                 "DescribeDisks",
                 vec![
                     ("InstanceId".to_owned(), self.instance_id.clone()),
                     ("MaxResults".to_owned(), "500".to_owned()),
                 ],
-            )
-            .await?;
+            ),
+        )
+        .await
+        .map_err(other)??;
         if disks
             .next_token
             .as_deref()
@@ -183,49 +181,51 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
         {
             return Err(message("DescribeDisks returned a truncated page"));
         }
-        let disks_by_id: HashMap<_, _> = disks
-            .disks
-            .disk
-            .iter()
-            .map(|disk| (disk.disk_id.clone(), disk))
-            .collect();
         let mut issues = Vec::new();
         let mut matched_disk_ids = HashSet::new();
-        let mut matched_disk_id_list = Vec::new();
         let mut matched_devices = Vec::new();
         for device in devices {
-            let Some(disk_id) = Self::disk_id(device, &disks.disks.disk) else {
-                issues.push(CapacityProbeIssue::new(
-                    "device_mapping",
-                    format!(
-                        "could not uniquely match local device {:?} by serial",
-                        device.kernel_device
-                    ),
-                ));
+            let Some(disk) = Self::matching_disk(device, &disks.disks.disk) else {
+                issues.push(CapacityProbeIssue::DeviceMapping(format!(
+                    "could not uniquely match local device {:?} by serial",
+                    device.kernel_device
+                )));
                 continue;
             };
-            if !matched_disk_ids.insert(disk_id.clone()) {
-                issues.push(CapacityProbeIssue::new(
-                    "device_mapping",
-                    format!("multiple local devices matched disk {disk_id}"),
-                ));
+            let disk_id = disk.disk_id.as_str();
+            if !matched_disk_ids.insert(disk_id) {
+                issues.push(CapacityProbeIssue::DeviceMapping(format!(
+                    "multiple local devices matched disk {disk_id}"
+                )));
                 continue;
             }
-            matched_disk_id_list.push(disk_id.clone());
-            matched_devices.push((device, disk_id));
+            matched_devices.push((device, disk));
         }
 
-        let (modifying_disks, modification_issues) =
-            self.disk_modifications(&matched_disk_id_list).await;
+        let disk_ids: Vec<_> = matched_devices
+            .iter()
+            .map(|(_, disk)| disk.disk_id.clone())
+            .collect();
+        let (modifying_disks, modification_issues) = match tokio::time::timeout(
+            cloud::io_capacity::CAPACITY_QUERY_TIMEOUT,
+            self.disk_modifications(&disk_ids),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => (
+                HashMap::new(),
+                vec![CapacityProbeIssue::Modification(error.to_string())],
+            ),
+        };
         issues.extend(modification_issues);
         let mut volumes = Vec::new();
-        for (device, disk_id) in matched_devices {
-            let disk = disks_by_id[&disk_id];
+        for (device, disk) in matched_devices {
             let (baseline, sustained, burst) = disk_capacities(disk);
-            let modification = modifying_disks.get(&disk_id).cloned();
+            let modification = modifying_disks.get(&disk.disk_id).cloned();
             volumes.push(VolumeCapacity {
                 st_dev: device.st_dev,
-                volume_id: disk_id,
+                volume_id: disk.disk_id.clone(),
                 storage_kind: volume_storage_kind(&disk.category),
                 baseline,
                 sustained,
@@ -475,7 +475,11 @@ mod tests {
             kernel_device: Some("vdb".into()),
         };
         let disk = matching_disk("d-1", None);
-        assert_eq!(AliyunIoCapacityProvider::disk_id(&local, &[disk]), None);
+        assert_eq!(
+            AliyunIoCapacityProvider::matching_disk(&local, &[disk])
+                .map(|disk| disk.disk_id.clone()),
+            None
+        );
 
         let local = LocalDevice {
             serial: Some("d-1".into()),
@@ -483,7 +487,8 @@ mod tests {
         };
         let disk = matching_disk("d-1", None);
         assert_eq!(
-            AliyunIoCapacityProvider::disk_id(&local, &[disk]),
+            AliyunIoCapacityProvider::matching_disk(&local, &[disk])
+                .map(|disk| disk.disk_id.clone()),
             Some("d-1".into())
         );
 
@@ -491,7 +496,11 @@ mod tests {
             matching_disk("d-1", Some("d-1")),
             matching_disk("d-2", Some("d-1")),
         ];
-        assert_eq!(AliyunIoCapacityProvider::disk_id(&local, &disks), None);
+        assert_eq!(
+            AliyunIoCapacityProvider::matching_disk(&local, &disks)
+                .map(|disk| disk.disk_id.clone()),
+            None
+        );
     }
 
     #[test]
