@@ -248,34 +248,7 @@ pub struct MergedEngineConfig {
     pub raft_write_batch_size: ReadableSize,
     pub force_ia: bool,
     pub get_latest_backup_timeout: ReadableDuration,
-    #[serde(
-        default = "merged_engine_meta_pack_default",
-        deserialize_with = "deserialize_merged_engine_meta_pack"
-    )]
     pub meta_pack: MetaPackConfig,
-}
-
-fn merged_engine_meta_pack_default() -> MetaPackConfig {
-    MetaPackConfig {
-        enabled: true,
-        ..MetaPackConfig::default()
-    }
-}
-
-fn deserialize_merged_engine_meta_pack<'de, D>(
-    deserializer: D,
-) -> std::result::Result<MetaPackConfig, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let mut value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-    let fields = value
-        .as_object_mut()
-        .ok_or_else(|| serde::de::Error::custom("meta-pack must be a table"))?;
-    fields
-        .entry("enabled")
-        .or_insert(serde_json::Value::Bool(true));
-    <MetaPackConfig as serde::Deserialize>::deserialize(value).map_err(serde::de::Error::custom)
 }
 
 impl Default for MergedEngineConfig {
@@ -288,7 +261,7 @@ impl Default for MergedEngineConfig {
             raft_write_batch_size: ReadableSize::mb(4),
             force_ia: true,
             get_latest_backup_timeout: ReadableDuration::minutes(30),
-            meta_pack: merged_engine_meta_pack_default(),
+            meta_pack: MetaPackConfig::default(),
         }
     }
 }
@@ -591,6 +564,22 @@ impl MergedEngine {
         backup_meta: Option<ClusterBackupMeta>,
         init_opts: MergedEngineInitOpts,
     ) -> Result<Self> {
+        Self::new_with_meta_pack_hooks(
+            ctx,
+            backup_meta,
+            init_opts,
+            MetaPacker::new,
+            MetaPacker::start_worker,
+        )
+    }
+
+    fn new_with_meta_pack_hooks(
+        ctx: MergedEngineContext,
+        backup_meta: Option<ClusterBackupMeta>,
+        init_opts: MergedEngineInitOpts,
+        open_meta_packer: impl FnOnce(PathBuf, MetaPackConfig) -> kvengine::Result<MetaPacker>,
+        start_meta_packer: impl FnOnce(&mut MetaPacker, kvengine::Engine) -> kvengine::Result<()>,
+    ) -> Result<Self> {
         let manifest_dir = ctx.manifest_dir();
         let mut manifest = box_try!(Manifest::open(&manifest_dir));
         let is_bootstrap = manifest.store_progresses.is_empty();
@@ -738,8 +727,14 @@ impl MergedEngine {
         let store_limiter = Arc::new(StoreLimiter::dummy());
         let mut meta_packer = if ctx.config.meta_pack.enabled {
             let path = ctx.local_dir.join("metas.pack");
-            let meta_packer = MetaPacker::new(path, ctx.config.meta_pack.clone())?;
-            Some(meta_packer)
+            match open_meta_packer(path.clone(), ctx.config.meta_pack.clone()) {
+                Ok(meta_packer) => Some(meta_packer),
+                Err(err) => {
+                    warn!("failed to open MetaPacker, disable MetaPack";
+                        "path" => ?path, "err" => ?err);
+                    None
+                }
+            }
         } else {
             None
         };
@@ -769,7 +764,10 @@ impl MergedEngine {
         kv.set_loaded();
 
         if let Some(meta_pack) = meta_packer.as_mut() {
-            box_try!(meta_pack.start_worker(kv.clone()));
+            if let Err(err) = start_meta_packer(meta_pack, kv.clone()) {
+                warn!("failed to start MetaPacker, disable MetaPack"; "err" => ?err);
+                meta_packer.take();
+            }
         }
 
         // Should be invoked after dependency setup (`load_shards_on_startup`).
@@ -1113,9 +1111,7 @@ impl MergedEngine {
 
         self.region_info_accessor.stop();
         if let Some(meta_packer) = self.meta_packer.take() {
-            if let Err(err) = meta_packer.stop() {
-                error!("failed to stop MetaPacker: {:?}", err);
-            }
+            meta_packer.stop();
         }
         self.raft.stop_worker(false);
         self.raft.close_writer();
@@ -2644,7 +2640,40 @@ impl MergedEngine {
 
 #[cfg(test)]
 mod large_memtable_tests {
+    use std::sync::{Arc, Mutex};
+
+    use cloud_encryption::{EncryptionKeyManager, MasterKey};
+    use kvengine::{
+        dfs::{DFSConfig, new_dfs_from_config},
+        table::tiny_meta::{MetaPackScheduler, TinyMeta},
+    };
+    use security::SecurityConfig;
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn new_meta_pack_test_context(prefix: &str) -> (TempDir, MergedEngineContext) {
+        let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
+        let mut manifest = Manifest::open(&dir.path().join(MANIFEST_DIR_NAME)).unwrap();
+        manifest.update_store_progress(1, 1, 0);
+        manifest.update_synced_target_ts(TimeStamp::new(1));
+        manifest.persist().unwrap();
+
+        let ctx = MergedEngineContext {
+            pd: Arc::new(crate::test_util::DummyPdClient),
+            fs: new_dfs_from_config(DFSConfig::default()),
+            local_dir: dir.path().to_path_buf(),
+            master_key: MasterKey::new(&[1u8; 32]),
+            config: MergedEngineConfig {
+                force_ia: false,
+                ..Default::default()
+            },
+            security_config: Arc::new(SecurityConfig::default()),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
+            force_stop: Default::default(),
+        };
+        (dir, ctx)
+    }
 
     #[test]
     fn test_meta_pack_remains_enabled_by_default() {
@@ -2652,10 +2681,60 @@ mod large_memtable_tests {
     }
 
     #[test]
-    fn test_meta_pack_limits_are_validated() {
+    fn test_meta_pack_pending_bytes_are_validated() {
         let mut config = MergedEngineConfig::default();
-        config.meta_pack.max_live_metas = 0;
+        config.meta_pack.max_pending_bytes = ReadableSize(0);
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_meta_pack_open_failure_does_not_fail_merged_engine_initialization() {
+        let (_dir, ctx) = new_meta_pack_test_context("meta-pack-open-failure");
+        let result = MergedEngine::new_with_meta_pack_hooks(
+            ctx,
+            None,
+            MergedEngineInitOpts::default(),
+            |_, _| {
+                Err(kvengine::Error::Other(Box::new(std::io::Error::other(
+                    "injected pack open failure",
+                ))))
+            },
+            |_, _| panic!("worker must not start after pack open failure"),
+        );
+
+        let mut engine = result.expect("MetaPack open failure must not fail engine startup");
+        assert!(engine.meta_packer.is_none());
+        assert!(engine.get_meta_pack_compact_keeper().is_none());
+        engine.close();
+    }
+
+    #[test]
+    fn test_meta_pack_worker_start_failure_disables_owner_after_recovery() {
+        let (_dir, ctx) = new_meta_pack_test_context("meta-pack-start-failure");
+        let scheduler = Arc::new(Mutex::new(None::<MetaPackScheduler>));
+        let scheduler_for_start = Arc::clone(&scheduler);
+        let result = MergedEngine::new_with_meta_pack_hooks(
+            ctx,
+            None,
+            MergedEngineInitOpts::default(),
+            MetaPacker::new,
+            move |meta_packer, _| {
+                *scheduler_for_start.lock().unwrap() = Some(meta_packer.get_scheduler());
+                Err(kvengine::Error::Other(Box::new(std::io::Error::other(
+                    "injected worker start failure",
+                ))))
+            },
+        );
+
+        let mut engine = result.expect("MetaPack worker failure must not fail engine startup");
+        assert!(engine.meta_packer.is_none());
+        let scheduler = scheduler.lock().unwrap().take().unwrap();
+        assert!(!scheduler.try_pack(TinyMeta {
+            file_id: 1,
+            footer_and_properties: Bytes::new(),
+            segment_offsets: None,
+        }));
+        engine.close();
     }
 
     #[test]

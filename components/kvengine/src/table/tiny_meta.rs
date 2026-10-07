@@ -31,13 +31,10 @@ use tikv_util::{
 };
 
 use crate::{
-    IoContext, MetaPackInitErrorKind,
+    IoContext,
     dfs::FileType,
     error::Result as KvResult,
-    metrics::{
-        META_PACK_ACTION_COUNTER_VEC, META_PACKER_BYTES, META_PACKER_METAS_COUNT,
-        META_PACKER_PENDING_BYTES,
-    },
+    metrics::{META_PACK_ACTION_COUNTER_VEC, META_PACKER_METAS_COUNT, META_PACKER_PENDING_BYTES},
     table::{
         Error, Result, sstable,
         sstable::{SsTable, validate_checksum},
@@ -84,15 +81,16 @@ impl TinyMeta {
         let offsets_bytes = offsets_len
             .checked_mul(U32_SIZE)
             .ok_or_else(|| Error::CorruptedMetaPack("segment offset size overflow".to_owned()))?;
-        U64_SIZE
-            .checked_add(U8_SIZE)
-            .and_then(|size| size.checked_add(U32_SIZE))
-            .and_then(|size| size.checked_add(self.footer_and_properties.len()))
+        (U64_SIZE + U8_SIZE + U32_SIZE)
+            .checked_add(self.footer_and_properties.len())
             .and_then(|size| {
                 self.segment_offsets
                     .is_some()
-                    .then_some(U32_SIZE + offsets_bytes)
-                    .map_or(Some(size), |offset_size| size.checked_add(offset_size))
+                    .then_some(offsets_bytes)
+                    .map_or(Some(size), |offsets_bytes| {
+                        size.checked_add(U32_SIZE)
+                            .and_then(|size| size.checked_add(offsets_bytes))
+                    })
             })
             .ok_or_else(|| Error::CorruptedMetaPack("encoded record size overflow".to_owned()))
     }
@@ -481,11 +479,7 @@ impl ops::Deref for MetaPackReader {
 
 impl MetaPackReader {
     pub fn open(path: &Path, writable: bool) -> KvResult<Self> {
-        Self::open_with_config(path, writable, &MetaPackConfig::default())
-    }
-
-    fn open_with_config(path: &Path, writable: bool, config: &MetaPackConfig) -> KvResult<Self> {
-        let (core, _) = ReaderCore::open_core(path, writable, config)?;
+        let (core, _) = ReaderCore::open_core(path, writable)?;
         Ok(MetaPackReader {
             core: Arc::new(core),
         })
@@ -494,36 +488,36 @@ impl MetaPackReader {
 
 #[derive(Default)]
 pub struct ReaderCore {
-    metas: HashMap<u64 /* file_id */, Arc<TinyMeta>>,
+    metas: HashMap<u64 /* file_id */, TinyMeta>,
 }
 
 impl ReaderCore {
-    fn open_core(
+    fn open_core(path: &Path, writable: bool) -> KvResult<(Self, u64 /* pack_size */)> {
+        Self::open_core_impl(path, writable, None)
+    }
+
+    #[cfg(test)]
+    fn open_core_with_reader(
         path: &Path,
         writable: bool,
-        config: &MetaPackConfig,
+        reader: &mut dyn Read,
+    ) -> KvResult<(Self, u64 /* pack_size */)> {
+        Self::open_core_impl(path, writable, Some(reader))
+    }
+
+    fn open_core_impl(
+        path: &Path,
+        writable: bool,
+        injected_reader: Option<&mut dyn Read>,
     ) -> KvResult<(Self, u64 /* pack_size */)> {
         let start_time = Instant::now_coarse();
         let mut file = open_pack_file(path, writable, writable, false, false)
-            .map_err(PackFileOpenError::into_init_error)?;
-        let pack_size = file
-            .metadata()
-            .ctx("meta_reader.metadata")
-            .map_err(|err| meta_pack_init_error(MetaPackInitErrorKind::OpenIo, None, err))?
-            .len();
-        if pack_size > config.max_pack_size.0 {
-            META_PACK_ACTION_COUNTER_VEC.reader_limit_rejection.inc();
-            return Err(meta_pack_init_error(
-                MetaPackInitErrorKind::Limit,
-                Some(pack_size),
-                Error::CorruptedMetaPack(format!(
-                    "pack size {} exceeds limit {}",
-                    pack_size, config.max_pack_size.0
-                ))
-                .into(),
-            ));
-        }
-        let mut reader = BufReader::new(&file);
+            .map_err(PackFileOpenError::into_error)?;
+        let pack_size = file.metadata().ctx("meta_reader.metadata")?.len();
+        let mut reader: Box<dyn Read + '_> = match injected_reader {
+            Some(reader) => Box::new(reader),
+            None => Box::new(BufReader::new(&file)),
+        };
         let header_len = match read_pack_header(&mut reader, pack_size) {
             Ok(header_len) => header_len,
             Err(PackParseError::Corrupted(err)) => {
@@ -533,49 +527,21 @@ impl ReaderCore {
                     "pack_size" => pack_size);
                 }
                 if writable {
-                    file.set_len(0).ctx("meta_reader.truncate").map_err(|err| {
-                        meta_pack_init_error(MetaPackInitErrorKind::OpenIo, Some(pack_size), err)
-                    })?;
+                    file.set_len(0).ctx("meta_reader.truncate")?;
                     file.seek(SeekFrom::Start(0))
-                        .ctx("meta_reader.seek_header")
-                        .map_err(|err| {
-                            meta_pack_init_error(
-                                MetaPackInitErrorKind::OpenIo,
-                                Some(pack_size),
-                                err,
-                            )
-                        })?;
+                        .ctx("meta_reader.seek_header")?;
                     let header_bytes = MetaPackHeader::default().marshal();
                     file.write_all(&header_bytes)
-                        .ctx("meta_reader.write_header")
-                        .map_err(|err| {
-                            meta_pack_init_error(
-                                MetaPackInitErrorKind::OpenIo,
-                                Some(pack_size),
-                                err,
-                            )
-                        })?;
+                        .ctx("meta_reader.write_header")?;
                     return Ok((ReaderCore::default(), header_bytes.len() as u64));
                 }
                 return Ok((ReaderCore::default(), pack_size));
             }
-            Err(PackParseError::Limit(reason)) => {
-                META_PACK_ACTION_COUNTER_VEC.reader_limit_rejection.inc();
-                return Err(meta_pack_init_error(
-                    MetaPackInitErrorKind::Limit,
-                    Some(pack_size),
-                    Error::CorruptedMetaPack(reason).into(),
-                ));
-            }
             Err(PackParseError::Io(err)) => {
-                return Err(meta_pack_init_error(
-                    MetaPackInitErrorKind::OpenIo,
-                    Some(pack_size),
-                    crate::error::Error::Io {
-                        err,
-                        ctx: "meta_reader.read_header".to_owned(),
-                    },
-                ));
+                return Err(crate::error::Error::Io {
+                    err,
+                    ctx: "meta_reader.read_header".to_owned(),
+                });
             }
         };
 
@@ -584,7 +550,7 @@ impl ReaderCore {
         let mut consumed = header_len;
         while consumed < pack_size {
             let record_start = consumed;
-            let meta = match read_tiny_meta(&mut reader, &mut consumed, pack_size, config) {
+            let meta = match read_tiny_meta(&mut reader, &mut consumed, pack_size) {
                 Ok(meta) => meta,
                 Err(PackParseError::Corrupted(err)) => {
                     drop(reader);
@@ -594,50 +560,19 @@ impl ReaderCore {
                     );
                     if writable {
                         file.set_len(record_start)
-                            .ctx("meta_reader.truncate_incomplete")
-                            .map_err(|err| {
-                                meta_pack_init_error(
-                                    MetaPackInitErrorKind::OpenIo,
-                                    Some(pack_size),
-                                    err,
-                                )
-                            })?;
+                            .ctx("meta_reader.truncate_incomplete")?;
                         effective_pack_size = record_start;
                     }
                     break;
                 }
-                Err(PackParseError::Limit(reason)) => {
-                    META_PACK_ACTION_COUNTER_VEC.reader_limit_rejection.inc();
-                    return Err(meta_pack_init_error(
-                        MetaPackInitErrorKind::Limit,
-                        Some(pack_size),
-                        Error::CorruptedMetaPack(reason).into(),
-                    ));
-                }
                 Err(PackParseError::Io(err)) => {
-                    return Err(meta_pack_init_error(
-                        MetaPackInitErrorKind::OpenIo,
-                        Some(pack_size),
-                        crate::error::Error::Io {
-                            err,
-                            ctx: "meta_reader.read_record".to_owned(),
-                        },
-                    ));
+                    return Err(crate::error::Error::Io {
+                        err,
+                        ctx: "meta_reader.read_record".to_owned(),
+                    });
                 }
             };
-            if !metas.contains_key(&meta.file_id) && metas.len() == config.max_live_metas {
-                META_PACK_ACTION_COUNTER_VEC.reader_limit_rejection.inc();
-                return Err(meta_pack_init_error(
-                    MetaPackInitErrorKind::Limit,
-                    Some(pack_size),
-                    Error::CorruptedMetaPack(format!(
-                        "live meta count exceeds limit {}",
-                        config.max_live_metas
-                    ))
-                    .into(),
-                ));
-            }
-            metas.insert(meta.file_id, Arc::new(meta));
+            metas.insert(meta.file_id, meta);
         }
 
         info!("TinyMetaReader: load pack";
@@ -648,7 +583,7 @@ impl ReaderCore {
     }
 
     pub fn get(&self, file_id: u64) -> Option<TinyMeta> {
-        self.metas.get(&file_id).map(|meta| (**meta).clone())
+        self.metas.get(&file_id).cloned()
     }
 
     pub fn len(&self) -> usize {
@@ -662,7 +597,6 @@ impl ReaderCore {
 
 enum PackParseError {
     Corrupted(Error),
-    Limit(String),
     Io(std::io::Error),
 }
 
@@ -716,7 +650,6 @@ fn read_tiny_meta(
     reader: &mut impl Read,
     consumed: &mut u64,
     pack_size: u64,
-    config: &MetaPackConfig,
 ) -> std::result::Result<TinyMeta, PackParseError> {
     const RECORD_HEADER_SIZE: usize = U64_SIZE + U8_SIZE + U32_SIZE;
     let mut record_header = [0; RECORD_HEADER_SIZE];
@@ -739,12 +672,6 @@ fn read_tiny_meta(
         PackParseError::Corrupted(Error::CorruptedMetaPack("unknown record flags".to_owned()))
     })?;
     let data_len = header_slice.get_u32_le() as u64;
-    if data_len > config.max_pack_size.0.saturating_sub(*consumed) {
-        return Err(PackParseError::Limit(format!(
-            "declared record data size {} exceeds remaining byte budget",
-            data_len
-        )));
-    }
     if data_len > pack_size.saturating_sub(*consumed) {
         return Err(PackParseError::Corrupted(Error::CorruptedMetaPack(
             "incomplete record data".to_owned(),
@@ -764,15 +691,11 @@ fn read_tiny_meta(
         })?;
         *consumed += U32_SIZE as u64;
         let count = u32::from_le_bytes(count_bytes) as usize;
-        let bytes_len = count
-            .checked_mul(U32_SIZE)
-            .ok_or_else(|| PackParseError::Limit("segment offset byte size overflow".to_owned()))?;
-        if bytes_len as u64 > config.max_pack_size.0.saturating_sub(*consumed) {
-            return Err(PackParseError::Limit(format!(
-                "declared segment offsets size {} exceeds remaining byte budget",
-                bytes_len
-            )));
-        }
+        let bytes_len = count.checked_mul(U32_SIZE).ok_or_else(|| {
+            PackParseError::Corrupted(Error::CorruptedMetaPack(
+                "segment offset byte size overflow".to_owned(),
+            ))
+        })?;
         if bytes_len as u64 > pack_size.saturating_sub(*consumed) {
             return Err(PackParseError::Corrupted(Error::CorruptedMetaPack(
                 "incomplete segment offsets".to_owned(),
@@ -797,27 +720,14 @@ fn read_tiny_meta(
 }
 
 enum PackFileOpenError {
-    Unsafe {
-        source: crate::error::Error,
-        observed_size: Option<u64>,
-    },
+    Unsafe(crate::error::Error),
     Io(crate::error::Error),
 }
 
 impl PackFileOpenError {
     fn into_error(self) -> crate::error::Error {
         match self {
-            Self::Unsafe { source, .. } | Self::Io(source) => source,
-        }
-    }
-
-    fn into_init_error(self) -> crate::error::Error {
-        match self {
-            Self::Unsafe {
-                source,
-                observed_size,
-            } => meta_pack_init_error(MetaPackInitErrorKind::UnsafeFile, observed_size, source),
-            Self::Io(source) => meta_pack_init_error(MetaPackInitErrorKind::OpenIo, None, source),
+            Self::Unsafe(source) | Self::Io(source) => source,
         }
     }
 }
@@ -831,26 +741,24 @@ fn open_pack_file(
 ) -> std::result::Result<File, PackFileOpenError> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.file_type().is_file() => {
-            return Err(PackFileOpenError::Unsafe {
-                source: Error::CorruptedMetaPack(format!(
+            return Err(PackFileOpenError::Unsafe(
+                Error::CorruptedMetaPack(format!(
                     "meta pack is not a regular file: {}",
                     path.display()
                 ))
                 .into(),
-                observed_size: Some(metadata.len()),
-            });
+            ));
         }
         #[cfg(unix)]
         Ok(metadata) if metadata.nlink() != 1 => {
-            return Err(PackFileOpenError::Unsafe {
-                source: Error::CorruptedMetaPack(format!(
+            return Err(PackFileOpenError::Unsafe(
+                Error::CorruptedMetaPack(format!(
                     "meta pack link count is {}: {}",
                     metadata.nlink(),
                     path.display()
                 ))
                 .into(),
-                observed_size: Some(metadata.len()),
-            });
+            ));
         }
         Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -882,10 +790,7 @@ fn open_pack_file(
             &error,
             crate::error::Error::Io { err, .. } if err.raw_os_error() == Some(libc::ELOOP)
         ) {
-            return PackFileOpenError::Unsafe {
-                source: error,
-                observed_size: None,
-            };
+            return PackFileOpenError::Unsafe(error);
         }
         PackFileOpenError::Io(error)
     })?;
@@ -894,36 +799,26 @@ fn open_pack_file(
         .ctx("meta_pack.metadata")
         .map_err(PackFileOpenError::Io)?;
     if !metadata.file_type().is_file() {
-        return Err(PackFileOpenError::Unsafe {
-            source: Error::CorruptedMetaPack(format!(
+        return Err(PackFileOpenError::Unsafe(
+            Error::CorruptedMetaPack(format!(
                 "meta pack is not a regular file: {}",
                 path.display()
             ))
             .into(),
-            observed_size: Some(metadata.len()),
-        });
+        ));
     }
     #[cfg(unix)]
     if metadata.nlink() != 1 {
-        return Err(PackFileOpenError::Unsafe {
-            source: Error::CorruptedMetaPack(format!(
+        return Err(PackFileOpenError::Unsafe(
+            Error::CorruptedMetaPack(format!(
                 "meta pack link count is {}: {}",
                 metadata.nlink(),
                 path.display()
             ))
             .into(),
-            observed_size: Some(metadata.len()),
-        });
+        ));
     }
     Ok(file)
-}
-
-fn meta_pack_init_error(
-    kind: MetaPackInitErrorKind,
-    observed_size: Option<u64>,
-    source: crate::error::Error,
-) -> crate::error::Error {
-    crate::error::Error::meta_pack_init(kind, observed_size, source)
 }
 
 enum MetaPackTask {
@@ -1012,10 +907,6 @@ pub struct MetaPackConfig {
     /// compaction.
     pub compact_ratio: f64,
 
-    /// Maximum size of the pack file.
-    pub max_pack_size: ReadableSize,
-    /// Maximum number of distinct file IDs retained by the reader.
-    pub max_live_metas: usize,
     /// Maximum encoded bytes queued for the writer.
     pub max_pending_bytes: ReadableSize,
 }
@@ -1023,41 +914,21 @@ pub struct MetaPackConfig {
 impl Default for MetaPackConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             max_pending: 1_000_000, // 100MB as each meta is about 100 bytes.
             try_compact_threshold: ReadableSize::mb(1),
             compact_ratio: 4.0,
-            max_pack_size: ReadableSize::mb(256),
-            max_live_metas: 1_000_000,
             max_pending_bytes: ReadableSize::mb(128),
         }
     }
 }
 
 impl MetaPackConfig {
-    /// Validates limits shared by every MetaPack owner.
+    /// Validates the pending encoded-byte budget shared by every MetaPack
+    /// owner.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let empty_header_size = MetaPackHeader::default().marshal().len() as u64;
-        if self.max_pending == 0 {
-            return Err("meta-pack.max-pending must be positive".to_owned());
-        }
-        if self.max_pack_size.0 < empty_header_size {
-            return Err("meta-pack.max-pack-size is smaller than the pack header".to_owned());
-        }
-        if self.max_live_metas == 0 {
-            return Err("meta-pack.max-live-metas must be positive".to_owned());
-        }
         if self.max_pending_bytes.0 == 0 {
             return Err("meta-pack.max-pending-bytes must be positive".to_owned());
-        }
-        if self.max_pending_bytes.0 > self.max_pack_size.0 {
-            return Err("meta-pack.max-pending-bytes must not exceed max-pack-size".to_owned());
-        }
-        if self.try_compact_threshold.0 == 0 {
-            return Err("meta-pack.try-compact-threshold must be positive".to_owned());
-        }
-        if !self.compact_ratio.is_finite() || self.compact_ratio <= 0.0 {
-            return Err("meta-pack.compact-ratio must be finite and positive".to_owned());
         }
         Ok(())
     }
@@ -1110,8 +981,6 @@ pub struct MetaPacker {
     compact_keeper: CompactKeeper,
     scheduler_state: Arc<SchedulerState>,
     worker_running: AtomicBool,
-    init_pack_size: u64,
-    init_live_ids: HashSet<u64>,
     #[cfg(test)]
     compaction_failure: Option<CompactionFailure>,
     #[cfg(test)]
@@ -1123,18 +992,29 @@ pub struct MetaPacker {
 }
 
 impl MetaPacker {
-    pub fn stop(&self) -> Result<()> {
+    pub fn stop(&self) {
         self.scheduler_state.close_and_wait_for_inflight();
         fail::fail_point!("meta_packer::stop_after_producer_fence");
         if !self.worker_running.swap(false, Ordering::AcqRel) {
-            return Ok(());
+            self.drain_unstarted_tasks();
+            return;
         }
         let (cb, rx) = paired_callback();
-        self.worker_tx
-            .send(MetaPackTask::Stop(cb))
-            .map_err(|err| Error::Other(format!("failed to send MetaPacker stop: {err:?}")))?;
-        rx.recv()
-            .map_err(|err| Error::Other(format!("failed to receive MetaPacker stop: {err:?}")))?
+        if let Err(err) = self.worker_tx.send(MetaPackTask::Stop(cb)) {
+            warn!("MetaPacker stop send error: {:?}", err);
+            return;
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => error!("MetaPacker stop error: {:?}", err),
+            Err(err) => warn!("MetaPacker stop callback recv error: {:?}", err),
+        }
+    }
+
+    fn drain_unstarted_tasks(&self) {
+        if let Some(receiver) = self.worker_rx.as_ref() {
+            while receiver.try_recv().is_ok() {}
+        }
     }
 
     pub fn compact_keeper(&self) -> CompactKeeper {
@@ -1148,9 +1028,7 @@ impl Drop for MetaPacker {
             return;
         }
         self.scheduler_state.close_and_wait_for_inflight();
-        if let Some(receiver) = self.worker_rx.as_ref() {
-            while receiver.try_recv().is_ok() {}
-        }
+        self.drain_unstarted_tasks();
     }
 }
 
@@ -1240,27 +1118,14 @@ impl SchedulerState {
 
 impl MetaPacker {
     pub fn new(path: PathBuf, config: MetaPackConfig) -> KvResult<Self> {
-        fail::fail_point!("meta_packer::open", |_| Err(meta_pack_init_error(
-            MetaPackInitErrorKind::OpenIo,
-            None,
-            Error::Other("injected MetaPacker open failure".to_owned()).into(),
-        )));
-        config.validate().map_err(|reason| {
-            meta_pack_init_error(
-                MetaPackInitErrorKind::Limit,
-                None,
-                Error::CorruptedMetaPack(reason).into(),
-            )
-        })?;
-        let (reader_core, init_pack_size) =
-            ReaderCore::open_core(&path, true, &config).map_err(|err| {
-                if err.meta_pack_init_kind().is_some() {
-                    err
-                } else {
-                    meta_pack_init_error(MetaPackInitErrorKind::OpenIo, None, err)
-                }
-            })?;
-        let init_live_ids = reader_core.metas.keys().copied().collect();
+        fail::fail_point!("meta_packer::open", |_| Err(Error::Other(
+            "injected MetaPacker open failure".to_owned()
+        )
+        .into()));
+        config
+            .validate()
+            .map_err(|reason| Error::CorruptedMetaPack(reason))?;
+        let (reader_core, _) = ReaderCore::open_core(&path, true)?;
         let reader = MetaPackReader {
             core: Arc::new(reader_core),
         };
@@ -1284,8 +1149,6 @@ impl MetaPacker {
             compact_keeper: CompactKeeper::default(),
             scheduler_state,
             worker_running: AtomicBool::new(false),
-            init_pack_size,
-            init_live_ids,
             #[cfg(test)]
             compaction_failure: None,
             #[cfg(test)]
@@ -1299,11 +1162,6 @@ impl MetaPacker {
 
     pub fn take_reader(&mut self) -> Option<MetaPackReader> {
         self.reader.take()
-    }
-
-    /// Returns the pack size observed while constructing this packer.
-    pub fn initial_pack_size(&self) -> u64 {
-        self.init_pack_size
     }
 
     pub fn get_scheduler(&self) -> MetaPackScheduler {
@@ -1368,8 +1226,6 @@ impl MetaPacker {
             writer: Some(writer),
             metas_count: self.init_metas_count,
             written_bytes_after_try_compact: 0,
-            pack_size: self.init_pack_size,
-            live_ids: self.init_live_ids.clone(),
             read_only: false,
             pack_failures: 0,
             compaction_failures: 0,
@@ -1399,8 +1255,6 @@ struct MetaPackWorker {
 
     metas_count: usize,
     written_bytes_after_try_compact: u64,
-    pack_size: u64,
-    live_ids: HashSet<u64>,
     read_only: bool,
     pack_failures: u64,
     compaction_failures: u64,
@@ -1436,17 +1290,26 @@ enum AppendOutcome {
 
 #[derive(Default)]
 struct ExistedFiles {
-    live: HashSet<u64>,
+    sst_files: HashSet<u64>,
+    sst_ia_files: HashSet<u64>,
+    blacklist: HashSet<u64>,
 }
 
 impl ExistedFiles {
     fn len(&self) -> usize {
-        self.live.len()
+        self.sst_files.len() + self.sst_ia_files.len() + self.blacklist.len()
     }
 
     fn contains(&self, tiny_meta: &TinyMeta) -> bool {
         let file_id = tiny_meta.file_id;
-        self.live.contains(&file_id)
+        if self.blacklist.contains(&file_id) {
+            return true;
+        }
+        if tiny_meta.segment_offsets.is_some() {
+            self.sst_ia_files.contains(&file_id)
+        } else {
+            self.sst_files.contains(&file_id)
+        }
     }
 }
 
@@ -1482,34 +1345,9 @@ impl MetaPackWorker {
         }
         let data = box_try!(meta.marshal());
         let data_len = data.len() as u64;
-        let new_id_exceeds_limit = !self.live_ids.contains(&meta.file_id)
-            && self.live_ids.len() == self.config.max_live_metas;
-        let size_exceeds_limit = self
-            .pack_size
-            .checked_add(data_len)
-            .is_none_or(|size| size > self.config.max_pack_size.0);
-        if new_id_exceeds_limit || size_exceeds_limit {
-            if self.compact(true).is_err() {
-                self.transition_read_only();
-                return Ok(AppendOutcome::ReadOnly);
-            }
-            let still_too_many_ids = !self.live_ids.contains(&meta.file_id)
-                && self.live_ids.len() == self.config.max_live_metas;
-            let still_too_large = self
-                .pack_size
-                .checked_add(data_len)
-                .is_none_or(|size| size > self.config.max_pack_size.0);
-            if still_too_many_ids || still_too_large {
-                self.transition_read_only();
-                return Ok(AppendOutcome::ReadOnly);
-            }
-        }
         let Some(writer) = self.writer.as_mut() else {
             return Ok(AppendOutcome::ReadOnly);
         };
-        self.pack_size = self.pack_size.checked_add(data_len).ok_or_else(|| {
-            Error::CorruptedMetaPack("meta pack size overflow while appending".to_owned())
-        })?;
         self.written_bytes_after_try_compact = self
             .written_bytes_after_try_compact
             .saturating_add(data_len);
@@ -1528,7 +1366,6 @@ impl MetaPackWorker {
             return Err(err);
         }
         self.metas_count += 1;
-        self.live_ids.insert(meta.file_id);
         self.refresh_metrics();
         META_PACK_ACTION_COUNTER_VEC.pack.inc();
         Ok(AppendOutcome::Appended)
@@ -1537,10 +1374,7 @@ impl MetaPackWorker {
     fn transition_read_only(&mut self) {
         if !self.read_only {
             self.read_only = true;
-            META_PACK_ACTION_COUNTER_VEC.read_only_transition.inc();
-            warn!("MetaPacker transitioned to read-only";
-                "pack_size" => self.pack_size,
-                "max_pack_size" => self.config.max_pack_size.0);
+            warn!("MetaPacker transitioned to read-only");
         }
     }
 
@@ -1580,19 +1414,23 @@ impl MetaPackWorker {
         if !self.precheck_compact() {
             return;
         }
-        match self.compact(false) {
-            Ok(()) => self.written_bytes_after_try_compact = 0,
-            Err(err) => {
-                self.compaction_failures += 1;
-                if self.compaction_failures.is_power_of_two() {
-                    warn!("MetaPacker compact error: {:?}", err;
-                        "failure_count" => self.compaction_failures);
-                }
+        self.written_bytes_after_try_compact = 0;
+
+        let exist_files = self.collect_exist_files();
+        if (self.metas_count as f64) < (exist_files.len() as f64) * self.config.compact_ratio {
+            return;
+        }
+
+        if let Err(err) = self.compact(exist_files) {
+            self.compaction_failures += 1;
+            if self.compaction_failures.is_power_of_two() {
+                warn!("MetaPacker compact error: {:?}", err;
+                    "failure_count" => self.compaction_failures);
             }
         }
     }
 
-    fn compact(&mut self, force: bool) -> KvResult<()> {
+    fn compact(&mut self, exist_files: ExistedFiles) -> KvResult<()> {
         fail::fail_point!("meta_packer::compact", |_| Err(Error::Other(
             "injected MetaPacker compaction failure".to_owned()
         )
@@ -1608,15 +1446,8 @@ impl MetaPackWorker {
             return Ok(());
         }
 
-        let (reader, origin_pack_size) =
-            box_try!(ReaderCore::open_core(&self.path, false, &self.config));
+        let (reader, origin_pack_size) = box_try!(ReaderCore::open_core(&self.path, false));
         let origin_metas_count = reader.metas.len();
-        let exist_files = self.collect_exist_files(&reader);
-        if !force
-            && (self.metas_count as f64) < (exist_files.len() as f64) * self.config.compact_ratio
-        {
-            return Ok(());
-        }
 
         let compact_path = self.path.with_extension("compact");
         remove_stale_compact_file(&compact_path)?;
@@ -1638,7 +1469,6 @@ impl MetaPackWorker {
             .write_all(&header_bytes)
             .ctx("compact.write_header")?;
 
-        let mut new_live_ids = HashSet::default();
         for tiny_meta in reader.metas.values() {
             if exist_files.contains(tiny_meta) {
                 let data = box_try!(tiny_meta.marshal());
@@ -1647,16 +1477,8 @@ impl MetaPackWorker {
                     .ok_or_else(|| {
                         Error::CorruptedMetaPack("compacted pack size overflow".to_owned())
                     })?;
-                if new_pack_size > self.config.max_pack_size.0 {
-                    return Err(Error::CorruptedMetaPack(format!(
-                        "compacted pack size {} exceeds limit {}",
-                        new_pack_size, self.config.max_pack_size.0
-                    ))
-                    .into());
-                }
                 compact_writer.write_all(&data).ctx("compact.write")?;
                 new_metas_count += 1;
-                new_live_ids.insert(tiny_meta.file_id);
             } else {
                 drop_metas_count += 1;
             }
@@ -1685,8 +1507,6 @@ impl MetaPackWorker {
         cleanup.commit();
         self.writer = Some(compact_writer);
         self.metas_count = new_metas_count;
-        self.pack_size = new_pack_size;
-        self.live_ids = new_live_ids;
         #[cfg(test)]
         if self.compaction_failure == Some(CompactionFailure::AfterRename) {
             self.transition_read_only();
@@ -1713,15 +1533,11 @@ impl MetaPackWorker {
         Ok(())
     }
 
-    fn collect_exist_files(&self, reader: &ReaderCore) -> ExistedFiles {
+    fn collect_exist_files(&self) -> ExistedFiles {
         let mut exist_files = ExistedFiles::default();
 
         let blacklist = self.kv.get_files_in_blacklist();
-        exist_files.live.extend(
-            blacklist
-                .iter()
-                .filter(|file_id| reader.metas.contains_key(file_id)),
-        );
+        exist_files.blacklist.extend(blacklist.as_ref());
 
         let shard_id_vers = self.kv.get_all_shard_id_vers();
         for id_ver in shard_id_vers {
@@ -1729,22 +1545,8 @@ impl MetaPackWorker {
                 continue;
             };
             let (local_files, ia_files) = shard.get_local_sst_files();
-            exist_files
-                .live
-                .extend(local_files.into_iter().filter(|file_id| {
-                    reader
-                        .metas
-                        .get(file_id)
-                        .is_some_and(|meta| meta.segment_offsets.is_none())
-                }));
-            exist_files
-                .live
-                .extend(ia_files.into_iter().filter(|file_id| {
-                    reader
-                        .metas
-                        .get(file_id)
-                        .is_some_and(|meta| meta.segment_offsets.is_some())
-                }));
+            exist_files.sst_files.extend(local_files);
+            exist_files.sst_ia_files.extend(ia_files);
             // TODO: Handle other file types.
         }
 
@@ -1753,7 +1555,6 @@ impl MetaPackWorker {
 
     fn refresh_metrics(&self) {
         META_PACKER_METAS_COUNT.set(self.metas_count as i64);
-        META_PACKER_BYTES.set(self.pack_size as i64);
     }
 }
 
@@ -1799,6 +1600,7 @@ fn remove_stale_compact_file(path: &Path) -> KvResult<()> {
 #[cfg(test)]
 mod tests {
     use std::{
+        io,
         ops::Deref,
         sync::{Arc, Barrier},
     };
@@ -1822,17 +1624,25 @@ mod tests {
         },
     };
 
-    fn assert_meta_pack_init_error<T>(
-        result: crate::error::Result<T>,
-        kind: MetaPackInitErrorKind,
-        observed_size: Option<u64>,
-    ) {
-        let error = match result {
-            Ok(_) => panic!("expected MetaPack initialization failure"),
-            Err(error) => error,
-        };
-        assert_eq!(error.meta_pack_init_kind(), Some(kind));
-        assert_eq!(error.meta_pack_observed_size(), observed_size);
+    struct ErrorAfter<'a> {
+        bytes: &'a [u8],
+        position: usize,
+        fail_at: usize,
+    }
+
+    impl Read for ErrorAfter<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.position >= self.fail_at {
+                return Err(io::Error::other("injected read failure"));
+            }
+            let count = buf
+                .len()
+                .min(self.fail_at - self.position)
+                .min(self.bytes.len() - self.position);
+            buf[..count].copy_from_slice(&self.bytes[self.position..self.position + count]);
+            self.position += count;
+            Ok(count)
+        }
     }
 
     #[test]
@@ -2043,7 +1853,7 @@ mod tests {
             scheduler.try_pack(meta);
         }
 
-        packer.stop().unwrap();
+        packer.stop();
 
         let mut restarted = MetaPacker::new(pack_path.clone(), config).unwrap();
         let reader = restarted.take_reader().unwrap();
@@ -2083,7 +1893,7 @@ mod tests {
             expected.insert(file_id, meta.clone());
             scheduler.try_pack(meta);
         }
-        packer.stop().unwrap();
+        packer.stop();
 
         let clean_size = fs::metadata(&pack_path).unwrap().len();
 
@@ -2147,7 +1957,7 @@ mod tests {
             expected.insert(file_id, meta.clone());
             scheduler.try_pack(meta);
         }
-        packer.stop().unwrap();
+        packer.stop();
 
         let mut restarted = MetaPacker::new(pack_path, config).unwrap();
         let reader = restarted.take_reader().unwrap();
@@ -2219,7 +2029,7 @@ mod tests {
         for meta in metas {
             scheduler.try_pack(meta);
         }
-        packer.stop().unwrap();
+        packer.stop();
 
         let header_len = MetaPackHeader::default().marshal().len() as u64;
         let kept_bytes: u64 = keep
@@ -2295,7 +2105,7 @@ mod tests {
             for meta in ia_metas {
                 scheduler.try_pack(meta);
             }
-            packer.stop().unwrap();
+            packer.stop();
 
             let mut restarted = MetaPacker::new(pack_path, ia_config).unwrap();
             let reader = restarted.take_reader().unwrap();
@@ -2379,7 +2189,7 @@ mod tests {
 
             // Should trigger compact but be paused.
             scheduler.try_pack(meta1);
-            packer.stop().unwrap();
+            packer.stop();
 
             let reader_before = MetaPackReader::open(&pack_path, false).unwrap();
             assert_eq!(reader_before.len(), 1);
@@ -2395,7 +2205,7 @@ mod tests {
             drop(pause_guard);
             // Should trigger compact.
             scheduler.try_pack(meta2);
-            packer.stop().unwrap();
+            packer.stop();
         }
 
         let mut restarted = MetaPacker::new(pack_path, config).unwrap();
@@ -2404,88 +2214,106 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_pack_reader_shares_values_and_bounds_live_ids() {
+    fn test_meta_pack_reader_keeps_last_complete_duplicate() {
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
-        let first = make_tiny_meta(1, 10);
+        let first = make_tiny_meta(1, 100);
         let replacement = make_tiny_meta(1, 20);
-        let second = make_tiny_meta(2, 10);
         let mut bytes = MetaPackHeader::default().marshal();
         bytes.extend(first.marshal().unwrap());
         bytes.extend(replacement.marshal().unwrap());
         fs::write(&pack_path, &bytes).unwrap();
 
-        let mut config = pack_config();
-        config.max_live_metas = 1;
-        let reader = MetaPackReader::open_with_config(&pack_path, false, &config).unwrap();
-        let left = reader.get(1).unwrap();
-        let right = reader.get(1).unwrap();
+        let reader = MetaPackReader::open(&pack_path, false).unwrap();
+        let restored = reader.get(1).unwrap();
         assert_eq!(
-            left.footer_and_properties,
+            restored.footer_and_properties,
             replacement.footer_and_properties
         );
-        assert_eq!(
-            right.footer_and_properties,
-            replacement.footer_and_properties
-        );
-
-        bytes.extend(second.marshal().unwrap());
-        fs::write(&pack_path, &bytes).unwrap();
-        assert_meta_pack_init_error(
-            MetaPackReader::open_with_config(&pack_path, false, &config),
-            MetaPackInitErrorKind::Limit,
-            Some(bytes.len() as u64),
-        );
-        assert_eq!(fs::read(&pack_path).unwrap(), bytes);
-    }
-
-    #[test]
-    fn test_meta_pack_reader_rejects_oversized_pack_and_record_without_repair() {
-        let tmp_dir = TempDir::new().unwrap();
-        let pack_path = tmp_dir.path().join("meta.pack");
-        let header = MetaPackHeader::default().marshal();
-        let mut config = pack_config();
-        config.max_pack_size = ReadableSize((header.len() + 32) as u64);
-        config.max_pending_bytes = ReadableSize(16);
-
-        let oversized_pack = vec![0xAB; config.max_pack_size.0 as usize + 1];
-        fs::write(&pack_path, &oversized_pack).unwrap();
-        assert_meta_pack_init_error(
-            MetaPackReader::open_with_config(&pack_path, true, &config),
-            MetaPackInitErrorKind::Limit,
-            Some(oversized_pack.len() as u64),
-        );
-        assert_eq!(fs::read(&pack_path).unwrap(), oversized_pack);
-
-        let mut oversized_record = header;
-        oversized_record.put_u64_le(7);
-        oversized_record.put_u8(0);
-        oversized_record.put_u32_le(config.max_pack_size.0 as u32);
-        fs::write(&pack_path, &oversized_record).unwrap();
-        assert_meta_pack_init_error(
-            MetaPackReader::open_with_config(&pack_path, true, &config),
-            MetaPackInitErrorKind::Limit,
-            Some(oversized_record.len() as u64),
-        );
-        assert_eq!(fs::read(&pack_path).unwrap(), oversized_record);
+        assert_eq!(restored.segment_offsets, replacement.segment_offsets);
     }
 
     #[test]
     fn test_meta_pack_reader_repairs_torn_header_prefixes() {
         let tmp_dir = TempDir::new().unwrap();
         let header = MetaPackHeader::default().marshal();
-        let config = pack_config();
-
         for prefix_len in 1..U32_SIZE {
             let pack_path = tmp_dir.path().join(format!("prefix-{prefix_len}.pack"));
             fs::write(&pack_path, &header[..prefix_len]).unwrap();
 
-            let (reader, pack_size) = ReaderCore::open_core(&pack_path, true, &config).unwrap();
+            let (reader, pack_size) = ReaderCore::open_core(&pack_path, true).unwrap();
 
             assert!(reader.is_empty());
             assert_eq!(pack_size, header.len() as u64);
             assert_eq!(fs::read(&pack_path).unwrap(), header);
         }
+    }
+
+    #[test]
+    fn test_meta_pack_reader_rejects_u32_max_declarations_before_allocation() {
+        let tmp_dir = TempDir::new().unwrap();
+        let header = MetaPackHeader::default().marshal();
+
+        let cases = [
+            ("header", u32::MAX.to_le_bytes().to_vec()),
+            ("data", {
+                let mut bytes = header.clone();
+                bytes.put_u64_le(1);
+                bytes.put_u8(0);
+                bytes.put_u32_le(u32::MAX);
+                bytes
+            }),
+            ("offsets", {
+                let mut bytes = header.clone();
+                bytes.put_u64_le(1);
+                bytes.put_u8(TinyMetaFlags::SEGMENT_OFFSETS.bits());
+                bytes.put_u32_le(0);
+                bytes.put_u32_le(u32::MAX);
+                bytes
+            }),
+        ];
+
+        for (name, bytes) in cases {
+            let pack_path = tmp_dir.path().join(format!("{name}.pack"));
+            fs::write(&pack_path, &bytes).unwrap();
+
+            let (reader, pack_size) = ReaderCore::open_core(&pack_path, false).unwrap();
+
+            assert!(reader.is_empty(), "{}", name);
+            assert_eq!(pack_size, bytes.len() as u64, "{name}");
+            assert_eq!(fs::read(&pack_path).unwrap(), bytes, "{name}");
+        }
+    }
+
+    #[test]
+    fn test_meta_pack_reader_propagates_non_eof_io_without_repairing_file() {
+        let tmp_dir = TempDir::new().unwrap();
+        let pack_path = tmp_dir.path().join("meta.pack");
+        let mut bytes = MetaPackHeader::default().marshal();
+        bytes.extend(make_tiny_meta(1, 10).marshal().unwrap());
+        fs::write(&pack_path, &bytes).unwrap();
+        let original_len = bytes.len() as u64;
+        let fail_at = MetaPackHeader::default().marshal().len() + U64_SIZE + U8_SIZE + U32_SIZE;
+        let mut reader = ErrorAfter {
+            bytes: &bytes,
+            position: 0,
+            fail_at,
+        };
+
+        let err = match ReaderCore::open_core_with_reader(&pack_path, true, &mut reader) {
+            Ok(_) => panic!("expected injected read failure"),
+            Err(err) => err,
+        };
+
+        match err {
+            crate::error::Error::Io { err, ctx } => {
+                assert_eq!(err.kind(), ErrorKind::Other);
+                assert_eq!(ctx, "meta_reader.read_record");
+            }
+            other => panic!("expected ordinary I/O error, got {:?}", other),
+        }
+        assert_eq!(fs::metadata(&pack_path).unwrap().len(), original_len);
+        assert_eq!(fs::read(&pack_path).unwrap(), bytes);
     }
 
     #[test]
@@ -2499,23 +2327,18 @@ mod tests {
         let expected_size = bytes.len() as u64;
         bytes.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
         fs::write(&pack_path, bytes).unwrap();
-        let max_pack_size = expected_size + next_meta.encoded_len().unwrap() as u64;
-        let config = MetaPackConfig {
-            max_pack_size: ReadableSize(max_pack_size),
-            max_pending_bytes: ReadableSize(max_pack_size),
-            ..pack_config()
-        };
+        let expected_final_size = expected_size + next_meta.encoded_len().unwrap() as u64;
+        let config = pack_config();
 
         let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
 
-        assert_eq!(packer.init_pack_size, expected_size);
         assert_eq!(fs::metadata(&pack_path).unwrap().len(), expected_size);
         packer.start_worker(test_engine.deref().clone()).unwrap();
         packer.get_scheduler().try_pack(next_meta);
-        packer.stop().unwrap();
+        packer.stop();
 
-        assert_eq!(fs::metadata(&pack_path).unwrap().len(), max_pack_size);
-        let reader = MetaPackReader::open_with_config(&pack_path, false, &config).unwrap();
+        assert_eq!(fs::metadata(&pack_path).unwrap().len(), expected_final_size);
+        let reader = MetaPackReader::open(&pack_path, false).unwrap();
         assert!(reader.get(1).is_some());
         assert!(reader.get(2).is_some());
     }
@@ -2536,45 +2359,21 @@ mod tests {
         fs::hard_link(&target, &hardlink_path).unwrap();
         fs::create_dir(&directory_path).unwrap();
 
-        let config = pack_config();
-        assert_meta_pack_init_error(
-            MetaPackReader::open_with_config(&symlink_path, true, &config),
-            MetaPackInitErrorKind::UnsafeFile,
-            Some(fs::symlink_metadata(&symlink_path).unwrap().len()),
-        );
-        assert_meta_pack_init_error(
-            MetaPackReader::open_with_config(&target, true, &config),
-            MetaPackInitErrorKind::UnsafeFile,
-            Some(original.len() as u64),
-        );
-        let directory_error = MetaPackReader::open_with_config(&directory_path, true, &config)
-            .err()
-            .unwrap();
-        assert_eq!(
-            directory_error.meta_pack_init_kind(),
-            Some(MetaPackInitErrorKind::UnsafeFile)
-        );
+        assert!(MetaPackReader::open(&symlink_path, true).is_err());
+        assert!(MetaPackReader::open(&target, true).is_err());
+        assert!(MetaPackReader::open(&directory_path, true).is_err());
         assert_eq!(fs::read(&hardlink_path).unwrap(), original);
     }
 
     #[test]
-    fn test_meta_packer_classifies_config_and_open_failures() {
+    fn test_meta_packer_reports_open_failure() {
         let tmp_dir = TempDir::new().unwrap();
-        let mut invalid_config = pack_config();
-        invalid_config.max_pending = 0;
-        assert_meta_pack_init_error(
-            MetaPacker::new(tmp_dir.path().join("invalid.pack"), invalid_config),
-            MetaPackInitErrorKind::Limit,
-            None,
-        );
-
-        assert_meta_pack_init_error(
+        assert!(
             MetaPacker::new(
                 tmp_dir.path().join("missing").join("meta.pack"),
                 pack_config(),
-            ),
-            MetaPackInitErrorKind::OpenIo,
-            None,
+            )
+            .is_err()
         );
     }
 
@@ -2645,6 +2444,47 @@ mod tests {
         drop(byte_packer);
         assert_eq!(
             byte_scheduler
+                .state
+                .pending_bytes
+                .used
+                .load(Ordering::Acquire),
+            0
+        );
+    }
+
+    #[test]
+    fn test_meta_pack_pending_byte_permits_release_after_worker_consumption() {
+        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
+        let tmp_dir = TempDir::new().unwrap();
+
+        let success_path = tmp_dir.path().join("success.pack");
+        let mut success_packer = MetaPacker::new(success_path, pack_config()).unwrap();
+        success_packer
+            .start_worker(test_engine.deref().clone())
+            .unwrap();
+        let success_scheduler = success_packer.get_scheduler();
+        assert!(success_scheduler.try_pack(make_tiny_meta(1, 10)));
+        success_packer.stop();
+        assert_eq!(
+            success_scheduler
+                .state
+                .pending_bytes
+                .used
+                .load(Ordering::Acquire),
+            0
+        );
+
+        let failure_path = tmp_dir.path().join("failure.pack");
+        let mut failure_packer = MetaPacker::new(failure_path, pack_config()).unwrap();
+        failure_packer.set_append_prefix_failure(1);
+        failure_packer
+            .start_worker(test_engine.deref().clone())
+            .unwrap();
+        let failure_scheduler = failure_packer.get_scheduler();
+        assert!(failure_scheduler.try_pack(make_tiny_meta(2, 10)));
+        failure_packer.stop();
+        assert_eq!(
+            failure_scheduler
                 .state
                 .pending_bytes
                 .used
@@ -2756,7 +2596,7 @@ mod tests {
             Err(std::io::Error::other("injected spawn failure"))
         });
         assert!(spawn_result.is_err());
-        spawn_packer.stop().unwrap();
+        spawn_packer.stop();
 
         let open_path = tmp_dir.path().join("open.pack");
         let mut open_packer = MetaPacker::new(open_path.clone(), pack_config()).unwrap();
@@ -2767,59 +2607,64 @@ mod tests {
                 .start_worker(test_engine.deref().clone())
                 .is_err()
         );
-        open_packer.stop().unwrap();
+        open_packer.stop();
     }
 
     #[test]
-    fn test_meta_pack_size_limit_transitions_to_read_only_and_restarts_cleanly() {
-        let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
+    fn test_meta_pack_unstarted_stop_drains_pending_permits() {
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
-        let meta = make_tiny_meta(1, 10);
-        let header_len = MetaPackHeader::default().marshal().len() as u64;
-        let encoded_len = meta.encoded_len().unwrap() as u64;
-        let max_pack_size = header_len + encoded_len - 1;
-        let config = MetaPackConfig {
-            enabled: true,
-            max_pack_size: ReadableSize(max_pack_size),
-            max_pending_bytes: ReadableSize(max_pack_size),
-            ..pack_config()
-        };
-        let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
-        packer.start_worker(test_engine.deref().clone()).unwrap();
+        let packer = MetaPacker::new(pack_path, pack_config()).unwrap();
         let scheduler = packer.get_scheduler();
-        scheduler.try_pack(meta);
-        scheduler.try_pack(make_tiny_meta(2, 10));
-        packer.stop().unwrap();
 
-        assert!(fs::metadata(&pack_path).unwrap().len() <= max_pack_size);
-        let mut restarted = MetaPacker::new(pack_path, config).unwrap();
-        assert!(restarted.take_reader().unwrap().is_empty());
+        assert!(scheduler.try_pack(make_tiny_meta(1, 10)));
+        assert!(scheduler.state.pending_bytes.used.load(Ordering::Acquire) > 0);
+
+        let (): () = packer.stop();
+
+        assert_eq!(
+            scheduler.state.pending_bytes.used.load(Ordering::Acquire),
+            0
+        );
     }
 
     #[test]
-    fn test_meta_pack_partial_write_is_charged_and_stays_read_only() {
+    fn test_meta_pack_config_is_enabled_by_default() {
+        assert!(MetaPackConfig::default().enabled);
+    }
+
+    #[test]
+    fn test_meta_pack_config_validates_only_pending_bytes() {
+        let mut config = MetaPackConfig::default();
+        config.max_pending = 0;
+        config.try_compact_threshold = ReadableSize(0);
+        config.compact_ratio = f64::NAN;
+        config.validate().unwrap();
+
+        config.max_pending_bytes = ReadableSize(0);
+        assert_eq!(
+            config.validate(),
+            Err("meta-pack.max-pending-bytes must be positive".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_meta_pack_partial_write_stays_read_only() {
         let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
         let meta = make_tiny_meta(1, 10);
         let encoded_len = meta.encoded_len().unwrap();
         let header_len = MetaPackHeader::default().marshal().len() as u64;
-        let max_pack_size = header_len + encoded_len as u64;
         let prefix_len = encoded_len / 2 + 1;
-        let config = MetaPackConfig {
-            max_pack_size: ReadableSize(max_pack_size),
-            max_pending_bytes: ReadableSize(max_pack_size),
-            ..pack_config()
-        };
-        let mut packer = MetaPacker::new(pack_path.clone(), config).unwrap();
+        let mut packer = MetaPacker::new(pack_path.clone(), pack_config()).unwrap();
         packer.set_append_prefix_failure(prefix_len);
         packer.start_worker(test_engine.deref().clone()).unwrap();
         let scheduler = packer.get_scheduler();
 
         scheduler.try_pack(meta.clone());
         scheduler.try_pack(meta);
-        packer.stop().unwrap();
+        packer.stop();
 
         assert_eq!(
             fs::metadata(pack_path).unwrap().len(),
@@ -2829,16 +2674,18 @@ mod tests {
     }
 
     #[test]
-    fn test_meta_pack_read_only_transition_attempts_compaction_once() {
+    fn test_meta_pack_compaction_failure_preserves_retry_cadence() {
         let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
-        let meta = make_tiny_meta(1, 10);
-        let header_len = MetaPackHeader::default().marshal().len() as u64;
-        let max_pack_size = header_len + meta.encoded_len().unwrap() as u64 - 1;
+        let (mut first, ..) = make_tiny_meta_ext(1, 10, false);
+        first.segment_offsets = Some(vec![0, 1, 2, 3, 4]);
+        let (second, ..) = make_tiny_meta_ext(2, 1, false);
+        let try_compact_threshold = first.encoded_len().unwrap();
+        assert!(second.encoded_len().unwrap() < try_compact_threshold);
         let config = MetaPackConfig {
-            max_pack_size: ReadableSize(max_pack_size),
-            max_pending_bytes: ReadableSize(max_pack_size),
+            try_compact_threshold: ReadableSize(try_compact_threshold as u64),
+            compact_ratio: 1.0,
             ..pack_config()
         };
         let mut packer = MetaPacker::new(pack_path, config).unwrap();
@@ -2846,15 +2693,15 @@ mod tests {
         packer.start_worker(test_engine.deref().clone()).unwrap();
         let scheduler = packer.get_scheduler();
 
-        scheduler.try_pack(meta.clone());
-        scheduler.try_pack(meta);
-        packer.stop().unwrap();
+        assert!(scheduler.try_pack(first));
+        assert!(scheduler.try_pack(second));
+        packer.stop();
 
         assert_eq!(packer.compaction_attempts.load(Ordering::Acquire), 1);
     }
 
     #[test]
-    fn test_meta_pack_stop_returns_durability_error() {
+    fn test_meta_pack_stop_handles_durability_error() {
         let (test_engine, _applier_tx) = crate::test_engine::new_test_engine();
         let tmp_dir = TempDir::new().unwrap();
         let pack_path = tmp_dir.path().join("meta.pack");
@@ -2862,9 +2709,8 @@ mod tests {
         packer.set_stop_failure();
         packer.start_worker(test_engine.deref().clone()).unwrap();
 
-        let result = packer.stop();
-
-        assert!(result.is_err());
+        let (): () = packer.stop();
+        assert!(!packer.worker_running.load(Ordering::Acquire));
     }
 
     #[test]
@@ -2878,27 +2724,43 @@ mod tests {
         ] {
             let tmp_dir = TempDir::new().unwrap();
             let pack_path = tmp_dir.path().join("meta.pack");
-            let meta = make_tiny_meta(1, 10);
+            let compact_path = pack_path.with_extension("compact");
+            let (mut first, ..) = make_tiny_meta_ext(1, 10, false);
+            first.segment_offsets = Some(vec![0, 1, 2, 3, 4]);
+            let (second, ..) = make_tiny_meta_ext(2, 10, false);
+            let threshold = first.encoded_len().unwrap();
+            assert!(second.encoded_len().unwrap() < threshold);
             let config = MetaPackConfig {
                 enabled: true,
-                try_compact_threshold: ReadableSize(meta.encoded_len().unwrap() as u64),
+                try_compact_threshold: ReadableSize(threshold as u64),
                 compact_ratio: 1.0,
                 ..pack_config()
             };
-            let mut packer = MetaPacker::new(pack_path.clone(), config.clone()).unwrap();
+            let mut packer = MetaPacker::new(pack_path.clone(), config).unwrap();
             packer.set_compaction_failure(failure);
             packer.start_worker(test_engine.deref().clone()).unwrap();
             let scheduler = packer.get_scheduler();
-            scheduler.try_pack(meta);
-            packer.stop().unwrap();
+            assert!(scheduler.try_pack(first));
+            assert!(scheduler.try_pack(second));
+            packer.stop();
 
-            assert!(fs::metadata(&pack_path).unwrap().len() <= config.max_pack_size.0);
-            let reader = MetaPackReader::open_with_config(&pack_path, false, &config).unwrap();
+            let reader = MetaPackReader::open(&pack_path, false).unwrap();
+            assert!(!compact_path.exists());
             match failure {
                 CompactionFailure::BeforeFlush
                 | CompactionFailure::BeforeSync
-                | CompactionFailure::BeforeRename => assert!(reader.get(1).is_some()),
-                CompactionFailure::AfterRename => assert!(reader.is_empty()),
+                | CompactionFailure::BeforeRename => {
+                    assert!(reader.get(1).is_some());
+                    assert!(reader.get(2).is_some());
+                }
+                CompactionFailure::AfterRename => {
+                    assert!(reader.is_empty());
+                    assert_eq!(
+                        fs::metadata(&pack_path).unwrap().len(),
+                        MetaPackHeader::default().marshal().len() as u64
+                    );
+                    assert!(reader.get(2).is_none());
+                }
             }
         }
     }

@@ -1301,7 +1301,7 @@ report-wru = false
     }
 
     #[test]
-    fn test_replication_meta_pack_limits_are_validated() {
+    fn test_replication_meta_pack_pending_bytes_are_validated() {
         let mut config = Config::default();
         config
             .replication_worker

@@ -16,14 +16,6 @@ pub const MERGE_REGION_WITH_UNCONVERTED_L0S_ERR_MSG: &str =
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-/// Classifies a failure that prevents MetaPack initialization.
-pub enum MetaPackInitErrorKind {
-    UnsafeFile,
-    Limit,
-    OpenIo,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("key not found")]
@@ -66,48 +58,8 @@ pub enum Error {
     EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64 /* exceeded size */),
-    #[error("meta pack initialization failed: {source}")]
-    MetaPackInit {
-        kind: MetaPackInitErrorKind,
-        observed_size: Option<u64>,
-        #[source]
-        source: Box<Error>,
-    },
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
-}
-
-impl Error {
-    /// Wraps an initialization failure with its startup classification and any
-    /// file size observed before the failure.
-    pub fn meta_pack_init(
-        kind: MetaPackInitErrorKind,
-        observed_size: Option<u64>,
-        source: Error,
-    ) -> Self {
-        Self::MetaPackInit {
-            kind,
-            observed_size,
-            source: Box::new(source),
-        }
-    }
-
-    /// Returns the MetaPack startup classification when this is an
-    /// initialization failure.
-    pub fn meta_pack_init_kind(&self) -> Option<MetaPackInitErrorKind> {
-        match self {
-            Self::MetaPackInit { kind, .. } => Some(*kind),
-            _ => None,
-        }
-    }
-
-    /// Returns the pack size observed before MetaPack initialization failed.
-    pub fn meta_pack_observed_size(&self) -> Option<u64> {
-        match self {
-            Self::MetaPackInit { observed_size, .. } => *observed_size,
-            _ => None,
-        }
-    }
 }
 
 impl From<table::Error> for Error {

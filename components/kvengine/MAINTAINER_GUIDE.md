@@ -801,20 +801,46 @@ Why:
 
 - MetaPack is a local, non-authoritative cache for non-L0 SST footer,
   properties, and optional IA segment offsets.
-- Parsing is descriptor-based and bounded before allocation. Configured budgets
-  cap pack bytes, live file IDs, queued records, and encoded pending bytes.
-  Foreground producers never block when either queue budget is exhausted.
-- If an append would exceed the pack or live-ID budget, compaction gets one
-  chance to make room; otherwise the writer becomes read-only for the process.
-  Partial-write failures also retain their byte charge and become read-only.
-- Compaction is failure-atomic: it writes, flushes, and syncs a separate file,
-  renames only a complete generation, and updates in-memory state afterward.
+- The reader uses bounds-checked streaming parsing: buffered sequential reads
+  that check every declared length against the remaining file bytes before
+  allocating. There is deliberately no global cap on pack bytes or live file
+  IDs; a large but otherwise valid pack loads fully.
+- A filesystem read error is never reclassified as malformed bytes, so it
+  cannot trigger destructive repair. Writable header and incomplete-tail
+  repair keep their existing behavior, and duplicate file IDs retain the last
+  complete record.
+- The pack file is opened no-follow with regular-file and link-count checks
+  and restrictive creation permissions. A missing file is created empty; an
+  unsafe or unreadable file is skipped without modification.
+- Queued records are bounded by both a count and an encoded pending-byte
+  budget. Byte reservations are RAII permits released on rejection,
+  processing, error, and abandoned startup. Foreground producers never block
+  when either queue budget is exhausted.
+- Compaction is failure-atomic: it writes, flushes, and syncs a separate file
+  created with `create_new`, renames only a complete generation, and installs
+  the retained compacted descriptor as the new writer immediately after
+  rename, so a later failure never appends through the old unlinked inode.
+  Pre-rename failures remove the temporary file and keep the old writer. A
+  failed compaction follows the ordinary trigger cadence rather than retrying
+  on every subsequent append.
+- A potentially partial append write or a post-rename compaction failure makes
+  the packer read-only for the rest of the process: the cache degrades instead
+  of corrupting. A pre-rename compaction failure is not read-only; it removes
+  the temporary file and keeps the old writer writable, as described above.
+- Expected cache failures never panic or debug-assert. Open and worker-start
+  failures surface as ordinary errors; the engine owner logs them and
+  continues without the cache rather than failing initialization.
+- Scheduler shutdown establishes a producer fence before `Stop`: calls
+  accepted before the fence complete admission, later producers are rejected,
+  and abandoned queue payloads release their permits. Stopping a packer whose
+  worker never started must not wait on it.
 
 Why:
 
 - DFS round trips dominate startup with many small files;
-- Bounded, validated cache reads reduce metadata IO without weakening recovery
-  correctness or allowing local cache damage to prevent physical recovery.
+- Bounds-checked, validated cache reads reduce metadata IO without weakening
+  recovery correctness or allowing local cache damage to prevent physical
+  recovery.
 
 ## 14. Flush Implementation Details
 
