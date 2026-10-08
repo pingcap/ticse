@@ -13,7 +13,7 @@ use bytes::Buf;
 use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
-use tikv_util::defer;
+use tikv_util::{box_err, defer};
 
 use crate::{
     context::PrepareType,
@@ -1185,38 +1185,11 @@ impl EngineCore {
 
         if snap.get_keyspace_reset() {
             self.validate_keyspace_reset(cs)?;
-            let current_generation = old_shard.keyspace_generation()?;
-            let expected_generation = snap.get_expected_keyspace_generation();
-            let installed_generation = snap.get_keyspace_generation();
-            let valid_generation = if snap.get_advance_keyspace_generation() {
-                expected_generation
-                    .checked_add(1)
-                    .is_some_and(|generation| installed_generation == generation)
-            } else {
-                installed_generation == expected_generation
-            };
-            let valid_restore_version = snap
-                .get_expected_restore_version()
-                .checked_add(1)
-                .is_some_and(|restore_version| cs.get_restore_version() == restore_version);
-            if current_generation != expected_generation
-                || !valid_generation
-                || old_shard.restore_version() != snap.get_expected_restore_version()
-                || !valid_restore_version
-            {
-                return Err(Error::Other(
-                    format!(
-                        "{} reject stale keyspace reset: current generation/restore {}/{}, expected {}/{}, installed {}/{}",
-                        old_shard.tag(),
-                        current_generation,
-                        old_shard.restore_version(),
-                        expected_generation,
-                        snap.get_expected_restore_version(),
-                        installed_generation,
-                        cs.get_restore_version(),
-                    )
-                    .into(),
-                ));
+            if old_shard.get_write_sequence() != snap.get_expected_write_sequence() {
+                return Err(Error::Other(tikv_util::box_err!(
+                    "{} reclamation write sequence changed",
+                    old_shard.tag()
+                )));
             }
         } else {
             assert_eq!(old_shard.outer_start, snap.outer_start);

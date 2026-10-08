@@ -885,6 +885,11 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::ClearFtsIndex => self.on_clear_fts_index(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
+            CasualMessage::ReportRegionState => {
+                if self.fsm.peer.is_leader() {
+                    self.fsm.peer.heartbeat_pd(self.ctx, true);
+                }
+            }
             CasualMessage::ForceSwitchMemTable {
                 current_size,
                 callback,
@@ -1976,7 +1981,6 @@ impl<'a> PeerMsgHandler<'a> {
                 source_require_empty,
                 target_require_empty,
                 inconsistent_encryption_key,
-                inconsistent_keyspace_generation,
                 inconsistent_storage_class_spec: inconsistent_storage_class,
             } = check_result;
 
@@ -1985,15 +1989,6 @@ impl<'a> PeerMsgHandler<'a> {
             if inconsistent_encryption_key {
                 return Err(kvengine::Error::CheckMerge(format!(
                     "shards have inconsistent encryption meta/key, source:{:?}, target:{:?}",
-                    IdVer::new(id, version),
-                    IdVer::new(target_id, target_version)
-                ))
-                .into());
-            }
-
-            if inconsistent_keyspace_generation {
-                return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have inconsistent keyspace generations, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
                 ))
@@ -4345,38 +4340,17 @@ impl<'a> PeerMsgHandler<'a> {
             Some(shard) => shard,
         };
 
-        let reset = cs.get_restore_shard();
-        if reset.get_keyspace_reset() {
-            let requested_restore_version = reset.get_schema_meta().get_restore_version();
-            let current_generation = match shard.keyspace_generation() {
-                Ok(generation) => generation,
-                Err(err) => {
-                    callback.invoke_with_response(message_error(err.to_string()));
-                    return;
-                }
-            };
-            let expected_generation = reset.get_expected_keyspace_generation();
-            let installed_generation = reset.get_keyspace_generation();
-            let valid_generation = if reset.get_advance_keyspace_generation() {
-                installed_generation == expected_generation.saturating_add(1)
-            } else {
-                installed_generation == expected_generation
-            };
-            if current_generation != expected_generation
-                || !valid_generation
-                || shard.restore_version() != reset.get_expected_restore_version()
-                || requested_restore_version
-                    != reset.get_expected_restore_version().saturating_add(1)
+        if cs.get_restore_shard().get_keyspace_reset() {
+            // Do not rebase asynchronous cleanup onto later writes or unapplied
+            // proposals. A completed Restore changes the epoch, fencing duplicates.
+            if shard.get_write_sequence() != cs.get_restore_shard().get_expected_write_sequence()
+                || self.peer.get_store().applied_index()
+                    != self.peer.raft_group.raft.raft_log.last_index()
+                || self.peer.pending_merge_state.is_some()
             {
-                callback.invoke_with_response(message_error(format!(
-                    "stale keyspace reset: current generation/restore {}/{}, expected {}/{}, installed {}/{}",
-                    current_generation,
-                    shard.restore_version(),
-                    expected_generation,
-                    reset.get_expected_restore_version(),
-                    installed_generation,
-                    requested_restore_version,
-                )));
+                callback.invoke_with_response(message_error(
+                    "reclamation target or applied progress changed",
+                ));
                 return;
             }
         }

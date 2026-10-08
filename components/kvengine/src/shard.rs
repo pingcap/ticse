@@ -243,8 +243,6 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
 pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
-/// The durable incarnation of the keyspace ID that owns this shard.
-pub const KEYSPACE_GENERATION_KEY: &str = "_keyspace_generation";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
@@ -277,8 +275,7 @@ pub fn is_property_must_persist(key: &str) -> bool {
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] =
-    &[DEL_PREFIXES_KEY, TXN_FILE_REF, KEYSPACE_GENERATION_KEY];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -1470,24 +1467,6 @@ impl Shard {
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
-    }
-
-    /// Returns the installed keyspace generation, treating pre-feature shards
-    /// as generation zero.
-    pub fn keyspace_generation(&self) -> Result<u64> {
-        let Some(value) = self.get_property(KEYSPACE_GENERATION_KEY) else {
-            return Ok(0);
-        };
-        if value.len() != 8 {
-            return Err(Error::Other(box_err!(
-                "{} has invalid keyspace generation property length {}",
-                self.tag(),
-                value.len()
-            )));
-        }
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&value);
-        Ok(u64::from_le_bytes(bytes))
     }
 
     /// Returns the durable restore version currently installed in the shard.
@@ -3465,6 +3444,42 @@ impl Shard {
                 .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
             && data.unloaded_tbls.is_empty()
             && !data.has_txn_file_locks()
+    }
+
+    /// Cheap, conservative check of locally applied data and tenant metadata.
+    /// This is not a check of pending Raft work; callers must pair it with
+    /// their currently applied Region epoch.
+    pub fn reclaim_ready(&self) -> bool {
+        let data = self.get_data();
+        self.is_empty_whole_keyspace_range()
+            && data.blob_tbl_map.is_empty()
+            && data
+                .col_levels
+                .levels
+                .iter()
+                .all(|level| level.files.is_empty())
+            && data.col_levels.unconverted_l0s.is_empty()
+            && data.vector_indexes.get_all().is_empty()
+            && data.fts_levels.l0().is_empty()
+            && data.fts_levels.l1().is_empty()
+            && data.fts_levels.l2().is_empty()
+            && data.fts_levels.tracked_indexes_ref().is_empty()
+            && data.fts_levels.pending_columnar_l0_ids().is_empty()
+            && data.schema_file.is_none()
+            && data.schema_version == 0
+            && data.columnar_table_ids.is_empty()
+            && self
+                .properties
+                .m
+                .read()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| {
+                    key == TERM_KEY
+                        // Existing merge paths can leave neutral empty properties.
+                        || (matches!(key.as_str(), DEL_PREFIXES_KEY | STORAGE_CLASS_KEY)
+                            && value.is_empty())
+                })
     }
 
     pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {

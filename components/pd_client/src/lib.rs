@@ -57,6 +57,7 @@ pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
+    pub storage_state: Option<pdpb::RegionStorageState>,
     pub down_peers: Vec<pdpb::PeerStats>,
     pub pending_peers: Vec<metapb::Peer>,
     pub written_bytes: u64,
@@ -794,31 +795,6 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     }
 
     fn get_keyspace_encryption(&self, _keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
-        unimplemented!();
-    }
-
-    /// Atomically chooses the immutable CMEK metadata file for one pending
-    /// reused-keyspace Create reset.
-    fn select_keyspace_encryption_meta_file(
-        &self,
-        _keyspace_id: u32,
-        _generation: u64,
-        _restore_version: u64,
-        _candidate_file_id: u64,
-    ) -> Result<u64> {
-        unimplemented!();
-    }
-
-    /// Loads one persisted keyspace and its coherent durable reuse task using
-    /// the existing `LoadKeyspaceByID` RPC. This method never falls back to a
-    /// metadata-only API because doing so would weaken reset authorization.
-    fn load_keyspace_with_task_by_id(
-        &self,
-        _keyspace_id: u32,
-    ) -> Result<(
-        kvproto::keyspacepb::KeyspaceMeta,
-        Option<kvproto::keyspacepb::KeyspaceTask>,
-    )> {
         unimplemented!();
     }
 

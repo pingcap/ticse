@@ -1898,13 +1898,9 @@ impl ShardMeta {
         // property.
         let belongs_to_same_keyspace =
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
-        if !belongs_to_same_keyspace
-            || self.get_property(KEYSPACE_GENERATION_KEY)
-                != source.get_property(KEYSPACE_GENERATION_KEY)
-        {
+        if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
-            self.del_property(KEYSPACE_GENERATION_KEY);
         }
 
         let (clear_source, clear_target) =
@@ -1922,6 +1918,26 @@ impl ShardMeta {
             );
 
             // clear all files if exists
+            // Clear schema in both the new metadata and its recovery parent.
+            parent.schema = SchemaFileMeta::default();
+            self.schema = SchemaFileMeta::default();
+            parent.columnar_table_ids.clear();
+            self.columnar_table_ids.clear();
+            parent.columnar_l2_snap_version = SnapVersion::default();
+            self.columnar_l2_snap_version = SnapVersion::default();
+            parent.unconverted_l0s.clear();
+            self.unconverted_l0s.clear();
+            for key in [
+                INGEST_ID_KEY,
+                TRIM_OVER_BOUND,
+                MANUAL_MAJOR_COMPACTION,
+                TXN_FILE_REF,
+                DEL_PREFIXES_KEY,
+                STORAGE_CLASS_KEY,
+            ] {
+                parent.del_property(key);
+                self.del_property(key);
+            }
             parent.files.clear();
             parent.vector_indexes.clear();
             parent.clear_fts();
@@ -1968,6 +1984,9 @@ impl ShardMeta {
                 self.set_property(DEL_PREFIXES_KEY, &new_del_prefixes);
             }
             self.schema.merge_from(&self.tag(), &source.schema);
+            if clear_target {
+                parent.schema = self.schema.clone();
+            }
         } else {
             info!(
                 "{} clear data of source region on merge, source: {:?}",
@@ -1986,16 +2005,18 @@ impl ShardMeta {
         let target_mem_tbl_version = self.base_version + sequence;
         self.base_version = max(source_mem_tbl_version, target_mem_tbl_version) - sequence;
         self.data_sequence = sequence;
-        self.columnar_table_ids = merge_columnar_table_ids(
-            &source.columnar_table_ids,
-            &self.columnar_table_ids,
-            source.data_bound(),
-            self.data_bound(),
-        );
-        self.columnar_l2_snap_version = max(
-            self.columnar_l2_snap_version,
-            source.columnar_l2_snap_version,
-        );
+        if !clear_source {
+            self.columnar_table_ids = merge_columnar_table_ids(
+                &source.columnar_table_ids,
+                &self.columnar_table_ids,
+                source.data_bound(),
+                self.data_bound(),
+            );
+            self.columnar_l2_snap_version = max(
+                self.columnar_l2_snap_version,
+                source.columnar_l2_snap_version,
+            );
+        }
         // Remove columnar and vector if related table is not in the merged
         // columnar_table_ids.
         self.retain_columnar_and_indexes();
@@ -2662,6 +2683,52 @@ mod tests {
             sstable::{BlockCache, L0Builder, L0Table},
         },
     };
+
+    #[test]
+    fn test_cross_keyspace_merge_clears_schema_and_tenant_properties() {
+        let mut target = ShardMeta::default();
+        target.id = 1;
+        target.ver = 1;
+        target.range = ShardRange::new(b"x\x00\x00\x01".as_slice(), b"x\x00\x00\x02".as_slice());
+        target.schema = SchemaFileMeta {
+            schema_file_id: 10,
+            schema_file_ver: 20,
+            schema_restore_ver: 3,
+        };
+        target.columnar_table_ids = vec![1];
+        target.columnar_l2_snap_version = 9.into();
+        target.set_property(MANUAL_MAJOR_COMPACTION, b"enabled");
+        target.set_property(INGEST_ID_KEY, b"old");
+        let mut source = target.clone();
+        source.properties = Properties::new();
+        source.set_property(MANUAL_MAJOR_COMPACTION, b"enabled");
+        source.id = 2;
+        source.range = ShardRange::new(b"x\x00\x00\x02".as_slice(), b"x\x00\x00\x03".as_slice());
+        source.schema.schema_file_id = 11;
+        source.columnar_table_ids = vec![2];
+
+        target.commit_merge(&source, 10);
+        for meta in [&target, target.parent.as_deref().unwrap()] {
+            assert_eq!(meta.schema.file_id(), 0);
+            assert_eq!(meta.schema.file_ver(), 0);
+            assert_eq!(meta.schema.restore_ver(), 0);
+            assert!(meta.columnar_table_ids.is_empty());
+            assert_eq!(meta.columnar_l2_snap_version, SnapVersion::zero());
+            assert!(meta.get_property(MANUAL_MAJOR_COMPACTION).is_none());
+            assert!(meta.get_property(INGEST_ID_KEY).is_none());
+        }
+        let recovered = ShardMeta::new(0, &target.to_change_set());
+        assert_eq!(recovered.schema.file_id(), 0);
+        assert!(recovered.columnar_table_ids.is_empty());
+
+        // A merge within one tenant must retain its schema.
+        let mut same = source.clone();
+        same.id = 3;
+        same.range = ShardRange::new(b"x\x00\x00\x02a".as_slice(), b"x\x00\x00\x03".as_slice());
+        source.commit_merge(&same, 11);
+        assert_eq!(source.schema.file_id(), 11);
+        assert!(source.get_property(MANUAL_MAJOR_COMPACTION).is_some());
+    }
 
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();

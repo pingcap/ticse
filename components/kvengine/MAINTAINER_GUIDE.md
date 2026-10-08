@@ -140,6 +140,11 @@ Rules of thumb:
 - Some properties must be persisted before advancing data sequence.
 - Some properties are intentionally skipped during initial flush.
 - Property handling is a common source of divergence after restore/split/merge.
+- Cross-keyspace merge clears obsolete tenant schema/properties in live data
+  and durable metadata, including recovery parents. It must not merge discarded
+  source columnar IDs back into the new metadata. Same-keyspace merge preserves them.
+- `Shard::reclaim_ready` describes applied resident state; it performs no file scan.
+  A reclaim restore validates empty contents and the captured write sequence at apply.
 - Encryption properties are single-mode today:
   - legacy regions use `ENCRYPTION_KEY`
   - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`

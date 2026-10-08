@@ -180,10 +180,6 @@ pub enum PdTask {
         store_info: StoreInfo,
         send_detailed_report: bool,
     },
-    KeyspaceStateRequests {
-        requests: Vec<pdpb::KeyspaceStateRequest>,
-        replace: bool,
-    },
     ReportBatchSplit {
         regions: Vec<metapb::Region>,
     },
@@ -634,11 +630,6 @@ impl Display for PdTask {
             PdTask::StoreHeartbeat { ref stats, .. } => {
                 write!(f, "store heartbeat stats: {:?}", stats)
             }
-            PdTask::KeyspaceStateRequests { requests, replace } => write!(
-                f,
-                "keyspace state requests: {:?}, replace: {}",
-                requests, replace
-            ),
             PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
             PdTask::ValidatePeer {
                 ref region,
@@ -1224,8 +1215,6 @@ pub struct PdRunner {
     last_reported_gc_safe_point_keyspace_labels: Arc<Mutex<HashSet<String>>>,
     // Task-scoped status targets requested by PD. This set is bounded by the
     // protocol and avoids scanning every local Region on store heartbeat.
-    keyspace_state_targets: HashSet<(u64, u32)>,
-
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
     _health_controller: HealthController,
@@ -1238,7 +1227,6 @@ const HOTSPOT_QUERY_RATE_THRESHOLD: u64 = 128;
 const HOTSPOT_BYTE_RATE_THRESHOLD: u64 = 8 * 1024;
 const HOTSPOT_REPORT_CAPACITY: usize = 1000;
 const HOTSPOT_REPORT_METRICS: usize = 5;
-const KEYSPACE_STATE_STATUS_CAPACITY: usize = 64;
 const MAX_COLD_STORE_LIVENESS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const UNIFIED_READ_POOL_THREAD: &str = "unified-read";
 // Keep scheduler matching broad for CPU attribution. It matches both
@@ -1564,7 +1552,6 @@ impl PdRunner {
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
             update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
             last_reported_gc_safe_point_keyspace_labels: Arc::new(Mutex::new(HashSet::default())),
-            keyspace_state_targets: HashSet::default(),
 
             stats_monitor,
             health_reporter,
@@ -1875,7 +1862,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        region_stat: RegionStat,
+        mut region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
         skip_storage_size_metric: bool,
         bucket_meta: Option<metapb::BucketMeta>,
@@ -2008,6 +1995,20 @@ impl PdRunner {
             .with_label_values(&["kv", "wal_file_bytes"])
             .inc_by(region_stat.written_bytes);
 
+        if let Some(shard) = self.kv.get_shard(region.get_id()) {
+            if shard.ver == region.get_region_epoch().get_version() {
+                let mut state = pdpb::RegionStorageState::default();
+                state.set_reclaim_ready(shard.reclaim_ready());
+                if let Some(bytes) = shard.get_property(kvengine::ENCRYPTION_META_KEY) {
+                    if let Ok(meta) = protobuf::parse_from_bytes::<EncryptionMeta>(&bytes) {
+                        if shard.encryption_key_ready() {
+                            state.set_encryption_meta_file_id(meta.get_current().get_file_id());
+                        }
+                    }
+                }
+                region_stat.storage_state = Some(state);
+            }
+        }
         let resp = self.pd_client.region_heartbeat(
             term,
             region.clone(),
@@ -2360,8 +2361,7 @@ impl PdRunner {
             .filter(|(_, score)| *score != 1)
             .collect();
         stats.set_network_slow_scores(network_scores);
-        stats.set_keyspace_id_reuse_capable(true);
-        stats.set_keyspace_state_statuses(self.collect_keyspace_state_statuses().into());
+        stats.set_keyspace_id_reuse_protocol_version(2);
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
@@ -2377,10 +2377,9 @@ impl PdRunner {
         let liveness_refreshing = liveness_refresh
             .as_ref()
             .map(|_| self.cold_store_liveness_refreshing.clone());
-        let scheduler = self.scheduler.clone();
         let f = async move {
             match resp.await {
-                Ok(mut resp) => {
+                Ok(_) => {
                     if let Some(dfs_measure) = dfs_measure {
                         dfs_measure.acknowledge();
                     }
@@ -2405,13 +2404,6 @@ impl PdRunner {
                             ),
                         }
                     }
-                    let requests = resp.take_keyspace_state_requests().into();
-                    if let Err(err) = scheduler.schedule(PdTask::KeyspaceStateRequests {
-                        requests,
-                        replace: true,
-                    }) {
-                        warn!("failed to schedule keyspace state requests"; "err" => ?err);
-                    }
                 }
                 Err(e) => {
                     error!("store heartbeat failed"; "err" => ?e);
@@ -2422,86 +2414,6 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
-    }
-
-    fn collect_keyspace_state_statuses(&self) -> Vec<pdpb::KeyspaceStateStatus> {
-        let mut statuses = Vec::with_capacity(self.keyspace_state_targets.len());
-        for &(region_id, keyspace_id) in &self.keyspace_state_targets {
-            if statuses.len() == KEYSPACE_STATE_STATUS_CAPACITY {
-                break;
-            }
-            let Some(region) = self.region_map.regions.get(&region_id) else {
-                continue;
-            };
-            if !is_whole_keyspace_range(&raw_start_key(region), &raw_end_key(region)) {
-                continue;
-            }
-            let Some(peer) = region
-                .get_peers()
-                .iter()
-                .find(|peer| peer.get_store_id() == self.store_id)
-            else {
-                continue;
-            };
-            let Some(shard) = self.kv.get_shard(region_id) else {
-                continue;
-            };
-            let Ok(generation) = shard.keyspace_generation() else {
-                continue;
-            };
-            if shard.range.keyspace_id != keyspace_id {
-                continue;
-            }
-            let mut status = pdpb::KeyspaceStateStatus::default();
-            status.set_region_id(region_id);
-            status.set_peer_id(peer.get_id());
-            status.set_keyspace_id(keyspace_id);
-            status.set_generation(generation);
-            status.set_restore_version(shard.restore_version());
-            status.set_region_version(region.get_region_epoch().get_version());
-            status.set_conf_ver(region.get_region_epoch().get_conf_ver());
-            if let Some(bytes) = shard.get_property(kvengine::ENCRYPTION_META_KEY) {
-                let mut encryption_meta = EncryptionMeta::default();
-                if encryption_meta.merge_from_bytes(&bytes).is_ok() && encryption_meta.has_current()
-                {
-                    status.set_encryption_meta_file_id(encryption_meta.get_current().get_file_id());
-                }
-            }
-            status.set_key_ready(shard.encryption_key_ready());
-            statuses.push(status);
-        }
-        statuses
-    }
-
-    fn handle_keyspace_state_requests(
-        &mut self,
-        requests: Vec<pdpb::KeyspaceStateRequest>,
-        replace: bool,
-    ) {
-        if replace {
-            self.keyspace_state_targets.clear();
-        }
-        for request in requests.iter().take(KEYSPACE_STATE_STATUS_CAPACITY) {
-            let target = (request.get_region_id(), request.get_keyspace_id());
-            if self.keyspace_state_targets.contains(&target)
-                || self.keyspace_state_targets.len() < KEYSPACE_STATE_STATUS_CAPACITY
-            {
-                self.keyspace_state_targets.insert(target);
-            }
-        }
-        // Requests returned by PD are reported on the next periodic store
-        // heartbeat. Immediately answering every response would create a tight
-        // request/report loop while a follower or learner is still applying.
-        // Locally generated additions (for pull/report-only or apply success)
-        // still trigger one prompt report.
-        if requests.is_empty() || replace {
-            return;
-        }
-        let mut stats = pdpb::StoreStats::default();
-        stats.set_store_id(self.store_id);
-        stats.set_region_count(self.region_peers.len() as u32);
-        stats.set_start_time(self.start_ts.into_inner() as u32);
-        self.handle_store_heartbeat(stats, None, false);
     }
 
     fn take_cold_store_liveness_refresh(&mut self) -> Option<Duration> {
@@ -2643,7 +2555,6 @@ impl PdRunner {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
         let remote = self.remote.clone();
-        let scheduler = self.scheduler.clone();
         let keyspace_update_inflight = Arc::new(Mutex::new(HashSet::default()));
         let store_id = self.store_id;
         let transfer_leader_limiter = self.transfer_leader_limiter.clone();
@@ -2664,123 +2575,57 @@ impl PdRunner {
                     }
                 }
 
-                if resp.get_keyspace_update_required() {
-                    let Some(shard) = kv.get_shard(region_id) else {
-                        warn!("keyspace update targets a missing local shard"; "region_id" => region_id);
-                        return;
-                    };
-                    let keyspace_id = shard.range.keyspace_id;
-                    if keyspace_id == 0
-                        || !is_whole_keyspace_range(
-                            shard.range.outer_start.as_ref(),
-                            shard.range.outer_end.as_ref(),
-                        )
-                    {
-                        warn!(
-                            "keyspace update targets a non-keyspace shard";
-                            "region_id" => region_id,
-                            "keyspace_id" => keyspace_id,
-                        );
-                        return;
-                    }
-                    {
-                        let mut inflight = keyspace_update_inflight.lock().unwrap();
-                        if !inflight.insert(region_id) {
-                            return;
-                        }
-                    }
-                    let pd_client = pd_client.clone();
-                    let kv = kv.clone();
-                    let router = router.clone();
-                    let scheduler = scheduler.clone();
-                    let inflight = keyspace_update_inflight.clone();
-                    let task_epoch = epoch.clone();
-                    remote.spawn(async move {
-                        let result = pull_keyspace_task(&pd_client, keyspace_id).await;
-                        match result {
-                            Ok((meta, Some(task))) => match prepare_keyspace_reuse_change_set(
-                                &pd_client,
-                                &kv,
-                                region_id,
-                                &task_epoch,
-                                &meta,
-                                &task,
-                            )
-                            .await
-                            {
-                                Ok(ReclaimAction::Restore(cs)) => {
-                                    let report_scheduler = scheduler.clone();
-                                    let callback = Callback::write(Box::new(move |response| {
-                                        if response.response.get_header().has_error() {
-                                            warn!(
-                                                "keyspace reuse restore failed";
-                                                "region_id" => region_id,
-                                                "error" => ?response.response.get_header().get_error(),
-                                            );
-                                        } else {
-                                            info!(
-                                                "keyspace reuse restore applied";
-                                                "region_id" => region_id,
-                                            );
-                                            let request = pdpb::KeyspaceStateRequest {
-                                                region_id,
-                                                keyspace_id,
-                                                ..Default::default()
-                                            };
-                                            if let Err(err) = report_scheduler.schedule(
-                                                PdTask::KeyspaceStateRequests {
-                                                    requests: vec![request],
-                                                    replace: false,
-                                                },
-                                            ) {
-                                                warn!("failed to report applied keyspace reuse"; "err" => ?err);
+                if resp.get_region_requires_update() {
+                    if let Some(shard) = kv.get_shard(region_id) {
+                        let keyspace_id = shard.range.keyspace_id;
+                        if keyspace_id != 0
+                            && is_whole_keyspace_range(&shard.outer_start, &shard.outer_end)
+                            && keyspace_update_inflight.lock().unwrap().insert(region_id)
+                        {
+                            let pd_client = pd_client.clone();
+                            let kv = kv.clone();
+                            let router = router.clone();
+                            let inflight = keyspace_update_inflight.clone();
+                            let expected_epoch = epoch.clone();
+                            remote.spawn(async move {
+                                let result = prepare_region_update(
+                                    &pd_client, &kv, region_id, &expected_epoch
+                                ).await;
+                                match result {
+                                    Ok(ReclaimAction::Restore(cs)) | Ok(ReclaimAction::InitializeEncryption(cs)) => {
+                                        let restore = cs.has_restore_shard();
+                                        let callback_inflight = inflight.clone();
+                                        let callback = Callback::write(Box::new(move |response| {
+                                            if response.response.get_header().has_error() {
+                                                warn!("region update failed"; "region_id"=>region_id,
+                                                    "error"=>?response.response.get_header().get_error());
                                             }
+                                            callback_inflight.lock().unwrap().remove(&region_id);
+                                        }));
+                                        if restore {
+                                            router.send(region_id, PeerMsg::CasualMessage(CasualMessage::RestoreShard {
+                                                cs, expected_conf_ver: Some(expected_epoch.get_conf_ver()), callback,
+                                            }));
+                                        } else {
+                                            router.send_store(StoreMsg::ProposeEngineChangeSet {
+                                                region_id, cs, expected_region_epoch: Some(expected_epoch), callback,
+                                            });
                                         }
-                                    }));
-                                    router.send(
-                                        region_id,
-                                        PeerMsg::CasualMessage(CasualMessage::RestoreShard {
-                                            cs,
-                                            expected_conf_ver: Some(task_epoch.get_conf_ver()),
-                                            callback,
-                                        }),
-                                    );
-                                }
-                                Ok(ReclaimAction::ReportOnly) => {
-                                    let request = pdpb::KeyspaceStateRequest {
-                                        region_id,
-                                        keyspace_id,
-                                        ..Default::default()
-                                    };
-                                    if let Err(err) = scheduler.schedule(
-                                        PdTask::KeyspaceStateRequests {
-                                            requests: vec![request],
-                                            replace: false,
-                                        },
-                                    ) {
-                                        warn!("failed to schedule keyspace state report"; "err" => ?err);
+                                    }
+                                    Ok(ReclaimAction::ReportOnly) => {
+                                        router.send(region_id, PeerMsg::CasualMessage(CasualMessage::ReportRegionState));
+                                        inflight.lock().unwrap().remove(&region_id);
+                                    }
+                                    Err(err) => {
+                                        warn!("region update canceled"; "region_id"=>region_id, "err"=>?err);
+                                        inflight.lock().unwrap().remove(&region_id);
                                     }
                                 }
-                                Err(err) => warn!(
-                                    "keyspace update failed validation";
-                                    "region_id" => region_id,
-                                    "keyspace_id" => keyspace_id,
-                                    "err" => format_args!("{:#}", err),
-                                ),
-                            },
-                            Ok((_meta, None)) => {
-                                debug!("keyspace update has no active task"; "keyspace_id" => keyspace_id);
-                            }
-                            Err(err) => warn!(
-                                "failed to pull coherent keyspace update";
-                                "region_id" => region_id,
-                                "keyspace_id" => keyspace_id,
-                                "err" => ?err,
-                            ),
+                            });
                         }
-                        inflight.lock().unwrap().remove(&region_id);
-                    });
-                } else if resp.has_change_peer() {
+                    }
+                }
+                if resp.has_change_peer() {
                     PD_HEARTBEAT_COUNTER_VEC
                         .with_label_values(&["change peer"])
                         .inc();
@@ -3782,6 +3627,7 @@ impl Runnable for PdRunner {
                     hb_task.region,
                     hb_task.peer,
                     RegionStat {
+                        storage_state: None,
                         down_peers: hb_task.down_peers,
                         pending_peers: hb_task.pending_peers,
                         written_bytes: written_bytes_delta,
@@ -3812,9 +3658,6 @@ impl Runnable for PdRunner {
                 store_info,
                 send_detailed_report,
             } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
-            PdTask::KeyspaceStateRequests { requests, replace } => {
-                self.handle_keyspace_state_requests(requests, replace)
-            }
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
@@ -4202,286 +4045,95 @@ pub async fn prepare_and_persist_encryption_metas(
     Ok(encryption_metas)
 }
 
-async fn pull_keyspace_task(
-    pd: &Arc<dyn PdClient>,
-    keyspace_id: u32,
-) -> anyhow::Result<(keyspacepb::KeyspaceMeta, Option<keyspacepb::KeyspaceTask>)> {
-    let mut last_error = None;
-    for attempt in 0..3 {
-        match pd.load_keyspace_with_task_by_id(keyspace_id) {
-            Ok(result) => return Ok(result),
-            Err(err) => last_error = Some(err),
-        }
-        if attempt < 2 {
-            let delay = Duration::from_millis(100 << attempt);
-            let _ = GLOBAL_TIMER_HANDLE
-                .delay(Instant::now() + delay)
-                .compat()
-                .await;
-        }
-    }
-    Err(anyhow::anyhow!(
-        "LoadKeyspaceByID failed after bounded retries: {:?}",
-        last_error
-    ))
-}
-
 enum ReclaimAction {
     Restore(kvenginepb::ChangeSet),
+    InitializeEncryption(kvenginepb::ChangeSet),
     ReportOnly,
 }
 
-async fn load_keyspace_encryption_meta(
-    dfs: Arc<dyn kvengine::dfs::Dfs>,
-    file_id: u64,
-) -> anyhow::Result<EncryptionMeta> {
-    let mut opts = kvengine::dfs::Options::default();
-    opts.file_type = kvengine::dfs::FileType::EncryptionDict;
-    let dfs_for_read = dfs.clone();
-    let bytes = dfs
-        .get_runtime()
-        .spawn(async move { dfs_for_read.read_file(file_id, opts).await })
-        .await
-        .context("tokio join error when reading keyspace encryption metadata")?
-        .with_context(|| format!("failed to read keyspace encryption metadata file {file_id}"))?;
-    let mut meta = EncryptionMeta::default();
-    meta.merge_from_bytes(&bytes)
-        .with_context(|| format!("failed to decode keyspace encryption metadata file {file_id}"))?;
-    Ok(meta)
-}
-
-async fn prepare_keyspace_reuse_change_set(
+/// Pull desired state using the existing API. Re-read after asynchronous KMS
+/// preparation; local proposal fences prevent applying to a changed Region.
+async fn prepare_region_update(
     pd: &Arc<dyn PdClient>,
     kv: &kvengine::Engine,
     region_id: u64,
-    response_epoch: &metapb::RegionEpoch,
-    meta: &keyspacepb::KeyspaceMeta,
-    task: &keyspacepb::KeyspaceTask,
+    epoch: &metapb::RegionEpoch,
 ) -> anyhow::Result<ReclaimAction> {
-    let keyspace_id = task.get_keyspace_id();
+    let shard = kv.get_shard(region_id).context("Region no longer exists")?;
+    anyhow::ensure!(shard.ver == epoch.get_version(), "Region epoch changed");
+    let keyspace_id = shard.range.keyspace_id;
+    let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
     anyhow::ensure!(
-        meta.get_id() == keyspace_id,
-        "task and metadata keyspace IDs differ"
+        shard.outer_start.as_ref() == start && shard.outer_end.as_ref() == end,
+        "update requires one complete transactional keyspace"
     );
-    anyhow::ensure!(
-        task.get_region_id() == region_id,
-        "task targets another Region"
-    );
-    let shard = kv
-        .get_shard(region_id)
-        .context("keyspace task targets a missing local shard")?;
-    let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
-    anyhow::ensure!(
-        shard.range.outer_start.as_ref() == outer_start.as_slice()
-            && shard.range.outer_end.as_ref() == outer_end.as_slice(),
-        "task target is not the exact transaction keyspace Region"
-    );
-    let local_generation = shard.keyspace_generation()?;
-    let local_restore_version = shard.restore_version();
-    let advance_generation = match task.get_phase() {
-        keyspacepb::KeyspaceTaskPhase::KeyspaceTaskPrepareReclaim => {
-            anyhow::ensure!(
-                meta.get_state() == keyspacepb::KeyspaceState::Tombstone,
-                "reclaim preparation metadata is not tombstoned"
-            );
-            return Ok(ReclaimAction::ReportOnly);
-        }
-        keyspacepb::KeyspaceTaskPhase::KeyspaceTaskValidateReuse => {
-            let next_restore_version = task
-                .get_expected_restore_version()
-                .checked_add(1)
-                .context("reused-Create restore version would overflow")?;
-            anyhow::ensure!(
-                meta.get_generation() == task.get_expected_generation()
-                    && meta.get_generation() == task.get_generation()
-                    && task.get_restore_version() == next_restore_version,
-                "reused-Create metadata lineage differs from its task"
-            );
-            match meta.get_state() {
-                keyspacepb::KeyspaceState::Disabled => anyhow::ensure!(
-                    meta.get_restore_version() == task.get_expected_restore_version(),
-                    "pending reused-Create metadata Restore version differs from its task"
-                ),
-                keyspacepb::KeyspaceState::Enabled => anyhow::ensure!(
-                    meta.get_restore_version() == task.get_restore_version()
-                        && local_generation == task.get_generation()
-                        && local_restore_version == task.get_restore_version(),
-                    "completed reused-Create metadata does not match an installed reset"
-                ),
-                state => anyhow::bail!("reused-Create metadata is in invalid state {:?}", state),
+    let meta = pd.load_keyspace_by_id(keyspace_id)?;
+    match meta.get_state() {
+        keyspacepb::KeyspaceState::Reclaiming => {
+            if shard.reclaim_ready() {
+                return Ok(ReclaimAction::ReportOnly);
             }
-            false
+            let mut cs = kvengine::new_change_set(region_id, shard.ver);
+            let snap = cs.mut_restore_shard();
+            snap.set_keyspace_reset(true);
+            snap.set_expected_write_sequence(shard.get_write_sequence());
+            snap.set_outer_start(start);
+            snap.set_outer_end(end);
+            snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+            snap.mut_properties().set_shard_id(region_id);
+            snap.mut_schema_meta().set_keyspace_id(keyspace_id);
+            snap.mut_schema_meta().set_restore_version(
+                shard
+                    .restore_version()
+                    .checked_add(1)
+                    .context("Restore version overflow")?,
+            );
+            Ok(ReclaimAction::Restore(cs))
         }
-        keyspacepb::KeyspaceTaskPhase::KeyspaceTaskReclaim => {
-            let next_generation = task
-                .get_expected_generation()
-                .checked_add(1)
-                .context("reclaim generation would overflow")?;
-            let next_restore_version = task
-                .get_expected_restore_version()
-                .checked_add(1)
-                .context("reclaim restore version would overflow")?;
-            anyhow::ensure!(
-                meta.get_state() == keyspacepb::KeyspaceState::Tombstone,
-                "reclaim metadata is not tombstoned"
-            );
-            anyhow::ensure!(
-                meta.get_generation() == task.get_expected_generation()
-                    && meta.get_restore_version() <= task.get_expected_restore_version(),
-                "reclaim metadata lineage differs from its task"
-            );
-            if let Some(value) = meta.get_config().get("encryption") {
-                let config = KeyspaceEncryptionConfig::from_pd_config_value(value)
-                    .context("invalid keyspace encryption config")?;
-                anyhow::ensure!(
-                    config
-                        .intended_encryption_method()
-                        .map_err(anyhow::Error::msg)?
-                        .is_none(),
-                    "prototype reclaim refuses encrypted old keyspaces"
-                );
+        keyspacepb::KeyspaceState::Creating => {
+            let Some(value) = meta.get_config().get("encryption") else {
+                return Ok(ReclaimAction::ReportOnly);
+            };
+            let config = KeyspaceEncryptionConfig::from_pd_config_value(value)?;
+            if !config.enabled || shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some() {
+                return Ok(ReclaimAction::ReportOnly);
             }
             anyhow::ensure!(
-                task.get_generation() == next_generation
-                    && task.get_restore_version() == next_restore_version
-                    && task.get_encryption_meta_file_id() == 0,
-                "reclaim lineage must advance exactly once without encryption metadata"
+                shard.reclaim_ready(),
+                "creation requires cleaned shard state"
             );
-            true
-        }
-        keyspacepb::KeyspaceTaskPhase::KeyspaceTaskNone => {
-            anyhow::bail!("keyspace task has no executable phase")
-        }
-    };
-    let applied_region_version = task
-        .get_region_version()
-        .checked_add(1)
-        .context("keyspace reset Region version would overflow")?;
-    if local_generation == task.get_generation()
-        && local_restore_version == task.get_restore_version()
-    {
-        anyhow::ensure!(
-            response_epoch.get_version() == applied_region_version,
-            "already-applied keyspace reset has an unexpected Region version"
-        );
-        if !advance_generation {
-            let selected_file_id = task.get_encryption_meta_file_id();
-            anyhow::ensure!(
-                selected_file_id != 0,
-                "already-applied reused-Create reset has no selected encryption metadata"
-            );
-            let bytes = shard
-                .get_property(kvengine::ENCRYPTION_META_KEY)
-                .context("already-applied reused-Create reset has no encryption metadata")?;
-            let mut encryption_meta = EncryptionMeta::default();
-            encryption_meta.merge_from_bytes(&bytes)?;
-            anyhow::ensure!(
-                encryption_meta.get_keyspace_id() == keyspace_id
-                    && encryption_meta.has_current()
-                    && encryption_meta.get_current().get_file_id() == selected_file_id,
-                "already-applied reused-Create encryption metadata differs from its task"
-            );
-        }
-        return Ok(ReclaimAction::ReportOnly);
-    }
-    anyhow::ensure!(
-        response_epoch.get_version() == task.get_region_version()
-            && response_epoch.get_conf_ver() == task.get_conf_ver()
-            && shard.ver == task.get_region_version(),
-        "keyspace reset notification epoch differs from its authorization"
-    );
-    anyhow::ensure!(
-        local_generation == task.get_expected_generation()
-            && local_restore_version == task.get_expected_restore_version(),
-        "local shard lineage differs from keyspace reset preconditions"
-    );
-    if !advance_generation {
-        anyhow::ensure!(
-            meta.get_state() == keyspacepb::KeyspaceState::Disabled,
-            "enabled reused-Create metadata cannot authorize a new reset"
-        );
-    }
-
-    let mut encryption_meta = None;
-    if !advance_generation {
-        let value = meta
-            .get_config()
-            .get("encryption")
-            .context("reused keyspace Create requires CMEK configuration")?;
-        let config = KeyspaceEncryptionConfig::from_pd_config_value(value)
-            .context("invalid reused keyspace CMEK configuration")?;
-        anyhow::ensure!(
-            config
-                .intended_encryption_method()
-                .map_err(anyhow::Error::msg)?
-                == Some(EncryptionMethod::Metadata),
-            "reused keyspace Create requires a complete metadata-mode CMEK configuration"
-        );
-        let dfs = kv.get_dfs();
-        let selected_file_id = if task.get_encryption_meta_file_id() == 0 {
-            let mut candidates =
-                prepare_and_persist_encryption_metas(pd, dfs.clone(), &[(keyspace_id, config)])
-                    .await?;
-            let candidate = candidates
-                .pop()
-                .context("CMEK candidate generation returned no metadata")?;
-            let candidate_file_id = candidate.get_current().get_file_id();
-            let selected = pd.select_keyspace_encryption_meta_file(
+            let method = resolve_encryption_method(
                 keyspace_id,
-                task.get_generation(),
-                task.get_restore_version(),
-                candidate_file_id,
-            )?;
-            if selected == candidate_file_id {
-                encryption_meta = Some(candidate);
-            }
-            selected
-        } else {
-            task.get_encryption_meta_file_id()
-        };
-        let selected_meta = match encryption_meta {
-            Some(meta) => meta,
-            None => load_keyspace_encryption_meta(dfs, selected_file_id).await?,
-        };
-        anyhow::ensure!(
-            selected_meta.get_keyspace_id() == keyspace_id
-                && selected_meta.has_current()
-                && selected_meta.get_current().get_file_id() == selected_file_id,
-            "selected encryption metadata does not match keyspace or file identity"
-        );
-        encryption_meta = Some(selected_meta);
+                &config,
+                kv.get_encryption_key_manager().current_mode(),
+                &kv.get_master_key(),
+            )
+            .map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                method == Some(EncryptionMethod::Metadata),
+                "reuse initialization requires metadata encryption"
+            );
+            let mut candidates =
+                prepare_and_persist_encryption_metas(pd, kv.get_dfs(), &[(keyspace_id, config)])
+                    .await?;
+            let current = pd.load_keyspace_by_id(keyspace_id)?;
+            anyhow::ensure!(
+                current == meta,
+                "creation state/config changed during initialization"
+            );
+            let mut cs = kvengine::new_change_set(region_id, shard.ver);
+            cs.set_keyspace_encryption_init(true);
+            cs.set_property_key(kvengine::ENCRYPTION_META_KEY.to_owned());
+            cs.set_property_value(
+                candidates
+                    .pop()
+                    .context("missing encryption candidate")?
+                    .write_to_bytes()?,
+            );
+            Ok(ReclaimAction::InitializeEncryption(cs))
+        }
+        _ => Ok(ReclaimAction::ReportOnly),
     }
-
-    let mut cs = kvengine::new_change_set(region_id, task.get_region_version());
-    let snap = cs.mut_restore_shard();
-    snap.set_outer_start(outer_start);
-    snap.set_outer_end(outer_end);
-    snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
-    snap.set_keyspace_reset(true);
-    snap.set_expected_keyspace_generation(task.get_expected_generation());
-    snap.set_keyspace_generation(task.get_generation());
-    snap.set_expected_restore_version(task.get_expected_restore_version());
-    snap.set_advance_keyspace_generation(advance_generation);
-    let properties = snap.mut_properties();
-    properties.set_shard_id(region_id);
-    properties
-        .mut_keys()
-        .push(kvengine::KEYSPACE_GENERATION_KEY.to_owned());
-    properties
-        .mut_values()
-        .push(task.get_generation().to_le_bytes().to_vec());
-    if let Some(encryption_meta) = encryption_meta {
-        properties
-            .mut_keys()
-            .push(kvengine::ENCRYPTION_META_KEY.to_owned());
-        properties
-            .mut_values()
-            .push(encryption_meta.write_to_bytes()?);
-    }
-    let schema_meta = snap.mut_schema_meta();
-    schema_meta.set_keyspace_id(keyspace_id);
-    schema_meta.set_restore_version(task.get_restore_version());
-    Ok(ReclaimAction::Restore(cs))
 }
 
 pub async fn build_encryption_meta(
@@ -5140,232 +4792,6 @@ mod tests {
                 .unwrap();
             assert_eq!(meta.write_to_bytes().unwrap(), meta_bytes_s3);
         }
-    }
-
-    #[test]
-    fn test_prepare_reclaim_change_set_from_pulled_task() {
-        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_opt(true, 4096, "");
-        let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
-            .test_client()
-            .unwrap();
-        let shard = engine.get_shard(1).unwrap();
-        let meta = keyspacepb::KeyspaceMeta {
-            keyspace: Some(keyspacepb::KeyspaceMeta_oneof_keyspace::Id(
-                kvengine::test_engine::KEYSPACE_ID,
-            )),
-            state: keyspacepb::KeyspaceState::Tombstone,
-            ..Default::default()
-        };
-        let task = keyspacepb::KeyspaceTask {
-            phase: keyspacepb::KeyspaceTaskPhase::KeyspaceTaskReclaim,
-            keyspace_id: kvengine::test_engine::KEYSPACE_ID,
-            expected_generation: 0,
-            generation: 1,
-            expected_restore_version: 0,
-            restore_version: 1,
-            region_id: 1,
-            region_version: shard.ver,
-            conf_ver: 7,
-            ..Default::default()
-        };
-        let epoch = metapb::RegionEpoch {
-            version: shard.ver,
-            conf_ver: 7,
-            ..Default::default()
-        };
-
-        let mut wrong_task = task.clone();
-        wrong_task.set_region_id(2);
-        assert!(
-            block_on(prepare_keyspace_reuse_change_set(
-                &pd_client,
-                &engine,
-                1,
-                &epoch,
-                &meta,
-                &wrong_task,
-            ))
-            .is_err()
-        );
-
-        let mut wrong_epoch = epoch.clone();
-        wrong_epoch.set_conf_ver(8);
-        assert!(
-            block_on(prepare_keyspace_reuse_change_set(
-                &pd_client,
-                &engine,
-                1,
-                &wrong_epoch,
-                &meta,
-                &task,
-            ))
-            .is_err()
-        );
-
-        let mut wrong_lineage = task.clone();
-        wrong_lineage.set_expected_generation(9);
-        wrong_lineage.set_generation(10);
-        let mut wrong_meta = meta.clone();
-        wrong_meta.set_generation(9);
-        assert!(
-            block_on(prepare_keyspace_reuse_change_set(
-                &pd_client,
-                &engine,
-                1,
-                &epoch,
-                &wrong_meta,
-                &wrong_lineage,
-            ))
-            .is_err()
-        );
-
-        let mut encrypted_meta = meta.clone();
-        encrypted_meta
-            .mut_config()
-            .insert("encryption".to_owned(), r#"{"enabled":true}"#.to_owned());
-        assert!(
-            block_on(prepare_keyspace_reuse_change_set(
-                &pd_client,
-                &engine,
-                1,
-                &epoch,
-                &encrypted_meta,
-                &task,
-            ))
-            .is_err()
-        );
-
-        let ReclaimAction::Restore(cs) = block_on(prepare_keyspace_reuse_change_set(
-            &pd_client, &engine, 1, &epoch, &meta, &task,
-        ))
-        .unwrap() else {
-            panic!("authorized reclaim should build RestoreShard");
-        };
-        assert_eq!(cs.get_shard_id(), 1);
-        assert_eq!(cs.get_shard_ver(), shard.ver);
-        let snap = cs.get_restore_shard();
-        assert!(snap.get_keyspace_reset());
-        assert!(snap.get_advance_keyspace_generation());
-        assert_eq!(snap.get_expected_keyspace_generation(), 0);
-        assert_eq!(snap.get_keyspace_generation(), 1);
-        assert_eq!(snap.get_expected_restore_version(), 0);
-        assert_eq!(snap.get_schema_meta().get_restore_version(), 1);
-        assert!(
-            snap.get_properties()
-                .get_keys()
-                .iter()
-                .all(|key| key != kvengine::ENCRYPTION_META_KEY)
-        );
-    }
-
-    #[test]
-    fn test_prepare_reused_create_installs_selected_cmek_without_advancing_generation() {
-        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_opt(true, 4096, "");
-        let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
-            .test_client()
-            .unwrap();
-        let shard = engine.get_shard(1).unwrap();
-        let keyspace_id = kvengine::test_engine::KEYSPACE_ID;
-        let config = new_sample_cfg();
-        let mut meta = keyspacepb::KeyspaceMeta {
-            keyspace: Some(keyspacepb::KeyspaceMeta_oneof_keyspace::Id(keyspace_id)),
-            state: keyspacepb::KeyspaceState::Disabled,
-            generation: 0,
-            restore_version: 0,
-            ..Default::default()
-        };
-        meta.mut_config().insert(
-            "encryption".to_owned(),
-            config.to_pd_config_value().unwrap(),
-        );
-
-        let file_id = 123;
-        let dfs = engine.get_dfs();
-        let encryption_meta = dfs
-            .get_runtime()
-            .block_on(build_encryption_meta(
-                keyspace_id,
-                file_id,
-                &config,
-                dfs.get_runtime(),
-            ))
-            .unwrap();
-        let opts = kvengine::dfs::Options {
-            file_type: kvengine::dfs::FileType::EncryptionDict,
-            ..Default::default()
-        };
-        dfs.get_runtime()
-            .block_on(dfs.create(
-                file_id,
-                encryption_meta.write_to_bytes().unwrap().into(),
-                opts,
-            ))
-            .unwrap();
-
-        let task = keyspacepb::KeyspaceTask {
-            phase: keyspacepb::KeyspaceTaskPhase::KeyspaceTaskValidateReuse,
-            keyspace_id,
-            expected_generation: 0,
-            generation: 0,
-            expected_restore_version: 0,
-            restore_version: 1,
-            region_id: 1,
-            region_version: shard.ver,
-            conf_ver: 7,
-            encryption_meta_file_id: file_id,
-            ..Default::default()
-        };
-        let epoch = metapb::RegionEpoch {
-            version: shard.ver,
-            conf_ver: 7,
-            ..Default::default()
-        };
-
-        let ReclaimAction::Restore(mut change_set) = block_on(prepare_keyspace_reuse_change_set(
-            &pd_client, &engine, 1, &epoch, &meta, &task,
-        ))
-        .unwrap() else {
-            panic!("pending reused Create should build RestoreShard");
-        };
-        let reset = change_set.get_restore_shard();
-        assert!(!reset.get_advance_keyspace_generation());
-        assert_eq!(reset.get_expected_keyspace_generation(), 0);
-        assert_eq!(reset.get_keyspace_generation(), 0);
-        assert_eq!(reset.get_expected_restore_version(), 0);
-        assert_eq!(reset.get_schema_meta().get_restore_version(), 1);
-        let encryption_index = reset
-            .get_properties()
-            .get_keys()
-            .iter()
-            .position(|key| key == kvengine::ENCRYPTION_META_KEY)
-            .unwrap();
-        let mut installed = EncryptionMeta::default();
-        installed
-            .merge_from_bytes(&reset.get_properties().get_values()[encryption_index])
-            .unwrap();
-        assert_eq!(installed.get_current().get_file_id(), file_id);
-
-        // A PD crash after metadata enable but before durable task removal can
-        // only confirm the already-installed reset; it must never build another.
-        change_set.set_sequence(2);
-        let prepared = engine
-            .prepare_change_set(change_set, kvengine::PrepareOpts::default())
-            .unwrap();
-        engine.apply_change_set(&prepared).unwrap();
-        meta.set_state(keyspacepb::KeyspaceState::Enabled);
-        meta.set_restore_version(1);
-        let mut applied_epoch = epoch;
-        applied_epoch.set_version(task.get_region_version() + 1);
-        let action = block_on(prepare_keyspace_reuse_change_set(
-            &pd_client,
-            &engine,
-            1,
-            &applied_epoch,
-            &meta,
-            &task,
-        ))
-        .unwrap();
-        assert!(matches!(action, ReclaimAction::ReportOnly));
     }
 
     #[test]

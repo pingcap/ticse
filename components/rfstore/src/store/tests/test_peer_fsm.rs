@@ -3129,7 +3129,7 @@ fn test_on_restore_shard(
 }
 
 #[test]
-fn test_on_keyspace_reset_rejects_stale_generation() {
+fn test_on_keyspace_reset_rejects_changed_write_sequence() {
     ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.state = Leader;
@@ -3142,10 +3142,7 @@ fn test_on_keyspace_reset_rejects_stale_generation() {
     reset.set_outer_start(raw_start_key(&region));
     reset.set_outer_end(raw_end_key(&region));
     reset.set_keyspace_reset(true);
-    reset.set_expected_keyspace_generation(1);
-    reset.set_keyspace_generation(2);
-    reset.set_advance_keyspace_generation(true);
-    reset.set_expected_restore_version(0);
+    reset.set_expected_write_sequence(u64::MAX);
     reset.mut_schema_meta().set_restore_version(1);
 
     let old_propose_count = raft_ctx.raft_metrics.propose.all.get();
@@ -3153,7 +3150,7 @@ fn test_on_keyspace_reset_rejects_stale_generation() {
     handler.on_restore_shard(
         cs,
         Some(region.get_region_epoch().get_conf_ver()),
-        callback_expect_err_msg("stale keyspace reset"),
+        callback_expect_err_msg("reclamation target or applied progress changed"),
     );
     assert_eq!(raft_ctx.raft_metrics.propose.all.get(), old_propose_count);
     set_properties(Some(GroupProperties::default()));

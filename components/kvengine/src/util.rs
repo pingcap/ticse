@@ -11,8 +11,7 @@ use protobuf::Message;
 use tikv_util::box_err;
 
 use crate::{
-    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, KEYSPACE_GENERATION_KEY, ShardMeta, ShardTag,
-    UserMeta,
+    DEL_PREFIXES_KEY, DeletePrefixes, FtsPendingWork, ShardMeta, ShardTag, UserMeta,
     table::{SnapVersion, TxnFile},
 };
 
@@ -209,7 +208,6 @@ pub fn patch_remove_to_fts_update(cs: &mut kvenginepb::ChangeSet, pending: &FtsP
 ///    merging backup regions).
 pub struct PropertiesHelper {
     del_prefixes: DeletePrefixes,
-    keyspace_generation: Option<Bytes>,
 
     /// Prefix of shard range, see `ShardRange::prefix()`.
     range_prefix: Vec<u8>,
@@ -221,12 +219,11 @@ pub struct PropertiesHelper {
 
 impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
-        let mut helper = Self::new(
+        let helper = Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
         );
-        helper.keyspace_generation = meta.get_property(KEYSPACE_GENERATION_KEY);
         helper
     }
 
@@ -238,7 +235,6 @@ impl PropertiesHelper {
         };
         Self {
             del_prefixes,
-            keyspace_generation: None,
             range_prefix,
             rewrite_range_prefix: false,
         }
@@ -255,9 +251,6 @@ impl PropertiesHelper {
                 .map(|prop| prop.to_vec()),
             other.range.keyspace_id,
         );
-        if self.keyspace_generation != other.get_property(KEYSPACE_GENERATION_KEY) {
-            self.keyspace_generation = None;
-        }
     }
 
     // TODO: pub fn merge_shard(..)
@@ -286,11 +279,6 @@ impl PropertiesHelper {
             );
             meta.set_property(DEL_PREFIXES_KEY, &self.del_prefixes.marshal());
         }
-        if let Some(generation) = &self.keyspace_generation {
-            meta.set_property(KEYSPACE_GENERATION_KEY, generation);
-        } else {
-            meta.del_property(KEYSPACE_GENERATION_KEY);
-        }
     }
 
     fn split(&self, start_key: &[u8], end_key: &[u8]) -> DeletePrefixes {
@@ -307,10 +295,6 @@ impl PropertiesHelper {
         if !split_del_prefixes.is_empty() {
             props.mut_keys().push(DEL_PREFIXES_KEY.to_owned());
             props.mut_values().push(split_del_prefixes.marshal());
-        }
-        if let Some(generation) = &self.keyspace_generation {
-            props.mut_keys().push(KEYSPACE_GENERATION_KEY.to_owned());
-            props.mut_values().push(generation.to_vec());
         }
     }
 }

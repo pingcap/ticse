@@ -19,6 +19,8 @@ import "./fts.proto";
 package enginepb;
 
 message ChangeSet {
+  // Initialize a new keyspace only if no encryption property is installed.
+  bool keyspace_encryption_init = 1200;
   uint64 shardID = 1;
   uint64 shardVer = 2;
   Compaction compaction = 4;
@@ -141,10 +143,8 @@ message Snapshot {
   // Keyspace reset fencing. These fields are set only for heartbeat-driven
   // empty restores used by keyspace reclamation and reused creation.
   bool keyspace_reset = 50;
-  uint64 expected_keyspace_generation = 51;
-  uint64 keyspace_generation = 52;
-  uint64 expected_restore_version = 53;
-  bool advance_keyspace_generation = 54;
+  reserved 51, 52, 53, 54;
+  uint64 expected_write_sequence = 55;
 }
 
 message L0Create {

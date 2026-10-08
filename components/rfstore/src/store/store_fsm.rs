@@ -2768,6 +2768,25 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
 
+        if change_set.get_keyspace_encryption_init() {
+            let installed = peer_fsm
+                .peer
+                .get_store()
+                .shard_meta
+                .as_ref()
+                .unwrap()
+                .get_property(kvengine::ENCRYPTION_META_KEY)
+                .is_some();
+            if installed
+                || peer_fsm.peer.get_store().applied_index()
+                    != peer_fsm.peer.raft_group.raft.raft_log.last_index()
+            {
+                callback.invoke_with_response(crate::store::cmd_resp::message_error(
+                    "initialization state changed or proposals are pending",
+                ));
+                return;
+            }
+        }
         let peer_meta = peer_fsm.peer.peer.clone();
         let region_epoch = expected_region_epoch
             .unwrap_or_else(|| peer_fsm.peer.region().get_region_epoch().clone());

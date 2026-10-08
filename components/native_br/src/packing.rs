@@ -1225,6 +1225,9 @@ pub mod offline_pd {
             KeyspaceState::Disabled => "DISABLED",
             KeyspaceState::Archived => "ARCHIVED",
             KeyspaceState::Tombstone => "TOMBSTONE",
+            KeyspaceState::Reclaiming => "RECLAIMING",
+            KeyspaceState::Reclaimed => "RECLAIMED",
+            KeyspaceState::Creating => "CREATING",
         };
         Ok(KeyspaceMeta {
             id: proto.get_id(),

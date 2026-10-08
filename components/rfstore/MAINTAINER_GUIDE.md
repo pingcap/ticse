@@ -608,6 +608,12 @@ Where change sets originate.
 
 Preprocess for change sets.
 - Preprocess validates shard version against `ShardMeta`.
+- Keyspace reclamation uses `region_requires_update` as a notification;
+  the PD worker loads current lifecycle state before preparing an empty restore.
+  Proposal fences range, epoch, applied progress, and captured write sequence;
+  preprocess validates durable metadata, never the possibly lagging engine.
+  Engine apply repeats the local target/write check. See
+  `prepare_region_update` and `PeerMsgHandler::on_restore_shard`.
 - Duplicated change sets are detected and skipped.
 - Ingest change sets check overlap (unless legacy ingest).
 - `kvengine::Engine::meta_committed` is invoked for bookkeeping.

@@ -2793,23 +2793,33 @@ impl PreprocessRef<'_> {
                 "seq" => cs.get_sequence(),
             );
         } else if cs.has_restore_shard() && cs.get_restore_shard().get_keyspace_reset() {
-            if let Some(kv) = ctx.kv() {
-                if let Err(err) = kv.validate_keyspace_reset(&cs) {
-                    warn!(
-                        "reject invalid keyspace reset before meta persistence";
-                        "region" => tag,
-                        "seq" => cs.get_sequence(),
-                        "err" => ?err,
-                    );
-                    rejected = Some(PreprocessResult::Rejected {
-                        reason: RejectedReason::PreprocessError,
-                        report_err: Some(Error::Other(box_err!(
-                            "invalid keyspace reset before meta persistence: {}",
-                            err
-                        ))),
-                    });
-                }
+            let snap = cs.get_restore_shard();
+            let shape = kvengine::validate_keyspace_reset_snapshot(&cs);
+            let target_matches = shard_meta.range.outer_start.as_ref() == snap.get_outer_start()
+                && shard_meta.range.outer_end.as_ref() == snap.get_outer_end()
+                && api_version::api_v2::is_whole_keyspace_range(
+                    &shard_meta.range.outer_start,
+                    &shard_meta.range.outer_end,
+                )
+                && shard_meta.inner_key_off == snap.get_inner_key_off() as usize
+                && shard_meta.range.keyspace_id == snap.get_schema_meta().get_keyspace_id()
+                && shard_meta.schema.restore_ver().checked_add(1)
+                    == Some(snap.get_schema_meta().get_restore_version());
+            if shape.is_err() || !target_matches {
+                rejected = Some(PreprocessResult::Rejected {
+                    reason: RejectedReason::PreprocessError,
+                    report_err: Some(Error::Other(box_err!(
+                        "invalid reclamation snapshot or Raft target"
+                    ))),
+                });
             }
+        } else if cs.get_keyspace_encryption_init()
+            && shard_meta.get_property(ENCRYPTION_META_KEY).is_some()
+        {
+            rejected = Some(PreprocessResult::Rejected {
+                reason: RejectedReason::Duplicated,
+                report_err: None,
+            });
         } else if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             // Level selection happens before proposal, so a compaction can

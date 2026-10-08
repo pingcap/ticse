@@ -23,11 +23,8 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
-use cloud_encryption::{
-    EncryptionKey, EncryptionState, MasterKey, MasterKeyConfig, generate_data_key_id,
-};
+use cloud_encryption::{EncryptionKey, EncryptionState, MasterKey};
 use dashmap::DashMap;
-use protobuf::Message;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{config::ReadableDuration, mpsc, time::Instant};
@@ -51,143 +48,73 @@ const EXTRA_CF_KVENGINE_DEFAULT_ROUNDS: usize = 8;
 const EXTRA_CF_KVENGINE_CASES_PER_ROUND: usize = 64;
 const EXTRA_CF_KVENGINE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-fn keyspace_reset_change_set(
-    shard_ver: u64,
-    sequence: u64,
-    expected_generation: u64,
-    generation: u64,
-    expected_restore_version: u64,
-) -> kvenginepb::ChangeSet {
-    let mut cs = new_change_set(1, shard_ver);
+fn reclaim_change_set(shard: &Shard, sequence: u64) -> kvenginepb::ChangeSet {
+    let mut cs = new_change_set(shard.id, shard.ver);
     cs.set_sequence(sequence);
     let snap = cs.mut_restore_shard();
-    let (start, end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
-    snap.set_outer_start(start);
-    snap.set_outer_end(end);
-    snap.set_inner_key_off(api_version::api_v2::KEYSPACE_PREFIX_LEN as u32);
     snap.set_keyspace_reset(true);
-    snap.set_expected_keyspace_generation(expected_generation);
-    snap.set_keyspace_generation(generation);
-    snap.set_expected_restore_version(expected_restore_version);
-    snap.set_advance_keyspace_generation(generation != expected_generation);
-    snap.mut_properties().set_shard_id(1);
-    snap.mut_properties()
-        .mut_keys()
-        .push(KEYSPACE_GENERATION_KEY.to_owned());
-    snap.mut_properties()
-        .mut_values()
-        .push(generation.to_le_bytes().to_vec());
-    if generation == expected_generation {
-        snap.mut_properties()
-            .mut_keys()
-            .push(ENCRYPTION_META_KEY.to_owned());
-        snap.mut_properties()
-            .mut_values()
-            .push(test_keyspace_encryption_meta());
-    }
-    snap.mut_schema_meta().set_keyspace_id(KEYSPACE_ID);
+    snap.set_expected_write_sequence(shard.get_write_sequence());
+    snap.set_outer_start(shard.outer_start.to_vec());
+    snap.set_outer_end(shard.outer_end.to_vec());
+    snap.set_inner_key_off(api_version::api_v2::KEYSPACE_PREFIX_LEN as u32);
+    snap.mut_properties().set_shard_id(shard.id);
     snap.mut_schema_meta()
-        .set_restore_version(expected_restore_version + 1);
+        .set_keyspace_id(shard.range.keyspace_id);
+    snap.mut_schema_meta()
+        .set_restore_version(shard.restore_version() + 1);
     cs
 }
 
-fn test_keyspace_encryption_meta() -> Vec<u8> {
-    thread::spawn(|| {
-        let mut config = MasterKeyConfig::default();
-        config.vendor = "test".to_owned();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (master_key, encrypted_master_key) =
-            runtime.block_on(config.generate_new_master_key()).unwrap();
-        let data_key_id = generate_data_key_id();
-        let data_key = master_key
-            .generate_encryption_key_v2()
-            .with_key_id(data_key_id)
-            .unwrap();
+#[test]
+fn test_reclaim_ready_accepts_only_neutral_empty_properties() {
+    let (engine, _apply_tx) = new_test_engine_opt(true, 4096, "");
+    let shard = engine.get_shard(1).unwrap();
+    assert!(shard.reclaim_ready());
+    shard.set_property(DEL_PREFIXES_KEY, &[]);
+    shard.set_property(STORAGE_CLASS_KEY, &[]);
+    assert!(shard.reclaim_ready());
 
-        let mut encryption_meta = kvenginepb::EncryptionMeta::default();
-        encryption_meta.set_keyspace_id(KEYSPACE_ID);
-        encryption_meta.mut_current().set_file_id(123);
-        encryption_meta.mut_current().set_data_key_id(data_key_id);
-        let mut master_key_meta = kvenginepb::MasterKey::default();
-        master_key_meta.set_vendor(config.vendor);
-        master_key_meta.set_ciphertext(encrypted_master_key.to_vec());
-        encryption_meta.set_master_key(master_key_meta);
-        let mut data_key_meta = kvenginepb::DataKey::default();
-        data_key_meta.set_ciphertext(data_key.export());
-        encryption_meta
-            .mut_data_keys()
-            .insert(data_key_id, data_key_meta);
-        encryption_meta.write_to_bytes().unwrap()
-    })
-    .join()
-    .unwrap()
+    shard.set_property(STORAGE_CLASS_KEY, &[2]);
+    assert!(!shard.reclaim_ready());
+    shard.del_property(STORAGE_CLASS_KEY);
+    shard.set_property(ENCRYPTION_META_KEY, &[]);
+    assert!(!shard.reclaim_ready());
 }
 
 #[maybe_async::test]
-async fn test_keyspace_reset_rejects_stale_generation_replay() {
-    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
-    let mut malformed = keyspace_reset_change_set(1, 2, 0, 1, 0);
-    malformed
-        .mut_restore_shard()
-        .mut_properties()
-        .mut_values()
-        .push(1_u64.to_le_bytes().to_vec());
-    engine
-        .prepare_change_set(malformed, PrepareOpts::default())
-        .unwrap_err();
-    let mut nonempty = keyspace_reset_change_set(1, 2, 0, 1, 0);
-    nonempty.mut_restore_shard().set_base_version(1);
-    engine
-        .prepare_change_set(nonempty, PrepareOpts::default())
-        .unwrap_err();
-    let mut wrong_inner_key_offset = keyspace_reset_change_set(1, 2, 0, 1, 0);
-    wrong_inner_key_offset
-        .mut_restore_shard()
-        .set_inner_key_off(0);
-    engine
-        .prepare_change_set(wrong_inner_key_offset, PrepareOpts::default())
-        .unwrap_err();
-
-    let reclaim = keyspace_reset_change_set(1, 2, 0, 1, 0);
-    let prepared = engine
-        .prepare_change_set(reclaim.clone(), PrepareOpts::default())
-        .unwrap();
-    engine.meta_committed(&reclaim, false);
-    engine.apply_change_set(&prepared).unwrap();
-
-    let create = keyspace_reset_change_set(2, 3, 1, 1, 1);
-    let prepared = engine
-        .prepare_change_set(create.clone(), PrepareOpts::default())
-        .unwrap();
-    engine.meta_committed(&create, false);
-    engine.apply_change_set(&prepared).unwrap();
-
+async fn test_reclaim_reset_cancels_after_write_and_fences_replay() {
+    let (engine, apply_tx) = new_test_engine_opt(true, 4096, "");
     let shard = engine.get_shard(1).unwrap();
-    assert_eq!(shard.keyspace_generation().unwrap(), 1);
-    assert_eq!(shard.restore_version(), 2);
-
+    shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
+    let reset = reclaim_change_set(&shard, 3);
+    let prepared = engine
+        .prepare_change_set(reset.clone(), PrepareOpts::default())
+        .unwrap();
     let key = engine.key_builder.i_to_outer_key(42);
     let mut batch = WriteBatch::new(1);
-    batch.put(WRITE_CF, &key, b"new-generation-data", 0, &[], 4);
+    batch.put(WRITE_CF, &key, b"intervening-write", 0, &[], 2);
     write_data(batch, &apply_tx);
-
-    // Even if old reclaim and create commands are rebased onto the current
-    // Region version and assigned new Raft sequences, their lineage
-    // preconditions cannot clear writes from the new incarnation.
-    for replay in [
-        keyspace_reset_change_set(3, 5, 0, 1, 0),
-        keyspace_reset_change_set(3, 6, 1, 1, 1),
-    ] {
-        engine
-            .prepare_change_set(replay, PrepareOpts::default())
-            .unwrap_err();
-    }
+    engine.apply_change_set(&prepared).unwrap_err();
     let shard = engine.get_shard(1).unwrap();
-    assert_eq!(shard.keyspace_generation().unwrap(), 1);
-    assert_eq!(shard.restore_version(), 2);
     let snap = shard.new_snap_access();
     let value = snap.get(WRITE_CF, &key, u64::MAX).await;
-    assert_eq!(value.get_value(), b"new-generation-data");
+    assert_eq!(value.get_value(), b"intervening-write");
+
+    let reset = reclaim_change_set(&shard, 4);
+    let prepared = engine
+        .prepare_change_set(reset.clone(), PrepareOpts::default())
+        .unwrap();
+    engine.meta_committed(&reset, false);
+    engine.apply_change_set(&prepared).unwrap();
+    let shard = engine.get_shard(1).unwrap();
+    assert!(shard.reclaim_ready());
+    engine
+        .prepare_change_set(reset, PrepareOpts::default())
+        .unwrap_err();
+    let mut batch = WriteBatch::new(1);
+    batch.put(WRITE_CF, &key, b"new-tenant", 0, &[], 5);
+    write_data(batch, &apply_tx);
+    assert!(!engine.get_shard(1).unwrap().reclaim_ready());
 }
 
 // NOTE: In async test, access underlying file with async methods is not
