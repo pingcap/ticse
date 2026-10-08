@@ -415,9 +415,9 @@ Peer destruction path.
 - Peers can be destroyed by apply results or stale messages.
 - Destruction is delayed if dependents exist or snapshot is applying.
 - The store FSM enforces these gates to avoid unsafe log truncation.
-- After the FSM is stopped, the idle worker removes its inbox and ticker entry
-  on the next tick even without incoming messages. Stopped inboxes finish
-  queued request callbacks with RegionNotFound and forward store-level work.
+- Stopped FSMs leave the idle map and ticker on the next tick without incoming
+  traffic. Their inboxes finish request callbacks with RegionNotFound and
+  forward store-level work; receivers must tolerate missing registrations.
   Wake-up handoffs may only change scheduling for the same current FSM;
   a late handoff must not overwrite a replacement peer for the same Region.
 

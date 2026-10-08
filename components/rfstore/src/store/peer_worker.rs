@@ -1879,6 +1879,121 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_snapshot_ready_replay_handles_current_and_removed_peers() {
+        use std::thread;
+
+        for remove_before_replay in [false, true] {
+            let (peer, mut ctx, _tmp_dir) = new_test_peer_and_context();
+            {
+                let fsm = peer.peer_fsm.lock().unwrap();
+                ctx.global
+                    .readers
+                    .pin()
+                    .insert(1, ReadDelegate::from_peer(&fsm.peer));
+            }
+            let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+            let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+            let router = RaftRouter::new(peer_sender, store_sender);
+            ctx.global.router = router.clone();
+            let store_fsm = StoreFsm::new(store_receiver, &ctx.cfg);
+            let startup = StartupBatchState::new(&ctx.cfg, []);
+            let mut store_ctx =
+                StoreContext::new(ctx, Arc::new(Mutex::new(StoreMeta::new(0))), startup);
+            store_ctx.insert_peer(1, peer.clone());
+            store_ctx.idle_regions.insert(1);
+            store_ctx.set_peer_regular_tick(1, false);
+            let (idle_sender, idle_receiver) = tikv_util::mpsc::unbounded();
+            store_ctx.idle_sender = Some(idle_sender);
+            let apply_pool = new_test_apply_pool();
+            let idle_ctx = RaftContext::new(store_ctx.global.clone(), WorkerType::Idle);
+            let mut idle_worker = RaftIdleWorker::new(idle_ctx, idle_receiver, apply_pool.clone());
+            let (io_sender, _io_receiver) = tikv_util::mpsc::unbounded();
+            let mut worker = RaftWorker::new(
+                store_ctx,
+                peer_receiver,
+                router,
+                io_sender,
+                store_fsm,
+                CpuUtilCollector::new("test-snapshot-ready-replay".to_owned()).get_cpu_util_ref(),
+                apply_pool.clone(),
+            );
+
+            // Admit the inbox before the Store defers its snapshot notification.
+            worker
+                .ctx
+                .idle_sender
+                .as_ref()
+                .unwrap()
+                .send((1, Box::new(PeerMsg::Idle(PeerInbox::new(peer.clone())))))
+                .unwrap();
+            idle_worker.receive_msgs(&mut HashSet::new()).unwrap();
+            assert!(
+                StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx)
+                    .handle_msg(StoreMsg::SnapshotReady(1))
+                    .is_none()
+            );
+            if remove_before_replay {
+                let mut fsm = peer.peer_fsm.lock().unwrap();
+                fsm.stop();
+                worker.ctx.remove_peer(1);
+            }
+
+            // Run the real idle loop, then consume its WakeUp on the main worker.
+            let handle = thread::spawn(move || {
+                tikv_util::thread_group::set_properties(Some(
+                    tikv_util::thread_group::GroupProperties::default(),
+                ));
+                idle_worker.run();
+                idle_worker
+            });
+            let (region_id, message) = worker
+                .receiver
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            worker.ctx.idle_sender.take();
+            let idle_worker = handle.join().unwrap();
+            assert!(idle_worker.idle_peers.is_empty());
+            assert!(idle_worker.ticker.is_empty());
+            assert!(matches!(*message, PeerMsg::WakeUp(_)));
+            let mut inboxes = Inboxes::new();
+            worker.append_msg(&mut inboxes, region_id, message);
+            // Replay the wrapper through the peer dispatcher; Ready is handled at the
+            // Store.
+            for (_, mut inbox) in inboxes.inboxes.drain() {
+                let mut fsm = inbox.peer.peer_fsm.lock().unwrap();
+                PeerMsgHandler::new(&mut fsm, &mut worker.ctx.raft_ctx)
+                    .handle_msgs(&mut inbox.msgs);
+            }
+
+            // Consume the notification at the Store, not just at the channel boundary.
+            assert!(worker.ctx.persist_readies.is_empty());
+            assert!(worker.ctx.apply_msgs.msgs.is_empty());
+            if !remove_before_replay {
+                assert!(peer.peer_fsm.lock().unwrap().peer.raft_group.has_ready());
+            }
+            let replayed = worker.store_fsm.receiver.try_recv().unwrap();
+            assert!(matches!(replayed, StoreMsg::SnapshotReady(1)));
+            let apply_region =
+                StoreMsgHandler::new(&mut worker.store_fsm, &mut worker.ctx).handle_msg(replayed);
+            assert!(!worker.ctx.idle_regions.contains(&1));
+            if remove_before_replay {
+                assert!(apply_region.is_none());
+                assert!(worker.ctx.try_get_peer(1).is_none());
+                assert!(worker.ctx.apply_msgs.msgs.is_empty());
+                assert!(worker.ctx.persist_readies.is_empty());
+            } else {
+                assert_eq!(apply_region, Some(1));
+                assert!(!worker.ctx.apply_msgs.msgs.is_empty());
+                assert_eq!(worker.ctx.persist_readies.len(), 1);
+                assert!(Arc::ptr_eq(
+                    &worker.ctx.get_peer(1).peer_fsm,
+                    &peer.peer_fsm,
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn test_stale_idle_wakeup_does_not_replace_current_peer() {
         let (old_peer, ctx, _tmp_dir) = new_test_peer_and_context();
         let current_fsm = crate::store::tests::new_test_peer_fsm(

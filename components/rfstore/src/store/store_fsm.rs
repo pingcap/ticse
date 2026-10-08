@@ -3350,7 +3350,8 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_snapshot_ready(&mut self, region_id: u64) -> Option<u64> {
-        let peer = self.get_peer(region_id);
+        // Deferred snapshot notifications may arrive after the peer is removed.
+        let peer = self.try_get_peer(region_id)?;
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let raft_ctx = &mut self.ctx.raft_ctx;
         {
