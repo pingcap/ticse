@@ -10,7 +10,6 @@ use std::{
 
 use chrono::Utc;
 use cloud_encryption::MasterKey;
-use engine_traits::GetObjectOptions;
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
@@ -911,8 +910,7 @@ impl UnpackRun {
                 file.get_file_abs_path()
             );
             let file_size = self.menv.estimate_file_size(file);
-            let is_blob = file.file_type == FileType::Blob as u32;
-            let new_id = if is_blob {
+            let new_id = if file.file_type == FileType::Blob as u32 {
                 file.file_id
             } else {
                 self.id_remap.insert(file.file_id, *new_id);
@@ -930,9 +928,6 @@ impl UnpackRun {
             futures.push(async move {
                 if let Some(limiter) = limiter.as_ref() {
                     limiter.consume(file_size).await;
-                }
-                if is_blob {
-                    return install_blob_file(dfs, &source_key, &target_key).await;
                 }
                 dfs.raw_copy_object(&source_key, &target_key, None, None)
                     .await?;
@@ -978,6 +973,21 @@ impl UnpackRun {
         zz_compatible_check!(!changeset.has_columnar_compaction());
         zz_compatible_check!(!changeset.has_update_vector_index());
         zz_compatible_check!(!changeset.clear_columnar);
+
+        // NOTE: maybe parallelize this? this might be slow once there are many blob
+        // files.
+        for blob_file in changeset.get_snapshot().get_blob_creates() {
+            let key = self.menv.dfs.file_key(blob_file.id, FileType::Blob);
+            let conflicting_blob = self.menv.dfs.exist(key.clone(), key).await?;
+            if conflicting_blob {
+                // Note: after a failed restoration this may make the backup cannot be
+                // restored forever, perhaps we need to compare the sha256 between the files.
+                return Err(Error::Incompatible(format!(
+                    "the blob create {:?} conflicts",
+                    blob_file
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1301,324 +1311,9 @@ pub mod offline_pd {
     }
 }
 
-lazy_static::lazy_static! {
-    /// Serializes blob file installs by destination key, see `install_blob_file`.
-    static ref BLOB_INSTALL_LOCKS: KeyedMutex = KeyedMutex::default();
-}
-
-/// Copies the blob file at `source_key` to `target_key`.
-///
-/// Blob files keep their IDs, see `rewrite_changeset`, so one may already be in
-/// place: copied by a failed attempt or an earlier restore of this backup, or
-/// the original in the source cluster. The existing file is kept only if it
-/// holds the same bytes; the final retain of the restore clears any removal
-/// mark on it. File IDs are not unique across clusters, so a different file
-/// under the same ID fails the install.
-///
-/// Installs of the same key are serialized within the process, so two
-/// concurrent unpacks cannot both find the file absent and then overwrite each
-/// other. This relies on restores running in a single process (a single-replica
-/// StatefulSet); unpacks from other processes into the same cluster are not
-/// coordinated.
-async fn install_blob_file(dfs: &dyn Dfs, source_key: &str, target_key: &str) -> Result<()> {
-    let _guard = BLOB_INSTALL_LOCKS.lock(target_key).await;
-    if dfs
-        .exist(target_key.to_owned(), target_key.to_owned())
-        .await?
-    {
-        if !is_same_object(dfs, source_key, target_key).await? {
-            return Err(Error::Incompatible(format!(
-                "blob file {} conflicts with a different existing file",
-                target_key
-            )));
-        }
-        return Ok(());
-    }
-    dfs.raw_copy_object(source_key, target_key, None, None)
-        .await?;
-    Ok(())
-}
-
-/// Async mutexes keyed by string. A key's mutex exists only while some task
-/// holds or waits for it.
-#[derive(Default)]
-struct KeyedMutex {
-    mutexes: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-impl KeyedMutex {
-    async fn lock(&self, key: &str) -> KeyedMutexGuard<'_> {
-        let mutex = self
-            .mutexes
-            .lock()
-            .unwrap()
-            .entry(key.to_owned())
-            .or_default()
-            .clone();
-        KeyedMutexGuard {
-            owner: self,
-            key: key.to_owned(),
-            guard: Some(mutex.lock_owned().await),
-        }
-    }
-}
-
-struct KeyedMutexGuard<'a> {
-    owner: &'a KeyedMutex,
-    key: String,
-    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
-}
-
-impl Drop for KeyedMutexGuard<'_> {
-    fn drop(&mut self) {
-        let mut mutexes = self.owner.mutexes.lock().unwrap();
-        self.guard.take();
-        // Only the map still references the mutex once no task holds or waits
-        // for it.
-        if mutexes
-            .get(&self.key)
-            .is_some_and(|mutex| Arc::strong_count(mutex) == 1)
-        {
-            mutexes.remove(&self.key);
-        }
-    }
-}
-
-/// The chunk size to compare objects in, bounding the memory of one comparison.
-const OBJECT_COMPARE_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
-
-/// Returns whether the object at `target_key` holds the same bytes as the one
-/// at `source_key`. The source may be in another bucket, which only copies can
-/// read, so it is copied next to the target first.
-async fn is_same_object(dfs: &dyn Dfs, source_key: &str, target_key: &str) -> Result<bool> {
-    let tmp_key = packed_backup_prefixed(
-        &dfs.get_prefix(),
-        &format!(
-            "unpack_tmp/{}/{}.compare",
-            Utc::now().format("%Y%m%d"),
-            Uuid::new_v4()
-        ),
-    );
-    dfs.raw_copy_object(source_key, &tmp_key, None, None)
-        .await?;
-    let same = is_same_object_in_bucket(dfs, &tmp_key, target_key).await;
-    if let Err(err) = dfs.delete_object(tmp_key.clone(), tmp_key).await {
-        warn!("failed to delete tempfile after comparing objects"; "err" => ?err);
-    }
-    same
-}
-
-async fn is_same_object_in_bucket(dfs: &dyn Dfs, key_a: &str, key_b: &str) -> Result<bool> {
-    let size = dfs.object_size(key_a.to_owned(), key_a.to_owned()).await?;
-    if dfs.object_size(key_b.to_owned(), key_b.to_owned()).await? != size {
-        return Ok(false);
-    }
-    let mut off = 0;
-    while off < size {
-        let end_off = size.min(off + OBJECT_COMPARE_CHUNK_SIZE);
-        let range = || GetObjectOptions {
-            start_off: Some(off),
-            end_off: Some(end_off),
-        };
-        let (chunk_a, chunk_b) = futures::try_join!(
-            dfs.get_object(key_a.to_owned(), key_a.to_owned(), range()),
-            dfs.get_object(key_b.to_owned(), key_b.to_owned(), range()),
-        )?;
-        if chunk_a != chunk_b {
-            return Ok(false);
-        }
-        off = end_off;
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use bytes::Bytes;
-    use kvengine::dfs::{self, Options, Tagging};
-
     use super::*;
-
-    /// An in-memory DFS whose `exist` waits a little for another caller after
-    /// observing the destination, so two unpacks that are not serialized both
-    /// see it absent before either copies.
-    struct RacingDfs {
-        runtime: tokio::runtime::Runtime,
-        objects: Mutex<HashMap<String, Bytes>>,
-        checks: tokio::sync::Barrier,
-        copies_to: Mutex<Vec<String>>,
-    }
-
-    impl RacingDfs {
-        fn new(sources: &[(&str, Bytes)]) -> Arc<Self> {
-            Arc::new(Self {
-                runtime: tokio::runtime::Runtime::new().unwrap(),
-                objects: Mutex::new(
-                    sources
-                        .iter()
-                        .map(|(key, data)| (key.to_string(), data.clone()))
-                        .collect(),
-                ),
-                checks: tokio::sync::Barrier::new(2),
-                copies_to: Mutex::new(vec![]),
-            })
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl Dfs for RacingDfs {
-        async fn exists(&self, _: u64, _: Options) -> dfs::Result<bool> {
-            Err(dfs::Error::Other("unused in test".to_owned()))
-        }
-        async fn size(&self, _: u64, _: Options) -> dfs::Result<u64> {
-            Err(dfs::Error::Other("unused in test".to_owned()))
-        }
-        async fn read_file(&self, _: u64, _: Options) -> dfs::Result<Bytes> {
-            Err(dfs::Error::Other("unused in test".to_owned()))
-        }
-        async fn create(&self, _: u64, _: Bytes, _: Options) -> dfs::Result<()> {
-            Err(dfs::Error::Other("unused in test".to_owned()))
-        }
-        async fn remove(&self, _: u64, _: Option<u64>, _: Options) {
-            // Not exercised by these tests.
-        }
-        async fn permanently_remove(&self, _: u64, _: Options) -> dfs::Result<()> {
-            Err(dfs::Error::Other("unused in test".to_owned()))
-        }
-        fn get_runtime(&self) -> &tokio::runtime::Runtime {
-            &self.runtime
-        }
-        fn get_prefix(&self) -> String {
-            "target".to_owned()
-        }
-        async fn exist(&self, key: String, _: String) -> dfs::Result<bool> {
-            let exists = self.objects.lock().unwrap().contains_key(&key);
-            let _ = tokio::time::timeout(Duration::from_millis(300), self.checks.wait()).await;
-            Ok(exists)
-        }
-        async fn raw_copy_object(
-            &self,
-            source: &str,
-            target: &str,
-            _: Option<&Tagging>,
-            _: Option<&str>,
-        ) -> dfs::Result<()> {
-            let mut objects = self.objects.lock().unwrap();
-            let data = objects[source].clone();
-            objects.insert(target.to_owned(), data);
-            self.copies_to.lock().unwrap().push(target.to_owned());
-            Ok(())
-        }
-        async fn object_size(&self, key: String, _: String) -> dfs::Result<u64> {
-            Ok(self.objects.lock().unwrap()[&key].len() as u64)
-        }
-        async fn get_object(
-            &self,
-            key: String,
-            _: String,
-            opts: GetObjectOptions,
-        ) -> dfs::Result<Bytes> {
-            let data = self.objects.lock().unwrap()[&key].clone();
-            let start = opts.start_off.unwrap_or(0) as usize;
-            let end = opts.end_off.map_or(data.len(), |end| end as usize);
-            Ok(data.slice(start..end))
-        }
-        async fn delete_object(&self, key: String, _: String) -> dfs::Result<()> {
-            self.objects.lock().unwrap().remove(&key);
-            Ok(())
-        }
-    }
-
-    /// Builds an unpack of a backup whose only content file is blob file 7 at
-    /// `source` in bucket `source`.
-    fn new_blob_unpack(dfs: &Arc<RacingDfs>, source: &str) -> UnpackRun {
-        let mut packed = PackedBackup::new();
-        packed.set_content_bucket("source".to_owned());
-        let mut file = FileRef::new();
-        file.set_file_id(7);
-        file.set_file_type(FileType::Blob as u32);
-        file.set_file_abs_path(source.to_owned());
-        packed.mut_content_file_refs().push(file);
-        let env = MigratePackEnv {
-            dfs: dfs.clone(),
-            packed,
-            exotic_path: source.to_owned(),
-            limiter: None,
-            file_sizes: HashMap::new(),
-        };
-        UnpackRun::new(env, Arc::new(OfflinePd::default()), Arc::new(NoopReporter))
-    }
-
-    #[test]
-    fn test_concurrent_unpacks_reject_a_conflicting_blob_file() {
-        // Two backups hold different blob files under the same ID.
-        let dfs = RacingDfs::new(&[
-            ("source/a", Bytes::from(vec![b'a'; 256])),
-            ("source/b", Bytes::from(vec![b'b'; 256])),
-        ]);
-        let mut unpack_a = new_blob_unpack(&dfs, "a");
-        let mut unpack_b = new_blob_unpack(&dfs, "b");
-
-        let (result_a, result_b) = dfs
-            .get_runtime()
-            .block_on(async { futures::join!(unpack_a.move_files(), unpack_b.move_files()) });
-
-        // One unpack installs its file; the other finds it in place and fails
-        // instead of overwriting it.
-        let (winner, err) = match (result_a, result_b) {
-            (Ok(()), Err(err)) => (b'a', err),
-            (Err(err), Ok(())) => (b'b', err),
-            results => panic!("expected exactly one install to fail: {:?}", results),
-        };
-        assert!(err.to_string().contains("conflicts"), "{:?}", err);
-        let target_key = dfs.file_key(7, FileType::Blob);
-        let objects = dfs.objects.lock().unwrap();
-        assert_eq!(objects[&target_key], Bytes::from(vec![winner; 256]));
-        // The comparison removed its temporary copy.
-        assert_eq!(objects.len(), 3, "{:?}", objects.keys());
-    }
-
-    #[test]
-    fn test_concurrent_unpacks_share_an_identical_blob_file() {
-        // The same backup is unpacked twice at the same time.
-        let dfs = RacingDfs::new(&[("source/a", Bytes::from(vec![b'a'; 256]))]);
-        let mut first = new_blob_unpack(&dfs, "a");
-        let mut second = new_blob_unpack(&dfs, "a");
-
-        let (result_first, result_second) = dfs
-            .get_runtime()
-            .block_on(async { futures::join!(first.move_files(), second.move_files()) });
-
-        result_first.unwrap();
-        result_second.unwrap();
-        // Only one unpack copied the file to its destination; the other kept it.
-        let target_key = dfs.file_key(7, FileType::Blob);
-        let copies_to_target = dfs
-            .copies_to
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|key| **key == target_key)
-            .count();
-        assert_eq!(copies_to_target, 1);
-    }
-
-    #[test]
-    fn test_keyed_mutex_keeps_a_key_only_while_used() {
-        let locks = KeyedMutex::default();
-        futures::executor::block_on(async {
-            let holder = locks.lock("k").await;
-            let mut waiter = Box::pin(locks.lock("k"));
-            assert!(futures::poll!(&mut waiter).is_pending());
-            // The waiter still needs the key's mutex after the holder leaves.
-            drop(holder);
-            assert_eq!(locks.mutexes.lock().unwrap().len(), 1);
-            drop(waiter.await);
-        });
-        assert!(locks.mutexes.lock().unwrap().is_empty());
-    }
 
     #[test]
     fn test_pack_accepts_only_enabled_keyspaces() {
