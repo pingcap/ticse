@@ -1306,34 +1306,26 @@ mod tests {
         config.ia.segment_size = 1;
         config.ia.freq_update_interval = ReadableDuration::ZERO;
         let dfs = Arc::new(InMemFs::new());
-        runtime
-            .handle()
-            .block_on(dfs.create(
+        runtime.handle().block_on(async {
+            dfs.create(
                 42,
                 Bytes::from_static(b"x"),
                 Options::default().with_type(FileType::Sst),
-            ))
+            )
+            .await
             .unwrap();
-        runtime
-            .handle()
-            .block_on(dfs.create(
+            dfs.create(
                 43,
                 Bytes::from_static(b"yzvw"),
                 Options::default().with_type(FileType::Sst),
-            ))
+            )
+            .await
             .unwrap();
+        });
         let ia_ctx = create_ia_ctx(&config, dfs.clone(), runtime.handle()).unwrap();
         let IaCtx::Enabled(mgr, _) = &ia_ctx else {
             panic!("IA must be enabled");
         };
-        runtime
-            .handle()
-            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
-            .unwrap();
-        assert!(matches!(
-            mgr.segment_cached_position(ident),
-            FileSegmentPosition::InStore
-        ));
         let br = NativeBrManager::new(
             runtime.clone(),
             Arc::new(ReloadTestPd),
@@ -1342,92 +1334,91 @@ mod tests {
             cloud_encryption::MasterKey::new(&[1; 32]),
             config.clone(),
         );
-        let config_path = dir.path().join("worker.toml");
+        runtime.handle().block_on(async {
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert!(matches!(
+                mgr.segment_cached_position(ident),
+                FileSegmentPosition::InStore
+            ));
+            let config_path = dir.path().join("worker.toml");
+            let reload = |config: &Config| {
+                fs::write(&config_path, toml::to_string(config).unwrap()).unwrap();
+                reload_worker_config(&br, &ia_ctx, &config_path);
+            };
 
-        // Read the same file loader used by the existing background loop.
-        config.ia_disk_cache_enabled = false;
-        config.ia.mem_cap = 4_u64.into();
-        config.native_br.restore_task_ttl = ReadableDuration::secs(2);
-        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
-        reload_worker_config(&br, &ia_ctx, &config_path);
-        runtime
-            .handle()
-            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
-            .unwrap();
-        let disabled = mgr.disk_cache_status();
-        assert!(!disabled.enabled);
-        assert!(!cached_path.exists());
-        assert_eq!(
-            br.config.read().unwrap().native_br.restore_task_ttl,
-            ReadableDuration::secs(2)
-        );
-        let handle = runtime
-            .handle()
-            .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
-            .unwrap();
-        let mut bytes = [0; 1];
-        handle.into_inner().read_at(&mut bytes, 0).unwrap();
-        assert_eq!(&bytes, b"x");
-        runtime
-            .handle()
-            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
-            .unwrap();
-        assert!(!cached_path.exists());
-        reload_worker_config(&br, &ia_ctx, &config_path);
-        assert_eq!(mgr.disk_cache_status(), disabled);
-
-        // A bad capacity cannot enable disk, but BR reload must still work.
-        config.ia_disk_cache_enabled = true;
-        config.ia.mem_cap = 0_u64.into();
-        config.native_br.restore_task_ttl = ReadableDuration::secs(3);
-        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
-        reload_worker_config(&br, &ia_ctx, &config_path);
-        assert_eq!(mgr.disk_cache_status(), disabled);
-        assert_eq!(
-            br.config.read().unwrap().native_br.restore_task_ttl,
-            ReadableDuration::secs(3)
-        );
-        fs::write(&config_path, "ia-disk-cache-enabled = invalid").unwrap();
-        reload_worker_config(&br, &ia_ctx, &config_path);
-        assert_eq!(mgr.disk_cache_status(), disabled);
-
-        // Re-enable on the same manager and prove a fresh hot entry can save.
-        config.ia.mem_cap = 2_u64.into();
-        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
-        reload_worker_config(&br, &ia_ctx, &config_path);
-        let enabled = mgr.disk_cache_status();
-        assert!(enabled.enabled);
-        assert_eq!(enabled.generation, disabled.generation + 1);
-        reload_worker_config(&br, &ia_ctx, &config_path);
-        assert_eq!(mgr.disk_cache_status(), enabled);
-        let hot = FileSegmentIdent::new(43, 0, 1);
-        for ident in [
-            hot,
-            hot,
-            hot,
-            FileSegmentIdent::new(43, 1, 2),
-            FileSegmentIdent::new(43, 2, 3),
-            FileSegmentIdent::new(43, 3, 4),
-        ] {
-            runtime
-                .handle()
-                .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
+            // Read the same file loader used by the existing background loop.
+            config.ia_disk_cache_enabled = false;
+            config.ia.mem_cap = 4_u64.into();
+            config.native_br.restore_task_ttl = ReadableDuration::secs(2);
+            reload(&config);
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            let disabled = mgr.disk_cache_status();
+            assert!(!disabled.enabled);
+            assert!(!mgr.contains_segment(ident));
+            assert_eq!(
+                disabled.transition,
+                kvengine::ia::manager::DiskCacheTransition::Stable
+            );
+            assert!(!cached_path.exists());
+            assert_eq!(
+                br.config.read().unwrap().native_br.restore_task_ttl,
+                ReadableDuration::secs(2)
+            );
+            let handle = mgr
+                .get_segment_handle(ident, FileType::Sst, None, false)
+                .await
                 .unwrap();
-            runtime
-                .handle()
-                .block_on(mgr.flush_tasks(Duration::from_secs(5)))
-                .unwrap();
-        }
-        assert!(matches!(
-            mgr.segment_cached_position(hot),
-            FileSegmentPosition::InStore
-        ));
-        assert!(segment_dir.join(hot.local_filename()).exists());
-        assert!(
-            runtime
-                .handle()
-                .block_on(mgr.shutdown_disk_cache(Duration::from_secs(5)))
-        );
+            let mut bytes = [0; 1];
+            handle.into_inner().read_at(&mut bytes, 0).unwrap();
+            assert_eq!(&bytes, b"x");
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert!(!cached_path.exists());
+            reload_worker_config(&br, &ia_ctx, &config_path);
+            assert_eq!(mgr.disk_cache_status(), disabled);
+
+            // A bad capacity cannot enable disk, but BR reload must still work.
+            config.ia_disk_cache_enabled = true;
+            config.ia.mem_cap = 0_u64.into();
+            config.native_br.restore_task_ttl = ReadableDuration::secs(3);
+            reload(&config);
+            assert_eq!(mgr.disk_cache_status(), disabled);
+            assert_eq!(
+                br.config.read().unwrap().native_br.restore_task_ttl,
+                ReadableDuration::secs(3)
+            );
+            fs::write(&config_path, "ia-disk-cache-enabled = invalid").unwrap();
+            reload_worker_config(&br, &ia_ctx, &config_path);
+            assert_eq!(mgr.disk_cache_status(), disabled);
+
+            // Re-enable on the same manager and prove a fresh hot entry can save.
+            config.ia.mem_cap = 2_u64.into();
+            reload(&config);
+            let enabled = mgr.disk_cache_status();
+            assert!(enabled.enabled);
+            assert_eq!(enabled.generation, disabled.generation + 1);
+            reload_worker_config(&br, &ia_ctx, &config_path);
+            assert_eq!(mgr.disk_cache_status(), enabled);
+            let hot = FileSegmentIdent::new(43, 0, 1);
+            for ident in [
+                hot,
+                hot,
+                hot,
+                FileSegmentIdent::new(43, 1, 2),
+                FileSegmentIdent::new(43, 2, 3),
+                FileSegmentIdent::new(43, 3, 4),
+            ] {
+                mgr.get_segment_handle(ident, FileType::Sst, None, false)
+                    .await
+                    .unwrap();
+                mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            }
+            assert!(matches!(
+                mgr.segment_cached_position(hot),
+                FileSegmentPosition::InStore
+            ));
+            assert!(segment_dir.join(hot.local_filename()).exists());
+            assert!(mgr.shutdown_disk_cache(Duration::from_secs(5)).await);
+        });
     }
 
     #[test]
@@ -1453,55 +1444,61 @@ mod tests {
         config.ia.segment_size = 1;
         config.ia_disk_cache_enabled = false;
         let fs = Arc::new(InMemFs::new());
-        runtime
-            .block_on(fs.create(
+        runtime.block_on(async {
+            fs.create(
                 1,
                 Bytes::from_static(b"abc"),
                 Options::default().with_type(FileType::Sst),
-            ))
+            )
+            .await
             .unwrap();
+        });
         let ia_ctx = create_ia_ctx(&config, fs, runtime.handle()).unwrap();
         let IaCtx::Enabled(mgr, _) = &ia_ctx else {
             panic!("IA must be enabled at startup");
         };
-        assert!(!mgr.disk_cache_status().enabled);
-        runtime
-            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
-            .unwrap();
-        let mode = mgr.disk_cache_status();
-        let ident = FileSegmentIdent::new(1, 0, 3);
-        runtime
-            .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
-            .unwrap_err();
-
-        // Apply a config-file value on the same manager, ignoring startup fields.
-        let updated: Config =
-            toml::from_str("ia-disk-cache-enabled = false\n[ia]\nmem-cap = '4B'\ndisk-cap = '0B'")
+        runtime.block_on(async {
+            assert!(!mgr.disk_cache_status().enabled);
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            let mode = mgr.disk_cache_status();
+            let ident = FileSegmentIdent::new(1, 0, 3);
+            mgr.get_segment_handle(ident, FileType::Sst, None, false)
+                .await
                 .unwrap();
-        apply_worker_ia_config(&ia_ctx, &updated).unwrap();
-        let handle = runtime
-            .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
-            .unwrap();
-        let file = handle.into_inner();
-        let mut bytes = [0; 3];
-        file.read_at(&mut bytes, 0).unwrap();
-        assert_eq!(&bytes, b"abc");
-        drop(file);
-        runtime
-            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
-            .unwrap();
-        assert_eq!(mgr.disk_cache_status(), mode);
+            assert!(matches!(
+                mgr.segment_cached_position(ident),
+                FileSegmentPosition::NotExist
+            ));
 
-        // Invalid updates leave the working capacity intact.
-        let invalid: Config = toml::from_str("[ia]\nmem-cap = '0B'").unwrap();
-        assert!(apply_worker_ia_config(&ia_ctx, &invalid).is_err());
-        runtime
-            .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
+            // Apply a config-file value on the same manager, ignoring startup fields.
+            let updated: Config = toml::from_str(
+                "ia-disk-cache-enabled = false\n[ia]\nmem-cap = '4B'\ndisk-cap = '0B'",
+            )
             .unwrap();
-        assert_eq!(mgr.disk_cache_status(), mode);
-        let disabled = IaCtx::disabled(&config.ia);
-        apply_worker_ia_config(&disabled, &updated).unwrap();
-        assert!(matches!(disabled, IaCtx::Disabled(_)));
+            apply_worker_ia_config(&ia_ctx, &updated).unwrap();
+            let handle = mgr
+                .get_segment_handle(ident, FileType::Sst, None, false)
+                .await
+                .unwrap();
+            let file = handle.into_inner();
+            let mut bytes = [0; 3];
+            file.read_at(&mut bytes, 0).unwrap();
+            assert_eq!(&bytes, b"abc");
+            drop(file);
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+            assert_eq!(mgr.disk_cache_status(), mode);
+
+            // Invalid updates leave the working capacity intact.
+            let invalid: Config = toml::from_str("[ia]\nmem-cap = '0B'").unwrap();
+            assert!(apply_worker_ia_config(&ia_ctx, &invalid).is_err());
+            mgr.get_segment_handle(ident, FileType::Sst, None, false)
+                .await
+                .unwrap();
+            assert_eq!(mgr.disk_cache_status(), mode);
+            let disabled = IaCtx::disabled(&config.ia);
+            apply_worker_ia_config(&disabled, &updated).unwrap();
+            assert!(matches!(disabled, IaCtx::Disabled(_)));
+        });
     }
 
     #[test]

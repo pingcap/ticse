@@ -1291,6 +1291,16 @@ mod tests {
         )
     }
 
+    async fn wait_for(check: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !check() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("condition did not become true");
+    }
+
     fn finish_save(fifo: &mut S3Fifo) -> bool {
         let FifoTask::SavedToMainStore(ident, generation, succeeded, data, _counter) =
             fifo.task_rx.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -1366,15 +1376,7 @@ mod tests {
         let mut fifo = test_fifo_core(&runtime, ctx.clone(), context);
         insert_in_mem_segment(&ctx, test_ident(0));
         fifo.read(test_ident(0), true);
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while limiter.local_write_total_bytes_consumed() == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        runtime.block_on(wait_for(|| limiter.local_write_total_bytes_consumed() > 0));
         let generation = fifo.disk_cache.set_enabled(false);
         fifo.drain_disk(generation);
         assert!(!finish_save(&mut fifo));
@@ -1450,15 +1452,7 @@ mod tests {
 
         drop(reservation);
         fifo.drain_disk(generation);
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while ctx.contains_main_store(ident).unwrap() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
         assert!(ctx.get_segment_data(ident).is_none());
         assert!(fifo.get_item(ident).is_none());
     }
@@ -1524,15 +1518,7 @@ mod tests {
         fifo.read(ident, true);
         assert!(fifo.saves_inflight.is_empty());
         release_tx.send(()).unwrap();
-        runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(2), async {
-                while fifo.cleanup.contains(ident) {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        runtime.block_on(wait_for(|| !fifo.cleanup.contains(ident)));
         insert_in_mem_segment(&ctx, ident);
         fifo.read(ident, true);
         // Any save attempt must be admitted through FIFO after pending clears.

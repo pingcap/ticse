@@ -1408,17 +1408,14 @@ Why:
   `cache-cap-to-total-data-size-ratio`, then scale the small target
   proportionally. When disabled, reports ignore data size and ratio and use the
   configured memory and disk capacities as the queue targets. Cloud worker does
-  not run the reporting task; its serialized config-file reload applies memory
-  capacity directly through `update_memory_cache_capacity`, preserving disk caps.
-  The worker's `ia-disk-cache-enabled` field independently controls the runtime
-  disk switch on the same manager at startup and reload.
+  not run the reporter; [config-file reload](../cloud_worker/src/lib.rs) applies
+  memory capacity and disk mode to the same manager.
 - Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
   `cache-capacity-shrink-step` updates write individual atomic fields in
   `IaManagerOptions`. A report may observe a mixture of old and new fields;
   subsequent reports pick up the remaining updates. The periodic data-size
-  reporter applies live caps, memory admission, trim requests, and the IA manifest
-  in the engine. Fixed-capacity cloud-worker managers reuse admission growth and
-  queue trim for memory-only reloads, without requiring a disk sample.
+  reporter reconciles engine capacities; cloud-worker memory reload reuses
+  admission growth and FIFO trim without a disk sample.
 - The options builder resolves `IaCapacity` into memory/disk limits and store
   paths without filesystem IO. Disk percentages remain unresolved in options;
   online validation does not depend on a disk sample. The existing rfstore
@@ -1453,13 +1450,9 @@ Why:
   disk-only update does not revalidate an unchanged memory cap.
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
-- Remote-read admission is independent of the live small-queue retention target.
-  Items exceeding that target are served without retention, within the existing
-  read budget. Whole-file reads needing cached memory ask FIFO to evict small
-  entries while waiting; each trim request waits for owner acknowledgement.
-  Returned in-memory handles and their Bytes slices retain the segment's read
-  permit until the last reference drops. Existing and restart-restored disk
-  segments remain readable and are governed by normal main-queue trimming.
+- Read admission and cache retention are separate: oversized items use bounded
+  uncached reads, and returned handles/slices retain their memory permits.
+  [Read admission](src/ia/manager.rs) uses FIFO eviction when cached memory is needed.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1472,25 +1465,11 @@ Why:
   charge until it actually stops. Successful reads commit the charge. Failed or
   cancelled reads refund it. Completed results carry the memory permit with
   the bytes until cache admission or drop, even if cancellation races completion.
-- The runtime disk-cache switch is owned by `IaManager`, but logical state
-  changes remain on the S3-FIFO thread. Disabling the switch stops new disk
-  promotions and drains the main queue in bounded batches; existing small-queue
-  entries remain memory-backed.
-- Physical segment removal is enabled only for cloud-worker IA. Its cleanup
-  queue is bounded by the main-queue byte/file budget and uses two worker
-  tasks; FIFO backpressure keeps unsubmitted segments in the logical queue.
-  A pending segment cannot be saved again until its removal completion returns
-  to the FIFO thread. Save completions carry their starting generation, so a
-  save that crosses a toggle is discarded and cleaned up instead of being
-  published as a new disk entry. Runtime managers admit at most two save jobs,
-  without queued producers; a busy promotion drops its cache reference. Rate
-  waits run asynchronously and cancel on generation changes, refunding IO
-  charges. Write/fsync may finish, but rename shares a short generation fence
-  with mode changes. Committed files retain FIFO ownership when cleanup is full.
-  Orphan GC observations return to FIFO for an ownership recheck before cleanup.
-  Cloud-worker shutdown disables saves and waits for save slots and cleanup
-  workers under one deadline; already-running blocking IO retains its resources
-  until the syscall ends, even after a join timeout.
+- Runtime disk control is cloud-worker opt-in; [S3-FIFO](src/ia/queue.rs) remains
+  the owner of promotion, save completion and logical removal. Generation-fenced
+  saves are bounded and cancellable before IO; same-key cleanup blocks new saves.
+  Cleanup backpressure retains committed files in FIFO. Started blocking IO owns
+  its resources until completion, including beyond a shutdown join deadline.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1657,10 +1636,8 @@ Why:
     DFS clients are constructed.
 - `RemoteCachedDfs` treats admission HTTP 503 as a cache miss and falls back to
   its inner DFS.
-- IA has separate remote-read, local-write, and cleanup-delete throughput
-  limiters under `ia`. Cleanup deletes use the local-write rate as their cap
-  but consume a separate bucket and metric, so cleanup cannot delay saves.
-  Use these when the goal is to protect online traffic by slowing IA without
+- IA [read/write/delete limiters](src/ia/flow_control.rs) use separate buckets;
+  deletion reuses the write cap. Use these to slow IA without
   slowing non-IA DFS materialization.
 - IA to Standard transition reads use an extra file-level limiter before DFS
   load memory is acquired, so throttling does not hold DFS load memory while
