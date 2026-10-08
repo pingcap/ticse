@@ -1628,28 +1628,31 @@ fn test_split_child_inherits_witness_capability() {
 }
 
 #[test]
-fn test_witness_pauses_data_learner_snapshot() {
+fn test_witness_pauses_snapshot_to_non_witness_peers() {
     ::test_util::init_log_for_test();
     let mut region = initial_region(1, 1, 1);
     region.mut_peers()[0].set_is_witness(true);
     let mut learner = new_peer(2, 2);
     learner.set_role(metapb::PeerRole::Learner);
     region.mut_peers().push(learner);
+    region.mut_peers().push(new_peer(3, 3));
     let (fsm, _raft_ctx, _tmp_dir) = build_test_env_with_region(TestConfig::default(), region);
 
-    assert!(matches!(
-        raft::Storage::snapshot(fsm.peer.get_store(), 0, 2),
-        Err(raft::Error::Store(
-            raft::StorageError::SnapshotTemporarilyUnavailable
-        ))
-    ));
-    assert!(
-        fsm.peer
-            .get_store()
-            .snapshot_not_ready_peers
-            .borrow()
-            .contains(&2)
-    );
+    for peer_id in [2, 3] {
+        assert!(matches!(
+            raft::Storage::snapshot(fsm.peer.get_store(), 0, peer_id),
+            Err(raft::Error::Store(
+                raft::StorageError::SnapshotTemporarilyUnavailable
+            ))
+        ));
+        assert!(
+            fsm.peer
+                .get_store()
+                .snapshot_not_ready_peers
+                .borrow()
+                .contains(&peer_id)
+        );
+    }
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

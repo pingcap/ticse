@@ -20,6 +20,11 @@ pub const KV_ENGINE_META_KEY: &[u8] = &[5];
 pub const RAFT_TRUNCATED_STATE_KEY: &[u8] = &[6];
 pub const KV_ENGINE_META_DIFF_KEY: &[u8] = &[7];
 pub const KV_ENGINE_META_SNAP_DIFF_KEY: &[u8] = &[8];
+/// Applied control-log position for a witness peer.
+///
+/// Full peers persist their apply position in kvengine. A witness has no local
+/// data shard, so its control state machine needs an rfengine-owned cursor.
+pub const WITNESS_APPLY_STATE_KEY: &[u8] = &[9];
 
 pub const LAST_WAL_CHUNK_SUFFIX: &str = ".last";
 

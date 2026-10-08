@@ -7,7 +7,7 @@ use raft_proto::eraftpb;
 use super::peer_storage::{RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM};
 use crate::store::TERM_KEY;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RaftApplyState {
     pub applied_index: u64,
     pub(crate) applied_index_term: u64,
@@ -36,6 +36,18 @@ impl RaftApplyState {
 
     pub fn get_applied_index_term(&self) -> u64 {
         self.applied_index_term
+    }
+
+    pub(crate) fn marshal(&self) -> Bytes {
+        let mut buf = BytesMut::with_capacity(16);
+        buf.put_u64_le(self.applied_index);
+        buf.put_u64_le(self.applied_index_term);
+        buf.freeze()
+    }
+
+    pub(crate) fn unmarshal(&mut self, mut data: &[u8]) {
+        self.applied_index = data.get_u64_le();
+        self.applied_index_term = data.get_u64_le();
     }
 
     pub(crate) fn from_snapshot(snap: &kvenginepb::Snapshot) -> Self {
@@ -143,5 +155,18 @@ impl RaftTruncatedState {
     pub(crate) fn unmarshal(&mut self, mut data: &[u8]) {
         self.truncated_index_term = data.get_u64_le();
         self.truncated_index = data.get_u64_le();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_raft_apply_state_round_trip() {
+        let expected = RaftApplyState::new(42, 7);
+        let mut actual = RaftApplyState::default();
+        actual.unmarshal(&expected.marshal());
+        assert_eq!(actual, expected);
     }
 }

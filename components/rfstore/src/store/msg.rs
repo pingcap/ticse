@@ -171,6 +171,10 @@ pub(crate) enum ApplyMsg {
                                                     * need to be reloaded. */
         prepare_type: FilePrepareType,
     },
+    /// Completes a metadata-only snapshot restore for a witness. The snapshot
+    /// ChangeSet is used only to publish the restored apply position; it must
+    /// never be prepared or ingested by kvengine.
+    FinishLogOnlySnapshot(kvenginepb::ChangeSet),
     PrepareMerge,
     PrepareCommitMerge {
         source: kvenginepb::ChangeSet,

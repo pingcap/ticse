@@ -427,12 +427,21 @@ Recovery leader transfer uses versioned request and reply contexts. A full
 voter replies with its durable Raft log index. The witness transfers only when
 that target is caught up and has no target-local snapshot or topology change.
 Unrelated learner snapshots do not block recovery transfer, while the ordinary
-transfer path keeps its all-peer snapshot check. A witness must not generate a
-snapshot for a non-witness learner.
+transfer path keeps its all-peer snapshot check.
+
+A witness advances a durable control apply cursor in rfengine and preprocesses
+ShardMeta updates, but it never applies user data or materializes a KVEngine
+shard. Snapshot generation is selected by the target peer: a witness target
+receives a tagged LogOnly snapshot, while a full target receives a full
+snapshot. A witness source cannot generate a full snapshot for any non-witness
+peer. Startup recovery must likewise exclude witness ShardMeta from KVEngine
+recovery; the metadata remains in rfengine for Raft and control recovery.
 
 Peer capability is immutable within a conf change. Replacing a full peer with a
 witness, or the reverse, requires removing the old peer and adding a new peer.
 Split children inherit `is_witness` from the corresponding parent peer.
+The prototype rejects split, merge, and restore-shard proposals for regions
+that contain a witness until their control-only semantics are implemented.
 
 Never run the full-peer Raft log GC rule on a witness. Witness truncation needs
 a durable control checkpoint and a separately computed SafeMax. Until that

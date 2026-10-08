@@ -2903,11 +2903,12 @@ impl<'a> StoreMsgHandler<'a> {
         );
 
         let is_leader = peer_fsm.peer.is_leader();
+        let is_data_leader = peer_fsm.peer.is_data_leader();
         self.ctx
             .global
             .engines
             .kv
-            .set_shard_active(region_id, is_leader);
+            .set_shard_active(region_id, is_data_leader);
         let tag = peer_fsm.peer.tag();
         if is_leader {
             peer_fsm.peer.heartbeat_pd(self.ctx, true);
@@ -3523,11 +3524,12 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let is_leader = peer_fsm.peer.is_leader();
+        let is_data_leader = peer_fsm.peer.is_data_leader();
         self.ctx
             .global
             .engines
             .kv
-            .set_shard_active(region.id, is_leader);
+            .set_shard_active(region.id, is_data_leader);
         self.ctx.store_meta.lock().unwrap().set_region(
             region,
             &mut peer_fsm.peer,
@@ -3562,11 +3564,12 @@ impl<'a> StoreMsgHandler<'a> {
         };
         let mut peer_fsm = peer.peer_fsm.lock().unwrap();
         let is_leader = peer_fsm.peer.is_leader();
+        let is_data_leader = peer_fsm.peer.is_data_leader();
         self.ctx
             .global
             .engines
             .kv
-            .set_shard_active(region.id, is_leader);
+            .set_shard_active(region.id, is_data_leader);
         self.ctx.store_meta.lock().unwrap().set_region(
             region.clone(),
             &mut peer_fsm.peer,

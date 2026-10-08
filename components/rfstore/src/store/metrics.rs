@@ -76,6 +76,13 @@ make_static_metric! {
             store_down,
         },
     }
+
+    pub struct WitnessSnapshotCounterVec: IntCounter {
+        "action" => {
+            generate,
+            restore,
+        },
+    }
 }
 
 lazy_static! {
@@ -108,6 +115,24 @@ lazy_static! {
             "rfstore_cold_campaign_events_total",
             "Total number of cold-region campaign attempts by reason.",
             &["reason"]
+        )
+        .unwrap();
+    pub static ref WITNESS_PEER_COUNT: IntGauge = register_int_gauge!(
+        "rfstore_witness_peer_count",
+        "The number of local witness peers."
+    )
+    .unwrap();
+    pub static ref WITNESS_LOG_ONLY_APPLIED_ENTRIES: IntCounter = register_int_counter!(
+        "rfstore_witness_log_only_applied_entries_total",
+        "Total committed Raft entries consumed by witness control state machines."
+    )
+    .unwrap();
+    pub static ref WITNESS_SNAPSHOT_COUNTER_VEC: WitnessSnapshotCounterVec =
+        register_static_int_counter_vec!(
+            WitnessSnapshotCounterVec,
+            "rfstore_witness_snapshot_operations_total",
+            "Total metadata-only witness snapshot operations by action.",
+            &["action"]
         )
         .unwrap();
     pub static ref LOCK_CACHE_LEN: IntGauge =

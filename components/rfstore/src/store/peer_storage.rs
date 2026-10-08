@@ -15,7 +15,6 @@ use collections::HashSet;
 use fail::fail_point;
 use kvengine::{ShardMeta, encryption_state_from_shard_properties};
 use kvproto::{
-    metapb::PeerRole,
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
 };
@@ -29,8 +28,8 @@ use raft_serverpb::RegionLocalState;
 use raftstore::store::{util, util::conf_state_from_region};
 use rfengine::{
     self, KV_ENGINE_META_DIFF_KEY, KV_ENGINE_META_KEY, KV_ENGINE_META_SNAP_DIFF_KEY,
-    RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, raft_state_key,
-    region_state_key,
+    RAFT_STATE_KEY_BYTE, RAFT_TRUNCATED_STATE_KEY, REGION_META_KEY_PREFIX, WITNESS_APPLY_STATE_KEY,
+    raft_state_key, region_state_key,
 };
 use tikv_util::{box_err, debug, info, warn, worker::Scheduler};
 
@@ -38,7 +37,7 @@ use crate::{
     errors::*,
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
-        SLOW_LOG_DURATION, TERM_KEY, worker::ReadTask,
+        SLOW_LOG_DURATION, TERM_KEY, metrics::WITNESS_SNAPSHOT_COUNTER_VEC, worker::ReadTask,
     },
 };
 
@@ -51,6 +50,20 @@ pub const RAFT_INIT_LOG_INDEX: u64 = 5;
 pub const INIT_EPOCH_VER: u64 = 1;
 /// The initial region epoch conf_version.
 pub const INIT_EPOCH_CONF_VER: u64 = 1;
+
+const LOG_ONLY_SNAPSHOT_TRAILER: &[u8] = b"CSE_LOG_ONLY_SNAPSHOT_V1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotMode {
+    Full,
+    LogOnly,
+}
+
+pub(crate) struct RestoredSnapshot {
+    pub(crate) change_set: kvenginepb::ChangeSet,
+    pub(crate) ready_number: u64,
+    pub(crate) mode: SnapshotMode,
+}
 
 pub const JOB_STATUS_PENDING: usize = 0;
 pub const JOB_STATUS_RUNNING: usize = 1;
@@ -188,7 +201,7 @@ pub(crate) struct PeerStorage {
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
     /// Boxed because it's set only while a snapshot is being applied. Inline,
     /// it would push every `PeerFsm` into a larger allocation size class.
-    pub(crate) restored_snapshot: Option<Box<(kvenginepb::ChangeSet, u64)>>,
+    pub(crate) restored_snapshot: Option<Box<RestoredSnapshot>>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
     /// !initial_flushed peer can't generate snapshot until initial_flush change
     /// set is committed. If majority followers are created by raft msg
@@ -495,15 +508,15 @@ impl raft::Storage for PeerStorage {
             .iter()
             .find(|peer| peer.get_id() == self.peer_id)
             .is_some_and(|peer| peer.get_is_witness());
-        let target_is_data_learner = self
+        let target_is_witness = self
             .region()
             .get_peers()
             .iter()
             .find(|peer| peer.get_id() == to)
-            .is_some_and(|peer| peer.get_role() == PeerRole::Learner && !peer.get_is_witness());
-        if local_is_witness && target_is_data_learner {
+            .is_some_and(|peer| peer.get_is_witness());
+        if local_is_witness && !target_is_witness {
             info!(
-                "witness can not generate a data learner snapshot";
+                "witness can not generate a full snapshot";
                 "region" => self.tag(),
                 "to" => to,
             );
@@ -541,7 +554,12 @@ impl raft::Storage for PeerStorage {
 
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
-        let snap_data = encode_snap_data(self.region(), &change_set);
+        let snap_data = if target_is_witness {
+            WITNESS_SNAPSHOT_COUNTER_VEC.generate.inc();
+            encode_log_only_snap_data(self.region(), &change_set)
+        } else {
+            encode_snap_data(self.region(), &change_set)
+        };
         snap.set_data(snap_data);
         let mut snap_meta = eraftpb::SnapshotMetadata::default();
         snap_meta.set_index(snap_index);
@@ -560,12 +578,13 @@ impl PeerStorage {
         region: metapb::Region,
         peer_id: u64,
         store_id: u64,
+        is_witness: bool,
         read_scheduler: Scheduler<ReadTask>,
     ) -> Result<PeerStorage> {
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
         let raft_state = init_raft_state(&engines.raft, peer_id, &region)?;
-        let apply_state = init_apply_state(&engines.kv, &region);
+        let apply_state = init_apply_state(&engines, &region, peer_id, is_witness)?;
         let truncated_state = init_truncated_state(&engines.raft, peer_id, &region);
         let mut shard_meta: Option<ShardMeta> = None;
         if apply_state.applied_index > 0 {
@@ -573,8 +592,10 @@ impl PeerStorage {
             if let Some(parent) = &meta.parent {
                 engines.raft.add_dependent(parent.id, meta.id);
             }
-            meta.recover_txn_file_locks_from_kv(&engines.kv);
-            meta.fix_table_meta_offset(&engines.kv);
+            if !is_witness {
+                meta.recover_txn_file_locks_from_kv(&engines.kv);
+                meta.fix_table_meta_offset(&engines.kv);
+            }
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
@@ -818,7 +839,7 @@ impl PeerStorage {
             ready.number()
         );
         let snap = ready.snapshot();
-        let (region, change_set) = decode_snap_data(snap.get_data())?;
+        let (region, change_set, encoded_mode) = decode_snap_data_with_mode(snap.get_data())?;
         if region.get_id() != self.get_region_id() {
             return Err(box_err!(
                 "mismatch region id {} != {}",
@@ -826,6 +847,25 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
+        let local_is_witness = region
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == self.peer_id)
+            .is_some_and(|peer| peer.get_is_witness());
+        if encoded_mode == SnapshotMode::LogOnly && !local_is_witness {
+            return Err(box_err!(
+                "full peer {} can not restore a LogOnly snapshot",
+                self.tag()
+            ));
+        }
+        // A new witness may receive a legacy full snapshot from an older
+        // sender during a rolling upgrade. Its local capability is the source
+        // of truth: restore only the metadata and control cursor.
+        let restore_mode = if local_is_witness {
+            SnapshotMode::LogOnly
+        } else {
+            SnapshotMode::Full
+        };
         // If the region is created by raft message, parent_id is always None, but it's
         // possible a split request is applied lately and added it to the
         // dependent, so we avoid adding dependent when splitting regions by
@@ -859,8 +899,31 @@ impl PeerStorage {
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        self.restored_snapshot = Some(Box::new((change_set, ready.number())));
+        if restore_mode == SnapshotMode::LogOnly {
+            WITNESS_SNAPSHOT_COUNTER_VEC.restore.inc();
+            self.write_witness_apply_state(&mut ctx.raft_wb);
+        }
+        self.restored_snapshot = Some(Box::new(RestoredSnapshot {
+            change_set,
+            ready_number: ready.number(),
+            mode: restore_mode,
+        }));
         Ok(())
+    }
+
+    pub(crate) fn write_witness_apply_state(&self, wb: &mut rfengine::WriteBatch) {
+        let keyspace_id = self
+            .shard_meta
+            .as_ref()
+            .map(|meta| meta.range.keyspace_id)
+            .unwrap_or(self.keyspace_id);
+        wb.set_state(
+            self.peer_id,
+            self.get_region_id(),
+            keyspace_id,
+            WITNESS_APPLY_STATE_KEY,
+            &self.apply_state.marshal(),
+        );
     }
 
     fn append(&mut self, entries: Vec<eraftpb::Entry>, raft_wb: &mut rfengine::WriteBatch) {
@@ -971,16 +1034,26 @@ fn init_raft_state(
     Ok(rs)
 }
 
-fn init_apply_state(kv_engine: &kvengine::Engine, region: &metapb::Region) -> RaftApplyState {
+fn init_apply_state(
+    engines: &Engines,
+    region: &metapb::Region,
+    peer_id: u64,
+    is_witness: bool,
+) -> Result<RaftApplyState> {
     if region.get_peers().is_empty() {
-        return RaftApplyState::new(0, 0);
+        return Ok(RaftApplyState::new(0, 0));
     }
-    if let Some(shard) = kv_engine.get_shard(region.get_id()) {
+    if is_witness {
+        if let Some(state) = load_witness_apply_state(&engines.raft, peer_id)? {
+            return Ok(state);
+        }
+    }
+    if let Some(shard) = engines.kv.get_shard(region.get_id()) {
         let mut term_bin = shard.get_property(TERM_KEY).unwrap();
         let applied_index = shard.get_write_sequence();
-        return RaftApplyState::new(applied_index, term_bin.get_u64_le());
+        return Ok(RaftApplyState::new(applied_index, term_bin.get_u64_le()));
     }
-    RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM)
+    Ok(RaftApplyState::new(RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM))
 }
 
 fn init_truncated_state(
@@ -1327,28 +1400,102 @@ pub fn load_engine_meta_from_wb(
 }
 
 pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::ChangeSet) -> Bytes {
+    encode_snap_data_with_mode(region, change_set, SnapshotMode::Full)
+}
+
+pub(crate) fn encode_log_only_snap_data(
+    region: &metapb::Region,
+    change_set: &kvenginepb::ChangeSet,
+) -> Bytes {
+    encode_snap_data_with_mode(region, change_set, SnapshotMode::LogOnly)
+}
+
+fn encode_snap_data_with_mode(
+    region: &metapb::Region,
+    change_set: &kvenginepb::ChangeSet,
+    mode: SnapshotMode,
+) -> Bytes {
     let size1 = region.compute_size() as usize;
     let size2 = change_set.compute_size() as usize;
-    let mut buf = BytesMut::with_capacity(4 + size1 + 4 + size2);
+    let trailer_size = if mode == SnapshotMode::LogOnly {
+        LOG_ONLY_SNAPSHOT_TRAILER.len()
+    } else {
+        0
+    };
+    let mut buf = BytesMut::with_capacity(4 + size1 + 4 + size2 + trailer_size);
     buf.put_u32_le(size1 as u32);
     buf.extend_from_slice(&region.write_to_bytes().unwrap());
     buf.put_u32_le(size2 as u32);
     buf.extend_from_slice(&change_set.write_to_bytes().unwrap());
+    if mode == SnapshotMode::LogOnly {
+        buf.extend_from_slice(LOG_ONLY_SNAPSHOT_TRAILER);
+    }
     buf.freeze()
 }
 
 pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let (region, change_set, _) = decode_snap_data_with_mode(data)?;
+    Ok((region, change_set))
+}
+
+fn decode_snap_data_with_mode(
+    data: &[u8],
+) -> Result<(metapb::Region, kvenginepb::ChangeSet, SnapshotMode)> {
+    if data.len() < 8 {
+        return Err(box_err!("invalid snapshot data: {} bytes", data.len()));
+    }
     let mut offset = 0;
-    let size1 = LittleEndian::read_u32(data) as usize;
+    let size1 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
+    let Some(region_end) = offset.checked_add(size1).filter(|end| *end <= data.len()) else {
+        return Err(box_err!("invalid snapshot region size {}", size1));
+    };
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[offset..region_end])?;
+    offset = region_end;
+    if data.len().saturating_sub(offset) < 4 {
+        return Err(box_err!("snapshot data misses change-set size"));
+    }
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
+    let Some(change_set_end) = offset.checked_add(size2).filter(|end| *end <= data.len()) else {
+        return Err(box_err!("invalid snapshot change-set size {}", size2));
+    };
     let mut change_set = kvenginepb::ChangeSet::default();
-    change_set.merge_from_bytes(&data[offset..(offset + size2)])?;
-    Ok((region, change_set))
+    change_set.merge_from_bytes(&data[offset..change_set_end])?;
+    let trailer = &data[change_set_end..];
+    let mode = if trailer.is_empty() {
+        SnapshotMode::Full
+    } else if trailer == LOG_ONLY_SNAPSHOT_TRAILER {
+        SnapshotMode::LogOnly
+    } else {
+        return Err(box_err!("invalid snapshot trailer"));
+    };
+    Ok((region, change_set, mode))
+}
+
+/// Loads a witness peer's durable control apply cursor from rfengine.
+///
+/// A malformed cursor is reported as an error so startup does not silently
+/// replay from the initial index after raft logs may already have been
+/// compacted.
+pub fn load_witness_apply_state(
+    raft: &rfengine::RfEngine,
+    peer_id: u64,
+) -> Result<Option<RaftApplyState>> {
+    let Some(data) = raft.get_state(peer_id, WITNESS_APPLY_STATE_KEY) else {
+        return Ok(None);
+    };
+    if data.len() != 16 {
+        return Err(box_err!(
+            "invalid witness apply state length {} for peer {}",
+            data.len(),
+            peer_id
+        ));
+    }
+    let mut state = RaftApplyState::default();
+    state.unmarshal(&data);
+    Ok(Some(state))
 }
 
 pub fn load_last_peer_state(raft: &rfengine::RfEngine, peer_id: u64) -> Option<RegionLocalState> {
@@ -1473,4 +1620,32 @@ fn validate_states(
             "commit" => commit_index);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_snapshot_mode_round_trip_and_validation() {
+        let mut region = metapb::Region::default();
+        region.set_id(11);
+        let mut change_set = kvenginepb::ChangeSet::default();
+        change_set.set_shard_id(11);
+
+        let full = encode_snap_data(&region, &change_set);
+        let (decoded_region, decoded_change_set, mode) = decode_snap_data_with_mode(&full).unwrap();
+        assert_eq!(decoded_region.get_id(), 11);
+        assert_eq!(decoded_change_set.get_shard_id(), 11);
+        assert_eq!(mode, SnapshotMode::Full);
+
+        let log_only = encode_log_only_snap_data(&region, &change_set);
+        let (_, _, mode) = decode_snap_data_with_mode(&log_only).unwrap();
+        assert_eq!(mode, SnapshotMode::LogOnly);
+
+        let mut invalid = full.to_vec();
+        invalid.extend_from_slice(b"unknown snapshot mode");
+        decode_snap_data_with_mode(&invalid).unwrap_err();
+        decode_snap_data_with_mode(&[0; 7]).unwrap_err();
+    }
 }

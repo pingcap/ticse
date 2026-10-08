@@ -510,12 +510,12 @@ impl kvengine::MetaIterator for RecoverHandler {
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
                 // it.
-                if !region_local_state
+                let local_peer = region_local_state
                     .get_region()
                     .get_peers()
                     .iter()
-                    .any(|p| p.get_store_id() == store_id)
-                {
+                    .find(|p| p.get_store_id() == store_id);
+                let Some(local_peer) = local_peer else {
                     warn!(
                         "{} recover: store {} not found in region peers {:?}, set it to tombstone",
                         tag,
@@ -530,7 +530,9 @@ impl kvengine::MetaIterator for RecoverHandler {
                         parent_id,
                     );
                     continue;
-                }
+                };
+
+                let local_is_witness = local_peer.get_is_witness();
                 if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
                     if !contained_region_ids.contains(&region_id) {
                         warn!("{} recover: region removed by pd", tag);
@@ -543,6 +545,17 @@ impl kvengine::MetaIterator for RecoverHandler {
                         );
                         continue;
                     }
+                }
+                // A witness persists ShardMeta so it can follow metadata changes and
+                // recover its Raft control cursor, but it must never materialize that
+                // metadata as a local KVEngine shard. Keep this after lifecycle checks
+                // so a stale witness is still tombstoned and cleaned up.
+                if local_is_witness {
+                    info!(
+                        "{} recover: skip KVEngine shard recovery for witness peer {}",
+                        tag, peer_id
+                    );
+                    continue;
                 }
                 if let Some(black_list) = self.black_list.as_mut() {
                     let snap = cs.get_snapshot();
