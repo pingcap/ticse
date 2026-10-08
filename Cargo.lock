@@ -6380,6 +6380,7 @@ name = "native_br"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-stream 0.2.0",
  "async-trait",
  "bstr",
  "byteorder",
@@ -10788,6 +10789,7 @@ dependencies = [
  "tidb_query_expr",
  "tikv",
  "tikv-client",
+ "tikv_alloc",
  "tikv_kv",
  "tikv_util",
  "tipb",

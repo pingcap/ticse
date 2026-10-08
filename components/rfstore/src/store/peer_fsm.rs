@@ -2729,6 +2729,9 @@ impl<'a> PeerMsgHandler<'a> {
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
         self.check_gc_compaction();
+        // A leader allocates an inflight buffer of `max_inflight_msgs` entries
+        // for every follower and raft-rs never frees it by itself.
+        self.fsm.peer.raft_group.raft.maybe_free_inflight_buffers();
     }
 
     fn on_prepare_split_region(
@@ -3152,7 +3155,8 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.has_value()
+        if !shard_meta.schema.is_valid()
+            && restore_version.is_none_or(|version| version == shard_meta.schema.restore_ver())
             && shard_meta.columnar_table_ids.is_empty()
             && shard_meta.unconverted_l0s.is_empty()
             && shard_meta.columnar_l2_snap_version.is_zero()
