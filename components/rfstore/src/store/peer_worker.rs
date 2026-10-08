@@ -156,6 +156,12 @@ impl PeerInbox {
         }
     }
 
+    fn handle_msgs_for_removed_peer(&mut self, router: &RaftRouter, region_id: u64) {
+        for msg in self.msgs.drain(..) {
+            handle_missing_peer_message(router, region_id, msg);
+        }
+    }
+
     pub(crate) fn process(
         &mut self,
         ctx: &mut RaftContext,
@@ -167,6 +173,9 @@ impl PeerInbox {
         }
         let mut peer_fsm = self.peer.peer_fsm.lock().unwrap();
         if peer_fsm.stopped {
+            let region_id = peer_fsm.region_id();
+            drop(peer_fsm);
+            self.handle_msgs_for_removed_peer(&ctx.global.router, region_id);
             return;
         }
         let msg_len = self.msgs.len();
@@ -264,6 +273,76 @@ impl PeerInbox {
             stat.msg_cnt = msg_len;
             stat.msg_type = msg_type;
         }
+    }
+}
+
+/// Finish messages for a removed peer without routing them into a replacement
+/// FSM.
+fn handle_missing_peer_message(router: &RaftRouter, region_id: u64, msg: Box<PeerMsg>) {
+    match *msg {
+        PeerMsg::RaftMessage(msg) => {
+            router.send_store(StoreMsg::RaftMessage(msg));
+        }
+        PeerMsg::RaftCommand(cmd) => {
+            let mut resp = RaftCmdResponse::default();
+            let mut err = errorpb::Error::default();
+            err.set_message(format!("region {} is missing", region_id));
+            err.mut_region_not_found().set_region_id(region_id);
+            resp.mut_header().set_error(err);
+            cmd.callback.invoke_with_response(resp);
+        }
+        PeerMsg::Tick => {}
+        PeerMsg::ColdRegionTick(_) => {}
+        PeerMsg::ColdReadIndexTimeout => {}
+        PeerMsg::ColdLeaderProbeTimeout => {}
+        PeerMsg::Start => {}
+        PeerMsg::ApplyResult(_) => {}
+        PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+            source, callback, ..
+        }) => {
+            if source == SplitSource::Load {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                warn!("load split target peer is missing"; "region_id" => region_id);
+            }
+            callback.invoke_with_response(crate::router::region_missing_response(
+                region_id,
+                "peer is missing",
+            ));
+        }
+        PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange { .. }) => {
+            LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
+            warn!("CPU range split target peer is missing"; "region_id" => region_id);
+        }
+        PeerMsg::CasualMessage(
+            CasualMessage::DeletePrefix { callback, .. }
+            | CasualMessage::IngestFiles { callback, .. }
+            | CasualMessage::RestoreShard { callback, .. }
+            | CasualMessage::MajorCompact { callback, .. }
+            | CasualMessage::CheckLeader { callback, .. }
+            | CasualMessage::ForceSwitchMemTable { callback, .. },
+        ) => {
+            callback.invoke_with_response(crate::router::region_missing_response(
+                region_id,
+                "peer is missing",
+            ));
+        }
+        PeerMsg::CasualMessage(_) => {}
+        PeerMsg::SignificantMsg(_) => {}
+        PeerMsg::GenerateEngineChangeSet(_, cb) => {
+            cb.invoke_with_response(crate::router::region_missing_response(
+                region_id,
+                "peer is missing",
+            ));
+        }
+        PeerMsg::ApplySnapshotResult(_) => {}
+        PeerMsg::PrepareChangeSetResult(..) => {}
+        PeerMsg::Persisted(_) => {}
+        PeerMsg::PrepareCommitMergeResult(..) => {}
+        PeerMsg::PrepareTxnFileResult { .. } => {}
+        PeerMsg::RaftlogFetched(_) => {}
+        PeerMsg::Idle(_) => {}
+        PeerMsg::WakeUp(_) => {}
+        PeerMsg::StoreMsgForWakeUp(store_msg) => router.send_store(store_msg),
     }
 }
 
@@ -802,7 +881,17 @@ impl RaftWorker {
     }
 
     fn append_msg(&mut self, inboxes: &mut Inboxes, region_id: u64, msg: Box<PeerMsg>) {
-        if let PeerMsg::WakeUp(idle_peer) = *msg {
+        if let PeerMsg::WakeUp(mut idle_peer) = *msg {
+            // Destruction can race with a wake-up already sent by the idle worker.
+            // Only the current FSM may change idle membership or tick scheduling.
+            let is_current_peer = self
+                .ctx
+                .try_get_peer(region_id)
+                .is_some_and(|peer| Arc::ptr_eq(&peer.peer_fsm, &idle_peer.peer.peer_fsm));
+            if !is_current_peer {
+                idle_peer.handle_msgs_for_removed_peer(&self.router, region_id);
+                return;
+            }
             self.ctx.idle_regions.remove(&region_id);
             let cold = idle_peer.peer.peer_fsm.lock().unwrap().peer.is_cold();
             self.set_peer_tick_schedule(region_id, cold);
@@ -831,53 +920,7 @@ impl RaftWorker {
             self.batch_msg_count += 1;
             return;
         }
-        match *msg {
-            PeerMsg::RaftMessage(msg) => {
-                self.router.send_store(StoreMsg::RaftMessage(msg));
-            }
-            PeerMsg::RaftCommand(cmd) => {
-                let mut resp = RaftCmdResponse::default();
-                let mut err = errorpb::Error::default();
-                err.set_message(format!("region {} is missing", region_id));
-                err.mut_region_not_found().set_region_id(region_id);
-                resp.mut_header().set_error(err);
-                cmd.callback.invoke_with_response(resp);
-            }
-            PeerMsg::Tick => {}
-            PeerMsg::ColdRegionTick(_) => {}
-            PeerMsg::ColdReadIndexTimeout => {}
-            PeerMsg::ColdLeaderProbeTimeout => {}
-            PeerMsg::Start => {}
-            PeerMsg::ApplyResult(_) => {}
-            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
-                source: SplitSource::Load,
-                ..
-            }) => {
-                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-                warn!("load split target peer is missing"; "region_id" => region_id);
-            }
-            PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange { .. }) => {
-                LOAD_BASE_SPLIT_EVENT.fallback_dispatch_failed.inc();
-                warn!("CPU range split target peer is missing"; "region_id" => region_id);
-            }
-            PeerMsg::CasualMessage(_) => {}
-            PeerMsg::SignificantMsg(_) => {}
-            PeerMsg::GenerateEngineChangeSet(_, cb) => {
-                cb.invoke_with_response(crate::router::region_missing_response(
-                    region_id,
-                    "peer is missing",
-                ));
-            }
-            PeerMsg::ApplySnapshotResult(_) => {}
-            PeerMsg::PrepareChangeSetResult(..) => {}
-            PeerMsg::Persisted(_) => {}
-            PeerMsg::PrepareCommitMergeResult(..) => {}
-            PeerMsg::PrepareTxnFileResult { .. } => {}
-            PeerMsg::RaftlogFetched(_) => {}
-            PeerMsg::Idle(_) => {}
-            PeerMsg::WakeUp(_) => {}
-            PeerMsg::StoreMsgForWakeUp(_) => unreachable!("included in wakeup"),
-        }
+        handle_missing_peer_message(&self.router, region_id, msg);
     }
 
     fn update_active_aux_count(&mut self) {
@@ -1502,13 +1545,14 @@ impl RaftIdleWorker {
         }
     }
 
-    fn peer_is_cold(idle_peer: &PeerInbox) -> bool {
-        idle_peer.peer.peer_fsm.lock().unwrap().peer.is_cold()
+    fn peer_should_leave_idle_worker(idle_peer: &PeerInbox) -> bool {
+        let peer_fsm = idle_peer.peer.peer_fsm.lock().unwrap();
+        peer_fsm.stopped || peer_fsm.peer.is_cold()
     }
 
     fn run(&mut self) {
         let mut update_regions = HashSet::new();
-        let mut cold_regions = Vec::new();
+        let mut departed_regions = Vec::new();
         loop {
             self.ctx.maybe_refresh_raft_config();
             let loop_start = match self.receive_msgs(&mut update_regions) {
@@ -1537,8 +1581,8 @@ impl RaftIdleWorker {
                         idle_peer.msgs.push(Box::new(PeerMsg::Tick));
                         idle_peer.process(&mut self.ctx, &self.apply_pool, None);
                         update_regions.remove(region_id);
-                        if Self::peer_is_cold(idle_peer) {
-                            cold_regions.push(*region_id);
+                        if Self::peer_should_leave_idle_worker(idle_peer) {
+                            departed_regions.push(*region_id);
                         }
                     }
                 }
@@ -1546,14 +1590,18 @@ impl RaftIdleWorker {
             for region_id in update_regions.drain() {
                 if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
                     idle_peer.process(&mut self.ctx, &self.apply_pool, None);
-                    if Self::peer_is_cold(idle_peer) {
-                        cold_regions.push(region_id);
+                    if Self::peer_should_leave_idle_worker(idle_peer) {
+                        departed_regions.push(region_id);
                     }
                 }
             }
-            for region_id in cold_regions.drain(..) {
-                let idle_peer = self.idle_peers.remove(&region_id).unwrap();
+            for region_id in departed_regions.drain(..) {
+                let mut idle_peer = self.idle_peers.remove(&region_id).unwrap();
                 self.ticker.remove(region_id);
+                if idle_peer.peer.peer_fsm.lock().unwrap().stopped {
+                    idle_peer.handle_msgs_for_removed_peer(&self.ctx.global.router, region_id);
+                    continue;
+                }
                 debug!(
                     "cold peer leaves idle worker";
                     "store_id" => self.ctx.store_id(),
@@ -1612,6 +1660,19 @@ impl RaftIdleWorker {
             Err(RecvTimeoutError::Timeout) => {}
         }
         for (region_id, message) in messages {
+            // A replacement may enter idle before the old FSM's next tick.
+            // Release the stopped inbox first so the new Idle handoff is not
+            // queued inside the old lifetime and lost with its wake-up.
+            if matches!(*message, PeerMsg::Idle(_))
+                && self
+                    .idle_peers
+                    .get(&region_id)
+                    .is_some_and(|idle_peer| idle_peer.peer.peer_fsm.lock().unwrap().stopped)
+            {
+                let mut old_inbox = self.idle_peers.remove(&region_id).unwrap();
+                self.ticker.remove(region_id);
+                old_inbox.handle_msgs_for_removed_peer(&self.ctx.global.router, region_id);
+            }
             if let Some(idle_peer) = self.idle_peers.get_mut(&region_id) {
                 idle_peer.msgs.push(message);
                 update_regions.insert(region_id);
@@ -1641,6 +1702,269 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn test_stopped_idle_peer_is_released_without_incoming_messages() {
+        use std::thread;
+
+        use tikv_util::yatp_pool::{DefaultTicker, YatpPoolBuilder};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let (engines, _tmp_dir) = new_test_engines();
+        let fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
+        let weak_fsm = Arc::downgrade(&peer.peer_fsm);
+        let weak_applier = Arc::downgrade(&peer.applier);
+        let mut ctx = new_test_raft_ctx(engines, None);
+        ctx.worker_type = WorkerType::Idle;
+        ctx.cfg.raft_base_tick_interval = tikv_util::config::ReadableDuration::millis(10);
+        ctx.cfg.idle_worker_tick_slow = false;
+        ctx.cfg.cold_region.policy = ColdRegionPolicy::Disabled;
+        let apply_pool = YatpPoolBuilder::new(DefaultTicker)
+            .name_prefix("test-stopped-idle-peer")
+            .thread_count(1, 1, 1)
+            .build_future_pool();
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        let mut worker = RaftIdleWorker::new(ctx, receiver, apply_pool);
+        sender
+            .send((1, Box::new(PeerMsg::Idle(PeerInbox::new(peer.clone())))))
+            .unwrap();
+        let handle = thread::spawn(move || {
+            tikv_util::thread_group::set_properties(Some(
+                tikv_util::thread_group::GroupProperties::default(),
+            ));
+            worker.run();
+            worker
+        });
+
+        // Wait for admission before stopping the peer, as merge-source destruction
+        // can stop an FSM while its inbox belongs to the idle worker.
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        while Arc::strong_count(&peer.peer_fsm) != 2 && StdInstant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let admitted = Arc::strong_count(&peer.peer_fsm) == 2;
+        peer.peer_fsm.lock().unwrap().stop();
+        drop(peer);
+
+        // No external message wakes the peer. Periodic ticking must release both
+        // the FSM and applier rather than retaining the peer and growing its inbox.
+        let deadline = StdInstant::now() + Duration::from_secs(3);
+        while weak_fsm.strong_count() != 0 && StdInstant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let released = weak_fsm.strong_count() == 0 && weak_applier.strong_count() == 0;
+        drop(sender);
+        let worker = handle.join().unwrap();
+        assert!(admitted, "peer was not admitted by the idle worker");
+        assert!(released, "stopped idle peer is still retained");
+        assert!(worker.idle_peers.is_empty());
+        assert!(worker.ticker.is_empty());
+    }
+
+    fn new_test_peer_and_context() -> (PeerStates, RaftContext, TempDir) {
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        tikv_util::thread_group::set_properties(Some(
+            tikv_util::thread_group::GroupProperties::default(),
+        ));
+        let (engines, tmp_dir) = new_test_engines();
+        let fsm = new_test_peer_fsm(engines.clone(), &initial_region(1, 1, 1)).unwrap();
+        let peer = PeerStates::new(Applier::new_from_peer(&fsm), fsm);
+        (peer, new_test_raft_ctx(engines, None), tmp_dir)
+    }
+
+    fn new_test_apply_pool() -> FuturePool {
+        tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
+            .name_prefix("test-idle-peer-cleanup")
+            .thread_count(1, 1, 1)
+            .build_future_pool()
+    }
+
+    #[test]
+    fn test_stopped_peer_inbox_finishes_callbacks_and_forwards_store_messages() {
+        let (peer, mut ctx, _tmp_dir) = new_test_peer_and_context();
+        peer.peer_fsm.lock().unwrap().stop();
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+        ctx.global.router = RaftRouter::new(peer_sender, store_sender);
+        let (response_sender, response_receiver) = std::sync::mpsc::channel();
+        let command_sender = response_sender.clone();
+        let command = RaftCommand::new(
+            kvproto::raft_cmdpb::RaftCmdRequest::default(),
+            Default::default(),
+            Callback::write(Box::new(move |response| {
+                command_sender.send(response.response).unwrap();
+            })),
+        );
+        let engine_sender = response_sender.clone();
+        let mut inbox = PeerInbox::new(peer);
+        inbox.msgs = vec![
+            Box::new(PeerMsg::Tick),
+            Box::new(PeerMsg::RaftCommand(command)),
+            Box::new(PeerMsg::GenerateEngineChangeSet(
+                kvenginepb::ChangeSet::default(),
+                Callback::write(Box::new(move |response| {
+                    engine_sender.send(response.response).unwrap();
+                })),
+            )),
+            Box::new(PeerMsg::CasualMessage(CasualMessage::IngestFiles {
+                cs: kvenginepb::ChangeSet::default(),
+                callback: Callback::write(Box::new(move |response| {
+                    response_sender.send(response.response).unwrap();
+                })),
+            })),
+            Box::new(PeerMsg::StoreMsgForWakeUp(StoreMsg::DependentsEmpty(1))),
+            Box::new(PeerMsg::RaftMessage(
+                kvproto::raft_serverpb::RaftMessage::default(),
+            )),
+        ];
+        let pool = new_test_apply_pool();
+        inbox.process(&mut ctx, &pool, None);
+        assert!(inbox.msgs.is_empty());
+        for _ in 0..3 {
+            let response = response_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+            assert!(response.get_header().get_error().has_region_not_found());
+            assert_eq!(
+                response
+                    .get_header()
+                    .get_error()
+                    .get_region_not_found()
+                    .get_region_id(),
+                1
+            );
+        }
+        assert!(matches!(
+            store_receiver.try_recv().unwrap(),
+            StoreMsg::DependentsEmpty(1)
+        ));
+        assert!(matches!(
+            store_receiver.try_recv().unwrap(),
+            StoreMsg::RaftMessage(_)
+        ));
+        assert!(
+            peer_receiver.is_empty(),
+            "old messages must not reach a replacement peer"
+        );
+
+        // Repeated processing cannot retain even one periodic Tick.
+        for _ in 0..10 {
+            inbox.msgs.push(Box::new(PeerMsg::Tick));
+            inbox.process(&mut ctx, &pool, None);
+            assert!(inbox.msgs.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_stale_idle_wakeup_does_not_replace_current_peer() {
+        let (old_peer, ctx, _tmp_dir) = new_test_peer_and_context();
+        let current_fsm = crate::store::tests::new_test_peer_fsm(
+            ctx.global.engines.clone(),
+            &initial_region(1, 1, 1),
+        )
+        .unwrap();
+        let current_peer = PeerStates::new(Applier::new_from_peer(&current_fsm), current_fsm);
+        old_peer.peer_fsm.lock().unwrap().stop();
+
+        let (peer_sender, peer_receiver) = crate::raft_router_peer_channel(0);
+        let (store_sender, store_receiver) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_sender, store_sender);
+        let store_fsm = StoreFsm::new(store_receiver, &ctx.cfg);
+        let startup = StartupBatchState::new(&ctx.cfg, []);
+        let mut store_ctx =
+            StoreContext::new(ctx, Arc::new(Mutex::new(StoreMeta::new(0))), startup);
+        store_ctx.insert_peer(1, current_peer.clone());
+        store_ctx.idle_regions.insert(1);
+        store_ctx.set_peer_regular_tick(1, false);
+        let (io_sender, _io_receiver) = tikv_util::mpsc::unbounded();
+        let mut worker = RaftWorker::new(
+            store_ctx,
+            peer_receiver,
+            router,
+            io_sender,
+            store_fsm,
+            CpuUtilCollector::new("test-stale-wakeup".to_owned()).get_cpu_util_ref(),
+            new_test_apply_pool(),
+        );
+        let mut inboxes = Inboxes::new();
+        inboxes
+            .inboxes
+            .insert(1, PeerInbox::new(current_peer.clone()));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let command = RaftCommand::new(
+            kvproto::raft_cmdpb::RaftCmdRequest::default(),
+            Default::default(),
+            Callback::write(Box::new(move |response| {
+                sender.send(response.response).unwrap()
+            })),
+        );
+        let mut old_inbox = PeerInbox::new(old_peer);
+        old_inbox.msgs.push(Box::new(PeerMsg::RaftCommand(command)));
+        worker.append_msg(&mut inboxes, 1, Box::new(PeerMsg::WakeUp(old_inbox)));
+        assert!(Arc::ptr_eq(
+            &inboxes.inboxes[&1].peer.peer_fsm,
+            &current_peer.peer_fsm,
+        ));
+        assert!(worker.ctx.idle_regions.contains(&1));
+        assert!(
+            (0..PEER_SEGMENTS).all(|segment| !worker.ctx.active_tick_regions(segment).contains(&1))
+        );
+        assert_eq!(worker.batch_msg_count, 0);
+        let response = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(response.get_header().get_error().has_region_not_found());
+    }
+
+    #[test]
+    fn test_new_idle_handoff_replaces_stopped_inbox_before_its_tick() {
+        let (old_peer, ctx, _tmp_dir) = new_test_peer_and_context();
+        let current_fsm = crate::store::tests::new_test_peer_fsm(
+            ctx.global.engines.clone(),
+            &initial_region(1, 1, 1),
+        )
+        .unwrap();
+        let current_peer = PeerStates::new(Applier::new_from_peer(&current_fsm), current_fsm);
+        old_peer.peer_fsm.lock().unwrap().stop();
+        let weak_old_fsm = Arc::downgrade(&old_peer.peer_fsm);
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        let mut worker = RaftIdleWorker::new(ctx, receiver, new_test_apply_pool());
+        let (callback_sender, callback_receiver) = std::sync::mpsc::channel();
+        let mut old_inbox = PeerInbox::new(old_peer);
+        old_inbox
+            .msgs
+            .push(Box::new(PeerMsg::GenerateEngineChangeSet(
+                kvenginepb::ChangeSet::default(),
+                Callback::write(Box::new(move |response| {
+                    callback_sender.send(response.response).unwrap();
+                })),
+            )));
+        worker.idle_peers.insert(1, old_inbox);
+        worker.ticker.insert(1);
+        sender
+            .send((
+                1,
+                Box::new(PeerMsg::Idle(PeerInbox::new(current_peer.clone()))),
+            ))
+            .unwrap();
+        worker.receive_msgs(&mut HashSet::new()).unwrap();
+
+        assert_eq!(weak_old_fsm.strong_count(), 0);
+        assert!(Arc::ptr_eq(
+            &worker.idle_peers[&1].peer.peer_fsm,
+            &current_peer.peer_fsm,
+        ));
+        assert!(worker.idle_peers[&1].msgs.is_empty());
+        assert_eq!(worker.ticker.len, 1);
+        let response = callback_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(response.get_header().get_error().has_region_not_found());
+    }
 
     fn new_test_rf_engine() -> (rfengine::RfEngine, TempDir) {
         let tmp_dir = tempfile::tempdir().unwrap();
