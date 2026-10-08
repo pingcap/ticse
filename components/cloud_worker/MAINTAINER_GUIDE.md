@@ -616,13 +616,20 @@ Shared pool specifics:
   starts and owns images, resources, placement, environment and PVC templates.
 - The scaler requires both resources to exist and only patches the StatefulSet
   `scale` subresource. Missing resources are errors, never recreated by CSE.
-- Existing shared resources must be imported into deployment state before a CSE
-  upgrade. Dedicated task StatefulSets still use the startup-cached template.
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - The pool scales based on total running tasks and per-pod capacity, defaulting to
   zero minimum replicas after all pods are idle for `shared_idle_pod_expire_sec`.
+- `shared_pool_enabled` only controls admission of new shared tasks. After a
+  restart with it disabled, the scaler still discovers shared pods, rebuilds task
+  routing, serves existing tasks and handles task-prefix cleanup. New tasks use
+  local or dedicated workers.
+- A disabled pool drains to zero, ignoring `shared_min_replicas`, one empty pod
+  at a time from the highest ordinal after the idle timeout. Running tasks,
+  retained task results and failed task queries prevent scale-down. A missing
+  shared StatefulSet is allowed only when admission is disabled.
 - Deployment preserves `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`
-  so Kubernetes deletes PVCs for scaled-down replicas.
+  so Kubernetes deletes PVCs for scaled-down replicas. The scaler leaves the
+  StatefulSet and Service in place; dedicated workers still use the startup template.
 
 ### Per-task volume layout
 
