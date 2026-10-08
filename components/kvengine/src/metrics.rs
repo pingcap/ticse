@@ -126,6 +126,7 @@ make_static_metric! {
     pub label_enum IaIoType {
         remote_read,
         local_write,
+        local_delete,
     }
 
     pub struct IaIoThrottleDurationVec: Histogram {

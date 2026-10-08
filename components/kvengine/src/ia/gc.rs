@@ -257,6 +257,9 @@ impl IaGcRunner {
     }
 
     fn handle_temp(&self, path: &Path, entry: &DirEntry) -> Result<bool /* is_removed */> {
+        if self.ia_mgr.is_temp_file_active(path) {
+            return Ok(false);
+        }
         let metadata = try_exists!(entry.metadata()).ctx("gc.metadata")?;
         let modified_dur = metadata
             .modified()

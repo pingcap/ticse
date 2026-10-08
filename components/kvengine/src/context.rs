@@ -94,4 +94,11 @@ impl IaCtx {
             Self::Enabled(ia_mgr, _) => ia_mgr.transition_limiter(),
         }
     }
+
+    pub async fn shutdown_disk_cache(&self, deadline: Duration) -> bool {
+        match self {
+            Self::Enabled(ia_mgr, _) => ia_mgr.shutdown_disk_cache(deadline).await,
+            Self::Disabled(_) => true,
+        }
+    }
 }

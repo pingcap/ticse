@@ -10,7 +10,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -19,6 +19,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
@@ -28,7 +29,7 @@ use tikv_util::{
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore},
     task::{JoinError, JoinHandle},
 };
 use tracker::with_tls_tracker;
@@ -38,7 +39,7 @@ use crate::{
     dfs::{Dfs, FileType},
     ia::{
         flow_control::IaIoRateLimiter,
-        queue::S3FifoHandle,
+        queue::{CleanupCompletionSink, S3FifoHandle, S3FifoRuntimeContext},
         transition::TransitionLimiter,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
@@ -67,6 +68,458 @@ const CACHE_CAPACITY_RATIO_SCALE: u128 = 1_000_000_000_000_000;
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
+const DISK_CLEANUP_CONCURRENCY: usize = 2;
+const DISK_CLEANUP_FAST_RETRIES: u8 = 3;
+const DISK_CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
+const DISK_CACHE_ENABLED: u64 = 1;
+const DISK_CACHE_DRAINING: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Current background state of the IA disk-cache transition.
+pub enum DiskCacheTransition {
+    Stable,
+    Cleaning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Runtime state returned by the IA disk-cache control API.
+pub struct DiskCacheStatus {
+    pub runtime_enabled: bool,
+    pub enabled: bool,
+    pub generation: u64,
+    pub transition: DiskCacheTransition,
+    pub pending_cleanup_files: usize,
+    pub pending_cleanup_bytes: u64,
+    pub cleanup_inflight: usize,
+    pub cleanup_errors: u64,
+    pub cleanup_retries: u64,
+}
+
+#[derive(Clone)]
+pub(crate) struct DiskCacheControl {
+    mode: Arc<AtomicU64>,
+    cleanup: DiskCleanupCoordinator,
+    runtime_enabled: bool,
+}
+
+impl DiskCacheControl {
+    pub(crate) fn enabled(&self) -> bool {
+        self.mode.load(Ordering::Acquire) & DISK_CACHE_ENABLED != 0
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.mode.load(Ordering::Acquire) >> 2
+    }
+
+    fn set_enabled(&self, enabled: bool) -> u64 {
+        let enabled_bit = u64::from(enabled);
+        let mut current = self.mode.load(Ordering::Acquire);
+        loop {
+            let generation = (current >> 2) + 1;
+            let next = (generation << 2) | enabled_bit;
+            match self.mode.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return generation,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(crate) fn is_cleanup_pending(&self, ident: FileSegmentIdent) -> bool {
+        self.cleanup.contains(ident)
+    }
+
+    pub(crate) fn runtime_enabled(&self) -> bool {
+        self.runtime_enabled
+    }
+
+    pub(crate) fn request_drain(&self) {
+        let mut current = self.mode.load(Ordering::Acquire);
+        loop {
+            if current & DISK_CACHE_ENABLED != 0 {
+                return;
+            }
+            let next = current | DISK_CACHE_DRAINING;
+            match self.mode.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(crate) fn finish_drain_if_idle(&self, generation: u64, main_queue_empty: bool) {
+        if main_queue_empty && self.generation() == generation && !self.enabled() {
+            self.mode.fetch_and(!DISK_CACHE_DRAINING, Ordering::AcqRel);
+        }
+    }
+
+    fn status(&self) -> DiskCacheStatus {
+        let mode = self.mode.load(Ordering::Acquire);
+        self.cleanup.status(
+            self.runtime_enabled,
+            mode & DISK_CACHE_ENABLED != 0,
+            mode >> 2,
+            mode & DISK_CACHE_DRAINING != 0,
+        )
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    #[allow(dead_code)]
+    pub(crate) fn new_for_test(cleanup: DiskCleanupCoordinator) -> Self {
+        Self {
+            mode: Arc::new(AtomicU64::new(1)),
+            cleanup,
+            runtime_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CleanupTask {
+    ident: FileSegmentIdent,
+    generation: u64,
+    retries: u8,
+}
+
+struct CleanupQueue {
+    queue: std::collections::VecDeque<CleanupTask>,
+    pending: std::collections::HashSet<FileSegmentIdent>,
+}
+
+struct DiskCleanupInner {
+    queue: Mutex<CleanupQueue>,
+    notify: Arc<Notify>,
+    shutdown: AtomicBool,
+    pending_bytes: AtomicU64,
+    inflight: AtomicUsize,
+    errors: AtomicU64,
+    retries: AtomicU64,
+    max_pending_files: usize,
+    max_pending_bytes: u64,
+    worker_handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DiskCleanupCoordinator {
+    inner: Arc<DiskCleanupInner>,
+}
+
+pub(crate) struct CleanupReservation {
+    coordinator: DiskCleanupCoordinator,
+    ident: FileSegmentIdent,
+    submitted: bool,
+}
+
+impl CleanupReservation {
+    pub(crate) fn submit(mut self, generation: u64) -> bool {
+        if self.coordinator.inner.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        self.coordinator.submit_reserved(self.ident, generation);
+        self.submitted = true;
+        true
+    }
+}
+
+impl Drop for CleanupReservation {
+    fn drop(&mut self) {
+        if !self.submitted {
+            self.coordinator.cancel_reserved(self.ident);
+        }
+    }
+}
+
+impl DiskCleanupCoordinator {
+    pub(crate) fn new(
+        segment_ctx: SegmentDataContext,
+        io_limiter: IaIoRateLimiter,
+        runtime: WorkerPoolHandle,
+        completion: CleanupCompletionSink,
+        max_pending_bytes: u64,
+        segment_size: i64,
+    ) -> Self {
+        let active = max_pending_bytes > 0
+            && (!segment_ctx.main_store.main_paths().is_empty()
+                || cfg!(any(test, feature = "testexport")));
+        let max_pending_files = (max_pending_bytes / segment_size.max(1) as u64)
+            .max(1)
+            .min(usize::MAX as u64) as usize;
+        let inner = Arc::new(DiskCleanupInner {
+            queue: Mutex::new(CleanupQueue {
+                queue: Default::default(),
+                pending: Default::default(),
+            }),
+            notify: Arc::new(Notify::new()),
+            shutdown: AtomicBool::new(false),
+            pending_bytes: AtomicU64::new(0),
+            inflight: AtomicUsize::new(0),
+            errors: AtomicU64::new(0),
+            retries: AtomicU64::new(0),
+            max_pending_files,
+            max_pending_bytes,
+            worker_handles: Mutex::new(Vec::with_capacity(DISK_CLEANUP_CONCURRENCY)),
+        });
+        if !active {
+            return Self { inner };
+        }
+
+        let weak_inner = Arc::downgrade(&inner);
+        for _ in 0..DISK_CLEANUP_CONCURRENCY {
+            let weak_inner = weak_inner.clone();
+            let ctx = segment_ctx.clone();
+            let io_limiter = io_limiter.clone();
+            let completion = completion.clone();
+            let runtime = runtime.clone();
+            let worker_runtime = runtime.clone();
+            let handle = runtime.spawn(async move {
+                loop {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    if inner.shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let notify = inner.notify.clone();
+                    let notified = notify.notified();
+                    let task = inner.queue.lock().queue.pop_front();
+                    drop(inner);
+                    let Some(task) = task else {
+                        notified.await;
+                        continue;
+                    };
+                    drop(notified);
+                    drop(notify);
+
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    inner.inflight.fetch_add(1, Ordering::AcqRel);
+                    drop(inner);
+
+                    let ctx = ctx.clone();
+                    let io_limiter = io_limiter.clone();
+                    let result = worker_runtime
+                        .spawn_blocking(move || {
+                            // Deletes have an independent bucket so cleanup
+                            // cannot consume the save-write budget.
+                            let charge = io_limiter.throttle_local_delete(task.ident.size());
+                            let result = ctx.remove_from_main_store(task.ident);
+                            if matches!(result, Ok(Some(()))) {
+                                charge.commit();
+                            }
+                            result
+                        })
+                        .await;
+
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    inner.inflight.fetch_sub(1, Ordering::AcqRel);
+                    match result {
+                        Ok(Ok(_)) => {
+                            if !completion.complete(task.ident) {
+                                let mut queue = inner.queue.lock();
+                                if queue.pending.remove(&task.ident) {
+                                    inner
+                                        .pending_bytes
+                                        .fetch_sub(task.ident.size(), Ordering::AcqRel);
+                                }
+                            }
+                        }
+                        Ok(Err(err)) if task.retries < DISK_CLEANUP_FAST_RETRIES => {
+                            inner.errors.fetch_add(1, Ordering::Relaxed);
+                            inner.retries.fetch_add(1, Ordering::Relaxed);
+                            let retry_task = CleanupTask {
+                                retries: task.retries + 1,
+                                ..task
+                            };
+                            error!("ia disk cleanup retry"; "ident" => %task.ident, "generation" => task.generation, "retry" => task.retries + 1, "err" => ?err);
+                            tokio::time::sleep(DISK_CLEANUP_RETRY_DELAY).await;
+                            if let Some(inner) = weak_inner.upgrade() {
+                                if !inner.shutdown.load(Ordering::Acquire) {
+                                    inner.queue.lock().queue.push_back(retry_task);
+                                    inner.notify.notify_one();
+                                }
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            inner.errors.fetch_add(1, Ordering::Relaxed);
+                            error!("ia disk cleanup failed"; "ident" => %task.ident, "generation" => task.generation, "err" => ?err);
+                            tokio::time::sleep(DISK_CLEANUP_RETRY_DELAY).await;
+                            if let Some(inner) = weak_inner.upgrade() {
+                                if !inner.shutdown.load(Ordering::Acquire) {
+                                    inner.queue.lock().queue.push_back(CleanupTask {
+                                        retries: 0,
+                                        ..task
+                                    });
+                                    inner.notify.notify_one();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            inner.errors.fetch_add(1, Ordering::Relaxed);
+                            error!("ia disk cleanup task failed"; "ident" => %task.ident, "generation" => %task.generation, "err" => ?err);
+                            tokio::time::sleep(DISK_CLEANUP_RETRY_DELAY).await;
+                            if let Some(inner) = weak_inner.upgrade() {
+                                if !inner.shutdown.load(Ordering::Acquire) {
+                                    inner.queue.lock().queue.push_back(CleanupTask {
+                                        retries: 0,
+                                        ..task
+                                    });
+                                    inner.notify.notify_one();
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            inner.worker_handles.lock().push(handle);
+        }
+        Self { inner }
+    }
+
+    /// Stop accepting cleanup work and wait for workers up to `deadline`.
+    ///
+    /// Blocking unlink operations cannot be cancelled safely. The deadline
+    /// therefore bounds the async worker join and leaves any still-running
+    /// blocking operation for the runtime's normal shutdown/reconciliation
+    /// path.
+    pub(crate) async fn shutdown(&self, deadline: Duration) -> bool {
+        self.inner.shutdown.store(true, Ordering::Release);
+        self.inner.notify.notify_waiters();
+        let handles = std::mem::take(&mut *self.inner.worker_handles.lock());
+        let wait = async move {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        };
+        tokio::time::timeout(deadline, wait).await.is_ok()
+    }
+
+    /// Try to submit a deletion without exceeding the cleanup budget.
+    ///
+    /// A `false` result is backpressure: callers must keep the segment in the
+    /// FIFO rather than dropping its logical state and creating an untracked
+    /// orphan file.
+    pub(crate) fn enqueue(&self, ident: FileSegmentIdent, generation: u64) -> bool {
+        let Some(reservation) = self.try_reserve(ident) else {
+            return false;
+        };
+        reservation.submit(generation);
+        true
+    }
+
+    pub(crate) fn try_reserve(&self, ident: FileSegmentIdent) -> Option<CleanupReservation> {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut queue = self.inner.queue.lock();
+        if queue.pending.contains(&ident) {
+            return None;
+        }
+        queue.pending.insert(ident);
+        let over_files = queue.pending.len() > self.inner.max_pending_files;
+        let over_bytes = self
+            .inner
+            .pending_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(ident.size())
+            > self.inner.max_pending_bytes;
+        if over_files || over_bytes {
+            queue.pending.remove(&ident);
+            return None;
+        }
+        self.inner
+            .pending_bytes
+            .fetch_add(ident.size(), Ordering::AcqRel);
+        drop(queue);
+        Some(CleanupReservation {
+            coordinator: self.clone(),
+            ident,
+            submitted: false,
+        })
+    }
+
+    fn submit_reserved(&self, ident: FileSegmentIdent, generation: u64) {
+        self.inner.queue.lock().queue.push_back(CleanupTask {
+            ident,
+            generation,
+            retries: 0,
+        });
+        self.inner.notify.notify_one();
+    }
+
+    fn cancel_reserved(&self, ident: FileSegmentIdent) {
+        let mut queue = self.inner.queue.lock();
+        if queue.pending.remove(&ident) {
+            self.inner
+                .pending_bytes
+                .fetch_sub(ident.size(), Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn contains(&self, ident: FileSegmentIdent) -> bool {
+        self.inner.queue.lock().pending.contains(&ident)
+    }
+
+    pub(crate) fn finish(&self, ident: FileSegmentIdent) {
+        let mut queue = self.inner.queue.lock();
+        if queue.pending.remove(&ident) {
+            self.inner
+                .pending_bytes
+                .fetch_sub(ident.size(), Ordering::AcqRel);
+        }
+    }
+
+    fn status(
+        &self,
+        runtime_enabled: bool,
+        enabled: bool,
+        generation: u64,
+        drain_requested: bool,
+    ) -> DiskCacheStatus {
+        let queue = self.inner.queue.lock();
+        DiskCacheStatus {
+            runtime_enabled,
+            enabled,
+            generation,
+            transition: if drain_requested || !queue.pending.is_empty() {
+                DiskCacheTransition::Cleaning
+            } else {
+                DiskCacheTransition::Stable
+            },
+            pending_cleanup_files: queue.pending.len(),
+            pending_cleanup_bytes: self.inner.pending_bytes.load(Ordering::Acquire),
+            cleanup_inflight: self.inner.inflight.load(Ordering::Acquire),
+            cleanup_errors: self.inner.errors.load(Ordering::Acquire),
+            cleanup_retries: self.inner.retries.load(Ordering::Acquire),
+        }
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn idle(&self) -> bool {
+        let queue = self.inner.queue.lock();
+        queue.pending.is_empty() && self.inner.inflight.load(Ordering::Acquire) == 0
+    }
+}
+
+impl Drop for DiskCleanupCoordinator {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.inner) == 1 {
+            self.inner.shutdown.store(true, Ordering::Release);
+            self.inner.notify.notify_waiters();
+        }
+    }
+}
 
 /// Requests cancellation on drop. The task owns its resources until it stops.
 struct AbortOnDrop<T>(JoinHandle<T>);
@@ -291,6 +744,12 @@ pub struct IaManagerOptions {
     pub transition_max_throughput: ReadableSize,
     pub transition_max_regions: usize,
     pub transition_wait_timeout: Duration,
+
+    /// Enables the cloud-worker-only runtime disk-cache control path.
+    ///
+    /// Keep this opt-in so regular TiKV IA managers retain their existing
+    /// eviction and lifecycle behavior.
+    pub runtime_disk_cache_enabled: bool,
 }
 
 impl IaManagerOptions {
@@ -393,6 +852,26 @@ impl IaManager {
             segments: segments.clone(),
             main_store: main_store.clone(),
         };
+        let cleanup_completion = CleanupCompletionSink::default();
+        let cleanup_capacity = if opts.runtime_disk_cache_enabled {
+            main_queue_max_cap.max(0) as u64
+        } else {
+            0
+        };
+        let cleanup = DiskCleanupCoordinator::new(
+            segment_data_ctx.clone(),
+            io_limiter.clone(),
+            runtime.handle(),
+            cleanup_completion.clone(),
+            cleanup_capacity,
+            opts.segment_size,
+        );
+        let disk_cache = DiskCacheControl {
+            mode: Arc::new(AtomicU64::new(1)),
+            cleanup: cleanup.clone(),
+            runtime_enabled: opts.runtime_disk_cache_enabled,
+        };
+        let disk_cache_for_core = disk_cache.clone();
 
         let (small_queue_cap, main_queue_cap) = if opts.dynamic_capacity {
             (
@@ -411,6 +890,11 @@ impl IaManager {
             opts.freq_update_interval,
             runtime.handle(),
             segment_data_ctx,
+            S3FifoRuntimeContext {
+                disk_cache,
+                cleanup,
+                cleanup_completion,
+            },
         );
 
         let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
@@ -433,6 +917,7 @@ impl IaManager {
             small_queue_cap,
             main_queue_cap,
             fifo,
+            disk_cache: disk_cache_for_core,
             dfs_concurrency,
             dfs_keyspace_concurrency: Default::default(),
             local_segment_memory_limiter,
@@ -499,6 +984,7 @@ pub struct IaManagerCore {
     small_queue_cap: Arc<AtomicI64>,
     main_queue_cap: Arc<AtomicI64>,
     fifo: S3FifoHandle,
+    disk_cache: DiskCacheControl,
 
     dfs_concurrency: Arc<Semaphore>,
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
@@ -515,6 +1001,37 @@ pub struct IaManagerCore {
 }
 
 impl IaManagerCore {
+    /// Enable or disable new disk-backed IA writes at runtime.
+    pub fn set_disk_cache_enabled(&self, enabled: bool) -> Result<DiskCacheStatus> {
+        if !self.disk_cache.runtime_enabled() {
+            return Err(Error::IaMgr(
+                "runtime disk-cache control is not enabled for this IA manager".to_string(),
+            ));
+        }
+        if self.disk_cache.enabled() == enabled {
+            return Ok(self.disk_cache.status());
+        }
+        let generation = self.disk_cache.set_enabled(enabled);
+        if !enabled {
+            self.disk_cache.request_drain();
+            self.fifo.drain_disk(generation)?;
+        }
+        Ok(self.disk_cache.status())
+    }
+
+    pub fn disk_cache_status(&self) -> DiskCacheStatus {
+        if !self.disk_cache.enabled() && self.fifo.main_queue_size() == Some(0) {
+            self.disk_cache
+                .finish_drain_if_idle(self.disk_cache.generation(), true);
+        }
+        self.disk_cache.status()
+    }
+
+    /// Stop runtime disk-cache cleanup before the owning runtime shuts down.
+    pub async fn shutdown_disk_cache(&self, deadline: Duration) -> bool {
+        self.disk_cache.cleanup.shutdown(deadline).await
+    }
+
     pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
         self.runtime.enter()
     }
@@ -989,6 +1506,10 @@ impl IaManagerCore {
         self.main_store.main_paths()
     }
 
+    pub(crate) fn is_temp_file_active(&self, path: &Path) -> bool {
+        self.main_store.is_temp_file_active(path)
+    }
+
     pub fn access_table_meta(&self, file_id: u64) -> bool /* should_set_mtime */ {
         match self.table_metas.entry(file_id) {
             dashmap::mapref::entry::Entry::Vacant(e) => {
@@ -1060,6 +1581,29 @@ impl IaManagerCore {
         disk_cap: AbsoluteOrPercentSize,
     ) -> Result<()> {
         self.update_cache_capacity_config(Some(mem_cap), Some(disk_cap), None, None)
+    }
+
+    /// Apply a cloud worker's memory-cache capacity without a data-size report.
+    ///
+    /// The worker's config reload loop serializes updates. Admission grows
+    /// before the new queue capacity is published and retains its high-water
+    /// mark on shrink; FIFO trims cached entries asynchronously. Disk capacity
+    /// and the runtime disk switch are unchanged.
+    pub fn update_memory_cache_capacity(&self, mem_cap: AbsoluteOrPercentSize) -> Result<()> {
+        if !self.disk_cache.runtime_enabled() || self.opts.dynamic_capacity {
+            return Err(Error::IaMgr(
+                "immediate memory-cache updates require a fixed-capacity cloud-worker IA manager"
+                    .to_string(),
+            ));
+        }
+        let cap = Self::cache_cap_to_i64("ia.mem-cap", mem_cap.as_memory_size())?;
+        if cap == self.opts.mem_cap.load() && cap == self.small_queue_cap.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        self.grow_local_segment_memory_cap(cap)?;
+        self.opts.mem_cap.store(cap);
+        self.set_queue_caps(cap, self.main_queue_cap.load(Ordering::Relaxed));
+        Ok(())
     }
 
     fn update_cache_capacity_config(
@@ -1339,7 +1883,7 @@ impl IaManager {
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
             let pending_tasks = self.fifo.flush_tasks().await?;
-            if pending_tasks == 0 {
+            if pending_tasks == 0 && self.disk_cache.cleanup.idle() {
                 return Ok(());
             }
             tikv_util::retry::sleep_async(Duration::from_millis(100)).await;
@@ -1372,6 +1916,14 @@ impl IaManager {
 
 #[cfg(test)]
 impl SegmentDataContext {
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn contains_main_store(&self, ident: FileSegmentIdent) -> Result<bool> {
+        Ok(self
+            .main_store
+            .handle(ident.file_id, &ident.local_filename())?
+            .is_some())
+    }
+
     pub(crate) fn set_segment_data_for_test(
         &self,
         ident: FileSegmentIdent,
@@ -1506,6 +2058,83 @@ pub mod tests {
         gate: Semaphore,
         completed: AtomicUsize,
         dropped: AtomicUsize,
+    }
+
+    #[test]
+    fn test_disk_cache_runtime_toggle_drains_existing_main_entries() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 10,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![dir.path().to_path_buf()],
+                    cap: 100,
+                },
+            })
+            .segment_size(1)
+            .dynamic_capacity(false)
+            .runtime_disk_cache_enabled(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(
+            options,
+            Arc::new(InMemFs::new()),
+            None,
+            WorkerPool::from(runtime.handle().clone()),
+        )
+        .unwrap();
+        let ident = FileSegmentIdent::new(42, 0, 1);
+        mgr.core
+            .main_store
+            .save(
+                ident.file_id,
+                &ident.local_filename(),
+                Bytes::from_static(b"x"),
+            )
+            .unwrap();
+        mgr.core
+            .segments
+            .set_segment_data(ident, FileSegmentData::InStore);
+        mgr.core.fifo.read(ident, true).unwrap();
+        runtime
+            .block_on(mgr.flush_tasks(Duration::from_secs(1)))
+            .unwrap();
+
+        let status = mgr.set_disk_cache_enabled(false).unwrap();
+        assert!(!status.enabled);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if mgr.disk_cache_status().pending_cleanup_files == 0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        runtime
+            .block_on(mgr.flush_tasks(Duration::from_secs(1)))
+            .unwrap();
+        assert!(!mgr.contains_segment(ident));
+        assert!(
+            mgr.core
+                .main_store
+                .handle(ident.file_id, &ident.local_filename())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            mgr.disk_cache_status().transition,
+            DiskCacheTransition::Stable
+        );
+
+        assert!(mgr.set_disk_cache_enabled(true).unwrap().enabled);
     }
 
     struct CountReadDrop<'a>(&'a AtomicUsize);
@@ -2717,6 +3346,126 @@ pub mod tests {
     }
 
     #[test]
+    fn test_worker_memory_capacity_resize_preserves_disk_mode_and_pinned_reads() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from_static(b"abcd"),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 2,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .runtime_disk_cache_enabled(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.handle().clone().into()).unwrap();
+
+        // Grow admission before serving reads that exceed the old queue cap.
+        let permit = mgr
+            .core
+            .local_segment_memory_limiter
+            .clone()
+            .try_acquire_many_owned(4)
+            .unwrap();
+        mgr.update_memory_cache_capacity(4_u64.into()).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (4, 100));
+        assert_eq!(mgr.core.local_segment_memory_limiter.available_permits(), 4);
+        drop(permit);
+        assert!(mgr.disk_cache_status().enabled);
+        mgr.set_disk_cache_enabled(false).unwrap();
+        runtime
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        let mode = mgr.disk_cache_status();
+
+        // A repeated reload must not add permits or toggle the disk mode.
+        mgr.update_memory_cache_capacity(4_u64.into()).unwrap();
+        assert_eq!(mgr.core.local_segment_memory_limiter.available_permits(), 8);
+        let ident = FileSegmentIdent::new(1, 0, 4);
+        let handle = runtime
+            .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
+            .unwrap();
+        runtime
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(mgr.core.segments.memory_size(), 4);
+        let pinned_data = mgr.core.segments.get_segment(ident).unwrap();
+
+        // Shrink evicts cached bytes without invalidating an active reader.
+        mgr.update_memory_cache_capacity(1_u64.into()).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (1, 100));
+        runtime
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(mgr.core.segments.memory_size(), 0);
+        assert_eq!(mgr.core.local_segment_memory_cap(), 8);
+        assert_eq!(mgr.core.local_segment_memory_limiter.available_permits(), 4);
+        assert_eq!(mgr.disk_cache_status(), mode);
+        let file = handle.into_inner();
+        let mut bytes = [0; 4];
+        file.read_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"abcd");
+        drop(file);
+        drop(pinned_data);
+        assert_eq!(mgr.core.local_segment_memory_limiter.available_permits(), 8);
+
+        // An already-published desired value still needs to reach the queue.
+        mgr.update_cache_capacity(3_u64.into(), 100_u64.into())
+            .unwrap();
+        mgr.update_memory_cache_capacity(3_u64.into()).unwrap();
+        assert_eq!(mgr.cache_queue_capacities(), (3, 100));
+    }
+
+    #[test]
+    fn test_worker_memory_capacity_rejects_invalid_updates_without_mutation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .runtime_disk_cache_enabled(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+        for cap in [0, u64::MAX, Semaphore::MAX_PERMITS as u64] {
+            assert!(mgr.update_memory_cache_capacity(cap.into()).is_err());
+            assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
+            assert_eq!(mgr.opts.mem_cap.load(), 100);
+            assert_eq!(mgr.core.local_segment_memory_cap(), 200);
+            assert_eq!(
+                mgr.core.local_segment_memory_limiter.available_permits(),
+                200
+            );
+            assert!(mgr.disk_cache_status().enabled);
+        }
+    }
+
+    #[test]
     fn test_cache_capacity_updates_apply_only_on_data_size_report() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -2743,6 +3492,7 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
 
+        assert!(mgr.update_memory_cache_capacity(120_u64.into()).is_err());
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
 
@@ -2804,6 +3554,7 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
 
+        assert!(mgr.update_memory_cache_capacity(30_u64.into()).is_err());
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
 

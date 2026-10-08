@@ -1408,13 +1408,16 @@ Why:
   `cache-cap-to-total-data-size-ratio`, then scale the small target
   proportionally. When disabled, reports ignore data size and ratio and use the
   configured memory and disk capacities as the queue targets. Cloud worker does
-  not run the reporting task and therefore keeps its fixed startup caps.
+  not run the reporting task; its serialized config-file reload applies memory
+  capacity directly through `update_memory_cache_capacity`, preserving disk caps
+  and disk mode on the existing manager.
 - Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
   `cache-capacity-shrink-step` updates write individual atomic fields in
   `IaManagerOptions`. A report may observe a mixture of old and new fields;
   subsequent reports pick up the remaining updates. The periodic data-size
-  reporter is the sole runtime writer of live caps, memory admission, trim
-  requests, and the IA manifest.
+  reporter applies live caps, memory admission, trim requests, and the IA manifest
+  in the engine. Fixed-capacity cloud-worker managers reuse admission growth and
+  queue trim for memory-only reloads, without requiring a disk sample.
 - The options builder resolves `IaCapacity` into memory/disk limits and store
   paths without filesystem IO. Disk percentages remain unresolved in options;
   online validation does not depend on a disk sample. The existing rfstore
@@ -1444,7 +1447,7 @@ Why:
   Startup and online updates both reject non-finite or negative ratios. Online
   ratio updates are retained but remain inert while `dynamic-capacity` is
   disabled.
-- Online memory-cap updates must be at least `64 * segment-size`, matching the
+- TiKV online memory-cap updates must be at least `64 * segment-size`, matching the
   dynamic small-queue floor. Startup keeps the existing behavior, and a
   disk-only update does not revalidate an unchanged memory cap.
 - Online cap updates require IA to be enabled at startup; they cannot enable a
@@ -1458,7 +1461,7 @@ Why:
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
   loading and trigger eviction even when the small queue is full. Admission
-  grows when the periodic reporter applies a memory-cap increase but remains
+  grows when a capacity update applies a memory-cap increase but remains
   at its high-water mark after decreases; active S3-FIFO trimming enforces the
   lower live cache cap without revoking in-use permits.
 - Dropping a DFS segment-read waiter requests cancellation of its spawned
@@ -1466,6 +1469,18 @@ Why:
   charge until it actually stops. Successful reads commit the charge. Failed or
   cancelled reads refund it. Completed results carry the memory permit with
   the bytes until cache admission or drop, even if cancellation races completion.
+- The runtime disk-cache switch is owned by `IaManager`, but logical state
+  changes remain on the S3-FIFO thread. Disabling the switch stops new disk
+  promotions and drains the main queue in bounded batches; existing small-queue
+  entries remain memory-backed.
+- Physical segment removal is enabled only for cloud-worker IA. Its cleanup
+  queue is bounded by the main-queue byte/file budget and uses two worker
+  tasks; FIFO backpressure keeps unsubmitted segments in the logical queue.
+  A pending segment cannot be saved again until its removal completion returns
+  to the FIFO thread. Save completions carry their starting generation, so a
+  save that crosses a toggle is discarded and cleaned up instead of being
+  published as a new disk entry. Cloud-worker shutdown joins cleanup workers
+  before the runtime shutdown deadline.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1632,8 +1647,10 @@ Why:
     DFS clients are constructed.
 - `RemoteCachedDfs` treats admission HTTP 503 as a cache miss and falls back to
   its inner DFS.
-- IA has separate remote-read and local-write throughput limiters under `ia`.
-  Use those when the goal is to protect online traffic by slowing IA without
+- IA has separate remote-read, local-write, and cleanup-delete throughput
+  limiters under `ia`. Cleanup deletes use the local-write rate as their cap
+  but consume a separate bucket and metric, so cleanup cannot delay saves.
+  Use these when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.
 - IA to Standard transition reads use an extra file-level limiter before DFS
   load memory is acquired, so throttling does not hold DFS load memory while

@@ -5,7 +5,7 @@ use std::{
     fs,
     io::Write,
     os::unix::fs::FileExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -59,6 +59,11 @@ pub trait LocalStore: Send + Sync {
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
 
+    /// Whether a temporary path belongs to an active save operation.
+    fn is_temp_file_active(&self, _path: &Path) -> bool {
+        false
+    }
+
     /// Get a handle to hold the underlying data from being removed.
     fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>>;
 }
@@ -108,6 +113,7 @@ macro_rules! try_some {
 pub struct LocalFileStore {
     dirs: Vec<PathBuf>,
     fd_cache: Arc<Cache<String, Arc<std::fs::File>>>,
+    active_temps: Arc<DashMap<PathBuf, ()>>,
     io_limiter: IaIoRateLimiter,
 }
 
@@ -125,6 +131,7 @@ impl LocalFileStore {
         Self {
             dirs,
             fd_cache,
+            active_temps: Arc::new(DashMap::new()),
             io_limiter,
         }
     }
@@ -197,18 +204,28 @@ impl LocalStore for LocalFileStore {
         );
         let dir = get_local_dir(&self.dirs, file_id);
         let tmp_path = dir.join(tmp_filename);
-        let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
-
-        let local_write_charge = self.io_limiter.throttle_local_write(data.len() as u64);
-        f.write_all(&data)
-            .table_ctx(file_id, format!("write_tmp.{key}"))?;
-        f.sync_data()
-            .table_ctx(file_id, format!("sync_tmp.{key}"))?;
-
         let path = dir.join(key);
-        fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
-        record_local_dir_sync_success(dir);
-        local_write_charge.commit();
+        self.active_temps.insert(tmp_path.clone(), ());
+        let result: Result<()> = (|| {
+            let mut f =
+                fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
+
+            let local_write_charge = self.io_limiter.throttle_local_write(data.len() as u64);
+            f.write_all(&data)
+                .table_ctx(file_id, format!("write_tmp.{key}"))?;
+            f.sync_data()
+                .table_ctx(file_id, format!("sync_tmp.{key}"))?;
+
+            fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
+            record_local_dir_sync_success(dir);
+            local_write_charge.commit();
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        self.active_temps.remove(&tmp_path);
+        result?;
 
         debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
         Ok(())
@@ -233,6 +250,10 @@ impl LocalStore for LocalFileStore {
         self.fd_cache.remove(key);
         try_fs!(std::fs::remove_file(path)).table_ctx(file_id, format!("remove.{key}"))?;
         Ok(Some(()))
+    }
+
+    fn is_temp_file_active(&self, path: &Path) -> bool {
+        self.active_temps.contains_key(path)
     }
 
     fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>> {
@@ -405,6 +426,7 @@ pub struct IaManagerOptionsBuilder {
     transition_max_throughput: Option<ReadableSize>,
     transition_max_regions: Option<usize>,
     transition_wait_timeout: Option<Duration>,
+    runtime_disk_cache_enabled: bool,
 }
 
 impl IaManagerOptionsBuilder {
@@ -487,6 +509,12 @@ impl IaManagerOptionsBuilder {
         self.transition_max_throughput = Some(max_throughput);
         self.transition_max_regions = Some(max_regions);
         self.transition_wait_timeout = Some(wait_timeout);
+        self
+    }
+
+    /// Enable the runtime disk-cache toggle used by cloud workers.
+    pub fn runtime_disk_cache_enabled(mut self, enabled: bool) -> Self {
+        self.runtime_disk_cache_enabled = enabled;
         self
     }
 
@@ -596,6 +624,7 @@ impl IaManagerOptionsBuilder {
                 .unwrap_or(TRANSITION_MAX_THROUGHPUT_DEF),
             transition_max_regions,
             transition_wait_timeout,
+            runtime_disk_cache_enabled: self.runtime_disk_cache_enabled,
         };
         Ok(options)
     }

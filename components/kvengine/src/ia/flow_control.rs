@@ -22,6 +22,7 @@ pub(crate) struct IaIoCharge {
 enum IaIoType {
     RemoteRead,
     LocalWrite,
+    LocalDelete,
 }
 
 impl IaIoCharge {
@@ -39,6 +40,9 @@ impl IaIoCharge {
         match self.kind {
             IaIoType::RemoteRead => ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.inc_by(self.bytes),
             IaIoType::LocalWrite => ENGINE_IA_IO_THROUGHPUT_BYTES.local_write.inc_by(self.bytes),
+            IaIoType::LocalDelete => ENGINE_IA_IO_THROUGHPUT_BYTES
+                .local_delete
+                .inc_by(self.bytes),
         }
     }
 }
@@ -55,6 +59,7 @@ impl Drop for IaIoCharge {
 pub(crate) struct IaIoRateLimiter {
     remote_read: Arc<Limiter>,
     local_write: Arc<Limiter>,
+    local_delete: Arc<Limiter>,
 }
 
 impl IaIoRateLimiter {
@@ -74,6 +79,7 @@ impl IaIoRateLimiter {
         let limiter = Self {
             remote_read: Self::new_limiter(remote_read_max_throughput, refill_period),
             local_write: Self::new_limiter(local_write_max_throughput, refill_period),
+            local_delete: Self::new_limiter(local_write_max_throughput, refill_period),
         };
         limiter.record_remote_read_cap(remote_read_max_throughput);
         limiter.record_local_write_cap(local_write_max_throughput);
@@ -97,6 +103,11 @@ impl IaIoRateLimiter {
     pub(crate) fn update_local_write(&self, local_write_max_throughput: ReadableSize) {
         self.record_local_write_cap(local_write_max_throughput);
         Self::update_limiter("local write", &self.local_write, local_write_max_throughput);
+        Self::update_limiter(
+            "local delete",
+            &self.local_delete,
+            local_write_max_throughput,
+        );
     }
 
     pub(crate) async fn throttle_remote_read(&self, bytes: u64) -> IaIoCharge {
@@ -120,6 +131,19 @@ impl IaIoRateLimiter {
             std::thread::sleep(duration);
             ENGINE_IA_IO_THROTTLE_DURATION
                 .local_write
+                .observe(duration.as_secs_f64());
+        }
+        charge
+    }
+
+    pub(crate) fn throttle_local_delete(&self, bytes: u64) -> IaIoCharge {
+        let limiter = self.local_delete.clone();
+        let duration = limiter.consume_duration(bytes as usize);
+        let charge = IaIoCharge::new(limiter, IaIoType::LocalDelete, bytes);
+        if !duration.is_zero() {
+            std::thread::sleep(duration);
+            ENGINE_IA_IO_THROTTLE_DURATION
+                .local_delete
                 .observe(duration.as_secs_f64());
         }
         charge
@@ -168,6 +192,9 @@ impl IaIoRateLimiter {
     fn record_local_write_cap(&self, max_throughput: ReadableSize) {
         ENGINE_IA_IO_THROUGHPUT_CAP
             .local_write
+            .set(max_throughput.0 as i64);
+        ENGINE_IA_IO_THROUGHPUT_CAP
+            .local_delete
             .set(max_throughput.0 as i64);
     }
 

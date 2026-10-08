@@ -7,14 +7,13 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
 };
 
-use bytes::Bytes;
 use tikv_util::{
     sys::thread::StdThreadBuildWrapper, time::UnixSecs, worker_pool::WorkerPoolHandle,
 };
@@ -23,8 +22,8 @@ use tikv_util::{
 use crate::ia::debug::*;
 use crate::{
     ia::{
-        manager::SegmentDataContext,
-        types::{FileSegmentData, FileSegmentIdent},
+        manager::{DiskCacheControl, DiskCleanupCoordinator, SegmentDataContext},
+        types::{FileSegmentData, FileSegmentIdent, InMemSegmentData},
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
@@ -41,6 +40,38 @@ pub(crate) struct S3FifoHandle {
     restore_finished: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
+pub(crate) struct CleanupCompletionSink {
+    task_tx: Arc<OnceLock<crossbeam::channel::Sender<FifoTask>>>,
+}
+
+impl Default for CleanupCompletionSink {
+    fn default() -> Self {
+        Self {
+            task_tx: Arc::new(OnceLock::new()),
+        }
+    }
+}
+
+impl CleanupCompletionSink {
+    fn install(&self, task_tx: crossbeam::channel::Sender<FifoTask>) {
+        let _ = self.task_tx.set(task_tx);
+    }
+
+    pub(crate) fn complete(&self, ident: FileSegmentIdent) -> bool {
+        self.task_tx
+            .get()
+            .is_some_and(|task_tx| task_tx.send(FifoTask::CleanupFinished(ident)).is_ok())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct S3FifoRuntimeContext {
+    pub(crate) disk_cache: DiskCacheControl,
+    pub(crate) cleanup: DiskCleanupCoordinator,
+    pub(crate) cleanup_completion: CleanupCompletionSink,
+}
+
 impl S3FifoHandle {
     /// `small_cap` can be `0` to disable small queue for test.
     pub(crate) fn new(
@@ -50,8 +81,10 @@ impl S3FifoHandle {
         freq_update_interval: Duration,
         runtime: WorkerPoolHandle,
         segment_data_ctx: SegmentDataContext,
+        runtime_context: S3FifoRuntimeContext,
     ) -> Self {
         let (task_tx, task_rx) = crossbeam::channel::unbounded();
+        runtime_context.cleanup_completion.install(task_tx.clone());
         let task_tx_clone = task_tx.clone();
         let main_queue_size = Arc::new(AtomicI64::new(0));
         let queue_size = main_queue_size.clone();
@@ -67,6 +100,7 @@ impl S3FifoHandle {
                     task_rx,
                     runtime,
                     segment_data_ctx,
+                    runtime_context,
                 );
                 fifo.queue_state.main_queue.total_size = queue_size;
                 fifo.run()
@@ -117,6 +151,13 @@ impl S3FifoHandle {
             .map_err(|e| Error::IaMgr(format!("trim to capacity: send failed: {e:?}")))?;
         Ok(())
     }
+
+    pub(crate) fn drain_disk(&self, generation: u64) -> Result<()> {
+        self.task_tx
+            .send(FifoTask::DrainDisk(generation))
+            .map_err(|e| Error::IaMgr(format!("drain disk: send failed: {e:?}")))?;
+        Ok(())
+    }
 }
 
 #[cfg(any(test, feature = "testexport"))]
@@ -157,7 +198,15 @@ enum FifoTask {
     },
     TrimToCapacity,
     FinishRestore(Arc<AtomicBool>),
-    SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
+    SavedToMainStore(
+        FileSegmentIdent,
+        u64,  // save generation
+        bool, // save succeeded
+        Arc<InMemSegmentData>,
+        Arc<()>, // task counter
+    ),
+    CleanupFinished(FileSegmentIdent),
+    DrainDisk(u64),
     Stop,
 
     #[cfg(any(test, feature = "testexport"))]
@@ -179,9 +228,17 @@ impl fmt::Debug for FifoTask {
                 .finish(),
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
-            FifoTask::SavedToMainStore(ident, _) => f
+            FifoTask::SavedToMainStore(ident, ..) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
+                .finish(),
+            FifoTask::CleanupFinished(ident) => f
+                .debug_struct("CleanupFinished")
+                .field("ident", ident)
+                .finish(),
+            FifoTask::DrainDisk(generation) => f
+                .debug_struct("DrainDisk")
+                .field("generation", generation)
                 .finish(),
             FifoTask::Stop => f.debug_struct("Stop").finish(),
 
@@ -207,6 +264,9 @@ struct S3Fifo {
     runtime: WorkerPoolHandle,
     segment_data_ctx: SegmentDataContext,
     task_counter: Arc<()>,
+    disk_cache: DiskCacheControl,
+    cleanup: DiskCleanupCoordinator,
+    saves_inflight: std::collections::HashSet<FileSegmentIdent>,
 }
 
 impl S3Fifo {
@@ -220,6 +280,7 @@ impl S3Fifo {
         task_rx: crossbeam::channel::Receiver<FifoTask>,
         runtime: WorkerPoolHandle,
         segment_data_ctx: SegmentDataContext,
+        runtime_context: S3FifoRuntimeContext,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
         assert!(small_cap.load(Ordering::Relaxed) > 0);
@@ -232,6 +293,9 @@ impl S3Fifo {
             runtime,
             segment_data_ctx,
             task_counter: Default::default(),
+            disk_cache: runtime_context.disk_cache,
+            cleanup: runtime_context.cleanup,
+            saves_inflight: Default::default(),
         }
     }
 
@@ -245,8 +309,25 @@ impl S3Fifo {
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
-                FifoTask::SavedToMainStore(ident, _task_counter) => {
-                    self.post_move_item_to_store(ident);
+                FifoTask::SavedToMainStore(
+                    ident,
+                    generation,
+                    succeeded,
+                    expected_data,
+                    _task_counter,
+                ) => {
+                    self.post_move_item_to_store(ident, generation, succeeded, expected_data);
+                }
+                FifoTask::CleanupFinished(ident) => {
+                    self.cleanup.finish(ident);
+                    if self.disk_cache.enabled() {
+                        self.trim_to_capacity();
+                    } else {
+                        self.drain_disk(self.disk_cache.generation());
+                    }
+                }
+                FifoTask::DrainDisk(generation) => {
+                    self.drain_disk(generation);
                 }
                 FifoTask::Stop => {
                     break;
@@ -286,6 +367,31 @@ impl S3Fifo {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertMain);
 
+        if !self.disk_cache.enabled() {
+            match self.segment_data_ctx.get_segment_data(ident) {
+                Some(FileSegmentData::InStore) => {
+                    let Some(reservation) = self.cleanup.try_reserve(ident) else {
+                        self.queue_state.insert_main(ident);
+                        return;
+                    };
+                    self.queue_state.remove(ident);
+                    let removed = self.segment_data_ctx.remove_segment_data(ident);
+                    debug_assert!(matches!(removed, Some(FileSegmentData::InStore)));
+                    reservation.submit(self.disk_cache.generation());
+                }
+                Some(FileSegmentData::InMem(_)) | None => {
+                    self.queue_state.remove(ident);
+                    self.segment_data_ctx.remove_segment_data(ident);
+                }
+            }
+            return;
+        }
+        if self.disk_cache.is_cleanup_pending(ident) {
+            self.queue_state.remove(ident);
+            self.segment_data_ctx.remove_segment_data(ident);
+            return;
+        }
+
         match self.segment_data_ctx.get_segment_data(ident) {
             Some(FileSegmentData::InMem(_))
                 if ident.size() > self.queue_state.main_queue.capacity() as u64 =>
@@ -295,7 +401,9 @@ impl S3Fifo {
                 return;
             }
             Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
+                if self.saves_inflight.insert(ident) {
+                    self.spawn_save_to_main_store(ident, data);
+                }
             }
             Some(FileSegmentData::InStore) => {
                 // Restored files still need insertion and trimming to reclaim disk.
@@ -318,12 +426,56 @@ impl S3Fifo {
         self.trim_main_queue();
     }
 
+    fn drain_disk(&mut self, generation: u64) {
+        if self.disk_cache.enabled() || generation != self.disk_cache.generation() {
+            return;
+        }
+        let batch = self
+            .queue_state
+            .drain_main_batch(MAIN_STORE_REMOVE_BATCH_SIZE);
+        let mut remaining = Vec::new();
+        let mut blocked = false;
+        let mut batch = batch.into_iter();
+        while let Some((ident, meta)) = batch.next() {
+            if !matches!(
+                self.segment_data_ctx.get_segment_data(ident),
+                Some(FileSegmentData::InStore)
+            ) {
+                self.segment_data_ctx.remove_segment_data(ident);
+                continue;
+            }
+            let Some(reservation) = self.cleanup.try_reserve(ident) else {
+                blocked = true;
+                remaining.push((ident, meta));
+                remaining.extend(batch);
+                break;
+            };
+            let removed = self.segment_data_ctx.remove_segment_data(ident);
+            debug_assert!(matches!(removed, Some(FileSegmentData::InStore)));
+            reservation.submit(generation);
+        }
+        for (ident, meta) in remaining.into_iter().rev() {
+            self.queue_state.reinsert_main_front(ident, meta);
+        }
+        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
+        self.disk_cache
+            .finish_drain_if_idle(generation, self.queue_state.main_queue_is_empty());
+        if !blocked && !self.queue_state.main_queue_is_empty() {
+            let _ = self.task_tx.send(FifoTask::DrainDisk(generation));
+        }
+    }
+
     fn trim_small_queue(&mut self) {
         let mut main_store_removals = Vec::new();
         while let Some(action) = self.queue_state.evict_small() {
             match action {
                 SmallQueueAction::PromoteToMain(tail) => self.promote_to_main(tail),
-                SmallQueueAction::Evict(tail) => self.evict_item(tail, &mut main_store_removals),
+                SmallQueueAction::Evict(tail, meta) => {
+                    if !self.evict_item(tail, &mut main_store_removals) {
+                        self.queue_state.reinsert_small_front(tail, meta);
+                        break;
+                    }
+                }
             }
         }
         self.spawn_remove_from_main_store_batch(main_store_removals);
@@ -331,14 +483,41 @@ impl S3Fifo {
 
     fn trim_main_queue(&mut self) {
         let mut main_store_removals = Vec::new();
-        while let Some(tail) = self.queue_state.evict_main() {
-            self.evict_item(tail, &mut main_store_removals);
+        while let Some((tail, meta)) = self.queue_state.evict_main() {
+            if !self.evict_item(tail, &mut main_store_removals) {
+                self.queue_state.reinsert_main_front(tail, meta);
+                break;
+            }
         }
         self.spawn_remove_from_main_store_batch(main_store_removals);
         ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
     }
 
-    fn evict_item(&self, ident: FileSegmentIdent, main_store_removals: &mut Vec<FileSegmentIdent>) {
+    fn evict_item(
+        &self,
+        ident: FileSegmentIdent,
+        main_store_removals: &mut Vec<FileSegmentIdent>,
+    ) -> bool {
+        if self.disk_cache.runtime_enabled() {
+            match self.segment_data_ctx.get_segment_data(ident) {
+                None => {
+                    warn!("evict item: skip, not cached"; "ident" => %ident);
+                }
+                Some(FileSegmentData::InMem(_)) => {
+                    self.segment_data_ctx.remove_segment_data(ident);
+                    debug!("evict item: done, removed from mem"; "ident" => %ident);
+                }
+                Some(FileSegmentData::InStore) => {
+                    let Some(reservation) = self.cleanup.try_reserve(ident) else {
+                        return false;
+                    };
+                    let removed = self.segment_data_ctx.remove_segment_data(ident);
+                    debug_assert!(matches!(removed, Some(FileSegmentData::InStore)));
+                    reservation.submit(self.disk_cache.generation());
+                }
+            }
+            return true;
+        }
         match self.segment_data_ctx.remove_segment_data(ident) {
             None => {
                 warn!("evict item: skip, not cached"; "ident" => %ident);
@@ -357,44 +536,53 @@ impl S3Fifo {
                 }
             }
         }
+        true
     }
 
     fn spawn_remove_from_main_store_batch(&self, idents: Vec<FileSegmentIdent>) {
         if idents.is_empty() {
             return;
         }
-        let task_counter = self.task_counter.clone();
-        let ctx = self.segment_data_ctx.clone();
-        self.runtime.spawn_blocking(move || {
-            for ident in idents {
-                let res = ctx.remove_from_main_store(ident);
-                match &res {
-                    Ok(Some(())) => {
-                        debug!("remove from main store: done"; "ident" => %ident);
-                    }
-                    Ok(None) => {
-                        // There should be another evict task for the same segment.
-                        warn!("remove from main store: failed, not in main store"; "ident" => %ident);
-                    }
-                    Err(err) => {
-                        error!("remove from main store: failed"; "ident" => %ident, "err" => ?err);
+        if !self.disk_cache.runtime_enabled() {
+            let task_counter = self.task_counter.clone();
+            let ctx = self.segment_data_ctx.clone();
+            self.runtime.spawn_blocking(move || {
+                for ident in idents {
+                    let res = ctx.remove_from_main_store(ident);
+                    match &res {
+                        Ok(Some(())) => {
+                            debug!("remove from main store: done"; "ident" => %ident);
+                        }
+                        Ok(None) => {
+                            warn!("remove from main store: not found"; "ident" => %ident);
+                        }
+                        Err(err) => {
+                            error!("remove from main store: failed"; "ident" => %ident, "err" => ?err);
+                        }
                     }
                 }
-
-                #[cfg(feature = "debug-trace-ia-segments")]
-                trace_segment_action(ident, SegmentAction::RemoveFromMainStore(res));
+                drop(task_counter);
+            });
+            return;
+        }
+        for ident in idents {
+            if !self.cleanup.enqueue(ident, self.disk_cache.generation()) {
+                // The runtime path applies backpressure through the bounded
+                // cleanup budget. A segment that could not be admitted is
+                // left for the IA GC scan rather than retained in an
+                // unbounded in-memory retry queue.
+                warn!("ia cleanup budget full"; "ident" => %ident);
             }
-
-            drop(task_counter);
-        });
+        }
     }
 
-    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
+    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, data: Arc<InMemSegmentData>) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
+        let generation = self.disk_cache.generation();
         self.runtime.spawn_blocking(move || {
-            let res = ctx.save_to_main_store(ident, bytes);
+            let res = ctx.save_to_main_store(ident, data.bytes().clone());
             match &res {
                 Ok(()) => {
                     debug!("save to main store: done"; "ident" => %ident);
@@ -413,13 +601,55 @@ impl S3Fifo {
             trace_segment_action(ident, SegmentAction::MoveToMainStore(res));
 
             // Hold the `task_counter` to help detecting there is another new task.
-            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident, task_counter)) {
+            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(
+                ident,
+                generation,
+                res.is_ok(),
+                data,
+                task_counter,
+            )) {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
             }
         });
     }
 
-    fn post_move_item_to_store(&self, ident: FileSegmentIdent) {
+    fn post_move_item_to_store(
+        &mut self,
+        ident: FileSegmentIdent,
+        generation: u64,
+        succeeded: bool,
+        expected_data: Arc<InMemSegmentData>,
+    ) {
+        self.saves_inflight.remove(&ident);
+        let current = self.segment_data_ctx.get_segment_data(ident);
+        let same_data = matches!(
+            &current,
+            Some(FileSegmentData::InMem(data)) if Arc::ptr_eq(data, &expected_data)
+        );
+        if !same_data {
+            if matches!(&current, Some(FileSegmentData::InMem(_))) {
+                self.queue_state.remove(ident);
+                self.segment_data_ctx.remove_segment_data(ident);
+            }
+            if succeeded && !matches!(&current, Some(FileSegmentData::InStore)) {
+                self.cleanup.enqueue(ident, self.disk_cache.generation());
+            }
+            return;
+        }
+        if !succeeded {
+            self.queue_state.remove(ident);
+            self.segment_data_ctx.remove_segment_data(ident);
+            return;
+        }
+        if generation != self.disk_cache.generation()
+            || !self.disk_cache.enabled()
+            || self.disk_cache.is_cleanup_pending(ident)
+        {
+            self.queue_state.remove(ident);
+            self.segment_data_ctx.remove_segment_data(ident);
+            self.cleanup.enqueue(ident, self.disk_cache.generation());
+            return;
+        }
         let res = self
             .segment_data_ctx
             .set_segment_data_from_mem_to_store(ident);
@@ -501,7 +731,7 @@ enum QueueReadResult {
 
 enum SmallQueueAction {
     PromoteToMain(FileSegmentIdent),
-    Evict(FileSegmentIdent),
+    Evict(FileSegmentIdent, QueueItemMeta),
 }
 
 #[derive(Clone, Debug)]
@@ -681,7 +911,7 @@ impl QueueState {
             Some(SmallQueueAction::PromoteToMain(tail))
         } else {
             self.insert_ghost(tail);
-            Some(SmallQueueAction::Evict(tail))
+            Some(SmallQueueAction::Evict(tail, queue_item))
         }
     }
 
@@ -699,7 +929,56 @@ impl QueueState {
         self.main_queue.push(ident);
     }
 
-    fn evict_main(&mut self) -> Option<FileSegmentIdent> {
+    fn reinsert_small_front(&mut self, ident: FileSegmentIdent, meta: QueueItemMeta) {
+        self.small_queue
+            .total_size
+            .fetch_add(ident.size() as i64, Ordering::Relaxed);
+        self.small_queue.items.insert(ident, meta);
+        self.small_queue.queue.push_front(ident);
+    }
+
+    fn reinsert_main_front(&mut self, ident: FileSegmentIdent, meta: QueueItemMeta) {
+        self.main_queue
+            .total_size
+            .fetch_add(ident.size() as i64, Ordering::Relaxed);
+        self.main_queue.items.insert(ident, meta);
+        self.main_queue.queue.push_front(ident);
+    }
+
+    fn remove(&mut self, ident: FileSegmentIdent) -> bool {
+        if self.main_queue.items.remove(&ident).is_some() {
+            self.main_queue
+                .total_size
+                .fetch_sub(ident.size() as i64, Ordering::Relaxed);
+            self.main_queue.queue.retain(|item| *item != ident);
+            return true;
+        }
+        if self.small_queue.items.remove(&ident).is_some() {
+            self.small_queue
+                .total_size
+                .fetch_sub(ident.size() as i64, Ordering::Relaxed);
+            self.small_queue.queue.retain(|item| *item != ident);
+            return true;
+        }
+        false
+    }
+
+    fn drain_main_batch(&mut self, limit: usize) -> Vec<(FileSegmentIdent, QueueItemMeta)> {
+        let mut idents = Vec::with_capacity(limit);
+        while idents.len() < limit {
+            let Some((ident, meta)) = self.main_queue.pop() else {
+                break;
+            };
+            idents.push((ident, meta));
+        }
+        idents
+    }
+
+    fn main_queue_is_empty(&self) -> bool {
+        self.main_queue.queue.is_empty()
+    }
+
+    fn evict_main(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
         if !self.main_queue.is_oversize() {
             return None;
         }
@@ -713,7 +992,7 @@ impl QueueState {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(tail, SegmentAction::EvictFromMain);
 
-        Some(tail)
+        Some((tail, queue_item))
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -737,6 +1016,7 @@ impl QueueState {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use tikv_util::worker_pool::WorkerPool;
     use tokio::{
         runtime::Runtime,
@@ -744,6 +1024,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::ia::flow_control::IaIoRateLimiter;
 
     fn test_ident(start_off: u64) -> FileSegmentIdent {
         FileSegmentIdent::new(42, start_off, start_off + 1)
@@ -757,6 +1038,27 @@ mod tests {
             ident,
             FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
         );
+    }
+
+    pub(super) fn test_runtime_context(
+        runtime: &Runtime,
+        segment_data_ctx: &SegmentDataContext,
+    ) -> S3FifoRuntimeContext {
+        let completion = CleanupCompletionSink::default();
+        let cleanup = DiskCleanupCoordinator::new(
+            segment_data_ctx.clone(),
+            IaIoRateLimiter::unlimited(),
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            completion.clone(),
+            u64::MAX,
+            1,
+        );
+        let disk_cache = DiskCacheControl::new_for_test(cleanup.clone());
+        S3FifoRuntimeContext {
+            disk_cache,
+            cleanup,
+            cleanup_completion: completion,
+        }
     }
 
     async fn wait_for_fifo_idle(fifo: &S3FifoHandle) {
@@ -783,6 +1085,7 @@ mod tests {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx.clone(),
+            test_runtime_context(runtime, &segment_data_ctx),
         );
         (fifo, segment_data_ctx)
     }
@@ -847,6 +1150,7 @@ mod tests {
                     rx,
                     worker_pool.handle(),
                     ctx.clone(),
+                    test_runtime_context(&runtime, &ctx),
                 );
                 let ident = FileSegmentIdent::new(42, 0, 2);
                 let permit = Arc::new(tokio::sync::Semaphore::new(2))
@@ -909,7 +1213,15 @@ mod tests {
 
             assert!(ctx.get_segment_data(ident).is_none());
             assert!(runtime.block_on(fifo.get_item(ident)).unwrap().is_none());
-            assert!(ctx.remove_from_main_store(ident).unwrap().is_none());
+            runtime.block_on(async {
+                for _ in 0..50 {
+                    if !ctx.contains_main_store(ident).unwrap() {
+                        return;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+                panic!("cleanup did not finish for {}", ident);
+            });
         }
     }
 
@@ -926,6 +1238,7 @@ mod tests {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx.clone(),
+            test_runtime_context(&runtime, &segment_data_ctx),
         );
 
         let small = test_ident(100);
@@ -1099,7 +1412,7 @@ mod tests {
         small_cap.store(0, Ordering::Relaxed);
         assert!(matches!(
             queue_state.evict_small(),
-            Some(SmallQueueAction::Evict(evicted)) if evicted == ident
+            Some(SmallQueueAction::Evict(evicted, _)) if evicted == ident
         ));
         assert!(!queue_state.is_in_ghost(ident));
     }
@@ -1112,7 +1425,7 @@ mod benches {
     use test::black_box;
     use tikv_util::worker_pool::WorkerPool;
 
-    use super::*;
+    use super::{tests::test_runtime_context, *};
 
     #[bench]
     fn bench_s3fifo_1(b: &mut test::Bencher) {
@@ -1141,7 +1454,8 @@ mod benches {
             1,
             Duration::ZERO,
             worker_pool.handle(),
-            segment_data_ctx,
+            segment_data_ctx.clone(),
+            test_runtime_context(&runtime, &segment_data_ctx),
         ));
 
         let mut access_seqs = vec![];

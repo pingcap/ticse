@@ -178,7 +178,10 @@ Key categories and why they exist:
   - Each subsystem has its own config block.
 
 Dynamic reloading:
-- Only native BR configuration is reloaded by the background worker.
+- The existing background worker reloads native BR config and `ia.mem-cap`
+  from the startup config file. IA updates apply to the existing enabled manager
+  without changing disk capacity or the runtime disk switch. A disabled startup
+  IA context stays disabled until restart.
 - Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
@@ -1129,7 +1132,7 @@ Why in the worker:
 The worker has several loops:
 
 - Native BR background loop
-  - Reloads native BR config from file (if provided).
+  - Reloads native BR config and IA memory capacity from file (if provided).
   - Cleans up expired restore tasks.
 
 - Schema manager loop
