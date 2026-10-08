@@ -1452,17 +1452,18 @@ impl WorkerScaler {
         let start = Instant::now();
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
-            let pod_name = match self.shared_task_map.get(task_id) {
-                Some(entry) => entry.value().clone(),
-                None => {
-                    if !self
-                        .shared_pool_recovery_complete
-                        .try_read()
-                        .is_ok_and(|complete| *complete)
-                    {
-                        return Err(Error::SharedPoolRecoveryIncomplete);
+            let pod_name = {
+                // Check absence under the recovery lock, so a finishing scan
+                // cannot turn an earlier cache miss into a confirmed absence.
+                let recovery_complete = self.shared_pool_recovery_complete.try_read();
+                match self.shared_task_map.get(task_id) {
+                    Some(entry) => entry.value().clone(),
+                    None => {
+                        if !recovery_complete.is_ok_and(|complete| *complete) {
+                            return Err(Error::SharedPoolRecoveryIncomplete);
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
                 }
             };
             if let Some(addr) = self
