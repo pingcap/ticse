@@ -356,6 +356,18 @@ impl S3Fifo {
                 QueueItemPos::Small
             }
             QueueReadResult::InsertMain => {
+                // Ghost hits bypass the small queue only while disk is enabled.
+                // Otherwise prefetch must retain its bytes for subsequent reads.
+                if !self.disk_cache.enabled()
+                    && matches!(
+                        self.segment_data_ctx.get_segment_data(ident),
+                        Some(FileSegmentData::InMem(_))
+                    )
+                {
+                    self.queue_state.insert_small(ident);
+                    self.trim_small_queue();
+                    return QueueItemPos::Small;
+                }
                 self.promote_to_main(ident);
                 QueueItemPos::Main
             }

@@ -2138,6 +2138,83 @@ pub mod tests {
         assert!(mgr.set_disk_cache_enabled(true).unwrap().enabled);
     }
 
+    #[test]
+    fn test_disabled_disk_cache_keeps_prefetched_ghost_hit_in_memory() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        for id in 1..=2 {
+            runtime
+                .block_on(fs.create(
+                    id,
+                    Bytes::from_static(b"x"),
+                    Options::default().with_type(FileType::Sst),
+                ))
+                .unwrap();
+        }
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(false)
+            .runtime_disk_cache_enabled(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.handle().clone().into()).unwrap();
+        let first = FileSegmentIdent::new(1, 0, 1);
+
+        // Evict the first segment into the ghost queue without saving to disk.
+        for id in 1..=2 {
+            runtime
+                .block_on(mgr.prefetch_segment(
+                    FileSegmentIdent::new(id, 0, 1),
+                    FileType::Sst,
+                    1,
+                    Deadline::from_now(Duration::from_secs(5)),
+                    None,
+                    false,
+                ))
+                .unwrap();
+            runtime
+                .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+                .unwrap();
+        }
+        assert!(matches!(
+            mgr.segment_cached_position(first),
+            FileSegmentPosition::NotExist
+        ));
+
+        // A ghost hit must use the available small-queue capacity when disk is off.
+        mgr.set_disk_cache_enabled(false).unwrap();
+        mgr.update_memory_cache_capacity(2_u64.into()).unwrap();
+        runtime
+            .block_on(mgr.prefetch_segment(
+                first,
+                FileType::Sst,
+                1,
+                Deadline::from_now(Duration::from_secs(5)),
+                None,
+                false,
+            ))
+            .unwrap();
+        runtime
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(
+            mgr.segment_cached_position(first),
+            FileSegmentPosition::InMem
+        ));
+        assert_eq!(queue_item_counts(&mgr, &[first]), (1, 0));
+    }
+
     struct CountReadDrop<'a>(&'a AtomicUsize);
 
     impl Drop for CountReadDrop<'_> {
