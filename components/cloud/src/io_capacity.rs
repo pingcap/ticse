@@ -8,7 +8,7 @@
 //! sustained capacity.
 
 use std::{
-    fs,
+    fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
@@ -74,7 +74,11 @@ pub struct LocalDevice {
     pub path: PathBuf,
     pub role: LocalDeviceRole,
     pub st_dev: u64,
+    /// Whole-disk device number used to deduplicate partitions. `st_dev` keeps
+    /// the original filesystem device number.
+    pub disk_dev: u64,
     pub serial: Option<String>,
+    /// Kernel name of the whole disk, not a partition name.
     pub kernel_device: Option<String>,
 }
 
@@ -103,19 +107,35 @@ fn discover_local_device_from_sysfs(
     sysfs_block_root: &Path,
 ) -> Result<LocalDevice> {
     let block_path = sysfs_block_root.join(format!("{major}:{minor}"));
-    let kernel_device = fs::canonicalize(&block_path).ok().and_then(|path| {
+    let mut disk_path = fs::canonicalize(&block_path).ok();
+    let mut disk_dev = st_dev;
+    if let Some(disk) = disk_path.as_mut() {
+        // Only a kernel-declared partition has a single authoritative parent.
+        // Do not walk through device-mapper/RAID slaves or infer from names.
+        if disk.join("partition").try_exists()? {
+            disk.pop();
+            let dev = fs::read_to_string(disk.join("dev"))?;
+            let invalid_dev =
+                || io::Error::new(io::ErrorKind::InvalidData, "invalid disk device number");
+            let (major, minor) = dev.trim().split_once(':').ok_or_else(invalid_dev)?;
+            let major = major.parse::<u32>().map_err(|_| invalid_dev())?;
+            let minor = minor.parse::<u32>().map_err(|_| invalid_dev())?;
+            disk_dev = libc::makedev(major as _, minor as _) as u64;
+        }
+    }
+    let kernel_device = disk_path.as_ref().and_then(|path| {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
     });
-    let serial = read_sysfs_value(block_path.join("device/serial")).or_else(|| {
-        let block_device = top_level_block_device(&block_path)?;
-        let sysfs_root = sysfs_block_root.parent()?.parent()?;
-        read_sysfs_value(sysfs_root.join("block").join(block_device).join("serial"))
+    let serial = disk_path.as_ref().and_then(|disk| {
+        read_sysfs_value(disk.join("device/serial"))
+            .or_else(|| read_sysfs_value(disk.join("serial")))
     });
     Ok(LocalDevice {
         path: path.to_owned(),
         role,
         st_dev,
+        disk_dev,
         serial,
         kernel_device,
     })
@@ -126,20 +146,6 @@ fn read_sysfs_value(path: impl AsRef<Path>) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-fn top_level_block_device(block_path: &Path) -> Option<String> {
-    let canonical_path = fs::canonicalize(block_path).ok()?;
-    let mut current = canonical_path.as_path();
-    while let Some(parent) = current.parent() {
-        if parent.file_name().is_some_and(|name| name == "block") {
-            return current
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned());
-        }
-        current = parent;
-    }
-    None
 }
 
 /// Capacity reported for aggregate, read, and write directions.
@@ -302,30 +308,62 @@ mod tests {
 
         assert_eq!(device.serial.as_deref(), Some("vol0123"));
         assert_eq!(device.kernel_device.as_deref(), Some("nvme0n1"));
+        assert_eq!(device.st_dev, 99);
+        assert_eq!(device.disk_dev, 99);
     }
 
     #[test]
-    fn resolves_serial_from_block_device_sysfs_for_virtio() {
+    fn partitions_resolve_to_parent_disk_for_nvme_and_virtio() {
         let temp = TempDir::new().unwrap();
         let sysfs_root = temp.path().join("sys");
         let block_root = sysfs_root.join("dev/block");
-        let target = sysfs_root.join("block/vdb/vdb1");
-        fs::create_dir_all(&target).unwrap();
-        fs::write(target.parent().unwrap().join("serial"), "virtio-disk-1\n").unwrap();
         fs::create_dir_all(&block_root).unwrap();
-        symlink(&target, block_root.join("8:1")).unwrap();
-
-        let device = discover_local_device_from_sysfs(
-            Path::new("/data"),
-            LocalDeviceRole::Data,
-            99,
-            8,
-            1,
-            &block_root,
-        )
-        .unwrap();
-
-        assert_eq!(device.serial.as_deref(), Some("virtio-disk-1"));
-        assert_eq!(device.kernel_device.as_deref(), Some("vdb1"));
+        for (major, name, serial_path) in [(259, "nvme0n1", "device/serial"), (8, "vdb", "serial")]
+        {
+            let disk = sysfs_root.join("devices").join(name);
+            fs::create_dir_all(disk.join("device")).unwrap();
+            fs::write(disk.join(serial_path), "disk-serial\n").unwrap();
+            fs::write(disk.join("dev"), format!("{major}:0\n")).unwrap();
+            symlink(&disk, block_root.join(format!("{major}:0"))).unwrap();
+            for minor in 1..=2 {
+                let partition = disk.join(format!("{name}p{minor}"));
+                fs::create_dir(&partition).unwrap();
+                fs::write(partition.join("partition"), minor.to_string()).unwrap();
+                symlink(&partition, block_root.join(format!("{major}:{minor}"))).unwrap();
+            }
+            for minor in 0..=2 {
+                let st_dev = libc::makedev(major as _, minor as _) as u64;
+                let device = discover_local_device_from_sysfs(
+                    Path::new("/data"),
+                    LocalDeviceRole::Data,
+                    st_dev,
+                    major,
+                    minor,
+                    &block_root,
+                )
+                .unwrap();
+                assert_eq!(device.st_dev, st_dev);
+                assert_eq!(device.disk_dev, libc::makedev(major as _, 0) as u64);
+                assert_eq!(device.serial.as_deref(), Some("disk-serial"));
+                assert_eq!(device.kernel_device.as_deref(), Some(name));
+            }
+            // A partition without an authoritative parent identity must not be guessed.
+            for dev in [Some("invalid"), None] {
+                if let Some(dev) = dev {
+                    fs::write(disk.join("dev"), dev).unwrap();
+                } else {
+                    fs::remove_file(disk.join("dev")).unwrap();
+                }
+                discover_local_device_from_sysfs(
+                    Path::new("/data"),
+                    LocalDeviceRole::Data,
+                    99,
+                    major,
+                    1,
+                    &block_root,
+                )
+                .unwrap_err();
+            }
+        }
     }
 }

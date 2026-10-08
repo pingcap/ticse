@@ -409,6 +409,7 @@ mod tests {
             role: cloud::LocalDeviceRole::Data,
             st_dev: 1,
             serial: Some("vol012345".into()),
+            disk_dev: 1,
             kernel_device: None,
         };
         assert_eq!(
@@ -425,6 +426,7 @@ mod tests {
                 role: cloud::LocalDeviceRole::Data,
                 st_dev: 1,
                 serial: Some("vol-data".into()),
+                disk_dev: 1,
                 kernel_device: Some("nvme0n1".into()),
             },
             LocalDevice {
@@ -432,6 +434,7 @@ mod tests {
                 role: cloud::LocalDeviceRole::Raft,
                 st_dev: 2,
                 serial: Some("vol-raft".into()),
+                disk_dev: 2,
                 kernel_device: Some("nvme1n1".into()),
             },
         ];
@@ -512,6 +515,7 @@ mod tests {
             role: cloud::LocalDeviceRole::Data,
             st_dev: 1,
             serial: Some("vol-data".into()),
+            disk_dev: 1,
             kernel_device: None,
         };
         let snapshot = provider.detect(&[device]).await.unwrap();

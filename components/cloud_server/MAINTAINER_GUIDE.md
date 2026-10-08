@@ -1285,6 +1285,8 @@ Cloud workers reuse this observer for their local `data_dir`, without Raft paths
 
 - Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
   prevent snapshot replacement; kernel device names are not authoritative.
+- Normalize kernel-declared partitions to their parent disk before reading serials
+  and merging roles. Keep the original filesystem `st_dev`; do not traverse stacked devices.
 - Modification-query failure preserves newly fetched capacity, clears old
   transition facts, and publishes modification state as `unknown`. The round
   stays partial; the last-success timestamp advances only for a complete round.

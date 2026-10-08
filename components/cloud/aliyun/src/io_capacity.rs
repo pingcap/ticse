@@ -472,6 +472,7 @@ mod tests {
             role: LocalDeviceRole::Data,
             st_dev: 1,
             serial: None,
+            disk_dev: 1,
             kernel_device: Some("vdb".into()),
         };
         let disk = matching_disk("d-1", None);

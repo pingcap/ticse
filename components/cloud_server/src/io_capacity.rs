@@ -195,22 +195,35 @@ fn discover_devices(
     data_paths: &[PathBuf],
     raft_paths: &[PathBuf],
 ) -> cloud::Result<Vec<LocalDevice>> {
+    merge_devices(
+        data_paths
+            .iter()
+            .map(|path| discover_local_device(path, LocalDeviceRole::Data))
+            .chain(
+                raft_paths
+                    .iter()
+                    .map(|path| discover_local_device(path, LocalDeviceRole::Raft)),
+            ),
+    )
+}
+
+/// Query each whole disk once, retaining a representative filesystem identity.
+fn merge_devices(
+    discovered: impl Iterator<Item = cloud::Result<LocalDevice>>,
+) -> cloud::Result<Vec<LocalDevice>> {
     let mut devices = Vec::new();
     let mut positions = HashMap::new();
-    for path in data_paths {
-        let device = discover_local_device(path, LocalDeviceRole::Data)?;
-        if let Entry::Vacant(entry) = positions.entry(device.st_dev) {
-            entry.insert(devices.len());
-            devices.push(device);
-        }
-    }
-    for path in raft_paths {
-        let raft = discover_local_device(path, LocalDeviceRole::Raft)?;
-        if let Some(position) = positions.get(&raft.st_dev).copied() {
-            devices[position].role = devices[position].role.merge(LocalDeviceRole::Raft);
-        } else {
-            positions.insert(raft.st_dev, devices.len());
-            devices.push(raft);
+    for device in discovered {
+        let device = device?;
+        match positions.entry(device.disk_dev) {
+            Entry::Vacant(entry) => {
+                entry.insert(devices.len());
+                devices.push(device);
+            }
+            Entry::Occupied(entry) => {
+                let existing = &mut devices[*entry.get()];
+                existing.role = existing.role.merge(device.role);
+            }
         }
     }
     Ok(devices)
@@ -524,6 +537,34 @@ mod tests {
 
         assert_eq!(devices.len(), 1);
         assert_eq!(devices[0].role, LocalDeviceRole::DataAndRaft);
+    }
+
+    #[test]
+    fn partitions_merge_by_disk_number_not_serial() {
+        let device = |st_dev, disk_dev, role| LocalDevice {
+            path: "/data".into(),
+            role,
+            st_dev,
+            disk_dev,
+            serial: Some("same-serial".into()),
+            kernel_device: None,
+        };
+        let devices = merge_devices(
+            vec![
+                device(11, 10, LocalDeviceRole::Data),
+                device(12, 10, LocalDeviceRole::Raft),
+                device(21, 20, LocalDeviceRole::Data),
+            ]
+            .into_iter()
+            .map(Ok),
+        )
+        .unwrap();
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].st_dev, 11);
+        assert_eq!(devices[0].disk_dev, 10);
+        assert_eq!(devices[0].role, LocalDeviceRole::DataAndRaft);
+        assert_eq!(devices[1].disk_dev, 20);
+        assert_eq!(devices[1].role, LocalDeviceRole::Data);
     }
 
     #[test]
