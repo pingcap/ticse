@@ -515,17 +515,18 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
     fn new_collector(&mut self) -> Box<dyn RowSampleCollector> {
         let col_and_group_len = self.columns_info.len() + self.column_groups.len();
         if self.max_sample_size > 0 {
-            return Box::new(ReservoirRowSampleCollector::new(
+            Box::new(ReservoirRowSampleCollector::new(
                 self.max_sample_size,
                 self.max_fm_sketch_size,
                 col_and_group_len,
-            ));
+            ))
+        } else {
+            Box::new(BernoulliRowSampleCollector::new(
+                self.sample_rate,
+                self.max_fm_sketch_size,
+                col_and_group_len,
+            ))
         }
-        Box::new(BernoulliRowSampleCollector::new(
-            self.sample_rate,
-            self.max_fm_sketch_size,
-            col_and_group_len,
-        ))
     }
 
     async fn collect_column_stats(&mut self) -> Result<AnalyzeSamplingResult> {
