@@ -1663,9 +1663,10 @@ impl RaftIdleWorker {
             Err(RecvTimeoutError::Timeout) => {}
         }
         for (region_id, message) in messages {
-            // A replacement may enter idle before the old FSM's next tick.
-            // Release the stopped inbox first so the new Idle handoff is not
-            // queued inside the old lifetime and lost with its wake-up.
+            // Idle hands an inbox from the main worker to this idle worker.
+            // Remove any stopped inbox for the same Region before installing the new one.
+            // Otherwise the new inbox would be queued inside the old inbox and dropped
+            // when the main worker rejects the old peer's WakeUp.
             if matches!(*message, PeerMsg::Idle(_))
                 && self
                     .idle_peers
