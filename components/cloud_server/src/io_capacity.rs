@@ -23,8 +23,8 @@ use rand::Rng;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVIDER_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(10);
-const HEALTHY_INTERVAL: Duration = Duration::from_secs(5 * 60);
-const MODIFYING_INTERVAL: Duration = Duration::from_secs(30);
+const HEALTHY_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const MODIFYING_INTERVAL: Duration = Duration::from_secs(60);
 const INITIAL_FAILURE_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_FAILURE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const SNAPSHOT_STATES: [&str; 3] = ["complete", "partial", "error"];
