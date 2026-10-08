@@ -1911,9 +1911,7 @@ fn future_get<L: LockManager, F: KvFormat>(
                     stats.stats.write_scan_detail(scan_detail_v2);
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
-                        tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
                     });
-                    exec_detail_v2.mut_ru_v2().set_storage_processed_keys_get(1);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     match val {
                         Some(val) => resp.set_value(val),
@@ -2055,7 +2053,6 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     });
     let start = Instant::now();
     let keys: Vec<_> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
-    let num_keys = keys.len() as u64;
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
     Box::pin(async move {
@@ -2073,11 +2070,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     stats.stats.write_scan_detail(scan_detail_v2);
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
                         tracker.write_scan_detail(exec_detail_v2.mut_scan_detail_v2());
-                        tracker.write_ru_v2(exec_detail_v2.mut_ru_v2());
                     });
-                    exec_detail_v2
-                        .mut_ru_v2()
-                        .set_storage_processed_keys_batch_get(num_keys);
                     set_time_detail(exec_detail_v2, duration, &stats.latency_stats);
                     resp.set_pairs(pairs.into());
                 }
@@ -2223,7 +2216,6 @@ macro_rules! txn_command_future {
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
                 tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
-                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
             });
         });
     };
@@ -2234,7 +2226,6 @@ macro_rules! txn_command_future {
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
                 tracker.write_write_detail($resp.mut_exec_details_v2().mut_write_detail());
-                tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
             });
         });
     };

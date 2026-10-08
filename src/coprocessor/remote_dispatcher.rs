@@ -1081,22 +1081,6 @@ impl RequestHandler for RemoteThenLocalFallbackDagHandler {
         }
     }
 
-    fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
-        if let Some(local) = self.local.as_ref() {
-            local.collect_executor_inputs(dest);
-        } else {
-            self.remote.collect_executor_inputs(dest);
-        }
-    }
-
-    fn collect_executor_iterations(&self) -> u64 {
-        if let Some(local) = self.local.as_ref() {
-            local.collect_executor_iterations()
-        } else {
-            self.remote.collect_executor_iterations()
-        }
-    }
-
     fn set_ru_v2_metrics(&mut self, ru_v2: &mut kvproto::kvrpcpb::Ruv2, resp_bytes: u64) {
         if let Some(local) = self.local.as_mut() {
             local.set_ru_v2_metrics(ru_v2, resp_bytes);
@@ -1324,30 +1308,6 @@ impl RequestHandler for RemoteDagDispatcher {
             }
         }
     }
-
-    fn collect_executor_inputs(&self, dest: &mut kvproto::kvrpcpb::ExecutorInputs) {
-        collect_remote_executor_inputs(self.exec_details.as_ref(), dest);
-    }
-
-    fn collect_executor_iterations(&self) -> u64 {
-        collect_remote_executor_iterations(self.exec_details.as_ref())
-    }
-}
-
-fn collect_remote_executor_inputs(
-    exec_details: Option<&ExecDetailsV2>,
-    dest: &mut kvproto::kvrpcpb::ExecutorInputs,
-) {
-    if let Some(remote_ru_v2) = exec_details.map(ExecDetailsV2::get_ru_v2) {
-        *dest = remote_ru_v2.get_executor_inputs().clone();
-    }
-}
-
-fn collect_remote_executor_iterations(exec_details: Option<&ExecDetailsV2>) -> u64 {
-    exec_details.map(ExecDetailsV2::get_ru_v2).map_or(
-        0,
-        kvproto::kvrpcpb::Ruv2::get_coprocessor_executor_iterations,
-    )
 }
 
 impl RemoteContext {
@@ -2156,27 +2116,6 @@ mod tests {
                 case
             );
         }
-    }
-
-    #[test]
-    fn test_collect_remote_ru_v2_metrics() {
-        let mut exec_details = ExecDetailsV2::default();
-        exec_details
-            .mut_ru_v2()
-            .set_coprocessor_executor_iterations(7);
-        exec_details
-            .mut_ru_v2()
-            .mut_executor_inputs()
-            .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
-
-        let mut inputs = kvproto::kvrpcpb::ExecutorInputs::default();
-        collect_remote_executor_inputs(Some(&exec_details), &mut inputs);
-
-        assert_eq!(collect_remote_executor_iterations(Some(&exec_details)), 7);
-        assert_eq!(
-            inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
-            11
-        );
     }
 
     #[test]

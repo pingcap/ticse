@@ -2958,7 +2958,6 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     // Fill RUV2 for remote coprocessor.
     handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
     with_tls_tracker(|tracker| {
-        tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
         if let Some(details) = tracker.read_pool_task_details() {
             exec_details_v2.set_read_pool_task_details(details);
         }
@@ -6572,6 +6571,48 @@ mod tests {
     }
 
     #[test]
+    fn test_db9_remote_worker_response_bytes_are_recorded() {
+        let db_id = 24;
+        let table_id = 54;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp =
+            run_remote_cop_request(make_db9_unary_request(dag, range_start, range_end), snap)
+                .unwrap();
+        assert_eq!(
+            resp.get_exec_details_v2()
+                .get_ru_v2()
+                .get_coprocessor_response_bytes(),
+            resp.get_data().len() as u64
+        );
+    }
+
+    #[test]
     fn test_db9_remote_worker_rejects_limit_requests() {
         let db_id = 23;
         let table_id = 53;
@@ -6776,7 +6817,7 @@ mod tests {
     }
 
     #[test]
-    fn test_db9_ru_v2_metrics_are_recorded() {
+    fn test_db9_response_bytes_are_recorded() {
         let db_id = 33;
         let table_id = 43;
 
@@ -6816,22 +6857,13 @@ mod tests {
 
         let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
         assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
-            1
+            ru_v2.get_coprocessor_response_bytes(),
+            resp.get_data().len() as u64
         );
-        assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_selection(),
-            1
-        );
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
     }
 
     #[test]
-    fn test_db9_index_only_scan_ru_v2_metrics_include_selection() {
+    fn test_db9_index_only_scan_response_bytes_are_recorded() {
         let db_id = 34;
         let table_id = 44;
         let index_id = 8;
@@ -6900,24 +6932,9 @@ mod tests {
 
         let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
         assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_index_scan(),
-            0
+            ru_v2.get_coprocessor_response_bytes(),
+            resp.get_data().len() as u64
         );
-        assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
-            1
-        );
-        assert_eq!(
-            ru_v2
-                .get_executor_inputs()
-                .get_tikv_coprocessor_executor_work_total_batch_selection(),
-            1
-        );
-        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
     }
 
     #[test]
@@ -7516,6 +7533,13 @@ mod tests {
         assert_eq!(resp_vec.len(), 1);
         assert_eq!(resp_vec[0].get_data().len(), 0);
         assert!(!resp_vec[0].get_other_error().is_empty());
+        assert_eq!(
+            resp_vec[0]
+                .get_exec_details_v2()
+                .get_ru_v2()
+                .get_coprocessor_response_bytes(),
+            0
+        );
 
         // Fail after some success responses
         let mut responses = Vec::new();
@@ -7536,9 +7560,22 @@ mod tests {
         assert_eq!(resp_vec.len(), 6);
         for (i, resp) in resp_vec.iter().enumerate().take(5) {
             assert_eq!(resp.get_data(), [1, 2, i as u8]);
+            assert_eq!(
+                resp.get_exec_details_v2()
+                    .get_ru_v2()
+                    .get_coprocessor_response_bytes(),
+                3
+            );
         }
         assert_eq!(resp_vec[5].get_data().len(), 0);
         assert!(!resp_vec[5].get_other_error().is_empty());
+        assert_eq!(
+            resp_vec[5]
+                .get_exec_details_v2()
+                .get_ru_v2()
+                .get_coprocessor_response_bytes(),
+            0
+        );
     }
 
     #[test]
