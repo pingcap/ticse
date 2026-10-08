@@ -327,8 +327,11 @@ fn handle_missing_peer_message(router: &RaftRouter, region_id: u64, msg: Box<Pee
             ));
         }
         PeerMsg::CasualMessage(_) => {}
-        PeerMsg::SignificantMsg(_) => {}
-        PeerMsg::GenerateEngineChangeSet(_, cb) => {
+        PeerMsg::SignificantMsg(SignificantMsg::StoreUnreachable { .. }) => {}
+        PeerMsg::SignificantMsg(
+            SignificantMsg::CaptureChange { callback: cb, .. } | SignificantMsg::LeaderCallback(cb),
+        )
+        | PeerMsg::GenerateEngineChangeSet(_, cb) => {
             cb.invoke_with_response(crate::router::region_missing_response(
                 region_id,
                 "peer is missing",
@@ -1733,6 +1736,12 @@ mod tests {
         sender
             .send((1, Box::new(PeerMsg::Idle(PeerInbox::new(peer.clone())))))
             .unwrap();
+        // Admit the peer through the real handoff path, then model merge-source
+        // destruction before allowing any periodic tick to process it.
+        worker.receive_msgs(&mut HashSet::new()).unwrap();
+        assert_eq!(Arc::strong_count(&peer.peer_fsm), 2);
+        peer.peer_fsm.lock().unwrap().stop();
+        drop(peer);
         let handle = thread::spawn(move || {
             tikv_util::thread_group::set_properties(Some(
                 tikv_util::thread_group::GroupProperties::default(),
@@ -1740,16 +1749,6 @@ mod tests {
             worker.run();
             worker
         });
-
-        // Wait for admission before stopping the peer, as merge-source destruction
-        // can stop an FSM while its inbox belongs to the idle worker.
-        let deadline = StdInstant::now() + Duration::from_secs(3);
-        while Arc::strong_count(&peer.peer_fsm) != 2 && StdInstant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        let admitted = Arc::strong_count(&peer.peer_fsm) == 2;
-        peer.peer_fsm.lock().unwrap().stop();
-        drop(peer);
 
         // No external message wakes the peer. Periodic ticking must release both
         // the FSM and applier rather than retaining the peer and growing its inbox.
@@ -1760,7 +1759,6 @@ mod tests {
         let released = weak_fsm.strong_count() == 0 && weak_applier.strong_count() == 0;
         drop(sender);
         let worker = handle.join().unwrap();
-        assert!(admitted, "peer was not admitted by the idle worker");
         assert!(released, "stopped idle peer is still retained");
         assert!(worker.idle_peers.is_empty());
         assert!(worker.ticker.is_empty());
@@ -1802,6 +1800,8 @@ mod tests {
             })),
         );
         let engine_sender = response_sender.clone();
+        let casual_sender = response_sender.clone();
+        let capture_sender = response_sender.clone();
         let mut inbox = PeerInbox::new(peer);
         inbox.msgs = vec![
             Box::new(PeerMsg::Tick),
@@ -1815,9 +1815,25 @@ mod tests {
             Box::new(PeerMsg::CasualMessage(CasualMessage::IngestFiles {
                 cs: kvenginepb::ChangeSet::default(),
                 callback: Callback::write(Box::new(move |response| {
-                    response_sender.send(response.response).unwrap();
+                    casual_sender.send(response.response).unwrap();
                 })),
             })),
+            Box::new(PeerMsg::SignificantMsg(SignificantMsg::CaptureChange {
+                cmd: raftstore::store::fsm::ChangeObserver::from_cdc(
+                    1,
+                    raftstore::coprocessor::ObserveHandle::new(),
+                ),
+                region_epoch: Default::default(),
+                callback: Callback::read(Box::new(move |response| {
+                    capture_sender.send(response.response).unwrap();
+                })),
+                can_apply: true,
+            })),
+            Box::new(PeerMsg::SignificantMsg(SignificantMsg::LeaderCallback(
+                Callback::read(Box::new(move |response| {
+                    response_sender.send(response.response).unwrap();
+                })),
+            ))),
             Box::new(PeerMsg::StoreMsgForWakeUp(StoreMsg::DependentsEmpty(1))),
             Box::new(PeerMsg::RaftMessage(
                 kvproto::raft_serverpb::RaftMessage::default(),
@@ -1826,7 +1842,7 @@ mod tests {
         let pool = new_test_apply_pool();
         inbox.process(&mut ctx, &pool, None);
         assert!(inbox.msgs.is_empty());
-        for _ in 0..3 {
+        for _ in 0..5 {
             let response = response_receiver
                 .recv_timeout(Duration::from_secs(1))
                 .unwrap();
@@ -1918,6 +1934,21 @@ mod tests {
         assert_eq!(worker.batch_msg_count, 0);
         let response = receiver.recv_timeout(Duration::from_secs(1)).unwrap();
         assert!(response.get_header().get_error().has_region_not_found());
+
+        // A valid handoff still restores the current peer's normal tick schedule.
+        let mut current_inbox = PeerInbox::new(current_peer.clone());
+        current_inbox.msgs.push(Box::new(PeerMsg::Tick));
+        worker.append_msg(&mut inboxes, 1, Box::new(PeerMsg::WakeUp(current_inbox)));
+        assert!(!worker.ctx.idle_regions.contains(&1));
+        assert!(
+            (0..PEER_SEGMENTS).any(|segment| worker.ctx.active_tick_regions(segment).contains(&1))
+        );
+        assert!(Arc::ptr_eq(
+            &inboxes.inboxes[&1].peer.peer_fsm,
+            &current_peer.peer_fsm,
+        ));
+        assert_eq!(inboxes.inboxes[&1].msgs.len(), 1);
+        assert_eq!(worker.batch_msg_count, 1);
     }
 
     #[test]
