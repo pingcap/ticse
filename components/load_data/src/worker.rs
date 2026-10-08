@@ -1668,10 +1668,7 @@ impl BuildingWorker {
                         return Err(Error::PdError(err));
                     }
 
-                    std::thread::sleep(std::cmp::min(
-                        MAX_SLEEP_DURATION,
-                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
-                    ));
+                    std::thread::sleep(retry_sleep_duration(retry));
                 }
                 Ok(regions_id) => {
                     new_regions_id.extend_from_slice(&regions_id);
@@ -1740,10 +1737,7 @@ impl BuildingWorker {
                         self.task_ctx.task_id, self.worker_id, err, retry
                     );
                     last_error = Some(err);
-                    std::thread::sleep(std::cmp::min(
-                        MAX_SLEEP_DURATION,
-                        2_u32.pow(retry as u32) * RETRY_SLEEP_DURATION,
-                    ));
+                    std::thread::sleep(retry_sleep_duration(retry));
                 }
                 Err(err) => return Err(err),
             }
@@ -2226,6 +2220,14 @@ pub fn verify_regions_boundary(
     Ok(())
 }
 
+fn retry_sleep_duration(retry: usize) -> Duration {
+    let retry = u32::try_from(retry).unwrap_or(u32::MAX);
+    let multiplier = 1_u32.checked_shl(retry).unwrap_or(u32::MAX);
+    RETRY_SLEEP_DURATION
+        .saturating_mul(multiplier)
+        .min(MAX_SLEEP_DURATION)
+}
+
 #[cfg(test)]
 mod tests {
     use tidb_query_datatype::codec::table::{
@@ -2386,6 +2388,13 @@ mod tests {
         let index_key2 = encode_index_seek_key(table_id, 4, b"");
         let index_prefix2 = range_split_prefix(&index_key2, 0, false);
         assert_ne!(index_prefix, index_prefix2);
+    }
+
+    #[test]
+    fn test_retry_sleep_duration_is_bounded() {
+        for retry in [31, 32, 999] {
+            assert_eq!(retry_sleep_duration(retry), MAX_SLEEP_DURATION);
+        }
     }
 
     #[test]
