@@ -75,7 +75,7 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
-use schema::schema::{StorageClass, StorageClassSpec};
+use schema::schema::StorageClass;
 use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
@@ -885,7 +885,8 @@ impl StatusServer {
 
     // URI: /kvengine/storage_class_status
     // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
-    // Collect the applied storage class status of the local table replicas.
+    // Collect local replicas whose immediate tier matches the target and which
+    // have no pending or transiting entry in the schema worker.
     fn collect_storage_class_status(
         req: Request<Body>,
         ctx: &StatusContext,
@@ -910,9 +911,8 @@ impl StatusServer {
             Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
         };
         let target = match query_pairs.get("target").unwrap().as_ref() {
-            "IA" => StorageClassSpec::from(StorageClass::Ia),
-            // CSE represents STANDARD by omitting the storage class property.
-            "STANDARD" => StorageClassSpec::default(),
+            "IA" => StorageClass::Ia,
+            "STANDARD" => StorageClass::Standard,
             target => {
                 return Ok(make_response(
                     StatusCode::BAD_REQUEST,
@@ -1593,13 +1593,20 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
-                let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
+                let cloud_store = CloudStore::new(
+                    region_snapshot,
+                    start_ts,
+                    TsSet::default(),
+                    TsSet::default(),
+                    true,
+                    false,
+                    Default::default(),
+                );
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-                    .check_locks_in_range(&outer_start, &outer_end, false)
+                    .check_locks_in_range(&outer_start, &outer_end, false, false)
                     .map_err(tikv::coprocessor::Error::from);
                 let lock_check_result = match &lock_check_res {
                     Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
@@ -2421,17 +2428,13 @@ impl StatusServer {
                 );
 
                 keyspace_shards
-                    .iter()
-                    .map(|r| *r)
+                    .into_iter()
                     .filter_map(|shard_id| ctx.kvengine.get_shard(shard_id))
                     .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
                     .map(|shard| shard.id)
                     .collect::<Vec<_>>()
             } else {
                 keyspace_shards
-                    .iter()
-                    .map(|shard_id| *shard_id)
-                    .collect::<Vec<_>>()
             }
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
@@ -2528,7 +2531,7 @@ impl StatusServer {
             ));
         };
         let mut table_key = Vec::new();
-        for shard_id in ks_shards.iter().map(|r| *r) {
+        for shard_id in ks_shards {
             let Some(shard) = ctx.kvengine.get_shard(shard_id) else {
                 continue;
             };
@@ -3247,6 +3250,26 @@ impl StatusServer {
                 encryption_context,
             } => {
                 encryption_meta::derive_enable_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_context,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                encryption_meta::derive_switch_cmek(
                     existing_meta,
                     request.keyspace_id,
                     cmek_id,

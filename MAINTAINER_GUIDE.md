@@ -426,6 +426,21 @@ Why this design exists:
 - It keeps raft log structure stable across versions of dependencies.
 - It provides a predictable mapping between log entries and rfengine batches.
 
+### 7.5 Foreground scheduler fairness
+
+- `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
+  and requires the separated YATP scheduler. It reuses the read pool's generic
+  fair queue and poll recorder with an independent ledger and no read CPU gate.
+- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. High-priority
+  internal work must remain accepted; its priority applies within a keyspace.
+- Batch-command and MVCC-scan checkpoints require asynchronous execution of
+  both read and write commands, including local snapshots. They run between
+  completed keys or iterator operations, outside short-lived lock guards.
+  A zero write-pool time slice disables the cooperative context
+  for queue-only comparisons; it does not change read-pool slice semantics.
+- See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.
@@ -462,6 +477,14 @@ setting. Once submitted, one read-pool task and its admission state span
 snapshot acquisition and value reading until the future completes, including
 asynchronous waits. The gRPC service still decodes requests and encodes
 responses.
+
+Storage and coprocessor share one atomically replaced, immutable lock-hint
+origin policy. Filter committed/resolved hints before memory-lock checks and
+remote request serialization; each request keeps one decision across later
+snapshot reads. Configuration names are parsed into the protocol's
+`RequestOrigin` enum before publication; extending that enum requires updating
+the explicit name mapping. See `src/storage/lock_hints.rs` for rule precedence.
+Declared origins are client metadata, not an authentication boundary.
 
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
@@ -617,6 +640,8 @@ Why remote compaction exists:
 
 kvengine supports storage classes and an IA tier.
 cloud_worker runs local GC for IA segments when enabled.
+Spawned IA segment reads retain admission until they stop and abort on waiter
+cancellation. See the [IA manager invariants](components/kvengine/MAINTAINER_GUIDE.md#234-ia-manager).
 
 Why IA exists:
 - It reduces cost by migrating cold data to cheaper storage.
@@ -720,6 +745,8 @@ Key design choices:
 
 Row store and columnar store:
 - Row store is the default MVCC path.
+- Extra CF transaction-status keys use `raw_key + BigEndian(!start_ts)` for
+  reads and writes; point reads have no legacy-encoding fallback.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
 

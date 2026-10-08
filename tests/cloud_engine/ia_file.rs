@@ -62,11 +62,11 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 }
 
 #[rstest]
-#[case(IaCapacity::MemoryAndDiskCap(300.into(), vec![PathBuf::from("ia")], 3000.into()))]
-#[case::memory(IaCapacity::MemoryCap(3000.into()))]
-#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()))]
-#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()))]
-fn test_read(#[case] mut ia_cap: IaCapacity) {
+#[case(IaCapacity::MemoryAndDiskCap(300.into(), vec![PathBuf::from("ia")], 3000.into()), 300, 3000)]
+#[case::memory(IaCapacity::MemoryCap(3000.into()), 300, 2700)]
+#[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()), 1000, 10000)]
+#[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()), 256, 1024)]
+fn test_read(#[case] mut ia_cap: IaCapacity, #[case] small_cap: i64, #[case] main_cap: i64) {
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -86,7 +86,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
         .freq_update_interval(Duration::ZERO)
         .build()
         .unwrap();
-    let (small_cap, main_cap) = (options.small_queue.cap, options.main_queue.cap);
 
     let rt = runtime.handle().clone();
     let (mgr, user_data, ia_file) = runtime.block_on(async move {
@@ -174,20 +173,25 @@ fn test_init() {
     let rt = runtime.handle().clone();
     runtime.block_on(async move {
         let local_path = temp_dir.join("ia");
-        let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 1000.into());
-        let options = IaManagerOptionsBuilder::default()
-            .capacity(ia_cap)
-            .segment_size(SEGMENT_SIZE)
-            .freq_update_interval(FREQ_UPDATE_INTERVAL)
-            .build()
-            .unwrap();
+        let build_options = || {
+            IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    0.into(),
+                    vec![local_path.clone()],
+                    1000.into(),
+                ))
+                .segment_size(SEGMENT_SIZE)
+                .freq_update_interval(FREQ_UPDATE_INTERVAL)
+                .build()
+                .unwrap()
+        };
 
         let file_type = FileType::Sst;
         let fm = make_file_meta(file_type);
 
         {
             let mgr =
-                IaManager::new(options.clone(), s3fs.clone(), None, rt.clone().into()).unwrap();
+                IaManager::new(build_options(), s3fs.clone(), None, rt.clone().into()).unwrap();
 
             let mut files = Vec::with_capacity(10);
             for i in 1..10 {
@@ -234,7 +238,7 @@ fn test_init() {
         }
 
         {
-            let mgr = IaManager::new(options, s3fs.clone(), None, rt.into()).unwrap();
+            let mgr = IaManager::new(build_options(), s3fs.clone(), None, rt.into()).unwrap();
 
             let mut segments_ident = mgr.get_local_segments().await;
             segments_ident.sort_by(|(m_ident, ..), (n_ident, ..)| m_ident.cmp(n_ident));
@@ -615,7 +619,7 @@ fn test_blob_ia() {
             .build()
             .unwrap();
 
-        let mgr = IaManager::new(options.clone(), s3fs.clone(), None, rt.clone().into()).unwrap();
+        let mgr = IaManager::new(options, s3fs.clone(), None, rt.clone().into()).unwrap();
 
         let kvs = generate_key_values("key", 1024);
         let (sst_data, sst_meta_off, blob_data, blob_meta_off) =

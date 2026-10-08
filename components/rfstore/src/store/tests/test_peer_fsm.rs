@@ -2488,6 +2488,8 @@ fn test_validate_split_region() {
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
     let valid_split_keys = vec![encode_bytes(b"valid_key")];
+    let mut split_key_with_trailing_bytes = encode_bytes(b"valid_key");
+    split_key_with_trailing_bytes.push(0);
 
     // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: invalid split_keys
@@ -2498,6 +2500,10 @@ fn test_validate_split_region() {
             (vec![], "no split key is specified"),
             (vec![vec![]], "split key should not be empty"),
             (vec![b"\xFF\x00".to_vec()], "split key decode failed"),
+            (
+                vec![split_key_with_trailing_bytes],
+                "split key decode failed",
+            ),
         ];
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
@@ -2833,6 +2839,46 @@ fn test_on_update_schema_file(
         role, mismatch_restore_ver, stale_file_ver, expected_proposal, proposed
     );
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[rstest]
+#[case::cleared_schema_version(0, 10, None, false, false)]
+#[case::cleared_restore_version(0, 0, None, false, false)]
+#[case::unchanged_restore_version(0, 10, Some(100), false, false)]
+#[case::new_restore_version(0, 10, Some(101), false, true)]
+#[case::active_schema(99, 10, None, false, true)]
+#[case::remaining_fts_index(0, 10, None, true, true)]
+fn test_clear_columnar_proposes_only_for_pending_state(
+    #[case] schema_file_id: u64,
+    #[case] schema_file_version: i64,
+    #[case] restore_version: Option<u64>,
+    #[case] has_fts_index: bool,
+    #[case] expected_proposal: bool,
+) {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    let shard_meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    shard_meta
+        .schema
+        .update_by_restore(schema_file_id, schema_file_version, 100);
+    if has_fts_index {
+        shard_meta.fts_indexes.insert((1, 1));
+    }
+
+    let before = fsm.peer.raft_group.raft.raft_log.last_index();
+    handle_peer_msgs(
+        &mut fsm,
+        &mut raft_ctx,
+        vec![PeerMsg::CasualMessage(CasualMessage::ClearColumnar {
+            restore_version,
+        })],
+    );
+    let after = fsm.peer.raft_group.raft.raft_log.last_index();
+    assert_eq!(after - before, u64::from(expected_proposal));
+
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

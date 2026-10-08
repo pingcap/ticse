@@ -183,12 +183,16 @@ fn intersect_raw_range(region: &Region, raw_range: &KeyRange) -> Option<(Vec<u8>
     (end.is_empty() || start < end).then_some((start, end))
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BucketSplitDecision {
     SplitKey(Vec<u8>),
     CheckSst {
         start_key: Vec<u8>,
         end_key: Vec<u8>,
+        /// Encoded Region bucket key used only if SST metadata has no in-span
+        /// candidate. Last-resort liveness split; it may sit outside the hot
+        /// span so the still-hot Region can keep shrinking.
+        fallback_key: Option<Vec<u8>>,
     },
     NoCandidate,
 }
@@ -219,7 +223,7 @@ fn decide_bucket_split(
     };
 
     let Some(bucket_meta) = bucket_meta else {
-        return check_sst_for_region(region);
+        return check_sst_for_encoded_range(&start, &end, None);
     };
     let keys = &bucket_meta.keys;
     if bucket_meta.region_id != region.get_id()
@@ -228,7 +232,7 @@ fn decide_bucket_split(
         || keys.first().map(Vec::as_slice) != Some(region.get_start_key())
         || keys.last().map(Vec::as_slice) != Some(region.get_end_key())
     {
-        return check_sst_for_region(region);
+        return check_sst_for_encoded_range(&start, &end, None);
     }
 
     let ordered_before_end = keys[..keys.len() - 1]
@@ -237,7 +241,7 @@ fn decide_bucket_split(
     let end_is_ordered =
         keys.last().is_some_and(Vec::is_empty) || keys[keys.len() - 2] < keys[keys.len() - 1];
     if !ordered_before_end || !end_is_ordered {
-        return check_sst_for_region(region);
+        return check_sst_for_encoded_range(&start, &end, None);
     }
 
     // The first and last entries are Region bounds, not split candidates.
@@ -256,23 +260,27 @@ fn decide_bucket_split(
         }
     }
 
-    // The Region is already CPU hot. If its preferred request span is too
-    // narrow, use the middle current bucket boundary rather than skipping it.
-    if let Some(split_key) = internal_keys.get(internal_keys.len() / 2) {
-        return BucketSplitDecision::SplitKey(split_key.clone());
-    }
-
-    check_sst_for_region(region)
+    // No bucket key sits inside the hot span. Try SST metadata in that span
+    // first. The Region-wide middle bucket is only a last-resort liveness
+    // split if SST also finds no in-span key.
+    let fallback_key = internal_keys.get(internal_keys.len() / 2).cloned();
+    check_sst_for_encoded_range(&start, &end, fallback_key)
 }
 
-fn check_sst_for_region(region: &Region) -> BucketSplitDecision {
-    let (Some(start_key), Some(end_key)) = (
-        decode_region_key(region.get_start_key()),
-        decode_region_key(region.get_end_key()),
-    ) else {
+fn check_sst_for_encoded_range(
+    start: &[u8],
+    end: &[u8],
+    fallback_key: Option<Vec<u8>>,
+) -> BucketSplitDecision {
+    let (Some(start_key), Some(end_key)) = (decode_region_key(start), decode_region_key(end))
+    else {
         return BucketSplitDecision::NoCandidate;
     };
-    BucketSplitDecision::CheckSst { start_key, end_key }
+    BucketSplitDecision::CheckSst {
+        start_key,
+        end_key,
+        fallback_key,
+    }
 }
 
 fn is_read_only_raft_command(msg: &RaftCmdRequest) -> bool {
@@ -940,6 +948,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
+            self.maybe_clear_empty_keyspace_columnar();
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
@@ -2088,12 +2097,19 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_outer_end_key(target_meta.range.outer_end.as_ref()),
                 true,
             );
-            if !has_consistent_tracked_fts_indexes(
-                &source_fts_indexes,
-                &target_fts_indexes,
-                source_data_bound,
-                target_data_bound,
-            ) {
+            let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
+                source_snap.get_outer_start(),
+                target_meta.range.outer_start.as_ref(),
+            );
+            if !clear_source
+                && !clear_target
+                && !has_consistent_tracked_fts_indexes(
+                    &source_fts_indexes,
+                    &target_fts_indexes,
+                    source_data_bound,
+                    target_data_bound,
+                )
+            {
                 return Err(box_err!("source and target have inconsistent FTS indexes"));
             }
         }
@@ -2475,13 +2491,18 @@ impl<'a> PeerMsgHandler<'a> {
                     SplitSource::Load,
                 );
             }
-            BucketSplitDecision::CheckSst { start_key, end_key } => {
+            BucketSplitDecision::CheckSst {
+                start_key,
+                end_key,
+                fallback_key,
+            } => {
                 CHECK_SPLIT_COUNTER.all.inc();
                 let task = SplitCheckTask::ApproximateHalfSplit {
                     region_id,
                     region_epoch,
                     start_key,
                     end_key,
+                    fallback_key,
                 };
                 match self.ctx.global.split_check_scheduler.schedule(task) {
                     Ok(SplitCheckScheduleOutcome::Scheduled) => {}
@@ -2718,6 +2739,9 @@ impl<'a> PeerMsgHandler<'a> {
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
         self.check_gc_compaction();
+        // A leader allocates an inflight buffer of `max_inflight_msgs` entries
+        // for every follower and raft-rs never frees it by itself.
+        self.fsm.peer.raft_group.raft.maybe_free_inflight_buffers();
     }
 
     fn on_prepare_split_region(
@@ -2821,12 +2845,22 @@ impl<'a> PeerMsgHandler<'a> {
                 );
                 return Err(box_err!("{} split key should not be empty", tag));
             }
-            if let Err(err) = decode_bytes(&mut key.as_slice(), false) {
+            let mut encoded_key = key.as_slice();
+            if let Err(err) = decode_bytes(&mut encoded_key, false) {
                 error!(
                     "split key decode error";
                     "tag" => tag,
                     "peer_id" => self.fsm.peer_id(),
                     "err" => ?err,
+                );
+                return Err(box_err!("{} split key decode failed", tag));
+            }
+            if !encoded_key.is_empty() {
+                error!(
+                    "split key has trailing bytes";
+                    "tag" => tag,
+                    "peer_id" => self.fsm.peer_id(),
+                    "trailing_bytes" => encoded_key.len(),
                 );
                 return Err(box_err!("{} split key decode failed", tag));
             }
@@ -3131,7 +3165,20 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.has_value() {
+        if !shard_meta.schema.is_valid()
+            && restore_version.is_none_or(|version| version == shard_meta.schema.restore_ver())
+            && shard_meta.columnar_table_ids.is_empty()
+            && shard_meta.unconverted_l0s.is_empty()
+            && shard_meta.columnar_l2_snap_version.is_zero()
+            && shard_meta.vector_indexes.is_empty()
+            && shard_meta.fts_indexes.is_empty()
+            && shard_meta.fts_index_metas.is_empty()
+            && shard_meta.fts_l0_snap_version.is_zero()
+            && shard_meta.fts_pending_l0_ids.is_empty()
+            && shard_meta.fts_l0_files.is_empty()
+            && shard_meta.fts_l1_files.is_empty()
+            && shard_meta.fts_l2_files.is_empty()
+        {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
@@ -3358,8 +3405,33 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
+        self.maybe_clear_empty_keyspace_columnar();
         self.fsm.peer.clear_region_meta_heartbeat_pending();
         self.fsm.peer.heartbeat_pd(self.ctx, true);
+    }
+
+    fn maybe_clear_empty_keyspace_columnar(&mut self) {
+        // Include unpersisted proposals: a locally empty shard may have queued writes.
+        if self.peer.pending_merge_state.is_some()
+            || self.peer.get_store().is_applying_snapshot()
+            || self.peer.get_store().applied_index()
+                != self.peer.raft_group.raft.raft_log.last_index()
+        {
+            return;
+        }
+        let Some(meta) = self.peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
+        let ver = meta.ver;
+        let Ok(shard) = self.ctx.global.engines.kv.get_shard_with_ver(meta.id, ver) else {
+            return;
+        };
+        // Every live TiDB keyspace contains system-table rows. If this range spans
+        // whole keyspaces but has no row data, its remaining analytical metadata
+        // is stale and can be cleared.
+        if shard.get_initial_flushed() && shard.is_empty_whole_keyspace_range() {
+            self.on_clear_columnar(None);
+        }
     }
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -4986,6 +5058,8 @@ mod tests {
         assert_eq!(decision, BucketSplitDecision::SplitKey(encode_bytes(b"f")));
     }
 
+    // When `approx_split` returns Ok(None) (no in-span SST/block, including
+    // after index-load errors), split_check uses this last-resort bucket key.
     #[test]
     fn test_decide_bucket_split_falls_back_for_narrow_range() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
@@ -4993,11 +5067,19 @@ mod tests {
 
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"e")),
-            BucketSplitDecision::SplitKey(encode_bytes(b"f"))
+            BucketSplitDecision::CheckSst {
+                start_key: b"d".to_vec(),
+                end_key: b"e".to_vec(),
+                fallback_key: Some(encode_bytes(b"f")),
+            }
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"f")),
-            BucketSplitDecision::SplitKey(encode_bytes(b"f"))
+            BucketSplitDecision::CheckSst {
+                start_key: b"d".to_vec(),
+                end_key: b"f".to_vec(),
+                fallback_key: Some(encode_bytes(b"f")),
+            }
         );
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"z", b"zz")),
@@ -5025,12 +5107,18 @@ mod tests {
     }
 
     #[test]
-    fn test_decide_bucket_split_checks_whole_region_ssts_without_usable_bucket() {
+    fn test_decide_bucket_split_checks_hot_range_ssts_without_usable_bucket() {
         let keys = [b"b", b"d", b"f", b"h", b"z"].map(|key| key.to_vec());
         let (region, mut buckets) = region_with_buckets(&keys);
-        let expected = BucketSplitDecision::CheckSst {
-            start_key: b"b".to_vec(),
-            end_key: b"z".to_vec(),
+        let hot_de = BucketSplitDecision::CheckSst {
+            start_key: b"d".to_vec(),
+            end_key: b"e".to_vec(),
+            fallback_key: None,
+        };
+        let hot_ci = BucketSplitDecision::CheckSst {
+            start_key: b"c".to_vec(),
+            end_key: b"i".to_vec(),
+            fallback_key: None,
         };
 
         let (bounds_only_region, bounds_only) =
@@ -5041,24 +5129,24 @@ mod tests {
                 Some(&bounds_only),
                 &raw_range(b"d", b"e"),
             ),
-            expected
+            hot_de.clone()
         );
         assert_eq!(
             decide_bucket_split(&region, None, &raw_range(b"d", b"e")),
-            expected
+            hot_de
         );
 
         buckets.region_epoch.set_version(6);
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b"i")),
-            expected
+            hot_ci.clone()
         );
 
         buckets.region_epoch.set_version(7);
         buckets.keys.swap(1, 2);
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"c", b"i")),
-            expected
+            hot_ci
         );
 
         assert_eq!(
@@ -5071,8 +5159,9 @@ mod tests {
         assert_eq!(
             decide_bucket_split(&region, Some(&buckets), &raw_range(b"d", b"e")),
             BucketSplitDecision::CheckSst {
-                start_key: Vec::new(),
-                end_key: Vec::new(),
+                start_key: b"d".to_vec(),
+                end_key: b"e".to_vec(),
+                fallback_key: None,
             }
         );
     }

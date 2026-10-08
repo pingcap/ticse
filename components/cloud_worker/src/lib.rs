@@ -412,6 +412,7 @@ fn start_server_impl(
         resource_metering::init_recorder(
             config.resource_metering.precision.as_millis(),
             config.resource_metering.enable_network_io_collection,
+            config.resource_metering.enable_detailed_io_collection,
         );
     let (_, data_sink_reg_handle, reporter_worker) =
         resource_metering::init_reporter(config.resource_metering.clone(), collector_reg_handle);
@@ -1113,7 +1114,7 @@ impl Default for Config {
             schema_manager: SchemaManagerConfig::default(),
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
-            ia: IaConfig::default(),
+            ia: IaConfig::disabled(),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,

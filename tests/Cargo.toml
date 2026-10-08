@@ -15,6 +15,11 @@ path = "integrations/mod.rs"
 required-features = ["testexport"]
 
 [[test]]
+name = "resource_metering_kvengine"
+path = "integrations/resource_metering/test_kvengine_block_read.rs"
+required-features = ["testexport"]
+
+[[test]]
 name = "cloud_engine"
 path = "cloud_engine/mod.rs"
 required-features = ["testexport"]
@@ -53,6 +58,11 @@ path = "benches/deadlock_detector/mod.rs"
 name = "storage_class"
 harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
+
+[[bench]]
+name = "cdc_apply_fence"
+harness = false
+path = "cloud_engine_benches/cdc_apply_fence/mod.rs"
 
 [[bench]]
 name = "memory"
@@ -227,6 +237,7 @@ test_storage = { workspace = true }
 test_util = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv-client = { workspace = true }
+tikv_alloc = { workspace = true }
 tikv_kv = { workspace = true }
 tipb_helper = { workspace = true }
 tokio = { workspace = true }

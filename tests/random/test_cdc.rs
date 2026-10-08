@@ -3,22 +3,29 @@
 use std::{
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 
+use pd_client::pd_control::PdControl;
 use sqlx::ConnectOptions;
 use test_cloud_server::{
     keyspace::KeyspaceManager,
     oss::prepare_dfs,
     sync_diff_inspector::SyncDiffer,
-    ticdc::{CDC_BIN_ENV_KEY, CdcServer, CdcServerConfig, validate_cdc_binary},
+    ticdc::{CdcServer, CdcServerConfig, validate_cdc_binary},
     tidb::{ConnParams, LocalTidb, TidbCluster},
     tpc::Tpc,
 };
+use test_pd_client::PdClientExt;
 use tikv_util::{info, time::Instant};
 
-use crate::{Running, TPCC_COUNTER, test_tidb::*, test_tpc::check_tpc_binary, *};
+use crate::{
+    Running, TPCC_COUNTER,
+    test_tidb::*,
+    test_tpc::{check_tpc_binary, tpcc_command_timeout},
+    *,
+};
 
 const LOCAL_TIDB_HEALTHY_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_SYNC_TIMEOUT: Duration = Duration::from_secs(300);
@@ -29,6 +36,10 @@ const TPCC_MAX_PROCS: usize = 1;
 const TPCC_THREADS: usize = 4;
 const TPCC_RUN_DURATION: Duration = Duration::from_secs(10);
 const TEST_DURATION: u64 = 120;
+/// How far group 0's TSO is pushed ahead of the user group's TSO.
+/// Large enough that the user group cannot catch up within the test.
+const GROUP0_TSO_SKEW: Duration = Duration::from_secs(600);
+const TSO_LOGICAL_BITS: u32 = 18;
 
 #[test]
 fn test_random_cdc() {
@@ -53,7 +64,7 @@ fn test_random_cdc() {
     let _guard = runtime.enter();
 
     // Validate the external binaries required by the CDC scenario.
-    let cdc_bin = std::env::var(CDC_BIN_ENV_KEY).expect("env CDC_BIN is not set");
+    let cdc_bin = std::env::var("CDC_NEXTGEN_BIN").expect("env CDC_NEXTGEN_BIN is not set");
     validate_cdc_binary(&cdc_bin);
     let tidb_bin = PathBuf::from(
         std::env::var(crate::test_tidb::TIDB_BIN_ENV_KEY).expect("env TIDB_BIN is not set"),
@@ -173,8 +184,26 @@ fn test_random_cdc() {
         })
         .collect::<Vec<_>>();
 
+    // Inject the group-0 TSO skew halfway through the workload: injecting
+    // before the changefeed start_ts (a group-0 ts) would make the changefeed
+    // silently skip existing data instead of reproducing the panic, and TSO
+    // physical time tracks the wall clock, so only a PD-side reset produces a
+    // durable multi-second skew.
+    let inject_at = test_duration / 2;
+    assert!(
+        test_duration - inject_at >= Duration::from_secs(30),
+        "TEST_DURATION too short for TSO skew repro"
+    );
+    let mut skew_injected = false;
     while start_time.saturating_elapsed() < test_duration {
         std::thread::sleep(Duration::from_secs(1));
+        if switches.enable_keyspace_group
+            && !skew_injected
+            && start_time.saturating_elapsed() >= inject_at
+        {
+            runtime.block_on(inject_group0_tso_skew(&pd_ctl, &pd_client));
+            skew_injected = true;
+        }
     }
 
     // Stop workloads and verify TPCC data through the upstream TiDBs.
@@ -190,7 +219,17 @@ fn test_random_cdc() {
     }
 
     // Wait until every changefeed reaches the verification timestamp.
-    let verify_ts = client.get_ts().into_inner();
+    // With the keyspace group ability on, group 0 is permanently ahead after
+    // the skew injection, and a fixed (min-based) CDC could never reach a
+    // group-0 verify_ts, so verify on the cross-group min TSO.
+    let verify_ts = if switches.enable_keyspace_group {
+        runtime
+            .block_on(pd_client.get_min_tso())
+            .unwrap()
+            .into_inner()
+    } else {
+        client.get_ts().into_inner()
+    };
     for case in &cases {
         let cdc_cli = cdc.cdc_cli(case.keyspace_name.clone());
         runtime.block_on(cdc_cli.wait_changefeed_checkpoint(
@@ -252,6 +291,28 @@ fn test_random_cdc() {
     )
     .unwrap();
     stdout.lock().flush().unwrap();
+}
+
+/// Pushes group 0's TSO `GROUP0_TSO_SKEW` ahead of the user keyspace group's
+/// TSO, so TiKV CDC's group-0-based resolved-ts overtakes user-group commit
+/// timestamps and TiCDC hits the issue #6276 FATAL ("The CommitTs must be
+/// greater than the resolvedTs"). No in-test detection is needed: TiCDC's
+/// FATAL exits the process and the existing supervisor watcher panics the
+/// test process via the panic hook.
+async fn inject_group0_tso_skew(pd_ctl: &PdControl, pd_client: &Arc<dyn PdClientExt>) {
+    let group0_tso = pd_client.get_tso().await.unwrap().into_inner();
+    let target = group0_tso + ((GROUP0_TSO_SKEW.as_millis() as u64) << TSO_LOGICAL_BITS);
+    pd_ctl.reset_tso(target, true).await.unwrap();
+    // The user group's TSO is untouched, so the cross-group min must stay
+    // below the reset target.
+    let min_tso = pd_client.get_min_tso().await.unwrap().into_inner();
+    assert!(
+        min_tso < target,
+        "group-0 TSO skew not effective: min_tso {} >= target {}",
+        min_tso,
+        target,
+    );
+    info!("group-0 TSO skew injected"; "group0_tso" => group0_tso, "target" => target, "min_tso" => min_tso);
 }
 
 #[derive(Clone)]
@@ -346,7 +407,7 @@ async fn prepare_tpcc_for_keyspace(
 
     let tpc = new_tpcc(case, tpc_bin);
     tpc.prepare(TPCC_THREADS).await.unwrap();
-    tpc.check().await.unwrap();
+    tpc.check(false).await.unwrap();
 }
 
 async fn check_tpcc_for_keyspace(
@@ -356,7 +417,7 @@ async fn check_tpcc_for_keyspace(
 ) {
     let lock = keyspace_manager.get_keyspace_lock(case.keyspace_id);
     let _guard = lock.shared_lock().await;
-    new_tpcc(case, tpc_bin).check().await.unwrap();
+    new_tpcc(case, tpc_bin).check(false).await.unwrap();
 }
 
 fn spawn_tpcc_for_keyspace(
@@ -379,7 +440,7 @@ fn spawn_tpcc_for_keyspace(
                 .await
                 .unwrap();
             TPCC_COUNTER.fetch_add(txns, Ordering::Relaxed);
-            tpc.check().await.unwrap();
+            tpc.check(true).await.unwrap();
         }
         info!("cdc tpcc workload exit"; "keyspace_id" => case.keyspace_id, "dur" => ?start_time.saturating_elapsed());
     })
@@ -395,7 +456,7 @@ async fn connect_upstream_pool(case: &CdcKeyspaceCase) -> sqlx::MySqlPool {
         opts = opts.password(&case.upstream_conn.password);
     }
     let opts = opts.log_statements(log::LevelFilter::Info);
-    sqlx::mysql::MySqlPoolOptions::new()
+    tidb_pool_options()
         .max_connections(8)
         .connect_with(opts)
         .await
@@ -414,6 +475,7 @@ fn new_tpcc(case: &CdcKeyspaceCase, tpc_bin: &str) -> Tpc {
         .password(&case.upstream_conn.password)
         .db(&case.tpcc_database)
         .warehouses(TPCC_WAREHOUSES)
-        .max_procs(TPCC_MAX_PROCS);
+        .max_procs(TPCC_MAX_PROCS)
+        .command_timeout(tpcc_command_timeout());
     tpc
 }

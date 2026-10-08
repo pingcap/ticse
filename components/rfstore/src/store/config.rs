@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
-    config::{ReadableDuration, ReadableSize},
+    config::{ReadableDuration, ReadableSize, cpu_tier_for_default_config},
     sys::{SysQuota, path_in_diff_mount_point},
     warn,
 };
@@ -84,21 +84,18 @@ const DISK_HANG_TIMEOUT_MIN: ReadableDuration = ReadableDuration::secs(30);
 /// memory.
 const NOTIFY_CAPACITY_DEF: usize = 262144;
 const RAFT_ENTRY_MAX_SIZE_DEFAULT: ReadableSize = ReadableSize::mb(16);
-// For example, a 16-core TiDB X machine reserves one core for sidecars,
-// leaving a 15-core quota for TiKV.
-const RESERVED_CPU_CORES: f64 = 1.0;
 
 fn default_aux_worker_count(cpu_quota: f64) -> usize {
-    ((cpu_quota + RESERVED_CPU_CORES) / 8.0).floor() as usize
+    cpu_tier_for_default_config(cpu_quota, 8)
 }
 
 fn default_schema_worker_count(cpu_quota: f64) -> usize {
-    (((cpu_quota + RESERVED_CPU_CORES) / 16.0).floor() as usize).max(1)
+    cpu_tier_for_default_config(cpu_quota, 16).max(1)
 }
 
 fn default_apply_batch_system(cpu_quota: f64) -> BatchSystemConfig {
     BatchSystemConfig {
-        pool_size: (((cpu_quota + RESERVED_CPU_CORES) / 2.0).floor() as usize).max(2),
+        pool_size: cpu_tier_for_default_config(cpu_quota, 2).max(2),
         ..Default::default()
     }
 }
@@ -569,6 +566,13 @@ pub struct Config {
     pub pd_heartbeat_tick_interval: ReadableDuration,
     pub pd_store_heartbeat_tick_interval: ReadableDuration,
 
+    /// Enables CMEK data-key auto-rotation tasks on this store. Defaults to
+    /// false. Keyspaces must also opt in through their PD rotation-period
+    /// config. Requires restart; configure consistently on all stores in
+    /// the cluster.
+    #[online_config(skip)]
+    pub enable_cmek_auto_rotation: bool,
+
     /// When a peer is not active for max_peer_down_duration,
     /// the peer is considered to be down and is reported to PD.
     pub max_peer_down_duration: ReadableDuration,
@@ -885,6 +889,7 @@ impl Default for Config {
             txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig::default(),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
+            enable_cmek_auto_rotation: false,
             max_peer_down_duration: ReadableDuration::minutes(10),
             max_leader_missing_duration: ReadableDuration::hours(2),
             abnormal_leader_missing_duration: ReadableDuration::minutes(10),
@@ -1601,6 +1606,7 @@ mod tests {
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
+        enable-cmek-auto-rotation = true
 
         [txn-file-lock-active-resolve]
         threshold = "45s"
@@ -1634,6 +1640,7 @@ mod tests {
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+        assert!(cfg.enable_cmek_auto_rotation);
         assert_eq!(
             cfg.txn_file_lock_active_resolve.threshold,
             ReadableDuration::secs(45)

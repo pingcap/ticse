@@ -449,6 +449,18 @@ Bucket statistics.
 - Bucket metadata and stats are tracked per peer.
 - They are updated on apply and reported to PD by the leader.
 
+Per-peer memory.
+- A store can host tens of thousands of small keyspaces, one peer each, so
+  per-peer fixed cost and retained capacity dominate process memory.
+- Per-peer buffers and queues must not keep their high-water capacity: reused
+  encryption/decryption buffers are dropped after large entries, rarely used
+  change-set maps are freed once empty, and raft-rs inflight buffers are freed
+  on the maintenance tick.
+- Rarely set large fields are boxed to keep `PeerFsm` within its allocation
+  size class.
+- `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
+  retained capacity after a write burst.
+
 ## Raft ready pipeline
 `Peer::handle_raft_ready` is the core raft loop entry point.
 It is called from the raft worker after processing peer inbox messages.
@@ -527,6 +539,25 @@ Callback management.
 - `PendingCmdQueue` keeps callbacks ordered by index and term.
 - Conf change callbacks are separated from normal callbacks.
 - Stale callbacks are notified when terms advance or roles change.
+- CDC apply-response fence: each committed-entry pass snapshots the CDC
+  observing bit once at pass entry. When the snapshot is active, matched
+  applied callbacks are retained in applied-entry order, the accumulated
+  observer batches are flushed once at the common tail of the pass, the
+  retained callbacks are invoked immediately after the flush returns, and
+  `finish_for` runs after all callback invocations. This preserves
+  `MultiBatch enqueue -> applied response -> commit ts allocation` so CDC
+  resolved-ts cannot advance past a lock it has not seen. When the
+  snapshot is inactive, matched callbacks are invoked immediately inside
+  the entry handler. The tradeoff is deliberate: every matched callback
+  variant in an active pass, not only prewrite-class successes, waits for
+  the terminal flush, while inactive-pass callbacks, stale callbacks, and
+  callbacks outside the committed-entry loop keep their immediate paths.
+  The snapshot must not be replaced by per-entry checks: individual
+  observe-handle changes and whole-applier registration replacements are
+  serialized with apply messages and cannot occur mid-pass, but the
+  installed handle's shared atomic observing bit can stop concurrently,
+  and a single snapshot prevents mixed callback policy and matched
+  callback reordering within one pass.
 
 ## Preprocess pipeline (metadata and ordering)
 Preprocess is a rfstore specific step performed on the raft thread.
@@ -931,6 +962,7 @@ Maintenance is handled via ticks to avoid polling overhead.
 Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
+- Frees idle raft-rs inflight buffers.
 - Triggers memtable switching when size thresholds are met.
 - Calls `check_gc_compaction` to request compaction if safe.
 - `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
@@ -992,6 +1024,32 @@ Why encryption is tied to proposal context.
 - It avoids decrypting non user metadata unnecessarily.
 - It keeps the raft log format consistent across peers.
 
+CMEK data key auto rotation.
+- `raftstore.enable-cmek-auto-rotation` defaults to false and requires restart.
+  When off, `ensure_cmek_auto_rotate_task` creates no tasks or PD polling;
+  manual encryption/rotation APIs remain available. Keep Starter disabled and
+  explicitly enable all stores in Premium clusters that need automatic rotation.
+  Once enabled, a keyspace opts in through the PD keyspace config key
+  `encryption_meta_data_rotation_period` (`<int>` seconds or `<int>s|h|d`).
+  Missing, empty, or zero disables it; periods below 7 days are raised to
+  7 days. `PdKeyspaceEncryptionStatus::cmek_data_key_rotation_period` is only
+  the parsed value, not the key name.
+- The leader of the keyspace anchor region (start key equals the keyspace
+  prefix) runs `run_cmek_auto_rotate_loop` in `worker/pd.rs`, checking once a
+  day.
+- With the store switch on but no keyspace opt-in (or with encryption off), the
+  loop still polls PD daily but neither generates meta nor starts a rollout left
+  pending by enable/switch CMEK, a manual rotation, or a canceled job.
+- Disabled keyspaces that have opted in may finish pending rollouts, but get no
+  new encryption meta until enabled again. The loop keeps polling to discover
+  re-enablement.
+- Archived and tombstone keyspaces neither get new encryption meta nor start
+  pending rollouts. Staged encryption metadata is preserved; already running
+  rollouts are not canceled by this check.
+- The loops share the single-worker `EncryptionKeyManager` runtime with the
+  CMEK health check and master key decryption, so blocking PD reads on the
+  generate/start paths run on the blocking pool.
+
 ## Recovery, blacklist, and restore flows
 rfstore includes a recovery path for offline or special restore flows.
 
@@ -1050,9 +1108,19 @@ Storage class update flow.
   storage-class change, the apply side schedules
   `SchemaTask::StorageClassTransitionApplied`; the schema worker confirms the
   target spec, removes the transiting entry, and immediately drains pending
-  regions. The worker keeps a local transiting-region map, so duplicate tasks
-  for the same region are skipped. A low-frequency timer remains only as a
-  stuck-slot guard and removes entries when the configured wait timeout expires.
+  regions. An apply notification also reconciles a matching pending entry
+  before capacity gating, because a new leader may have completed that Region's
+  transition while this Store still had it queued. The worker keeps a local
+  transiting-region map, so duplicate tasks for the same region are skipped. A
+  low-frequency timer remains only as a stuck-slot guard and removes entries
+  when the configured wait timeout expires.
+- The schema worker mirrors pending/transiting membership into a per-shard
+  status flag and clears it when the entry finishes, fails, times out, or is
+  discarded. The flag remains set during pending-to-transiting handoff. Status
+  does not use `checked_schema_ver`, which remains an internal optimization.
+  Completion observes the applied tier and worker state; queued schema tasks,
+  follower apply, leadership changes and restart can race with it. Timeout
+  clears worker tracking without cancelling a proposal.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.
@@ -1140,27 +1208,51 @@ Flow stats reporting.
 - CPU-range fallback candidates are routed through the current peer FSM after
   the PD Region refresh. Exact non-empty point ranges remain in CPU accounting,
   but the controller excludes them from split fallback and continues with the
-  next hottest non-point range. When point and non-point ranges in one Region
-  have equal CPU, the non-point range wins the tie. The raw tuple cannot
+  next hottest non-point range. Region CPU still sums every request; the
+  fallback span is chosen only among non-point ranges so a hotter point get
+  cannot hide a cooler scan in the same Region. The chosen scan span must
+  itself meet the Region CPU-busy ratio against Unified Read Pool usage, so a
+  10ms scan cannot consume the fallback slot when 990ms of point CPU made the
+  Region look busy. Each detect round replaces or clears the stored scan span
+  and its CPU together, so a vanished scan cannot be dispatched from a stale
+  recorder. The raw tuple cannot
   distinguish an API v1 empty-key point from a fully unbounded scan;
   `(empty, empty)` keeps the unbounded-scan meaning, so that point is outside
   this fallback guarantee. The peer rejects other point ranges again, then
   revalidates leadership and epoch, converts the recorded raw outer-key range
-  to Region encoding, intersects it with the current Region, and first uses a
-  current bucket boundary strictly inside that range. A non-point range without
-  an internal bucket boundary uses the middle boundary from the current Region.
-  If the current Region has no usable internal bucket boundary, a background
-  split-check worker checks current WRITE SST start keys across the whole
-  Region and, only when needed, one SST's current block index. The worker
-  resolves the current active Shard by Region ID and version before this work,
-  and its store-wide single-flight scheduler drops new attempts while one is
-  pending or running. The result returns through the current peer FSM for
-  leader, epoch, Region-bound, and split-precondition validation. A recorded
-  range that no longer overlaps the current Region, incomplete SST metadata,
-  and index errors produce no candidate. Analyze and checksum requests carry no
-  ranges in their resource-metering tags, and the load-split CPU collector
-  ignores records without ranges. Dispatch failures before current-Peer split
-  validation are counted separately from final Raft split failures.
+  to Region encoding, and intersects it with the current Region. Split keys are
+  chosen in this order: a current bucket boundary strictly inside the hot span;
+  otherwise `approx_split` on that span (WRITE SST start, then overlapping
+  loaded WRITE SST block indexes in descending `kv_size` order, capped at 8
+  files and 512KiB of current-index bytes), rejecting keys
+  that are not strictly inside the span; otherwise, as
+  last-resort liveness, the middle internal bucket of the current Region. The
+  last step is used only when SST metadata has no in-span candidate and valid
+  buckets exist. It may sit outside the hot span so a still-hot Region can keep
+  shrinking. When no usable internal bucket exists (including missing, stale,
+  unordered, or disabled buckets), a Region-wide WRITE SST/block key is the
+  last resort after the hot-span search. It shares the same metadata pass and
+  index budget, never scans rows or reloads an index, and can cut cold data
+  to let the hot Region keep shrinking. If no candidate fits the budget or
+  metadata is incomplete, the check can still return no key. The
+  worker resolves the current active Shard by Region ID and version, and its
+  store-wide single-flight scheduler drops new attempts while one is pending or
+  running. The result returns through the current peer FSM for leader, epoch,
+  Region-bound, and split-precondition validation. A recorded range that no
+  longer overlaps the current Region, or incomplete SST metadata, produces no
+  in-span SST key; index-load errors are counted on
+  `kv_engine_half_split_index_error` and the check still continues (later SST
+  or last-resort bucket). `tikv_load_base_split_event{type=fallback_index_error}`
+  is unused for this path. Analyze and checksum requests carry no ranges in
+  their resource-metering tags, and the load-split CPU collector ignores records
+  without ranges. Dispatch failures before current-Peer split validation are
+  counted separately from final Raft split failures.
+- Unified Read Pool "busy" is `thread_count * unified_read_pool_thread_cpu_overload_threshold_ratio`
+  (default 0.4). It does not use the effective global read CPU budget
+  (`max_read_cpu_ratio`). A store whose reads are quota-capped can stay below
+  that line, so CPU fallback may never trigger while QPS/byte split still can.
+  Whether quota-limited load should split is a product choice, not a threshold
+  tweak.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
@@ -1247,9 +1339,9 @@ Worker pools and batching.
 - Runtime config preparation caps CPU-limited apply, store, and auxiliary worker
   counts before validation; direct `Config::validate` still rejects unsanitized
   values above those limits.
-- CPU-derived apply, auxiliary, and schema worker defaults add back the one CPU
-  core reserved for sidecar components before applying their original
-  floor-based formulas. This preserves the intended 8/16/32-core sizing tiers
+- CPU-derived apply, auxiliary, and schema worker defaults use the shared
+  default-config CPU tier policy, which restores the core reserved for sidecars
+  before floor division. This preserves the intended 8/16/32-core sizing tiers
   without promoting arbitrary fractional CPU quotas to the next tier.
 - The flattened `apply-*` and `store-*` sections merge explicit values into
   rfstore's outer defaults. Omitting one of these keys must not fall back to the
@@ -1350,10 +1442,13 @@ Key rfstore specific metrics.
   compatibility, but its value is ignored and it is omitted from serialized
   configuration.
 - The storage-stats task runs once before the first store heartbeat and then
-  periodically. Its IA size report is the sole runtime path that reconciles
-  the desired IA cache configuration into live queue caps. Dynamic-capacity
-  mode uses the reported IA size and configured ratio; fixed-capacity mode
-  ignores both and reconciles to the configured memory and disk capacities.
+  periodically. It samples IA paths and passes their physical total, available
+  bytes, and IA data size into one manager call, rather than using the global
+  capacity limited by store configuration. A failed sample skips IA capacity
+  reconciliation, preserving the live caps. This report is the sole runtime path that reconciles
+  desired IA cache settings into live queue caps. Dynamic-capacity mode uses
+  the reported IA size and configured ratio; fixed-capacity mode targets the
+  configured memory and disk capacities.
 - `skip_storage_size_metrics_threshold` suppresses low-value storage-size
   samples for small whole-keyspace ranges, so those skipped regions are not
   included in `tikv_keyspace_size_bytes`.

@@ -674,7 +674,11 @@ fn test_serde_custom_tikv_config() {
         scheduler_pending_write_threshold: ReadableSize::kb(123),
         use_separated_scheduler_pool: true,
         scheduler_use_tokio: false,
+        scheduler_enable_yatp_keyspace_metrics: true,
+        scheduler_keyspace_fairness: Default::default(),
         enable_get_in_read_pool: true,
+        committed_locks_allowed_origins: "tidb".to_owned(),
+        resolved_locks_allowed_origins: "*".to_owned(),
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
@@ -702,7 +706,7 @@ fn test_serde_custom_tikv_config() {
         },
         block_cache: BlockCacheConfig {
             shared: true,
-            capacity: Some(ReadableSize::gb(40)),
+            capacity: Some(ReadableSize::gb(40).into()),
             num_shard_bits: 10,
             strict_capacity_limit: true,
             high_pri_pool_ratio: 0.8,
@@ -911,19 +915,38 @@ fn test_do_not_use_unified_readpool_with_legacy_config() {
 }
 
 #[test]
-fn test_block_cache_backward_compatible() {
+fn test_legacy_per_cf_block_cache_config_uses_shared_default() {
     let content = read_file_in_project_dir("integrations/config/test-cache-compatible.toml");
     let mut cfg: TikvConfig = toml::from_str(&content).unwrap();
     assert!(cfg.storage.block_cache.shared);
-    assert!(cfg.storage.block_cache.capacity.is_none());
-    cfg.compatible_adjust();
-    assert!(cfg.storage.block_cache.capacity.is_some());
     assert_eq!(
-        cfg.storage.block_cache.capacity.unwrap().0,
-        cfg.rocksdb.defaultcf.block_cache_size.0
-            + cfg.rocksdb.writecf.block_cache_size.0
-            + cfg.rocksdb.lockcf.block_cache_size.0
-            + cfg.raftdb.defaultcf.block_cache_size.0
+        cfg.storage.block_cache.capacity,
+        Some(BlockCacheConfig::default_capacity())
+    );
+    assert_eq!(cfg.rocksdb.defaultcf.block_cache_size, ReadableSize::gb(1));
+    assert_eq!(cfg.rocksdb.writecf.block_cache_size, ReadableSize::gb(1));
+    assert_eq!(cfg.rocksdb.lockcf.block_cache_size, ReadableSize::mb(128));
+    assert_eq!(cfg.raftdb.defaultcf.block_cache_size, ReadableSize::mb(128));
+
+    cfg.compatible_adjust();
+    assert_eq!(
+        cfg.storage.block_cache.capacity,
+        Some(BlockCacheConfig::default_capacity())
+    );
+}
+
+#[test]
+fn test_absolute_shared_block_cache_backward_compatible() {
+    let content = r#"
+        [storage.block-cache]
+        capacity = "8GiB"
+    "#;
+    let mut cfg: TikvConfig = toml::from_str(content).unwrap();
+    cfg.compatible_adjust();
+
+    assert_eq!(
+        cfg.storage.block_cache.capacity,
+        Some(AbsoluteOrPercentSize::Abs(ReadableSize::gb(8)))
     );
 }
 

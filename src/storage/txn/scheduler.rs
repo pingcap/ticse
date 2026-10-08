@@ -160,7 +160,9 @@ impl SchedulerPool {
     {
         match self {
             SchedulerPool::Merged(handle) => handle.spawn(future, priority, keyspace_id, cid),
-            SchedulerPool::Separated(pool) => pool.spawn(future).map_err(ReadPoolError::from),
+            SchedulerPool::Separated(pool) => pool
+                .spawn(future, priority, keyspace_id, cid)
+                .map_err(ReadPoolError::from),
         }
     }
 
@@ -169,7 +171,9 @@ impl SchedulerPool {
             SchedulerPool::Separated(SchedPool::Tokio { handle, .. }) => {
                 handle.scale_pool_size(new_size)
             }
-            SchedulerPool::Separated(SchedPool::Yatp { pool }) => pool.scale_pool_size(new_size),
+            SchedulerPool::Separated(SchedPool::Yatp { pool, .. }) => {
+                pool.scale_pool_size(new_size)
+            }
             SchedulerPool::Merged(_) => {
                 warn!("cannot scale merged scheduler pool size, ignored.");
             }
@@ -350,7 +354,10 @@ enum TooBusyReason {
 
 struct SchedulerInner<L: LockManager> {
     // slot_id -> { cid -> `TaskContext` } in the slot.
-    task_slots: Vec<CachePadded<Mutex<HashMap<u64, TaskContext>>>>,
+    // Contexts are boxed because each of the many slots usually holds at most
+    // one task, and an inline table would retain several large contexts per
+    // slot forever once the slot has been used.
+    task_slots: Vec<CachePadded<Mutex<HashMap<u64, Box<TaskContext>>>>>,
 
     // write concurrency control
     latches: GlobalLatches,
@@ -423,7 +430,7 @@ impl<L: LockManager> SchedulerInner<L> {
     }
 
     #[inline]
-    fn get_task_slot(&self, cid: u64) -> MutexGuard<'_, HashMap<u64, TaskContext>> {
+    fn get_task_slot(&self, cid: u64) -> MutexGuard<'_, HashMap<u64, Box<TaskContext>>> {
         self.task_slots[id_index(cid)].lock()
     }
 
@@ -479,16 +486,16 @@ impl<L: LockManager> SchedulerInner<L> {
         task: Task,
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
-    ) -> TaskContext {
+    ) -> Box<TaskContext> {
         let tctx = TaskContext::new(task, callback, prepared_latches);
         let (running_write_bytes, _) =
             self.inc_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
         SCHED_CONTEXT_GAUGE.inc();
-        tctx
+        Box::new(tctx)
     }
 
-    fn dequeue_task_context(&self, cid: u64) -> TaskContext {
+    fn dequeue_task_context(&self, cid: u64) -> Box<TaskContext> {
         let tctx = self.get_task_slot(cid).remove(&cid).unwrap();
 
         let (running_write_bytes, _) =
@@ -3202,6 +3209,8 @@ mod tests {
             DummyReporter,
             latest_feature_gate(),
             "scripted-upgrade-hint",
+            config.scheduler_keyspace_fairness,
+            false,
         ));
         let scheduler = Scheduler::new(
             engine,

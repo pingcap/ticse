@@ -69,6 +69,7 @@ use tidb_query_common::{
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
+    DeferContext,
     codec::bytes::encode_bytes,
     config::VersionTrack,
     cpu_observe::CpuObserveFuture,
@@ -82,7 +83,7 @@ use tikv_util::{
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
-use txn_types::Lock;
+use txn_types::{Lock, TsSet};
 
 use crate::{
     coprocessor::{
@@ -113,6 +114,7 @@ use crate::{
         self, Engine, Snapshot,
         config::{ReadRescheduleConfig, ReadRescheduleOptions},
         kv::{self, SnapContext, with_tls_engine},
+        lock_hints::LockHintConfig,
         mvcc::Error as MvccError,
         need_check_locks, need_check_locks_in_replica_read,
         txn::CloudStore,
@@ -518,6 +520,41 @@ impl ReadPoolTaskPollCpuRecorder for CoprReadPoolPollCpuRecorder {
             }));
     }
 }
+
+/// Serial mode runs one task to completion before starting the next;
+/// concurrent mode polls all tasks at once and still yields results in task
+/// order.
+fn ordered_batch_task_stream<F, T>(tasks: Vec<F>, execute_serially: bool) -> impl Stream<Item = T>
+where
+    F: Future<Output = T>,
+{
+    if execute_serially {
+        future::Either::Left(stream::iter(tasks).then(|task| task))
+    } else {
+        future::Either::Right(stream::FuturesOrdered::from_iter(tasks))
+    }
+}
+
+/// Serial mode finishes the top request before the first child so at most one
+/// task is in flight; concurrent mode runs the top alongside the children.
+async fn collect_store_batch_task_responses<TopFuture, BatchStream>(
+    top: TopFuture,
+    batch: BatchStream,
+    execute_serially: bool,
+) -> (TopFuture::Output, Vec<coppb::StoreBatchTaskResponse>)
+where
+    TopFuture: Future,
+    BatchStream: Stream<Item = coppb::StoreBatchTaskResponse>,
+{
+    if execute_serially {
+        let top = top.await;
+        let batch = batch.collect().await;
+        (top, batch)
+    } else {
+        futures::join!(top, batch.collect())
+    }
+}
+
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -573,6 +610,7 @@ pub struct Endpoint<E: Engine> {
     status_addr: String,
 
     read_reschedule_config: ReadRescheduleConfig,
+    lock_hint_config: LockHintConfig,
 }
 
 /// The result of parsing a Coprocessor request.
@@ -847,6 +885,7 @@ impl<E: Engine> Endpoint<E> {
             status_addr,
             max_resp_size: Arc::new(AtomicU64::new(cfg.cop_max_resp_size.0)),
             read_reschedule_config: ReadRescheduleConfig::default(),
+            lock_hint_config: LockHintConfig::default(),
         }
     }
 
@@ -920,6 +959,11 @@ impl<E: Engine> Endpoint<E> {
         self.read_reschedule_config = config;
     }
 
+    /// Shares storage's atomically updated origin policies for read lock hints.
+    pub fn set_lock_hint_config(&mut self, config: LockHintConfig) {
+        self.lock_hint_config = config;
+    }
+
     /// Installs the resource controller used by the coprocessor endpoint.
     ///
     /// This does not update an existing remote coprocessor context. Use
@@ -978,6 +1022,10 @@ impl<E: Engine> Endpoint<E> {
         is_streaming: bool,
         max_resp_size: u64,
     ) -> Result<ParseCopRequestResult<E::Snap>> {
+        // Filter before constructing ReqContext, checking memory locks, or
+        // serializing the request for remote execution. Keep this request's
+        // decision stable across subsequent online configuration changes.
+        self.lock_hint_config.filter(req.mut_context());
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
@@ -1127,12 +1175,13 @@ impl<E: Engine> Endpoint<E> {
                             snap,
                             local_start_ts,
                             local_req_ctx.bypass_locks.clone(),
+                            local_req_ctx.access_locks.clone(),
                             !local_req_ctx.context.get_not_fill_cache(),
                             // Only cache-enabled DAG requests need CloudStore to
                             // track hidden newer MVCC data for can_be_cached.
                             local_is_cache_enabled,
-                        )
-                        .with_read_reschedule_options(read_reschedule_options);
+                            read_reschedule_options,
+                        );
                         dag::DagHandlerBuilder::new(
                             dag,
                             local_req_ctx.ranges.clone(),
@@ -1920,18 +1969,19 @@ impl<E: Engine> Endpoint<E> {
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         };
-        let res = self.read_pool_spawn_with_memory_quota_check(
-            allocated_bytes,
-            remote_dispatch_precharge_bytes,
-            future,
-            request_memory_quota_guard,
-            priority,
-            keyspace_id,
-            task_id,
-            task_options,
-        );
+        let read_pool = self.read_pool.clone();
         TrackedFuture::new(async move {
-            res?;
+            Self::read_pool_spawn_with_memory_quota_check(
+                &read_pool,
+                allocated_bytes,
+                remote_dispatch_precharge_bytes,
+                future,
+                request_memory_quota_guard,
+                priority,
+                keyspace_id,
+                task_id,
+                task_options,
+            )?;
             let HandlerOutput { response, state } =
                 rx.map_err(|_| Error::MaxPendingTasksExceeded).await??;
             match state {
@@ -2004,7 +2054,13 @@ impl<E: Engine> Endpoint<E> {
             RequestType::Unknown,
             req.start_ts,
         )));
-        let result_of_batch = self.process_batch_tasks(&mut req, &peer);
+        let tracker_guard = DeferContext::new(move || {
+            GLOBAL_TRACKERS.remove(tracker);
+        });
+        let execute_batch_tasks_serially =
+            req.get_execute_batch_tasks_serially() && !req.get_tasks().is_empty();
+        let result_of_batch =
+            self.process_batch_tasks(&mut req, &peer, execute_batch_tasks_serially);
         set_tls_tracker_token(tracker);
         with_tls_tracker(|tracker| {
             tracker.metrics.grpc_req_size = req.compute_size() as u64;
@@ -2018,15 +2074,21 @@ impl<E: Engine> Endpoint<E> {
             )
             .map(|r| self.handle_unary_request(r));
         async move {
+            let _tracker_guard = tracker_guard;
             let res = match result_of_future {
                 Err(e) => {
                     let mut res = make_error_response(e);
-                    let batch_res = result_of_batch.await;
+                    let batch_res = result_of_batch.collect::<Vec<_>>().await;
                     res.set_batch_responses(batch_res.into());
                     res.into()
                 }
                 Ok(handle_fut) => {
-                    let (handle_res, batch_res) = futures::join!(handle_fut, result_of_batch);
+                    let (handle_res, batch_res) = collect_store_batch_task_responses(
+                        handle_fut,
+                        result_of_batch,
+                        execute_batch_tasks_serially,
+                    )
+                    .await;
                     let mut res = handle_res.unwrap_or_else(|e| make_error_response(e).into());
                     res.set_batch_responses(batch_res.into());
                     GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
@@ -2042,21 +2104,21 @@ impl<E: Engine> Endpoint<E> {
                     res
                 }
             };
-            GLOBAL_TRACKERS.remove(tracker);
             res
         }
         .boxed()
     }
 
-    // process_batch_tasks process the input batched coprocessor tasks if any,
-    // prepare all the requests and schedule them into the read pool, then
-    // collect all the responses and convert them into the `StoreBatchResponse`
-    // type.
+    /// Parses every store batch task up front and returns their responses as
+    /// a stream in task order. Read-pool submission stays lazy until each
+    /// task's future is polled, so serial mode submits one child at a time
+    /// while concurrent mode polls all children at once.
     fn process_batch_tasks(
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
-    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
+        execute_serially: bool,
+    ) -> impl Stream<Item = coppb::StoreBatchTaskResponse> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
         let mut tasks = req.take_tasks();
@@ -2072,6 +2134,9 @@ impl<E: Engine> Endpoint<E> {
                 cur_req.start_ts,
             );
             let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+            let tracker_guard = DeferContext::new(move || {
+                GLOBAL_TRACKERS.remove(cur_tracker);
+            });
             set_tls_tracker_token(cur_tracker);
             let parse_result = self.parse_request_and_check_memory_locks(
                 cur_req,
@@ -2086,6 +2151,7 @@ impl<E: Engine> Endpoint<E> {
                     let fut = self.handle_unary_request(r);
                     set_tls_tracker_token(previous_tracker);
                     let fut = async move {
+                        let _tracker_guard = tracker_guard;
                         let res = fut.await;
                         match res {
                             Ok(mut resp) => {
@@ -2116,7 +2182,6 @@ impl<E: Engine> Endpoint<E> {
                                     .set_read_pool_task_details(details);
                             }
                         });
-                        GLOBAL_TRACKERS.remove(cur_tracker);
                         response
                     };
 
@@ -2124,7 +2189,7 @@ impl<E: Engine> Endpoint<E> {
                 }
                 Err(e) => {
                     set_tls_tracker_token(previous_tracker);
-                    GLOBAL_TRACKERS.remove(cur_tracker);
+                    drop(tracker_guard);
                     batch_futs.push(future::Either::Right(async move {
                         make_error_batch_response(&mut response, e);
                         response
@@ -2132,7 +2197,7 @@ impl<E: Engine> Endpoint<E> {
                 }
             }
         }
-        stream::FuturesOrdered::from_iter(batch_futs).collect()
+        ordered_batch_task_stream(batch_futs, execute_serially)
     }
 
     fn make_store_batch_request(
@@ -2297,7 +2362,8 @@ impl<E: Engine> Endpoint<E> {
             warn!("coprocessor stream send error"; "error" => %e);
         });
 
-        self.read_pool_spawn_with_memory_quota_check(
+        Self::read_pool_spawn_with_memory_quota_check(
+            &self.read_pool,
             allocated_bytes,
             remote_dispatch_precharge_bytes,
             future,
@@ -2388,12 +2454,18 @@ impl<E: Engine> Endpoint<E> {
                         snapshot,
                         req.start_ts,
                         req_ctx.bypass_locks.clone(),
+                        // This legacy path is no longer used in production. Keep access
+                        // locks empty to preserve its previous behavior and avoid expanding
+                        // committed-lock support into this path as part of this change.
+                        TsSet::Empty,
                         !req_ctx.context.get_not_fill_cache(),
                         false,
+                        Default::default(),
                     );
                     cloud_store.check_locks_in_range(
                         &req_ctx.lower_bound,
                         &req_ctx.upper_bound,
+                        false,
                         false,
                     )?;
                     let mut resp = coppb::DelegateResponse::default();
@@ -2418,7 +2490,7 @@ impl<E: Engine> Endpoint<E> {
     }
 
     fn read_pool_spawn_with_memory_quota_check<F>(
-        &self,
+        read_pool: &ReadPoolHandle,
         allocated_bytes: usize,
         remote_dispatch_precharge_bytes: usize,
         future: F,
@@ -2442,7 +2514,7 @@ impl<E: Engine> Endpoint<E> {
             // may already have refunded the remote-dispatch extra portion.
             drop(request_memory_quota_guard);
         });
-        self.read_pool
+        read_pool
             .spawn_with_options(fut, priority, keyspace_id, task_id, task_options)
             .map_err(|_| Error::MaxPendingTasksExceeded)
     }
@@ -2490,8 +2562,12 @@ fn check_memory_locks_for_ranges(
                         key,
                         start_ts,
                         &req_ctx.bypass_locks,
+                        // Committed locks cannot be in the memory lock table,
+                        // so no committed_locks hints are needed.
+                        &TsSet::Empty,
                         req_ctx.context.get_isolation_level(),
                     )
+                    .map(|_| ())
                 })
                 .map_err(|e| {
                     MEM_LOCK_CHECK_HISTOGRAM_VEC_STATIC
@@ -2654,8 +2730,10 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
                 snap,
                 start_ts,
                 req_ctx.bypass_locks.clone(),
+                req_ctx.access_locks.clone(),
                 !req_ctx.context.get_not_fill_cache(),
                 check_has_newer_ts_data,
+                Default::default(),
             );
             let paging_size = match req.get_paging_size() {
                 0 => None,
@@ -3309,6 +3387,7 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             snapshot,
             start_ts.into_inner(),
             self.req_ctx.bypass_locks.clone(),
+            self.req_ctx.access_locks.clone(),
             !self.req_ctx.context.get_not_fill_cache(),
             // If `check_has_newer_ts_data` is enabled, the internal scanner will check if there is
             // newer data in the region to tell the TiDB whether to cache the cop response or not.
@@ -3316,8 +3395,8 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
             // So here we force to set it to `false` to avoid caching the cop response when
             // any other region snapshot is accessed in a request.
             false,
-        )
-        .with_read_reschedule_options(self.read_reschedule_options))
+            self.read_reschedule_options,
+        ))
     }
 
     fn get_original_region_id(&self) -> Option<u64> {
@@ -3385,11 +3464,13 @@ impl ThreadLocalKeyspaceCpuStats {
 #[cfg(test)]
 mod tests {
     use std::{
+        pin::Pin,
         sync::{
             Mutex,
-            atomic::{self, AtomicBool},
+            atomic::{self, AtomicBool, AtomicUsize},
             mpsc,
         },
+        task::{Context, Poll},
         thread, vec,
     };
 
@@ -3492,6 +3573,39 @@ mod tests {
     fn test_endpoint_bypasses_concurrency_limit_with_fairness() {
         let endpoint = build_endpoint_with_unified_yatp(true, 37);
         assert!(endpoint.semaphore.is_none());
+    }
+
+    struct TestTrackerScope {
+        previous: TrackerToken,
+        tokens: Vec<TrackerToken>,
+    }
+
+    impl TestTrackerScope {
+        fn new() -> Self {
+            Self {
+                previous: get_tls_tracker_token(),
+                tokens: Vec::new(),
+            }
+        }
+
+        fn insert(&mut self, request_info: RequestInfo) -> TrackerToken {
+            let token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+            self.tokens.push(token);
+            token
+        }
+
+        fn set(&self, token: TrackerToken) {
+            set_tls_tracker_token(token);
+        }
+    }
+
+    impl Drop for TestTrackerScope {
+        fn drop(&mut self) {
+            set_tls_tracker_token(self.previous);
+            for token in self.tokens.drain(..).rev() {
+                GLOBAL_TRACKERS.remove(token);
+            }
+        }
     }
 
     fn build_endpoint_with_cpu_throttle(
@@ -3821,6 +3935,222 @@ mod tests {
             runtime_budget_installed.store(budget.is_some(), Ordering::SeqCst);
             true
         }
+    }
+
+    struct BlockingUnaryFixture {
+        started: Option<mpsc::Sender<TrackerToken>>,
+        release: Option<oneshot::Receiver<()>>,
+        poll_count: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RequestHandler for BlockingUnaryFixture {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
+            self.poll_count.fetch_add(1, Ordering::SeqCst);
+            self.started
+                .take()
+                .unwrap()
+                .send(get_tls_tracker_token())
+                .unwrap();
+            let _ = self.release.take().unwrap().await;
+            Ok(HandlerOutput::ready(coppb::Response::default()))
+        }
+    }
+
+    fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+        let waker = futures::task::noop_waker();
+        let mut context = Context::from_waker(&waker);
+        future.poll(&mut context)
+    }
+
+    #[test]
+    fn test_unary_submission_waits_for_first_poll_and_keeps_tracker() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let copr = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut tracker_scope = TestTrackerScope::new();
+        let construction_tracker = tracker_scope.insert(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::Unknown,
+            1,
+        ));
+        let poll_tracker = tracker_scope.insert(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::Unknown,
+            2,
+        ));
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_count_for_handler = Arc::clone(&poll_count);
+        let handler_builder = Box::new(move |_, _: &_| {
+            Ok(BlockingUnaryFixture {
+                started: Some(started_tx),
+                release: Some(release_rx),
+                poll_count: poll_count_for_handler,
+            }
+            .into_boxed())
+        });
+
+        tracker_scope.set(construction_tracker);
+        let future =
+            copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder));
+        tracker_scope.set(poll_tracker);
+
+        // The pool's running-task gauge is shared by name prefix across test
+        // pools, so the handler's own start signal, poll count, and this
+        // endpoint's quota are the observables.
+        assert_eq!(copr.memory_quota.in_use(), 0);
+
+        let mut future = Box::pin(future);
+        assert!(matches!(poll_once(future.as_mut()), Poll::Pending));
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            construction_tracker
+        );
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        let charged_bytes = copr.memory_quota.in_use();
+        assert!(charged_bytes > 0);
+
+        assert!(matches!(poll_once(future.as_mut()), Poll::Pending));
+        assert_eq!(poll_count.load(Ordering::SeqCst), 1);
+        assert_eq!(copr.memory_quota.in_use(), charged_bytes);
+
+        release_tx.send(()).unwrap();
+        block_on(future).unwrap();
+        let release_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while copr.memory_quota.in_use() != 0 && std::time::Instant::now() < release_deadline {
+            thread::yield_now();
+        }
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    /// One BTree-engine endpoint whose read pool must outlive the test.
+    fn remote_analyze_test_btree_endpoint() -> (Endpoint<BTreeEngine>, ReadPool) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let copr = Endpoint::<BTreeEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            ConcurrencyManager::new(1.into()),
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(SecurityManager::default()),
+        );
+        (copr, read_pool)
+    }
+
+    #[test]
+    fn test_dropping_unpolled_batch_request_removes_trackers() {
+        let (copr, _read_pool) = remote_analyze_test_btree_endpoint();
+        // An arbitrary start_ts that no other test uses: `GLOBAL_TRACKERS` is
+        // process-wide, so the count below must ignore trackers of tests
+        // running concurrently.
+        const START_TS: u64 = u64::MAX - 20260823;
+        let mut analyze = AnalyzeReq::default();
+        analyze.set_tp(AnalyzeType::TypeColumn);
+        let mut request = coppb::Request::default();
+        request.set_tp(REQ_TYPE_ANALYZE);
+        request.set_data(analyze.write_to_bytes().unwrap());
+        request.set_start_ts(START_TS);
+        for task_id in 1..=2 {
+            let mut task = coppb::StoreBatchTask::default();
+            task.set_task_id(task_id);
+            request.mut_tasks().push(task);
+        }
+
+        let previous_tracker = get_tls_tracker_token();
+        let future = copr.parse_and_handle_unary_request(request, None);
+        set_tls_tracker_token(previous_tracker);
+        let count = || {
+            let mut count = 0;
+            GLOBAL_TRACKERS.for_each(|tracker| {
+                if tracker.req_info.start_ts == START_TS {
+                    count += 1;
+                }
+            });
+            count
+        };
+        assert_eq!(count(), 3);
+        drop(future);
+        assert_eq!(count(), 0);
+    }
+
+    struct ActiveBatchTask {
+        active: Arc<AtomicUsize>,
+    }
+
+    impl ActiveBatchTask {
+        fn new(active: Arc<AtomicUsize>, max_active: &AtomicUsize) -> Self {
+            let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_active.fetch_max(current, Ordering::SeqCst);
+            Self { active }
+        }
+    }
+
+    impl Drop for ActiveBatchTask {
+        fn drop(&mut self) {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    async fn timed_batch_response(
+        task_id: u64,
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    ) -> coppb::StoreBatchTaskResponse {
+        let _active = ActiveBatchTask::new(active, &max_active);
+        futures_timer::Delay::new(Duration::from_millis(20)).await;
+        let mut response = coppb::StoreBatchTaskResponse::default();
+        response.set_task_id(task_id);
+        response
+    }
+
+    fn max_active_store_batch_tasks(execute_serially: bool) -> usize {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let top = timed_batch_response(0, Arc::clone(&active), Arc::clone(&max_active));
+        let tasks = (1..=2)
+            .map(|task_id| {
+                timed_batch_response(task_id, Arc::clone(&active), Arc::clone(&max_active))
+            })
+            .collect();
+        let batch = ordered_batch_task_stream(tasks, execute_serially);
+        let (top, children) = block_on(collect_store_batch_task_responses(
+            top,
+            batch,
+            execute_serially,
+        ));
+        assert_eq!(top.get_task_id(), 0);
+        assert_eq!(
+            children
+                .iter()
+                .map(coppb::StoreBatchTaskResponse::get_task_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        max_active.load(Ordering::SeqCst)
+    }
+
+    #[test]
+    fn test_store_batch_tasks_obey_serial_policy() {
+        assert_eq!(max_active_store_batch_tasks(true), 1);
+        assert!(max_active_store_batch_tasks(false) > 1);
     }
 
     /// A streaming `RequestHandler` that always produces a fixture.
@@ -7875,8 +8205,30 @@ mod tests {
         dag.mut_executors().push(Executor::default());
         req.set_data(dag.write_to_bytes().unwrap());
 
-        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        let resp = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
         assert_eq!(resp.get_locked().get_key(), b"key");
+
+        req.mut_context().set_resolved_locks(vec![10]);
+        req.mut_context().set_committed_locks(vec![30]);
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
+        assert_eq!(parsed.req_ctx.access_locks, TsSet::Empty);
+        assert!(parsed.req_ctx.context.get_committed_locks().is_empty());
+
+        copr.lock_hint_config
+            .update(Some("*"), Some("*,!unknown"))
+            .unwrap();
+        let resp = block_on(copr.parse_and_handle_unary_request(req.clone(), None));
+        assert_eq!(resp.get_locked().get_key(), b"key");
+        req.mut_context()
+            .set_request_origin(kvproto::kvrpcpb::RequestOrigin::RequestOriginTiDb);
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(parsed.req_ctx.access_locks, TsSet::from_u64s(vec![30]));
+        assert_eq!(parsed.req_ctx.bypass_locks, TsSet::from_u64s(vec![10]));
     }
 
     #[test]
