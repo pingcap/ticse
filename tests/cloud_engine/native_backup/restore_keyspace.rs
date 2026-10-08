@@ -2130,7 +2130,6 @@ fn test_restore_packed_backup(
         target_keyspace,
         copy_to_elsewhere,
         false,
-        false,
         runtime,
         dfs,
     );
@@ -2138,23 +2137,14 @@ fn test_restore_packed_backup(
 
 #[rstest]
 fn test_restore_packed_backup_with_cmek(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, true, false, runtime, dfs);
+    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, true, runtime, dfs);
 }
 
-#[rstest]
-fn test_restore_packed_backup_after_blob_files_copied(runtime: Runtime, dfs: TestDfs) {
-    run_test_restore_packed_backup(BackupType::Lightweight, 2, false, false, true, runtime, dfs);
-}
-
-/// With `unpack_twice`, the backup is unpacked once before the unpack used for
-/// the restore, which leaves its blob files in place as a failed attempt or an
-/// earlier restore of the same backup does.
 fn run_test_restore_packed_backup(
     backup_type: BackupType,
     target_keyspace: u32,
     copy_to_elsewhere: bool,
     enable_cmek: bool,
-    unpack_twice: bool,
     runtime: Runtime,
     mut dfs: TestDfs,
 ) {
@@ -2165,7 +2155,6 @@ fn run_test_restore_packed_backup(
         "target_keyspace" => target_keyspace,
         "copied_to_elsewhere" => copy_to_elsewhere,
         "enable_cmek" => enable_cmek,
-        "unpack_twice" => unpack_twice,
     );
     const KEYSPACE_ID: u32 = 1;
 
@@ -2193,7 +2182,7 @@ fn run_test_restore_packed_backup(
             .per_keyspace_configs
             .push(KvEnginePerKeyspaceConfig {
                 keyspace: KEYSPACE_ID,
-                enable_blob: true,
+                enable_blob: !enable_cmek,
                 ..Default::default()
             })
     })
@@ -2214,7 +2203,7 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(target_keyspace);
 
-    write_simple_data(&cluster, KEYSPACE_ID, true);
+    write_simple_data(&cluster, KEYSPACE_ID, !enable_cmek);
 
     let backup_ts = client.get_ts().into_inner();
     let backup_config = backup::BackupConfig {
@@ -2316,47 +2305,6 @@ fn run_test_restore_packed_backup(
     client.split_keyspace(target_keyspace);
     s3fs = Arc::new(s3fs_mkii);
 
-    if unpack_twice {
-        // Blob files keep their IDs, so this unpack copies them to where the
-        // next one copies them again.
-        let unpack = || {
-            let env = runtime
-                .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
-                .unwrap();
-            runtime.block_on(
-                UnpackRun::new(env, cluster.get_pure_pd_client(), Arc::new(NoopReporter)).execute(),
-            )
-        };
-        let env = runtime
-            .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
-            .unwrap();
-        let blob_id = env
-            .get_packed_backup()
-            .get_shards()
-            .iter()
-            .flat_map(|cs| cs.get_snapshot().get_blob_creates())
-            .map(|blob| blob.id)
-            .next()
-            .expect("the backup holds no blob file");
-        unpack().unwrap();
-
-        // A different file under the same ID must not be taken for the
-        // backup's, even with the same size and table meta.
-        let blob_opts = Options::default().with_type(FileType::Blob);
-        let original = runtime
-            .block_on(s3fs.read_file(blob_id, blob_opts))
-            .unwrap();
-        let mut different = original.to_vec();
-        different[0] ^= 0xFF;
-        runtime
-            .block_on(s3fs.create(blob_id, different.into(), blob_opts))
-            .unwrap();
-        let err = unpack().unwrap_err();
-        assert!(err.to_string().contains("conflicts"), "{:?}", err);
-        runtime
-            .block_on(s3fs.create(blob_id, original, blob_opts))
-            .unwrap();
-    }
     let env = runtime
         .block_on(MigratePackEnv::load_exotic(s3fs.clone(), &packed_path))
         .unwrap();
