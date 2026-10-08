@@ -228,6 +228,11 @@ impl WorkerScalerConfig {
 }
 
 fn shared_desired_replicas(config: &WorkerScalerConfig, total_running_tasks: usize) -> usize {
+    if !config.shared_pool_enabled {
+        // Drain only empty, idle pods; scale-down checks still protect tasks
+        // and retained results even though the disabled pool targets zero.
+        return 0;
+    }
     let scale_up_tasks = config
         .shared_scale_up_tasks_per_pod
         .max(1)
@@ -709,13 +714,7 @@ impl WorkerScaler {
             }
         }
 
-        let desired = if self.config.shared_pool_enabled {
-            self.shared_desired_replicas(total_running_tasks)
-        } else {
-            // Stop admitting work without interrupting the tasks and retained
-            // results on each pod. The checks below drain only empty, idle pods.
-            0
-        };
+        let desired = self.shared_desired_replicas(total_running_tasks);
         if desired > current_replicas {
             let target = desired.min(self.config.shared_max_replicas);
             self.update_shared_replicas(shared_name, target).await?;
@@ -2392,6 +2391,7 @@ mod tests {
     #[test]
     fn test_shared_desired_replicas_allows_scale_to_zero() {
         let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
             shared_min_replicas: 0,
             shared_max_replicas: 64,
             shared_scale_up_tasks_per_pod: 16,
@@ -2407,7 +2407,10 @@ mod tests {
 
     #[test]
     fn test_shared_desired_replicas_defaults_to_scale_to_zero() {
-        let mut config = WorkerScalerConfig::default();
+        let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
+            ..Default::default()
+        };
         config.normalize_shared_pool_config();
 
         assert_eq!(shared_desired_replicas(&config, 0), 0);
@@ -2417,6 +2420,7 @@ mod tests {
     #[test]
     fn test_shared_desired_replicas_supports_configured_warm_pool() {
         let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
             shared_min_replicas: 1,
             ..Default::default()
         };
@@ -2424,6 +2428,19 @@ mod tests {
 
         assert_eq!(shared_desired_replicas(&config, 0), 1);
         assert_eq!(shared_desired_replicas(&config, 1), 1);
+    }
+
+    #[test]
+    fn test_shared_desired_replicas_disabled_pool_targets_zero() {
+        let config = WorkerScalerConfig {
+            shared_pool_enabled: false,
+            shared_min_replicas: 2,
+            ..Default::default()
+        };
+
+        for running_tasks in [0, 1, 128] {
+            assert_eq!(shared_desired_replicas(&config, running_tasks), 0);
+        }
     }
 
     #[test]
