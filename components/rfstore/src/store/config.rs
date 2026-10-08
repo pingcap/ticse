@@ -31,9 +31,7 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 const RFENGINE_WAL_BATCH_FRAMING_HEADROOM: ReadableSize = ReadableSize::mb(16);
-// An idle worker can overshoot its target by one entry or append message. The
-// main Raft worker and IO worker can each combine it with almost one more
-// target-sized batch.
+// Keep the existing conservative WAL bound across main/aux and IO batching.
 const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize =
     ReadableSize(rfengine::WAL_BATCH_SIZE_LIMIT.0 - RFENGINE_WAL_BATCH_FRAMING_HEADROOM.0);
 
@@ -762,6 +760,11 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
+    // Deprecated! The idle worker has been removed.
+    // Retained only to accept existing configuration files.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
     pub peer_idle_duration: ReadableDuration,
 
     // Deprecated! This configuration no longer has any effect.
@@ -771,6 +774,11 @@ pub struct Config {
     #[online_config(skip)]
     pub ia_kv_size_discount: f64,
 
+    // Deprecated! The idle worker has been removed.
+    // Retained only to accept existing configuration files.
+    #[doc(hidden)]
+    #[serde(skip_serializing)]
+    #[online_config(skip)]
     pub idle_worker_tick_slow: bool,
 
     // Enable kv engine meta persist by diff. Default is false.
@@ -1405,7 +1413,6 @@ impl Config {
             self.aux_worker_max_util = 12;
 
             self.schema_worker_count = self.schema_worker_count.max(2);
-            self.peer_idle_duration = ReadableDuration::secs(5);
         }
 
         let cpu_cores_quota = SysQuota::cpu_cores_quota().ceil() as usize;
@@ -1472,6 +1479,27 @@ pub(crate) fn get_max_apply_pool_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_deprecated_idle_config_is_accepted_but_not_serialized() {
+        let cfg: Config =
+            toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
+        assert_eq!(cfg.peer_idle_duration, ReadableDuration::secs(1));
+        assert!(!cfg.idle_worker_tick_slow);
+        assert!(cfg.diff(&Config::default()).is_empty());
+        let typed = cfg.typed();
+        assert_eq!(
+            typed["peer_idle_duration"],
+            online_config::ConfigValue::Skip
+        );
+        assert_eq!(
+            typed["idle_worker_tick_slow"],
+            online_config::ConfigValue::Skip
+        );
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(!serialized.contains("peer-idle-duration"));
+        assert!(!serialized.contains("idle-worker-tick-slow"));
+    }
 
     #[test]
     fn test_cold_region_policy_semantics() {
