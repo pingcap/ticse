@@ -1281,6 +1281,7 @@ selected cloud provider, and publishes capacity and specification-change facts.
 It has no limiter dependency; instance budgets and cross-volume coordination
 remain outside its scope. See [the observer](src/io_capacity.rs) and
 [provider contracts](../cloud/src/io_capacity.rs).
+Cloud workers reuse this observer for their local `data_dir`, without Raft paths.
 
 - Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
   prevent snapshot replacement; kernel device names are not authoritative.

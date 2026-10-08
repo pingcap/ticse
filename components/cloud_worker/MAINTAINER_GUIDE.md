@@ -1159,6 +1159,11 @@ common scheduler; they use std threads or Tokio tasks.
 --------------------------------------------------------------------------
 ## Data Layout on Disk
 
+With a nonempty `data_dir`, the default-on, restart-only `[io-capacity]` observer
+reports its backing disk as DATA. It reuses the [server observer](../cloud_server/src/io_capacity.rs)
+and metrics, runs on the DFS runtime, and is aborted when worker services stop.
+Workers without a local data directory do not start discovery.
+
 `data_dir` is a common root for worker state:
 
 - `native_br/`

@@ -449,7 +449,7 @@ impl TikvServer {
             .filter(|path| !path.is_empty())
             .map(PathBuf::from),
         );
-        crate::io_capacity::spawn(
+        let _ = crate::spawn_io_capacity_observer(
             dfs.get_runtime(),
             config.storage.io_capacity.enabled,
             io_capacity_data_paths,

@@ -1026,6 +1026,7 @@ impl ServerCluster {
             };
 
             let mut tikv_worker_conf = cloud_worker::Config {
+                io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(pd_endpoints.clone()),
@@ -1122,6 +1123,7 @@ impl ServerCluster {
         let mut dfs = tikv_config.dfs.clone();
         dfs.conn_options = DFSConnOptions::default();
         let config = cloud_worker::Config {
+            io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
             addr: tikv_worker_addr(worker_id),
             cop_addr: String::new(),
             pd: pd_client::Config::new(self.pd_endpoints().to_vec()),

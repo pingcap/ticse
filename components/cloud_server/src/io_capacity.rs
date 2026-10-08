@@ -102,16 +102,19 @@ async fn initialize_provider() -> cloud::Result<(&'static str, Arc<dyn IoCapacit
     ))
 }
 
+/// Starts the shared disk-capacity observer unless disabled or no paths are
+/// supplied. Abort the returned task when its owner stops before the runtime
+/// does.
 pub fn spawn(
     runtime: &tokio::runtime::Runtime,
     enabled: bool,
     data_paths: Vec<PathBuf>,
     raft_paths: Vec<PathBuf>,
-) {
-    if !enabled {
-        return;
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !enabled || (data_paths.is_empty() && raft_paths.is_empty()) {
+        return None;
     }
-    runtime.spawn(async move {
+    Some(runtime.spawn(async move {
         let mut provider: Option<(&'static str, Arc<dyn IoCapacityProvider>)> = None;
         let mut failure_interval = INITIAL_FAILURE_INTERVAL;
         loop {
@@ -185,7 +188,7 @@ pub fn spawn(
                 wait_after_failure(&mut failure_interval).await;
             }
         }
-    });
+    }))
 }
 
 fn discover_devices(
@@ -380,6 +383,15 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn observer_skips_disabled_or_empty_paths() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(spawn(&runtime, false, vec![PathBuf::from("/data")], vec![]).is_none());
+        assert!(spawn(&runtime, true, vec![], vec![]).is_none());
+    }
 
     #[test]
     fn provider_registry_has_unique_names() {
