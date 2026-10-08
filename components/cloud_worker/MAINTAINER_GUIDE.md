@@ -623,6 +623,11 @@ Shared pool specifics:
   restart with it disabled, the scaler still discovers shared pods, rebuilds task
   routing, serves existing tasks and handles task-prefix cleanup. New tasks use
   local or dedicated workers.
+- A cache miss confirms absence only after a complete shared-pool scan. Missing
+  expected pods, non-running pods, failed PodList or worker task queries keep
+  recovery incomplete. GET/init return retryable HTTP 503 instead of 404 or
+  creating a duplicate task; already recovered routes remain usable. Recovery
+  scans are serialized, and scaling waits for a complete snapshot.
 - A disabled pool drains to zero, ignoring `shared_min_replicas`, one empty pod
   at a time from the highest ordinal after the idle timeout. Running tasks,
   retained task results and failed task queries prevent scale-down. A missing

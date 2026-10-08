@@ -4,6 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     default::Default,
     fs,
+    future::Future,
     ops::Deref,
     str::FromStr,
     sync::Arc,
@@ -273,6 +274,8 @@ pub(crate) struct WorkerScalerCore {
     pods_map: DashMap<String, Arc<RwLock<WorkerPod>>>,
     shared_pods: DashMap<String, Arc<RwLock<SharedWorkerPod>>>,
     shared_task_map: DashMap<String, String>,
+    // Serialize recovery and distinguish confirmed absence from partial scans.
+    shared_pool_recovery_complete: RwLock<bool>,
     security_mgr: Arc<SecurityManager>,
 }
 
@@ -485,6 +488,7 @@ impl WorkerScaler {
                 pods_map: dashmap::DashMap::default(),
                 shared_pods: dashmap::DashMap::default(),
                 shared_task_map: dashmap::DashMap::default(),
+                shared_pool_recovery_complete: RwLock::new(false),
                 config,
                 cluster_id,
                 in_k8s,
@@ -599,12 +603,32 @@ impl WorkerScaler {
     }
 
     async fn refresh_shared_pods(&self) -> kube::Result<()> {
+        self.refresh_shared_pods_with(|pod_name, worker_addr| async move {
+            self.get_pod_task_states_with_retry(&pod_name, &worker_addr)
+                .await
+        })
+        .await
+    }
+
+    async fn refresh_shared_pods_with<F, Fut>(&self, query_tasks: F) -> kube::Result<()>
+    where
+        F: Fn(String, String) -> Fut,
+        Fut: Future<Output = Option<Vec<LoadTaskStates>>>,
+    {
+        let mut recovery_complete = self.shared_pool_recovery_complete.write().await;
+        *recovery_complete = false;
+        let expected_replicas = match self.sts_api.get(&self.config.shared_pool_name).await {
+            Ok(sts) => sts.spec.and_then(|spec| spec.replicas).unwrap_or(0).max(0),
+            Err(kube::Error::Api(err)) if !self.config.shared_pool_enabled && err.code == 404 => 0,
+            Err(err) => return Err(err),
+        };
         let list_params = ListParams::default()
             .labels(&self.config.shared_label_selector())
             .timeout(15);
         let mut pods = self.pod_api.list(&list_params).await?;
         let now_timestamp = chrono::Utc::now().timestamp();
         let mut seen_pods = HashSet::new();
+        let mut all_recovered = true;
 
         for pod in pods.items.drain(..) {
             let pod_name = pod.name_any();
@@ -621,6 +645,7 @@ impl WorkerScaler {
                 .and_then(|status| status.phase.as_deref())
                 == Some("Running");
             if !is_running {
+                all_recovered = false;
                 let mut shared_pod = entry.write().await;
                 shared_pod.mark_not_running(now_timestamp);
                 continue;
@@ -629,13 +654,12 @@ impl WorkerScaler {
             let worker_addr = match self.get_shared_worker_addr(&pod_name) {
                 Some(addr) => addr,
                 None => {
+                    all_recovered = false;
                     warn!("shared pod {} missing address", pod_name);
                     continue;
                 }
             };
-            let tasks = self
-                .get_pod_task_states_with_retry(&pod_name, &worker_addr)
-                .await;
+            let tasks = query_tasks(pod_name.clone(), worker_addr).await;
             if let Some(tasks) = tasks {
                 self.update_shared_task_states(&pod_name, &entry, &tasks, now_timestamp)
                     .await;
@@ -643,6 +667,7 @@ impl WorkerScaler {
                     .with_label_values(&[&pod_name])
                     .reset();
             } else {
+                all_recovered = false;
                 let mut shared_pod = entry.write().await;
                 shared_pod.query_failures += 1;
                 WORKER_SCALER_QUERY_FAILURES_COUNTER_VEC
@@ -664,6 +689,12 @@ impl WorkerScaler {
             }
         }
 
+        for ordinal in 0..expected_replicas {
+            if !seen_pods.contains(&format!("{}-{}", self.config.shared_pool_name, ordinal)) {
+                all_recovered = false;
+            }
+        }
+        *recovery_complete = all_recovered;
         Ok(())
     }
 
@@ -686,6 +717,12 @@ impl WorkerScaler {
     }
 
     async fn scale_shared_pool(&self) -> kube::Result<()> {
+        let Ok(recovery_complete) = self.shared_pool_recovery_complete.try_read() else {
+            return Ok(());
+        };
+        if !*recovery_complete {
+            return Ok(());
+        }
         let shared_name = self.config.shared_pool_name.clone();
         let sts = match self.sts_api.get(&shared_name).await {
             Ok(sts) => sts,
@@ -1375,9 +1412,9 @@ impl WorkerScaler {
         }
     }
 
-    pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
+    pub(crate) async fn get_worker_addr_by_task_id(&self, task_id: &str) -> Result<Option<String>> {
         if let Some(addr) = self.get_dedicated_worker_addr_by_task_id(task_id).await {
-            return Some(addr);
+            return Ok(Some(addr));
         }
         self.get_shared_worker_addr_by_task_id(task_id).await
     }
@@ -1411,30 +1448,37 @@ impl WorkerScaler {
         self.get_shared_worker_addr(pod_name)
     }
 
-    async fn get_shared_worker_addr_by_task_id(&self, task_id: &str) -> Option<String> {
-        self.shared_task_map.get(task_id)?;
-
+    async fn get_shared_worker_addr_by_task_id(&self, task_id: &str) -> Result<Option<String>> {
         let start = Instant::now();
         let timeout = Duration::from_secs(DEFAULT_WAIT_POD_READY_TIMEOUT);
         loop {
-            let pod_name = self
-                .shared_task_map
-                .get(task_id)
-                .map(|x| x.value().clone())?;
+            let pod_name = match self.shared_task_map.get(task_id) {
+                Some(entry) => entry.value().clone(),
+                None => {
+                    if !self
+                        .shared_pool_recovery_complete
+                        .try_read()
+                        .is_ok_and(|complete| *complete)
+                    {
+                        return Err(Error::SharedPoolRecoveryIncomplete);
+                    }
+                    return Ok(None);
+                }
+            };
             if let Some(addr) = self
                 .get_shared_worker_addr_by_pod_name_if_ready(pod_name.as_str())
                 .await
             {
-                return Some(addr);
+                return Ok(Some(addr));
             }
             if start.saturating_elapsed() > timeout {
                 warn!("{} wait for shared load data worker timeout", task_id);
-                return None;
+                return Err(Error::SharedPoolRecoveryIncomplete);
             }
             tokio::time::sleep(Duration::from_secs(3)).await;
             if let Err(err) = self.refresh_shared_pods().await {
                 warn!("refresh shared pool pods failed: {}", err);
-                return None;
+                return Err(Error::SharedPoolRecoveryIncomplete);
             }
         }
     }
@@ -1486,7 +1530,7 @@ impl WorkerScaler {
         task_id: &str,
         data_size_gb: usize,
     ) -> Result<String> {
-        if let Some(addr) = self.get_worker_addr_by_task_id(task_id).await {
+        if let Some(addr) = self.get_worker_addr_by_task_id(task_id).await? {
             return Ok(addr);
         }
 
@@ -1510,7 +1554,7 @@ impl WorkerScaler {
             return Err(Error::CheckError("shared pool is disabled".to_string()));
         }
 
-        if let Some(addr) = self.get_shared_worker_addr_by_task_id(task_id).await {
+        if let Some(addr) = self.get_shared_worker_addr_by_task_id(task_id).await? {
             return Ok(addr);
         }
 
@@ -1896,19 +1940,36 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let missing = Arc::new(Mutex::new(String::new()));
         let replicas = Arc::new(Mutex::new(0));
+        let pods = Arc::new(Mutex::new(vec![
+            serde_json::from_value::<Pod>(
+                json!({"metadata": {"name": "ldw-shared-0"}, "status": {"phase": "Pending"}}),
+            )
+            .unwrap(),
+            serde_json::from_value::<Pod>(
+                json!({"metadata": {"name": "ldw-shared-1"}, "status": {"phase": "Pending"}}),
+            )
+            .unwrap(),
+        ]));
+        let pod_list_error = Arc::new(Mutex::new(false));
         let service = make_service_fn({
             let requests = requests.clone();
             let missing = missing.clone();
             let replicas = replicas.clone();
+            let pods = pods.clone();
+            let pod_list_error = pod_list_error.clone();
             move |_| {
                 let requests = requests.clone();
                 let missing = missing.clone();
                 let replicas = replicas.clone();
+                let pods = pods.clone();
+                let pod_list_error = pod_list_error.clone();
                 async move {
                     Ok::<_, hyper::Error>(service_fn(move |request: hyper::Request<Body>| {
                         let requests = requests.clone();
                         let missing = missing.clone();
                         let replicas = replicas.clone();
+                        let pods = pods.clone();
+                        let pod_list_error = pod_list_error.clone();
                         async move {
                             let method = request.method().clone();
                             let path = request.uri().path().to_string();
@@ -1921,9 +1982,14 @@ mod tests {
                             }
                             requests.lock().unwrap().push((method, path.clone(), body));
                             let missing = missing.lock().unwrap();
-                            let (status, body) = if !missing.is_empty()
-                                && path.contains(missing.as_str())
+                            let (status, body) = if path.ends_with("/pods")
+                                && *pod_list_error.lock().unwrap()
                             {
+                                (
+                                    503,
+                                    json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "ServiceUnavailable", "message": "pod list unavailable", "code": 503}),
+                                )
+                            } else if !missing.is_empty() && path.contains(missing.as_str()) {
                                 (
                                     404,
                                     json!({
@@ -1950,7 +2016,7 @@ mod tests {
                                     200,
                                     json!({
                                         "apiVersion": "v1", "kind": "PodList", "metadata": {},
-                                        "items": [{"metadata": {"name": "ldw-shared-1"}, "status": {"phase": "Pending"}}]
+                                        "items": *pods.lock().unwrap()
                                     }),
                                 )
                             } else {
@@ -1996,6 +2062,7 @@ mod tests {
                 pods_map: Default::default(),
                 shared_pods: Default::default(),
                 shared_task_map: Default::default(),
+                shared_pool_recovery_complete: tokio::sync::RwLock::new(false),
                 security_mgr,
             }),
         };
@@ -2025,8 +2092,7 @@ mod tests {
             );
         }
 
-        // Restart with admission disabled and empty routing maps. Startup must
-        // still discover shared pods, without enforcing the warm-pool minimum.
+        // Restart with admission disabled, before any worker tasks are known.
         Arc::get_mut(&mut scaler.core)
             .unwrap()
             .config
@@ -2035,24 +2101,134 @@ mod tests {
         missing.lock().unwrap().clear();
         requests.lock().unwrap().clear();
         scaler.init_shared_pool().await.unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 1);
-        assert!(requests.lock().unwrap()[0].1.ends_with("/pods"));
-        let pod = scaler.shared_pods.get("ldw-shared-1").unwrap().clone();
+        assert_eq!(requests.lock().unwrap().len(), 2);
 
-        // Apply the worker snapshot through the same recovery path as polling.
-        let now = chrono::Utc::now().timestamp();
+        struct TestPdClient;
+        impl security::GetSecurityManager for TestPdClient {}
+        impl pd_client::PdClient for TestPdClient {
+            fn get_cluster_id(&self) -> pd_client::Result<u64> {
+                Ok(1)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(tikv_util::AsyncSafeRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ));
+        let manager = Arc::new(crate::load_data::LoadDataManager::new(
+            Arc::new(TestPdClient),
+            dir.path().to_path_buf(),
+            Arc::new(kvengine::dfs::test_util::new_test_s3fs(&[])),
+            runtime,
+            cloud_encryption::MasterKey::new(&[1; 32]),
+            Some(scaler.clone()),
+            scaler.config.clone(),
+            load_data::task::LoadDataConfig::default(),
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        ));
+        async fn assert_task_requests(
+            manager: &Arc<crate::load_data::LoadDataManager>,
+            status: hyper::StatusCode,
+            location: Option<&str>,
+        ) {
+            for (method, data_size) in [
+                (hyper::Method::GET, 0),
+                (hyper::Method::POST, 0),
+                (hyper::Method::POST, 8_u64 * 1024 * 1024 * 1024),
+            ] {
+                let request = hyper::Request::builder()
+                    .method(method)
+                    .uri(format!(
+                        "/load_data?cluster_id=1&task_id=existing-task&data_size={data_size}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap();
+                let (parts, _) = request.into_parts();
+                let response =
+                    crate::load_data::handle_load_data(manager.clone(), parts, bytes::Bytes::new())
+                        .await
+                        .unwrap();
+                assert_eq!(response.status(), status);
+                if let Some(location) = location {
+                    assert_eq!(response.headers()[hyper::header::LOCATION], location);
+                }
+                assert!(!manager.has_task("existing-task"));
+            }
+        }
+        assert_task_requests(&manager, hyper::StatusCode::SERVICE_UNAVAILABLE, None).await;
+        assert!(scaler.pods_map.is_empty());
+        assert!(matches!(
+            scaler.assign_worker_with_fallback("existing-task", 8).await,
+            Err(crate::error::Error::SharedPoolRecoveryIncomplete)
+        ));
+
+        // A PodList failure still permits startup, but not false 404s or init.
+        *pod_list_error.lock().unwrap() = true;
+        scaler.init_shared_pool().await.unwrap();
+        assert_task_requests(&manager, hyper::StatusCode::SERVICE_UNAVAILABLE, None).await;
+        *pod_list_error.lock().unwrap() = false;
+        for pod in pods.lock().unwrap().iter_mut() {
+            pod.status.as_mut().unwrap().phase = Some("Running".to_string());
+        }
         let mut task = LoadTaskStates {
             task_id: "existing-task".to_string(),
             ..Default::default()
         };
+
+        // One worker responds, the original worker times out. Use the actual
+        // polling/recovery loop, rather than injecting the routing cache.
         scaler
-            .update_shared_task_states("ldw-shared-1", &pod, std::slice::from_ref(&task), now)
-            .await;
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(if pod == "ldw-shared-1" {
+                    None
+                } else {
+                    Some(vec![LoadTaskStates {
+                        task_id: "known-task".to_string(),
+                        ..Default::default()
+                    }])
+                })
+            })
+            .await
+            .unwrap();
+        assert!(
+            scaler
+                .get_worker_addr_by_task_id("known-task")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_task_requests(&manager, hyper::StatusCode::SERVICE_UNAVAILABLE, None).await;
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*replicas.lock().unwrap(), 2);
+        assert!(scaler.pods_map.is_empty());
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, ..)| method == hyper::Method::GET)
+        );
+
+        scaler
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(Some(if pod == "ldw-shared-1" {
+                    vec![task.clone()]
+                } else {
+                    vec![]
+                }))
+            })
+            .await
+            .unwrap();
         let addr = scaler
             .get_worker_addr_by_task_id(&task.task_id)
             .await
+            .unwrap()
             .unwrap();
         assert!(addr.contains("ldw-shared-1.ldw-shared.tidb-serverless.svc.cluster.local"));
+        assert_task_requests(&manager, hyper::StatusCode::FOUND, Some(&addr)).await;
         assert_eq!(
             scaler
                 .assign_worker_with_fallback(&task.task_id, 1)
@@ -2064,40 +2240,106 @@ mod tests {
             scaler.assign_shared_worker("new-task").await,
             Err(crate::error::Error::CheckError(_))
         ));
+        assert!(
+            scaler
+                .get_worker_addr_by_task_id("missing-task")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A confirmed snapshot cannot be mistaken for complete while a newer
+        // scan holds the recovery lock. Known routes remain usable.
+        let recovery = scaler.shared_pool_recovery_complete.write().await;
+        assert!(matches!(
+            scaler.get_worker_addr_by_task_id("missing-task").await,
+            Err(crate::error::Error::SharedPoolRecoveryIncomplete)
+        ));
+        assert_task_requests(&manager, hyper::StatusCode::FOUND, Some(&addr)).await;
+        drop(recovery);
+
+        // Missing expected pods also leave discovery incomplete.
+        let last_pod = pods.lock().unwrap().pop().unwrap();
+        scaler
+            .refresh_shared_pods_with(|_, _| std::future::ready(Some(vec![])))
+            .await
+            .unwrap();
+        assert_task_requests(&manager, hyper::StatusCode::SERVICE_UNAVAILABLE, None).await;
+        pods.lock().unwrap().push(last_pod);
+        scaler
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(Some(if pod == "ldw-shared-1" {
+                    vec![task.clone()]
+                } else {
+                    vec![]
+                }))
+            })
+            .await
+            .unwrap();
 
         requests.lock().unwrap().clear();
         scaler.scale_shared_pool().await.unwrap();
         assert_eq!(*replicas.lock().unwrap(), 2);
         task.finished = true;
         scaler
-            .update_shared_task_states("ldw-shared-1", &pod, std::slice::from_ref(&task), now)
-            .await;
-        assert_eq!(
-            scaler
-                .get_worker_addr_by_task_id(&task.task_id)
-                .await
-                .unwrap(),
-            addr
-        );
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(Some(if pod == "ldw-shared-1" {
+                    vec![task.clone()]
+                } else {
+                    vec![]
+                }))
+            })
+            .await
+            .unwrap();
+        assert_task_requests(&manager, hyper::StatusCode::FOUND, Some(&addr)).await;
         scaler.scale_shared_pool().await.unwrap();
         assert_eq!(*replicas.lock().unwrap(), 2);
 
+        // Only a complete empty snapshot confirms that the old task is gone.
         scaler
-            .update_shared_task_states("ldw-shared-1", &pod, &[], now)
-            .await;
+            .refresh_shared_pods_with(|_, _| std::future::ready(Some(vec![])))
+            .await
+            .unwrap();
         assert!(
             scaler
                 .get_worker_addr_by_task_id("existing-task")
                 .await
+                .unwrap()
                 .is_none()
         );
+        let request = hyper::Request::builder()
+            .uri("/load_data?cluster_id=1&task_id=existing-task")
+            .body(Body::empty())
+            .unwrap();
+        let response = crate::load_data::handle_load_data(
+            manager.clone(),
+            request.into_parts().0,
+            bytes::Bytes::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::NOT_FOUND);
         scaler.scale_shared_pool().await.unwrap();
         assert_eq!(*replicas.lock().unwrap(), 2);
-        {
-            let mut state = pod.write().await;
-            state.last_active_at = now - scaler.config.shared_idle_pod_expire_sec - 1;
-            state.query_failures = 1;
+        let now = chrono::Utc::now().timestamp();
+        let pod_states: Vec<_> = scaler
+            .shared_pods
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect();
+        for state in pod_states {
+            state.write().await.last_active_at = now - scaler.config.shared_idle_pod_expire_sec - 1;
         }
+        scaler
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(if pod == "ldw-shared-1" {
+                    None
+                } else {
+                    Some(vec![])
+                })
+            })
+            .await
+            .unwrap();
         scaler.scale_shared_pool().await.unwrap();
         assert_eq!(*replicas.lock().unwrap(), 2);
         assert!(
@@ -2109,17 +2351,12 @@ mod tests {
         );
 
         // Empty pods drain from the highest ordinal to zero even with min=2.
-        pod.write().await.query_failures = 0;
+        scaler
+            .refresh_shared_pods_with(|_, _| std::future::ready(Some(vec![])))
+            .await
+            .unwrap();
         scaler.scale_shared_pool().await.unwrap();
         assert_eq!(*replicas.lock().unwrap(), 1);
-        scaler.shared_pods.insert(
-            "ldw-shared-0".to_string(),
-            Arc::new(tokio::sync::RwLock::new(SharedWorkerPod {
-                is_running: true,
-                last_active_at: now - scaler.config.shared_idle_pod_expire_sec - 1,
-                ..Default::default()
-            })),
-        );
         scaler.scale_shared_pool().await.unwrap();
         assert_eq!(*replicas.lock().unwrap(), 0);
         for (method, path, body) in requests.lock().unwrap().iter() {
@@ -2132,18 +2369,27 @@ mod tests {
             }
         }
 
-        // A disabled pool need not exist; only 404 is ignored, not other errors.
+        // Disabled clusters with no shared resources can confirm absence.
         *missing.lock().unwrap() = "statefulsets".to_string();
+        pods.lock().unwrap().clear();
+        scaler.refresh_shared_pods().await.unwrap();
+        assert!(
+            scaler
+                .get_worker_addr_by_task_id("missing-task")
+                .await
+                .unwrap()
+                .is_none()
+        );
         scaler.scale_shared_pool().await.unwrap();
         requests.lock().unwrap().clear();
         scaler.delete_by_task_id_prefix("no-matching-task").await;
-        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 4);
         assert!(
             requests
                 .lock()
                 .unwrap()
                 .iter()
-                .all(|(method, path, ..)| method == hyper::Method::GET && path.ends_with("/pods"))
+                .all(|(method, ..)| method == hyper::Method::GET)
         );
         server.abort();
     }

@@ -103,6 +103,10 @@ Scale-down:
 Disabling shared admission:
 - After restart, the scaler still discovers existing shared pods and rebuilds task-to-pod routing.
   Existing task requests and task-prefix cancellation continue using the original workers.
+- GET/init requests with no cached route return HTTP 503 while shared recovery is incomplete.
+  A complete scan must query every discovered worker and account for all StatefulSet replicas;
+  failed PodList/task queries, non-running or missing expected pods cannot confirm task absence.
+  Only a complete snapshot permits a 404 or initialization of a new task. Known routes remain usable.
 - New tasks run locally or on dedicated workers. Shared scale-up and the warm-pool minimum are disabled.
 - The existing scale-down safety checks drain the pool to zero after tasks and retained results are removed
   and the idle timeout expires. The StatefulSet and Service remain owned by deployment.

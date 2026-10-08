@@ -166,7 +166,16 @@ pub(crate) async fn handle_load_data(
                     .unwrap());
             }
             if let Some(worker_scaler) = &manager.worker_scaler {
-                let worker_pod_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
+                let worker_pod_addr = match worker_scaler.get_worker_addr_by_task_id(&task_id).await
+                {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        return Ok(make_response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            err.to_string(),
+                        ));
+                    }
+                };
                 if let Some(addr) = worker_pod_addr {
                     info!("Get worker addr from cache: {}", addr);
                     let resp = Response::builder()
@@ -229,7 +238,16 @@ pub(crate) async fn handle_load_data(
                 info!("{} init task with data size {}", task_id, data_size);
 
                 if let Some(worker_scaler) = &manager.worker_scaler {
-                    let worker_addr = worker_scaler.get_worker_addr_by_task_id(&task_id).await;
+                    let worker_addr = match worker_scaler.get_worker_addr_by_task_id(&task_id).await
+                    {
+                        Ok(addr) => addr,
+                        Err(err) => {
+                            return Ok(make_response(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                err.to_string(),
+                            ));
+                        }
+                    };
                     if let Some(addr) = worker_addr {
                         info!("{} get worker addr from cache: {}", task_id, addr);
                         return Ok(make_redirect_response(addr));
@@ -274,10 +292,15 @@ pub(crate) async fn handle_load_data(
                             }
                             Err(err) => {
                                 warn!("{} assign worker failed: {:?}", task_id, err);
-                                return Ok(make_response(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    format!("{:?}", err),
-                                ));
+                                let status = if matches!(
+                                    err,
+                                    crate::error::Error::SharedPoolRecoveryIncomplete
+                                ) {
+                                    StatusCode::SERVICE_UNAVAILABLE
+                                } else {
+                                    StatusCode::INTERNAL_SERVER_ERROR
+                                };
+                                return Ok(make_response(status, format!("{:?}", err)));
                             }
                         }
                     }
