@@ -29,7 +29,7 @@ use crate::{
     ia::{
         flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
         manager::{
-            IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
+            DiskCacheControl, IaManagerOptions, QueueOptions, validate_cache_capacity_ratio,
             validate_cache_capacity_shrink_step,
         },
         types::SegmentHandle,
@@ -38,6 +38,28 @@ use crate::{
 };
 
 pub const TEMPORARY_FILE_SUFFIX: &str = "tmp";
+
+/// Generation fence for publishing a runtime disk-cache save.
+/// Rate admission is acquired before entering the blocking file IO task.
+pub struct SaveGuard {
+    control: DiskCacheControl,
+    generation: u64,
+}
+
+impl SaveGuard {
+    pub(crate) fn new(control: DiskCacheControl, generation: u64) -> Self {
+        Self {
+            control,
+            generation,
+        }
+    }
+
+    /// Publish only if the generation is still enabled, serialized with
+    /// toggles.
+    pub fn commit(&self, publish: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.control.commit_save(self.generation, publish)
+    }
+}
 
 /// LocalStore is used to provide uniform access to both local disk and memory.
 #[async_trait]
@@ -51,6 +73,12 @@ pub trait LocalStore: Send + Sync {
     fn scan(&self) -> Result<HashMap<String /* suffix */, Vec<String> /* keys */>>;
 
     fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
+
+    /// Save pre-throttled bytes and fence publication against runtime toggles.
+    /// Disk implementations must fence only publication, not write or fsync.
+    fn save_guarded(&self, file_id: u64, key: &str, data: Bytes, guard: &SaveGuard) -> Result<()> {
+        guard.commit(|| self.save(file_id, key, data))
+    }
 
     /// Read exactly `buf.len()` bytes into `buf` starting at `offset`.
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>>;
@@ -136,6 +164,64 @@ impl LocalFileStore {
         }
     }
 
+    fn save_impl(
+        &self,
+        file_id: u64,
+        key: &str,
+        data: Bytes,
+        guard: Option<&SaveGuard>,
+    ) -> Result<()> {
+        lazy_static::lazy_static! {
+            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
+        }
+
+        let tmp_filename = format!(
+            "{}.{}.{}",
+            key,
+            TMP_ID.fetch_add(1, Relaxed),
+            TEMPORARY_FILE_SUFFIX
+        );
+        let dir = get_local_dir(&self.dirs, file_id);
+        let tmp_path = dir.join(tmp_filename);
+        let path = dir.join(key);
+        self.active_temps.insert(tmp_path.clone(), ());
+        let result: Result<()> = (|| {
+            let mut f =
+                fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
+
+            let local_write_charge = guard
+                .is_none()
+                .then(|| self.io_limiter.throttle_local_write(data.len() as u64));
+            f.write_all(&data)
+                .table_ctx(file_id, format!("write_tmp.{key}"))?;
+            f.sync_data()
+                .table_ctx(file_id, format!("sync_tmp.{key}"))?;
+
+            let publish = || {
+                fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
+                record_local_dir_sync_success(dir);
+                Ok(())
+            };
+            if let Some(guard) = guard {
+                guard.commit(publish)?;
+            } else {
+                publish()?;
+            }
+            if let Some(charge) = local_write_charge {
+                charge.commit();
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        self.active_temps.remove(&tmp_path);
+        result?;
+
+        debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
+        Ok(())
+    }
+
     fn open_file(&self, file_id: u64, key: &str) -> Result<Option<Arc<std::fs::File>>> {
         let dir = get_local_dir(&self.dirs, file_id);
         let f = match self.fd_cache.get_value_or_guard(key, None) {
@@ -192,43 +278,11 @@ impl LocalStore for LocalFileStore {
     }
 
     fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()> {
-        lazy_static::lazy_static! {
-            static ref TMP_ID: AtomicU64 = AtomicU64::new(0);
-        }
+        self.save_impl(file_id, key, data, None)
+    }
 
-        let tmp_filename = format!(
-            "{}.{}.{}",
-            key,
-            TMP_ID.fetch_add(1, Relaxed),
-            TEMPORARY_FILE_SUFFIX
-        );
-        let dir = get_local_dir(&self.dirs, file_id);
-        let tmp_path = dir.join(tmp_filename);
-        let path = dir.join(key);
-        self.active_temps.insert(tmp_path.clone(), ());
-        let result: Result<()> = (|| {
-            let mut f =
-                fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
-
-            let local_write_charge = self.io_limiter.throttle_local_write(data.len() as u64);
-            f.write_all(&data)
-                .table_ctx(file_id, format!("write_tmp.{key}"))?;
-            f.sync_data()
-                .table_ctx(file_id, format!("sync_tmp.{key}"))?;
-
-            fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
-            record_local_dir_sync_success(dir);
-            local_write_charge.commit();
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        self.active_temps.remove(&tmp_path);
-        result?;
-
-        debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
-        Ok(())
+    fn save_guarded(&self, file_id: u64, key: &str, data: Bytes, guard: &SaveGuard) -> Result<()> {
+        self.save_impl(file_id, key, data, Some(guard))
     }
 
     fn read_at(&self, file_id: u64, key: &str, buf: &mut [u8], offset: u64) -> Result<Option<()>> {
@@ -873,6 +927,37 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    #[test]
+    fn test_guarded_file_save_cleans_temp_and_preserves_old_file_on_stale_generation() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = TempDir::new().unwrap();
+        let store = LocalFileStore::new(vec![dir.path().to_path_buf()], 1);
+        store
+            .save(1, "1-0-1.seg", Bytes::from_static(b"x"))
+            .unwrap();
+        let ctx = crate::ia::manager::SegmentDataContext::new_for_test();
+        let completion = crate::ia::queue::CleanupCompletionSink::default();
+        let cleanup = crate::ia::manager::DiskCleanupCoordinator::new(
+            ctx,
+            IaIoRateLimiter::unlimited(),
+            tikv_util::worker_pool::WorkerPool::from(runtime.handle().clone()).handle(),
+            completion,
+            1,
+            1,
+        );
+        let control = DiskCacheControl::new_for_test(cleanup);
+        let guard = SaveGuard::new(control.clone(), control.generation());
+        control.set_enabled(false);
+        control.set_enabled(true);
+        let err = store
+            .save_guarded(1, "1-0-1.seg", Bytes::from_static(b"y"), &guard)
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert_eq!(std::fs::read(dir.path().join("1-0-1.seg")).unwrap(), b"x");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(store.active_temps.is_empty());
+    }
 
     #[test]
     fn test_capacity_builder_resolves_memory_and_preserves_disk_percentage_without_io() {

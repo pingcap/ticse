@@ -42,8 +42,8 @@ use crate::{
         queue::{CleanupCompletionSink, S3FifoHandle, S3FifoRuntimeContext},
         transition::TransitionLimiter,
         types::{
-            FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
-            SegmentHandle, TableMetaInfo,
+            FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, InMemSegmentData,
+            LocalSegmentMap, SegmentHandle, TableMetaInfo,
         },
         util::{LocalStore, new_local_store},
     },
@@ -69,6 +69,7 @@ pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
 const DISK_CLEANUP_CONCURRENCY: usize = 2;
+const DISK_SAVE_CONCURRENCY: usize = 2;
 const DISK_CLEANUP_FAST_RETRIES: u8 = 3;
 const DISK_CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DISK_CACHE_ENABLED: u64 = 1;
@@ -100,6 +101,9 @@ pub(crate) struct DiskCacheControl {
     mode: Arc<AtomicU64>,
     cleanup: DiskCleanupCoordinator,
     runtime_enabled: bool,
+    commit_lock: Arc<Mutex<()>>,
+    changed: Arc<Notify>,
+    pub(crate) save_slots: Arc<Semaphore>,
 }
 
 impl DiskCacheControl {
@@ -111,7 +115,8 @@ impl DiskCacheControl {
         self.mode.load(Ordering::Acquire) >> 2
     }
 
-    fn set_enabled(&self, enabled: bool) -> u64 {
+    pub(crate) fn set_enabled(&self, enabled: bool) -> u64 {
+        let _commit = self.commit_lock.lock();
         let enabled_bit = u64::from(enabled);
         let mut current = self.mode.load(Ordering::Acquire);
         loop {
@@ -123,10 +128,44 @@ impl DiskCacheControl {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return generation,
+                Ok(_) => {
+                    self.changed.notify_waiters();
+                    return generation;
+                }
                 Err(observed) => current = observed,
             }
         }
+    }
+
+    pub(crate) fn is_current(&self, generation: u64) -> bool {
+        let mode = self.mode.load(Ordering::Acquire);
+        mode & DISK_CACHE_ENABLED != 0
+            && mode >> 2 == generation
+            && !self.cleanup.inner.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn wait_until_stale(&self, generation: u64) {
+        loop {
+            let changed = self.changed.notified();
+            if !self.is_current(generation) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub(crate) fn commit_save(
+        &self,
+        generation: u64,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let _commit = self.commit_lock.lock();
+        if !self.is_current(generation) {
+            return Err(Error::IaMgr(
+                "IA save cancelled by disk-cache transition".into(),
+            ));
+        }
+        publish()
     }
 
     pub(crate) fn is_cleanup_pending(&self, ident: FileSegmentIdent) -> bool {
@@ -179,6 +218,9 @@ impl DiskCacheControl {
             mode: Arc::new(AtomicU64::new(1)),
             cleanup,
             runtime_enabled: true,
+            commit_lock: Default::default(),
+            changed: Default::default(),
+            save_slots: Arc::new(Semaphore::new(DISK_SAVE_CONCURRENCY)),
         }
     }
 }
@@ -592,13 +634,14 @@ impl<'a> ReadAt<'a> {
         self.offset + self.buf.len() as u64
     }
 
-    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, seg_data: &Bytes) {
+    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, data: &Arc<InMemSegmentData>) {
+        let seg_data = data.bytes();
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
         if self.need_segment_handle {
-            let handle = SegmentHandle::from_bytes(ident.file_id, seg_data.clone());
+            let handle = SegmentHandle::from_bytes(ident.file_id, data.owned_bytes());
             self.set_handle(handle);
         }
         if !self.buf.is_empty() {
@@ -870,6 +913,9 @@ impl IaManager {
             mode: Arc::new(AtomicU64::new(1)),
             cleanup: cleanup.clone(),
             runtime_enabled: opts.runtime_disk_cache_enabled,
+            commit_lock: Default::default(),
+            changed: Default::default(),
+            save_slots: Arc::new(Semaphore::new(DISK_SAVE_CONCURRENCY)),
         };
         let disk_cache_for_core = disk_cache.clone();
 
@@ -894,6 +940,7 @@ impl IaManager {
                 disk_cache,
                 cleanup,
                 cleanup_completion,
+                io_limiter: io_limiter.clone(),
             },
         );
 
@@ -1008,6 +1055,15 @@ impl IaManagerCore {
                 "runtime disk-cache control is not enabled for this IA manager".to_string(),
             ));
         }
+        if self
+            .disk_cache
+            .cleanup
+            .inner
+            .shutdown
+            .load(Ordering::Acquire)
+        {
+            return Err(Error::IaMgr("IA disk cache is shutting down".into()));
+        }
         if self.disk_cache.enabled() == enabled {
             return Ok(self.disk_cache.status());
         }
@@ -1028,9 +1084,25 @@ impl IaManagerCore {
         self.disk_cache.status()
     }
 
-    /// Stop runtime disk-cache cleanup before the owning runtime shuts down.
+    /// Disable runtime saves and join save IO and cleanup before runtime
+    /// shutdown. Started blocking IO retains its resources beyond a join
+    /// timeout. The deadline bounds joins; mode changes may wait for a
+    /// rename in progress.
     pub async fn shutdown_disk_cache(&self, deadline: Duration) -> bool {
-        self.disk_cache.cleanup.shutdown(deadline).await
+        if !self.disk_cache.runtime_enabled() {
+            return true;
+        }
+        let _ = self.set_disk_cache_enabled(false);
+        let wait = async {
+            let saves = self
+                .disk_cache
+                .save_slots
+                .clone()
+                .acquire_many_owned(DISK_SAVE_CONCURRENCY as u32);
+            let (saves, cleanup) = tokio::join!(saves, self.disk_cache.cleanup.shutdown(deadline));
+            saves.is_ok() && cleanup
+        };
+        tokio::time::timeout(deadline, wait).await.unwrap_or(false)
     }
 
     pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
@@ -1133,10 +1205,8 @@ impl IaManagerCore {
             collect_ia_remote_read_stats.hit();
             return Ok(());
         }
-        // This is the admission boundary for a new remote read. Once it
-        // passes, an online shrink does not cancel it; S3-FIFO will trim the
-        // fetched item against the latest live cap after insertion.
-        self.validate_new_segment_size(ident)?;
+        // The read budget is independent of the cache retention target.
+        self.local_segment_memory_permits_for_bytes(ident.size())?;
 
         let data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
@@ -1159,7 +1229,8 @@ impl IaManagerCore {
                     charge_ia_remote_read,
                 )
                 .await?;
-            let admission_result = self.admit_remote_segment(ident, data.clone(), memory_permit);
+            let data = Arc::new(InMemSegmentData::new(data, memory_permit));
+            let admission_result = self.admit_remote_segment(ident, data.clone());
             self.loading_segments.remove(&ident);
             admission_result?;
 
@@ -1171,25 +1242,19 @@ impl IaManagerCore {
         Ok(())
     }
 
-    fn validate_new_segment_size(&self, ident: FileSegmentIdent) -> Result<()> {
-        let small_queue_cap = self.small_queue_cap.load(Ordering::Relaxed);
-        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
-            return Err(Error::IaMgr(format!(
-                "IA cache item exceeds live memory capacity: ident: {ident:?}, size: {}, capacity: {small_queue_cap}",
-                ident.size()
-            )));
-        }
-        Ok(())
-    }
-
     fn admit_remote_segment(
         &self,
         ident: FileSegmentIdent,
-        data: Bytes,
-        memory_permit: OwnedSemaphorePermit,
+        data: Arc<InMemSegmentData>,
     ) -> Result<()> {
+        let small_cap = self.small_queue_cap.load(Ordering::Relaxed);
+        if small_cap > 0 && ident.size() > small_cap as u64 {
+            // Zero small-cap preserves the existing direct-main test mode.
+            // Oversized reads remain bounded by admission, but are not retained.
+            return Ok(());
+        }
         self.segments
-            .set_segment_data(ident, FileSegmentData::in_memory(data, memory_permit));
+            .set_segment_data(ident, FileSegmentData::InMem(data));
         if let Err(err) = self.fifo.read(ident, false) {
             self.segments.remove(ident);
             return Err(err);
@@ -1273,12 +1338,32 @@ impl IaManagerCore {
         let permits = self.local_segment_memory_permits_for_bytes(segment_bytes)?;
 
         let wait_start = Instant::now_coarse();
-        let permit = self
+        let acquire = self
             .local_segment_memory_limiter
             .clone()
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|err| Error::IaMgr(format!("IA segment memory limiter closed: {err:?}")))?;
+            .acquire_many_owned(permits);
+        tokio::pin!(acquire);
+        let cache_headroom = self
+            .local_segment_memory_cap()
+            .saturating_sub(segment_bytes as i64);
+        let permit = if cache_headroom < self.small_queue_cap.load(Ordering::Relaxed) {
+            // A whole-file uncached read may need part of the small queue's
+            // budget. Ask its existing owner to evict while waiting, including
+            // entries admitted by reads that were already in flight.
+            loop {
+                tokio::select! {
+                    biased;
+                    permit = &mut acquire => break permit,
+                    result = async {
+                        self.fifo.trim_memory_for_read(cache_headroom).await?;
+                        tikv_util::retry::sleep_async(self.opts.io_rate_limiter_refill_period).await;
+                        Ok::<_, Error>(())
+                    } => result?,
+                }
+            }
+        } else {
+            acquire.await
+        }.map_err(|err| Error::IaMgr(format!("IA segment memory limiter closed: {err:?}")))?;
 
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION
             .observe(wait_start.saturating_elapsed().as_secs_f64());
@@ -1362,7 +1447,7 @@ impl IaManagerCore {
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                read_at.read_from_segment_bytes(ident, data.bytes());
+                read_at.read_from_segment_bytes(ident, data);
                 Some(())
             }
             FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at)?,
@@ -1442,6 +1527,8 @@ impl IaManagerCore {
     }
 
     /// Returns a handle for one cached or remotely loaded segment.
+    /// Memory-backed handles and their byte slices retain read admission until
+    /// the last reference drops.
     ///
     /// When `dfs` is provided, the caller must poll this future on a runtime
     /// supported by that DFS implementation.
@@ -1497,6 +1584,15 @@ impl IaManagerCore {
         } else {
             0.0
         }
+    }
+
+    /// Route orphan observation through FIFO ownership for runtime managers.
+    pub(crate) fn schedule_orphan_cleanup(&self, ident: FileSegmentIdent) -> Result<bool> {
+        if !self.disk_cache.runtime_enabled() {
+            return Ok(false);
+        }
+        self.fifo.cleanup_orphan(ident)?;
+        Ok(true)
     }
 
     pub fn contains_segment(&self, ident: FileSegmentIdent) -> bool {
@@ -1965,10 +2061,33 @@ impl SegmentDataContext {
             .remove(ident.file_id, &ident.local_filename())
     }
 
+    pub(crate) fn save_to_main_store_guarded(
+        &self,
+        ident: FileSegmentIdent,
+        bytes: Bytes,
+        guard: &crate::ia::util::SaveGuard,
+    ) -> Result<()> {
+        self.main_store
+            .save_guarded(ident.file_id, &ident.local_filename(), bytes, guard)
+    }
+
+    pub(crate) fn retain_in_store(&self, ident: FileSegmentIdent) {
+        self.segments
+            .set_segment_data(ident, FileSegmentData::InStore);
+    }
+
     #[inline]
     pub(crate) fn save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) -> Result<()> {
         self.main_store
             .save(ident.file_id, &ident.local_filename(), bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store_for_test(main_store: Arc<dyn LocalStore>) -> Self {
+        Self {
+            main_store,
+            segments: Arc::new(LocalSegmentMap::default()),
+        }
     }
 
     #[cfg(test)]
@@ -3315,6 +3434,234 @@ pub mod tests {
     }
 
     #[test]
+    fn test_oversized_miss_after_shrink_is_uncached_and_handle_holds_admission() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime.block_on(async {
+            for id in 1..=4 {
+                fs.create(
+                    id,
+                    Bytes::from(vec![
+                        id as u8;
+                        if id == 3 {
+                            8
+                        } else if id == 4 {
+                            1
+                        } else {
+                            4
+                        }
+                    ]),
+                    Options::default().with_type(FileType::Sst),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 4,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 40,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .runtime_disk_cache_enabled(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        let test_mgr = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            let mgr = test_mgr;
+            let mut buf = [0; 4];
+            let old_handle = {
+                let mut read = ReadAt::new(&mut buf, 0, true);
+                mgr.read_segment(
+                    FileSegmentIdent::new(1, 0, 4),
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut read,
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+                read.segment_handle.take().unwrap().into_inner()
+            };
+            assert_eq!(buf, [1; 4]);
+
+            mgr.update_memory_cache_capacity(1_u64.into()).unwrap();
+            mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 4);
+            assert_eq!(old_handle.read(0, 4).unwrap().as_ref(), &[1; 4]);
+
+            let ident = FileSegmentIdent::new(2, 0, 4);
+            let handle = {
+                let mut read = ReadAt::new(&mut buf, 0, true);
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    mgr.read_segment(ident, FileType::Sst, None, None, &mut read, None, true),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                read.segment_handle.take().unwrap().into_inner()
+            };
+            assert_eq!(buf, [2; 4]);
+            assert!(!mgr.is_segment_cached(ident));
+            assert!(mgr.fifo.get_item(ident).await.unwrap().is_none());
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 0);
+
+            // A slice outlives both the returned file and the cache entry.
+            let slice = handle.read(0, 4).unwrap().slice(1..3);
+            drop(handle);
+            drop(old_handle);
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 4);
+            assert_eq!(slice.as_ref(), &[2; 2]);
+            drop(slice);
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 8);
+
+            // Even an item using the entire read budget progresses when the
+            // small queue is full: FIFO releases retained cache memory first.
+            let mut tiny = [0; 1];
+            mgr.read_segment(
+                FileSegmentIdent::new(4, 0, 1),
+                FileType::Sst,
+                None,
+                None,
+                &mut ReadAt::new(&mut tiny, 0, false),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 7);
+            let mut large = [0; 8];
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                mgr.read_segment(
+                    FileSegmentIdent::new(3, 0, 8),
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut ReadAt::new(&mut large, 0, false),
+                    None,
+                    true,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(large, [3; 8]);
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 8);
+
+            let mut read = ReadAt::new(&mut [], 0, false);
+            let err = mgr
+                .read_segment(
+                    FileSegmentIdent::new(3, 0, 9),
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut read,
+                    None,
+                    true,
+                )
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("memory admission cap"));
+        });
+    }
+
+    #[test]
+    fn test_disk_cache_shutdown_cancels_waiting_saves_and_observes_active_io_deadline() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 4,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![dir.path().to_path_buf()],
+                    cap: 40,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .local_write_max_throughput(ReadableSize(1))
+            .runtime_disk_cache_enabled(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+        let ident = FileSegmentIdent::new(1, 0, 4);
+        let permit = mgr
+            .local_segment_memory_limiter
+            .clone()
+            .try_acquire_many_owned(4)
+            .unwrap();
+        mgr.segments.set_segment_data(
+            ident,
+            FileSegmentData::in_memory(Bytes::from_static(b"data"), permit),
+        );
+        mgr.fifo.read(ident, true).unwrap();
+        let test_mgr = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while test_mgr.io_limiter.local_write_total_bytes_consumed() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(test_mgr.shutdown_disk_cache(Duration::from_secs(2)).await);
+            test_mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(test_mgr.io_limiter.local_write_total_bytes_consumed(), 0);
+            assert_eq!(test_mgr.local_segment_memory_limiter.available_permits(), 8);
+            assert_eq!(
+                std::fs::read_dir(&test_mgr.main_store_paths()[0])
+                    .unwrap()
+                    .count(),
+                0
+            );
+            test_mgr.set_disk_cache_enabled(true).unwrap_err();
+        });
+
+        // Actual blocking IO cannot be aborted. Its slot remains owned after
+        // the join deadline and returns only when the physical operation ends.
+        let slot = mgr
+            .disk_cache
+            .save_slots
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let active = mgr.runtime_handle().spawn_blocking(move || {
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            drop(slot);
+        });
+        let test_mgr = mgr.clone();
+        mgr.runtime_handle().block_on(async move {
+            assert!(
+                !test_mgr
+                    .shutdown_disk_cache(Duration::from_millis(10))
+                    .await
+            );
+            assert_eq!(test_mgr.disk_cache.save_slots.available_permits(), 1);
+            release_tx.send(()).unwrap();
+            active.await.unwrap();
+            assert!(test_mgr.shutdown_disk_cache(Duration::from_secs(2)).await);
+        });
+    }
+
+    #[test]
     fn test_remote_item_admission_rolls_back_when_fifo_stopped() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -3349,7 +3696,13 @@ pub mod tests {
 
         let err = mgr
             .core
-            .admit_remote_segment(ident, Bytes::from(vec![1; 10]), memory_permit)
+            .admit_remote_segment(
+                ident,
+                Arc::new(InMemSegmentData::new(
+                    Bytes::from(vec![1; 10]),
+                    memory_permit,
+                )),
+            )
             .unwrap_err();
         assert!(format!("{err:?}").contains("send failed"));
         assert!(mgr.core.segments.get_segment(ident).is_none());

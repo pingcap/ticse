@@ -22,8 +22,10 @@ use tikv_util::{
 use crate::ia::debug::*;
 use crate::{
     ia::{
+        flow_control::IaIoRateLimiter,
         manager::{DiskCacheControl, DiskCleanupCoordinator, SegmentDataContext},
         types::{FileSegmentData, FileSegmentIdent, InMemSegmentData},
+        util::SaveGuard,
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
@@ -70,6 +72,7 @@ pub(crate) struct S3FifoRuntimeContext {
     pub(crate) disk_cache: DiskCacheControl,
     pub(crate) cleanup: DiskCleanupCoordinator,
     pub(crate) cleanup_completion: CleanupCompletionSink,
+    pub(crate) io_limiter: IaIoRateLimiter,
 }
 
 impl S3FifoHandle {
@@ -152,6 +155,26 @@ impl S3FifoHandle {
         Ok(())
     }
 
+    pub(crate) async fn trim_memory_for_read(&self, cap: i64) -> Result<()> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.task_tx
+            .send(FifoTask::TrimMemoryForRead(cap, done))
+            .map_err(|err| Error::IaMgr(format!("trim memory for read: {err:?}")))?;
+        wait.await
+            .map_err(|err| Error::IaMgr(format!("trim memory completion: {err:?}")))
+    }
+
+    pub(crate) fn cleanup_orphan(&self, ident: FileSegmentIdent) -> Result<()> {
+        // GC runs on a dedicated synchronous thread. Acknowledge each owner
+        // check so a large scan cannot fill the FIFO channel with orphan jobs.
+        let (done, wait) = crossbeam::channel::bounded(1);
+        self.task_tx
+            .send(FifoTask::CleanupOrphan(ident, done))
+            .map_err(|err| Error::IaMgr(format!("cleanup orphan: {ident}: {err:?}")))?;
+        wait.recv()
+            .map_err(|err| Error::IaMgr(format!("cleanup orphan completion: {ident}: {err:?}")))
+    }
+
     pub(crate) fn drain_disk(&self, generation: u64) -> Result<()> {
         self.task_tx
             .send(FifoTask::DrainDisk(generation))
@@ -197,6 +220,7 @@ enum FifoTask {
         insert_main: bool,
     },
     TrimToCapacity,
+    TrimMemoryForRead(i64, tokio::sync::oneshot::Sender<()>),
     FinishRestore(Arc<AtomicBool>),
     SavedToMainStore(
         FileSegmentIdent,
@@ -206,6 +230,7 @@ enum FifoTask {
         Arc<()>, // task counter
     ),
     CleanupFinished(FileSegmentIdent),
+    CleanupOrphan(FileSegmentIdent, crossbeam::channel::Sender<()>),
     DrainDisk(u64),
     Stop,
 
@@ -226,6 +251,9 @@ impl fmt::Debug for FifoTask {
                 .field("ident", ident)
                 .field("insert_main", insert_main)
                 .finish(),
+            FifoTask::TrimMemoryForRead(cap, _) => {
+                f.debug_tuple("TrimMemoryForRead").field(cap).finish()
+            }
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
             FifoTask::SavedToMainStore(ident, ..) => f
@@ -240,6 +268,9 @@ impl fmt::Debug for FifoTask {
                 .debug_struct("DrainDisk")
                 .field("generation", generation)
                 .finish(),
+            FifoTask::CleanupOrphan(ident, _) => {
+                f.debug_tuple("CleanupOrphan").field(ident).finish()
+            }
             FifoTask::Stop => f.debug_struct("Stop").finish(),
 
             #[cfg(any(test, feature = "testexport"))]
@@ -267,6 +298,7 @@ struct S3Fifo {
     disk_cache: DiskCacheControl,
     cleanup: DiskCleanupCoordinator,
     saves_inflight: std::collections::HashSet<FileSegmentIdent>,
+    io_limiter: IaIoRateLimiter,
 }
 
 impl S3Fifo {
@@ -296,6 +328,7 @@ impl S3Fifo {
             disk_cache: runtime_context.disk_cache,
             cleanup: runtime_context.cleanup,
             saves_inflight: Default::default(),
+            io_limiter: runtime_context.io_limiter,
         }
     }
 
@@ -308,6 +341,10 @@ impl S3Fifo {
                     debug!("read"; "ident" => %ident, "pos" => ?pos);
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
+                FifoTask::TrimMemoryForRead(cap, done) => {
+                    self.trim_memory_for_read(cap);
+                    let _ = done.send(());
+                }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::SavedToMainStore(
                     ident,
@@ -326,10 +363,17 @@ impl S3Fifo {
                         self.drain_disk(self.disk_cache.generation());
                     }
                 }
+                FifoTask::CleanupOrphan(ident, done) => {
+                    self.cleanup_orphan(ident);
+                    let _ = done.send(());
+                }
                 FifoTask::DrainDisk(generation) => {
                     self.drain_disk(generation);
                 }
                 FifoTask::Stop => {
+                    if self.disk_cache.runtime_enabled() {
+                        self.disk_cache.set_enabled(false);
+                    }
                     break;
                 }
 
@@ -413,8 +457,12 @@ impl S3Fifo {
                 return;
             }
             Some(FileSegmentData::InMem(data)) => {
-                if self.saves_inflight.insert(ident) {
-                    self.spawn_save_to_main_store(ident, data);
+                if self.saves_inflight.insert(ident) && !self.spawn_save_to_main_store(ident, data)
+                {
+                    self.saves_inflight.remove(&ident);
+                    self.queue_state.remove(ident);
+                    self.segment_data_ctx.remove_segment_data(ident);
+                    return;
                 }
             }
             Some(FileSegmentData::InStore) => {
@@ -475,6 +523,26 @@ impl S3Fifo {
         if !blocked && !self.queue_state.main_queue_is_empty() {
             let _ = self.task_tx.send(FifoTask::DrainDisk(generation));
         }
+    }
+
+    fn trim_memory_for_read(&mut self, cap: i64) {
+        let mut removals = Vec::new();
+        while self
+            .queue_state
+            .small_queue
+            .total_size
+            .load(Ordering::Relaxed)
+            > cap
+        {
+            let Some((ident, meta)) = self.queue_state.small_queue.pop() else {
+                break;
+            };
+            if !self.evict_item(ident, &mut removals) {
+                self.queue_state.reinsert_small_front(ident, meta);
+                break;
+            }
+        }
+        self.spawn_remove_from_main_store_batch(removals);
     }
 
     fn trim_small_queue(&mut self) {
@@ -588,11 +656,74 @@ impl S3Fifo {
         }
     }
 
-    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, data: Arc<InMemSegmentData>) {
+    fn spawn_save_to_main_store(
+        &self,
+        ident: FileSegmentIdent,
+        data: Arc<InMemSegmentData>,
+    ) -> bool {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
         let generation = self.disk_cache.generation();
+        if self.disk_cache.runtime_enabled() {
+            // Do not build a producer backlog retaining foreground read memory.
+            // Busy cache writes are optional; reject this promotion immediately.
+            let Ok(slot) = self.disk_cache.save_slots.clone().try_acquire_owned() else {
+                return false;
+            };
+            let control = self.disk_cache.clone();
+            let limiter = self.io_limiter.clone();
+            let runtime = self.runtime.clone();
+            self.runtime.spawn(async move {
+                let charge = tokio::select! {
+                    biased;
+                    _ = control.wait_until_stale(generation) => None,
+                    charge = limiter.throttle_local_write_async(ident.size()) => Some(charge),
+                };
+                let succeeded = if let Some(charge) = charge {
+                    let guard = SaveGuard::new(control.clone(), generation);
+                    let write_data = data.clone();
+                    let result = runtime
+                        .spawn_blocking(move || {
+                            let result = ctx.save_to_main_store_guarded(
+                                ident,
+                                write_data.bytes().clone(),
+                                &guard,
+                            );
+                            if result.is_ok() {
+                                charge.commit();
+                            }
+                            // The physical IO slot lives in the blocking task even
+                            // if its async waiter is dropped during shutdown.
+                            drop(slot);
+                            result
+                        })
+                        .await;
+                    match result {
+                        Ok(Ok(())) => true,
+                        Ok(Err(err)) => {
+                            if control.is_current(generation) {
+                                error!("save to main store: failed"; "ident" => %ident, "err" => ?err);
+                            }
+                            false
+                        }
+                        Err(err) => {
+                            error!("save to main store: task failed"; "ident" => %ident, "err" => ?err);
+                            false
+                        }
+                    }
+                } else {
+                    drop(slot);
+                    false
+                };
+                if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(
+                    ident, generation, succeeded, data, task_counter,
+                )) {
+                    warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
+                }
+            });
+            return true;
+        }
         self.runtime.spawn_blocking(move || {
             let res = ctx.save_to_main_store(ident, data.bytes().clone());
             match &res {
@@ -623,6 +754,43 @@ impl S3Fifo {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
             }
         });
+        true
+    }
+
+    fn cleanup_orphan(&mut self, ident: FileSegmentIdent) {
+        // The observation may be old. Recheck on the same owner that admits
+        // saves before reserving physical deletion.
+        if self.saves_inflight.contains(&ident)
+            || self.segment_data_ctx.get_segment_data(ident).is_some()
+            || self.disk_cache.is_cleanup_pending(ident)
+        {
+            return;
+        }
+        if !self.cleanup.enqueue(ident, self.disk_cache.generation()) {
+            // This file already belongs to the disk scan. Leave it for a later
+            // scan on backpressure, without accumulating FIFO owners.
+            debug!("ia orphan cleanup deferred"; "ident" => %ident);
+        }
+    }
+
+    fn cleanup_saved_segment(&mut self, ident: FileSegmentIdent) {
+        if !self.disk_cache.runtime_enabled() {
+            self.spawn_remove_from_main_store_batch(vec![ident]);
+            return;
+        }
+        if self.cleanup.enqueue(ident, self.disk_cache.generation()) {
+            return;
+        }
+        // A committed immutable file must retain a FIFO owner when cleanup is
+        // full. Retain it as InStore and let normal trim/drain retry admission.
+        self.segment_data_ctx.retain_in_store(ident);
+        self.queue_state.remove(ident);
+        self.queue_state.insert_main(ident);
+        if self.disk_cache.enabled() {
+            self.trim_main_queue();
+        } else {
+            self.drain_disk(self.disk_cache.generation());
+        }
     }
 
     fn post_move_item_to_store(
@@ -639,12 +807,19 @@ impl S3Fifo {
             Some(FileSegmentData::InMem(data)) if Arc::ptr_eq(data, &expected_data)
         );
         if !same_data {
-            if matches!(&current, Some(FileSegmentData::InMem(_))) {
-                self.queue_state.remove(ident);
-                self.segment_data_ctx.remove_segment_data(ident);
-            }
+            // A cancelled old save must not evict a newer read of the same key.
             if succeeded && !matches!(&current, Some(FileSegmentData::InStore)) {
-                self.cleanup.enqueue(ident, self.disk_cache.generation());
+                self.cleanup_saved_segment(ident);
+            }
+            if matches!(
+                self.segment_data_ctx.get_segment_data(ident),
+                Some(FileSegmentData::InMem(_))
+            ) {
+                // A new read may have joined main while the old save was still
+                // in flight. It now needs memory retention or a fresh promotion.
+                self.queue_state.remove(ident);
+                self.queue_state.insert_small(ident);
+                self.trim_small_queue();
             }
             return;
         }
@@ -659,7 +834,7 @@ impl S3Fifo {
         {
             self.queue_state.remove(ident);
             self.segment_data_ctx.remove_segment_data(ident);
-            self.cleanup.enqueue(ident, self.disk_cache.generation());
+            self.cleanup_saved_segment(ident);
             return;
         }
         let res = self
@@ -1038,6 +1213,361 @@ mod tests {
     use super::*;
     use crate::ia::flow_control::IaIoRateLimiter;
 
+    struct GatedSaveStore {
+        inner: crate::ia::util::LocalMemoryStore,
+        started: std::sync::mpsc::Sender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+        gate_save: bool,
+        gate_remove: bool,
+        fail_first_remove: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::ia::util::LocalStore for GatedSaveStore {
+        fn main_paths(&self) -> &[std::path::PathBuf] {
+            &[]
+        }
+        fn init(&self) -> Result<()> {
+            Ok(())
+        }
+        fn scan(&self) -> Result<HashMap<String, Vec<String>>> {
+            self.inner.scan()
+        }
+        fn save(&self, id: u64, key: &str, bytes: Bytes) -> Result<()> {
+            self.inner.save(id, key, bytes)
+        }
+        fn save_guarded(&self, id: u64, key: &str, bytes: Bytes, guard: &SaveGuard) -> Result<()> {
+            if self.gate_save {
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            guard.commit(|| self.inner.save(id, key, bytes))
+        }
+        fn read_at(&self, id: u64, key: &str, buf: &mut [u8], off: u64) -> Result<Option<()>> {
+            self.inner.read_at(id, key, buf, off)
+        }
+        fn read(&self, id: u64, key: &str, start: u64, end: u64) -> Result<Option<Bytes>> {
+            self.inner.read(id, key, start, end)
+        }
+        fn remove(&self, id: u64, key: &str) -> Result<Option<()>> {
+            if self.gate_remove {
+                self.started.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+            if self.fail_first_remove.swap(false, Ordering::AcqRel) {
+                return Err(Error::Io("injected remove failure".into()));
+            }
+            self.inner.remove(id, key)
+        }
+        fn handle(&self, id: u64, key: &str) -> Result<Option<crate::ia::types::SegmentHandle>> {
+            self.inner.handle(id, key)
+        }
+    }
+
+    fn test_fifo_core(
+        runtime: &Runtime,
+        ctx: SegmentDataContext,
+        context: S3FifoRuntimeContext,
+    ) -> S3Fifo {
+        let (tx, rx) = crossbeam::channel::unbounded();
+        S3Fifo::new(
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(AtomicI64::new(16)),
+            1,
+            Duration::ZERO,
+            tx,
+            rx,
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            ctx,
+            context,
+        )
+    }
+
+    fn finish_save(fifo: &mut S3Fifo) -> bool {
+        let FifoTask::SavedToMainStore(ident, generation, succeeded, data, _counter) =
+            fifo.task_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected save completion")
+        };
+        fifo.post_move_item_to_store(ident, generation, succeeded, data);
+        succeeded
+    }
+
+    #[test]
+    fn test_runtime_saves_bound_active_io_and_fence_old_generation() {
+        let runtime = Runtime::new().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(GatedSaveStore {
+            inner: Default::default(),
+            started: started_tx,
+            release: std::sync::Mutex::new(release_rx),
+            gate_save: true,
+            gate_remove: false,
+            fail_first_remove: AtomicBool::new(false),
+        });
+        let ctx = SegmentDataContext::with_store_for_test(store);
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), test_runtime_context(&runtime, &ctx));
+        let admission = Arc::new(tokio::sync::Semaphore::new(8));
+        for i in 0..8 {
+            let ident = test_ident(i);
+            let permit = admission.clone().try_acquire_owned().unwrap();
+            ctx.set_segment_data_for_test(
+                ident,
+                FileSegmentData::in_memory(Bytes::from_static(b"x"), permit),
+            );
+            fifo.read(ident, true);
+        }
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        started_rx.try_recv().unwrap_err();
+        assert_eq!(fifo.saves_inflight.len(), 2);
+        assert_eq!(admission.available_permits(), 6);
+
+        let old_generation = fifo.disk_cache.generation();
+        let disabled = fifo.disk_cache.set_enabled(false);
+        fifo.drain_disk(disabled);
+        // Active writes keep their admission, but rejected promotions retain none.
+        assert_eq!(admission.available_permits(), 6);
+        fifo.disk_cache.set_enabled(true);
+        for _ in 0..2 {
+            release_tx.send(()).unwrap();
+        }
+        assert!(!finish_save(&mut fifo));
+        assert!(!finish_save(&mut fifo));
+        assert_eq!(admission.available_permits(), 8);
+        assert_eq!(fifo.disk_cache.save_slots.available_permits(), 2);
+        assert!(fifo.saves_inflight.is_empty());
+        assert!(fifo.disk_cache.generation() > old_generation);
+        for i in 0..8 {
+            assert!(!ctx.contains_main_store(test_ident(i)).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_runtime_disable_cancels_rate_wait_without_starting_io() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let mut context = test_runtime_context(&runtime, &ctx);
+        context.io_limiter = IaIoRateLimiter::new(
+            tikv_util::config::ReadableSize(0),
+            tikv_util::config::ReadableSize(1),
+            Duration::from_millis(100),
+        );
+        let limiter = context.io_limiter.clone();
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), context);
+        insert_in_mem_segment(&ctx, test_ident(0));
+        fifo.read(test_ident(0), true);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while limiter.local_write_total_bytes_consumed() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let generation = fifo.disk_cache.set_enabled(false);
+        fifo.drain_disk(generation);
+        assert!(!finish_save(&mut fifo));
+        assert_eq!(limiter.local_write_total_bytes_consumed(), 0);
+        assert!(!ctx.contains_main_store(test_ident(0)).unwrap());
+        assert_eq!(fifo.disk_cache.save_slots.available_permits(), 2);
+    }
+
+    #[test]
+    fn test_cancelled_old_save_preserves_new_same_key_cache() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), test_runtime_context(&runtime, &ctx));
+        let ident = test_ident(0);
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(old)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(new)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        fifo.queue_state.insert_main(ident);
+        fifo.saves_inflight.insert(ident);
+        fifo.post_move_item_to_store(ident, 0, false, old);
+        let Some(FileSegmentData::InMem(current)) = ctx.get_segment_data(ident) else {
+            panic!("new cache was removed")
+        };
+        assert!(Arc::ptr_eq(&current, &new));
+        assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Small);
+        assert!(fifo.saves_inflight.is_empty());
+    }
+
+    #[test]
+    fn test_stale_committed_save_keeps_owner_when_cleanup_budget_is_full() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let completion = CleanupCompletionSink::default();
+        let cleanup = DiskCleanupCoordinator::new(
+            ctx.clone(),
+            IaIoRateLimiter::unlimited(),
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            completion.clone(),
+            1,
+            1,
+        );
+        let reservation = cleanup.try_reserve(test_ident(1)).unwrap();
+        let context = S3FifoRuntimeContext {
+            disk_cache: DiskCacheControl::new_for_test(cleanup.clone()),
+            cleanup: cleanup.clone(),
+            cleanup_completion: completion,
+            io_limiter: IaIoRateLimiter::unlimited(),
+        };
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), context);
+        let ident = test_ident(0);
+        ctx.save_to_main_store(ident, Bytes::from_static(b"x"))
+            .unwrap();
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(data)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        fifo.queue_state.insert_main(ident);
+        fifo.saves_inflight.insert(ident);
+        let generation = fifo.disk_cache.set_enabled(false);
+        fifo.post_move_item_to_store(ident, 0, true, data);
+        assert!(matches!(
+            ctx.get_segment_data(ident),
+            Some(FileSegmentData::InStore)
+        ));
+        assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Main);
+        assert!(ctx.contains_main_store(ident).unwrap());
+        assert!(!cleanup.contains(ident));
+
+        drop(reservation);
+        fifo.drain_disk(generation);
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while ctx.contains_main_store(ident).unwrap() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        assert!(ctx.get_segment_data(ident).is_none());
+        assert!(fifo.get_item(ident).is_none());
+    }
+
+    #[test]
+    fn test_orphan_observation_rechecks_new_read_and_inflight_save() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), test_runtime_context(&runtime, &ctx));
+        let ident = test_ident(0);
+        ctx.save_to_main_store(ident, Bytes::from_static(b"x"))
+            .unwrap();
+        // GC observed an orphan; a read published InMem before FIFO handles it.
+        insert_in_mem_segment(&ctx, ident);
+        fifo.cleanup_orphan(ident);
+        assert!(!fifo.cleanup.contains(ident));
+        ctx.remove_segment_data(ident);
+        fifo.saves_inflight.insert(ident);
+        fifo.cleanup_orphan(ident);
+        assert!(!fifo.cleanup.contains(ident));
+        assert!(ctx.contains_main_store(ident).unwrap());
+    }
+
+    #[test]
+    fn test_same_key_cleanup_retry_blocks_save_until_old_remove_finishes() {
+        let runtime = Runtime::new().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let store = Arc::new(GatedSaveStore {
+            inner: Default::default(),
+            started: started_tx,
+            release: std::sync::Mutex::new(release_rx),
+            gate_save: false,
+            gate_remove: true,
+            fail_first_remove: AtomicBool::new(true),
+        });
+        let ctx = SegmentDataContext::with_store_for_test(store);
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), test_runtime_context(&runtime, &ctx));
+        let ident = test_ident(0);
+        ctx.save_to_main_store(ident, Bytes::from_static(b"x"))
+            .unwrap();
+        ctx.set_segment_data_for_test(ident, FileSegmentData::InStore);
+        fifo.queue_state.insert_main(ident);
+        let generation = fifo.disk_cache.set_enabled(false);
+        fifo.drain_disk(generation);
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        fifo.disk_cache.set_enabled(true);
+
+        // A request can still use its downloaded immutable bytes while the
+        // old remove is pending, but it cannot publish a fresh disk save.
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(read)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        fifo.read(ident, true);
+        assert!(ctx.get_segment_data(ident).is_none());
+        assert!(fifo.saves_inflight.is_empty());
+        assert_eq!(read.bytes().as_ref(), b"x");
+        release_tx.send(()).unwrap();
+        started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(fifo.cleanup.contains(ident));
+        insert_in_mem_segment(&ctx, ident);
+        fifo.read(ident, true);
+        assert!(fifo.saves_inflight.is_empty());
+        release_tx.send(()).unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fifo.cleanup.contains(ident) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        insert_in_mem_segment(&ctx, ident);
+        fifo.read(ident, true);
+        // Any save attempt must be admitted through FIFO after pending clears.
+        while fifo.pending_tasks() > 0 {
+            finish_save(&mut fifo);
+        }
+        assert!(ctx.contains_main_store(ident).unwrap());
+        assert!(matches!(
+            ctx.get_segment_data(ident),
+            Some(FileSegmentData::InStore)
+        ));
+        assert!(fifo.cleanup.idle());
+    }
+
+    #[test]
+    fn test_failed_runtime_file_save_refunds_charge_and_never_publishes_store() {
+        let runtime = Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // No init: creation of the missing parent is a deterministic IO error.
+        let ctx = SegmentDataContext::with_store_for_test(Arc::new(
+            crate::ia::util::LocalFileStore::new(vec![dir.path().join("missing")], 1),
+        ));
+        let context = test_runtime_context(&runtime, &ctx);
+        let limiter = context.io_limiter.clone();
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), context);
+        insert_in_mem_segment(&ctx, test_ident(0));
+        fifo.read(test_ident(0), true);
+        assert!(!finish_save(&mut fifo));
+        assert!(ctx.get_segment_data(test_ident(0)).is_none());
+        assert!(fifo.get_item(test_ident(0)).is_none());
+        assert_eq!(limiter.local_write_total_bytes_consumed(), 0);
+        assert_eq!(fifo.disk_cache.save_slots.available_permits(), 2);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
     fn test_ident(start_off: u64) -> FileSegmentIdent {
         FileSegmentIdent::new(42, start_off, start_off + 1)
     }
@@ -1070,6 +1600,7 @@ mod tests {
             disk_cache,
             cleanup,
             cleanup_completion: completion,
+            io_limiter: IaIoRateLimiter::unlimited(),
         }
     }
 

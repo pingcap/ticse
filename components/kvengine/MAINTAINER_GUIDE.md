@@ -1453,11 +1453,13 @@ Why:
   disk-only update does not revalidate an unchanged memory cap.
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
-- A new remote segment larger than the live small queue is rejected before
-  its remote read starts. A read that already passed this check is allowed to
-  finish across an applied online shrink; S3-FIFO then trims it against the new
-  live cap. Existing and restart-restored main-store segments remain readable
-  and are governed by normal main-queue trimming.
+- Remote-read admission is independent of the live small-queue retention target.
+  Items exceeding that target are served without retention, within the existing
+  read budget. Whole-file reads needing cached memory ask FIFO to evict small
+  entries while waiting; each trim request waits for owner acknowledgement.
+  Returned in-memory handles and their Bytes slices retain the segment's read
+  permit until the last reference drops. Existing and restart-restored disk
+  segments remain readable and are governed by normal main-queue trimming.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1480,8 +1482,15 @@ Why:
   A pending segment cannot be saved again until its removal completion returns
   to the FIFO thread. Save completions carry their starting generation, so a
   save that crosses a toggle is discarded and cleaned up instead of being
-  published as a new disk entry. Cloud-worker shutdown joins cleanup workers
-  before the runtime shutdown deadline.
+  published as a new disk entry. Runtime managers admit at most two save jobs,
+  without queued producers; a busy promotion drops its cache reference. Rate
+  waits run asynchronously and cancel on generation changes, refunding IO
+  charges. Write/fsync may finish, but rename shares a short generation fence
+  with mode changes. Committed files retain FIFO ownership when cleanup is full.
+  Orphan GC observations return to FIFO for an ownership recheck before cleanup.
+  Cloud-worker shutdown disables saves and waits for save slots and cleanup
+  workers under one deadline; already-running blocking IO retains its resources
+  until the syscall ends, even after a join timeout.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online

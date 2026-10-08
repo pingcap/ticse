@@ -248,6 +248,14 @@ impl IaGcRunner {
         }
         if !self.ia_mgr.contains_segment(segment_ident) {
             warn!("ia gc: segment file is leaked"; "path" => ?path, "segment" => %segment_ident);
+            if self
+                .ia_mgr
+                .schedule_orphan_cleanup(segment_ident)
+                .map_err(|err| -> Error { box_err!("schedule orphan cleanup: {:?}", err) })?
+            {
+                // Removal is asynchronous; do not report it as already unlinked.
+                return Ok(false);
+            }
             let is_removed = self
                 .remove_file(path)
                 .with_ctx(|| format!("remove_segment.{}", path.display()))?;

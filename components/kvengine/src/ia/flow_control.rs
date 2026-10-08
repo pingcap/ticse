@@ -123,6 +123,19 @@ impl IaIoRateLimiter {
         charge
     }
 
+    pub(crate) async fn throttle_local_write_async(&self, bytes: u64) -> IaIoCharge {
+        let limiter = self.local_write.clone();
+        let duration = limiter.consume_duration(bytes as usize);
+        let charge = IaIoCharge::new(limiter, IaIoType::LocalWrite, bytes);
+        if !duration.is_zero() {
+            sleep_async(duration).await;
+            ENGINE_IA_IO_THROTTLE_DURATION
+                .local_write
+                .observe(duration.as_secs_f64());
+        }
+        charge
+    }
+
     pub(crate) fn throttle_local_write(&self, bytes: u64) -> IaIoCharge {
         let limiter = self.local_write.clone();
         let duration = limiter.consume_duration(bytes as usize);
