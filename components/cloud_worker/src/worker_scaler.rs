@@ -1101,10 +1101,17 @@ impl WorkerScaler {
         let load_data_url = self.get_worker_tasks_url(worker_addr);
         let resp_body = if self.in_k8s {
             let uri = Uri::from_str(load_data_url.as_str()).unwrap();
-            let resp_fut = self.http_client.get(uri);
+            // Bound the body read too, since shared recovery holds its lock
+            // until the worker query completes.
+            let resp_fut = async {
+                let resp = self.http_client.get(uri).await?;
+                let status = resp.status();
+                let body = hyper::body::to_bytes(resp.into_body()).await?;
+                Ok::<_, security::HttpClientError>((status, body))
+            };
             let timeout_dur = Duration::from_secs(5);
             let result = tokio::time::timeout(timeout_dur, resp_fut).await;
-            let resp = match result {
+            let (status, body) = match result {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
                     warn!(
@@ -1117,17 +1124,6 @@ impl WorkerScaler {
                     warn!(
                         "pod task status request timeout: {} {} timeout {:?}",
                         worker_pod_name, load_data_url, timeout_dur
-                    );
-                    return None;
-                }
-            };
-            let status = resp.status();
-            let body = match hyper::body::to_bytes(resp.into_body()).await {
-                Ok(body) => body,
-                Err(err) => {
-                    warn!(
-                        "pod task status read body failed: {} {} err {:?}",
-                        worker_pod_name, load_data_url, err
                     );
                     return None;
                 }
@@ -1952,18 +1948,21 @@ mod tests {
             .unwrap(),
         ]));
         let pod_list_error = Arc::new(Mutex::new(false));
+        let task_response = Arc::new(Mutex::new(None::<Body>));
         let service = make_service_fn({
             let requests = requests.clone();
             let missing = missing.clone();
             let replicas = replicas.clone();
             let pods = pods.clone();
             let pod_list_error = pod_list_error.clone();
+            let task_response = task_response.clone();
             move |_| {
                 let requests = requests.clone();
                 let missing = missing.clone();
                 let replicas = replicas.clone();
                 let pods = pods.clone();
                 let pod_list_error = pod_list_error.clone();
+                let task_response = task_response.clone();
                 async move {
                     Ok::<_, hyper::Error>(service_fn(move |request: hyper::Request<Body>| {
                         let requests = requests.clone();
@@ -1971,6 +1970,7 @@ mod tests {
                         let replicas = replicas.clone();
                         let pods = pods.clone();
                         let pod_list_error = pod_list_error.clone();
+                        let task_response = task_response.clone();
                         async move {
                             let method = request.method().clone();
                             let path = request.uri().path().to_string();
@@ -1982,6 +1982,11 @@ mod tests {
                                     patch["spec"]["replicas"].as_i64().unwrap();
                             }
                             requests.lock().unwrap().push((method, path.clone(), body));
+                            if path == "/load_data" {
+                                return Ok(Response::new(
+                                    task_response.lock().unwrap().take().unwrap(),
+                                ));
+                            }
                             let missing = missing.lock().unwrap();
                             let (status, body) = if path.ends_with("/pods")
                                 && *pod_list_error.lock().unwrap()
@@ -2038,6 +2043,7 @@ mod tests {
             }
         });
         let server = Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(service);
+        let mock_worker_addr = format!("http://{}/load_data", server.local_addr());
         let client = Client::try_from(Config::new(
             format!("http://{}", server.local_addr()).parse().unwrap(),
         ))
@@ -2213,16 +2219,38 @@ mod tests {
                 .all(|(method, ..)| method == hyper::Method::GET)
         );
 
-        scaler
-            .refresh_shared_pods_with(|pod, _| {
-                std::future::ready(Some(if pod == "ldw-shared-1" {
-                    vec![task.clone()]
+        // A worker sends headers and a partial body, then stalls. The query
+        // must time out and release the recovery lock without confirming absence.
+        let (mut body_sender, body) = Body::channel();
+        *task_response.lock().unwrap() = Some(body);
+        let query_tasks = |pod: String, _| {
+            let scaler = &scaler;
+            let worker_addr = &mock_worker_addr;
+            async move {
+                if pod == "ldw-shared-1" {
+                    scaler.get_pod_task_states(&pod, worker_addr).await
                 } else {
-                    vec![]
-                }))
-            })
-            .await
-            .unwrap();
+                    Some(vec![])
+                }
+            }
+        };
+        let (recovery, sent) = tokio::join!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                scaler.refresh_shared_pods_with(query_tasks),
+            ),
+            body_sender.send_data(bytes::Bytes::from_static(b"[")),
+        );
+        sent.unwrap();
+        recovery.expect("worker body read must time out").unwrap();
+        assert!(!*scaler.shared_pool_recovery_complete.try_read().unwrap());
+        assert_task_requests(&manager, hyper::StatusCode::SERVICE_UNAVAILABLE, None).await;
+        drop(body_sender);
+
+        // A later successful HTTP query can recover the original task route.
+        *task_response.lock().unwrap() =
+            Some(Body::from(serde_json::to_string(&[task.clone()]).unwrap()));
+        scaler.refresh_shared_pods_with(query_tasks).await.unwrap();
         let addr = scaler
             .get_worker_addr_by_task_id(&task.task_id)
             .await
