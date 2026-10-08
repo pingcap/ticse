@@ -1276,7 +1276,7 @@ cloud_server emits metrics and logs for critical paths.
 
 ### Cloud volume capacity observation
 
-The opt-in, restart-only observer maps DATA/Raft paths to devices, queries the
+The default-on, restart-only observer maps DATA/Raft paths to devices, queries the
 selected cloud provider, and publishes capacity and specification-change facts.
 It has no limiter dependency; instance budgets and cross-volume coordination
 remain outside its scope. See [the observer](src/io_capacity.rs) and
