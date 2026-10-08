@@ -83,7 +83,7 @@ use crate::{
     errors::*,
     store::metrics::{
         COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC, ENCRYPTION_APPLY_PAUSED_PEERS,
-        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, WITNESS_PEER_COUNT,
         record_txn_file_split_denied,
     },
 };
@@ -703,6 +703,7 @@ impl Peer {
             region.clone(),
             peer.get_id(),
             store_id,
+            peer.get_is_witness(),
             read_scheduler,
         )?;
         let first = ps.first_index();
@@ -819,6 +820,9 @@ impl Peer {
             )),
             txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::Noop)),
         };
+        if peer.is_witness() {
+            WITNESS_PEER_COUNT.inc();
+        }
         // If this region has only one peer and I am the one, campaign directly.
         if region.get_peers().len() == 1 && region.get_peers()[0].get_store_id() == store_id {
             peer.raft_group.campaign()?;
@@ -2533,24 +2537,32 @@ impl Peer {
             .get_store()
             .restored_snapshot
             .as_ref()
-            .map(|snapshot| snapshot.1 == ready_number)
+            .map(|snapshot| snapshot.ready_number == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
-            let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
+            let restored = self.mut_store().restored_snapshot.take().unwrap();
             self.apply_generation = self
                 .apply_generation
                 .checked_add(1)
                 .unwrap_or_else(|| panic!("{} apply_generation overflow", self.tag()));
             let reg = MsgRegistration::new(self);
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
-            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
-                cs: change_set,
-                encryption_state: self.encryption_state.clone(),
-                reload_snap: None,
-                prepare_type: FilePrepareType::Local {
-                    transit_from_ia: false,
-                }, // reset by snapshot
-            });
+            match restored.mode {
+                SnapshotMode::Full => {
+                    ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+                        cs: restored.change_set,
+                        encryption_state: self.encryption_state.clone(),
+                        reload_snap: None,
+                        prepare_type: FilePrepareType::Local {
+                            transit_from_ia: false,
+                        }, // reset by snapshot
+                    });
+                }
+                SnapshotMode::LogOnly => ctx
+                    .apply_msgs
+                    .msgs
+                    .push(ApplyMsg::FinishLogOnlySnapshot(restored.change_set)),
+            }
         }
     }
 
@@ -2925,9 +2937,11 @@ impl PreprocessRef<'_> {
                 );
             }
         }
-        if let Some(kv) = ctx.kv() {
-            // Offline replay does not need `meta_committed`.
-            kv.meta_committed(&cs, rejected.is_some());
+        if !self.is_witness() {
+            if let Some(kv) = ctx.kv() {
+                // Offline replay does not need `meta_committed`.
+                kv.meta_committed(&cs, rejected.is_some());
+            }
         }
         if let Some(rejected) = rejected {
             return rejected;
@@ -3056,12 +3070,14 @@ impl PreprocessRef<'_> {
             }
         }
 
-        ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
-            cs,
-            encryption_state: self.encryption_state.clone(),
-            reload_snap,
-            prepare_type,
-        });
+        if !self.is_witness() {
+            ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
+                cs,
+                encryption_state: self.encryption_state.clone(),
+                reload_snap,
+                prepare_type,
+            });
+        }
         PreprocessResult::Ok
     }
 
@@ -3555,9 +3571,10 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        if ctx.kv().is_none() {
+        if self.is_witness() || ctx.kv().is_none() {
             // Restore and merged-engine preprocess intentionally skip online
-            // txn-file preparation because kvengine is unavailable here.
+            // txn-file preparation because kvengine is unavailable here. A
+            // witness also records only the TxnFileRef in ShardMeta.
             return Ok(());
         };
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
@@ -3636,6 +3653,9 @@ impl Peer {
 
         let progress_to_be_updated = self.mut_store().applied_index_term() != applied_index_term;
         self.mut_store().set_applied_state(apply_state);
+        if self.is_witness() {
+            self.get_store().write_witness_apply_state(&mut ctx.raft_wb);
+        }
         self.peer_stat.written_keys += apply_result.metrics.written_keys;
         self.peer_stat.written_bytes += apply_result.metrics.written_bytes;
         if let (Some(delta), Some(buckets)) =
@@ -4740,6 +4760,23 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
     ) -> Result<ProposalContext> {
+        if req.has_admin_request() && self.region().get_peers().iter().any(|p| p.get_is_witness()) {
+            let cmd_type = req.get_admin_request().get_cmd_type();
+            if matches!(
+                cmd_type,
+                AdminCmdType::Split
+                    | AdminCmdType::BatchSplit
+                    | AdminCmdType::PrepareMerge
+                    | AdminCmdType::CommitMerge
+                    | AdminCmdType::RollbackMerge
+            ) {
+                return Err(box_err!(
+                    "admin command {:?} is not supported while region {} contains a witness",
+                    cmd_type,
+                    self.region_id
+                ));
+            }
+        }
         raft_ctx
             .global
             .coprocessor_host
@@ -4747,6 +4784,17 @@ impl Peer {
         let mut ctx = ProposalContext::empty();
         if req.has_custom_request() {
             let data = req.get_custom_request().get_data();
+            if self.region().get_peers().iter().any(|p| p.get_is_witness())
+                && rlog::is_engine_meta_log(data)
+                && rlog::CustomRaftLog::new_from_data(data)
+                    .get_change_set()
+                    .is_ok_and(|cs| cs.has_restore_shard())
+            {
+                return Err(box_err!(
+                    "restore shard is not supported while region {} contains a witness",
+                    self.region_id
+                ));
+            }
             if rlog::is_engine_meta_log(data)
                 || rlog::is_trigger_trim_over_bound(data)
                 || rlog::is_txn_file_ref(data)
@@ -5827,6 +5875,10 @@ impl<'a> PreprocessRef<'a> {
         self.peer.get_id()
     }
 
+    fn is_witness(&self) -> bool {
+        self.peer.get_is_witness()
+    }
+
     pub fn tag(&self) -> PeerTag {
         PeerTag::new(self.store_id(), RegionIdVer::from_region(self.region))
     }
@@ -5962,6 +6014,9 @@ impl<'a> PreprocessContext<'a> {
 
 impl Drop for Peer {
     fn drop(&mut self) {
+        if self.is_witness() {
+            WITNESS_PEER_COUNT.dec();
+        }
         self.clear_cold_state_for_removal();
         self.set_encryption_paused_index(None);
     }

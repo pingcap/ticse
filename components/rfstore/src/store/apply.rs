@@ -90,6 +90,7 @@ use crate::{
             APPLY_CDC_DEFERRED_CALLBACK_DURATION_HISTOGRAM, APPLY_HANDLE_BATCH_COUNT_HISTOGRAM,
             APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN,
             RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+            WITNESS_LOG_ONLY_APPLIED_ENTRIES,
         },
         worker::SchemaTask,
     },
@@ -557,6 +558,11 @@ impl Applier {
     fn tag(&self) -> PeerTag {
         let id_ver = RegionIdVer::new(self.region.id, self.region.get_region_epoch().version);
         PeerTag::new(self.peer.store_id, id_ver)
+    }
+
+    #[inline]
+    fn is_witness(&self) -> bool {
+        self.peer.get_is_witness()
     }
 
     fn pause_for_encryption(
@@ -1513,7 +1519,7 @@ impl Applier {
         let cmd_cb = self.find_callback(ctx.exec_log_index, ctx.exec_log_term, is_conf_change);
         let response = cmd.response.clone();
 
-        if ctx.coprocessor_host.is_some() {
+        if !self.is_witness() && ctx.coprocessor_host.is_some() {
             debug_assert_eq!(ctx.cmd_batch.len(), 1);
             ctx.cmd_batch[0].push(&self.observe_info, self.region_id(), cmd);
         }
@@ -1981,6 +1987,10 @@ impl Applier {
         if apply.entries.is_empty() {
             return;
         }
+        if self.is_witness() {
+            self.handle_log_only_committed_entries(ctx, apply);
+            return;
+        }
         // Use one callback policy for the whole apply pass. This handle may only
         // transition from observing to stopped concurrently; a new observing handle
         // is installed by a serialized ApplyMsg::Change, while ApplyMsg::Registration
@@ -2111,9 +2121,176 @@ impl Applier {
         ctx.finish_for(self, results);
     }
 
+    /// Applies the witness control state machine without touching kvengine.
+    /// Engine-meta entries were already reflected in ShardMeta by raft-thread
+    /// preprocessing. User-data entries only advance the control cursor, while
+    /// membership changes and typed leader transfer keep their Raft effects.
+    fn handle_log_only_committed_entries(&mut self, ctx: &mut ApplyContext, apply: &mut MsgApply) {
+        debug_assert!(self.is_witness());
+        let mut results = VecDeque::new();
+        let mut applied_count = 0;
+
+        for (pos, entry) in apply.entries.iter().enumerate() {
+            if self.pending_remove {
+                break;
+            }
+            let expected_index = self.apply_state.applied_index + 1;
+            if entry.get_index() != expected_index {
+                error!(
+                    "LogOnly apply index is not contiguous";
+                    "tag" => self.tag(),
+                    "expected" => expected_index,
+                    "actual" => entry.get_index(),
+                );
+                break;
+            }
+            ctx.exec_log_index = entry.index;
+            ctx.exec_log_term = entry.term;
+
+            let result = match entry.get_entry_type() {
+                eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
+                    self.handle_log_only_conf_change(ctx, entry)
+                }
+                eraftpb::EntryType::EntryNormal => self.handle_log_only_normal_entry(ctx, entry),
+            };
+            if let ApplyResult::Res(result) = result {
+                results.push_back(result);
+            }
+            WITNESS_LOG_ONLY_APPLIED_ENTRIES.inc();
+            applied_count = pos + 1;
+        }
+        apply.entries.drain(..applied_count);
+        ctx.finish_for(self, results);
+    }
+
+    fn handle_log_only_conf_change(
+        &mut self,
+        ctx: &mut ApplyContext,
+        entry: &eraftpb::Entry,
+    ) -> ApplyResult {
+        let index = entry.get_index();
+        let term = entry.get_term();
+        let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
+        let Ok((resp, result)) =
+            self.apply_raft_log(ctx, TraceContext::default(), cmd, index, term)
+        else {
+            error!(
+                "unexpected encryption pause for LogOnly conf change";
+                "tag" => self.tag(),
+                "index" => index,
+            );
+            return self.finish_skipped_log_only_entry(index, term, true);
+        };
+        self.handle_apply_result(ctx, resp, &result, true);
+        match result {
+            ApplyResult::Res(ExecResult::ChangePeer(mut change_peer)) => {
+                change_peer.conf_change = conf_change;
+                ApplyResult::Res(ExecResult::ChangePeer(change_peer))
+            }
+            _ => ApplyResult::Res(ExecResult::ChangePeer(Default::default())),
+        }
+    }
+
+    fn handle_log_only_normal_entry(
+        &mut self,
+        ctx: &mut ApplyContext,
+        entry: &eraftpb::Entry,
+    ) -> ApplyResult {
+        let index = entry.get_index();
+        let term = entry.get_term();
+        if entry.get_data().is_empty() {
+            self.apply_state = RaftApplyState::new(index, term);
+            while let Some(cmd) = self.pending_cmds.pop_normal(u64::MAX, term - 1) {
+                cmd.cb
+                    .invoke_with_response(err_resp(Error::StaleCommand, term));
+            }
+            return ApplyResult::None;
+        }
+
+        let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
+        if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
+            // Encrypted entries contain user data only. A witness intentionally
+            // does not decrypt or execute them.
+            return self.finish_skipped_log_only_entry(index, term, false);
+        }
+
+        let req = match self.parse_cmd(entry) {
+            Ok(req) => req,
+            Err(err) => {
+                error!(
+                    "failed to parse LogOnly entry, skipping its data effect";
+                    "tag" => self.tag(),
+                    "index" => index,
+                    "err" => %err,
+                );
+                return self.finish_skipped_log_only_entry(index, term, false);
+            }
+        };
+        if req.has_admin_request() {
+            let cmd_type = req.get_admin_request().get_cmd_type();
+            if matches!(
+                cmd_type,
+                AdminCmdType::TransferLeader | AdminCmdType::CompactLog
+            ) {
+                match self.apply_raft_log(ctx, TraceContext::default(), req, index, term) {
+                    Ok((cmd, result)) => {
+                        self.handle_apply_result(ctx, cmd, &result, false);
+                        return result;
+                    }
+                    Err(_) => {
+                        error!(
+                            "unexpected encryption pause for LogOnly admin command";
+                            "tag" => self.tag(),
+                            "index" => index,
+                        );
+                        return self.finish_skipped_log_only_entry(index, term, false);
+                    }
+                }
+            }
+
+            error!(
+                "unsupported admin command committed to witness, skipping its data effect";
+                "tag" => self.tag(),
+                "index" => index,
+                "command" => ?cmd_type,
+            );
+            let response = err_resp(
+                Error::Other(box_err!(
+                    "admin command {:?} is not supported by a LogOnly peer",
+                    cmd_type
+                )),
+                term,
+            );
+            let cmd = Cmd::new(index, term, req, response);
+            let result = ApplyResult::None;
+            self.handle_apply_result(ctx, cmd, &result, false);
+            return result;
+        }
+
+        // ChangeSet and ordinary KV entries have no witness-local data effect.
+        // Preprocessing has already persisted any ShardMeta transition.
+        let cmd = Cmd::new(index, term, req, RaftCmdResponse::default());
+        let result = ApplyResult::None;
+        self.handle_apply_result(ctx, cmd, &result, false);
+        result
+    }
+
+    fn finish_skipped_log_only_entry(
+        &mut self,
+        index: u64,
+        term: u64,
+        is_conf_change: bool,
+    ) -> ApplyResult {
+        self.apply_state = RaftApplyState::new(index, term);
+        if let Some(cmd) = self.find_callback(index, term, is_conf_change) {
+            notify_stale_req(term, cmd, "witness skipped a data entry");
+        }
+        ApplyResult::None
+    }
+
     fn on_role_changed(&mut self, new_role: StateRole) {
         self.role = new_role;
-        self.shard_pending_active = Some((self.term, self.is_leader()));
+        self.shard_pending_active = (!self.is_witness()).then_some((self.term, self.is_leader()));
     }
 
     fn set_shard_active(&self, ctx: &ApplyContext, active: bool) {
@@ -2153,9 +2330,11 @@ impl Applier {
 
     fn process_apply_msg(&mut self, ctx: &mut ApplyContext, mut apply: MsgApply) {
         self.metrics = ApplyMetrics::default();
-        if let Some(meta) = apply.bucket_meta.clone() {
-            let bucket_stats = new_bucket_write_stats(&meta);
-            self.buckets = Some(BucketStat::new(meta, bucket_stats));
+        if !self.is_witness() {
+            if let Some(meta) = apply.bucket_meta.clone() {
+                let bucket_stats = new_bucket_write_stats(&meta);
+                self.buckets = Some(BucketStat::new(meta, bucket_stats));
+            }
         }
         self.term = apply.term;
         let trace_ctxs = apply
@@ -2874,6 +3053,14 @@ impl Applier {
                     reload_snap,
                     prepare_type,
                 );
+            }
+            ApplyMsg::FinishLogOnlySnapshot(cs) => {
+                debug_assert!(self.peer.get_is_witness());
+                debug_assert!(cs.has_snapshot());
+                self.clear_caches();
+                self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
+                let router = ctx.router.as_ref().unwrap();
+                router.send(self.region_id(), PeerMsg::ApplySnapshotResult(cs));
             }
             ApplyMsg::ApplyChangeSet(cs) => {
                 self.handle_apply_change_set(ctx, cs);
@@ -4175,6 +4362,49 @@ mod tests {
 
     use super::*;
     use crate::store::tests::new_test_engines;
+
+    #[test]
+    fn test_witness_advances_control_cursor_without_applying_user_data() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let shard = engines.kv.get_shard(1).unwrap();
+        let initial_sequence = shard.get_write_sequence();
+        let mut ctx = test_util::new_test_apply_ctx(engines.kv.clone());
+        let mut applier = Applier::new_for_test();
+        applier.peer.set_is_witness(true);
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::Prewrite);
+        builder.append_lock(b"k", b"lock");
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(1);
+        req.set_custom_request(builder.build());
+        let normal_data_entry = Entry {
+            index: 6,
+            term: 1,
+            data: req.write_to_bytes().unwrap().into(),
+            ..Default::default()
+        };
+        let encrypted_data_entry = Entry {
+            index: 7,
+            term: 1,
+            data: vec![1, 2, 3].into(),
+            context: ProposalContext::ENCRYPTED.to_vec().into(),
+            ..Default::default()
+        };
+        let apply = MsgApply {
+            term: 1,
+            entries: vec![normal_data_entry, encrypted_data_entry],
+            new_role: None,
+            cbs: vec![],
+            bucket_meta: None,
+        };
+
+        applier.handle_apply(&mut ctx, apply);
+
+        assert_eq!(applier.apply_state, RaftApplyState::new(7, 1));
+        assert_eq!(shard.get_write_sequence(), initial_sequence);
+        assert!(applier.metrics.written_keys == 0 && applier.metrics.written_bytes == 0);
+    }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);

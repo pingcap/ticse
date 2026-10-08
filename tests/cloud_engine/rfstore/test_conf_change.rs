@@ -16,6 +16,7 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use raft::eraftpb::{ConfChangeType, MessageType};
+use rfstore::store::{RAFT_INIT_LOG_INDEX, load_witness_apply_state};
 use test_pd_client::{PdClientExt, TestPdClient};
 use test_raftstore::{
     new_admin_request, new_change_peer_request, new_learner_peer, new_peer, new_region_leader_cmd,
@@ -25,7 +26,7 @@ use test_rfstore::*;
 use tikv_util::{
     box_err,
     config::{ReadableDuration, ReadableSize},
-    store::is_learner,
+    store::{is_learner, new_witness_peer},
     time::Instant,
 };
 
@@ -157,6 +158,67 @@ fn test_server_simple_conf_change() {
     shard_must_not_exist(&engine_3, r1);
 
     // TODO: add more tests.
+}
+
+#[test]
+fn test_witness_peer_replicates_logs_without_creating_data_shard() {
+    let mut cluster = new_node_cluster(0, 3);
+    let pd_client = Arc::clone(&cluster.pd_client);
+    pd_client.disable_default_operator();
+    let region_id = cluster.run_conf_change();
+
+    // Build a 2F1W group. The second full peer must contain data, while the
+    // witness must be initialized from a metadata-only snapshot.
+    pd_client.must_add_peer(region_id, new_peer(3, 3));
+    cluster.must_put(b"before-witness", b"v1");
+    must_get_equal(&cluster.get_engine(3), region_id, b"before-witness", b"v1");
+
+    pd_client.must_add_peer(region_id, new_witness_peer(2, 2));
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
+
+    // Writes commit through 2F1W, but the witness never materializes a local
+    // kvengine shard.
+    cluster.must_put(b"after-witness", b"v2");
+    must_get_equal(&cluster.get_engine(3), region_id, b"after-witness", b"v2");
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
+    let witness_apply_index = wait_witness_apply_index(&cluster, 2, 2, RAFT_INIT_LOG_INDEX + 1);
+
+    // Restarting the witness reloads its rfengine control cursor and resumes
+    // LogOnly apply. With the other full voter stopped, F+W still forms the
+    // Raft quorum needed to commit a new write.
+    cluster.stop_node(2);
+    cluster.must_put(b"while-witness-down", b"v3");
+    cluster.run_node(2).unwrap();
+    wait_witness_apply_index(&cluster, 2, 2, witness_apply_index);
+    cluster.stop_node(3);
+    cluster.must_put(b"with-witness-quorum", b"v4");
+    assert_eq!(cluster.get(b"with-witness-quorum"), Some(b"v4".to_vec()));
+    wait_witness_apply_index(&cluster, 2, 2, witness_apply_index + 1);
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
+}
+
+fn wait_witness_apply_index<T: Simulator>(
+    cluster: &Cluster<T>,
+    store_id: u64,
+    peer_id: u64,
+    min_index: u64,
+) -> u64 {
+    let timer = Instant::now();
+    loop {
+        let state = load_witness_apply_state(&cluster.get_raft_engine(store_id), peer_id)
+            .unwrap()
+            .map(|state| state.get_applied_index());
+        if state.is_some_and(|index| index >= min_index) {
+            return state.unwrap();
+        }
+        if timer.saturating_elapsed() >= Duration::from_secs(5) {
+            panic!(
+                "witness peer {} on store {} did not reach control apply index {}: {:?}",
+                peer_id, store_id, min_index, state
+            );
+        }
+        sleep_ms(10);
+    }
 }
 
 #[test]
