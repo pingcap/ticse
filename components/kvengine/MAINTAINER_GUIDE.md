@@ -1409,8 +1409,9 @@ Why:
   proportionally. When disabled, reports ignore data size and ratio and use the
   configured memory and disk capacities as the queue targets. Cloud worker does
   not run the reporting task; its serialized config-file reload applies memory
-  capacity directly through `update_memory_cache_capacity`, preserving disk caps
-  and disk mode on the existing manager.
+  capacity directly through `update_memory_cache_capacity`, preserving disk caps.
+  The worker's `ia-disk-cache-enabled` field independently controls the runtime
+  disk switch on the same manager at startup and reload.
 - Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
   `cache-capacity-shrink-step` updates write individual atomic fields in
   `IaManagerOptions`. A report may observe a mixture of old and new fields;

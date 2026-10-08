@@ -1016,6 +1016,7 @@ impl IaManagerCore {
             self.disk_cache.request_drain();
             self.fifo.drain_disk(generation)?;
         }
+        info!("IA disk-cache mode updated"; "enabled" => enabled, "generation" => generation);
         Ok(self.disk_cache.status())
     }
 

@@ -178,16 +178,22 @@ Key categories and why they exist:
   - Each subsystem has its own config block.
 
 Dynamic reloading:
-- The existing background worker reloads native BR config and `ia.mem-cap`
-  from the startup config file. IA updates apply to the existing enabled manager
-  without changing disk capacity or the runtime disk switch. A disabled startup
-  IA context stays disabled until restart.
+- The existing background worker reloads native BR config, `ia.mem-cap`, and
+  the worker-only `ia-disk-cache-enabled` switch from the startup config file.
+  IA memory capacity is applied before disk mode, so invalid capacity leaves
+  disk mode unchanged. Updates keep the existing manager and disk capacity;
+  a disabled startup IA context stays disabled until restart.
 - Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
   `data_dir` is set, and IA mem/disk caps are non-zero.
+- `ia-disk-cache-enabled` defaults to true and applies at startup and reload.
+  False keeps the IA memory queue and drains existing disk entries internally;
+  `ia.disk-cap` remains the budget for re-enabling. Keep both caps non-zero when
+  starting in memory-only mode. In-flight saves retain the runtime API's existing
+  asynchronous completion semantics.
 - This avoids IA overhead when the worker is not serving cop requests.
 
 --------------------------------------------------------------------------
@@ -1132,7 +1138,7 @@ Why in the worker:
 The worker has several loops:
 
 - Native BR background loop
-  - Reloads native BR config and IA memory capacity from file (if provided).
+  - Reloads native BR config, IA memory capacity, and disk mode from file (if provided).
   - Cleans up expired restore tasks.
 
 - Schema manager loop

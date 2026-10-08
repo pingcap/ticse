@@ -641,6 +641,9 @@ fn create_ia_ctx(
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
+        ia_mgr
+            .set_disk_cache_enabled(config.ia_disk_cache_enabled)
+            .map_err(|err| format!("set initial IA disk-cache mode failed: {err:?}"))?;
 
         let meta_path = ia_path.join("meta");
         fs::create_dir_all(&meta_path)
@@ -830,8 +833,8 @@ fn reload_worker_config(br_manager: &NativeBrManager, ia_ctx: &IaCtx, path: &Pat
         Ok(data) => match toml::from_slice::<Config>(&data) {
             Ok(config) => {
                 // IA reload errors must not prevent the existing BR update.
-                if let Err(err) = apply_ia_memory_cache_config(ia_ctx, &config.ia) {
-                    error!("failed to reload IA memory-cache capacity"; "path" => ?path, "err" => %err);
+                if let Err(err) = apply_worker_ia_config(ia_ctx, &config) {
+                    error!("failed to reload worker IA config"; "path" => ?path, "err" => %err);
                 }
                 br_manager.update_native_br_config(config.native_br);
             }
@@ -841,12 +844,16 @@ fn reload_worker_config(br_manager: &NativeBrManager, ia_ctx: &IaCtx, path: &Pat
     }
 }
 
-/// Reload only memory capacity on the existing manager, preserving disk mode.
-/// IA disabled at startup stays disabled until restart.
-fn apply_ia_memory_cache_config(ia_ctx: &IaCtx, config: &IaConfig) -> Result<(), String> {
+/// Reload memory capacity and disk mode on the existing manager.
+/// Apply memory first so invalid capacity cannot change disk mode, and enabling
+/// disk uses the updated capacity. IA disabled at startup stays disabled.
+fn apply_worker_ia_config(ia_ctx: &IaCtx, config: &Config) -> Result<(), String> {
     if let IaCtx::Enabled(ia_mgr, _) = ia_ctx {
         ia_mgr
-            .update_memory_cache_capacity(config.mem_cap)
+            .update_memory_cache_capacity(config.ia.mem_cap)
+            .map_err(|err| format!("{err:?}"))?;
+        ia_mgr
+            .set_disk_cache_enabled(config.ia_disk_cache_enabled)
             .map_err(|err| format!("{err:?}"))?;
     }
     Ok(())
@@ -1051,6 +1058,12 @@ pub struct Config {
 
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
+    /// Allow IA disk-backed promotions. Reloaded from the startup config file
+    /// on the existing worker background loop; defaults to true. False keeps
+    /// IA memory caching enabled and asynchronously drains disk entries.
+    /// `ia.disk-cap` remains the capacity budget used when disk is enabled.
+    pub ia_disk_cache_enabled: bool,
+
     /// Hard upper bound on heap-resident SST `Bytes` flowing through the
     /// cop-worker IA-disabled read path. When this budget is reached, new
     /// downloads wait with backoff; if the wait budget is exhausted, the
@@ -1151,6 +1164,7 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
+            ia_disk_cache_enabled: true,
             // Only the IA-disabled tikv-worker honors this quota; it never fills
             // the cop block cache, so 80% is a safe bound that keeps memory
             // utilization high.
@@ -1259,14 +1273,175 @@ mod tests {
     use bytes::Bytes;
     use kvengine::{
         dfs::{FileType, InMemFs, Options},
-        ia::types::FileSegmentIdent,
+        ia::types::{FileSegmentIdent, FileSegmentPosition},
     };
     use tikv_util::sys::SysQuota;
 
     use super::*;
 
     #[test]
-    fn test_ia_memory_config_reload_preserves_disabled_disk_cache() {
+    fn test_worker_config_reload_toggles_disk_cache_and_keeps_br_reload_independent() {
+        struct ReloadTestPd;
+        impl PdClient for ReloadTestPd {}
+        impl security::GetSecurityManager for ReloadTestPd {}
+
+        let runtime = Arc::new(AsyncSafeRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let segment_dir = dir.path().join("ia/segment");
+        fs::create_dir_all(&segment_dir).unwrap();
+        let ident = FileSegmentIdent::new(42, 0, 1);
+        let cached_path = segment_dir.join(ident.local_filename());
+        fs::write(&cached_path, b"x").unwrap();
+        let mut config = Config::default();
+        config.data_dir = dir.path().to_str().unwrap().into();
+        config.ia.mem_cap = 2_u64.into();
+        config.ia.disk_cap = 100_u64.into();
+        config.ia.segment_size = 1;
+        config.ia.freq_update_interval = ReadableDuration::ZERO;
+        let dfs = Arc::new(InMemFs::new());
+        runtime
+            .handle()
+            .block_on(dfs.create(
+                42,
+                Bytes::from_static(b"x"),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+        runtime
+            .handle()
+            .block_on(dfs.create(
+                43,
+                Bytes::from_static(b"yzvw"),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+        let ia_ctx = create_ia_ctx(&config, dfs.clone(), runtime.handle()).unwrap();
+        let IaCtx::Enabled(mgr, _) = &ia_ctx else {
+            panic!("IA must be enabled");
+        };
+        runtime
+            .handle()
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        assert!(matches!(
+            mgr.segment_cached_position(ident),
+            FileSegmentPosition::InStore
+        ));
+        let br = NativeBrManager::new(
+            runtime.clone(),
+            Arc::new(ReloadTestPd),
+            dfs,
+            dir.path().join("br"),
+            cloud_encryption::MasterKey::new(&[1; 32]),
+            config.clone(),
+        );
+        let config_path = dir.path().join("worker.toml");
+
+        // Read the same file loader used by the existing background loop.
+        config.ia_disk_cache_enabled = false;
+        config.ia.mem_cap = 4_u64.into();
+        config.native_br.restore_task_ttl = ReadableDuration::secs(2);
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        reload_worker_config(&br, &ia_ctx, &config_path);
+        runtime
+            .handle()
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        let disabled = mgr.disk_cache_status();
+        assert!(!disabled.enabled);
+        assert!(!cached_path.exists());
+        assert_eq!(
+            br.config.read().unwrap().native_br.restore_task_ttl,
+            ReadableDuration::secs(2)
+        );
+        let handle = runtime
+            .handle()
+            .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
+            .unwrap();
+        let mut bytes = [0; 1];
+        handle.into_inner().read_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"x");
+        runtime
+            .handle()
+            .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+            .unwrap();
+        assert!(!cached_path.exists());
+        reload_worker_config(&br, &ia_ctx, &config_path);
+        assert_eq!(mgr.disk_cache_status(), disabled);
+
+        // A bad capacity cannot enable disk, but BR reload must still work.
+        config.ia_disk_cache_enabled = true;
+        config.ia.mem_cap = 0_u64.into();
+        config.native_br.restore_task_ttl = ReadableDuration::secs(3);
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        reload_worker_config(&br, &ia_ctx, &config_path);
+        assert_eq!(mgr.disk_cache_status(), disabled);
+        assert_eq!(
+            br.config.read().unwrap().native_br.restore_task_ttl,
+            ReadableDuration::secs(3)
+        );
+        fs::write(&config_path, "ia-disk-cache-enabled = invalid").unwrap();
+        reload_worker_config(&br, &ia_ctx, &config_path);
+        assert_eq!(mgr.disk_cache_status(), disabled);
+
+        // Re-enable on the same manager and prove a fresh hot entry can save.
+        config.ia.mem_cap = 2_u64.into();
+        fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
+        reload_worker_config(&br, &ia_ctx, &config_path);
+        let enabled = mgr.disk_cache_status();
+        assert!(enabled.enabled);
+        assert_eq!(enabled.generation, disabled.generation + 1);
+        reload_worker_config(&br, &ia_ctx, &config_path);
+        assert_eq!(mgr.disk_cache_status(), enabled);
+        let hot = FileSegmentIdent::new(43, 0, 1);
+        for ident in [
+            hot,
+            hot,
+            hot,
+            FileSegmentIdent::new(43, 1, 2),
+            FileSegmentIdent::new(43, 2, 3),
+            FileSegmentIdent::new(43, 3, 4),
+        ] {
+            runtime
+                .handle()
+                .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
+                .unwrap();
+            runtime
+                .handle()
+                .block_on(mgr.flush_tasks(Duration::from_secs(5)))
+                .unwrap();
+        }
+        assert!(matches!(
+            mgr.segment_cached_position(hot),
+            FileSegmentPosition::InStore
+        ));
+        assert!(segment_dir.join(hot.local_filename()).exists());
+        assert!(
+            runtime
+                .handle()
+                .block_on(mgr.shutdown_disk_cache(Duration::from_secs(5)))
+        );
+    }
+
+    #[test]
+    fn test_ia_disk_cache_config_defaults_and_roundtrips() {
+        let config: Config = toml::from_str("[ia]\nmem-cap = '4B'").unwrap();
+        assert!(config.ia_disk_cache_enabled);
+        let mut config = config;
+        config.ia_disk_cache_enabled = false;
+        let serialized = toml::to_string(&config).unwrap();
+        let parsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn test_ia_config_reload_resizes_memory_with_disk_disabled() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
@@ -1275,6 +1450,7 @@ mod tests {
         config.ia.mem_cap = 2_u64.into();
         config.ia.disk_cap = 100_u64.into();
         config.ia.segment_size = 1;
+        config.ia_disk_cache_enabled = false;
         let fs = Arc::new(InMemFs::new());
         runtime
             .block_on(fs.create(
@@ -1287,7 +1463,7 @@ mod tests {
         let IaCtx::Enabled(mgr, _) = &ia_ctx else {
             panic!("IA must be enabled at startup");
         };
-        mgr.set_disk_cache_enabled(false).unwrap();
+        assert!(!mgr.disk_cache_status().enabled);
         runtime
             .block_on(mgr.flush_tasks(Duration::from_secs(5)))
             .unwrap();
@@ -1298,8 +1474,10 @@ mod tests {
             .unwrap_err();
 
         // Apply a config-file value on the same manager, ignoring startup fields.
-        let updated: Config = toml::from_str("[ia]\nmem-cap = '4B'\ndisk-cap = '0B'").unwrap();
-        apply_ia_memory_cache_config(&ia_ctx, &updated.ia).unwrap();
+        let updated: Config =
+            toml::from_str("ia-disk-cache-enabled = false\n[ia]\nmem-cap = '4B'\ndisk-cap = '0B'")
+                .unwrap();
+        apply_worker_ia_config(&ia_ctx, &updated).unwrap();
         let handle = runtime
             .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
             .unwrap();
@@ -1315,13 +1493,13 @@ mod tests {
 
         // Invalid updates leave the working capacity intact.
         let invalid: Config = toml::from_str("[ia]\nmem-cap = '0B'").unwrap();
-        assert!(apply_ia_memory_cache_config(&ia_ctx, &invalid.ia).is_err());
+        assert!(apply_worker_ia_config(&ia_ctx, &invalid).is_err());
         runtime
             .block_on(mgr.get_segment_handle(ident, FileType::Sst, None, false))
             .unwrap();
         assert_eq!(mgr.disk_cache_status(), mode);
         let disabled = IaCtx::disabled(&config.ia);
-        apply_ia_memory_cache_config(&disabled, &updated.ia).unwrap();
+        apply_worker_ia_config(&disabled, &updated).unwrap();
         assert!(matches!(disabled, IaCtx::Disabled(_)));
     }
 
