@@ -1,5 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -186,10 +185,8 @@ impl IoCapacityProvider for AliyunIoCapacityProvider {
         let mut matched_devices = Vec::new();
         for device in devices {
             let Some(disk) = Self::matching_disk(device, &disks.disks.disk) else {
-                issues.push(CapacityProbeIssue::DeviceMapping(format!(
-                    "could not uniquely match local device {:?} by serial",
-                    device.kernel_device
-                )));
+                issues
+                    .push(device.mapping_issue("could not uniquely match local device by serial"));
                 continue;
             };
             let disk_id = disk.disk_id.as_str();
@@ -472,6 +469,7 @@ mod tests {
             role: LocalDeviceRole::Data,
             st_dev: 1,
             serial: None,
+            identity_error: None,
             disk_dev: 1,
             kernel_device: Some("vdb".into()),
         };

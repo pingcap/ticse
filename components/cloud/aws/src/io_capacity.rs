@@ -1,5 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -183,10 +182,7 @@ fn resolve_devices(
     let mut issues = Vec::new();
     for device in devices {
         let Some(id) = AwsIoCapacityProvider::volume_id(device) else {
-            issues.push(CapacityProbeIssue::DeviceMapping(format!(
-                "could not derive an AWS volume ID for local device {:?}",
-                device.kernel_device
-            )));
+            issues.push(device.mapping_issue("could not derive an AWS volume ID"));
             continue;
         };
         if devices_by_id.insert(id.clone(), device).is_some() {
@@ -409,6 +405,7 @@ mod tests {
             role: cloud::LocalDeviceRole::Data,
             st_dev: 1,
             serial: Some("vol012345".into()),
+            identity_error: None,
             disk_dev: 1,
             kernel_device: None,
         };
@@ -426,6 +423,7 @@ mod tests {
                 role: cloud::LocalDeviceRole::Data,
                 st_dev: 1,
                 serial: Some("vol-data".into()),
+                identity_error: None,
                 disk_dev: 1,
                 kernel_device: Some("nvme0n1".into()),
             },
@@ -434,6 +432,7 @@ mod tests {
                 role: cloud::LocalDeviceRole::Raft,
                 st_dev: 2,
                 serial: Some("vol-raft".into()),
+                identity_error: None,
                 disk_dev: 2,
                 kernel_device: Some("nvme1n1".into()),
             },
@@ -459,10 +458,15 @@ mod tests {
         assert!(matches!(issues[0], CapacityProbeIssue::DeviceMapping(_)));
         let mut missing_serial = devices[0].clone();
         missing_serial.serial = None;
+        missing_serial.identity_error = Some("stage=sysfs_resolve: lookup failed".into());
         let devices = [missing_serial];
         let (resolved, issues) = resolve_devices(&devices);
         assert!(resolved.is_empty());
         assert_eq!(issues.len(), 1);
+        assert!(
+            matches!(&issues[0], CapacityProbeIssue::DeviceMapping(message)
+            if message.contains("stage=sysfs_resolve: lookup failed") && message.contains("path=\"/data\""))
+        );
     }
 
     #[test]
@@ -515,6 +519,7 @@ mod tests {
             role: cloud::LocalDeviceRole::Data,
             st_dev: 1,
             serial: Some("vol-data".into()),
+            identity_error: None,
             disk_dev: 1,
             kernel_device: None,
         };

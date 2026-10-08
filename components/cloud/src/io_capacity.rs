@@ -1,5 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 
 //! Provider-neutral cloud I/O capacity facts.
 //!
@@ -80,6 +79,24 @@ pub struct LocalDevice {
     pub serial: Option<String>,
     /// Kernel name of the whole disk, not a partition name.
     pub kernel_device: Option<String>,
+    /// Local lookup diagnostics, carried to the observer's single mapping WARN.
+    pub identity_error: Option<String>,
+}
+
+impl LocalDevice {
+    /// Adds local lookup context to a provider mapping failure without logging
+    /// a second warning at the device-resolution layer.
+    pub fn mapping_issue(&self, reason: &str) -> CapacityProbeIssue {
+        CapacityProbeIssue::DeviceMapping(format!(
+            "{reason}; path={:?}, role={}, major={}, minor={}, kernel_device={:?}, diagnostics={}",
+            self.path,
+            self.role.as_str(),
+            libc::major(self.st_dev as libc::dev_t),
+            libc::minor(self.st_dev as libc::dev_t),
+            self.kernel_device,
+            self.identity_error.as_deref().unwrap_or("none"),
+        ))
+    }
 }
 
 /// Resolves a local path through `st_dev` and Linux sysfs.
@@ -107,7 +124,16 @@ fn discover_local_device_from_sysfs(
     sysfs_block_root: &Path,
 ) -> Result<LocalDevice> {
     let block_path = sysfs_block_root.join(format!("{major}:{minor}"));
-    let mut disk_path = fs::canonicalize(&block_path).ok();
+    let mut identity_error = None;
+    let mut disk_path = match fs::canonicalize(&block_path) {
+        Ok(path) => Some(path),
+        Err(error) => {
+            identity_error = Some(format!(
+                "stage=sysfs_resolve, attempted={block_path:?}: {error:?}"
+            ));
+            None
+        }
+    };
     let mut disk_dev = st_dev;
     if let Some(disk) = disk_path.as_mut() {
         // Only a kernel-declared partition has a single authoritative parent.
@@ -127,10 +153,15 @@ fn discover_local_device_from_sysfs(
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
     });
-    let serial = disk_path.as_ref().and_then(|disk| {
-        read_sysfs_value(disk.join("device/serial"))
-            .or_else(|| read_sysfs_value(disk.join("serial")))
-    });
+    let serial = disk_path
+        .as_ref()
+        .and_then(|disk| match read_device_serial(disk) {
+            Ok(serial) => Some(serial),
+            Err(error) => {
+                identity_error = Some(error);
+                None
+            }
+        });
     Ok(LocalDevice {
         path: path.to_owned(),
         role,
@@ -138,14 +169,27 @@ fn discover_local_device_from_sysfs(
         disk_dev,
         serial,
         kernel_device,
+        identity_error,
     })
 }
 
-fn read_sysfs_value(path: impl AsRef<Path>) -> Option<String> {
-    fs::read_to_string(path)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+fn read_device_serial(disk: &Path) -> std::result::Result<String, String> {
+    let primary = disk.join("device/serial");
+    let fallback = disk.join("serial");
+    read_sysfs_value(&primary).or_else(|first| {
+        read_sysfs_value(&fallback).map_err(|second| {
+            format!("stage=serial_read, attempted={primary:?}: {first:?}; attempted={fallback:?}: {second:?}")
+        })
+    })
+}
+
+fn read_sysfs_value(path: &Path) -> io::Result<String> {
+    let value = fs::read_to_string(path)?.trim().to_owned();
+    if value.is_empty() {
+        Err(io::Error::new(io::ErrorKind::InvalidData, "empty serial"))
+    } else {
+        Ok(value)
+    }
 }
 
 /// Capacity reported for aggregate, read, and write directions.
@@ -310,6 +354,7 @@ mod tests {
         assert_eq!(device.kernel_device.as_deref(), Some("nvme0n1"));
         assert_eq!(device.st_dev, 99);
         assert_eq!(device.disk_dev, 99);
+        assert!(device.identity_error.is_none());
     }
 
     #[test]
@@ -346,6 +391,7 @@ mod tests {
                 assert_eq!(device.disk_dev, libc::makedev(major as _, 0) as u64);
                 assert_eq!(device.serial.as_deref(), Some("disk-serial"));
                 assert_eq!(device.kernel_device.as_deref(), Some(name));
+                assert!(device.identity_error.is_none());
             }
             // A partition without an authoritative parent identity must not be guessed.
             for dev in [Some("invalid"), None] {
@@ -365,5 +411,66 @@ mod tests {
                 .unwrap_err();
             }
         }
+    }
+
+    #[test]
+    fn unresolved_identity_preserves_diagnostics_and_fallback_success_clears_them() {
+        let temp = TempDir::new().unwrap();
+        let link = temp.path().join("8:1");
+        let disk = temp.path().join("vdb");
+        let resolve = || {
+            discover_local_device_from_sysfs(
+                Path::new("/data"),
+                LocalDeviceRole::Data,
+                libc::makedev(8, 1) as u64,
+                8,
+                1,
+                temp.path(),
+            )
+            .unwrap()
+        };
+
+        let device = resolve();
+        assert!(device.serial.is_none());
+        let CapacityProbeIssue::DeviceMapping(message) = device.mapping_issue("unmapped") else {
+            panic!("expected device mapping issue");
+        };
+        for context in [
+            "path=\"/data\"",
+            "role=data",
+            "major=8",
+            "minor=1",
+            "kernel_device=None",
+            "stage=sysfs_resolve",
+        ] {
+            assert!(message.contains(context), "{}", message);
+        }
+        assert!(message.contains(&format!("{:?}", fs::canonicalize(&link).unwrap_err())));
+        assert!(message.contains(link.to_str().unwrap()));
+
+        fs::create_dir_all(disk.join("device")).unwrap();
+        symlink(&disk, &link).unwrap();
+        fs::write(disk.join("device/serial"), " \n").unwrap();
+        let device = resolve();
+        let error = device.identity_error.unwrap();
+        for context in [
+            "stage=serial_read",
+            "device/serial",
+            "InvalidData",
+            "empty serial",
+            "NotFound",
+        ] {
+            assert!(error.contains(context), "{}", error);
+        }
+        assert!(error.contains(&format!(
+            "{:?}",
+            fs::read_to_string(disk.join("serial")).unwrap_err()
+        )));
+        assert_eq!(device.kernel_device.as_deref(), Some("vdb"));
+
+        fs::write(disk.join("serial"), "disk-id\n").unwrap();
+        let device = resolve();
+        assert_eq!(device.serial.as_deref(), Some("disk-id"));
+        assert!(device.identity_error.is_none());
     }
 }

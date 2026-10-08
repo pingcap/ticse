@@ -1,5 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-// Modifications Copyright 2026 PingCAP, Inc.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -547,6 +546,7 @@ mod tests {
             st_dev,
             disk_dev,
             serial: Some("same-serial".into()),
+            identity_error: None,
             kernel_device: None,
         };
         let devices = merge_devices(
