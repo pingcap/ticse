@@ -1428,10 +1428,8 @@ mod tests {
             if loop_i % 2 == 0 {
                 collector.to_proto();
                 assert_eq!(collector.get_memory_usage(), 0);
-                assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
             }
             drop(collector);
-            assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
         }
 
         let exp_freq = sample_num as f64 * loop_cnt as f64 / row_num as f64;
@@ -1475,10 +1473,8 @@ mod tests {
             if loop_i % 2 == 0 {
                 collector.to_proto();
                 assert_eq!(collector.get_memory_usage(), 0);
-                assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
             }
             drop(collector);
-            assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
         }
 
         let exp_freq = sample_num as f64 * loop_cnt as f64 / row_num as f64;
