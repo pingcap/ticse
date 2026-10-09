@@ -1659,6 +1659,11 @@ Why:
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve
   `0 <= miss <= lookup`.
+- Detailed Top SQL I/O metering counts backing data-block, filter, and index
+  loads within resource-tag boundaries. The request-scoped thread-local counter
+  is active only while detailed I/O collection is enabled, includes uncached
+  (`BlockCache::None`) loads, and excludes untagged background I/O. Existing
+  cache lookup/miss metrics keep their Quick-cache-only semantics.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the

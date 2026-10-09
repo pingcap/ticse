@@ -961,6 +961,7 @@ impl TikvServer {
             resource_metering::init_recorder(
                 self.config.resource_metering.precision.as_millis(),
                 self.config.resource_metering.enable_network_io_collection,
+                self.config.resource_metering.enable_detailed_io_collection,
             );
         self.to_stop.push(recorder_worker);
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =

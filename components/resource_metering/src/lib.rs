@@ -16,7 +16,7 @@ use std::{
 };
 
 pub use collector::Collector;
-pub use config::{Config, ConfigManager, ENABLE_NETWORK_IO_COLLECTION};
+pub use config::{Config, ConfigManager, IoCollectionConfigSnapshot, io_collection_config};
 pub use model::*;
 pub use recorder::{
     CollectorGuard, CollectorId, CollectorRegHandle,
@@ -87,7 +87,9 @@ impl ResourceMeteringTag {
             // unexpected nested attachment
             if ls.is_set {
                 debug_assert!(false, "nested attachment is not allowed");
-                return Guard;
+                return Guard {
+                    collect_kv_engine_block_reads: false,
+                };
             }
 
             let prev_tag = ls.attached_tag.swap(Some(self.infos.clone()));
@@ -95,7 +97,15 @@ impl ResourceMeteringTag {
             ls.is_set = true;
             ls.summary_cur_record.reset();
 
-            Guard
+            let collect_kv_engine_block_reads =
+                io_collection_config().detailed_io_collection_enabled();
+            if collect_kv_engine_block_reads {
+                tracker::begin_kv_engine_block_read_collection();
+            }
+
+            Guard {
+                collect_kv_engine_block_reads,
+            }
         })
     }
 }
@@ -114,15 +124,51 @@ impl HeapSize for ResourceMeteringTag {
 ///
 /// [ResourceMeteringTag]: crate::ResourceMeteringTag
 /// [ResourceMeteringTag::attach]: crate::ResourceMeteringTag::attach
-pub struct Guard;
+pub struct Guard {
+    collect_kv_engine_block_reads: bool,
+}
 
 // Unlike attached_tag in STORAGE, summary_records will continue to grow as the
 // request arrives. If the recorder thread is not working properly, these maps
 // will never be cleaned up, so here we need to make some restrictions.
 const MAX_SUMMARY_RECORDS_LEN: usize = 1000;
 
+#[cfg(test)]
+pub(crate) static IO_COLLECTION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct IoCollectionConfigGuard {
+    config: IoCollectionConfigSnapshot,
+}
+
+#[cfg(test)]
+impl IoCollectionConfigGuard {
+    pub(crate) fn set(network: bool, detailed: bool) -> Self {
+        let guard = Self {
+            config: io_collection_config(),
+        };
+        config::set_io_collection_config(network, detailed);
+        guard
+    }
+}
+
+#[cfg(test)]
+impl Drop for IoCollectionConfigGuard {
+    fn drop(&mut self) {
+        config::set_io_collection_config(
+            self.config.network_io_collection_enabled(),
+            self.config.detailed_io_collection_enabled(),
+        );
+    }
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
+        let block_read_count = if self.collect_kv_engine_block_reads {
+            tracker::finish_kv_engine_block_read_collection()
+        } else {
+            0
+        };
         STORAGE.with(|s| {
             let mut ls = s.borrow_mut();
 
@@ -146,11 +192,13 @@ impl Drop for Guard {
             if tag.extra_attachment.is_empty() {
                 return;
             }
+            if block_read_count != 0 && io_collection_config().detailed_io_collection_enabled() {
+                ls.summary_cur_record
+                    .kv_engine_block_read_count
+                    .fetch_add(block_read_count, Relaxed);
+            }
             let cur_record = ls.summary_cur_record.take_and_reset();
-            if cur_record.read_keys.load(Relaxed) == 0
-                && cur_record.logical_read_bytes.load(Relaxed) == 0
-                && cur_record.logical_write_bytes.load(Relaxed) == 0
-            {
+            if cur_record.is_empty() {
                 return;
             }
             let mut records = ls.summary_records.lock().unwrap();
@@ -375,6 +423,90 @@ mod tests {
                 let ls = s.borrow_mut();
                 let local_tag = ls.attached_tag.swap(None);
                 assert!(local_tag.is_none());
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn test_guard_records_block_reads_only_in_active_detailed_io_scope() {
+        let _test_guard = IO_COLLECTION_TEST_LOCK.lock().unwrap();
+        let _config_guard = IoCollectionConfigGuard::set(false, false);
+        std::thread::spawn(|| {
+            let resource_tag_factory = ResourceTagFactory::new_for_test();
+            let tag = ResourceMeteringTag {
+                infos: Arc::new(TagInfos {
+                    store_id: 1,
+                    region_id: 2,
+                    peer_id: 3,
+                    raw_key_ranges: vec![],
+                    extra_attachment: Arc::new(b"block-read-only".to_vec()),
+                }),
+                resource_tag_factory,
+            };
+
+            for (network, detailed, expected) in [
+                (false, false, 0),
+                (false, true, 0),
+                (true, false, 0),
+                (true, true, 9),
+            ] {
+                config::set_io_collection_config(network, detailed);
+                STORAGE.with(|s| {
+                    let ls = s.borrow_mut();
+                    ls.summary_enable.store(true, SeqCst);
+                    ls.summary_records.lock().unwrap().clear();
+                    ls.summary_cur_record.reset();
+                });
+
+                {
+                    let _guard = tag.attach();
+                    for _ in 0..9 {
+                        tracker::record_kv_engine_block_read();
+                    }
+                }
+
+                STORAGE.with(|s| {
+                    let ls = s.borrow();
+                    let records = ls.summary_records.lock().unwrap();
+                    if expected == 0 {
+                        assert!(records.is_empty());
+                    } else {
+                        assert_eq!(records.len(), 1);
+                        assert_eq!(
+                            records
+                                .get(&tag.infos)
+                                .unwrap()
+                                .kv_engine_block_read_count
+                                .load(Relaxed),
+                            expected
+                        );
+                    }
+                });
+            }
+
+            config::set_io_collection_config(true, true);
+            STORAGE.with(|s| {
+                let ls = s.borrow_mut();
+                ls.summary_records.lock().unwrap().clear();
+                ls.summary_cur_record.reset();
+            });
+            let guard = tag.attach();
+            tracker::record_kv_engine_block_read();
+            config::set_io_collection_config(true, false);
+            drop(guard);
+            STORAGE.with(|s| {
+                assert!(s.borrow().summary_records.lock().unwrap().is_empty());
+            });
+
+            config::set_io_collection_config(true, false);
+            let guard = tag.attach();
+            tracker::record_kv_engine_block_read();
+            config::set_io_collection_config(true, true);
+            drop(guard);
+            STORAGE.with(|s| {
+                assert!(s.borrow().summary_records.lock().unwrap().is_empty());
             });
         })
         .join()
