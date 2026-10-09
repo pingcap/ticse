@@ -487,6 +487,12 @@
 ## reject all write requests with `ServerIsBusy` error. 
 # hard-pending-compaction-bytes-limit = "1024GB"
 
+[storage.io-capacity]
+## Periodically publish provider-reported capacity and local-device mappings for
+## the volumes backing configured DATA and Raft paths. The observer does not
+## update I/O rate limits. This setting requires a restart.
+# enabled = true
+
 [storage.io-rate-limit]
 ## Maximum I/O bytes that this server can write to or read from disk (determined by mode)
 ## in one second. Internally it prefers throttling background operations over foreground
