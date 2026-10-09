@@ -37,7 +37,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext, KvEngineConfig,
+    KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
@@ -1687,11 +1687,8 @@ impl TikvServer {
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
         kv_opts.fts_build_options = conf.kvengine.fts_build_options;
 
-        kv_opts.low_space_threshold = conf
-            .storage
-            .low_space_threshold
-            .as_disks_size(&kv_opts.local_dirs)
-            .ctx("get_disks_stats")?;
+        kv_opts.low_space_threshold = conf.storage.low_space_threshold;
+        kv_opts.low_space_threshold_max = conf.storage.low_space_threshold_max;
         kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);
