@@ -777,9 +777,6 @@ fn test_table_scan_commit_ts_with_committed_lock_requires_write_cf() {
 }
 
 #[test]
-// TODO: remove this ignore after cloud-storage-engine#6439 is fixed and
-// committed-lock read-through is restored for range scans.
-#[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
 fn test_coprocessor_range_scan_with_committed_lock_and_commit_ts() {
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
