@@ -15,6 +15,7 @@ use crate::{GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, Tracker, slab::TrackerToken}
 
 thread_local! {
     static TLS_TRACKER_TOKEN: Cell<TrackerToken> = const { Cell::new(INVALID_TRACKER_TOKEN) };
+    static TLS_KV_ENGINE_BLOCK_READ_COUNT: Cell<Option<u64>> = const { Cell::new(None) };
     // TODO: This might be better to be moved to trace_event module and properly referenced by the
     //   `TrackedFuture`.
     static TLS_TRACE_CTX: Cell<TraceContext> = Cell::new(TraceContext::default());
@@ -40,6 +41,42 @@ pub fn clear_tls_trace_ctx() {
 
 pub fn get_tls_tracker_token() -> TrackerToken {
     TLS_TRACKER_TOKEN.with(|c| c.get())
+}
+
+/// Starts counting KV engine backing block reads on this thread.
+///
+/// Collection scopes must not be nested on the same thread.
+pub fn begin_kv_engine_block_read_collection() {
+    TLS_KV_ENGINE_BLOCK_READ_COUNT.with(|count| {
+        debug_assert!(count.get().is_none(), "nested block-read collection");
+        count.set(Some(0));
+    });
+}
+
+/// Stops counting KV engine backing block reads and returns the scoped count.
+pub fn finish_kv_engine_block_read_collection() -> u64 {
+    TLS_KV_ENGINE_BLOCK_READ_COUNT.with(|count| count.replace(None).unwrap_or(0))
+}
+
+/// Records one KV engine backing block read when scoped collection is active.
+#[inline]
+pub fn record_kv_engine_block_read() {
+    TLS_KV_ENGINE_BLOCK_READ_COUNT.with(|count| {
+        if let Some(value) = count.get() {
+            count.set(Some(value.wrapping_add(1)));
+        }
+    });
+}
+
+/// Records one KV engine block-cache miss in the current request tracker.
+///
+/// A cache miss also implies a backing block read, so an active scoped
+/// block-read collection is advanced at the same time.
+pub fn record_kv_engine_cache_miss() {
+    record_kv_engine_block_read();
+    with_tls_tracker(|tracker| {
+        tracker.metrics.kv_engine_cache_miss += 1;
+    });
 }
 
 pub fn get_tls_trace_ctx() -> TraceContext {
@@ -218,5 +255,39 @@ mod tests {
         clear_tls_trace_ctx();
         GLOBAL_TRACKERS.remove(captured_tracker);
         GLOBAL_TRACKERS.remove(prev_tracker);
+    }
+
+    #[test]
+    fn test_record_kv_engine_cache_miss_updates_block_reads_and_request_tracker() {
+        let tracker = new_test_tracker(1);
+        set_tls_tracker_token(tracker);
+        begin_kv_engine_block_read_collection();
+
+        record_kv_engine_cache_miss();
+
+        assert_eq!(finish_kv_engine_block_read_collection(), 1);
+        assert_eq!(
+            GLOBAL_TRACKERS
+                .with_tracker(tracker, |tracker| tracker.metrics.kv_engine_cache_miss)
+                .unwrap(),
+            1
+        );
+
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(tracker);
+    }
+
+    #[test]
+    fn test_block_read_collection_ignores_reads_outside_scope() {
+        record_kv_engine_block_read();
+
+        begin_kv_engine_block_read_collection();
+        record_kv_engine_block_read();
+        record_kv_engine_block_read();
+        assert_eq!(finish_kv_engine_block_read_collection(), 2);
+
+        record_kv_engine_block_read();
+        begin_kv_engine_block_read_collection();
+        assert_eq!(finish_kv_engine_block_read_collection(), 0);
     }
 }
