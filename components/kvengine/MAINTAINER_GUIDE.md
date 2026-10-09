@@ -1450,9 +1450,10 @@ Why:
   disk-only update does not revalidate an unchanged memory cap.
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
-- Read admission and cache retention are separate: oversized items use bounded
-  uncached reads, and returned handles/slices retain their memory permits.
-  [Read admission](src/ia/manager.rs) uses FIFO eviction when cached memory is needed.
+- A new remote miss must fit the live small-queue capacity; otherwise it fails
+  before remote IO. Admitted reads use a separate read budget, and returned
+  handles/slices retain their memory permits. [Read admission](src/ia/manager.rs)
+  uses FIFO eviction when cached memory is needed.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
@@ -1649,8 +1650,11 @@ Why:
 
 ### 25.3 Low Space Threshold
 
-- Engine tracks available space and can reject operations
-  when below the threshold.
+- Ingest and restore admission require available space below both the configured
+  threshold (default 10%) and `storage.low-space-threshold-max` (default 200 GiB).
+  Local and follower checks share the same strict comparison; percentage
+  thresholds use the latest reported capacity so
+  online disk expansion does not leave a startup-sized threshold behind.
 - Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
   automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
   uses the engine's latest available-space snapshot.

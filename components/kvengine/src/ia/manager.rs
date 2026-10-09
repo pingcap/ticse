@@ -69,7 +69,6 @@ pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
 const DISK_CLEANUP_CONCURRENCY: usize = 2;
-const DISK_SAVE_CONCURRENCY: usize = 2;
 const DISK_CLEANUP_FAST_RETRIES: u8 = 3;
 const DISK_CLEANUP_RETRY_DELAY: Duration = Duration::from_secs(1);
 const DISK_CACHE_ENABLED: u64 = 1;
@@ -103,7 +102,8 @@ pub(crate) struct DiskCacheControl {
     runtime_enabled: bool,
     commit_lock: Arc<Mutex<()>>,
     changed: Arc<Notify>,
-    pub(crate) save_slots: Arc<Semaphore>,
+    save_tasks: Arc<AtomicUsize>,
+    save_changed: Arc<Notify>,
 }
 
 impl DiskCacheControl {
@@ -220,7 +220,27 @@ impl DiskCacheControl {
             runtime_enabled: true,
             commit_lock: Default::default(),
             changed: Default::default(),
-            save_slots: Arc::new(Semaphore::new(DISK_SAVE_CONCURRENCY)),
+            save_tasks: Arc::new(AtomicUsize::new(0)),
+            save_changed: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(crate) fn save_started(&self) {
+        self.save_tasks.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn save_finished(&self) {
+        self.save_tasks.fetch_sub(1, Ordering::AcqRel);
+        self.save_changed.notify_waiters();
+    }
+
+    pub(crate) async fn wait_for_saves(&self) {
+        loop {
+            let changed = self.save_changed.notified();
+            if self.save_tasks.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            changed.await;
         }
     }
 }
@@ -915,7 +935,8 @@ impl IaManager {
             runtime_enabled: opts.runtime_disk_cache_enabled,
             commit_lock: Default::default(),
             changed: Default::default(),
-            save_slots: Arc::new(Semaphore::new(DISK_SAVE_CONCURRENCY)),
+            save_tasks: Arc::new(AtomicUsize::new(0)),
+            save_changed: Arc::new(Notify::new()),
         };
         let disk_cache_for_core = disk_cache.clone();
 
@@ -1094,13 +1115,11 @@ impl IaManagerCore {
         }
         let _ = self.set_disk_cache_enabled(false);
         let wait = async {
-            let saves = self
-                .disk_cache
-                .save_slots
-                .clone()
-                .acquire_many_owned(DISK_SAVE_CONCURRENCY as u32);
-            let (saves, cleanup) = tokio::join!(saves, self.disk_cache.cleanup.shutdown(deadline));
-            saves.is_ok() && cleanup
+            let ((), cleanup) = tokio::join!(
+                self.disk_cache.wait_for_saves(),
+                self.disk_cache.cleanup.shutdown(deadline)
+            );
+            cleanup
         };
         tokio::time::timeout(deadline, wait).await.unwrap_or(false)
     }
@@ -1205,8 +1224,7 @@ impl IaManagerCore {
             collect_ia_remote_read_stats.hit();
             return Ok(());
         }
-        // The read budget is independent of the cache retention target.
-        self.local_segment_memory_permits_for_bytes(ident.size())?;
+        self.validate_new_segment_size(ident)?;
 
         let data = {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
@@ -1247,17 +1265,22 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         data: Arc<InMemSegmentData>,
     ) -> Result<()> {
-        let small_cap = self.small_queue_cap.load(Ordering::Relaxed);
-        if small_cap > 0 && ident.size() > small_cap as u64 {
-            // Zero small-cap preserves the existing direct-main test mode.
-            // Oversized reads remain bounded by admission, but are not retained.
-            return Ok(());
-        }
         self.segments
             .set_segment_data(ident, FileSegmentData::InMem(data));
         if let Err(err) = self.fifo.read(ident, false) {
             self.segments.remove(ident);
             return Err(err);
+        }
+        Ok(())
+    }
+
+    fn validate_new_segment_size(&self, ident: FileSegmentIdent) -> Result<()> {
+        let small_queue_cap = self.small_queue_cap.load(Ordering::Relaxed);
+        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
+            return Err(Error::IaMgr(format!(
+                "IA cache item exceeds live memory capacity: ident: {ident:?}, size: {}, capacity: {small_queue_cap}",
+                ident.size()
+            )));
         }
         Ok(())
     }
@@ -3411,49 +3434,18 @@ pub mod tests {
             assert_eq!(old.read(0, 4).unwrap().as_ref(), b"aaaa");
             assert_eq!(mgr.disk_cache_status(), mode);
 
-            // An oversized miss retains admission only through its returned handle/slices.
+            // A new miss larger than the live small queue capacity keeps the
+            // legacy failure behavior after an online shrink.
             let ident = FileSegmentIdent::new(2, 0, 4);
-            let handle = tokio::time::timeout(
-                Duration::from_secs(2),
-                mgr.get_segment_handle(ident, FileType::Sst, None, false),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .into_inner();
-            assert!(!mgr.is_segment_cached(ident));
-            assert!(mgr.fifo.get_item(ident).await.unwrap().is_none());
-            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 0);
-            let slice = handle.read(0, 4).unwrap().slice(1..3);
-            drop(handle);
-            drop(old);
-            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 4);
-            assert_eq!(slice.as_ref(), b"bb");
-            drop(slice);
-            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 8);
-
-            // A full-budget item can reclaim small-queue memory before loading.
-            mgr.get_segment_handle(FileSegmentIdent::new(4, 0, 1), FileType::Sst, None, false)
-                .await
-                .unwrap();
-            mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
-            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 7);
-            let large = tokio::time::timeout(
-                Duration::from_secs(2),
-                mgr.get_segment_handle(FileSegmentIdent::new(3, 0, 8), FileType::Sst, None, false),
-            )
-            .await
-            .unwrap()
-            .unwrap()
-            .into_inner();
-            assert_eq!(large.read(0, 8).unwrap().as_ref(), b"cccccccc");
-            drop(large);
-            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 8);
             let err = mgr
-                .get_segment_handle(FileSegmentIdent::new(3, 0, 9), FileType::Sst, None, false)
+                .get_segment_handle(ident, FileType::Sst, None, false)
                 .await
                 .unwrap_err();
-            assert!(err.to_string().contains("memory admission cap"));
+            assert!(err.to_string().contains("exceeds live memory capacity"));
+            assert!(!mgr.is_segment_cached(ident));
+            assert!(mgr.fifo.get_item(ident).await.unwrap().is_none());
+            drop(old);
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 8);
 
             // An already-published desired cap must still reach live queues.
             mgr.update_cache_capacity(3_u64.into(), 40_u64.into())
@@ -3509,16 +3501,12 @@ pub mod tests {
 
         // Actual blocking IO cannot be aborted. Its slot remains owned after
         // the join deadline and returns only when the physical operation ends.
-        let slot = mgr
-            .disk_cache
-            .save_slots
-            .clone()
-            .try_acquire_owned()
-            .unwrap();
+        mgr.disk_cache.save_started();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let save_control = mgr.disk_cache.clone();
         let active = mgr.runtime_handle().spawn_blocking(move || {
             release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            drop(slot);
+            save_control.save_finished();
         });
         let test_mgr = mgr.clone();
         mgr.runtime_handle().block_on(async move {
@@ -3527,7 +3515,6 @@ pub mod tests {
                     .shutdown_disk_cache(Duration::from_millis(10))
                     .await
             );
-            assert_eq!(test_mgr.disk_cache.save_slots.available_permits(), 1);
             release_tx.send(()).unwrap();
             active.await.unwrap();
             assert!(test_mgr.shutdown_disk_cache(Duration::from_secs(2)).await);

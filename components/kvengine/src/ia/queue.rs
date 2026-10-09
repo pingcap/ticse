@@ -243,6 +243,14 @@ enum FifoTask {
     Flush(Box<dyn FnOnce(usize /* pending_tasks */) + Send>),
 }
 
+struct SaveTaskGuard(DiskCacheControl);
+
+impl Drop for SaveTaskGuard {
+    fn drop(&mut self) {
+        self.0.save_finished();
+    }
+}
+
 impl fmt::Debug for FifoTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -666,11 +674,6 @@ impl S3Fifo {
         let task_tx = self.task_tx.clone();
         let generation = self.disk_cache.generation();
         if self.disk_cache.runtime_enabled() {
-            // Do not build a producer backlog retaining foreground read memory.
-            // Busy cache writes are optional; reject this promotion immediately.
-            let Ok(slot) = self.disk_cache.save_slots.clone().try_acquire_owned() else {
-                return false;
-            };
             let control = self.disk_cache.clone();
             let limiter = self.io_limiter.clone();
             let runtime = self.runtime.clone();
@@ -683,8 +686,11 @@ impl S3Fifo {
                 let succeeded = if let Some(charge) = charge {
                     let guard = SaveGuard::new(control.clone(), generation);
                     let write_data = data.clone();
+                    control.save_started();
+                    let save_guard = SaveTaskGuard(control.clone());
                     let result = runtime
                         .spawn_blocking(move || {
+                            let _save_guard = save_guard;
                             let result = ctx.save_to_main_store_guarded(
                                 ident,
                                 write_data.bytes().clone(),
@@ -693,9 +699,6 @@ impl S3Fifo {
                             if result.is_ok() {
                                 charge.commit();
                             }
-                            // The physical IO slot lives in the blocking task even
-                            // if its async waiter is dropped during shutdown.
-                            drop(slot);
                             result
                         })
                         .await;
@@ -713,7 +716,6 @@ impl S3Fifo {
                         }
                     }
                 } else {
-                    drop(slot);
                     false
                 };
                 if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(
@@ -1327,39 +1329,29 @@ mod tests {
         let ctx = SegmentDataContext::with_store_for_test(store);
         let mut fifo = test_fifo_core(&runtime, ctx.clone(), test_runtime_context(&runtime, &ctx));
         let admission = Arc::new(tokio::sync::Semaphore::new(8));
-        for i in 0..8 {
-            let ident = test_ident(i);
-            let permit = admission.clone().try_acquire_owned().unwrap();
-            ctx.set_segment_data_for_test(
-                ident,
-                FileSegmentData::in_memory(Bytes::from_static(b"x"), permit),
-            );
-            fifo.read(ident, true);
-        }
+        let ident = test_ident(0);
+        let permit = admission.clone().try_acquire_owned().unwrap();
+        ctx.set_segment_data_for_test(
+            ident,
+            FileSegmentData::in_memory(Bytes::from_static(b"x"), permit),
+        );
+        fifo.read(ident, true);
         started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        started_rx.try_recv().unwrap_err();
-        assert_eq!(fifo.saves_inflight.len(), 2);
-        assert_eq!(admission.available_permits(), 6);
+        assert_eq!(fifo.saves_inflight.len(), 1);
+        assert_eq!(admission.available_permits(), 7);
 
         let old_generation = fifo.disk_cache.generation();
         let disabled = fifo.disk_cache.set_enabled(false);
         fifo.drain_disk(disabled);
-        // Active writes keep their admission, but rejected promotions retain none.
-        assert_eq!(admission.available_permits(), 6);
+        // The active write keeps its admission until physical IO completes.
+        assert_eq!(admission.available_permits(), 7);
         fifo.disk_cache.set_enabled(true);
-        for _ in 0..2 {
-            release_tx.send(()).unwrap();
-        }
-        assert!(!finish_save(&mut fifo));
+        release_tx.send(()).unwrap();
         assert!(!finish_save(&mut fifo));
         assert_eq!(admission.available_permits(), 8);
-        assert_eq!(fifo.disk_cache.save_slots.available_permits(), 2);
         assert!(fifo.saves_inflight.is_empty());
         assert!(fifo.disk_cache.generation() > old_generation);
-        for i in 0..8 {
-            assert!(!ctx.contains_main_store(test_ident(i)).unwrap());
-        }
+        assert!(!ctx.contains_main_store(ident).unwrap());
     }
 
     #[test]
@@ -1382,7 +1374,6 @@ mod tests {
         assert!(!finish_save(&mut fifo));
         assert_eq!(limiter.local_write_total_bytes_consumed(), 0);
         assert!(!ctx.contains_main_store(test_ident(0)).unwrap());
-        assert_eq!(fifo.disk_cache.save_slots.available_permits(), 2);
     }
 
     #[test]
@@ -1550,7 +1541,6 @@ mod tests {
         assert!(ctx.get_segment_data(test_ident(0)).is_none());
         assert!(fifo.get_item(test_ident(0)).is_none());
         assert_eq!(limiter.local_write_total_bytes_consumed(), 0);
-        assert_eq!(fifo.disk_cache.save_slots.available_permits(), 2);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
