@@ -487,17 +487,18 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
     }
 
     fn new_collector(&mut self) -> Box<dyn RowSampleCollector> {
+        let col_and_group_len = self.columns_info.len() + self.column_groups.len();
         if self.max_sample_size > 0 {
             return Box::new(ReservoirRowSampleCollector::new(
                 self.max_sample_size,
                 self.max_fm_sketch_size,
-                self.columns_info.len() + self.column_groups.len(),
+                col_and_group_len,
             ));
         }
         Box::new(BernoulliRowSampleCollector::new(
             self.sample_rate,
             self.max_fm_sketch_size,
-            self.columns_info.len() + self.column_groups.len(),
+            col_and_group_len,
         ))
     }
 
@@ -739,6 +740,11 @@ impl BaseRowSampleCollector {
         proto_collector.set_total_size(self.total_sizes.clone());
     }
 
+    fn release_reported_memory_usage(&mut self) {
+        self.memory_usage = 0;
+        self.report_memory_usage(true);
+    }
+
     fn report_memory_usage(&mut self, on_finish: bool) {
         let diff = self.memory_usage as isize - self.reported_memory_usage as isize;
         if on_finish || diff.abs() > 1024 * 1024 {
@@ -823,8 +829,7 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
         self.samples.push(sample);
     }
     fn to_proto(&mut self) -> tipb::RowSampleCollector {
-        self.base.memory_usage = 0;
-        self.base.report_memory_usage(true);
+        self.base.release_reported_memory_usage();
         let mut s = tipb::RowSampleCollector::default();
         let samples = mem::take(&mut self.samples)
             .into_iter()
@@ -915,8 +920,7 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
     }
 
     fn to_proto(&mut self) -> tipb::RowSampleCollector {
-        self.base.memory_usage = 0;
-        self.base.report_memory_usage(true);
+        self.base.release_reported_memory_usage();
         let mut s = tipb::RowSampleCollector::default();
         let samples = mem::take(&mut self.samples)
             .into_iter()
@@ -935,8 +939,7 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
 
 impl Drop for BaseRowSampleCollector {
     fn drop(&mut self) {
-        self.memory_usage = 0;
-        self.report_memory_usage(true);
+        self.release_reported_memory_usage();
     }
 }
 
