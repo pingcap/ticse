@@ -56,7 +56,7 @@ pub enum Error {
     K8sError(String),
     #[error("shared pool has no running pods")]
     SharedPoolNoRunningPods,
-    #[error("shared pool task recovery is incomplete, please retry")]
+    #[error("shared task routes are not initialized or a route write failed, please retry")]
     SharedPoolRecoveryIncomplete,
     #[error("shared worker pod is scaled down, please retry")]
     SharedWorkerPodScaledDown,

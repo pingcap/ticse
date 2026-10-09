@@ -614,20 +614,24 @@ Why a StatefulSet:
 Shared pool specifics:
 - aws-shared-cd provisions the StatefulSet and headless Service before `tikv-api`
   starts and owns images, resources, placement, environment and PVC templates.
-- The scaler requires both resources to exist and only patches the StatefulSet
-  `scale` subresource. Missing resources are errors, never recreated by CSE.
+- With admission enabled, both resources must exist. The scaler only patches
+  the StatefulSet `scale` subresource and never recreates deployment resources.
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - The pool scales based on total running tasks and per-pod capacity, defaulting to
   zero minimum replicas after all pods are idle for `shared_idle_pod_expire_sec`.
-- `shared_pool_enabled` only controls admission of new shared tasks. After a
-  restart with it disabled, the scaler still discovers shared pods, rebuilds task
-  routing, serves existing tasks and handles task-prefix cleanup. New tasks use
-  local or dedicated workers.
-- A cache miss confirms absence only after a complete shared-pool scan. Missing
-  expected pods, non-running pods, failed PodList or worker task queries keep
-  recovery incomplete. GET/init return retryable HTTP 503 instead of 404 or
-  creating a duplicate task; already recovered routes remain usable. Recovery
-  scans are serialized, and scaling waits for a complete snapshot.
+- Shared task assignments live in `data_dir/shared-worker-routes.json`, which
+  requires one active scaler and the same persistent volume across restarts.
+  Bindings are synced before a redirect is returned; pod health never changes
+  their ownership. Normal startup loads the file without querying workers.
+- Without a route file, a complete scan imports existing tasks before a miss
+  permits a new task. Invalid files fail startup; failed commits block routing
+  until restart rather than silently using incomplete assignments.
+- Polling retires a binding only after observing its task and later confirming
+  its removal on that worker. Pod disappearance and unobserved client-init
+  reservations retain bindings; abandoned reservations conservatively prevent
+  scale-down. Snapshot updates, new bindings and scale-down are serialized.
+- `shared_pool_enabled` controls only new shared admission. Disabled pools keep
+  existing routing and prefix cleanup; new tasks use local or dedicated workers.
 - A disabled pool drains to zero, ignoring `shared_min_replicas`, one empty pod
   at a time from the highest ordinal after the idle timeout. Running tasks,
   retained task results and failed task queries prevent scale-down. A missing

@@ -48,6 +48,11 @@ shared-idle-pod-expire-sec = 600
 - The `shared-max-tasks-per-pod` is the soft cap for concurrently running tasks per shared pod.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
 
+When `worker-scaler.run = true`, set the top-level `data-dir` to a directory on a
+persistent volume. Only one scaler may be active, including during upgrades;
+Pod replacement must reuse that volume. The scaler stores shared task ownership
+in `data-dir/shared-worker-routes.json`, scoped to the cluster, namespace and pool.
+
 ## Implementation
 
 When the `tikv-api` process received a `load_data` initial request, we check if the task should be run locally, delegated to a shared pool,
@@ -82,6 +87,26 @@ The deployment must leave replicas to the scaler, which writes only the Stateful
 The shared pool is a StatefulSet (`shared-pool-name`) with a headless Service. Each task is pinned to a
 specific shared pod so task state stays consistent across requests.
 
+Shared task routing:
+- A new task's binding is written and synced before returning its worker redirect.
+  Retries reuse that binding even if the worker is unavailable; they never create
+  a replacement task locally or on another worker.
+- Normal startup loads the route file without waiting for worker task queries.
+  Query failures do not prevent lookups or initialization of unrelated tasks.
+- When the file is absent, the scaler first imports a complete worker snapshot,
+  accounting for every StatefulSet replica. Until this succeeds, unknown-task
+  GET/init return HTTP 503; known imported routes remain usable.
+  During the first upgrade from an in-memory scaler, let clients with earlier
+  redirects finish worker init before allowing new imports: those pending
+  assignments are not yet present in worker snapshots.
+- Corrupt or mismatched files fail startup. A route commit failure blocks routing
+  until the scaler restarts and reloads its last complete file; do not delete the
+  file to bypass this protection.
+- Polling removes an assignment only after the worker has reported the task and
+  a later successful query confirms its cleanup. Pod disappearance or an empty
+  snapshot before client init cannot release the binding. An abandoned init
+  reservation is retained conservatively and can keep its pod from draining.
+
 Scale-up:
 - The worker scaler periodically refreshes shared pod status and aggregates running tasks across the pool.
 - Desired replicas = `ceil(total_running_tasks / shared-scale-up-tasks-per-pod)`, clamped to
@@ -95,18 +120,15 @@ Scale-down:
 - If the desired replicas is smaller than the current replica count, the scaler evaluates pods from the
   highest ordinal downward.
 - A pod is eligible for scale-down only when it is running with a successful latest task query, and it has zero running tasks,
-  zero idle tasks, and has stayed idle for at least `shared-idle-pod-expire-sec`.
+  zero idle tasks, no remaining task bindings (including pending client init),
+  and has stayed idle for at least `shared-idle-pod-expire-sec`.
 - Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
 - An enabled pool is never scaled below `shared-min-replicas`. When `shared-min-replicas = 0`, this allows
   scale-to-zero after all shared pods are idle for `shared-idle-pod-expire-sec`.
 
 Disabling shared admission:
-- After restart, the scaler still discovers existing shared pods and rebuilds task-to-pod routing.
+- After restart, the scaler reloads task-to-pod bindings and continues discovering shared pods.
   Existing task requests and task-prefix cancellation continue using the original workers.
-- GET/init requests with no cached route return HTTP 503 while shared recovery is incomplete.
-  A complete scan must query every discovered worker and account for all StatefulSet replicas;
-  failed PodList/task queries, non-running or missing expected pods cannot confirm task absence.
-  Only a complete snapshot permits a 404 or initialization of a new task. Known routes remain usable.
 - New tasks run locally or on dedicated workers. Shared scale-up and the warm-pool minimum are disabled.
 - The existing scale-down safety checks drain the pool to zero after tasks and retained results are removed
   and the idle timeout expires. The StatefulSet and Service remain owned by deployment.
