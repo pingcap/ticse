@@ -4,7 +4,7 @@
 use std::{
     cell::Cell,
     cmp,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt,
     sync::{
         Arc, OnceLock,
@@ -293,6 +293,7 @@ struct S3Fifo {
     disk_cache: DiskCacheControl,
     cleanup: DiskCleanupCoordinator,
     saves_inflight: std::collections::HashSet<FileSegmentIdent>,
+    deferred_cleanups: HashSet<FileSegmentIdent>,
     io_limiter: IaIoRateLimiter,
 }
 
@@ -323,6 +324,7 @@ impl S3Fifo {
             disk_cache: runtime_context.disk_cache,
             cleanup: runtime_context.cleanup,
             saves_inflight: Default::default(),
+            deferred_cleanups: Default::default(),
             io_limiter: runtime_context.io_limiter,
         }
     }
@@ -348,6 +350,7 @@ impl S3Fifo {
                 }
                 FifoTask::CleanupFinished(ident) => {
                     self.cleanup.finish(ident);
+                    self.retry_deferred_cleanups();
                     if self.disk_cache.enabled() {
                         self.trim_to_capacity();
                     } else {
@@ -751,6 +754,15 @@ impl S3Fifo {
         if self.cleanup.enqueue(ident, self.disk_cache.generation()) {
             return;
         }
+        if matches!(
+            self.segment_data_ctx.get_segment_data(ident),
+            Some(FileSegmentData::InMem(_))
+        ) {
+            // Keep a newer in-memory value visible. Retry deleting the stale
+            // file after cleanup backpressure subsides.
+            self.deferred_cleanups.insert(ident);
+            return;
+        }
         // A committed immutable file must retain a FIFO owner when cleanup is
         // full. Retain it as InStore and let normal trim/drain retry admission.
         self.segment_data_ctx.retain_in_store(ident);
@@ -760,6 +772,16 @@ impl S3Fifo {
             self.trim_main_queue();
         } else {
             self.drain_disk(self.disk_cache.generation());
+        }
+    }
+
+    fn retry_deferred_cleanups(&mut self) {
+        let generation = self.disk_cache.generation();
+        let deferred: Vec<_> = self.deferred_cleanups.iter().copied().collect();
+        for ident in deferred {
+            if self.cleanup.enqueue(ident, generation) {
+                self.deferred_cleanups.remove(&ident);
+            }
         }
     }
 
@@ -1422,6 +1444,59 @@ mod tests {
         runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
         assert!(ctx.get_segment_data(ident).is_none());
         assert!(fifo.get_item(ident).is_none());
+    }
+
+    #[test]
+    fn test_stale_save_does_not_replace_new_memory_when_cleanup_is_full() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let completion = CleanupCompletionSink::default();
+        let cleanup = DiskCleanupCoordinator::new(
+            ctx.clone(),
+            IaIoRateLimiter::unlimited(),
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            completion.clone(),
+            1,
+            1,
+        );
+        let blocked_ident = test_ident(1);
+        ctx.save_to_main_store(blocked_ident, Bytes::from_static(b"x"))
+            .unwrap();
+        let blocked = cleanup.try_reserve(blocked_ident).unwrap();
+
+        let context = S3FifoRuntimeContext {
+            disk_cache: DiskCacheControl::new_for_test(cleanup.clone()),
+            cleanup: cleanup.clone(),
+            cleanup_completion: completion,
+            io_limiter: IaIoRateLimiter::unlimited(),
+        };
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), context);
+        let ident = test_ident(0);
+        ctx.save_to_main_store(ident, Bytes::from_static(b"old"))
+            .unwrap();
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(old)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(new)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        fifo.saves_inflight.insert(ident);
+
+        fifo.post_move_item_to_store(ident, 0, true, old.owner_token());
+
+        let Some(FileSegmentData::InMem(current)) = ctx.get_segment_data(ident) else {
+            panic!("new cache was replaced by stale save")
+        };
+        assert!(Arc::ptr_eq(&current, &new));
+        assert!(fifo.deferred_cleanups.contains(&ident));
+        assert!(ctx.contains_main_store(ident).unwrap());
+
+        drop(blocked);
+        fifo.retry_deferred_cleanups();
+        runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
+        assert!(!fifo.deferred_cleanups.contains(&ident));
     }
 
     #[test]
