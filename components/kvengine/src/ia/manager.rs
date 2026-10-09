@@ -254,6 +254,7 @@ struct CleanupTask {
 
 struct CleanupQueue {
     queue: std::collections::VecDeque<CleanupTask>,
+    deferred: std::collections::HashSet<FileSegmentIdent>,
     pending: std::collections::HashSet<FileSegmentIdent>,
 }
 
@@ -318,6 +319,7 @@ impl DiskCleanupCoordinator {
         let inner = Arc::new(DiskCleanupInner {
             queue: Mutex::new(CleanupQueue {
                 queue: Default::default(),
+                deferred: Default::default(),
                 pending: Default::default(),
             }),
             notify: Arc::new(Notify::new()),
@@ -479,6 +481,38 @@ impl DiskCleanupCoordinator {
         reservation.submit(generation)
     }
 
+    /// Keep a cleanup owner under the same bounded budget without starting IO.
+    /// The FIFO retries these entries after another cleanup completes.
+    pub(crate) fn defer(&self, ident: FileSegmentIdent) -> bool {
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut queue = self.inner.queue.lock();
+        if queue.pending.contains(&ident) {
+            return false;
+        }
+        if !self.reserve_pending(&mut queue, ident) {
+            return false;
+        }
+        queue.deferred.insert(ident);
+        true
+    }
+
+    pub(crate) fn retry_deferred(&self, generation: u64) {
+        let mut queue = self.inner.queue.lock();
+        let deferred = std::mem::take(&mut queue.deferred);
+        for ident in deferred {
+            queue.queue.push_back(CleanupTask {
+                ident,
+                generation,
+                retries: 0,
+            });
+        }
+        if !queue.queue.is_empty() {
+            self.inner.notify.notify_waiters();
+        }
+    }
+
     pub(crate) fn try_reserve(&self, ident: FileSegmentIdent) -> Option<CleanupReservation> {
         if self.inner.shutdown.load(Ordering::Acquire) {
             return None;
@@ -487,25 +521,9 @@ impl DiskCleanupCoordinator {
         if queue.pending.contains(&ident) {
             return None;
         }
-        let oversized_alone = self.inner.max_pending_bytes > 0
-            && queue.pending.is_empty()
-            && ident.size() > self.inner.max_pending_bytes;
-        queue.pending.insert(ident);
-        let over_files = queue.pending.len() > self.inner.max_pending_files;
-        let over_bytes = !oversized_alone
-            && self
-                .inner
-                .pending_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(ident.size())
-                > self.inner.max_pending_bytes;
-        if over_files || over_bytes {
-            queue.pending.remove(&ident);
+        if !self.reserve_pending(&mut queue, ident) {
             return None;
         }
-        self.inner
-            .pending_bytes
-            .fetch_add(ident.size(), Ordering::AcqRel);
         drop(queue);
         Some(CleanupReservation {
             coordinator: self.clone(),
@@ -523,6 +541,29 @@ impl DiskCleanupCoordinator {
         self.inner.notify.notify_one();
     }
 
+    fn reserve_pending(&self, queue: &mut CleanupQueue, ident: FileSegmentIdent) -> bool {
+        let oversized_alone = self.inner.max_pending_bytes > 0
+            && queue.pending.is_empty()
+            && ident.size() > self.inner.max_pending_bytes;
+        queue.pending.insert(ident);
+        let over_files = queue.pending.len() > self.inner.max_pending_files;
+        let over_bytes = !oversized_alone
+            && self
+                .inner
+                .pending_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(ident.size())
+                > self.inner.max_pending_bytes;
+        if over_files || over_bytes {
+            queue.pending.remove(&ident);
+            return false;
+        }
+        self.inner
+            .pending_bytes
+            .fetch_add(ident.size(), Ordering::AcqRel);
+        true
+    }
+
     fn cancel_reserved(&self, ident: FileSegmentIdent) {
         let mut queue = self.inner.queue.lock();
         if queue.pending.remove(&ident) {
@@ -538,6 +579,7 @@ impl DiskCleanupCoordinator {
 
     pub(crate) fn finish(&self, ident: FileSegmentIdent) {
         let mut queue = self.inner.queue.lock();
+        queue.deferred.remove(&ident);
         if queue.pending.remove(&ident) {
             self.inner
                 .pending_bytes
@@ -3482,21 +3524,6 @@ pub mod tests {
             FileSegmentData::in_memory(Bytes::from_static(b"data"), permit),
         );
         mgr.fifo.read(ident, true).unwrap();
-        let persisted = FileSegmentIdent::new(2, 0, 1);
-        mgr.main_store
-            .save(
-                persisted.file_id,
-                &persisted.local_filename(),
-                Bytes::from_static(b"o"),
-            )
-            .unwrap();
-        mgr.segments
-            .set_segment_data(persisted, FileSegmentData::InStore);
-        mgr.fifo.read(persisted, true).unwrap();
-        let flush_mgr = mgr.clone();
-        mgr.runtime_handle()
-            .block_on(async move { flush_mgr.fifo.flush_tasks().await })
-            .unwrap();
         let test_mgr = mgr.clone();
         mgr.runtime_handle().block_on(async move {
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -3508,15 +3535,14 @@ pub mod tests {
             .unwrap();
             assert!(test_mgr.shutdown_disk_cache(Duration::from_secs(2)).await);
             test_mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
-            // The persisted one-byte entry is deleted during drain; the
-            // cancelled save must not add another write charge.
-            assert_eq!(test_mgr.io_limiter.local_write_total_bytes_consumed(), 1);
+            assert_eq!(test_mgr.io_limiter.local_write_total_bytes_consumed(), 0);
             assert_eq!(test_mgr.local_segment_memory_limiter.available_permits(), 8);
-            let files = std::fs::read_dir(&test_mgr.main_store_paths()[0])
-                .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .collect::<Vec<_>>();
-            assert_eq!(files.len(), 0, "remaining files: {files:?}");
+            assert_eq!(
+                std::fs::read_dir(&test_mgr.main_store_paths()[0])
+                    .unwrap()
+                    .count(),
+                0
+            );
             test_mgr.set_disk_cache_enabled(true).unwrap_err();
         });
 

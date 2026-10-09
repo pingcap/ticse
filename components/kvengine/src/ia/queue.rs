@@ -4,7 +4,7 @@
 use std::{
     cell::Cell,
     cmp,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     fmt,
     sync::{
         Arc, OnceLock,
@@ -291,7 +291,6 @@ struct S3Fifo {
     disk_cache: DiskCacheControl,
     cleanup: DiskCleanupCoordinator,
     saves_inflight: std::collections::HashSet<FileSegmentIdent>,
-    deferred_cleanups: HashSet<FileSegmentIdent>,
     io_limiter: IaIoRateLimiter,
 }
 
@@ -322,7 +321,6 @@ impl S3Fifo {
             disk_cache: runtime_context.disk_cache,
             cleanup: runtime_context.cleanup,
             saves_inflight: Default::default(),
-            deferred_cleanups: Default::default(),
             io_limiter: runtime_context.io_limiter,
         }
     }
@@ -348,7 +346,7 @@ impl S3Fifo {
                 }
                 FifoTask::CleanupFinished(ident) => {
                     self.cleanup.finish(ident);
-                    self.retry_deferred_cleanups();
+                    self.cleanup.retry_deferred(self.disk_cache.generation());
                     if self.disk_cache.enabled() {
                         self.trim_to_capacity();
                     } else {
@@ -776,7 +774,10 @@ impl S3Fifo {
         {
             // A newer in-memory value may have replaced the save owner. Keep
             // it visible and retry deleting the stale file later.
-            self.deferred_cleanups.insert(ident);
+            if self.cleanup.defer(ident) {
+                return;
+            }
+            warn!("ia cleanup budget full; leaving stale file for IA GC"; "ident" => %ident);
             return;
         }
         self.queue_state.remove(ident);
@@ -785,16 +786,6 @@ impl S3Fifo {
             self.trim_main_queue();
         } else {
             self.drain_disk(self.disk_cache.generation());
-        }
-    }
-
-    fn retry_deferred_cleanups(&mut self) {
-        let generation = self.disk_cache.generation();
-        let deferred: Vec<_> = self.deferred_cleanups.iter().copied().collect();
-        for ident in deferred {
-            if self.cleanup.enqueue(ident, generation) {
-                self.deferred_cleanups.remove(&ident);
-            }
         }
     }
 
@@ -1413,7 +1404,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stale_committed_save_defers_cleanup_when_budget_is_full() {
+    fn test_stale_committed_save_defers_cleanup_with_bounded_budget() {
         let runtime = Runtime::new().unwrap();
         let ctx = SegmentDataContext::new_for_test();
         let completion = CleanupCompletionSink::default();
@@ -1422,7 +1413,7 @@ mod tests {
             IaIoRateLimiter::unlimited(),
             WorkerPool::from(runtime.handle().clone()).handle(),
             completion.clone(),
-            1,
+            2,
             1,
         );
         let reservation = cleanup.try_reserve(test_ident(1)).unwrap();
@@ -1446,17 +1437,16 @@ mod tests {
         fifo.post_move_item_to_store(ident, 0, true, data.owner_token());
         assert!(ctx.get_segment_data(ident).is_none());
         assert!(ctx.contains_main_store(ident).unwrap());
-        assert!(!cleanup.contains(ident));
-        assert!(fifo.deferred_cleanups.contains(&ident));
+        assert!(cleanup.contains(ident));
 
         drop(reservation);
-        fifo.retry_deferred_cleanups();
+        cleanup.retry_deferred(0);
         runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
-        assert!(!fifo.deferred_cleanups.contains(&ident));
+        runtime.block_on(wait_for(|| cleanup.idle()));
     }
 
     #[test]
-    fn test_stale_save_does_not_replace_new_memory_when_cleanup_is_full() {
+    fn test_stale_save_preserves_new_memory_with_deferred_cleanup() {
         let runtime = Runtime::new().unwrap();
         let ctx = SegmentDataContext::new_for_test();
         let completion = CleanupCompletionSink::default();
@@ -1465,7 +1455,7 @@ mod tests {
             IaIoRateLimiter::unlimited(),
             WorkerPool::from(runtime.handle().clone()).handle(),
             completion.clone(),
-            1,
+            2,
             1,
         );
         let blocked_ident = test_ident(1);
@@ -1499,13 +1489,13 @@ mod tests {
             panic!("new cache was replaced by stale save")
         };
         assert!(Arc::ptr_eq(&current, &new));
-        assert!(fifo.deferred_cleanups.contains(&ident));
+        assert!(cleanup.contains(ident));
         assert!(ctx.contains_main_store(ident).unwrap());
 
         drop(blocked);
-        fifo.retry_deferred_cleanups();
+        cleanup.retry_deferred(0);
         runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
-        assert!(!fifo.deferred_cleanups.contains(&ident));
+        runtime.block_on(wait_for(|| cleanup.idle()));
     }
 
     #[test]
