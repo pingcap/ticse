@@ -498,8 +498,9 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
-  selected keyspace.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.

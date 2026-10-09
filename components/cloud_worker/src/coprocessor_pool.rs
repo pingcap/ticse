@@ -24,7 +24,10 @@ use tikv::{
     config::{FairnessConfig, UnifiedReadPoolConfig},
     read_pool::{ReadPool, ReadPoolError, ReadPoolHandle, build_keyspace_fair_read_pool},
 };
-use tikv_util::{config::ReadableSize, deadline::Deadline, sys::thread::StdThreadBuildWrapper};
+use tikv_util::{
+    config::ReadableSize, deadline::Deadline, sys::thread::StdThreadBuildWrapper,
+    yatp_pool::KeyspaceQueuePolicy,
+};
 
 const POOL_NAME: &str = "cop-worker";
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
@@ -141,7 +144,9 @@ impl CoprocessorPool {
         // Reuse the effective count used to construct the Tokio runtime.
         let config = pool_config(fairness, threads, enable_keyspace_metrics)
             .expect("invalid coprocessor fairness configuration");
-        let pool = build_keyspace_fair_read_pool(name, &config);
+        // Offloaded requests are typically large. Keep ready slices in FIFO
+        // order within each keyspace instead of favoring newly started queries.
+        let pool = build_keyspace_fair_read_pool(name, &config, KeyspaceQueuePolicy::Fifo);
         let read_handle = pool.handle();
         let handle = CoprocessorPoolHandle {
             shared: Arc::new(Shared {
@@ -591,6 +596,58 @@ mod tests {
                 });
             assert_eq!(exported, enabled);
         }
+    }
+
+    #[test]
+    fn test_large_query_keeps_fifo_scheduling_across_requests_and_io_wakes() {
+        const NAME: &str = "cop-worker-fifo-query-history";
+        let runtime = runtime(1);
+        let pool = CoprocessorPool::with_name(
+            NAME,
+            FairnessConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            1,
+            true,
+            runtime.handle().clone(),
+        );
+        let handle = pool.handle();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
+        let request_handle = handle.clone();
+        let request = runtime.spawn(async move {
+            request_handle
+                .execute(1, 42, deadline(), async move {
+                    // Exceed both multilevel thresholds in a single poll.
+                    thread::sleep(Duration::from_millis(110));
+                    yatp::task::future::yield_to_scheduler().await;
+                    started_tx.send(()).unwrap();
+                    wake_rx.await.unwrap();
+                })
+                .await
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The sole YATP thread must finish accounting the long poll before
+        // another request with the same query ID is submitted.
+        runtime
+            .block_on(handle.execute(2, 0, deadline(), async {}))
+            .unwrap();
+        runtime
+            .block_on(handle.execute(1, 42, deadline(), async {}))
+            .unwrap();
+        wake_tx.send(()).unwrap();
+        runtime.block_on(request).unwrap().unwrap();
+        drop(pool); // Join the worker and flush its poll metrics.
+
+        let polls = |level| {
+            yatp::metrics::TASK_POLL_DURATION
+                .with_label_values(&[NAME, level])
+                .get_sample_count()
+        };
+        assert_eq!(polls("1"), 0, "FIFO must not demote query polls");
+        assert_eq!(polls("2"), 0, "FIFO must not demote query polls");
+        assert!(polls("0") >= 5, "missing worker poll metrics");
     }
 
     #[test]

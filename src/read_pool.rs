@@ -35,8 +35,9 @@ use tikv_util::{
     yatp_pool::{
         self, FairAdmitOutcome, FairCpuBudgetAction, FairCpuPermit, FairQueueAdmissionController,
         FairQueueAdmissionResult, FuturePool, KeyspaceFairnessRecorder, KeyspaceInnerMetricsHandle,
-        KeyspaceMetrics, KeyspaceTaskObserver, PoolTicker, ScalableTokioHandle,
-        ScalableTokioRuntime, YatpDispatchContext, YatpKeyspaceFairQueue, YatpPoolBuilder,
+        KeyspaceMetrics, KeyspaceQueuePolicy, KeyspaceTaskObserver, PoolTicker,
+        ScalableTokioHandle, ScalableTokioRuntime, YatpDispatchContext, YatpKeyspaceFairQueue,
+        YatpPoolBuilder,
     },
 };
 use tracker::{PoolTaskMetrics, TrackedFuture, with_tls_tracker};
@@ -1274,7 +1275,7 @@ impl ReadPoolHandle {
                 }
                 running_tasks.inc();
                 // With keyspace fairness enabled, this fixed level only affects
-                // ordering inside the keyspace selected by the outer fair queue.
+                // multilevel ordering inside the selected keyspace. FIFO ignores it.
                 // `High` does not bypass virtual-time ordering across keyspaces.
                 let fixed_level = match priority {
                     CommandPri::High => Some(0),
@@ -1618,6 +1619,7 @@ fn get_unified_read_pool_name() -> String {
 /// bound for explicit resizing. No CPU-quota sizing or automatic adjustment is
 /// installed. Pool names must be distinct for independent metric identities.
 ///
+/// `queue_policy` selects task ordering inside each keyspace.
 /// Keyspace fairness must be enabled, with positive task and time-slice limits.
 /// As in the TiKV fair pool, `max_tasks_per_worker` is not a global admission
 /// limit, and high-priority tasks bypass the keyspace limit while retaining a
@@ -1637,7 +1639,11 @@ fn get_unified_read_pool_name() -> String {
 /// Panics for an empty name, invalid thread bounds, disabled fairness, zero
 /// task/time-slice limits, a nonzero CPU ratio, or Tokio/automatic sizing
 /// flags.
-pub fn build_keyspace_fair_read_pool(pool_name: &str, config: &UnifiedReadPoolConfig) -> ReadPool {
+pub fn build_keyspace_fair_read_pool(
+    pool_name: &str,
+    config: &UnifiedReadPoolConfig,
+    queue_policy: KeyspaceQueuePolicy,
+) -> ReadPool {
     assert!(!pool_name.is_empty(), "read pool name must not be empty");
     assert!(config.min_thread_count > 0);
     assert!(config.max_thread_count >= config.min_thread_count);
@@ -1650,6 +1656,7 @@ pub fn build_keyspace_fair_read_pool(pool_name: &str, config: &UnifiedReadPoolCo
     let mut builder = YatpPoolBuilder::new(yatp_pool::DefaultTicker);
     builder
         .name_prefix(pool_name)
+        .keyspace_queue_policy(queue_policy)
         .stack_size(config.stack_size.0 as usize)
         .thread_count(
             config.min_thread_count,
@@ -3699,7 +3706,8 @@ mod tests {
             max_tasks_per_worker: 1,
             ..keyspace_fairness_yatp_config()
         };
-        let pool = build_keyspace_fair_read_pool(POOL_NAME, &config);
+        let pool =
+            build_keyspace_fair_read_pool(POOL_NAME, &config, KeyspaceQueuePolicy::Multilevel);
         let handle = pool.handle();
         assert_eq!(handle.get_normal_pool_size(), CONCURRENCY);
         assert!(handle.uses_keyspace_fair_queue());
@@ -3764,8 +3772,13 @@ mod tests {
             },
             ..keyspace_fairness_yatp_config()
         };
-        let pool = build_keyspace_fair_read_pool(POOL_NAME, &config);
-        let other_pool = build_keyspace_fair_read_pool(OTHER_POOL_NAME, &config);
+        let pool =
+            build_keyspace_fair_read_pool(POOL_NAME, &config, KeyspaceQueuePolicy::Multilevel);
+        let other_pool = build_keyspace_fair_read_pool(
+            OTHER_POOL_NAME,
+            &config,
+            KeyspaceQueuePolicy::Multilevel,
+        );
         let handle = pool.handle();
         let limiter = yatp_keyspace_task_limiter(&handle);
         let reason = READ_POOL_REJECT_REASON_KEYSPACE_FULL;
@@ -3866,7 +3879,8 @@ mod tests {
                 },
                 ..keyspace_fairness_yatp_config()
             };
-            let pool = build_keyspace_fair_read_pool(&name, &config);
+            let pool =
+                build_keyspace_fair_read_pool(&name, &config, KeyspaceQueuePolicy::Multilevel);
             let handle = pool.handle();
             match &handle {
                 ReadPoolHandle::Yatp {
@@ -4011,12 +4025,20 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| build_keyspace_fair_read_pool(
                     "named-fair-invalid",
-                    &invalid
+                    &invalid,
+                    KeyspaceQueuePolicy::Multilevel,
                 ))
                 .is_err()
             );
         }
-        assert!(std::panic::catch_unwind(|| build_keyspace_fair_read_pool("", &valid)).is_err());
+        assert!(
+            std::panic::catch_unwind(|| build_keyspace_fair_read_pool(
+                "",
+                &valid,
+                KeyspaceQueuePolicy::Multilevel
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4897,6 +4919,7 @@ mod tests {
         let pool = build_keyspace_fair_read_pool(
             "named-fair-keyspace-routing",
             &keyspace_fairness_yatp_config(),
+            KeyspaceQueuePolicy::Multilevel,
         );
         let handle = pool.handle();
         let recorder = yatp_fairness_recorder(&handle);

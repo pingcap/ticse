@@ -211,6 +211,9 @@ response encoding run as one request on the keyspace-fair
 is no additional thread-count knob or CPU cap. The separate gRPC delegate path
 keeps its existing execution policy. Tokio drives network IO and handles initial
 request decoding and admission. The coprocessor limiter retains its policy.
+Within each keyspace, ready task slices run in FIFO order. Yielded or woken tasks
+join the tail. The worker does not apply multilevel priority based on accumulated
+query execution time. Keyspace fairness and cooperative time slicing still apply.
 
 The task owns its permit and tracker through encoding, and snapshot accounting
 until scan finishes. Prefetch and scan IO waits are cancellable. Started snapshot

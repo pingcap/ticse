@@ -327,10 +327,11 @@ The pool reuses the effective Tokio execution-thread count, including explicit
 `CloudWorker::new` test counts. Production derives that count from CPU quota times
 `thread-pool-size-factor`, with the existing clamp and integer conversion. The
 pool uses the shared 10 MiB read-pool stack default, fixed concurrency, Normal
-priority, equal keyspace weights and per-keyspace task admission. Scheduling IDs
-use the same start timestamp and request task ID as TiKV's read pool, so cop tasks
-from one query share multilevel execution history. Cancellation registrations
-remain independent. There is no global admission controller or per-keyspace CPU
+priority, equal keyspace weights and per-keyspace task admission. Within each
+keyspace, ready task slices run in FIFO order. Yielded or woken tasks join the
+tail, without multilevel demotion or query-history priority. Scheduling IDs still
+use the request start timestamp and task ID. Cancellation registrations remain
+independent. There is no global admission controller or per-keyspace CPU
 cap. The existing coprocessor limiter still bounds in-flight requests and memory.
 
 Each execution poll enters the worker Tokio runtime and scopes tracker and

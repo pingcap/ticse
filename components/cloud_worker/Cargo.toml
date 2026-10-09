@@ -78,3 +78,4 @@ kvengine = { workspace = true, features = ["testexport"] }
 rand = "0.8.3"
 tempfile = { workspace = true }
 test_util = { workspace = true }
+yatp = { workspace = true }
