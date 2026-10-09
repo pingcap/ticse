@@ -1317,6 +1317,9 @@ Why this matters.
 ## Configuration knobs with rationale
 rfstore exposes many configuration fields via `Config`.
 This section focuses on fields with non obvious impact.
+Unknown configuration fields are ignored at normal startup. Strict
+`--config-check` and `cse-ctl materialize-config` reject unknown fields, so
+removed settings must be deleted from their input files.
 
 Raft timing and elections.
 - `raft_base_tick_interval` sets the base tick for all timers.
@@ -1383,9 +1386,7 @@ Cold regions.
   after the downgrade propagates before replacing binaries. Regular and cold
   tick structures remain available under all policies; policy changes do not
   scan or wake peers in bulk.
-- `peer_idle_duration` and `idle_worker_tick_slow` are deprecated no-ops,
-  accepted in existing configuration files but omitted from serialized config.
-  With Cold disabled, all eligible peers keep normal base-interval ticks.
+- With Cold disabled, peers keep normal base-interval ticks.
 - Other `cold_region` fields require restart. The defaults are a 24-hour
   `max_ts_threshold`, 10-minute `store_down_grace_period`, and five-minute
   nominal `region_heartbeat_interval`, and 30-minute nominal

@@ -760,26 +760,12 @@ pub struct Config {
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
 
-    // Deprecated! The idle worker has been removed.
-    // Retained only to accept existing configuration files.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub peer_idle_duration: ReadableDuration,
-
     // Deprecated! This configuration no longer has any effect.
     // It is retained so old configuration files continue to be accepted.
     #[doc(hidden)]
     #[serde(skip_serializing)]
     #[online_config(skip)]
     pub ia_kv_size_discount: f64,
-
-    // Deprecated! The idle worker has been removed.
-    // Retained only to accept existing configuration files.
-    #[doc(hidden)]
-    #[serde(skip_serializing)]
-    #[online_config(skip)]
-    pub idle_worker_tick_slow: bool,
 
     // Enable kv engine meta persist by diff. Default is false.
     // NOTE: Not support change to disable once enabled.
@@ -950,9 +936,7 @@ impl Default for Config {
             startup_peer_per_batch: 10_000,
             startup_batch_region_threshold: 30_000,
             startup_batch_connected_threshold_percent: 90,
-            peer_idle_duration: ReadableDuration::secs(180),
             ia_kv_size_discount: 0.0,
-            idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             skip_storage_size_metrics_threshold: ReadableSize::mb(50),
@@ -1481,21 +1465,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_deprecated_idle_config_is_accepted_but_not_serialized() {
+    fn test_removed_idle_worker_config_keys_are_ignored() {
         let cfg: Config =
             toml::from_str("peer-idle-duration = '1s'\nidle-worker-tick-slow = false").unwrap();
-        assert_eq!(cfg.peer_idle_duration, ReadableDuration::secs(1));
-        assert!(!cfg.idle_worker_tick_slow);
-        assert!(cfg.diff(&Config::default()).is_empty());
+        assert_eq!(cfg, Config::default());
         let typed = cfg.typed();
-        assert_eq!(
-            typed["peer_idle_duration"],
-            online_config::ConfigValue::Skip
-        );
-        assert_eq!(
-            typed["idle_worker_tick_slow"],
-            online_config::ConfigValue::Skip
-        );
+        assert!(!typed.contains_key("peer_idle_duration"));
+        assert!(!typed.contains_key("idle_worker_tick_slow"));
         let serialized = toml::to_string(&cfg).unwrap();
         assert!(!serialized.contains("peer-idle-duration"));
         assert!(!serialized.contains("idle-worker-tick-slow"));

@@ -235,9 +235,7 @@ must leave more than ten minutes between successful policy propagation and
 binary replacement; this is an operational settling period rather than an
 in-process drain barrier. Changing the other cold-region fields online is
 rejected. The same policy values can also be set at startup. The policy
-controls Cold eligibility only. `peer_idle_duration` and
-`idle_worker_tick_slow` remain accepted for configuration compatibility but no
-longer affect scheduling. With Cold disabled, peers use normal base ticks.
+controls Cold eligibility only. With Cold disabled, peers use normal base ticks.
 
 ## Metrics
 
