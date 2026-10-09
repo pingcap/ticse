@@ -619,6 +619,9 @@ Shared pool specifics:
 - Existing shared resources must be imported into deployment state before a CSE
   upgrade. Dedicated task StatefulSets still use the startup-cached template.
 - Tasks are routed to a specific shared pod to preserve per-task state.
+- Scale-down requires a successful latest task query. Only valid task arrays
+  confirm absence; task-query deadlines include reading the response body.
+  A failed PodList skips scaling rather than authorizing PVC deletion from cache.
 - The pool scales based on total running tasks and per-pod capacity, defaulting to
   zero minimum replicas after all pods are idle for `shared_idle_pod_expire_sec`.
 - Deployment preserves `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`

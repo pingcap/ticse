@@ -500,17 +500,25 @@ impl WorkerScaler {
             timer.tick().await;
             self.clean_up_finished_workers().await;
             if self.config.shared_pool_enabled {
-                if let Err(err) = self.refresh_shared_pods().await {
-                    warn!("refresh shared pool pods failed: {}", err);
-                }
-                if let Err(err) = self.scale_shared_pool().await {
-                    warn!("scale shared pool failed: {}", err);
-                }
+                self.refresh_and_scale_shared_pool().await;
             }
             tick_cnt += 1;
             if tick_cnt % pvc_ticks == 0 {
                 self.clean_up_orphan_pvcs().await;
             }
+        }
+    }
+
+    /// Refresh worker states before scaling; a failed list must not use cached
+    /// pod state to authorize PVC deletion.
+    async fn refresh_and_scale_shared_pool(&self) {
+        match self.refresh_shared_pods().await {
+            Ok(()) => {
+                if let Err(err) = self.scale_shared_pool().await {
+                    warn!("scale shared pool failed: {}", err);
+                }
+            }
+            Err(err) => warn!("refresh shared pool pods failed: {}", err),
         }
     }
 
@@ -757,7 +765,8 @@ impl WorkerScaler {
         if !shared_pod.is_running {
             return false;
         }
-        if !shared_pod.is_healthy() {
+        // Scaling down deletes the PVC, so require a successful latest query.
+        if shared_pod.query_failures != 0 {
             return false;
         }
         let idle_duration = now_timestamp.saturating_sub(shared_pod.last_active_at);
@@ -1049,10 +1058,17 @@ impl WorkerScaler {
         let load_data_url = self.get_worker_tasks_url(worker_addr);
         let resp_body = if self.in_k8s {
             let uri = Uri::from_str(load_data_url.as_str()).unwrap();
-            let resp_fut = self.http_client.get(uri);
+            // Bound the body read too so one stalled worker cannot stop the
+            // maintenance loop from refreshing tasks and draining idle pods.
+            let resp_fut = async {
+                let resp = self.http_client.get(uri).await?;
+                let status = resp.status();
+                let body = hyper::body::to_bytes(resp.into_body()).await?;
+                Ok::<_, security::HttpClientError>((status, body))
+            };
             let timeout_dur = Duration::from_secs(5);
             let result = tokio::time::timeout(timeout_dur, resp_fut).await;
-            let resp = match result {
+            let (status, body) = match result {
                 Ok(Ok(resp)) => resp,
                 Ok(Err(err)) => {
                     warn!(
@@ -1065,17 +1081,6 @@ impl WorkerScaler {
                     warn!(
                         "pod task status request timeout: {} {} timeout {:?}",
                         worker_pod_name, load_data_url, timeout_dur
-                    );
-                    return None;
-                }
-            };
-            let status = resp.status();
-            let body = match hyper::body::to_bytes(resp.into_body()).await {
-                Ok(body) => body,
-                Err(err) => {
-                    warn!(
-                        "pod task status read body failed: {} {} err {:?}",
-                        worker_pod_name, load_data_url, err
                     );
                     return None;
                 }
@@ -1119,13 +1124,8 @@ impl WorkerScaler {
             output
         };
         let trimmed = resp_body.trim();
-        if trimmed.is_empty() || trimmed == "null" {
-            info!(
-                "pod task status empty response: {} {}",
-                worker_pod_name, load_data_url
-            );
-            return Some(Vec::new());
-        }
+        // Only a valid task array can confirm absence and retire bindings.
+        // Empty or null responses may come from a failed worker/exec request.
         let tasks: Vec<LoadTaskStates> = match serde_json::from_str(trimmed) {
             Ok(tasks) => tasks,
             Err(err) => {
@@ -1850,6 +1850,12 @@ fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfi
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        convert::TryFrom,
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
     use k8s_openapi::{
         api::core::v1::{Pod, PodCondition},
         apimachinery::pkg::apis::meta::v1::Time,
@@ -1864,139 +1870,291 @@ mod tests {
         shared_desired_replicas,
     };
 
-    // A mock API verifies that an existing deployment is only scaled and that
-    // missing shared resources never trigger a create request.
-    #[tokio::test]
-    async fn test_shared_pool_uses_external_deployment() {
-        use std::{
-            convert::TryFrom,
-            sync::{Arc, Mutex},
-        };
+    struct MockWorkerApi {
+        requests: Arc<Mutex<Vec<(hyper::Method, String, bytes::Bytes)>>>,
+        missing: Arc<Mutex<String>>,
+        replicas: Arc<Mutex<i64>>,
+        pods: Arc<Mutex<Vec<Pod>>>,
+        pod_list_error: Arc<Mutex<bool>>,
+        task_response: Arc<Mutex<Option<hyper::Body>>>,
+        worker_addr: String,
+        client: kube::Client,
+        server: tokio::task::JoinHandle<hyper::Result<()>>,
+    }
 
-        use hyper::{
-            Body, Response, Server,
-            service::{make_service_fn, service_fn},
-        };
-        use k8s_openapi::{api::apps::v1::StatefulSet, serde_json::json};
-        use kube::{Client, Config, api::Api};
-        use security::SecurityManager;
-
-        use super::WorkerScalerCore;
-
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let missing = Arc::new(Mutex::new(String::new()));
-        let service = make_service_fn({
-            let requests = requests.clone();
-            let missing = missing.clone();
-            move |_| {
+    impl MockWorkerApi {
+        fn start() -> Self {
+            use hyper::{
+                Body, Response, Server,
+                service::{make_service_fn, service_fn},
+            };
+            use k8s_openapi::serde_json::json;
+            use kube::{Client, Config};
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let missing = Arc::new(Mutex::new(String::new()));
+            let replicas = Arc::new(Mutex::new(0));
+            let pods = Arc::new(Mutex::new(vec![
+                serde_json::from_value::<Pod>(
+                    json!({"metadata": {"name": "ldw-shared-0"}, "status": {"phase": "Pending"}}),
+                )
+                .unwrap(),
+                serde_json::from_value::<Pod>(
+                    json!({"metadata": {"name": "ldw-shared-1"}, "status": {"phase": "Pending"}}),
+                )
+                .unwrap(),
+            ]));
+            let pod_list_error = Arc::new(Mutex::new(false));
+            let task_response = Arc::new(Mutex::new(None::<Body>));
+            let service = make_service_fn({
                 let requests = requests.clone();
                 let missing = missing.clone();
-                async move {
-                    Ok::<_, hyper::Error>(service_fn(move |request: hyper::Request<Body>| {
-                        let requests = requests.clone();
-                        let missing = missing.clone();
-                        async move {
-                            let method = request.method().clone();
-                            let path = request.uri().path().to_string();
-                            let body = hyper::body::to_bytes(request.into_body()).await?;
-                            requests.lock().unwrap().push((method, path.clone(), body));
-                            let missing = missing.lock().unwrap();
-                            let (status, body) = if !missing.is_empty()
-                                && path.contains(missing.as_str())
-                            {
-                                (
-                                    404,
-                                    json!({
-                                        "apiVersion": "v1", "kind": "Status", "status": "Failure",
-                                        "reason": "NotFound", "message": "ldw-shared is not deployed", "code": 404
-                                    }),
+                let replicas = replicas.clone();
+                let pods = pods.clone();
+                let pod_list_error = pod_list_error.clone();
+                let task_response = task_response.clone();
+                move |_| {
+                    let requests = requests.clone();
+                    let missing = missing.clone();
+                    let replicas = replicas.clone();
+                    let pods = pods.clone();
+                    let pod_list_error = pod_list_error.clone();
+                    let task_response = task_response.clone();
+                    async move {
+                        Ok::<_, hyper::Error>(service_fn(move |request: hyper::Request<Body>| {
+                            let requests = requests.clone();
+                            let missing = missing.clone();
+                            let replicas = replicas.clone();
+                            let pods = pods.clone();
+                            let pod_list_error = pod_list_error.clone();
+                            let task_response = task_response.clone();
+                            async move {
+                                let method = request.method().clone();
+                                let path = request.uri().path().to_string();
+                                let body = hyper::body::to_bytes(request.into_body()).await?;
+                                if method == hyper::Method::PATCH && path.ends_with("/scale") {
+                                    let patch: serde_json::Value =
+                                        serde_json::from_slice(&body).unwrap();
+                                    *replicas.lock().unwrap() =
+                                        patch["spec"]["replicas"].as_i64().unwrap();
+                                }
+                                requests.lock().unwrap().push((method, path.clone(), body));
+                                if path == "/load_data" {
+                                    return Ok(Response::new(
+                                        task_response.lock().unwrap().take().unwrap(),
+                                    ));
+                                }
+                                let missing = missing.lock().unwrap();
+                                let (status, body) = if path.ends_with("/pods")
+                                    && *pod_list_error.lock().unwrap()
+                                {
+                                    (
+                                        503,
+                                        json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "ServiceUnavailable", "message": "pod list unavailable", "code": 503}),
+                                    )
+                                } else if !missing.is_empty() && path.contains(missing.as_str()) {
+                                    (
+                                        404,
+                                        json!({
+                                            "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                                            "reason": "NotFound", "message": "ldw-shared is not deployed", "code": 404
+                                        }),
+                                    )
+                                } else if path.ends_with("/scale") {
+                                    (
+                                        200,
+                                        json!({"apiVersion": "autoscaling/v1", "kind": "Scale", "spec": {"replicas": *replicas.lock().unwrap()}}),
+                                    )
+                                } else if path.contains("/statefulsets/") {
+                                    (
+                                        200,
+                                        json!({
+                                            "apiVersion": "apps/v1", "kind": "StatefulSet",
+                                            "metadata": {"name": "ldw-shared"},
+                                            "spec": {"replicas": *replicas.lock().unwrap(), "serviceName": "ldw-shared", "selector": {}, "template": {}}
+                                        }),
+                                    )
+                                } else if path.ends_with("/pods") {
+                                    (
+                                        200,
+                                        json!({
+                                            "apiVersion": "v1", "kind": "PodList", "metadata": {},
+                                            "items": *pods.lock().unwrap()
+                                        }),
+                                    )
+                                } else {
+                                    (
+                                        200,
+                                        json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ldw-shared"}}),
+                                    )
+                                };
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(status)
+                                        .body(Body::from(body.to_string()))
+                                        .unwrap(),
                                 )
-                            } else if path.ends_with("/scale") {
-                                (
-                                    200,
-                                    json!({"apiVersion": "autoscaling/v1", "kind": "Scale", "spec": {"replicas": 2}}),
-                                )
-                            } else if path.contains("/statefulsets/") {
-                                (
-                                    200,
-                                    json!({
-                                        "apiVersion": "apps/v1", "kind": "StatefulSet",
-                                        "metadata": {"name": "ldw-shared"},
-                                        "spec": {"replicas": 0, "serviceName": "ldw-shared", "selector": {}, "template": {}}
-                                    }),
-                                )
-                            } else {
-                                (
-                                    200,
-                                    json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ldw-shared"}}),
-                                )
-                            };
-                            Ok::<_, hyper::Error>(
-                                Response::builder()
-                                    .status(status)
-                                    .body(Body::from(body.to_string()))
-                                    .unwrap(),
-                            )
-                        }
-                    }))
+                            }
+                        }))
+                    }
                 }
+            });
+            let server = Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(service);
+            let worker_addr = format!("http://{}/load_data", server.local_addr());
+            let client = Client::try_from(Config::new(
+                format!("http://{}", server.local_addr()).parse().unwrap(),
+            ))
+            .unwrap();
+            let server = tokio::spawn(server);
+            Self {
+                requests,
+                missing,
+                replicas,
+                pods,
+                pod_list_error,
+                task_response,
+                worker_addr,
+                client,
+                server,
             }
-        });
-        let server = Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(service);
-        let client = Client::try_from(Config::new(
-            format!("http://{}", server.local_addr()).parse().unwrap(),
-        ))
-        .unwrap();
-        let server = tokio::spawn(server);
-        let security_mgr =
-            Arc::new(SecurityManager::new(&security::SecurityConfig::default()).unwrap());
-        let scaler = WorkerScaler {
-            core: Arc::new(WorkerScalerCore {
-                sts_template: StatefulSet::default(),
-                sts_api: Api::namespaced(client.clone(), "tidb-serverless"),
-                svc_api: Api::namespaced(client.clone(), "tidb-serverless"),
-                pvc_api: Api::namespaced(client.clone(), "tidb-serverless"),
-                pod_api: Api::namespaced(client, "tidb-serverless"),
-                config: WorkerScalerConfig {
-                    shared_pool_enabled: true,
-                    shared_min_replicas: 2,
-                    ..Default::default()
-                },
-                cluster_id: 1,
-                in_k8s: true,
-                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
-                pods_map: Default::default(),
-                shared_pods: Default::default(),
-                shared_task_map: Default::default(),
-                security_mgr,
-            }),
-        };
+        }
 
+        fn scaler(&self, config: WorkerScalerConfig) -> WorkerScaler {
+            use k8s_openapi::api::apps::v1::StatefulSet;
+            use kube::api::Api;
+            use security::SecurityManager;
+            let security_mgr =
+                Arc::new(SecurityManager::new(&security::SecurityConfig::default()).unwrap());
+            WorkerScaler {
+                core: Arc::new(super::WorkerScalerCore {
+                    sts_template: StatefulSet::default(),
+                    sts_api: Api::namespaced(self.client.clone(), "tidb-serverless"),
+                    svc_api: Api::namespaced(self.client.clone(), "tidb-serverless"),
+                    pvc_api: Api::namespaced(self.client.clone(), "tidb-serverless"),
+                    pod_api: Api::namespaced(self.client.clone(), "tidb-serverless"),
+                    config,
+                    cluster_id: 1,
+                    in_k8s: true,
+                    http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                    pods_map: Default::default(),
+                    shared_pods: Default::default(),
+                    shared_task_map: Default::default(),
+                    security_mgr,
+                }),
+            }
+        }
+    }
+
+    impl Drop for MockWorkerApi {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shared_pool_uses_external_deployment() {
+        let api = MockWorkerApi::start();
+        let scaler = api.scaler(WorkerScalerConfig {
+            shared_pool_enabled: true,
+            shared_min_replicas: 2,
+            ..Default::default()
+        });
         scaler.ensure_shared_pool_resources().await.unwrap();
         {
-            let requests = requests.lock().unwrap();
+            let requests = api.requests.lock().unwrap();
             assert_eq!(requests.len(), 3);
             assert_eq!(requests[0].0, hyper::Method::GET);
             assert_eq!(requests[1].0, hyper::Method::GET);
             assert_eq!(requests[2].0, hyper::Method::PATCH);
             assert!(requests[2].1.ends_with("/statefulsets/ldw-shared/scale"));
             let patch: serde_json::Value = serde_json::from_slice(&requests[2].2).unwrap();
-            assert_eq!(patch, json!({"spec": {"replicas": 2}}));
+            assert_eq!(patch, serde_json::json!({"spec": {"replicas": 2}}));
         }
         for resource in ["statefulsets", "services"] {
-            requests.lock().unwrap().clear();
-            *missing.lock().unwrap() = resource.to_string();
+            api.requests.lock().unwrap().clear();
+            *api.missing.lock().unwrap() = resource.to_string();
             let error = scaler.ensure_shared_pool_resources().await.unwrap_err();
             assert!(matches!(error, kube::Error::Api(error) if error.code == 404));
             assert!(
-                requests
+                api.requests
                     .lock()
                     .unwrap()
                     .iter()
                     .all(|(method, ..)| method == hyper::Method::GET)
             );
         }
-        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_worker_task_query_rejects_invalid_and_stalled_bodies() {
+        let api = MockWorkerApi::start();
+        let scaler = api.scaler(WorkerScalerConfig::default());
+        for body in ["", "null", "{invalid"] {
+            *api.task_response.lock().unwrap() = Some(hyper::Body::from(body));
+            assert!(
+                scaler
+                    .get_pod_task_states("ldw-shared-1", &api.worker_addr)
+                    .await
+                    .is_none()
+            );
+        }
+        *api.task_response.lock().unwrap() = Some(hyper::Body::from("[]"));
+        assert!(
+            scaler
+                .get_pod_task_states("ldw-shared-1", &api.worker_addr)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let (mut sender, body) = hyper::Body::channel();
+        *api.task_response.lock().unwrap() = Some(body);
+        let (query, sent) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(7),
+                scaler.get_pod_task_states("ldw-shared-1", &api.worker_addr)
+            ),
+            sender.send_data(bytes::Bytes::from_static(b"[")),
+        );
+        sent.unwrap();
+        assert!(
+            query
+                .expect("body read must finish within its deadline")
+                .is_none()
+        );
+        drop(sender);
+        *api.task_response.lock().unwrap() = Some(hyper::Body::from("[]"));
+        assert!(
+            scaler
+                .get_pod_task_states("ldw-shared-1", &api.worker_addr)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_shared_pool_skips_scaling_after_pod_list_failure() {
+        let api = MockWorkerApi::start();
+        api.pods.lock().unwrap()[1].status.as_mut().unwrap().phase = Some("Running".to_string());
+        let scaler = api.scaler(WorkerScalerConfig {
+            shared_pool_enabled: true,
+            ..Default::default()
+        });
+        *api.replicas.lock().unwrap() = 2;
+        *api.pod_list_error.lock().unwrap() = true;
+        scaler.shared_pods.insert(
+            "ldw-shared-1".to_string(),
+            Arc::new(tokio::sync::RwLock::new(SharedWorkerPod {
+                is_running: true,
+                last_active_at: chrono::Utc::now().timestamp() - 601,
+                ..Default::default()
+            })),
+        );
+        scaler.refresh_and_scale_shared_pool().await;
+        assert_eq!(*api.replicas.lock().unwrap(), 2);
+        let requests = api.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].1.ends_with("/pods"));
+        assert_eq!(requests[0].0, hyper::Method::GET);
     }
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
@@ -2194,6 +2352,17 @@ mod tests {
         };
         assert!(WorkerScaler::can_scale_down_shared_pod(
             &ready_to_scale_down_pod,
+            now_ts,
+            idle_expire
+        ));
+
+        let query_failed_pod = SharedWorkerPod {
+            query_failures: 1,
+            ..ready_to_scale_down_pod
+        };
+        assert!(query_failed_pod.is_healthy());
+        assert!(!WorkerScaler::can_scale_down_shared_pod(
+            &query_failed_pod,
             now_ts,
             idle_expire
         ));

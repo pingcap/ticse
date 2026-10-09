@@ -93,8 +93,13 @@ Scale-up:
 Scale-down:
 - If the desired replicas is smaller than the current replica count, the scaler evaluates pods from the
   highest ordinal downward.
-- A pod is eligible for scale-down only when it is running and healthy, and it has zero running tasks,
+- A pod is eligible for scale-down only when it is running with a successful latest task query, and it has zero running tasks,
   zero idle tasks, and has stayed idle for at least `shared-idle-pod-expire-sec`.
 - Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
 - The pool is never scaled below `shared-min-replicas`. When `shared-min-replicas = 0`, this allows
   scale-to-zero after all shared pods are idle for `shared-idle-pod-expire-sec`.
+
+Worker task queries must return a valid JSON array, including `[]` for an empty
+worker, within a 5-second deadline covering response headers and body. Empty,
+`null`, invalid or stalled responses are query failures. A failed PodList skips
+scaling; failed worker queries prevent deleting that pod's PVC.
