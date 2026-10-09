@@ -553,6 +553,16 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        io_capacity_observer: cloud_server::spawn_io_capacity_observer(
+            ctx.dfs.get_runtime(),
+            ctx.config.io_capacity.enabled,
+            if ctx.config.data_dir.is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(&ctx.config.data_dir)]
+            },
+            Vec::new(),
+        ),
         rep_handle,
         resource_metering_workers: vec![recorder_worker, reporter_worker],
     };
@@ -560,6 +570,9 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    if let Some(observer) = svc_handles.io_capacity_observer {
+        observer.abort();
+    }
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
         if force {
@@ -1076,6 +1089,8 @@ pub struct Config {
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
     pub resource_metering: resource_metering::Config,
     pub black_list: BlackListConfigWithReqTypes,
+    /// Observes the disk backing `data_dir`; requires a restart to change.
+    pub io_capacity: tikv::storage::config::IoCapacityConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -1130,6 +1145,7 @@ impl Default for Config {
             memory_profile_auto_dump: Default::default(),
             resource_metering: Default::default(),
             black_list: BlackListConfigWithReqTypes::default(),
+            io_capacity: Default::default(),
         }
     }
 }
@@ -1208,6 +1224,7 @@ impl Config {
 }
 
 struct ServiceHandles {
+    io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
     rep_handle: Option<thread::JoinHandle<()>>,
     resource_metering_workers: Vec<Box<dyn Stop>>,
 }
@@ -1269,6 +1286,16 @@ mod tests {
 
         let cfg: Config = toml::from_str("cop-topn-max-pushdown-rows = 12345").unwrap();
         assert_eq!(cfg.cop_topn_max_pushdown_rows, 12_345);
+    }
+
+    #[test]
+    fn test_io_capacity_config() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.io_capacity.enabled);
+        let cfg: Config = toml::from_str("[io-capacity]\nenabled = false").unwrap();
+        assert!(!cfg.io_capacity.enabled);
+        let cfg: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(!cfg.io_capacity.enabled);
     }
 
     #[test]

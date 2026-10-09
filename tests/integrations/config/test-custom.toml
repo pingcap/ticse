@@ -146,6 +146,9 @@ hard-region-l0table-size-limit = "256MB"
 max-region-speed-limit = "60MB"
 min-region-speed-limit = "10MB"
 
+[storage.io-capacity]
+enabled = false
+
 [storage.io-rate-limit]
 max-bytes-per-sec = "1000MB"
 mode = "all-io"
