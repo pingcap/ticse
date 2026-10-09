@@ -574,6 +574,17 @@ Where it matters.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
 
+### Leader-transfer admission
+
+Leader-transfer admission is Store-global and serializes sampling with its
+decision across Region workers. A full read pool rejects new attempts; otherwise
+latch pressure permits an initial probe, then one attempt per observed advance
+in completed queued write stages. Progress is coalesced, never banked. This is
+not a time-based rate limit or a capacity estimate, and sustained read-pool
+saturation can still block incoming transfers. Snapshot/sender validation runs
+before admission; an admitted lock-persistence fence does not consume another
+probe at its ACK. See `StorageLeaderTransferAdmission` in `tikv_server.rs`.
+
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
 for the regular YATP read pool. Unary coprocessor work may run for up to 5ms

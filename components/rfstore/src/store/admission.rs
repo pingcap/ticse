@@ -3,11 +3,12 @@
 
 use std::sync::Arc;
 
-/// Store-level capacity admission consulted before accepting a transferred
-/// leader.
+/// Store-level admission consulted before accepting a transferred leader.
 pub trait LeaderTransferAdmission: Send + Sync {
-    /// Returns a stable rejection reason when the store should not receive a
-    /// leader.
+    /// Checks an otherwise valid pre-transfer attempt. Returning `None` may
+    /// consume a Store-wide probe allowance; do not call this for diagnostics
+    /// or recheck it while acknowledging the same transfer's persistence fence.
+    /// A successful check does not guarantee that Raft completes the transfer.
     fn reject_reason(&self) -> Option<&'static str>;
 }
 

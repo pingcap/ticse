@@ -45,10 +45,10 @@ fn test_production_leader_transfer_admission_is_installed() {
     assert!(cluster.all_stores_have_leader_transfer_admission());
 }
 
-/// A rejected fence ACK must leave the PD transfer operator pending until the
-/// Store becomes admissible, after which the retry must preserve the lock.
+/// Retry ordinary admission, then finish the admitted lock-persistence fence
+/// even if Store pressure returns after the pre-transfer ACK.
 #[test]
-fn test_transfer_leader_fence_admission_retry_persists_locks() {
+fn test_transfer_leader_admission_retry_finishes_fence_under_pressure() {
     test_util::init_log_for_test();
 
     struct ToggleAdmission {
@@ -110,8 +110,7 @@ fn test_transfer_leader_fence_admission_retry_persists_locks() {
         .insert(vec![(Key::from_raw(&key), lock)])
         .unwrap();
 
-    // The target applies the fence but withholds its ACK while the Store is
-    // blocked, so PD must keep the transfer operator pending.
+    // Reject the ordinary pre-transfer before any lock-persistence fence starts.
     cluster
         .get_pd_client()
         .transfer_leader(region.id, target.clone(), vec![]);
@@ -122,10 +121,18 @@ fn test_transfer_leader_fence_admission_retry_persists_locks() {
     );
     assert!(checks.load(Ordering::Relaxed) > 0);
 
-    // Once admission recovers, the existing TillSuccess operator retry must
-    // complete the transfer and the fenced lock must be in storage.
+    // Once the target ACKs a retry, restore pressure while the source prepares
+    // the lock log, before it proposes the fence. The admitted transfer must
+    // finish without consuming a second allowance at the fence ACK.
+    let pressure = blocked.clone();
+    fail::cfg_callback("invalidate_locks_before_transfer_leader", move || {
+        pressure.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    defer!(fail::remove("invalidate_locks_before_transfer_leader"));
     blocked.store(false, Ordering::Relaxed);
     assert!(cluster.wait_leader(region.id, target, Duration::from_secs(10)));
+    assert!(blocked.load(Ordering::Relaxed));
     let (storage_locks, has_remain) = scan_locks_from_storage(&cluster, &region, None, None, 10);
     assert!(!has_remain);
     assert!(storage_locks.iter().any(|(_, lock)| lock.ts == 10.into()));
