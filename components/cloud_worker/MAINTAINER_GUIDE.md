@@ -635,8 +635,10 @@ Shared pool specifics:
   scale-down. Snapshot updates, new bindings and scale-down are serialized.
 - `shared_pool_enabled` controls only new shared admission. Disabled pools keep
   existing routing and prefix cleanup; new tasks use local or dedicated workers.
-- Disabled pools continue serving existing tasks but keep their replica count;
-  automatic scale-down remains enabled only for pools admitting new tasks.
+- A disabled pool drains to zero, ignoring `shared_min_replicas`, one empty pod
+  at a time from the highest ordinal after the idle timeout. Running tasks,
+  retained task results and failed task queries prevent scale-down. A missing
+  shared StatefulSet is allowed only when admission is disabled.
 - Deployment preserves `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`
   so Kubernetes deletes PVCs for scaled-down replicas. The scaler leaves the
   StatefulSet and Service in place; dedicated workers still use the startup template.

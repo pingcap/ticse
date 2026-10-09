@@ -123,14 +123,15 @@ Scale-down:
   zero idle tasks, no remaining task bindings (including pending client init),
   and has stayed idle for at least `shared-idle-pod-expire-sec`.
 - Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
-- The pool is never scaled below `shared-min-replicas`. When `shared-min-replicas = 0`, this allows
+- An enabled pool is never scaled below `shared-min-replicas`. When `shared-min-replicas = 0`, this allows
   scale-to-zero after all shared pods are idle for `shared-idle-pod-expire-sec`.
 
 Disabling shared admission:
 - After restart, the scaler reloads task-to-pod bindings and continues discovering shared pods.
   Existing task requests and task-prefix cancellation continue using the original workers.
-- New tasks run locally or on dedicated workers. Automatic shared scaling is disabled;
-  existing replicas, the StatefulSet and Service remain in place.
+- New tasks run locally or on dedicated workers. Shared scale-up and the warm-pool minimum are disabled.
+- The existing scale-down safety checks drain the pool to zero after tasks and retained results are removed
+  and the idle timeout expires. The StatefulSet and Service remain owned by deployment.
 - Clusters without a shared StatefulSet can run with shared admission disabled.
 - Keep the scaler's `patch statefulsets/scale` permission while draining. Set only
   `shared-pool-enabled = false`; `worker-scaler.run` must remain enabled.

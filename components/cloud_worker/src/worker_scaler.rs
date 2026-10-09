@@ -263,8 +263,8 @@ pub struct WorkerScalerConfig {
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
     pub sts_configs: Vec<StsConfig>,
-    /// Admit new tasks to the shared pool. Existing task ownership is preserved
-    /// regardless of whether shared admission is enabled.
+    /// Admit new tasks to the shared pool. Existing tasks are always recovered
+    /// and served, and a disabled pool drains to zero replicas.
     pub shared_pool_enabled: bool,
     pub shared_pool_name: String,
     pub shared_min_replicas: usize,
@@ -367,6 +367,11 @@ impl WorkerScalerConfig {
 }
 
 fn shared_desired_replicas(config: &WorkerScalerConfig, total_running_tasks: usize) -> usize {
+    if !config.shared_pool_enabled {
+        // Drain only empty, idle pods; scale-down checks still protect tasks
+        // and retained results even though the disabled pool targets zero.
+        return 0;
+    }
     let scale_up_tasks = config
         .shared_scale_up_tasks_per_pod
         .max(1)
@@ -925,9 +930,6 @@ impl WorkerScaler {
     }
 
     async fn scale_shared_pool(&self) -> kube::Result<()> {
-        if !self.config.shared_pool_enabled {
-            return Ok(());
-        }
         let Ok(_pool_lock) = self.shared_pool_lock.try_lock() else {
             return Ok(());
         };
@@ -936,7 +938,13 @@ impl WorkerScaler {
             return Ok(());
         }
         let shared_name = self.config.shared_pool_name.clone();
-        let sts = self.sts_api.get(&shared_name).await?;
+        let sts = match self.sts_api.get(&shared_name).await {
+            Ok(sts) => sts,
+            Err(kube::Error::Api(err)) if !self.config.shared_pool_enabled && err.code == 404 => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
         let current_replicas = sts
             .spec
             .as_ref()
@@ -1001,7 +1009,7 @@ impl WorkerScaler {
         }
 
         let mut target = current_replicas.saturating_sub(1);
-        if target < self.config.shared_min_replicas {
+        if self.config.shared_pool_enabled && target < self.config.shared_min_replicas {
             target = self.config.shared_min_replicas;
         }
         if target < current_replicas {
@@ -2853,6 +2861,130 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_disabled_shared_pool_drains_after_task_cleanup() {
+        let api = MockWorkerApi::start();
+        let dir = tempfile::tempdir().unwrap();
+        let scaler = api.scaler(
+            WorkerScalerConfig {
+                shared_pool_enabled: false,
+                shared_min_replicas: 2,
+                ..Default::default()
+            },
+            dir.path(),
+        );
+        *api.replicas.lock().unwrap() = 2;
+        for pod in api.pods.lock().unwrap().iter_mut() {
+            pod.status.as_mut().unwrap().phase = Some("Running".to_string());
+        }
+        let manager = load_data_manager(&scaler, dir.path());
+        let mut task = LoadTaskStates {
+            task_id: "existing-task".to_string(),
+            ..Default::default()
+        };
+        scaler
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(Some(if pod == "ldw-shared-1" {
+                    vec![task.clone()]
+                } else {
+                    vec![]
+                }))
+            })
+            .await
+            .unwrap();
+        let addr = scaler
+            .get_worker_addr_by_task_id(&task.task_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Existing imports keep their route; disabled admission rejects new shared
+        // tasks.
+        assert_task_requests(&manager, hyper::StatusCode::FOUND, Some(&addr)).await;
+        assert!(matches!(
+            scaler.assign_shared_worker("new-task").await,
+            Err(crate::error::Error::CheckError(_))
+        ));
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*api.replicas.lock().unwrap(), 2);
+
+        // Retained results also protect the pod until worker cleanup removes them.
+        task.finished = true;
+        scaler
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(Some(if pod == "ldw-shared-1" {
+                    vec![task.clone()]
+                } else {
+                    vec![]
+                }))
+            })
+            .await
+            .unwrap();
+        assert_task_requests(&manager, hyper::StatusCode::FOUND, Some(&addr)).await;
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*api.replicas.lock().unwrap(), 2);
+        scaler
+            .refresh_shared_pods_with(|_, _| std::future::ready(Some(vec![])))
+            .await
+            .unwrap();
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*api.replicas.lock().unwrap(), 2);
+
+        // A failed latest task query still blocks drain after the idle timeout.
+        let now = chrono::Utc::now().timestamp();
+        for pod in scaler.shared_pods.iter() {
+            pod.value().write().await.last_active_at =
+                now - scaler.config.shared_idle_pod_expire_sec - 1;
+        }
+        scaler
+            .refresh_shared_pods_with(|pod, _| {
+                std::future::ready(if pod == "ldw-shared-1" {
+                    None
+                } else {
+                    Some(vec![])
+                })
+            })
+            .await
+            .unwrap();
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*api.replicas.lock().unwrap(), 2);
+
+        // Once both pods are empty and queryable, drain ignores min=2.
+        scaler
+            .refresh_shared_pods_with(|_, _| std::future::ready(Some(vec![])))
+            .await
+            .unwrap();
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*api.replicas.lock().unwrap(), 1);
+        scaler.scale_shared_pool().await.unwrap();
+        assert_eq!(*api.replicas.lock().unwrap(), 0);
+        for (method, path, body) in api.requests.lock().unwrap().iter() {
+            if method != hyper::Method::GET {
+                assert_eq!(method, hyper::Method::PATCH);
+                assert!(path.ends_with("/statefulsets/ldw-shared/scale"));
+                let patch: serde_json::Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(patch.as_object().unwrap().len(), 1);
+                assert_eq!(patch["spec"].as_object().unwrap().len(), 1);
+            }
+        }
+
+        // Absent deployment resources are harmless only with admission disabled.
+        *api.missing.lock().unwrap() = "statefulsets".to_string();
+        api.pods.lock().unwrap().clear();
+        scaler.refresh_shared_pods().await.unwrap();
+        scaler.scale_shared_pool().await.unwrap();
+        api.requests.lock().unwrap().clear();
+        scaler.delete_by_task_id_prefix("no-matching-task").await;
+        assert_eq!(api.requests.lock().unwrap().len(), 2);
+        assert!(
+            api.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, ..)| method == hyper::Method::GET)
+        );
+    }
+
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
         format!("{}-ldw-{}-0", pvc_template_name, task_id)
     }
@@ -3107,6 +3239,7 @@ mod tests {
     #[test]
     fn test_shared_desired_replicas_allows_scale_to_zero() {
         let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
             shared_min_replicas: 0,
             shared_max_replicas: 64,
             shared_scale_up_tasks_per_pod: 16,
@@ -3122,7 +3255,10 @@ mod tests {
 
     #[test]
     fn test_shared_desired_replicas_defaults_to_scale_to_zero() {
-        let mut config = WorkerScalerConfig::default();
+        let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
+            ..Default::default()
+        };
         config.normalize_shared_pool_config();
 
         assert_eq!(shared_desired_replicas(&config, 0), 0);
@@ -3132,6 +3268,7 @@ mod tests {
     #[test]
     fn test_shared_desired_replicas_supports_configured_warm_pool() {
         let mut config = WorkerScalerConfig {
+            shared_pool_enabled: true,
             shared_min_replicas: 1,
             ..Default::default()
         };
@@ -3139,6 +3276,19 @@ mod tests {
 
         assert_eq!(shared_desired_replicas(&config, 0), 1);
         assert_eq!(shared_desired_replicas(&config, 1), 1);
+    }
+
+    #[test]
+    fn test_shared_desired_replicas_disabled_pool_targets_zero() {
+        let config = WorkerScalerConfig {
+            shared_pool_enabled: false,
+            shared_min_replicas: 2,
+            ..Default::default()
+        };
+
+        for running_tasks in [0, 1, 128] {
+            assert_eq!(shared_desired_replicas(&config, running_tasks), 0);
+        }
     }
 
     #[test]
