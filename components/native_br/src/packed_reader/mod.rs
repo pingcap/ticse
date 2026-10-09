@@ -324,6 +324,7 @@ impl PackedBackupReader {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::SstOnly,
+            prepare_on_caller: false,
             read_columnar: false,
             meta_file_cache: new_meta_file_cache(0),
             columnar_meta_cache: ColumnarMetaCache::default(),

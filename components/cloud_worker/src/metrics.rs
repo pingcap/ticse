@@ -21,6 +21,7 @@ make_static_metric! {
         prefetch_timeout,
         process_timeout,
         process_error,
+        cancelled,
         delegate_error,
         response_encode_error,
         response_send_error,

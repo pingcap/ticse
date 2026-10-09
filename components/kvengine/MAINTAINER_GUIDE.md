@@ -446,6 +446,12 @@ Why:
   if it changes. Otherwise a concurrent switch can pair an old sequence with a
   new empty writable generation, whose zero watermark cannot reveal that write.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
+- `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
+  scheduler while entering the DFS runtime for each poll. Otherwise preparation
+  runs on DFS tasks. A caller using this mode must drain started preparation
+  before releasing request memory and admission: txn-file loads and IA-meta
+  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
+  caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 

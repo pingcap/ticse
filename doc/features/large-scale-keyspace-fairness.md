@@ -1,6 +1,6 @@
 # Bounded keyspace fairness
 
-The unified read pool and write scheduler share
+The unified read pool, write scheduler and HTTP coprocessor worker share
 `YatpKeyspaceFairQueue`. Its active-set mode isolates heavy keyspaces without
 allocating a fair-queue group for every tenant that recently sent a request.
 
@@ -12,6 +12,7 @@ Set `max-active-keyspaces = K` in the relevant pool's fairness configuration:
 | --- | --- |
 | Unified read pool | `readpool.unified.keyspace-fairness.max-active-keyspaces` |
 | Write scheduler | `storage.scheduler-keyspace-fairness.max-active-keyspaces` |
+| HTTP coprocessor worker | `coprocessor-fairness.max-active-keyspaces` |
 
 The default, `0`, preserves one group per keyspace. Values from 2 through 32
 select at most K active members and `S = floor(K / 2)` shared lanes; 16 is a
@@ -31,8 +32,8 @@ persistent classifier entry; existing admission state still tracks in-flight
 tasks. Routing reads an `ArcSwap` snapshot sorted by keyspace ID.
 
 Each lane is an ordinary fair-queue group. Its inner queue retains multilevel
-ordering for both reads and writes. Keyspaces sharing a lane have no individual
-fairness guarantee.
+ordering for reads and writes, and FIFO for the HTTP coprocessor worker.
+Keyspaces sharing a lane have no individual fairness guarantee.
 
 With S backlogged lanes and b backlogged dedicated groups, the lanes receive
 `S / (S + b)` of steady service. For K = 16 and S = 8, one or two dedicated

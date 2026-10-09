@@ -67,6 +67,7 @@ impl SimulatorReadPool {
             "Internal YATP simulator running thread count",
         )?;
         let read_pool = ReadPool::Yatp {
+            pool_name: "yatp-sim".into(),
             pool,
             keyspace_fair_queue,
             fairness_use_wall_time: Arc::new(AtomicBool::new(
