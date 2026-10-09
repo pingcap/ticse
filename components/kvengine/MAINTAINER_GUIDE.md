@@ -1451,21 +1451,20 @@ Why:
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
 - A new remote miss must fit the live small-queue capacity; otherwise it fails
-  before remote IO. Admitted reads use a separate read budget, and returned
-  handles/slices retain their memory permits. [Read admission](src/ia/manager.rs)
-  uses FIFO eviction when cached memory is needed.
+  before remote IO. Admitted reads use a separate read budget. [Read admission]
+  (src/ia/manager.rs) uses FIFO eviction when cached memory is needed.
 - Remote-read memory admission starts at the configured small queue cap plus
   the larger of one full small queue or the fixed concurrent-read buffer. The
   extra queue-sized headroom guarantees that one largest legal item can finish
   loading and trigger eviction even when the small queue is full. Admission
   grows when a capacity update applies a memory-cap increase but remains
-  at its high-water mark after decreases; active S3-FIFO trimming enforces the
+  at its high-water mark after decreases; normal S3-FIFO trimming enforces the
   lower live cache cap without revoking in-use permits.
 - Dropping a DFS segment-read waiter requests cancellation of its spawned
   download. The task owns its concurrency permits, memory reservation and IO
   charge until it actually stops. Successful reads commit the charge. Failed or
-  cancelled reads refund it. Completed results carry the memory permit with
-  the bytes until cache admission or drop, even if cancellation races completion.
+  cancelled reads refund it. Completed results carry the memory permit until
+  cache admission or drop, even if cancellation races completion.
 - Runtime disk control is cloud-worker opt-in; [S3-FIFO](src/ia/queue.rs) remains
   the owner of promotion, save completion and logical removal. Generation-fenced
   saves are cancellable before IO and generation-fenced; same-key cleanup blocks

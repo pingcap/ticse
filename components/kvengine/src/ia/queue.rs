@@ -155,15 +155,6 @@ impl S3FifoHandle {
         Ok(())
     }
 
-    pub(crate) async fn trim_memory_for_read(&self, cap: i64) -> Result<()> {
-        let (done, wait) = tokio::sync::oneshot::channel();
-        self.task_tx
-            .send(FifoTask::TrimMemoryForRead(cap, done))
-            .map_err(|err| Error::IaMgr(format!("trim memory for read: {err:?}")))?;
-        wait.await
-            .map_err(|err| Error::IaMgr(format!("trim memory completion: {err:?}")))
-    }
-
     pub(crate) fn cleanup_orphan(&self, ident: FileSegmentIdent) -> Result<()> {
         // GC runs on a dedicated synchronous thread. Acknowledge each owner
         // check so a large scan cannot fill the FIFO channel with orphan jobs.
@@ -220,7 +211,6 @@ enum FifoTask {
         insert_main: bool,
     },
     TrimToCapacity,
-    TrimMemoryForRead(i64, tokio::sync::oneshot::Sender<()>),
     FinishRestore(Arc<AtomicBool>),
     SavedToMainStore(
         FileSegmentIdent,
@@ -259,9 +249,6 @@ impl fmt::Debug for FifoTask {
                 .field("ident", ident)
                 .field("insert_main", insert_main)
                 .finish(),
-            FifoTask::TrimMemoryForRead(cap, _) => {
-                f.debug_tuple("TrimMemoryForRead").field(cap).finish()
-            }
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
             FifoTask::SavedToMainStore(ident, ..) => f
@@ -349,10 +336,6 @@ impl S3Fifo {
                     debug!("read"; "ident" => %ident, "pos" => ?pos);
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
-                FifoTask::TrimMemoryForRead(cap, done) => {
-                    self.trim_memory_for_read(cap);
-                    let _ = done.send(());
-                }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::SavedToMainStore(
                     ident,
@@ -531,26 +514,6 @@ impl S3Fifo {
         if !blocked && !self.queue_state.main_queue_is_empty() {
             let _ = self.task_tx.send(FifoTask::DrainDisk(generation));
         }
-    }
-
-    fn trim_memory_for_read(&mut self, cap: i64) {
-        let mut removals = Vec::new();
-        while self
-            .queue_state
-            .small_queue
-            .total_size
-            .load(Ordering::Relaxed)
-            > cap
-        {
-            let Some((ident, meta)) = self.queue_state.small_queue.pop() else {
-                break;
-            };
-            if !self.evict_item(ident, &mut removals) {
-                self.queue_state.reinsert_small_front(ident, meta);
-                break;
-            }
-        }
-        self.spawn_remove_from_main_store_batch(removals);
     }
 
     fn trim_small_queue(&mut self) {

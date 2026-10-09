@@ -654,14 +654,13 @@ impl<'a> ReadAt<'a> {
         self.offset + self.buf.len() as u64
     }
 
-    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, data: &Arc<InMemSegmentData>) {
-        let seg_data = data.bytes();
+    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, seg_data: &Bytes) {
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
         if self.need_segment_handle {
-            let handle = SegmentHandle::from_bytes(ident.file_id, data.owned_bytes());
+            let handle = SegmentHandle::from_bytes(ident.file_id, seg_data.clone());
             self.set_handle(handle);
         }
         if !self.buf.is_empty() {
@@ -1255,7 +1254,7 @@ impl IaManagerCore {
             data
         };
 
-        read_at.read_from_segment_bytes(ident, &data);
+        read_at.read_from_segment_bytes(ident, data.bytes());
         collect_ia_remote_read_stats.miss();
         Ok(())
     }
@@ -1366,27 +1365,9 @@ impl IaManagerCore {
             .clone()
             .acquire_many_owned(permits);
         tokio::pin!(acquire);
-        let cache_headroom = self
-            .local_segment_memory_cap()
-            .saturating_sub(segment_bytes as i64);
-        let permit = if cache_headroom < self.small_queue_cap.load(Ordering::Relaxed) {
-            // A whole-file uncached read may need part of the small queue's
-            // budget. Ask its existing owner to evict while waiting, including
-            // entries admitted by reads that were already in flight.
-            loop {
-                tokio::select! {
-                    biased;
-                    permit = &mut acquire => break permit,
-                    result = async {
-                        self.fifo.trim_memory_for_read(cache_headroom).await?;
-                        tikv_util::retry::sleep_async(self.opts.io_rate_limiter_refill_period).await;
-                        Ok::<_, Error>(())
-                    } => result?,
-                }
-            }
-        } else {
-            acquire.await
-        }.map_err(|err| Error::IaMgr(format!("IA segment memory limiter closed: {err:?}")))?;
+        let permit = acquire
+            .await
+            .map_err(|err| Error::IaMgr(format!("IA segment memory limiter closed: {err:?}")))?;
 
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION
             .observe(wait_start.saturating_elapsed().as_secs_f64());
@@ -1470,7 +1451,7 @@ impl IaManagerCore {
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                read_at.read_from_segment_bytes(ident, data);
+                read_at.read_from_segment_bytes(ident, data.bytes());
                 Some(())
             }
             FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at)?,
@@ -3385,7 +3366,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_memory_resize_preserves_uncached_reads_and_handle_admission() {
+    fn test_memory_resize_preserves_legacy_oversized_read_failure() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
         let options = runtime_ia_options(2, 40, vec![]).build().unwrap();
@@ -3430,7 +3411,7 @@ pub mod tests {
             mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
             assert_eq!(mgr.cache_queue_capacities(), (1, 40));
             assert_eq!(mgr.segments.memory_size(), 0);
-            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 4);
+            assert_eq!(mgr.local_segment_memory_limiter.available_permits(), 8);
             assert_eq!(old.read(0, 4).unwrap().as_ref(), b"aaaa");
             assert_eq!(mgr.disk_cache_status(), mode);
 

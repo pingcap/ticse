@@ -132,26 +132,12 @@ pub struct InMemSegmentData {
     _memory_permit: OwnedSemaphorePermit,
 }
 
-struct AdmittedSegmentBytes(Arc<InMemSegmentData>);
-
-impl AsRef<[u8]> for AdmittedSegmentBytes {
-    fn as_ref(&self) -> &[u8] {
-        &self.0.data
-    }
-}
-
 impl InMemSegmentData {
     pub(crate) fn new(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
         Self {
             data,
             _memory_permit: memory_permit,
         }
-    }
-
-    /// Return bytes that retain read admission through handles and their
-    /// slices.
-    pub(crate) fn owned_bytes(self: &Arc<Self>) -> Bytes {
-        Bytes::from_owner(AdmittedSegmentBytes(self.clone()))
     }
 
     /// Returns the cached segment bytes.
