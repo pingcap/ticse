@@ -476,8 +476,7 @@ impl DiskCleanupCoordinator {
         let Some(reservation) = self.try_reserve(ident) else {
             return false;
         };
-        reservation.submit(generation);
-        true
+        reservation.submit(generation)
     }
 
     pub(crate) fn try_reserve(&self, ident: FileSegmentIdent) -> Option<CleanupReservation> {
@@ -571,7 +570,6 @@ impl DiskCleanupCoordinator {
         }
     }
 
-    #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn idle(&self) -> bool {
         let queue = self.inner.queue.lock();
         queue.pending.is_empty() && self.inner.inflight.load(Ordering::Acquire) == 0
@@ -1117,14 +1115,22 @@ impl IaManagerCore {
             return true;
         }
         let _ = self.set_disk_cache_enabled(false);
-        let wait = async {
-            let ((), cleanup) = tokio::join!(
-                self.disk_cache.wait_for_saves(),
-                self.disk_cache.cleanup.shutdown(deadline)
-            );
-            cleanup
-        };
-        tokio::time::timeout(deadline, wait).await.unwrap_or(false)
+        let drained = tokio::time::timeout(deadline, async {
+            self.disk_cache.wait_for_saves().await;
+            loop {
+                let fifo_pending = self.fifo.flush_tasks().await?;
+                if fifo_pending == 0 && self.disk_cache.cleanup.idle() {
+                    return Ok::<(), Error>(());
+                }
+                tikv_util::retry::sleep_async(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        if !matches!(drained, Ok(Ok(()))) {
+            let _ = self.disk_cache.cleanup.shutdown(Duration::ZERO).await;
+            return false;
+        }
+        self.disk_cache.cleanup.shutdown(deadline).await
     }
 
     pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
@@ -2045,6 +2051,15 @@ pub(crate) struct SegmentDataContext {
 }
 
 impl SegmentDataContext {
+    #[inline]
+    pub(crate) fn set_segment_data(
+        &self,
+        ident: FileSegmentIdent,
+        segment_data: FileSegmentData,
+    ) -> Option<FileSegmentData> {
+        self.segments.set_segment_data(ident, segment_data)
+    }
+
     #[inline]
     pub(crate) fn set_segment_data_from_mem_to_store(
         &self,
@@ -3467,6 +3482,21 @@ pub mod tests {
             FileSegmentData::in_memory(Bytes::from_static(b"data"), permit),
         );
         mgr.fifo.read(ident, true).unwrap();
+        let persisted = FileSegmentIdent::new(2, 0, 1);
+        mgr.main_store
+            .save(
+                persisted.file_id,
+                &persisted.local_filename(),
+                Bytes::from_static(b"o"),
+            )
+            .unwrap();
+        mgr.segments
+            .set_segment_data(persisted, FileSegmentData::InStore);
+        mgr.fifo.read(persisted, true).unwrap();
+        let flush_mgr = mgr.clone();
+        mgr.runtime_handle()
+            .block_on(async move { flush_mgr.fifo.flush_tasks().await })
+            .unwrap();
         let test_mgr = mgr.clone();
         mgr.runtime_handle().block_on(async move {
             tokio::time::timeout(Duration::from_secs(2), async {
@@ -3478,14 +3508,15 @@ pub mod tests {
             .unwrap();
             assert!(test_mgr.shutdown_disk_cache(Duration::from_secs(2)).await);
             test_mgr.flush_tasks(Duration::from_secs(2)).await.unwrap();
-            assert_eq!(test_mgr.io_limiter.local_write_total_bytes_consumed(), 0);
+            // The persisted one-byte entry is deleted during drain; the
+            // cancelled save must not add another write charge.
+            assert_eq!(test_mgr.io_limiter.local_write_total_bytes_consumed(), 1);
             assert_eq!(test_mgr.local_segment_memory_limiter.available_permits(), 8);
-            assert_eq!(
-                std::fs::read_dir(&test_mgr.main_store_paths()[0])
-                    .unwrap()
-                    .count(),
-                0
-            );
+            let files = std::fs::read_dir(&test_mgr.main_store_paths()[0])
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            assert_eq!(files.len(), 0, "remaining files: {files:?}");
             test_mgr.set_disk_cache_enabled(true).unwrap_err();
         });
 

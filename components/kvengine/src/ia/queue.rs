@@ -174,8 +174,8 @@ impl S3FifoHandle {
     }
 }
 
-#[cfg(any(test, feature = "testexport"))]
 impl S3FifoHandle {
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) async fn get_item(&self, ident: FileSegmentIdent) -> Result<Option<QueueItem>> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let cb = Box::new(move |x| {
@@ -229,7 +229,6 @@ enum FifoTask {
         ident: FileSegmentIdent,
         cb: Box<dyn FnOnce(Option<QueueItem>) + Send>,
     },
-    #[cfg(any(test, feature = "testexport"))]
     Flush(Box<dyn FnOnce(usize /* pending_tasks */) + Send>),
 }
 
@@ -272,7 +271,6 @@ impl fmt::Debug for FifoTask {
             FifoTask::GetItem { ident, cb: _ } => {
                 f.debug_struct("GetItem").field("ident", ident).finish()
             }
-            #[cfg(any(test, feature = "testexport"))]
             FifoTask::Flush(..) => f.debug_struct("Flush").finish(),
         }
     }
@@ -375,7 +373,6 @@ impl S3Fifo {
                 FifoTask::GetItem { ident, cb } => {
                     cb(self.get_item(ident));
                 }
-                #[cfg(any(test, feature = "testexport"))]
                 FifoTask::Flush(cb) => cb(self.pending_tasks()),
             }
         }
@@ -426,8 +423,13 @@ impl S3Fifo {
                     };
                     self.queue_state.remove(ident);
                     let removed = self.segment_data_ctx.remove_segment_data(ident);
-                    debug_assert!(matches!(removed, Some(FileSegmentData::InStore)));
-                    reservation.submit(self.disk_cache.generation());
+                    debug_assert!(matches!(&removed, Some(FileSegmentData::InStore)));
+                    if !reservation.submit(self.disk_cache.generation()) {
+                        if let Some(removed) = removed {
+                            self.segment_data_ctx.set_segment_data(ident, removed);
+                        }
+                        self.queue_state.insert_main(ident);
+                    }
                 }
                 Some(FileSegmentData::InMem(_)) | None => {
                     self.queue_state.remove(ident);
@@ -505,8 +507,16 @@ impl S3Fifo {
                 break;
             };
             let removed = self.segment_data_ctx.remove_segment_data(ident);
-            debug_assert!(matches!(removed, Some(FileSegmentData::InStore)));
-            reservation.submit(generation);
+            debug_assert!(matches!(&removed, Some(FileSegmentData::InStore)));
+            if !reservation.submit(generation) {
+                if let Some(removed) = removed {
+                    self.segment_data_ctx.set_segment_data(ident, removed);
+                }
+                remaining.push((ident, meta));
+                blocked = true;
+                remaining.extend(batch);
+                break;
+            }
         }
         for (ident, meta) in remaining.into_iter().rev() {
             self.queue_state.reinsert_main_front(ident, meta);
@@ -566,8 +576,13 @@ impl S3Fifo {
                         return false;
                     };
                     let removed = self.segment_data_ctx.remove_segment_data(ident);
-                    debug_assert!(matches!(removed, Some(FileSegmentData::InStore)));
-                    reservation.submit(self.disk_cache.generation());
+                    debug_assert!(matches!(&removed, Some(FileSegmentData::InStore)));
+                    if !reservation.submit(self.disk_cache.generation()) {
+                        if let Some(removed) = removed {
+                            self.segment_data_ctx.set_segment_data(ident, removed);
+                        }
+                        return false;
+                    }
                 }
             }
             return true;
@@ -851,8 +866,8 @@ impl S3Fifo {
     }
 }
 
-#[cfg(any(test, feature = "testexport"))]
 impl S3Fifo {
+    #[cfg(any(test, feature = "testexport"))]
     fn get_item(&self, ident: FileSegmentIdent) -> Option<QueueItem> {
         self.queue_state.get_item(ident)
     }
