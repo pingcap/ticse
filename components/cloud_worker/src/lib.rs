@@ -262,6 +262,7 @@ fn start_server_impl(
         let worker_scaler = thread_pool
             .block_on(WorkerScaler::new(
                 &scaler_cfg,
+                Path::new(&config.data_dir),
                 cluster_id,
                 security_mgr.clone(),
             ))

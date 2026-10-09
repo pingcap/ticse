@@ -39,13 +39,19 @@ shared-idle-pod-expire-sec = 600
 - The `worker-max-cores` specifies the maximum cores for the `load-data-worker` pod.
 - The `expire-seconds` specifies the expiration time for the `load-data-worker` pod, if the pod is not used for `expire-seconds`, we will delete the pod.
 - The `worker-count-limit` limits the max running `load-data-worker` pods.
-- The `shared-pool-enabled` toggles the shared load-data worker pool for small tasks.
+- The `shared-pool-enabled` controls whether new small tasks enter the shared pool.
+  Existing shared tasks remain discoverable and routable after disabling it and restarting `tikv-api`.
 - The `shared-pool-name` sets the StatefulSet and Service name for the shared pool.
 - The `shared-min-replicas` and `shared-max-replicas` bound the shared pool size. The
   default `shared-min-replicas = 0` allows the shared pool to scale to zero when it is idle.
 - The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
 - The `shared-max-tasks-per-pod` is the soft cap for concurrently running tasks per shared pod.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
+
+When `worker-scaler.run = true`, set the top-level `data-dir` to a directory on a
+persistent volume. Only one scaler may be active, including during upgrades;
+Pod replacement must reuse that volume. The scaler stores shared task ownership
+in `data-dir/shared-worker-routes.json`, scoped to the cluster, namespace and pool.
 
 ## Implementation
 
@@ -71,15 +77,35 @@ delete the stateful-set and the pvc. The shared pool is scaled up and down indep
 
 The deployment system (aws-shared-cd) must provision the shared StatefulSet
 (`shared-pool-name`) and its headless Service before starting `tikv-api`. It owns
-images, pod resources, placement, environment variables and PVC templates. Import
-existing shared resources into deployment state before upgrading CSE; the scaler
-returns a Kubernetes error if either resource is missing and never creates them.
+images, pod resources, placement, environment variables and PVC templates. When
+shared admission is enabled, the scaler returns a Kubernetes error if either
+resource is missing and never creates them.
 `shared-sts-config` is no longer used; configure the shared pod spec in deployment.
 The deployment must leave replicas to the scaler, which writes only the StatefulSet
 `scale` subresource. Dedicated task workers still use `template-sts-name`.
 
 The shared pool is a StatefulSet (`shared-pool-name`) with a headless Service. Each task is pinned to a
 specific shared pod so task state stays consistent across requests.
+
+Shared task routing:
+- A new task's binding is written and synced before returning its worker redirect.
+  Retries reuse that binding even if the worker is unavailable; they never create
+  a replacement task locally or on another worker.
+- Normal startup loads the route file without waiting for worker task queries.
+  Query failures do not prevent lookups or initialization of unrelated tasks.
+- When the file is absent, the scaler first imports a complete worker snapshot,
+  accounting for every StatefulSet replica. Until this succeeds, unknown-task
+  GET/init return HTTP 503; known imported routes remain usable.
+  During the first upgrade from an in-memory scaler, let clients with earlier
+  redirects finish worker init before allowing new imports: those pending
+  assignments are not yet present in worker snapshots.
+- Corrupt or mismatched files fail startup. A route commit failure blocks routing
+  until the scaler restarts and reloads its last complete file; do not delete the
+  file to bypass this protection.
+- Polling removes an assignment only after the worker has reported the task and
+  a later successful query confirms its cleanup. Pod disappearance or an empty
+  snapshot before client init cannot release the binding. An abandoned init
+  reservation is retained conservatively and can keep its pod from draining.
 
 Scale-up:
 - The worker scaler periodically refreshes shared pod status and aggregates running tasks across the pool.
@@ -94,10 +120,20 @@ Scale-down:
 - If the desired replicas is smaller than the current replica count, the scaler evaluates pods from the
   highest ordinal downward.
 - A pod is eligible for scale-down only when it is running with a successful latest task query, and it has zero running tasks,
-  zero idle tasks, and has stayed idle for at least `shared-idle-pod-expire-sec`.
+  zero idle tasks, no remaining task bindings (including pending client init),
+  and has stayed idle for at least `shared-idle-pod-expire-sec`.
 - Shared StatefulSet sets `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`, so PVCs for scaled-down replicas are cleaned up by Kubernetes.
 - The pool is never scaled below `shared-min-replicas`. When `shared-min-replicas = 0`, this allows
   scale-to-zero after all shared pods are idle for `shared-idle-pod-expire-sec`.
+
+Disabling shared admission:
+- After restart, the scaler reloads task-to-pod bindings and continues discovering shared pods.
+  Existing task requests and task-prefix cancellation continue using the original workers.
+- New tasks run locally or on dedicated workers. Automatic shared scaling is disabled;
+  existing replicas, the StatefulSet and Service remain in place.
+- Clusters without a shared StatefulSet can run with shared admission disabled.
+- Keep the scaler's `patch statefulsets/scale` permission while draining. Set only
+  `shared-pool-enabled = false`; `worker-scaler.run` must remain enabled.
 
 Worker task queries must return a valid JSON array, including `[]` for an empty
 worker, within a 5-second deadline covering response headers and body. Empty,

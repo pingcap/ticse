@@ -614,18 +614,32 @@ Why a StatefulSet:
 Shared pool specifics:
 - aws-shared-cd provisions the StatefulSet and headless Service before `tikv-api`
   starts and owns images, resources, placement, environment and PVC templates.
-- The scaler requires both resources to exist and only patches the StatefulSet
-  `scale` subresource. Missing resources are errors, never recreated by CSE.
-- Existing shared resources must be imported into deployment state before a CSE
-  upgrade. Dedicated task StatefulSets still use the startup-cached template.
+- With admission enabled, both resources must exist. The scaler only patches
+  the StatefulSet `scale` subresource and never recreates deployment resources.
 - Tasks are routed to a specific shared pod to preserve per-task state.
 - Scale-down requires a successful latest task query. Only valid task arrays
   confirm absence; task-query deadlines include reading the response body.
   A failed PodList skips scaling rather than authorizing PVC deletion from cache.
 - The pool scales based on total running tasks and per-pod capacity, defaulting to
   zero minimum replicas after all pods are idle for `shared_idle_pod_expire_sec`.
+- Shared task assignments live in `data_dir/shared-worker-routes.json`, which
+  requires one active scaler and the same persistent volume across restarts.
+  Bindings are synced before a redirect is returned; pod health never changes
+  their ownership. Normal startup loads the file without querying workers.
+- Without a route file, a complete scan imports existing tasks before a miss
+  permits a new task. Invalid files fail startup; failed commits block routing
+  until restart rather than silently using incomplete assignments.
+- Polling retires a binding only after observing its task and later confirming
+  its removal on that worker. Pod disappearance and unobserved client-init
+  reservations retain bindings; abandoned reservations conservatively prevent
+  scale-down. Snapshot updates, new bindings and scale-down are serialized.
+- `shared_pool_enabled` controls only new shared admission. Disabled pools keep
+  existing routing and prefix cleanup; new tasks use local or dedicated workers.
+- Disabled pools continue serving existing tasks but keep their replica count;
+  automatic scale-down remains enabled only for pools admitting new tasks.
 - Deployment preserves `persistentVolumeClaimRetentionPolicy.whenScaled=Delete`
-  so Kubernetes deletes PVCs for scaled-down replicas.
+  so Kubernetes deletes PVCs for scaled-down replicas. The scaler leaves the
+  StatefulSet and Service in place; dedicated workers still use the startup template.
 
 ### Per-task volume layout
 
