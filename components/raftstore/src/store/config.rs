@@ -338,8 +338,6 @@ pub struct Config {
     /// When mem-table is empty and applied to last index,
     /// if no kv raft log entries exceeds this value, gc will be triggered.
     pub raft_log_gc_no_kv_count: u64,
-    /// Whether to tick slower in idle worker.
-    pub idle_worker_tick_slow: bool,
 
     /// Whether to enable kv engine meta diff.
     pub enable_kv_engine_meta_diff: bool,
@@ -472,7 +470,6 @@ impl Default for Config {
             // TODO: make its value reasonable
             check_peers_availability_interval: ReadableDuration::secs(30),
             ia_kv_size_discount: 0.0,
-            idle_worker_tick_slow: true,
             enable_kv_engine_meta_diff: true,
             kv_engine_meta_diff_rewrite_percent: 20,
             raft_worker_max_batch_size: ReadableSize::mb(1),
