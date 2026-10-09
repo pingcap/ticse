@@ -419,8 +419,13 @@ pub struct Config {
     pub reserve_space: ReadableSize,
     #[online_config(skip)]
     pub reserve_raft_space: ReadableSize,
+    /// Ingest and restore reject available space below both this threshold and
+    /// `low_space_threshold_max`. Percentages use the latest disk capacity.
     #[online_config(skip)]
     pub low_space_threshold: AbsoluteOrPercentSize,
+    /// Absolute upper bound on the ingest and restore low-space threshold.
+    #[online_config(skip)]
+    pub low_space_threshold_max: ReadableSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
     /// Interval to batch async region-level resolve-lock requests.
@@ -456,6 +461,8 @@ pub struct Config {
     // TODO: Do not support online config currently.
     #[online_config(submodule)]
     pub block_cache: BlockCacheConfig,
+    #[online_config(skip)]
+    pub io_capacity: IoCapacityConfig,
     #[online_config(submodule)]
     pub io_rate_limit: IoRateLimitConfig,
     #[online_config(submodule)]
@@ -488,7 +495,8 @@ impl Default for Config {
             resolved_locks_allowed_origins: "*".to_owned(),
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
-            low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
+            low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+            low_space_threshold_max: ReadableSize::gb(200),
             enable_async_apply_prewrite: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
@@ -500,6 +508,7 @@ impl Default for Config {
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
             block_cache: BlockCacheConfig::default(),
+            io_capacity: IoCapacityConfig::default(),
             io_rate_limit: IoRateLimitConfig::default(),
             background_error_recovery_window: ReadableDuration::hours(1),
             max_ts: MaxTsConfig::default(),
@@ -808,6 +817,21 @@ impl BlockCacheConfig {
     }
 }
 
+/// Configuration for read-only cloud I/O capacity observation.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct IoCapacityConfig {
+    /// Enables the observer at process startup. Changes require a restart.
+    pub enabled: bool,
+}
+
+impl Default for IoCapacityConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1070,6 +1094,13 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        assert!(cfg.io_capacity.enabled);
+        assert!(toml::from_str::<IoCapacityConfig>("").unwrap().enabled);
+        assert!(
+            !toml::from_str::<IoCapacityConfig>("enabled = false")
+                .unwrap()
+                .enabled
+        );
         assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
         assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
         cfg.validate().unwrap();

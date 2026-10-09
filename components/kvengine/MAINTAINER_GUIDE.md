@@ -424,6 +424,12 @@ Why:
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
+- `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
+  scheduler while entering the DFS runtime for each poll. Otherwise preparation
+  runs on DFS tasks. A caller using this mode must drain started preparation
+  before releasing request memory and admission: txn-file loads and IA-meta
+  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
+  caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -1645,8 +1651,11 @@ Why:
 
 ### 25.3 Low Space Threshold
 
-- Engine tracks available space and can reject operations
-  when below the threshold.
+- Ingest and restore admission require available space below both the configured
+  threshold (default 10%) and `storage.low-space-threshold-max` (default 200 GiB).
+  Local and follower checks share the same strict comparison; percentage
+  thresholds use the latest reported capacity so
+  online disk expansion does not leave a startup-sized threshold behind.
 - Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
   automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
   uses the engine's latest available-space snapshot.

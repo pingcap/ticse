@@ -37,7 +37,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext, KvEngineConfig,
+    KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
@@ -435,6 +435,25 @@ impl TikvServer {
             store_limiter,
             master_key,
             security_mgr.clone(),
+        );
+        let mut io_capacity_data_paths = vec![Self::kv_engine_path(&config)];
+        io_capacity_data_paths.extend(config.kvengine.extra_dirs.iter().map(PathBuf::from));
+        let mut io_capacity_raft_paths = vec![PathBuf::from(&config.raft_store.raftdb_path)];
+        io_capacity_raft_paths.extend(
+            [
+                &config.rfengine.wal_sync_dir,
+                &config.rfengine.wal_secondary_dir,
+            ]
+            .iter()
+            .copied()
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from),
+        );
+        let _ = crate::spawn_io_capacity_observer(
+            dfs.get_runtime(),
+            config.storage.io_capacity.enabled,
+            io_capacity_data_paths,
+            io_capacity_raft_paths,
         );
         if config.raft_store.cold_region.policy != ColdRegionPolicy::Disabled {
             let max_leader_lease = config.raft_store.raft_store_max_leader_lease.0;
@@ -1202,7 +1221,6 @@ impl TikvServer {
         } else {
             Box::new(server.transport())
         };
-        let transport_idle = Box::new(server.transport_idle());
         let split_config_manager =
             SplitConfigManager::new(Arc::new(VersionTrack::new(self.config.split.clone())));
         cfg_controller.register(
@@ -1218,7 +1236,6 @@ impl TikvServer {
         node.start(
             self.raw_engines.clone(),
             transport,
-            transport_idle,
             pd_worker,
             txn_file_lock_resolve_scheduler,
             store_meta.clone(),
@@ -1688,11 +1705,8 @@ impl TikvServer {
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
         kv_opts.fts_build_options = conf.kvengine.fts_build_options;
 
-        kv_opts.low_space_threshold = conf
-            .storage
-            .low_space_threshold
-            .as_disks_size(&kv_opts.local_dirs)
-            .ctx("get_disks_stats")?;
+        kv_opts.low_space_threshold = conf.storage.low_space_threshold;
+        kv_opts.low_space_threshold_max = conf.storage.low_space_threshold_max;
         kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);

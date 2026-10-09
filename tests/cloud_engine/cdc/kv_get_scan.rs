@@ -108,6 +108,7 @@ fn test_replication_worker_kv_get_and_scan(#[case] lazy_load_shards: bool) {
         .unwrap();
 
     let mut worker_conf = cloud_worker::Config::default();
+    worker_conf.io_capacity.enabled = false;
     worker_conf.addr = format!("127.0.0.1:{worker_port}");
     worker_conf.pd = PdConfig::new(cluster.pd_endpoints().to_vec());
     worker_conf.dfs = dfs_config.clone();
