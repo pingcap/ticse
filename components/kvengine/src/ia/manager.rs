@@ -488,14 +488,18 @@ impl DiskCleanupCoordinator {
         if queue.pending.contains(&ident) {
             return None;
         }
+        let oversized_alone = self.inner.max_pending_bytes > 0
+            && queue.pending.is_empty()
+            && ident.size() > self.inner.max_pending_bytes;
         queue.pending.insert(ident);
         let over_files = queue.pending.len() > self.inner.max_pending_files;
-        let over_bytes = self
-            .inner
-            .pending_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(ident.size())
-            > self.inner.max_pending_bytes;
+        let over_bytes = !oversized_alone
+            && self
+                .inner
+                .pending_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(ident.size())
+                > self.inner.max_pending_bytes;
         if over_files || over_bytes {
             queue.pending.remove(&ident);
             return None;

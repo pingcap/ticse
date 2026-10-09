@@ -6,7 +6,7 @@ use std::{
     ops,
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
 };
 
@@ -23,6 +23,8 @@ pub const TABLE_META_LOCAL_FILE_SUFFIX: &str = "meta";
 
 pub const SEGMENT_LOCAL_FILE_SUFFIX: &str = "seg";
 pub const SEGMENT_LOCAL_FILE_DOT_SUFFIX: &str = ".seg";
+
+static NEXT_IN_MEM_SEGMENT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 /// The identifier of a file segment.
 #[repr(C)]
@@ -130,6 +132,7 @@ impl FileSegmentData {
 pub struct InMemSegmentData {
     data: Bytes,
     _memory_permit: OwnedSemaphorePermit,
+    owner: u64,
 }
 
 impl InMemSegmentData {
@@ -137,7 +140,12 @@ impl InMemSegmentData {
         Self {
             data,
             _memory_permit: memory_permit,
+            owner: NEXT_IN_MEM_SEGMENT_OWNER.fetch_add(1, Ordering::Relaxed),
         }
+    }
+
+    pub(crate) fn owner_token(&self) -> u64 {
+        self.owner
     }
 
     /// Returns the cached segment bytes.

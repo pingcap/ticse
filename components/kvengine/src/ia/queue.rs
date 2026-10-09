@@ -214,9 +214,9 @@ enum FifoTask {
     FinishRestore(Arc<AtomicBool>),
     SavedToMainStore(
         FileSegmentIdent,
-        u64,  // save generation
-        bool, // save succeeded
-        Arc<InMemSegmentData>,
+        u64,     // save generation
+        bool,    // save succeeded
+        u64,     // expected in-memory owner
         Arc<()>, // task counter
     ),
     CleanupFinished(FileSegmentIdent),
@@ -341,10 +341,10 @@ impl S3Fifo {
                     ident,
                     generation,
                     succeeded,
-                    expected_data,
+                    expected_owner,
                     _task_counter,
                 ) => {
-                    self.post_move_item_to_store(ident, generation, succeeded, expected_data);
+                    self.post_move_item_to_store(ident, generation, succeeded, expected_owner);
                 }
                 FifoTask::CleanupFinished(ident) => {
                     self.cleanup.finish(ident);
@@ -640,6 +640,7 @@ impl S3Fifo {
             let control = self.disk_cache.clone();
             let limiter = self.io_limiter.clone();
             let runtime = self.runtime.clone();
+            let expected_owner = data.owner_token();
             self.runtime.spawn(async move {
                 let charge = tokio::select! {
                     biased;
@@ -682,7 +683,11 @@ impl S3Fifo {
                     false
                 };
                 if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(
-                    ident, generation, succeeded, data, task_counter,
+                    ident,
+                    generation,
+                    succeeded,
+                    expected_owner,
+                    task_counter,
                 )) {
                     warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
                 }
@@ -713,7 +718,7 @@ impl S3Fifo {
                 ident,
                 generation,
                 res.is_ok(),
-                data,
+                data.owner_token(),
                 task_counter,
             )) {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
@@ -763,13 +768,14 @@ impl S3Fifo {
         ident: FileSegmentIdent,
         generation: u64,
         succeeded: bool,
-        expected_data: Arc<InMemSegmentData>,
+        expected_owner: u64,
     ) {
         self.saves_inflight.remove(&ident);
         let current = self.segment_data_ctx.get_segment_data(ident);
         let same_data = matches!(
             &current,
-            Some(FileSegmentData::InMem(data)) if Arc::ptr_eq(data, &expected_data)
+            Some(FileSegmentData::InMem(data))
+                if data.owner_token() == expected_owner
         );
         if !same_data {
             // A cancelled old save must not evict a newer read of the same key.
@@ -1267,12 +1273,12 @@ mod tests {
     }
 
     fn finish_save(fifo: &mut S3Fifo) -> bool {
-        let FifoTask::SavedToMainStore(ident, generation, succeeded, data, _counter) =
+        let FifoTask::SavedToMainStore(ident, generation, succeeded, owner, _counter) =
             fifo.task_rx.recv_timeout(Duration::from_secs(2)).unwrap()
         else {
             panic!("expected save completion")
         };
-        fifo.post_move_item_to_store(ident, generation, succeeded, data);
+        fifo.post_move_item_to_store(ident, generation, succeeded, owner);
         succeeded
     }
 
@@ -1310,11 +1316,18 @@ mod tests {
         assert_eq!(admission.available_permits(), 7);
         fifo.disk_cache.set_enabled(true);
         release_tx.send(()).unwrap();
-        assert!(!finish_save(&mut fifo));
+        runtime.block_on(wait_for(|| admission.available_permits() == 8));
+        let FifoTask::SavedToMainStore(ident, generation, succeeded, owner, _counter) =
+            fifo.task_rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected save completion")
+        };
+        assert!(!succeeded);
         assert_eq!(admission.available_permits(), 8);
-        assert!(fifo.saves_inflight.is_empty());
         assert!(fifo.disk_cache.generation() > old_generation);
         assert!(!ctx.contains_main_store(ident).unwrap());
+        fifo.post_move_item_to_store(ident, generation, succeeded, owner);
+        assert!(fifo.saves_inflight.is_empty());
     }
 
     #[test]
@@ -1355,7 +1368,7 @@ mod tests {
         };
         fifo.queue_state.insert_main(ident);
         fifo.saves_inflight.insert(ident);
-        fifo.post_move_item_to_store(ident, 0, false, old);
+        fifo.post_move_item_to_store(ident, 0, false, old.owner_token());
         let Some(FileSegmentData::InMem(current)) = ctx.get_segment_data(ident) else {
             panic!("new cache was removed")
         };
@@ -1395,7 +1408,7 @@ mod tests {
         fifo.queue_state.insert_main(ident);
         fifo.saves_inflight.insert(ident);
         let generation = fifo.disk_cache.set_enabled(false);
-        fifo.post_move_item_to_store(ident, 0, true, data);
+        fifo.post_move_item_to_store(ident, 0, true, data.owner_token());
         assert!(matches!(
             ctx.get_segment_data(ident),
             Some(FileSegmentData::InStore)
@@ -1409,6 +1422,31 @@ mod tests {
         runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
         assert!(ctx.get_segment_data(ident).is_none());
         assert!(fifo.get_item(ident).is_none());
+    }
+
+    #[test]
+    fn test_runtime_cleanup_admits_oversized_file_when_idle() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let completion = CleanupCompletionSink::default();
+        let cleanup = DiskCleanupCoordinator::new(
+            ctx.clone(),
+            IaIoRateLimiter::unlimited(),
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            completion.clone(),
+            4,
+            1,
+        );
+        let ident = FileSegmentIdent::new(42, 0, 10);
+        ctx.save_to_main_store(ident, Bytes::from_static(b"0123456789"))
+            .unwrap();
+
+        let reservation = cleanup.try_reserve(ident).unwrap();
+        reservation.submit(0);
+        assert!(cleanup.contains(ident));
+        assert!(cleanup.try_reserve(test_ident(20)).is_none());
+        runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
+        runtime.block_on(wait_for(|| cleanup.idle()));
     }
 
     #[test]
