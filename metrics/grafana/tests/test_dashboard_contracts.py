@@ -283,6 +283,28 @@ class DashboardContractsTest(unittest.TestCase):
             )
         )
 
+    def test_worker_sync_ia_reads_show_cumulative_totals_per_instance(self):
+        for path, process_selector in (
+            (DETAILS_JSON, 'job=~"coprocessor-worker"'),
+            (SERVERLESS_WORKER_JSON, 'container="cop-worker"'),
+        ):
+            with self.subTest(dashboard=path.name):
+                row = find_row(load_dashboard(path), "Cloud Worker Service")
+                panel = find_graph_panel(row, "Worker Synchronous IA Reads")
+                expressions = target_expressions(panel)
+                self.assertTrue(
+                    expressions_match(
+                        expressions,
+                        (
+                            "kv_engine_ia_cop_worker_sync_read_total",
+                            'instance=~"$worker_instance"',
+                            process_selector,
+                            "by (instance)",
+                        ),
+                        ("rate(", "increase(", "keyspace_id", 'name="cop-worker"'),
+                    )
+                )
+
     def test_serverless_worker_resource_panels_use_container_limits(self):
         dashboard = load_dashboard(SERVERLESS_WORKER_JSON)
         worker_service_row = find_row(dashboard, "Cloud Worker Service")
