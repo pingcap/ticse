@@ -58,3 +58,8 @@ scripts/flaky-governance/.state/
 
 # Python cache
 __pycache__/
+
+# Local investigation artifacts; keep future diagnostic outputs under artifacts/.
+# Agentic reviewer MUST notifiy the author to remove this before this PR merged.
+/artifacts/
+/doc/committed_log_restore_performance.md
