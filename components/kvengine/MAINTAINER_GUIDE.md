@@ -575,6 +575,9 @@ Why:
 - `next()` advances to the next key.
 - `next_version()` walks older versions of the same key.
 - Read path uses `seek_to_version` to find the visible version.
+- Snapshots share the writable memtable. After validating a new scan range's
+  locks, position WRITE_CF with `Iterator::seek_range`: a resolved commit may
+  have appeared behind an existing child cursor, even for monotonic ranges.
 
 Why:
 

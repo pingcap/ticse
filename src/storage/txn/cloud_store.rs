@@ -1645,13 +1645,13 @@ impl CloudStoreScanner {
                 &mut self.met_newer_ts_data,
             )
             .await?;
-        if self
-            .iter
-            .set_range(self.lower_bound.clone(), self.upper_bound.clone())
-            .await
-        {
-            self.stats.write.seek += 1;
-        }
+        // Lock resolution can insert a committed version behind a reused
+        // memtable cursor. Refresh every write source after validating locks,
+        // even when the new range follows the previous one monotonically.
+        self.iter
+            .seek_range(self.lower_bound.clone(), self.upper_bound.clone())
+            .await;
+        self.stats.write.seek += 1;
         // Positioning can discover a newer version before the first next().
         if self.iter.met_newer_ts() {
             mark_met_newer_ts_data(&mut self.met_newer_ts_data);
@@ -4435,6 +4435,195 @@ mod tests {
                         WRITE_COUNT
                     );
                 }
+            }
+        }
+    }
+
+    #[maybe_async::both]
+    async fn scanner_for_reused_range_test(engine: &TestEngine, desc: bool) -> CloudStoreScanner {
+        let kb = engine.key_builder();
+        let (lower, upper) = if desc { (29, 30) } else { (10, 11) };
+        CloudStoreScanner::new(
+            engine.get_shard(1).unwrap().new_snap_access(),
+            desc,
+            false,
+            TsSet::Empty,
+            TsSet::Empty,
+            20,
+            Some(Key::from_raw(&kb.i_to_outer_key(lower))),
+            Some(Key::from_raw(&kb.i_to_outer_key(upper))),
+            false,
+            false,
+            false,
+            0,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn test_cloud_store_scanner_reused_range_observes_resolved_writes() {
+        for desc in [false, true] {
+            for use_async in [false, true] {
+                for lock_type in [LockType::Delete, LockType::Put] {
+                    let (engine, applier_tx) =
+                        new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+                    let kb = engine.key_builder();
+                    let target_key = kb.i_to_outer_key(20);
+                    write_value(&applier_tx, &target_key, b"old", 4, 5);
+                    switch_mem_table(&applier_tx);
+
+                    // The old target is immutable. The writable memtable's
+                    // WRITE_CF cursor will be beyond it in the scan direction.
+                    let sentinel = kb.i_to_outer_key(if desc { 10 } else { 30 });
+                    write_value(&applier_tx, &sentinel, b"sentinel", 4, 5);
+                    let future_lock_key = kb.i_to_outer_key(if desc { 21 } else { 19 });
+                    let mut wb = WriteBatch::default();
+                    wb.reset(1);
+                    wb.put(
+                        LOCK_CF,
+                        &target_key,
+                        &lock_bytes_with_type(&target_key, 10, lock_type),
+                        0,
+                        &[],
+                        0,
+                    );
+                    wb.put(
+                        LOCK_CF,
+                        &future_lock_key,
+                        &lock_bytes(&future_lock_key, 30),
+                        0,
+                        &[],
+                        0,
+                    );
+                    write_data(wb, &applier_tx);
+                    let mut scanner = if use_async {
+                        block_on(scanner_for_reused_range_test_async(&engine, desc))
+                    } else {
+                        scanner_for_reused_range_test(&engine, desc)
+                    };
+                    let next = |scanner: &mut CloudStoreScanner| {
+                        if use_async {
+                            block_on(scanner.next_async())
+                        } else {
+                            scanner.next()
+                        }
+                    };
+
+                    // Both cursors stop beyond this empty range: WRITE_CF at
+                    // the old target and LOCK_CF at the adjacent future lock.
+                    assert!(next(&mut scanner).unwrap().is_none());
+                    assert!(!scanner.iter.valid());
+                    assert_eq!(TxnScanner::take_statistics(&mut scanner).write.seek, 1);
+
+                    let (lower, upper) = if desc { (20, 22) } else { (19, 21) };
+                    assert!(
+                        scanner
+                            .reset_range(
+                                desc,
+                                false,
+                                Some(Key::from_raw(&kb.i_to_outer_key(lower))),
+                                Some(Key::from_raw(&kb.i_to_outer_key(upper))),
+                            )
+                            .unwrap()
+                    );
+
+                    // Resolve after reset_range returns, before next validates
+                    // locks and positions writes. Seeking during reset would
+                    // still miss this commit. The neighboring future lock lets
+                    // lock validation advance past the removed target.
+                    let value: &[u8] = if lock_type == LockType::Delete {
+                        b""
+                    } else {
+                        b"new"
+                    };
+                    let mut wb = WriteBatch::default();
+                    wb.reset(1);
+                    wb.put(
+                        WRITE_CF,
+                        &target_key,
+                        value,
+                        0,
+                        &UserMeta::new(10, 15).to_array(),
+                        15,
+                    );
+                    wb.delete(LOCK_CF, &target_key, 0);
+                    write_data(wb, &applier_tx);
+                    assert_eq!(
+                        scanner.snap.get(WRITE_CF, &target_key, 20).get_value(),
+                        value
+                    );
+
+                    let actual = next(&mut scanner)
+                        .unwrap()
+                        .map(|(key, value)| (key.into_raw().unwrap(), value));
+                    let expected =
+                        (lock_type == LockType::Put).then(|| (target_key.clone(), b"new".to_vec()));
+                    assert_eq!(
+                        actual, expected,
+                        "desc={desc}, async={use_async}, {lock_type:?}"
+                    );
+                    assert!(next(&mut scanner).unwrap().is_none());
+                    assert_eq!(TxnScanner::take_statistics(&mut scanner).write.seek, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_cloud_store_scanner_reused_range_observes_insert_after_eof() {
+        for desc in [false, true] {
+            for use_async in [false, true] {
+                let (engine, applier_tx) =
+                    new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+                let kb = engine.key_builder();
+                let behind_range = kb.i_to_outer_key(if desc { 35 } else { 5 });
+                write_value(&applier_tx, &behind_range, b"behind", 4, 5);
+                let mut scanner = if use_async {
+                    block_on(scanner_for_reused_range_test_async(&engine, desc))
+                } else {
+                    scanner_for_reused_range_test(&engine, desc)
+                };
+                let next = |scanner: &mut CloudStoreScanner| {
+                    if use_async {
+                        block_on(scanner.next_async())
+                    } else {
+                        scanner.next()
+                    }
+                };
+
+                // Every merge child reaches EOF, rather than stopping at a key
+                // outside the requested range. EOF is not permanent for the
+                // writable memtable shared with this snapshot.
+                assert!(next(&mut scanner).unwrap().is_none());
+                assert_eq!(TxnScanner::take_statistics(&mut scanner).write.seek, 1);
+                let target_key = kb.i_to_outer_key(20);
+                write_value(&applier_tx, &target_key, b"new", 10, 15);
+                assert_eq!(
+                    scanner.snap.get(WRITE_CF, &target_key, 20).get_value(),
+                    b"new"
+                );
+
+                assert!(
+                    scanner
+                        .reset_range(
+                            desc,
+                            false,
+                            Some(Key::from_raw(&target_key)),
+                            Some(Key::from_raw(&kb.i_to_outer_key(21))),
+                        )
+                        .unwrap()
+                );
+                let actual = next(&mut scanner)
+                    .unwrap()
+                    .map(|(key, value)| (key.into_raw().unwrap(), value));
+                assert_eq!(
+                    actual,
+                    Some((target_key, b"new".to_vec())),
+                    "desc={desc}, async={use_async}"
+                );
+                assert!(next(&mut scanner).unwrap().is_none());
+                assert_eq!(TxnScanner::take_statistics(&mut scanner).write.seek, 1);
             }
         }
     }

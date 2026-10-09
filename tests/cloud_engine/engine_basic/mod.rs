@@ -941,32 +941,35 @@ fn test_cloud_store_reset_range() {
         .unwrap()
         .into_inner();
     let mut scanner = new_scanner(&snap, false, read_ts);
+    // Every new range refreshes WRITE_CF after checking locks, including
+    // monotonic ranges and ranges entered after the previous scan reached EOF.
+    // The last field marks cases where LOCK_CF must still skip its seek.
     let cases = vec![
-        ((9, 10), Some(9), true), // old range is not set should seek.
-        ((10, 19), None, true),   // inner is smaller, should seek.
-        ((19, 25), None, false),
-        ((23, 27), None, true), // none monotonic reset range do not skip seek.
-        ((28, 35), Some(30), false),
-        ((37, 39), Some(37), true),
-        ((40, 70), None, true),  // inner is smaller, should seek.
-        ((70, 80), None, false), // inner is invalid, should not seek.
+        ((9, 10), Some(9), false),
+        ((10, 19), None, false),
+        ((19, 25), None, true),
+        ((23, 27), None, false), // Overlapping range.
+        ((28, 35), Some(30), true),
+        ((37, 39), Some(37), false),
+        ((40, 70), None, false),
+        ((70, 80), None, true), // Reset after EOF.
     ];
-    for ((start, end), key, seek) in cases {
-        check_scanner(&mut scanner, false, start, end, key, seek);
+    for ((start, end), key, can_skip_lock_seek) in cases {
+        check_scanner(&mut scanner, false, start, end, key, can_skip_lock_seek);
     }
     let mut desc_scanner = new_scanner(&snap, true, read_ts);
     let desc_cases = vec![
-        ((40, 70), None, true),      // old range is not set should seek.
-        ((37, 40), Some(39), false), // inner is equal to upper, skip seek.
-        ((36, 38), Some(37), true),  // none monotonic reset range do not skip seek.
-        ((23, 27), None, true),      // inner is greater should seek.
-        ((15, 20), None, false),     // inner is at 9, skip seek.
-        ((5, 9), Some(8), false),
-        ((2, 3), None, true),  // inner is greater, should seek.
-        ((0, 2), None, false), // inner is invalid, should not seek.
+        ((40, 70), None, false),
+        ((37, 40), Some(39), true),  // The upper bound is exclusive.
+        ((36, 38), Some(37), false), // Overlapping range.
+        ((23, 27), None, false),
+        ((15, 20), None, true),
+        ((5, 9), Some(8), true),
+        ((2, 3), None, false),
+        ((0, 2), None, true), // Reset after EOF.
     ];
-    for ((start, end), key, seek) in desc_cases {
-        check_scanner(&mut desc_scanner, true, start, end, key, seek);
+    for ((start, end), key, can_skip_lock_seek) in desc_cases {
+        check_scanner(&mut desc_scanner, true, start, end, key, can_skip_lock_seek);
     }
 
     // test lock.
@@ -1059,7 +1062,7 @@ fn check_scanner(
     start: usize,
     end: usize,
     key: Option<usize>,
-    seek: bool,
+    can_skip_lock_seek: bool,
 ) {
     reset_range(scanner, desc, start, end);
     if let Some(key) = key {
@@ -1068,10 +1071,8 @@ fn check_scanner(
         assert!(scanner.next().unwrap().is_none());
     }
     let stats = scanner.take_statistics();
-    if seek {
-        assert_eq!(stats.write.seek, 1);
-    } else {
-        assert_eq!(stats.write.seek, 0);
+    assert_eq!(stats.write.seek, 1);
+    if can_skip_lock_seek {
         assert_eq!(stats.lock.seek, 0);
     }
 }

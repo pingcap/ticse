@@ -3410,8 +3410,24 @@ impl Iterator {
         self.reversed
     }
 
-    // set the new range of the iterator, it the range is monotonic, we can avoid
-    // seek. return true if seek is performed.
+    /// Sets a half-open range and seeks all sources to its first key in scan
+    /// order. Unlike `set_range`, this refreshes cursors even for a
+    /// monotonic range or after EOF. Use it when the shared writable
+    /// memtable may have changed since the previous positioning, such as
+    /// after checking a new lock range.
+    #[maybe_async::both]
+    pub async fn seek_range(
+        &mut self,
+        outer_lower_bound_include: Bytes,
+        outer_upper_bound_exclude: Bytes,
+    ) {
+        self.range = None;
+        self.set_range(outer_lower_bound_include, outer_upper_bound_exclude)
+            .await;
+    }
+
+    /// Sets a half-open range, reusing the existing cursor for monotonic ranges
+    /// when possible. Returns whether a seek was performed.
     #[maybe_async::both]
     #[allow(clippy::collapsible_else_if)]
     pub async fn set_range(
