@@ -2626,14 +2626,15 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     dispatch_api_version!(
         api_version,
         {
-            parse_request_and_handle_remote_cop_impl::<S, API>(
+            let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
                 req,
                 peer,
                 max_handle_duration,
                 max_resp_size,
+                None,
                 snap,
-            )
-            .await
+            )?;
+            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration).await
         },
         Err(box_err!(
             "API V3 is not supported on the cloud-engine branch"
@@ -2641,32 +2642,14 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     )
 }
 
-pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: KvFormat>(
-    req: coppb::Request,
-    peer: Option<String>,
-    max_handle_duration: Duration,
-    max_resp_size: u64,
-    snap: S,
-) -> Result<RemoteCopResult> {
-    parse_request_and_handle_remote_cop_impl_with_quota::<S, F>(
-        req,
-        peer,
-        max_handle_duration,
-        max_resp_size,
-        None,
-        snap,
-    )
-    .await
-}
-
-async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapshot, F: KvFormat>(
+fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
     mut req: coppb::Request,
     peer: Option<String>,
     max_handle_duration: Duration,
     max_resp_size: u64,
     quota_limiter: Option<Arc<QuotaLimiter>>,
     snap: S,
-) -> Result<RemoteCopResult> {
+) -> Result<(Box<dyn RequestHandler>, RemoteCopRequestKind)> {
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
         req.take_data(),
@@ -2677,7 +2660,7 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     let request_type = req.get_tp();
     let req_ctx: ReqContext;
     let request_kind: RemoteCopRequestKind;
-    let mut handler = match request_type {
+    let handler = match request_type {
         REQ_TYPE_DAG => {
             let mut dag = DagRequest::default();
             box_try!(dag.merge_from_bytes(&data));
@@ -2913,6 +2896,15 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
+    Ok((handler, request_kind))
+}
+
+/// Runs one worker handler under the request deadline.
+async fn handle_remote_cop_handler(
+    handler: &mut dyn RequestHandler,
+    request_kind: RemoteCopRequestKind,
+    max_handle_duration: Duration,
+) -> Result<RemoteCopResult> {
     let deadline = Deadline::from_now(max_handle_duration);
     let HandlerOutput {
         response: mut resp,
@@ -2921,7 +2913,20 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     match state {
         HandlerOutputState::Ready => {}
     }
+    let response_bytes = resp.get_data().len() as u64;
+    let (details, scan_stats) = remote_cop_exec_details(handler, request_kind, response_bytes);
+    resp.set_exec_details_v2(details);
+    Ok(RemoteCopResult {
+        response: resp,
+        scan_stats,
+    })
+}
 
+fn remote_cop_exec_details(
+    handler: &mut dyn RequestHandler,
+    request_kind: RemoteCopRequestKind,
+    response_bytes: u64,
+) -> (kvrpcpb::ExecDetailsV2, RemoteCopScanStats) {
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
     let mut time_detail = TimeDetail::default();
@@ -2943,8 +2948,7 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     let mut detail_v2 = ScanDetailV2::default();
     storage_stats.write_scan_detail(&mut detail_v2);
     with_tls_tracker(|tracker| tracker.write_scan_detail(&mut detail_v2));
-    // To be compatible with TiDB, we need to discount both processed_size and
-    // total_size.
+    // Both processed_size and total_size are discounted for TiDB compatibility.
     // See https://github.com/tidbcloud/client-go-cse/blob/a6c924350/internal/resourcecontrol/resource_control.go#L154
     let discounted_processed_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
     let discounted_total_size = storage_stats.total_size * SIZE_DISCOUNT_PERCENT / 100;
@@ -2955,19 +2959,14 @@ async fn parse_request_and_handle_remote_cop_impl_with_quota<S: 'static + Snapsh
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
     exec_details_v2.set_time_detail_v2(time_detail_v2);
-    // Fill RUV2 for remote coprocessor.
-    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
+    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), response_bytes);
     with_tls_tracker(|tracker| {
         tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
         if let Some(details) = tracker.read_pool_task_details() {
             exec_details_v2.set_read_pool_task_details(details);
         }
     });
-    resp.set_exec_details_v2(exec_details_v2);
-    Ok(RemoteCopResult {
-        response: resp,
-        scan_stats,
-    })
+    (exec_details_v2, scan_stats)
 }
 
 pub async fn prefetch_ia_remote_segments(
