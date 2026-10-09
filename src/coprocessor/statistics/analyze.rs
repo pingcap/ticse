@@ -189,15 +189,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         Ok(res_data)
     }
 
-    async fn handle_full_sampling(builder: &mut RowSampleBuilder<S, F>) -> Result<Vec<u8>> {
-        let sample_res = builder.collect_column_stats().await?;
-        let res_data = {
-            let res = sample_res.into_proto();
-            box_try!(res.write_to_bytes())
-        };
-        Ok(res_data)
-    }
-
     // handle_index is used to handle `AnalyzeIndexReq`,
     // it would build a histogram and count-min sketch of index values.
     async fn handle_index(
@@ -287,6 +278,24 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         Ok(dt)
     }
 
+    async fn local_full_sampling_result(&mut self) -> Result<AnalyzeSamplingResult> {
+        let col_req = self.req.take_col_req();
+        let storage = self.storage.take().unwrap();
+        let ranges = std::mem::take(&mut self.ranges);
+        let mut builder = RowSampleBuilder::<_, F>::new(
+            col_req,
+            storage,
+            ranges,
+            self.quota_limiter.clone(),
+            self.is_auto_analyze,
+            self.reschedule,
+        )?;
+
+        let result = builder.collect_column_stats().await;
+        builder.data.collect_storage_stats(&mut self.storage_stats);
+        result
+    }
+
     pub async fn local_handle_request(&mut self) -> Result<Vec<u8>> {
         match self.req.get_tp() {
             AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => {
@@ -344,21 +353,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             }
 
             AnalyzeType::TypeFullSampling => {
-                let col_req = self.req.take_col_req();
-                let storage = self.storage.take().unwrap();
-                let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = RowSampleBuilder::<_, F>::new(
-                    col_req,
-                    storage,
-                    ranges,
-                    self.quota_limiter.clone(),
-                    self.is_auto_analyze,
-                    self.reschedule,
-                )?;
-
-                let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
-                builder.data.collect_storage_stats(&mut self.storage_stats);
-                res
+                let result = self.local_full_sampling_result().await?;
+                Ok(box_try!(result.into_proto().write_to_bytes()))
             }
 
             AnalyzeType::TypeSampleIndex => Err(Error::Other(
