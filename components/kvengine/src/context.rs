@@ -35,6 +35,9 @@ pub struct SnapCtx {
     pub ia_ctx: IaCtx,
     pub prepare_type: PrepareType,
     pub read_columnar: bool,
+    /// Poll file preparation on the caller so its CPU work stays in that task's
+    /// scheduler. The caller must retain preparation until its IO has drained.
+    pub prepare_on_caller: bool,
     pub meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,

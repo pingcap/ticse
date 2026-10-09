@@ -103,6 +103,7 @@ impl BenchPool {
             (builder.build_multi_level_pool(), None)
         };
         let read_pool = ReadPool::Yatp {
+            pool_name: "bench-yatp-fair-pool".into(),
             pool,
             keyspace_fair_queue,
             fair_global_cpu_admission_controller: None,

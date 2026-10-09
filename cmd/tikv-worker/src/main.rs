@@ -197,9 +197,7 @@ fn main() {
     };
 
     override_from_args(&mut config, &matches);
-    // Convert to absolute path. Get disk capacity depends on this.
-    config.data_dir = config::canonicalize_path(&config.data_dir)
-        .unwrap_or_else(|e| panic!("failed to canonicalize data dir: {:?}", e));
+    prepare_data_dir(&mut config);
     let log_level =
         tikv_util::logger::get_level_by_string(&config.log_level).unwrap_or(DEFAULT_LOG_LEVEL);
     if !config.log_file.is_empty() {
@@ -246,6 +244,16 @@ fn init_logger<W: 'static + io::Write + Send>(writer: W, level: Level) {
     let drain = std::sync::Mutex::new(drain).filter_level(level).fuse();
     let logger = slog::Logger::root(drain, slog::o!());
     slog_global::set_global(logger);
+}
+
+/// Preserve the working-directory fallback for tasks, but do not discover disk
+/// capacity there unless a data directory was explicitly configured.
+fn prepare_data_dir(config: &mut Config) {
+    if config.data_dir.is_empty() {
+        config.io_capacity.enabled = false;
+    }
+    config.data_dir = config::canonicalize_path(&config.data_dir)
+        .unwrap_or_else(|e| panic!("failed to canonicalize data dir: {:?}", e));
 }
 
 fn rename_by_timestamp(path: &Path) -> io::Result<PathBuf> {
@@ -327,5 +335,25 @@ fn override_from_args(config: &mut Config, matches: &ArgMatches<'_>) {
     if let Some(push_metrics_interval) = matches.value_of("push-metrics-interval") {
         config.push_metrics_interval =
             ReadableDuration::secs(push_metrics_interval.parse().unwrap());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_data_dir_preparation_gates_capacity_observer() {
+        let cwd = config::canonicalize_path(".").unwrap();
+        for (data_dir, enabled, expected) in
+            [("", true, false), (".", true, true), (".", false, false)]
+        {
+            let mut config = Config::default();
+            config.data_dir = data_dir.to_owned();
+            config.io_capacity.enabled = enabled;
+            prepare_data_dir(&mut config);
+            assert_eq!(config.data_dir, cwd);
+            assert_eq!(config.io_capacity.enabled, expected);
+        }
     }
 }
