@@ -95,6 +95,18 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Returns a DFS config for diagnostic serialization without static
+    /// credentials. The original config remains usable for authentication
+    /// and persistence.
+    pub fn redacted_for_logging(&self) -> Self {
+        let mut config = self.clone();
+        config.s3_key_id = "[REDACTED]".to_string();
+        config.s3_secret_key = "[REDACTED]".to_string();
+        config.azure.connection_string = "[REDACTED]".to_string();
+        config.azure.account_key = "[REDACTED]".to_string();
+        config
+    }
+
     #[allow(dead_code)]
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         // TODO(x) validate dfs config
@@ -311,5 +323,52 @@ mod tests {
         assert!(json.contains(&config.azure.account_key));
         let decoded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, config);
+    }
+
+    #[test]
+    fn test_logging_snapshot_redacts_credentials_without_changing_serialization() {
+        let config = Config {
+            s3_key_id: "synthetic-s3-id-6503".to_string(),
+            s3_secret_key: "synthetic-s3-secret-6503".to_string(),
+            s3_bucket: "diagnostic-bucket".to_string(),
+            azure: AzureConfig {
+                connection_string: "synthetic-azure-connection-6503".to_string(),
+                account_name: "diagnostic-account".to_string(),
+                account_key: "synthetic-azure-key-6503".to_string(),
+                ..AzureConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let log_json = serde_json::to_string(&config.redacted_for_logging()).unwrap();
+        for credential in [
+            &config.s3_key_id,
+            &config.s3_secret_key,
+            &config.azure.connection_string,
+            &config.azure.account_key,
+        ] {
+            assert!(!log_json.contains(credential));
+            assert!(serde_json::to_string(&config).unwrap().contains(credential));
+        }
+        let log_config: Config = serde_json::from_str(&log_json).unwrap();
+        assert_eq!(log_config.s3_key_id, "[REDACTED]");
+        assert_eq!(log_config.s3_secret_key, "[REDACTED]");
+        assert_eq!(log_config.azure.connection_string, "[REDACTED]");
+        assert_eq!(log_config.azure.account_key, "[REDACTED]");
+        assert_eq!(log_config.s3_bucket, config.s3_bucket);
+        assert_eq!(log_config.azure.account_name, config.azure.account_name);
+    }
+
+    #[test]
+    fn test_logging_snapshot_redacts_empty_credentials() {
+        let config = Config::default();
+        let log_config = config.redacted_for_logging();
+
+        assert_eq!(log_config.s3_key_id, "[REDACTED]");
+        assert_eq!(log_config.s3_secret_key, "[REDACTED]");
+        assert_eq!(log_config.azure.connection_string, "[REDACTED]");
+        assert_eq!(log_config.azure.account_key, "[REDACTED]");
+        assert_eq!(config.s3_key_id, "");
+        assert_eq!(config.azure.account_key, "");
     }
 }
