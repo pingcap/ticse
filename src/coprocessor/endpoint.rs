@@ -88,6 +88,7 @@ use txn_types::{Lock, TsSet};
 use crate::{
     coprocessor::{
         Error,
+        batch::{BatchTaskOutput, merge_batch_task_responses},
         cache::CachedRequestHandler,
         config_manager::CopConfigManager,
         interceptors::*,
@@ -1986,6 +1987,9 @@ impl<E: Engine> Endpoint<E> {
                 rx.map_err(|_| Error::MaxPendingTasksExceeded).await??;
             match state {
                 HandlerOutputState::Ready => Ok(response),
+                HandlerOutputState::Mergeable(_) => {
+                    unreachable!("ordinary store output must be materialized")
+                }
             }
         })
     }
@@ -2614,6 +2618,13 @@ pub struct RemoteCopResult {
     pub scan_stats: RemoteCopScanStats,
 }
 
+/// Successful worker-batch item kept in memory for finalization, together with
+/// its undiscounted scan work.
+pub struct RemoteCopBatchOutput {
+    output: HandlerOutput,
+    pub scan_stats: RemoteCopScanStats,
+}
+
 pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
     req: coppb::Request,
     peer: Option<String>,
@@ -2634,7 +2645,50 @@ pub async fn parse_request_and_handle_remote_cop<S: 'static + Snapshot>(
                 None,
                 snap,
             )?;
-            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration).await
+            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, false)
+                .await
+                .map(|output| RemoteCopResult {
+                    response: output.output.response,
+                    scan_stats: output.scan_stats,
+                })
+        },
+        Err(box_err!(
+            "API V3 is not supported on the cloud-engine branch"
+        ))
+    )
+}
+
+/// Executes one worker-batch item without materializing its Analyze result.
+///
+/// Errors are returned as `Err` rather than folded into a response so the
+/// worker can first turn retryable failures into HTTP status codes; whatever
+/// remains is folded into the item's response by `finalize_remote_cop_batch`.
+///
+/// The caller must have installed a per-item TLS tracker: the exec details
+/// are read from it.
+pub async fn parse_request_and_handle_remote_cop_for_batch<S: 'static + Snapshot>(
+    req: coppb::Request,
+    peer: Option<String>,
+    max_handle_duration: Duration,
+    max_resp_size: u64,
+    snap: S,
+) -> Result<RemoteCopBatchOutput> {
+    // Guards the per-item TLS tracker contract in the doc comment.
+    debug_assert_ne!(get_tls_tracker_token(), INVALID_TRACKER_TOKEN);
+    let api_version = req.get_context().get_api_version();
+    dispatch_api_version!(
+        api_version,
+        {
+            let (mut handler, request_kind) = build_remote_cop_handler::<S, API>(
+                req,
+                peer,
+                max_handle_duration,
+                max_resp_size,
+                None,
+                snap,
+            )?;
+            handle_remote_cop_handler(handler.as_mut(), request_kind, max_handle_duration, true)
+                .await
         },
         Err(box_err!(
             "API V3 is not supported on the cloud-engine branch"
@@ -2899,27 +2953,45 @@ fn build_remote_cop_handler<S: 'static + Snapshot, F: KvFormat>(
     Ok((handler, request_kind))
 }
 
-/// Runs one worker handler under the request deadline.
+/// Builds the combined response the store forwards from one worker batch's
+/// outcomes: each `Err` becomes an in-response error for its item, and
+/// mergeable children are merged into the top. No deadline bounds the merge,
+/// because the items have already done their scans. This is the worker's only
+/// entry into the `batch` module.
+pub async fn finalize_remote_cop_batch(
+    top: Result<RemoteCopBatchOutput>,
+    children: Vec<(u64, Result<RemoteCopBatchOutput>)>,
+) -> TracedResponse {
+    let or_error = |output: Result<RemoteCopBatchOutput>| {
+        output
+            .map(|output| output.output)
+            .unwrap_or_else(|error| HandlerOutput::ready(make_error_response(error)))
+    };
+    let children = children
+        .into_iter()
+        .map(|(task_id, output)| BatchTaskOutput::from_handler_output(task_id, or_error(output)))
+        .collect();
+    merge_batch_task_responses(or_error(top), children).await
+}
+
+/// Runs one worker handler under the request deadline. Batch items keep
+/// their result mergeable; the unary route materializes it.
 async fn handle_remote_cop_handler(
     handler: &mut dyn RequestHandler,
     request_kind: RemoteCopRequestKind,
     max_handle_duration: Duration,
-) -> Result<RemoteCopResult> {
+    for_batch: bool,
+) -> Result<RemoteCopBatchOutput> {
     let deadline = Deadline::from_now(max_handle_duration);
-    let HandlerOutput {
-        response: mut resp,
-        state,
-    } = check_deadline(handler.handle_request(), deadline).await??;
-    match state {
-        HandlerOutputState::Ready => {}
-    }
-    let response_bytes = resp.get_data().len() as u64;
+    let mut output = if for_batch {
+        check_deadline(handler.handle_request_for_batch(), deadline).await??
+    } else {
+        check_deadline(handler.handle_request(), deadline).await??
+    };
+    let response_bytes = output.response.get_data().len() as u64;
     let (details, scan_stats) = remote_cop_exec_details(handler, request_kind, response_bytes);
-    resp.set_exec_details_v2(details);
-    Ok(RemoteCopResult {
-        response: resp,
-        scan_stats,
-    })
+    output.response.set_exec_details_v2(details);
+    Ok(RemoteCopBatchOutput { output, scan_stats })
 }
 
 fn remote_cop_exec_details(
@@ -3160,7 +3232,7 @@ macro_rules! make_error_response_common {
     }};
 }
 
-fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: Error) {
+pub(super) fn make_error_batch_response(batch_resp: &mut coppb::StoreBatchTaskResponse, e: Error) {
     debug!(
         "batch cop task error-response";
         "err" => %e
@@ -3824,6 +3896,9 @@ mod tests {
         ))
         .map(|HandlerOutput { response, state }| match state {
             HandlerOutputState::Ready => response,
+            HandlerOutputState::Mergeable(_) => {
+                unreachable!("ordinary store output must be materialized")
+            }
         });
         unsafe { destroy_tls_engine::<BTreeEngine>() };
         clear_tls_tracker_token();
@@ -4465,7 +4540,7 @@ mod tests {
     }
 
     #[test]
-    fn test_batched_full_sampling_responses_are_separate_by_default() {
+    fn test_batched_full_sampling_stays_separate_and_worker_finalizes_once() {
         let product = ProductTable::new();
         let mut engine = TestKvEngine::new().unwrap();
         let column_ids: Vec<_> = product
@@ -4488,7 +4563,11 @@ mod tests {
             let start_ts = 10 + offset as u64 * 2;
             put_db9_committed_row(&mut engine, key, value, start_ts, start_ts + 1);
         }
-        let copr = build_db9_test_endpoint(engine);
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
 
         let mut columns_req = AnalyzeColumnsReq::default();
         columns_req.set_columns_info(product.columns_info().into());
@@ -4533,6 +4612,28 @@ mod tests {
             response.take_row_collector()
         };
 
+        let mut remote_req = req.clone();
+        remote_req.tasks.clear();
+        let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            remote_req.get_context(),
+            RequestType::CoprocessorAnalyze,
+            remote_req.get_start_ts(),
+        )));
+        set_tls_tracker_token(tracker_token);
+        let output = block_on(parse_request_and_handle_remote_cop_for_batch(
+            remote_req,
+            None,
+            Duration::from_secs(60),
+            1024,
+            snap,
+        ))
+        .unwrap();
+        let merged = block_on(finalize_remote_cop_batch(Ok(output), Vec::new()));
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(tracker_token);
+        assert_eq!(parse_collector(merged.get_data()).get_count(), 1);
+
+        let copr = build_db9_test_endpoint(engine);
         let mut response = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(!response.has_region_error(), "{:?}", response);
         assert!(response.get_other_error().is_empty(), "{:?}", response);
