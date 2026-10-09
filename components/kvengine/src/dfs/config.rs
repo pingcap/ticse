@@ -1,11 +1,11 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{env, error::Error, time::Duration};
+use std::{env, error::Error, fmt, time::Duration};
 
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
@@ -48,6 +48,28 @@ pub struct Config {
     pub conn_options: ConnOptions,
 
     pub azure: AzureConfig,
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("backend", &self.backend)
+            .field("prefix", &self.prefix)
+            .field("s3_endpoint", &self.s3_endpoint)
+            .field("s3_key_id", &"[REDACTED]")
+            .field("s3_secret_key", &"[REDACTED]")
+            .field("s3_bucket", &self.s3_bucket)
+            .field("s3_region", &self.s3_region)
+            .field("gcs_auth_mode", &self.gcs_auth_mode)
+            .field("remote_compactor_addr", &self.remote_compactor_addr)
+            .field("zstd_compression_level", &self.zstd_compression_level)
+            .field("allow_fallback_local", &self.allow_fallback_local)
+            .field("read_only", &self.read_only)
+            .field("max_read_throughput", &self.max_read_throughput)
+            .field("conn_options", &self.conn_options)
+            .field("azure", &self.azure)
+            .finish()
+    }
 }
 
 impl Default for Config {
@@ -111,7 +133,7 @@ impl Config {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct AzureConfig {
@@ -129,6 +151,19 @@ pub struct AzureConfig {
     // It should be passed as a plain parameter (like exotic_backup) instead
     // of being baked into the DFS instance.
     pub exotic_endpoint: String,
+}
+
+impl fmt::Debug for AzureConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AzureConfig")
+            .field("connection_string", &"[REDACTED]")
+            .field("account_name", &self.account_name)
+            .field("account_key", &"[REDACTED]")
+            .field("container", &self.container)
+            .field("endpoint", &self.endpoint)
+            .field("exotic_endpoint", &self.exotic_endpoint)
+            .finish()
+    }
 }
 
 impl AzureConfig {
@@ -177,5 +212,104 @@ impl Default for ConnOptions {
             keep_alive_duration: ReadableDuration(KEEP_ALIVE_INTERVAL),
             pool_idle_timeout: ReadableDuration(POOL_IDLE_TIMEOUT),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AzureConfig, Config};
+
+    #[test]
+    fn test_debug_redacts_credentials_directly_and_nested() {
+        let config = Config {
+            s3_key_id: "synthetic-s3-id-6503".to_string(),
+            s3_secret_key: "synthetic-s3-secret-6503".to_string(),
+            s3_bucket: "diagnostic-bucket".to_string(),
+            azure: AzureConfig {
+                connection_string: "synthetic-azure-connection-6503".to_string(),
+                account_name: "diagnostic-account".to_string(),
+                account_key: "synthetic-azure-key-6503".to_string(),
+                container: "diagnostic-container".to_string(),
+                ..AzureConfig::default()
+            },
+            ..Config::default()
+        };
+
+        assert_eq!(config.s3_key_id, "synthetic-s3-id-6503");
+        assert_eq!(config.azure.account_key, "synthetic-azure-key-6503");
+        for debug in [
+            format!("{:?}", config),
+            format!("{:#?}", config),
+            format!("{:?}", config.azure),
+            format!("{:#?}", config.azure),
+        ] {
+            for secret in [
+                &config.s3_key_id,
+                &config.s3_secret_key,
+                &config.azure.connection_string,
+                &config.azure.account_key,
+            ] {
+                assert!(!debug.contains(secret));
+            }
+            for field in [
+                "connection_string: \"[REDACTED]\"",
+                "account_key: \"[REDACTED]\"",
+            ] {
+                assert!(debug.contains(field));
+            }
+            assert!(debug.contains("account_name: \"diagnostic-account\""));
+            assert!(debug.contains("container: \"diagnostic-container\""));
+        }
+        for debug in [format!("{:?}", config), format!("{:#?}", config)] {
+            assert!(debug.contains("s3_key_id: \"[REDACTED]\""));
+            assert!(debug.contains("s3_secret_key: \"[REDACTED]\""));
+            assert!(debug.contains("backend: \"s3\""));
+            assert!(debug.contains("s3_bucket: \"diagnostic-bucket\""));
+            assert!(debug.contains("conn_options: ConnOptions"));
+        }
+    }
+
+    #[test]
+    fn test_debug_redacts_empty_credentials() {
+        let config = Config::default();
+        for debug in [format!("{:?}", config), format!("{:#?}", config)] {
+            for field in [
+                "s3_key_id",
+                "s3_secret_key",
+                "connection_string",
+                "account_key",
+            ] {
+                assert!(debug.contains(&format!("{}: \"[REDACTED]\"", field)));
+            }
+        }
+        for debug in [
+            format!("{:?}", config.azure),
+            format!("{:#?}", config.azure),
+        ] {
+            assert!(debug.contains("connection_string: \"[REDACTED]\""));
+            assert!(debug.contains("account_key: \"[REDACTED]\""));
+        }
+    }
+
+    #[test]
+    fn test_credentials_survive_json_round_trip() {
+        let config = Config {
+            s3_key_id: "synthetic-s3-id-6503".to_string(),
+            s3_secret_key: "synthetic-s3-secret-6503".to_string(),
+            azure: AzureConfig {
+                connection_string: "synthetic-azure-connection-6503".to_string(),
+                account_key: "synthetic-azure-key-6503".to_string(),
+                ..AzureConfig::default()
+            },
+            ..Config::default()
+        };
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(&config.s3_key_id));
+        assert!(json.contains(&config.s3_secret_key));
+        assert!(json.contains(&config.azure.connection_string));
+        assert!(json.contains(&config.azure.account_key));
+        let decoded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, config);
     }
 }
