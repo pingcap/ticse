@@ -4046,6 +4046,7 @@ mod tests {
             .thread_count(1, 1, 1);
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         let read_pool = ReadPoolHandle::Yatp {
+            pool_name: "batch-get-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
@@ -4142,6 +4143,7 @@ mod tests {
             .thread_count(1, 1, 1);
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         let read_pool = ReadPoolHandle::Yatp {
+            pool_name: "scan-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
@@ -4247,6 +4249,7 @@ mod tests {
             });
         let (pool, keyspace_fair_queue) = builder.build_keyspace_fair_pool(Some(controller));
         storage.read_pool = ReadPoolHandle::Yatp {
+            pool_name: "scan-lock-fair-cpu-test".into(),
             remote: pool.remote().clone(),
             keyspace_fair_queue: Some(keyspace_fair_queue),
             fair_global_cpu_admission_enabled: true,
