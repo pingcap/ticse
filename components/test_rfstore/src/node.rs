@@ -175,7 +175,6 @@ impl Simulator for NodeCluster {
         node.start(
             engines,
             Box::new(simulate_trans.clone()),
-            Box::new(simulate_trans.clone()),
             pd_worker,
             txn_file_lock_resolve_scheduler,
             Arc::new(Mutex::new(store_meta)),
