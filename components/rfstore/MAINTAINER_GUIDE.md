@@ -1349,8 +1349,9 @@ Worker pools and batching.
   size when constructed for batch accounting.
 - Startup and online validation require `max(raft_entry_max_size,
   raft_max_size_per_msg) + 3 * raft_worker_max_batch_size <= 240 MiB`. The
-  existing three target-sized allowances remain a conservative bound across
-  main/aux and IO batching, leaving framing headroom below rfengine's
+  main/aux and IO aggregation each have one batch-sized allowance. The former
+  idle-worker allowance remains extra headroom to preserve the accepted
+  configuration range. The bound also leaves framing headroom below rfengine's
   `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 

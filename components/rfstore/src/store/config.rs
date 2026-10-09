@@ -31,10 +31,14 @@ use time::Duration as TimeDuration;
 /// - Example (OSS defaults): `256 × 4096`.
 const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 const RFENGINE_WAL_BATCH_FRAMING_HEADROOM: ReadableSize = ReadableSize::mb(16);
-// Keep the existing conservative WAL bound across main/aux and IO batching.
 const MAX_RFENGINE_WAL_BATCH_DATA_SIZE: ReadableSize =
     ReadableSize(rfengine::WAL_BATCH_SIZE_LIMIT.0 - RFENGINE_WAL_BATCH_FRAMING_HEADROOM.0);
 
+/// Bounds WAL data after Raft-worker and IO-worker aggregation.
+///
+/// The third batch-sized allowance formerly covered idle-worker aggregation.
+/// Keep it as extra headroom so the accepted configuration range stays
+/// unchanged.
 fn max_raft_wal_batch_data_size(
     raft_entry_max_size: ReadableSize,
     raft_max_size_per_msg: ReadableSize,
