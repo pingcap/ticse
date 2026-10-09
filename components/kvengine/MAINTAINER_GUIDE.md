@@ -1480,8 +1480,11 @@ Why:
 
 ### 25.3 Low Space Threshold
 
-- Engine tracks available space and can reject operations
-  when below the threshold.
+- Ingest and restore admission require available space below both the configured
+  threshold (default 10%) and `storage.low-space-threshold-max` (default 200 GiB).
+  Local and follower checks share the same strict comparison; percentage
+  thresholds use the latest reported capacity so
+  online disk expansion does not leave a startup-sized threshold behind.
 - Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
   automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
   uses the engine's latest available-space snapshot.

@@ -367,8 +367,13 @@ pub struct Config {
     pub reserve_space: ReadableSize,
     #[online_config(skip)]
     pub reserve_raft_space: ReadableSize,
+    /// Ingest and restore reject available space below both this threshold and
+    /// `low_space_threshold_max`. Percentages use the latest disk capacity.
     #[online_config(skip)]
     pub low_space_threshold: AbsoluteOrPercentSize,
+    /// Absolute upper bound on the ingest and restore low-space threshold.
+    #[online_config(skip)]
+    pub low_space_threshold_max: ReadableSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
     /// Interval to batch async region-level resolve-lock requests.
@@ -432,7 +437,8 @@ impl Default for Config {
             enable_get_in_read_pool: false,
             reserve_space: ReadableSize::gb(DEFAULT_RESERVED_SPACE_GB),
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
-            low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
+            low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+            low_space_threshold_max: ReadableSize::gb(200),
             enable_async_apply_prewrite: false,
             scheduler_async_resolve_lock_batch_interval: ReadableDuration::millis(500),
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
