@@ -3499,8 +3499,8 @@ pub mod tests {
             test_mgr.set_disk_cache_enabled(true).unwrap_err();
         });
 
-        // Actual blocking IO cannot be aborted. Its slot remains owned after
-        // the join deadline and returns only when the physical operation ends.
+        // Actual blocking IO cannot be aborted. Its save task remains active
+        // after the join deadline and returns only when physical IO ends.
         mgr.disk_cache.save_started();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let save_control = mgr.disk_cache.clone();

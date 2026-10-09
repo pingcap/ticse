@@ -1314,7 +1314,7 @@ mod tests {
     }
 
     #[test]
-    fn test_runtime_saves_bound_active_io_and_fence_old_generation() {
+    fn test_runtime_save_fences_old_generation() {
         let runtime = Runtime::new().unwrap();
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

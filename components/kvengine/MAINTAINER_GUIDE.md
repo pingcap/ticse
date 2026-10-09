@@ -1468,7 +1468,8 @@ Why:
   the bytes until cache admission or drop, even if cancellation races completion.
 - Runtime disk control is cloud-worker opt-in; [S3-FIFO](src/ia/queue.rs) remains
   the owner of promotion, save completion and logical removal. Generation-fenced
-  saves are bounded and cancellable before IO; same-key cleanup blocks new saves.
+  saves are cancellable before IO and generation-fenced; same-key cleanup blocks
+  new saves.
   Cleanup backpressure retains committed files in FIFO. Started blocking IO owns
   its resources until completion, including beyond a shutdown join deadline.
 - IA remote reads and local segment-cache writes have independent byte-rate
