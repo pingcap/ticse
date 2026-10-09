@@ -218,11 +218,23 @@ impl LocalSegmentMap {
         &self,
         ident: FileSegmentIdent,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
+        self.set_segment_data_from_mem_to_store_if_owner(ident, None)
+    }
+
+    pub(crate) fn set_segment_data_from_mem_to_store_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: Option<u64>,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
         // Keep the InMem -> InStore transition atomic under DashMap's entry
         // guard, and do not expose the guard to callers that may perform IO.
         match self.core.entry(ident) {
             Entry::Occupied(mut entry) => {
-                if !matches!(entry.get(), FileSegmentData::InMem(_)) {
+                if !matches!(
+                    entry.get(),
+                    FileSegmentData::InMem(data)
+                        if expected_owner.is_none_or(|owner| data.owner_token() == owner)
+                ) {
                     return Err(Some(entry.get().clone()));
                 }
 

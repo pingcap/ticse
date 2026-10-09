@@ -2054,6 +2054,16 @@ impl SegmentDataContext {
     }
 
     #[inline]
+    pub(crate) fn set_segment_data_from_mem_to_store_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: u64,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        self.segments
+            .set_segment_data_from_mem_to_store_if_owner(ident, Some(expected_owner))
+    }
+
+    #[inline]
     pub(crate) fn get_segment_data(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         self.segments.get_segment(ident)
     }
@@ -2077,11 +2087,6 @@ impl SegmentDataContext {
     ) -> Result<()> {
         self.main_store
             .save_guarded(ident.file_id, &ident.local_filename(), bytes, guard)
-    }
-
-    pub(crate) fn retain_in_store(&self, ident: FileSegmentIdent) {
-        self.segments
-            .set_segment_data(ident, FileSegmentData::InStore);
     }
 
     #[inline]

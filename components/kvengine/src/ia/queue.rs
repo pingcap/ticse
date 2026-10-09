@@ -746,7 +746,7 @@ impl S3Fifo {
         }
     }
 
-    fn cleanup_saved_segment(&mut self, ident: FileSegmentIdent) {
+    fn cleanup_saved_segment(&mut self, ident: FileSegmentIdent, expected_owner: u64) {
         if !self.disk_cache.runtime_enabled() {
             self.spawn_remove_from_main_store_batch(vec![ident]);
             return;
@@ -754,18 +754,16 @@ impl S3Fifo {
         if self.cleanup.enqueue(ident, self.disk_cache.generation()) {
             return;
         }
-        if matches!(
-            self.segment_data_ctx.get_segment_data(ident),
-            Some(FileSegmentData::InMem(_))
-        ) {
-            // Keep a newer in-memory value visible. Retry deleting the stale
-            // file after cleanup backpressure subsides.
+        if self
+            .segment_data_ctx
+            .set_segment_data_from_mem_to_store_if_owner(ident, expected_owner)
+            .is_err()
+        {
+            // A newer in-memory value may have replaced the save owner. Keep
+            // it visible and retry deleting the stale file later.
             self.deferred_cleanups.insert(ident);
             return;
         }
-        // A committed immutable file must retain a FIFO owner when cleanup is
-        // full. Retain it as InStore and let normal trim/drain retry admission.
-        self.segment_data_ctx.retain_in_store(ident);
         self.queue_state.remove(ident);
         self.queue_state.insert_main(ident);
         if self.disk_cache.enabled() {
@@ -802,7 +800,7 @@ impl S3Fifo {
         if !same_data {
             // A cancelled old save must not evict a newer read of the same key.
             if succeeded && !matches!(&current, Some(FileSegmentData::InStore)) {
-                self.cleanup_saved_segment(ident);
+                self.cleanup_saved_segment(ident, expected_owner);
             }
             if matches!(
                 self.segment_data_ctx.get_segment_data(ident),
@@ -827,7 +825,7 @@ impl S3Fifo {
         {
             self.queue_state.remove(ident);
             self.segment_data_ctx.remove_segment_data(ident);
-            self.cleanup_saved_segment(ident);
+            self.cleanup_saved_segment(ident, expected_owner);
             return;
         }
         let res = self
@@ -1400,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn test_stale_committed_save_keeps_owner_when_cleanup_budget_is_full() {
+    fn test_stale_committed_save_defers_cleanup_when_budget_is_full() {
         let runtime = Runtime::new().unwrap();
         let ctx = SegmentDataContext::new_for_test();
         let completion = CleanupCompletionSink::default();
@@ -1429,21 +1427,17 @@ mod tests {
         };
         fifo.queue_state.insert_main(ident);
         fifo.saves_inflight.insert(ident);
-        let generation = fifo.disk_cache.set_enabled(false);
+        fifo.disk_cache.set_enabled(false);
         fifo.post_move_item_to_store(ident, 0, true, data.owner_token());
-        assert!(matches!(
-            ctx.get_segment_data(ident),
-            Some(FileSegmentData::InStore)
-        ));
-        assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Main);
+        assert!(ctx.get_segment_data(ident).is_none());
         assert!(ctx.contains_main_store(ident).unwrap());
         assert!(!cleanup.contains(ident));
+        assert!(fifo.deferred_cleanups.contains(&ident));
 
         drop(reservation);
-        fifo.drain_disk(generation);
+        fifo.retry_deferred_cleanups();
         runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
-        assert!(ctx.get_segment_data(ident).is_none());
-        assert!(fifo.get_item(ident).is_none());
+        assert!(!fifo.deferred_cleanups.contains(&ident));
     }
 
     #[test]
