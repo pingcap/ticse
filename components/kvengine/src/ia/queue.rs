@@ -764,7 +764,30 @@ impl S3Fifo {
             self.spawn_remove_from_main_store_batch(vec![ident]);
             return;
         }
+        if matches!(
+            self.segment_data_ctx.get_segment_data(ident),
+            Some(FileSegmentData::InStore)
+        ) {
+            return;
+        }
         if self.cleanup.enqueue(ident, self.disk_cache.generation()) {
+            match self
+                .segment_data_ctx
+                .remove_segment_data_if_owner(ident, expected_owner)
+            {
+                Ok(_) | Err(None) => {
+                    self.queue_state.remove(ident);
+                }
+                Err(Some(FileSegmentData::InMem(_))) => {
+                    self.queue_state.remove(ident);
+                    self.queue_state.insert_small(ident);
+                    self.trim_small_queue();
+                }
+                Err(Some(FileSegmentData::InStore)) => {
+                    // FIFO is the only writer of InStore owners. Keep it if a
+                    // valid store entry appeared before this cleanup request.
+                }
+            }
             return;
         }
         if self
@@ -797,59 +820,56 @@ impl S3Fifo {
         expected_owner: u64,
     ) {
         self.saves_inflight.remove(&ident);
-        let current = self.segment_data_ctx.get_segment_data(ident);
-        let same_data = matches!(
-            &current,
-            Some(FileSegmentData::InMem(data))
-                if data.owner_token() == expected_owner
-        );
-        if !same_data {
-            // A cancelled old save must not evict a newer read of the same key.
-            if succeeded && !matches!(&current, Some(FileSegmentData::InStore)) {
-                self.cleanup_saved_segment(ident, expected_owner);
-            }
-            if matches!(
+        if !succeeded {
+            if self
+                .segment_data_ctx
+                .remove_segment_data_if_owner(ident, expected_owner)
+                .is_ok()
+            {
+                self.queue_state.remove(ident);
+            } else if matches!(
                 self.segment_data_ctx.get_segment_data(ident),
                 Some(FileSegmentData::InMem(_))
             ) {
-                // A new read may have joined main while the old save was still
-                // in flight. It now needs memory retention or a fresh promotion.
+                // A new read may have replaced the failed save's owner.
                 self.queue_state.remove(ident);
                 self.queue_state.insert_small(ident);
                 self.trim_small_queue();
             }
             return;
         }
-        if !succeeded {
-            self.queue_state.remove(ident);
-            self.segment_data_ctx.remove_segment_data(ident);
-            return;
-        }
         if generation != self.disk_cache.generation()
             || !self.disk_cache.enabled()
             || self.disk_cache.is_cleanup_pending(ident)
         {
-            self.queue_state.remove(ident);
-            self.segment_data_ctx.remove_segment_data(ident);
             self.cleanup_saved_segment(ident, expected_owner);
             return;
         }
         let res = self
             .segment_data_ctx
-            .set_segment_data_from_mem_to_store(ident);
+            .set_segment_data_from_mem_to_store_if_owner(ident, expected_owner);
         match &res {
             Ok(()) => {
                 debug!("post move item: done"; "ident" => %ident);
             }
-            Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
+            Err(Some(FileSegmentData::InMem(_))) => {}
             Err(Some(FileSegmentData::InStore)) => {
                 warn!("post move item: duplicated, already in store"; "ident" => %ident);
             }
             Err(None) => {
                 // Aggressively remove from main store, as disk usage is more important.
                 warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                self.spawn_remove_from_main_store_batch(vec![ident]);
+                self.cleanup_saved_segment(ident, expected_owner);
             }
+        }
+
+        if matches!(&res, Err(Some(FileSegmentData::InMem(_)))) {
+            // The same key was reloaded while the save was in flight. Keep the
+            // newer bytes and remove only the stale file written by this save.
+            self.cleanup_saved_segment(ident, expected_owner);
+            self.queue_state.remove(ident);
+            self.queue_state.insert_small(ident);
+            self.trim_small_queue();
         }
 
         #[cfg(feature = "debug-trace-ia-segments")]
@@ -1494,6 +1514,58 @@ mod tests {
 
         drop(blocked);
         cleanup.retry_deferred(0);
+        runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
+        runtime.block_on(wait_for(|| cleanup.idle()));
+    }
+
+    #[test]
+    fn test_save_completion_preserves_new_same_key_memory_owner() {
+        let runtime = Runtime::new().unwrap();
+        let ctx = SegmentDataContext::new_for_test();
+        let completion = CleanupCompletionSink::default();
+        let cleanup = DiskCleanupCoordinator::new(
+            ctx.clone(),
+            IaIoRateLimiter::unlimited(),
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            completion.clone(),
+            2,
+            1,
+        );
+        let blocked_ident = test_ident(1);
+        ctx.save_to_main_store(blocked_ident, Bytes::from_static(b"x"))
+            .unwrap();
+        let blocked = cleanup.try_reserve(blocked_ident).unwrap();
+        let context = S3FifoRuntimeContext {
+            disk_cache: DiskCacheControl::new_for_test(cleanup.clone()),
+            cleanup: cleanup.clone(),
+            cleanup_completion: completion,
+            io_limiter: IaIoRateLimiter::unlimited(),
+        };
+        let mut fifo = test_fifo_core(&runtime, ctx.clone(), context);
+        let ident = test_ident(0);
+        ctx.save_to_main_store(ident, Bytes::from_static(b"stale"))
+            .unwrap();
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(old)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(new)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        fifo.queue_state.insert_main(ident);
+
+        fifo.post_move_item_to_store(ident, fifo.disk_cache.generation(), true, old.owner_token());
+
+        let Some(FileSegmentData::InMem(current)) = ctx.get_segment_data(ident) else {
+            panic!("new cache owner was replaced by stale save")
+        };
+        assert!(Arc::ptr_eq(&current, &new));
+        assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Small);
+        assert!(cleanup.contains(ident));
+
+        drop(blocked);
+        cleanup.retry_deferred(fifo.disk_cache.generation());
         runtime.block_on(wait_for(|| !ctx.contains_main_store(ident).unwrap()));
         runtime.block_on(wait_for(|| cleanup.idle()));
     }

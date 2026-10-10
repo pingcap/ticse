@@ -401,7 +401,6 @@ impl DiskCleanupCoordinator {
                         }
                         Ok(Err(err)) if task.retries < DISK_CLEANUP_FAST_RETRIES => {
                             inner.errors.fetch_add(1, Ordering::Relaxed);
-                            inner.retries.fetch_add(1, Ordering::Relaxed);
                             let retry_task = CleanupTask {
                                 retries: task.retries + 1,
                                 ..task
@@ -410,6 +409,7 @@ impl DiskCleanupCoordinator {
                             tokio::time::sleep(DISK_CLEANUP_RETRY_DELAY).await;
                             if let Some(inner) = weak_inner.upgrade() {
                                 if !inner.shutdown.load(Ordering::Acquire) {
+                                    inner.retries.fetch_add(1, Ordering::Relaxed);
                                     inner.queue.lock().queue.push_back(retry_task);
                                     inner.notify.notify_one();
                                 }
@@ -421,6 +421,7 @@ impl DiskCleanupCoordinator {
                             tokio::time::sleep(DISK_CLEANUP_RETRY_DELAY).await;
                             if let Some(inner) = weak_inner.upgrade() {
                                 if !inner.shutdown.load(Ordering::Acquire) {
+                                    inner.retries.fetch_add(1, Ordering::Relaxed);
                                     inner.queue.lock().queue.push_back(CleanupTask {
                                         retries: 0,
                                         ..task
@@ -435,6 +436,7 @@ impl DiskCleanupCoordinator {
                             tokio::time::sleep(DISK_CLEANUP_RETRY_DELAY).await;
                             if let Some(inner) = weak_inner.upgrade() {
                                 if !inner.shutdown.load(Ordering::Acquire) {
+                                    inner.retries.fetch_add(1, Ordering::Relaxed);
                                     inner.queue.lock().queue.push_back(CleanupTask {
                                         retries: 0,
                                         ..task
@@ -1156,8 +1158,9 @@ impl IaManagerCore {
         if !self.disk_cache.runtime_enabled() {
             return true;
         }
+        let deadline_at = std::time::Instant::now() + deadline;
         let _ = self.set_disk_cache_enabled(false);
-        let drained = tokio::time::timeout(deadline, async {
+        let drained = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline_at), async {
             self.disk_cache.wait_for_saves().await;
             loop {
                 let fifo_pending = self.fifo.flush_tasks().await?;
@@ -1172,7 +1175,10 @@ impl IaManagerCore {
             let _ = self.disk_cache.cleanup.shutdown(Duration::ZERO).await;
             return false;
         }
-        self.disk_cache.cleanup.shutdown(deadline).await
+        self.disk_cache
+            .cleanup
+            .shutdown(deadline_at.saturating_duration_since(std::time::Instant::now()))
+            .await
     }
 
     pub fn enter_runtime(&self) -> tokio::runtime::EnterGuard<'_> {
@@ -2103,14 +2109,6 @@ impl SegmentDataContext {
     }
 
     #[inline]
-    pub(crate) fn set_segment_data_from_mem_to_store(
-        &self,
-        ident: FileSegmentIdent,
-    ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.segments.set_segment_data_from_mem_to_store(ident)
-    }
-
-    #[inline]
     pub(crate) fn set_segment_data_from_mem_to_store_if_owner(
         &self,
         ident: FileSegmentIdent,
@@ -2118,6 +2116,15 @@ impl SegmentDataContext {
     ) -> std::result::Result<(), Option<FileSegmentData>> {
         self.segments
             .set_segment_data_from_mem_to_store_if_owner(ident, Some(expected_owner))
+    }
+
+    #[inline]
+    pub(crate) fn remove_segment_data_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: u64,
+    ) -> std::result::Result<FileSegmentData, Option<FileSegmentData>> {
+        self.segments.remove_if_owner(ident, expected_owner)
     }
 
     #[inline]

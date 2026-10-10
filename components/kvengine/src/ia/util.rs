@@ -74,8 +74,13 @@ pub trait LocalStore: Send + Sync {
 
     fn save(&self, file_id: u64, key: &str, data: Bytes) -> Result<()>;
 
-    /// Save pre-throttled bytes and fence publication against runtime toggles.
-    /// Disk implementations must fence only publication, not write or fsync.
+    /// Save bytes whose IO rate was already charged by the caller.
+    ///
+    /// A disk implementation writes and syncs a temporary file first, then
+    /// uses `guard` to fence the final rename against a concurrent disk-cache
+    /// mode change. This prevents a save started in an older enabled
+    /// generation from publishing after disable, without cancelling blocking
+    /// file IO. Memory-backed stores can use the default implementation.
     fn save_guarded(&self, file_id: u64, key: &str, data: Bytes, guard: &SaveGuard) -> Result<()> {
         guard.commit(|| self.save(file_id, key, data))
     }
@@ -87,7 +92,11 @@ pub trait LocalStore: Send + Sync {
 
     fn remove(&self, file_id: u64, key: &str) -> Result<Option<()>>;
 
-    /// Whether a temporary path belongs to an active save operation.
+    /// Whether a temporary path is currently being written or published.
+    ///
+    /// IA GC checks this before deleting old `.tmp` files: a slow save can
+    /// outlive the temporary-file age threshold, so age alone cannot tell an
+    /// abandoned file from one still owned by an active save.
     fn is_temp_file_active(&self, _path: &Path) -> bool {
         false
     }
@@ -184,6 +193,8 @@ impl LocalFileStore {
         let dir = get_local_dir(&self.dirs, file_id);
         let tmp_path = dir.join(tmp_filename);
         let path = dir.join(key);
+        // Register before creating the file so GC cannot race the save even if
+        // writing or syncing takes longer than the temporary-file lifetime.
         self.active_temps.insert(tmp_path.clone(), ());
         let result: Result<()> = (|| {
             let mut f =

@@ -407,7 +407,7 @@ fn start_server_impl(
         .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
-    spawn_br_background_worker(
+    let br_background_worker = spawn_br_background_worker(
         br_manager.clone(),
         ia_ctx.clone(),
         config_file_path,
@@ -584,6 +584,7 @@ fn start_server_impl(
         ),
         coprocessor_pool,
         rep_handle,
+        br_background_worker: Some(br_background_worker),
         resource_metering_workers: vec![recorder_worker, reporter_worker],
     };
     (ServerFuture::new(server, cop_server_opt), ctx, svc_handles)
@@ -592,6 +593,9 @@ fn start_server_impl(
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
     if let Some(observer) = svc_handles.io_capacity_observer {
         observer.abort();
+    }
+    if let Some(handle) = svc_handles.br_background_worker {
+        handle.join().expect("BR background worker panic");
     }
     // Drain cop tasks while Tokio IO and resource metering are still available.
     drop(svc_handles.coprocessor_pool);
@@ -807,6 +811,11 @@ impl CloudWorker {
             }
             handle.join().unwrap();
         }
+        if let Some(handles) = self.svc_handles.as_mut() {
+            if let Some(handle) = handles.br_background_worker.take() {
+                handle.join().expect("BR background worker panic");
+            }
+        }
         if let Some(ctx) = self.ctx.as_ref() {
             let stopped = self
                 .thread_pool
@@ -844,7 +853,7 @@ fn spawn_br_background_worker(
     ia_ctx: IaCtx,
     path: Option<PathBuf>,
     running: Running,
-) {
+) -> thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
@@ -859,7 +868,7 @@ fn spawn_br_background_worker(
                 sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
             }
         })
-        .unwrap();
+        .unwrap()
 }
 
 fn reload_worker_config(br_manager: &NativeBrManager, ia_ctx: &IaCtx, path: &Path) {
@@ -1308,6 +1317,7 @@ struct ServiceHandles {
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
     coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
     rep_handle: Option<thread::JoinHandle<()>>,
+    br_background_worker: Option<thread::JoinHandle<()>>,
     resource_metering_workers: Vec<Box<dyn Stop>>,
 }
 

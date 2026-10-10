@@ -214,13 +214,6 @@ impl LocalSegmentMap {
         prev
     }
 
-    pub(crate) fn set_segment_data_from_mem_to_store(
-        &self,
-        ident: FileSegmentIdent,
-    ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.set_segment_data_from_mem_to_store_if_owner(ident, None)
-    }
-
     pub(crate) fn set_segment_data_from_mem_to_store_if_owner(
         &self,
         ident: FileSegmentIdent,
@@ -267,6 +260,31 @@ impl LocalSegmentMap {
         trace_remove_segment_data(ident, Some(&prev));
 
         Some(prev)
+    }
+
+    pub(crate) fn remove_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: u64,
+    ) -> std::result::Result<FileSegmentData, Option<FileSegmentData>> {
+        match self.core.entry(ident) {
+            Entry::Occupied(entry) => {
+                if !matches!(
+                    entry.get(),
+                    FileSegmentData::InMem(data) if data.owner_token() == expected_owner
+                ) {
+                    return Err(Some(entry.get().clone()));
+                }
+
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_remove_segment_data(ident, Some(entry.get()));
+
+                let removed = entry.remove();
+                self.update_memory_size(-removed.memory_size());
+                Ok(removed)
+            }
+            Entry::Vacant(_) => Err(None),
+        }
     }
 
     pub(crate) fn contains(&self, ident: FileSegmentIdent) -> bool {
@@ -456,7 +474,9 @@ mod tests {
         assert_eq!(segments.memory_size(), 10);
         semaphore.clone().try_acquire_owned().unwrap_err();
 
-        segments.set_segment_data_from_mem_to_store(ident).unwrap();
+        segments
+            .set_segment_data_from_mem_to_store_if_owner(ident, None)
+            .unwrap();
         assert_eq!(segments.memory_size(), 0);
         let _permit = semaphore.try_acquire_many_owned(10).unwrap();
     }
