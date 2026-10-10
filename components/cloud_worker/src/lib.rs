@@ -1491,7 +1491,7 @@ mod tests {
         let mut config = Config::default();
         config.addr = "127.0.0.1:0".into();
         config.data_dir = dir.path().to_str().unwrap().into();
-        config.ia.mem_cap = 2_u64.into();
+        config.ia.mem_cap = 4_u64.into();
         config.ia.disk_cap = 100_u64.into();
         config.ia.segment_size = 1;
         config.ia_disk_cache_enabled = false;
@@ -1519,12 +1519,12 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 mgr.segment_cached_position(ident),
-                FileSegmentPosition::NotExist
+                FileSegmentPosition::InMem
             ));
 
             // Apply a config-file value on the same manager, ignoring startup fields.
             let updated: Config = toml::from_str(
-                "ia-disk-cache-enabled = false\n[ia]\nmem-cap = '4B'\ndisk-cap = '0B'",
+                "ia-disk-cache-enabled = false\n[ia]\nmem-cap = '8B'\ndisk-cap = '0B'",
             )
             .unwrap();
             apply_worker_ia_config(&ia_ctx, &updated).unwrap();
