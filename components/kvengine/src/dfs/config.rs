@@ -56,8 +56,8 @@ impl fmt::Debug for Config {
             .field("backend", &self.backend)
             .field("prefix", &self.prefix)
             .field("s3_endpoint", &self.s3_endpoint)
-            .field("s3_key_id", &"[REDACTED]")
-            .field("s3_secret_key", &"[REDACTED]")
+            .field("s3_key_id", &redacted_credential(&self.s3_key_id))
+            .field("s3_secret_key", &redacted_credential(&self.s3_secret_key))
             .field("s3_bucket", &self.s3_bucket)
             .field("s3_region", &self.s3_region)
             .field("gcs_auth_mode", &self.gcs_auth_mode)
@@ -100,10 +100,11 @@ impl Config {
     /// and persistence.
     pub fn redacted_for_logging(&self) -> Self {
         let mut config = self.clone();
-        config.s3_key_id = "[REDACTED]".to_string();
-        config.s3_secret_key = "[REDACTED]".to_string();
-        config.azure.connection_string = "[REDACTED]".to_string();
-        config.azure.account_key = "[REDACTED]".to_string();
+        config.s3_key_id = redacted_credential(&self.s3_key_id).to_string();
+        config.s3_secret_key = redacted_credential(&self.s3_secret_key).to_string();
+        config.azure.connection_string =
+            redacted_credential(&self.azure.connection_string).to_string();
+        config.azure.account_key = redacted_credential(&self.azure.account_key).to_string();
         config
     }
 
@@ -168,9 +169,12 @@ pub struct AzureConfig {
 impl fmt::Debug for AzureConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AzureConfig")
-            .field("connection_string", &"[REDACTED]")
+            .field(
+                "connection_string",
+                &redacted_credential(&self.connection_string),
+            )
             .field("account_name", &self.account_name)
-            .field("account_key", &"[REDACTED]")
+            .field("account_key", &redacted_credential(&self.account_key))
             .field("container", &self.container)
             .field("endpoint", &self.endpoint)
             .field("exotic_endpoint", &self.exotic_endpoint)
@@ -225,6 +229,12 @@ impl Default for ConnOptions {
             pool_idle_timeout: ReadableDuration(POOL_IDLE_TIMEOUT),
         }
     }
+}
+
+fn redacted_credential(value: &str) -> &str {
+    // Keep unset credentials empty so logs distinguish them from configured
+    // secrets.
+    if value.is_empty() { "" } else { "[REDACTED]" }
 }
 
 #[cfg(test)]
@@ -282,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn test_debug_redacts_empty_credentials() {
+    fn test_debug_leaves_empty_credentials_empty() {
         let config = Config::default();
         for debug in [format!("{:?}", config), format!("{:#?}", config)] {
             for field in [
@@ -291,15 +301,15 @@ mod tests {
                 "connection_string",
                 "account_key",
             ] {
-                assert!(debug.contains(&format!("{}: \"[REDACTED]\"", field)));
+                assert!(debug.contains(&format!("{}: \"\"", field)));
             }
         }
         for debug in [
             format!("{:?}", config.azure),
             format!("{:#?}", config.azure),
         ] {
-            assert!(debug.contains("connection_string: \"[REDACTED]\""));
-            assert!(debug.contains("account_key: \"[REDACTED]\""));
+            assert!(debug.contains("connection_string: \"\""));
+            assert!(debug.contains("account_key: \"\""));
         }
     }
 
@@ -360,15 +370,45 @@ mod tests {
     }
 
     #[test]
-    fn test_logging_snapshot_redacts_empty_credentials() {
+    fn test_logging_snapshot_leaves_empty_credentials_empty() {
         let config = Config::default();
         let log_config = config.redacted_for_logging();
 
-        assert_eq!(log_config.s3_key_id, "[REDACTED]");
-        assert_eq!(log_config.s3_secret_key, "[REDACTED]");
-        assert_eq!(log_config.azure.connection_string, "[REDACTED]");
-        assert_eq!(log_config.azure.account_key, "[REDACTED]");
+        assert_eq!(log_config.s3_key_id, "");
+        assert_eq!(log_config.s3_secret_key, "");
+        assert_eq!(log_config.azure.connection_string, "");
+        assert_eq!(log_config.azure.account_key, "");
         assert_eq!(config.s3_key_id, "");
         assert_eq!(config.azure.account_key, "");
+    }
+
+    #[test]
+    fn test_mixed_credentials_mask_only_configured_fields() {
+        let config = Config {
+            s3_key_id: "synthetic-s3-id-6503".to_string(),
+            azure: AzureConfig {
+                account_key: "synthetic-azure-key-6503".to_string(),
+                ..AzureConfig::default()
+            },
+            ..Config::default()
+        };
+
+        for debug in [format!("{:?}", config), format!("{:#?}", config)] {
+            assert!(debug.contains("s3_key_id: \"[REDACTED]\""));
+            assert!(debug.contains("s3_secret_key: \"\""));
+            assert!(debug.contains("connection_string: \"\""));
+            assert!(debug.contains("account_key: \"[REDACTED]\""));
+            assert!(!debug.contains(&config.s3_key_id));
+            assert!(!debug.contains(&config.azure.account_key));
+        }
+        let log_json = serde_json::to_string(&config.redacted_for_logging()).unwrap();
+        assert!(!log_json.contains(&config.s3_key_id));
+        assert!(!log_json.contains(&config.azure.account_key));
+        let logged: Config = serde_json::from_str(&log_json).unwrap();
+        assert_eq!(logged.s3_key_id, "[REDACTED]");
+        assert_eq!(logged.s3_secret_key, "");
+        assert_eq!(logged.azure.connection_string, "");
+        assert_eq!(logged.azure.account_key, "[REDACTED]");
+        assert_eq!(config.s3_key_id, "synthetic-s3-id-6503");
     }
 }
