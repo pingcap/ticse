@@ -61,7 +61,7 @@ use uuid::Uuid;
 
 use super::{
     RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
-    SchemaTask, StartupPeerState, WorkerType,
+    SchemaTask, StartupPeerState,
 };
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
@@ -698,15 +698,6 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
                 }
-                PeerMsg::WakeUp(_) => {
-                    unreachable!("wakeup idle peer should be handled in raft worker");
-                }
-                PeerMsg::Idle(_) => {
-                    unreachable!("idle peer should be handled in raft idle worker");
-                }
-                PeerMsg::StoreMsgForWakeUp(store_msg) => {
-                    self.ctx.global.router.send_store(store_msg);
-                }
             }
         }
     }
@@ -1171,14 +1162,6 @@ impl<'a> PeerMsgHandler<'a> {
             peer.advance_election_elapsed_without_raft_tick();
         } else {
             peer.raft_group.tick();
-            if self.ctx.cfg.idle_worker_tick_slow
-                && self.ctx.worker_type == WorkerType::Idle
-                && !peer.is_leader()
-            {
-                // We increase the tick interval by 2 for Idle worker but want the election
-                // timeout to be the same. So we tick the follower raft group again.
-                peer.raft_group.tick();
-            }
         }
         peer.mut_store().flush_cache_metrics();
         if peer.need_campaign {
@@ -1457,13 +1440,6 @@ impl<'a> PeerMsgHandler<'a> {
             "message" => %msg_debug,
         );
         let msg_type = msg.get_message().get_msg_type();
-        if !matches!(
-            msg_type,
-            MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
-        ) {
-            self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
-        }
-
         if !self.validate_raft_msg(&msg) {
             return Ok(());
         }
@@ -2127,7 +2103,6 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm
                 .set_cold_state(self.ctx, ColdPeerState::Regular, "proposal");
         }
-        self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
 
         // Waterfall metrics: record when this raft command finishes waiting and is
         // ready to be proposed.
