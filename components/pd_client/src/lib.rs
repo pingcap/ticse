@@ -816,6 +816,16 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         unimplemented!();
     }
 
+    /// Loads persisted metadata by exact ID, including a pending DISABLED
+    /// keyspace. Requires the direct PD RPC; initialization must not fall
+    /// back to a scan.
+    fn load_keyspace_meta_by_id(
+        &self,
+        _keyspace_id: u32,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        Err(Error::Incompatible)
+    }
+
     /// Get keyspaces from the keyspace manager. The name `get_all_keyspaces` is
     /// somewhat misleading, as it does not return all keyspaces, but only a
     /// subset of them.

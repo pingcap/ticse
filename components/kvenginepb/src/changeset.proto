@@ -19,8 +19,8 @@ import "./fts.proto";
 package enginepb;
 
 message ChangeSet {
-  // Initialize a new keyspace only if no encryption property is installed.
-  bool keyspace_encryption_init = 1200;
+  // Preserve the wire number of the removed POC encryption initialization flag.
+  reserved 1200;
   uint64 shardID = 1;
   uint64 shardVer = 2;
   Compaction compaction = 4;

@@ -125,16 +125,15 @@ pub fn validate_keyspace_reset_snapshot(cs: &kvenginepb::ChangeSet) -> Result<()
             cs.get_shard_id()
         )));
     }
-    if properties.get_keys().iter().any(|key| key != TERM_KEY) {
-        return Err(Error::Other(box_err!(
-            "reclamation cannot install tenant properties"
-        )));
-    }
-    let props = snap.get_properties();
-    if props.get_keys().len() > 1 || props.get_values().iter().any(|value| value.len() != 8) {
-        return Err(Error::Other(box_err!(
-            "invalid reclamation Raft term property"
-        )));
+    let mut seen = std::collections::HashSet::new();
+    for (key, value) in properties.get_keys().iter().zip(properties.get_values()) {
+        if !seen.insert(key)
+            || (key != TERM_KEY && key != ENCRYPTION_KEY)
+            || (key == TERM_KEY && value.len() != 8)
+            || (key == ENCRYPTION_KEY && value.is_empty())
+        {
+            return Err(Error::Other(box_err!("invalid keyspace reset property")));
+        }
     }
     Ok(())
 }
@@ -162,8 +161,7 @@ impl EngineCore {
             || shard.get_data().inner_key_off != snap.get_inner_key_off() as usize
             || !api_version::api_v2::is_whole_keyspace_range(&shard.outer_start, &shard.outer_end)
             || snap.get_schema_meta().get_keyspace_id() != shard.range.keyspace_id
-            || shard.restore_version().checked_add(1)
-                != Some(snap.get_schema_meta().get_restore_version())
+            || snap.get_schema_meta().get_restore_version() <= shard.restore_version()
         {
             return Err(Error::Other(box_err!(
                 "{} stale or invalid reclamation target",

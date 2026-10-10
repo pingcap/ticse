@@ -2803,8 +2803,7 @@ impl PreprocessRef<'_> {
                 )
                 && shard_meta.inner_key_off == snap.get_inner_key_off() as usize
                 && shard_meta.range.keyspace_id == snap.get_schema_meta().get_keyspace_id()
-                && shard_meta.schema.restore_ver().checked_add(1)
-                    == Some(snap.get_schema_meta().get_restore_version());
+                && snap.get_schema_meta().get_restore_version() > shard_meta.schema.restore_ver();
             if shape.is_err() || !target_matches {
                 rejected = Some(PreprocessResult::Rejected {
                     reason: RejectedReason::PreprocessError,
@@ -2813,13 +2812,6 @@ impl PreprocessRef<'_> {
                     ))),
                 });
             }
-        } else if cs.get_keyspace_encryption_init()
-            && shard_meta.get_property(ENCRYPTION_META_KEY).is_some()
-        {
-            rejected = Some(PreprocessResult::Rejected {
-                reason: RejectedReason::Duplicated,
-                report_err: None,
-            });
         } else if cs.has_ingest_files() {
             let ingest_files = cs.get_ingest_files();
             // Level selection happens before proposal, so a compaction can

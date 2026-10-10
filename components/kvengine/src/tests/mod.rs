@@ -117,6 +117,39 @@ async fn test_reclaim_reset_cancels_after_write_and_fences_replay() {
     assert!(!engine.get_shard(1).unwrap().reclaim_ready());
 }
 
+#[test]
+fn test_keyspace_reset_installs_fixed_version_and_legacy_encryption() {
+    let (engine, _apply_tx) = new_test_engine_opt(true, 4096, "");
+    let shard = engine.get_shard(1).unwrap();
+    shard.set_property(MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_ENABLE);
+    let mut reset = reclaim_change_set(&shard, 3);
+    let key = engine.get_master_key().generate_encryption_key().export();
+    let snap = reset.mut_restore_shard();
+    snap.mut_schema_meta().set_restore_version(1_000_000);
+    snap.mut_properties()
+        .mut_keys()
+        .push(ENCRYPTION_KEY.to_owned());
+    snap.mut_properties().mut_values().push(key.clone());
+    let prepared = engine
+        .prepare_change_set(reset.clone(), PrepareOpts::default())
+        .unwrap();
+    engine.meta_committed(&reset, false);
+    engine.apply_change_set(&prepared).unwrap();
+    let current = engine.get_shard(1).unwrap();
+    assert_eq!(current.restore_version(), 1_000_000);
+    assert_eq!(
+        current.get_property(ENCRYPTION_KEY).unwrap().as_ref(),
+        key.as_slice()
+    );
+    assert!(current.is_encrypted());
+    assert!(current.encryption_key_ready());
+    assert!(current.get_property(MANUAL_MAJOR_COMPACTION).is_none());
+    // Replay cannot reset the newly initialized shard a second time.
+    engine
+        .prepare_change_set(reset, PrepareOpts::default())
+        .unwrap_err();
+}
+
 // NOTE: In async test, access underlying file with async methods is not
 // checked, as `load_data` can only generate tables with `LocalFile`.
 // TODO: generate sstables with `IaFile`.
