@@ -1723,4 +1723,46 @@ mod tests {
             ReadableSize::gb(400)
         ));
     }
+
+    #[test]
+    fn test_low_space_requires_both_thresholds() {
+        let threshold = AbsoluteOrPercentSize::Percent(10.0);
+        let max_threshold = ReadableSize::gb(200);
+        let gb = |value| ReadableSize::gb(value).0;
+
+        assert!(is_low_space(gb(1_000), gb(99), threshold, max_threshold));
+        assert!(!is_low_space(gb(1_000), gb(100), threshold, max_threshold));
+        assert!(!is_low_space(gb(1_000), gb(150), threshold, max_threshold));
+        assert!(is_low_space(gb(4_000), gb(199), threshold, max_threshold));
+        assert!(!is_low_space(gb(4_000), gb(200), threshold, max_threshold));
+        assert!(!is_low_space(gb(4_000), gb(250), threshold, max_threshold));
+        assert!(!is_low_space(0, 0, threshold, max_threshold));
+    }
+
+    #[test]
+    fn test_low_space_thresholds_are_independently_configurable() {
+        let capacity = ReadableSize::gb(4_000).0;
+        let available = ReadableSize::gb(250).0;
+        let threshold = AbsoluteOrPercentSize::Percent(10.0);
+
+        assert!(!is_low_space(
+            capacity,
+            available,
+            threshold,
+            ReadableSize::gb(200)
+        ));
+        assert!(is_low_space(
+            capacity,
+            available,
+            threshold,
+            ReadableSize::gb(300)
+        ));
+        assert!(!is_low_space(
+            capacity,
+            available,
+            AbsoluteOrPercentSize::Percent(5.0),
+            ReadableSize::gb(300),
+        ));
+        assert!(!is_low_space(capacity, 0, threshold, ReadableSize(0)));
+    }
 }
