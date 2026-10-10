@@ -53,7 +53,6 @@ impl fmt::Debug for Config {
             .field("s3_secret_key", &redacted_credential(&self.s3_secret_key))
             .field("s3_bucket", &self.s3_bucket)
             .field("s3_region", &self.s3_region)
-            .field("gcs_auth_mode", &self.gcs_auth_mode)
             .field("remote_compactor_addr", &self.remote_compactor_addr)
             .field("zstd_compression_level", &self.zstd_compression_level)
             .field("allow_fallback_local", &self.allow_fallback_local)
