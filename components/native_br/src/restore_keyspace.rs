@@ -1114,10 +1114,9 @@ fn prepare_and_restore_cluster_with_schedule_guard(
         }
         None => cluster.pause_merge_and_scheduler_during_restore(&key_range, runtime)?,
     };
-    let scheduling_guard_state =
-        (!cluster.static_region_metas.is_empty()).then(|| scheduling_guard.state());
+    let scheduling_guard_state = cluster.is_online_snapshot.then(|| scheduling_guard.state());
 
-    if !cluster.static_region_metas.is_empty() {
+    if cluster.is_online_snapshot {
         check_restore_deadline(deadline, "online snapshot placement")?;
         let placement_timeout = match deadline {
             Some(deadline) => deadline.cap_timeout(
@@ -2308,10 +2307,9 @@ pub struct BackupCluster {
     store_shards: HashMap<u64, Vec<u64>>,
     // shard_id -> StorePeer{store_id, peer_id}. Used to resolve locks.
     shards_store_map: Option<Arc<HashMap<u64 /* shard_id */, StorePeer>>>,
+    // Online snapshot sources require source-voter placement and target epoch fences.
+    is_online_snapshot: bool,
     // Static source Region metadata used by direct snapshot lock resolution.
-    // TODO: Track online snapshot restore explicitly. Committed-log restore
-    // also fills this map for lock resolution, so its presence must not enable
-    // online-only placement, required scheduling guards, or target epoch fences.
     static_region_metas: HashMap<u64, (metapb::Region, metapb::Peer)>,
     // shard_id sorted by start_key.
     sorted_shards: Vec<u64>,
@@ -2412,6 +2410,7 @@ impl BackupCluster {
         self.store_shards.clear();
         self.shards_store_map = None;
         self.static_region_metas.clear();
+        self.is_online_snapshot = false;
         self.shards.clear();
         self.shards_need_flush.clear();
         self.shards_need_truncate.clear();
@@ -2516,6 +2515,7 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            is_online_snapshot: false,
             static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
@@ -2717,6 +2717,7 @@ impl BackupCluster {
             kv_engine: Default::default(),
             store_shards: Default::default(),
             shards_store_map: Default::default(),
+            is_online_snapshot: false,
             static_region_metas: Default::default(),
             sorted_shards: Default::default(),
             shards_need_flush: Default::default(),
@@ -2936,6 +2937,7 @@ impl BackupCluster {
             .initialize_snapshot_shards(snapshots.iter().map(|snapshot| &snapshot.change_set))?;
         cluster.verify_snapshot_shards()?;
 
+        cluster.is_online_snapshot = true;
         cluster.initialize_static_region_metas(snapshots.iter().map(|snapshot| {
             (
                 snapshot.change_set.get_shard_id(),
@@ -4314,7 +4316,7 @@ impl BackupCluster {
         &self,
         aligned_regions: &[AlignedRegion],
     ) -> Result<usize> {
-        if self.static_region_metas.is_empty() {
+        if !self.is_online_snapshot {
             return Ok(0);
         }
         let mut unaligned = 0;
@@ -4363,7 +4365,7 @@ impl BackupCluster {
         scheduling_guard: &RestoreScheduleGuardState,
         runtime: &Runtime,
     ) -> Result<()> {
-        if self.static_region_metas.is_empty() {
+        if !self.is_online_snapshot {
             return Ok(());
         }
         let Some(pd_control) = self.pd_control.clone() else {
@@ -4403,7 +4405,7 @@ impl BackupCluster {
         key_ranges: &[(&[u8], &[u8])],
         runtime: &Runtime,
     ) -> Result<RestoreScheduleGuard> {
-        let required = !self.static_region_metas.is_empty();
+        let required = self.is_online_snapshot;
         let Some(pd) = self.pd_control.clone() else {
             if required {
                 return Err(box_err!(
@@ -4464,7 +4466,7 @@ impl BackupCluster {
         // Online snapshot restore follows every split reconciliation with an
         // exact source-voter placement pass. A best-effort scatter would only
         // create unrelated PD operators that the placement pass must wait for.
-        let scatter_coarse_regions = self.static_region_metas.is_empty();
+        let scatter_coarse_regions = !self.is_online_snapshot;
         self.split_regions_for_keys(
             coarse_split_keys,
             split_keys,

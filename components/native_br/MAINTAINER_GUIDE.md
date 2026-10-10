@@ -583,9 +583,10 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   property changes. It skips Raft admin and physical layout records and fails
   closed on unexpected topology or encryption state.
 - Committed-log and online-snapshot restore share the snapshot-shard KVEngine
-  initialization path. They provide static Region metadata for lock resolution
-  instead of reconstructing rfengine state. Online snapshot then installs its
-  captured memtables, while committed-log restore applies streamed entries.
+  initialization path and provide static Region metadata for lock resolution
+  instead of reconstructing rfengine state. `is_online_snapshot` gates source-voter
+  placement, required scheduling guards, and target epoch fences. Online snapshot
+  installs captured memtables; committed-log restore applies streamed entries.
 - Replay owns its shard metadata and synchronously flushes at complete entry
   boundaries after 256 MiB of applied KV writes per Region, plus the final
   tail. Flush does not advance source log or metadata sequences. Completed
