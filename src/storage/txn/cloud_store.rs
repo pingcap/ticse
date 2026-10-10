@@ -4267,20 +4267,21 @@ mod tests {
         );
     }
 
-    /// Writes the lock of `target` at `start_ts` 10, and a lock newer than the
-    /// read ts on the key just before `target` in scan order. Ending the
-    /// previous range parks the lock cursor on that newer lock, which is
-    /// ignored, so the next range's lock validation can move past `target`
+    /// Writes a lock at `start_ts` 10 on the key of index `target`, and a lock
+    /// newer than the read ts on the key just before it in scan order. Ending
+    /// the previous range parks the lock cursor on that newer lock, which is
+    /// ignored, so the next range's lock validation can move past the target
     /// once it is resolved.
     fn write_target_and_future_locks(
         engine: &TestEngine,
         applier_tx: &mpsc::Sender<ApplyTask>,
         desc: bool,
+        target: usize,
         lock_type: LockType,
     ) {
         let kb = engine.key_builder();
-        let target = kb.i_to_outer_key(20);
-        let future = kb.i_to_outer_key(if desc { 21 } else { 19 });
+        let future = kb.i_to_outer_key(if desc { target + 1 } else { target - 1 });
+        let target = kb.i_to_outer_key(target);
         let mut wb = WriteBatch::default();
         wb.reset(1);
         wb.put(
@@ -4296,7 +4297,8 @@ mod tests {
     }
 
     /// Resolves the lock written at `start_ts` 10 by committing it at 15, the
-    /// same way the apply path writes WRITE_CF before removing the lock.
+    /// same way the apply path writes WRITE_CF before removing the lock. A
+    /// Delete lock commits an empty value instead of `value`.
     fn resolve_lock(
         applier_tx: &mpsc::Sender<ApplyTask>,
         key: &[u8],
@@ -4345,7 +4347,7 @@ mod tests {
                         4,
                         5,
                     );
-                    write_target_and_future_locks(&engine, &applier_tx, desc, lock_type);
+                    write_target_and_future_locks(&engine, &applier_tx, desc, 20, lock_type);
 
                     // Finish an empty first range. The write cursor now stops at the
                     // old target, which is inside the next range.
@@ -4388,7 +4390,7 @@ mod tests {
                 let kb = engine.key_builder();
                 let target = kb.i_to_outer_key(20);
                 let case = format!("desc={desc}, async={use_async}");
-                write_target_and_future_locks(&engine, &applier_tx, desc, LockType::Put);
+                write_target_and_future_locks(&engine, &applier_tx, desc, 20, LockType::Put);
 
                 // There is no write data, so the first range leaves every write
                 // source at EOF.
