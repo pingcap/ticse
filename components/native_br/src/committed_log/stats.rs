@@ -80,10 +80,8 @@ impl ManifestInventory {
                         .filter_map(|(id, file)| file.is_sst_file().then_some(*id)),
                 );
             }
-            if state.base_segment_id != 0 {
-                self.segment_ranges
-                    .push((state.base_segment_id, state.end_segment_id));
-            }
+            self.segment_ranges
+                .push((state.base_segment_id, state.end_segment_id));
         }
         Ok(())
     }

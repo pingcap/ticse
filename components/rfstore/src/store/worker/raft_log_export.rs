@@ -21,7 +21,7 @@ use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
     FileDependency, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
-    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
+    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock, RaftLogBaseline,
 };
 use tikv_util::{
     box_err,
@@ -35,8 +35,11 @@ use crate::{
     store::{
         CasualMessage, PeerTag, ProposalContext, RegionIdVer,
         export_state::{ExportCursor, ExportStateChanges, Published},
-        metrics::NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
-        peer_storage::load_engine_meta,
+        metrics::{
+            NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER,
+            NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
+        },
+        peer_storage::{encode_snap_data, load_engine_meta, load_last_peer_state},
         rlog, util,
     },
 };
@@ -54,7 +57,8 @@ pub(crate) struct ExportAdvance {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
     pub(crate) commit_index: u64,
-    pub(crate) cursor: ExportCursor,
+    pub(crate) generation: u64,
+    pub(crate) cursor: Option<ExportCursor>,
     pub(crate) flush: bool,
 }
 
@@ -71,7 +75,7 @@ impl Display for ExportAdvance {
 pub(crate) enum RaftLogExportTask {
     Advance(ExportAdvance),
     StatesUpdated(ExportStateChanges),
-    PublishFinished(Result<()>),
+    PublishFinished(Result<u64>),
 }
 
 impl Display for RaftLogExportTask {
@@ -332,13 +336,16 @@ fn dependencies_from_ingest_files(ingest_files: &kvenginepb::IngestFiles) -> BTr
     dependencies
 }
 
-fn to_dependencies(dependencies: impl IntoIterator<Item = (u32, u64)>) -> Vec<FileDependency> {
+fn to_dependencies(
+    dependencies: impl IntoIterator<Item = ((u32, u64), u64)>,
+) -> Vec<FileDependency> {
     dependencies
         .into_iter()
-        .map(|(file_type, file_id)| {
+        .map(|((file_type, file_id), index)| {
             let mut dependency = FileDependency::new();
             dependency.file_type = file_type;
             dependency.file_id = file_id;
+            dependency.index = index;
             dependency
         })
         .collect()
@@ -395,7 +402,7 @@ fn entry_export_metadata(
         BTreeSet::new()
     };
     Ok(EntryExportMetadata {
-        dependencies: to_dependencies(dependencies),
+        dependencies: to_dependencies(dependencies.into_iter().map(|file| (file, entry.index))),
     })
 }
 
@@ -406,26 +413,21 @@ struct RegionExportProgress {
     region_id: u64,
     peer_id: u64,
     generation: u64,
-    epoch_version: u64,
+    prologue: Option<(RaftLogBaseline, u64)>,
     exported_index: u64,
-    dependencies: BTreeSet<(u32, u64)>,
-    has_staged_entries: bool,
+    dependencies: BTreeMap<(u32, u64), u64>,
 }
 
 impl RegionExportProgress {
-    fn stage_entries(
-        &mut self,
-        exported_index: u64,
-        dependencies: Vec<FileDependency>,
-        has_entries: bool,
-    ) {
+    fn stage_entries(&mut self, exported_index: u64, dependencies: Vec<FileDependency>) {
         self.exported_index = exported_index;
-        self.has_staged_entries |= has_entries;
-        self.dependencies.extend(
-            dependencies
-                .into_iter()
-                .map(|dep| (dep.file_type, dep.file_id)),
-        );
+        for dep in dependencies {
+            let index = self
+                .dependencies
+                .entry((dep.file_type, dep.file_id))
+                .or_default();
+            *index = (*index).max(dep.index);
+        }
     }
 }
 
@@ -450,6 +452,16 @@ impl BufferedRegion {
             entries: Vec::new(),
             estimated_size: 0,
         }
+    }
+
+    /// A new cursor must connect to the buffered entries without skipping the
+    /// interval after its own prologue.
+    fn can_resume_from(&self, exported_index: u64) -> bool {
+        let start = self
+            .entries
+            .first()
+            .map_or(self.progress.exported_index, |entry| entry.index - 1);
+        (start..=self.progress.exported_index).contains(&exported_index)
     }
 }
 
@@ -488,7 +500,6 @@ impl ProgressBuffer {
         exported_index: u64,
         dependencies: Vec<FileDependency>,
     ) {
-        let has_entries = !entries.is_empty();
         let estimated_size = entries.iter().fold(0usize, |size, entry| {
             size.saturating_add(estimated_record_size(region_id, entry))
         });
@@ -500,7 +511,7 @@ impl ProgressBuffer {
         }
         buffered
             .progress
-            .stage_entries(exported_index, dependencies, has_entries);
+            .stage_entries(exported_index, dependencies);
         buffered.estimated_size = buffered.estimated_size.saturating_add(estimated_size);
         self.estimated_size = self.estimated_size.saturating_add(estimated_size);
     }
@@ -624,13 +635,15 @@ impl PreparedPublication {
                     peer_id: progress.peer_id,
                     generation: progress.generation,
                     update: Published {
-                        segment_id: if progress.has_staged_entries {
-                            segment_id
-                        } else {
-                            0
-                        },
+                        prologue: progress.prologue.clone(),
+                        segment_id,
                         exported_index: progress.exported_index,
-                        new_file_deps: to_dependencies(progress.dependencies.iter().copied()),
+                        new_file_deps: to_dependencies(
+                            progress
+                                .dependencies
+                                .iter()
+                                .map(|(file, index)| (*file, *index)),
+                        ),
                     },
                 },
             );
@@ -686,14 +699,16 @@ impl RaftLogExportResources {
             &self.master_key,
             Some(shard_meta.range.keyspace_id),
         );
-        let mut dependencies = BTreeSet::new();
+        let mut dependencies = BTreeMap::<_, u64>::new();
         let mut decryption_buf = Vec::new();
         for entry in &entries {
             let metadata =
                 entry_export_metadata(tag, entry, &mut encryption_state, &mut decryption_buf)?;
             for dependency in metadata.dependencies {
-                let dependency = (dependency.file_type, dependency.file_id);
-                dependencies.insert(dependency);
+                let index = dependencies
+                    .entry((dependency.file_type, dependency.file_id))
+                    .or_default();
+                *index = (*index).max(dependency.index);
             }
         }
         Ok(FetchedEntries {
@@ -721,6 +736,8 @@ pub(crate) struct RaftLogExportRunner {
     publish: Option<PublishLifecycle>,
     flush_requested: bool,
     exported_indexes: HashMap<u64, ExportCursor>,
+    // Inclusive filter lower bound for prologues created before the next upload.
+    last_published_segment_id: u64,
     router: RaftRouter,
 }
 
@@ -754,6 +771,7 @@ impl RaftLogExportRunner {
             publish: None,
             flush_requested: false,
             exported_indexes: HashMap::new(),
+            last_published_segment_id: 1,
             router,
         }
     }
@@ -767,45 +785,89 @@ impl RaftLogExportRunner {
             return Err(crate::Error::RegionNotFound(advance.region_id, None));
         };
         let region = region_from_shard_meta(&shard_meta);
-        let buffered = self.progress_buffer.regions.get(&advance.region_id);
-        if buffered.is_some_and(|buffered| {
-            let progress = &buffered.progress;
-            progress.peer_id != advance.peer_id
-                || progress.generation != advance.cursor.generation
-                || progress.epoch_version != advance.cursor.epoch_version
-        }) {
-            self.progress_buffer.remove_region(advance.region_id);
+        let mut cursor = advance.cursor.filter(|cursor| {
+            cursor.generation == advance.generation && cursor.epoch_version == shard_meta.ver
+        });
+        if let Some(observed) = self
+            .exported_indexes
+            .get(&advance.peer_id)
+            .filter(|cursor| {
+                cursor.generation == advance.generation && cursor.epoch_version == shard_meta.ver
+            })
+        {
+            match cursor.as_mut() {
+                Some(cursor) => {
+                    cursor.initial_snapshot_index = cursor
+                        .initial_snapshot_index
+                        .max(observed.initial_snapshot_index);
+                    cursor.exported_index = cursor.exported_index.max(observed.exported_index);
+                }
+                None => cursor = Some(*observed),
+            }
         }
-        if !self
+        let exported_index =
+            cursor.map_or(shard_meta.data_sequence, |cursor| cursor.exported_index);
+        // Keep buffered entries only when they cover the interval after the
+        // selected cursor and the next fetch remains contiguous with their tail.
+        if self
             .progress_buffer
             .regions
-            .contains_key(&advance.region_id)
+            .get(&advance.region_id)
+            .is_some_and(|buffered| !buffered.can_resume_from(exported_index))
         {
-            let exported_index = self
-                .exported_indexes
-                .get(&advance.peer_id)
-                .filter(|cursor| {
-                    cursor.generation == advance.cursor.generation
-                        && cursor.epoch_version == advance.cursor.epoch_version
-                })
-                .map_or(advance.cursor.exported_index, |cursor| {
-                    cursor.exported_index.max(advance.cursor.exported_index)
+            self.progress_buffer.remove_region(advance.region_id);
+        }
+        let prologue = if cursor.is_none() {
+            if !shard_meta.initial_flushed()
+                || shard_meta.seq > advance.commit_index
+                || shard_meta.data_sequence > advance.commit_index
+            {
+                return Err(crate::Error::ExportNotReady {
+                    region_id: advance.region_id,
+                    peer_id: advance.peer_id,
+                    message: "export baseline metadata is not durable and initial-flushed"
+                        .to_owned(),
                 });
-            self.progress_buffer.regions.insert(
-                advance.region_id,
+            }
+            let peer_state = load_last_peer_state(&self.resources.raft, advance.peer_id)
+                .ok_or(crate::Error::RegionNotInitialized(advance.region_id))?;
+            let mut baseline = RaftLogBaseline::new();
+            baseline.index = shard_meta.data_sequence;
+            baseline.snapshot_data =
+                encode_snap_data(peer_state.get_region(), &shard_meta.to_change_set()).to_vec();
+            NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
+            Some((baseline, self.last_published_segment_id))
+        } else {
+            None
+        };
+        let buffered = self
+            .progress_buffer
+            .regions
+            .entry(advance.region_id)
+            .or_insert_with(|| {
                 BufferedRegion::new(
                     RegionExportProgress {
                         region_id: advance.region_id,
                         peer_id: advance.peer_id,
-                        generation: advance.cursor.generation,
-                        epoch_version: advance.cursor.epoch_version,
+                        generation: advance.generation,
+                        prologue: None,
                         exported_index,
-                        dependencies: BTreeSet::new(),
-                        has_staged_entries: false,
+                        dependencies: BTreeMap::new(),
                     },
                     shard_meta.range.keyspace_id,
-                ),
-            );
+                )
+            });
+        buffered.progress.peer_id = advance.peer_id;
+        buffered.progress.generation = advance.generation;
+        if let Some(prologue) = prologue {
+            if buffered
+                .progress
+                .prologue
+                .as_ref()
+                .is_none_or(|(baseline, _)| baseline.index < prologue.0.index)
+            {
+                buffered.progress.prologue = Some(prologue);
+            }
         }
         let resources = &self.resources;
         self.progress_buffer.advance(advance, |low, high| {
@@ -834,26 +896,29 @@ impl RaftLogExportRunner {
         let router = self.router.clone();
         let scheduler = self.scheduler.clone();
         let runtime = resources.dfs.get_runtime().handle().clone();
+        let last_published_segment_id = self.last_published_segment_id;
         runtime.spawn(async move {
-            let result = publish_prepared(resources, &prepared).await;
+            let result = publish_prepared(resources, &prepared, last_published_segment_id).await;
             match &result {
                 Ok(segment_id) => prepared.publish_updates(&router, *segment_id),
                 Err(error) => prepared.report_error(&router, error),
             }
-            if let Err(err) =
-                scheduler.schedule_force(RaftLogExportTask::PublishFinished(result.map(|_| ())))
-            {
+            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::PublishFinished(result)) {
                 error!("failed to finish raft log export upload"; "err" => ?err);
             }
         });
     }
 
-    fn handle_publish_result(&mut self, outcome: Result<()>) {
-        if let Err(error) = outcome {
-            error!("raft log export upload failed"; "err" => ?error);
-            self.publish.as_mut().unwrap().retry_pending = true;
-            return;
-        }
+    fn handle_publish_result(&mut self, outcome: Result<u64>) {
+        let segment_id = match outcome {
+            Ok(segment_id) => segment_id,
+            Err(error) => {
+                error!("raft log export upload failed"; "err" => ?error);
+                self.publish.as_mut().unwrap().retry_pending = true;
+                return;
+            }
+        };
+        self.last_published_segment_id = segment_id;
         self.publish = None;
         self.maybe_publish();
     }
@@ -884,26 +949,9 @@ impl Runnable for RaftLogExportRunner {
                 for (region_id, peer_id, cursor) in changes.progress {
                     if let Some(cursor) = cursor {
                         self.exported_indexes.insert(peer_id, cursor);
-                        if let Some(buffered) = self.progress_buffer.regions.get_mut(&region_id) {
-                            let progress = &mut buffered.progress;
-                            if progress.peer_id == peer_id
-                                && progress.generation == cursor.generation
-                                && progress.epoch_version == cursor.epoch_version
-                            {
-                                progress.exported_index =
-                                    progress.exported_index.max(cursor.exported_index);
-                            }
-                        }
                     } else {
                         self.exported_indexes.remove(&peer_id);
-                        if self
-                            .progress_buffer
-                            .regions
-                            .get(&region_id)
-                            .is_some_and(|buffered| buffered.progress.peer_id == peer_id)
-                        {
-                            self.progress_buffer.remove_region(region_id);
-                        }
+                        self.progress_buffer.remove_region(region_id);
                     }
                 }
                 for callback in changes.callbacks {
@@ -953,9 +1001,10 @@ fn region_from_shard_meta(shard_meta: &ShardMeta) -> kvproto::metapb::Region {
 async fn publish_prepared(
     resources: RaftLogExportResources,
     prepared: &PreparedPublication,
+    last_published_segment_id: u64,
 ) -> Result<u64> {
     if prepared.data_files.is_empty() {
-        return Ok(0);
+        return Ok(last_published_segment_id);
     }
     let object_ids = prepared
         .object_ids

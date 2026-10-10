@@ -55,9 +55,7 @@ impl ReplayRegion {
                 "region {region_id} has mismatched backup metadata"
             )));
         }
-        if target.get_baseline().index < target.exported_index
-            && (target.base_segment_id == 0 || target.end_segment_id < target.base_segment_id)
-        {
+        if target.end_segment_id < target.base_segment_id {
             return Err(committed_log_error(format!(
                 "region {} has no segment for indexes {} through {}",
                 region_id,
@@ -418,8 +416,8 @@ mod tests {
     #[test]
     fn test_replay_plan_accepts_baseline_only_region() {
         let mut meta = replay_fixture(5);
-        meta.mut_regions()[0].mut_state().base_segment_id = 0;
-        meta.mut_regions()[0].mut_state().end_segment_id = 0;
+        meta.mut_regions()[0].mut_state().base_segment_id = 10;
+        meta.mut_regions()[0].mut_state().end_segment_id = 10;
         let plan = SegmentReplayPlan::new(&meta).unwrap();
         assert!(plan.shards_need_flush().is_empty());
     }

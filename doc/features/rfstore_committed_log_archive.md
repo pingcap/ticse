@@ -45,7 +45,7 @@ RegionExportState {
 }
 ```
 
-`baseline` 保存 snapshot payload 及其 region, epoch version 和 index. `base_segment_id` 是增量日志的扫描起点; 当 baseline 已经覆盖 `exported_index` 且没有增量 segment 时, 起止 segment ID 均为 0. `exported_index` 是从 baseline 开始已经连续发布的最高 Raft index. `dependency_objects` 记录增量日志中的 `TxnFileRef` 和 ingest 等数据操作引入的外部文件. baseline 的 `ShardMeta` 所指向的文件直接从 baseline snapshot 取得.
+`baseline` 保存 snapshot payload 及其 region, epoch version 和 index. baseline 与 `base_segment_id` 一起生成, 构成按 initial snapshot index 选择的 prologue. `base_segment_id` 和 `end_segment_id` 是非零的 inclusive segment filters, 不要求对应实际存在的 segment. baseline-only state 也携带有效边界, 是否需要 replay 由 baseline index 与 exported index 决定. `exported_index` 是从 baseline 开始已经连续发布的最高 Raft index. `dependency_objects` 记录增量日志中的 `TxnFileRef` 和 ingest 等数据操作引入的外部文件. baseline 的 `ShardMeta` 所指向的文件直接从 baseline snapshot 取得.
 
 当 region 进入新的 epoch version 后, 当前 export state 暂不作为备份候选. 第一次 initial flush 产生的 baseline record 发布后, worker 再切换 export state. 这样, 一个候选位置中的 baseline 和回放区间始终属于同一 epoch version.
 
@@ -63,7 +63,7 @@ ExportAdvance(region_id, peer_id, durable_commit_index)
 
 worker 按 index 顺序读取当前 export state 之后的 committed entries。读取结果保留完整的 entry 流，包括数据命令、管理命令、region 元数据和不改变状态的 no-op entries。期望的下一条 entry 不存在时，本轮读取停在缺口之前。
 
-读出的 entries 被聚合到 `RaftEntrySegment` 并作为不可变对象发布. worker 同时收集这些 entries 新引入的外部文件依赖. segment 发布成功后, worker 把新的 `exported_index` 和合并后的 `dependency_objects` 交给对应 Peer. Peer 校验自己的生命周期和当前进度, 再把 export state 作为不透明字节更新到 rfengine 内存中. 备份主动 flush partial segment 后即可取得该位置. 这个更新不单独触发本地 WAL sync; Raft-log GC 在持久化 truncation 时必须把当前 export state 写进同一个 write batch. 这样, 崩溃可能丢失尚未持久化的位置并造成重导出, 但不能留下超前于 export state 的持久化 truncation. 备份因此只会看到依赖已经完整记录的连续日志区间.
+读出的 entries 被聚合到 `RaftEntrySegment` 并作为不可变对象发布. worker 同时收集这些 entries 新引入的外部文件依赖. segment 发布成功后, worker 把完整的 prologue (如果本次生成), 新的 `exported_index`, segment filter upper bound 和 file dependencies 交给对应 Peer. Peer 校验自己的生命周期和当前进度, 再把 export state 作为不透明字节更新到 rfengine 内存中. 备份主动 flush partial segment 后即可取得该位置. 这个更新不单独触发本地 WAL sync; Raft-log GC 在持久化 truncation 时必须把当前 export state 写进同一个 write batch. 这样, 崩溃可能丢失尚未持久化的位置并造成重导出, 但不能留下超前于 export state 的持久化 truncation. 备份因此只会看到依赖已经完整记录的连续日志区间.
 
 这份状态也传播给 region 的其他 replicas，使新 leader 可以从已知的连续位置继续导出。主动 transfer leader 时，目标 replica 在回复 pre-transfer request 前先应用其中携带的 export state。如果进程在 segment 发布前退出，重启后从原 `exported_index + 1` 重新读取。如果 segment 已发布而 export state 尚未随 truncation 持久化，重启可能重新导出相同的 entries；恢复按 `(region_id, index)` 识别这些重叠。
 
@@ -100,7 +100,7 @@ RegionExportState {
 }
 ```
 
-`key_range` 使用 `[start_key, end_key)` 表示. `baseline` 直接给出回放起点. `base_segment_id` 给出 baseline 之后第一段增量日志的位置, `exported_index` 是回放终点. 这段日志与 baseline 使用相同的 region ID, epoch version 和 key range.
+`key_range` 使用 `[start_key, end_key)` 表示. `baseline` 直接给出回放起点. `base_segment_id` 给出与 baseline 一起生成的 segment filter lower bound, `exported_index` 是回放终点. 这段日志与 baseline 使用相同的 region ID, epoch version 和 key range.
 
 单个候选位置只覆盖一段 key range。要得到可恢复的备份，还需要在 cluster 层将它们拼成完整的 region tree。
 

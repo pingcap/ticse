@@ -13,11 +13,11 @@ use super::{
     CommittedLogBackupRegion, Peer, PeerFsm, RaftContext, StoreMeta, WorkerType,
     export_control::ExportControl,
     metrics::{
-        NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER, NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
+        NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
         NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
     },
     peer::{PreprocessContext, PreprocessScene},
-    peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data, encode_snap_data},
+    peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data},
     worker::{
         ExportAdvance, RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportScheduler, RaftLogExportTask,
     },
@@ -39,72 +39,47 @@ impl ExportContext {
         self.pending_advance = true;
     }
 
-    /// Prepare work after Ready processing, using the current preprocessed
-    /// metadata and only a durable commit boundary. Return a new baseline, if
-    /// needed, for the Peer to install before this batch is delivered.
-    fn advance(&mut self, peer: &Peer, ctx: &mut RaftContext) -> Option<RegionExportState> {
+    /// Schedule export after Ready processing using only a durable commit
+    /// boundary.
+    fn advance(&mut self, peer: &Peer, ctx: &mut RaftContext) {
         let pending_advance = std::mem::take(&mut self.pending_advance);
         if self.waiters.is_empty() && (!pending_advance || !peer.is_leader()) {
-            return None;
+            return;
         }
         let control = peer.export_control();
         if !control.is_running() {
             self.fail_log_export(peer, &mut ctx.export_batch, "export is stopped");
-            return None;
+            return;
         }
         if !pending_advance {
-            return None;
+            return;
         }
         let current = current_export_state(ctx, peer.peer_id());
         if let Some(state) = &current {
             self.on_progress(&mut ctx.export_batch, state);
         }
-        let meta = peer.get_store().shard_meta.as_ref()?;
+        let Some(meta) = peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
         let commit_index = peer.durable_commit_index;
-        let generation = control.generation;
-        let mut new_base = None;
         let cursor = current
             .as_ref()
+            .filter(|state| control.accepts(state))
             .and_then(ExportCursor::from_state)
-            .filter(|cursor| cursor.generation == generation && cursor.epoch_version == meta.ver);
-        let cursor = match cursor {
-            Some(cursor) => cursor,
-            None => {
-                if !meta.initial_flushed()
-                    || meta.seq > commit_index
-                    || meta.data_sequence > commit_index
-                {
-                    self.fail_log_export(
-                        peer,
-                        &mut ctx.export_batch,
-                        "export baseline metadata is not durable and initial-flushed",
-                    );
-                    return None;
-                }
-                let mut baseline = RaftLogBaseline::new();
-                baseline.index = meta.data_sequence;
-                baseline.snapshot_data =
-                    encode_snap_data(peer.get_preprocessed_region(), &meta.to_change_set())
-                        .to_vec();
-                let mut state = RegionExportState::new();
-                state.generation = generation;
-                state.exported_index = baseline.index;
-                state.set_baseline(baseline);
-                let cursor = ExportCursor {
-                    generation,
-                    epoch_version: meta.ver,
-                    exported_index: state.exported_index,
-                };
-                NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
-                if current.as_ref().is_none_or(|current| {
-                    export_state_position(current) < export_state_position(&state)
-                }) {
-                    new_base = Some(state);
-                }
-                cursor
-            }
-        };
-        if let Some(state) = current.as_ref().filter(|_| new_base.is_none()) {
+            .filter(|cursor| cursor.epoch_version == meta.ver);
+        if cursor.is_none()
+            && (!meta.initial_flushed()
+                || meta.seq > commit_index
+                || meta.data_sequence > commit_index)
+        {
+            self.fail_log_export(
+                peer,
+                &mut ctx.export_batch,
+                "export baseline metadata is not durable and initial-flushed",
+            );
+            return;
+        }
+        if let Some(state) = current.as_ref() {
             ctx.export_batch
                 .changes
                 .record(peer.region_id, peer.peer_id(), state);
@@ -112,11 +87,11 @@ impl ExportContext {
         ctx.export_batch.advances.push(ExportAdvance {
             region_id: peer.region_id,
             peer_id: peer.peer_id(),
+            generation: control.generation,
             cursor,
             commit_index,
             flush: !self.waiters.is_empty(),
         });
-        new_base
     }
 
     /// Register a backup target on rfstore. Only the post-write notification
@@ -206,29 +181,25 @@ impl Peer {
         if !control.is_running() || control.generation != generation {
             return;
         }
-        let mut state = current_export_state(ctx, self.peer_id()).unwrap_or_default();
-        if update.exported_index <= state.exported_index {
-            return;
-        }
+        let current = current_export_state(ctx, self.peer_id());
+        let mut state = RegionExportState::new();
         state.generation = generation;
         state.exported_index = update.exported_index;
-        if update.segment_id != 0 {
-            state.base_segment_id = if state.base_segment_id == 0 {
-                update.segment_id
-            } else {
-                state.base_segment_id.min(update.segment_id)
-            };
-            state.end_segment_id = state.end_segment_id.max(update.segment_id);
+        state.end_segment_id = update.segment_id;
+        state.dependency_objects = update.new_file_deps.into();
+        if let Some((baseline, base_segment_id)) = update.prologue {
+            state.set_baseline(baseline);
+            state.base_segment_id = base_segment_id;
         }
-        let mut deps: std::collections::BTreeSet<_> = state
-            .dependency_objects
-            .iter()
-            .map(|dep| (dep.file_type, dep.file_id))
-            .collect();
-        for dep in update.new_file_deps {
-            if deps.insert((dep.file_type, dep.file_id)) {
-                state.dependency_objects.push(dep);
+        if let Some(current) = current {
+            let previous = current.clone();
+            join_export_state(&mut state, current);
+            if state == previous {
+                return;
             }
+        }
+        if !state.has_baseline() || state.exported_index < self.get_store().truncated_index() {
+            return;
         }
         self.install_export_state(ctx, &state, export);
         self.broadcast_export_state(ctx, &state);
@@ -319,11 +290,20 @@ impl Peer {
         if !self.export_control().accepts(&state) {
             return false;
         }
-        if current_export_state(ctx, self.peer_id())
-            .is_none_or(|current| export_state_position(&current) < export_state_position(&state))
-        {
-            self.install_export_state(ctx, &state, export);
+        let mut state = state;
+        if let Some(current) = current_export_state(ctx, self.peer_id()) {
+            let previous = current.clone();
+            join_export_state(&mut state, current);
+            if state == previous {
+                return true;
+            }
         }
+        // A publication or gossip message queued before snapshot restore must
+        // not reinstall progress that cannot cover the current truncation.
+        if !state.has_baseline() || state.exported_index < self.get_store().truncated_index() {
+            return true;
+        }
+        self.install_export_state(ctx, &state, export);
         true
     }
 }
@@ -336,11 +316,7 @@ impl PeerFsm {
     ) {
         self.peer
             .handle_raft_ready(ctx, store_meta, &mut self.export);
-        if let Some(state) = self.export.advance(&self.peer, ctx) {
-            self.peer
-                .install_export_state(ctx, &state, &mut self.export);
-            self.peer.broadcast_export_state(ctx, &state);
-        }
+        self.export.advance(&self.peer, ctx);
     }
 
     pub(crate) fn destroy_export(&mut self, ctx: &mut RaftContext) {
@@ -399,7 +375,9 @@ impl PreprocessContext<'_> {
     }
 }
 
-/// Join snapshot progress with the state saved before clearing Peer metadata.
+/// Retain published progress only when it covers the received snapshot.
+/// A snapshot is not evidence that its entries were exported. Otherwise the
+/// exporter must generate a complete prologue from the restored metadata.
 pub(crate) fn restore_export_state(
     ctx: &mut RaftContext,
     peer_id: u64,
@@ -420,14 +398,22 @@ pub(crate) fn restore_export_state(
         ctx.export_batch.clear(region.id, peer_id);
         return;
     }
-    let mut state = RegionExportState::new();
-    state.exported_index = index;
-    state.generation = control.generation;
-    if let Some(previous) = previous.filter(|state| control.accepts(state)) {
-        state = std::cmp::max_by_key(state, previous, export_state_position);
+    let previous = previous.filter(|state| {
+        control.accepts(state) && state.has_baseline() && state.exported_index >= index
+    });
+    if let Some(state) = previous {
+        write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
+        ctx.export_batch.changes.record(region.id, peer_id, &state);
+        return;
     }
-    write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
-    ctx.export_batch.changes.record(region.id, peer_id, &state);
+    ctx.raft_wb.set_state(
+        peer_id,
+        region.id,
+        meta.range.keyspace_id,
+        RAFT_LOG_EXPORT_STATE_KEY,
+        &[],
+    );
+    ctx.export_batch.clear(region.id, peer_id);
 }
 
 fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
@@ -440,6 +426,8 @@ fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
 
 /// The incremental contribution of one completed publication.
 pub struct Published {
+    /// Initial snapshot and its segment filter lower bound, generated together.
+    pub prologue: Option<(RaftLogBaseline, u64)>,
     pub segment_id: u64,
     pub exported_index: u64,
     pub new_file_deps: Vec<FileDependency>,
@@ -449,6 +437,7 @@ pub struct Published {
 pub(crate) struct ExportCursor {
     pub generation: u64,
     pub epoch_version: u64,
+    pub initial_snapshot_index: u64,
     pub exported_index: u64,
 }
 
@@ -460,6 +449,7 @@ impl ExportCursor {
             Self {
                 generation: state.generation,
                 epoch_version: region.get_region_epoch().version,
+                initial_snapshot_index: baseline.index,
                 exported_index: state.exported_index,
             }
         })
@@ -547,8 +537,48 @@ pub fn load_ready_export_state(
     })
 }
 
-fn export_state_position(state: &RegionExportState) -> (u64, u64) {
-    (state.exported_index, state.get_baseline().index)
+/// Select the baseline with its scan start, and retain only later file
+/// references.
+fn join_export_state(state: &mut RegionExportState, mut other: RegionExportState) {
+    // Ties choose one complete prologue deterministically, without combining
+    // a snapshot payload with another prologue's segment bound.
+    let order = other
+        .get_baseline()
+        .index
+        .cmp(&state.get_baseline().index)
+        .then_with(|| state.base_segment_id.cmp(&other.base_segment_id))
+        .then_with(|| {
+            other
+                .get_baseline()
+                .snapshot_data
+                .cmp(&state.get_baseline().snapshot_data)
+        });
+    let take_other = other.has_baseline() && (!state.has_baseline() || order.is_gt());
+    if take_other {
+        state.set_baseline(other.take_baseline());
+        state.base_segment_id = other.base_segment_id;
+    }
+    state.exported_index = state.exported_index.max(other.exported_index);
+    state.end_segment_id = state.end_segment_id.max(other.end_segment_id);
+    let baseline_index = state.get_baseline().index;
+    let mut dependencies = std::collections::BTreeMap::<_, FileDependency>::new();
+    for dep in state
+        .take_dependency_objects()
+        .into_iter()
+        .chain(other.take_dependency_objects().into_iter())
+        .filter(|dep| dep.index > baseline_index)
+    {
+        match dependencies.entry((dep.file_type, dep.file_id)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(dep);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let current = entry.get_mut();
+                current.index = current.index.max(dep.index);
+            }
+        }
+    }
+    state.dependency_objects = dependencies.into_values().collect();
 }
 
 /// Save the selected state in a Raft batch, including the batch that truncates

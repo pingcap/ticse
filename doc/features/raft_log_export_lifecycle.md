@@ -148,8 +148,8 @@ Enable/Disable PoC 已接入 per-region Raft 控制和 `generation` 校验. Back
 
 当前的 baseline 行为与职责分布如下:
 
-- **Baseline 处理**: 保留 Running 的 split/merge 沿用现有行为. Baseline 与 region 不匹配时, `RegionExportProgress::load` 使用 `invalid_state(truncated_index)`; 随后创建 baseline 时, 将进度设为 `baseline.index`.
-- **`export_state` 的职责归属**: Peer 当前执行 join 和持久化. [`peer_storage.rs`](../../components/rfstore/src/store/peer_storage.rs) 安装 Raft snapshot 时, 还会按 snapshot index 构造没有 baseline 的状态并 join; 业务语义尚未完全收敛到 exporter.
+- **Prologue 生成**: initial flush 与 metadata commit durable 后, exporter 一起生成 initial snapshot 和非零 segment filter lower bound, 使用 initial snapshot index 作为 prologue 的 join key. lower bound 来自上次 published segment ID; 第一次 publication 前从 1 开始.
+- **`export_state` 的职责归属**: Peer 执行 join 和持久化. [`peer_storage.rs`](../../components/rfstore/src/store/peer_storage.rs) 安装 Raft snapshot 时, 只保留已经覆盖该 snapshot 的 published progress, 否则清空进度并由 exporter 生成完整 prologue. snapshot apply 不推进 exported index.
 
 尚未确定的部分集中在三个方面:
 

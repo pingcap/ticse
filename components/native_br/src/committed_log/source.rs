@@ -113,16 +113,14 @@ pub(super) async fn list_segments(
     dfs: &dyn Dfs,
     meta: &CommittedLogBackupMeta,
 ) -> Result<Vec<(u64, String)>> {
-    let minimum = meta
+    let Some(minimum) = meta
         .regions
         .iter()
         .map(|region| region.get_state().base_segment_id)
-        .filter(|id| *id != 0)
         .min()
-        .unwrap_or_default();
-    if minimum == 0 {
+    else {
         return Ok(Vec::new());
-    }
+    };
     let maximum = meta
         .regions
         .iter()

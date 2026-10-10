@@ -109,6 +109,8 @@ message StoreRaftLogBackupMeta {
 message FileDependency {
     uint32 file_type = 1;
     uint64 file_id = 2;
+    // Highest Raft entry index referencing this file.
+    uint64 index = 3;
 }
 
 // Raft-group-scoped export state. Its storage or message envelope supplies the

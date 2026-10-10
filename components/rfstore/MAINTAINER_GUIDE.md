@@ -497,8 +497,12 @@ Per-Region committed-log export.
   not generation ordering.
 - Rfstore owns the full `RegionExportState`, its join, gossip, and backup request
   scheduling. The exporter retains only an exported-index cursor scoped by peer,
-  generation and baseline range version, plus the entries and new dependencies
-  belonging to its current work. It never reloads installed export states.
+  generation, initial snapshot index and baseline range version, plus the entries
+  and new dependencies belonging to its current work. It generates each prologue
+  (initial snapshot and segment filter lower bound) together, using its last
+  published segment ID; before the first publication the filter starts at 1.
+  It never reloads installed export states. Buffers retain only contiguous Raft
+  entries; state notifications do not move their entry cursors.
   Each `PeerFsm` owns an `ExportContext` for backup targets and export scheduling;
   it reads Peer metadata but does not mutate the Peer. Peer installs and propagates
   selected states without rereading them. Both live in `src/store/export_state.rs`;
@@ -515,10 +519,10 @@ Per-Region committed-log export.
   Publication fixes object IDs once, writes data files, then writes the main
   segment containing Region IDs, offsets and lengths. Retries reuse immutable
   bytes and IDs. The index permits one range read covering assigned Regions.
-- Publication sends `Published { segment_id, exported_index, new_file_deps }`
-  to rfstore; rfstore creates and installs baselines itself.
-  Rfstore applies the delta to its current state, retaining the segment-ID
-  envelope and dependency union needed by that state. The publisher has no
+- Publication sends the optional complete prologue, segment filter upper bound,
+  exported index and new file dependencies to rfstore. Rfstore joins the delta
+  without assigning it a different baseline. Baseline-only work retains the last
+  published segment ID as its upper bound. The publisher has no
   per-Peer installation callback or backup callbacks; its async completion only
   controls upload cleanup and retries. Baseline-only work needs no segment object.
 - Rfstore collects cursor updates and small completion callbacks while handling
@@ -541,11 +545,17 @@ Per-Region committed-log export.
   but cannot recover truncation ahead of its export progress. Updating export
   state also retries truncation waiting on that fence, using the already computed
   state rather than reading it back.
-- States within a Running generation are ordered by
-  `(exported_index, baseline.index)`; join retains every field of the winner.
+- Within a Running generation, join selects a complete prologue by its initial
+  snapshot index. Equal-index ties select one complete candidate deterministically.
+  Exported index and segment filter upper bound independently take their maxima.
+  Segment bounds are nonzero inclusive filters, not object-existence markers.
+  File dependencies keep their highest referencing entry index; join unions
+  both sets and removes references at or before the selected baseline index.
   The body contains no Region ID, epoch or range: its Raft-group namespace comes
-  from routing and storage. A baseline is opaque to the join except for its index.
-  Snapshot restore joins a baseline-free state at the received index.
+  from routing and storage. The snapshot payload remains opaque to the join.
+  Snapshot restore retains published state only when it covers the received
+  snapshot; otherwise it clears progress so export creates a complete prologue.
+  A received snapshot never advances exported index.
 - Any local Peer, including a follower, may install and broadcast state.
   Leadership selects automatic export work, not ownership of export state.
   Planned leader transfer also joins progress before acknowledging the transfer.
