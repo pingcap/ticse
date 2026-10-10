@@ -5033,7 +5033,9 @@ async fn check_follower_available_space(
         );
     }
 
-    let low_space_threshold = ctx.cfg_controller.get_current().storage.low_space_threshold;
+    let storage_config = ctx.cfg_controller.get_current().storage;
+    let low_space_threshold = storage_config.low_space_threshold;
+    let low_space_threshold_max = storage_config.low_space_threshold_max;
 
     let mut disk_full_stores = vec![];
     let mut disk_full_stores_available_size = vec![];
@@ -5057,7 +5059,7 @@ async fn check_follower_available_space(
                         format!("store {} stats not ready", store_id),
                     ));
                 }
-                if is_store_low_space(stats, low_space_threshold) {
+                if is_store_low_space(stats, low_space_threshold, low_space_threshold_max) {
                     disk_full_stores.push(store_id);
                     disk_full_stores_available_size.push(ReadableSize(stats.available).as_mb_f64());
                 }
@@ -5094,10 +5096,19 @@ async fn check_follower_available_space(
     }
 }
 
-fn is_store_low_space(stats: StoreStatsLite, low_space_threshold: AbsoluteOrPercentSize) -> bool {
+fn is_store_low_space(
+    stats: StoreStatsLite,
+    low_space_threshold: AbsoluteOrPercentSize,
+    low_space_threshold_max: ReadableSize,
+) -> bool {
     fail::fail_point!("is_store_low_space", |_| true);
 
-    stats.available <= low_space_threshold.absolute(stats.capacity)
+    kvengine::is_low_space(
+        stats.capacity,
+        stats.available,
+        low_space_threshold,
+        low_space_threshold_max,
+    )
 }
 
 #[derive(Default, Clone, Copy, Debug)]
