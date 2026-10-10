@@ -582,6 +582,23 @@ Why:
   by the number of stable levels plus one, instead of the number of memtables,
   L0s, and stable levels combined.
 
+### 9.4 Range Reuse
+
+- `Iterator::set_range` keeps the current cursor for a monotonic range only
+  when the writable memtable has no key of the iterator's CF in the new range.
+  Otherwise it seeks every source.
+
+Why:
+
+- A snapshot shares its writable memtable with the apply thread. A key inserted
+  behind a source cursor, or after the cursor reached EOF, is invisible to a
+  reused cursor.
+- Scanners validate a new range's locks before positioning WRITE_CF. A lock
+  resolved after the previous range positioned the cursor passes validation,
+  while its committed record can be behind the reused cursor. `Engine::write`
+  inserts WRITE_CF before removing the lock, so the check sees that record.
+- Immutable sources never change, so reusing their cursors stays exact.
+
 ## 10. LSM Layout And File Types
 
 ### 10.1 Levels And CF Layout
