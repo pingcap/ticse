@@ -214,14 +214,14 @@ fn test_periodic_backup() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let mut backup_worker = backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
         Duration::from_secs(2),
-        Duration::from_secs(2),
+        Duration::from_secs(1),
     );
 
     let now = Utc::now().date_naive();
@@ -269,7 +269,6 @@ fn test_periodic_backup() {
         reporter,
         object_cache,
         limiter,
-        None,
     )
     .unwrap();
 
@@ -314,24 +313,20 @@ fn test_batch_backup() {
     let backup_config = backup::BackupConfig {
         dfs: dfs_config.clone(),
         skip_keyspace_meta: true,
-        backup_delay: ReadableDuration::secs(1),
+        backup_delay: ReadableDuration::millis(1),
         ..Default::default()
     };
     let backup_worker = Arc::new(backup_worker::BackupWorker::new(
         backup_config,
         pd_client.clone(),
-        Duration::from_secs(4),
-        Duration::from_secs(2),
+        Duration::ZERO,
+        Duration::from_secs(1),
     ));
 
     let mut js = tokio::task::JoinSet::new();
     for _ in 0..50 {
         let backup_worker = backup_worker.clone();
-        let task = async move {
-            let sleep_secs = thread_rng().gen_range(0..6);
-            tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
-            backup_worker.instant_backup().await.unwrap()
-        };
+        let task = async move { backup_worker.instant_backup().await.unwrap() };
         js.spawn_on(task, runtime.handle());
     }
 
@@ -377,7 +372,6 @@ fn test_batch_backup() {
         reporter,
         object_cache,
         limiter,
-        None,
     )
     .unwrap();
 

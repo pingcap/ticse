@@ -111,29 +111,34 @@ const MAX_SKIP_L1_TABLES: usize = 16;
 
 const MAX_DELTA_VECTOR_SIZE_PERCENT: usize = 10; // 10% of the max_file_size
 
+fn fulltext_index_from_schema(
+    schema_file: &SchemaFile,
+    table_id: i64,
+    index_id: i64,
+) -> Option<&pb::fts::FullTextIndexDef> {
+    schema_file.get_table(table_id).and_then(|schema| {
+        schema
+            .fulltext_indexes
+            .iter()
+            .find(|index_def| index_def.get_index_id() == index_id)
+    })
+}
+
 fn tracked_meta_from_schema_for_new_index(
     schema_file: &SchemaFile,
     table_id: i64,
     index_id: i64,
-    use_legacy_field_layout: bool,
 ) -> Option<pb::fts::FtsTrackedIndexMeta> {
-    schema_file
-        .get_table(table_id)
-        .and_then(|schema| {
-            schema
-                .fulltext_indexes
-                .iter()
-                .find(|index_def| index_def.get_index_id() == index_id)
-        })
-        .map(|index_def| {
-            let has_index_cols = !index_def.index_fields.is_empty() || index_def.col_id != 0;
-            let field_layout = if use_legacy_field_layout || !has_index_cols {
-                FtsFieldLayout::FtsFieldLayoutLegacyBody
-            } else {
+    fulltext_index_from_schema(schema_file, table_id, index_id).map(|index_def| {
+        let field_layout = match index_def.get_initial_field_layout() {
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+            | FtsFieldLayout::FtsFieldLayoutLegacyBody => FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString => {
                 FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
-            };
-            tracked_index_meta_from_index_def(table_id, index_def, field_layout)
-        })
+            }
+        };
+        tracked_index_meta_from_index_def(table_id, index_def, field_layout)
+    })
 }
 
 fn legacy_tracked_meta_from_schema(
@@ -141,7 +146,14 @@ fn legacy_tracked_meta_from_schema(
     table_id: i64,
     index_id: i64,
 ) -> pb::fts::FtsTrackedIndexMeta {
-    tracked_meta_from_schema_for_new_index(schema_file, table_id, index_id, true)
+    fulltext_index_from_schema(schema_file, table_id, index_id)
+        .map(|index_def| {
+            tracked_index_meta_from_index_def(
+                table_id,
+                index_def,
+                FtsFieldLayout::FtsFieldLayoutLegacyBody,
+            )
+        })
         .unwrap_or_else(|| new_legacy_tracked_index_meta(table_id, index_id))
 }
 
@@ -3111,20 +3123,15 @@ impl Engine {
         let valid_new_indexes = new_indexes
             .into_iter()
             .filter_map(|(table_id, index_id)| {
-                tracked_meta_from_schema_for_new_index(
-                    &schema_file,
-                    table_id,
-                    index_id,
-                    self.opts.fts_new_index_use_legacy_field_layout(),
-                )
-                .map(|meta| ((table_id, index_id), meta))
-                .or_else(|| {
-                    info!(
-                        "{} skip stale FTS index add request for missing schema index ({}, {})",
-                        tag, table_id, index_id
-                    );
-                    None
-                })
+                tracked_meta_from_schema_for_new_index(&schema_file, table_id, index_id)
+                    .map(|meta| ((table_id, index_id), meta))
+                    .or_else(|| {
+                        info!(
+                            "{} skip stale FTS index add request for missing schema index ({}, {})",
+                            tag, table_id, index_id
+                        );
+                        None
+                    })
             })
             .collect::<Vec<_>>();
         if valid_new_indexes.is_empty() {
@@ -5858,36 +5865,12 @@ async fn compact_trim_over_bound_for_columnar(
         if columnar_table_ids.is_empty() {
             continue;
         }
-        let bound_start =
-            if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&req.outer_start) {
-                &req.outer_start[keyspace_prefix.len()..]
-            } else {
-                &req.outer_start
-            };
-        let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&req.outer_end) {
-            if req.outer_end.len() == keyspace_prefix.len() {
-                GLOBAL_SHARD_END_KEY
-            } else {
-                &req.outer_end[keyspace_prefix.len()..]
-            }
-        } else {
-            &req.outer_end
-        };
         let mut file_builder = ColumnarFileBuilder::new(
             id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
         for &table_id in &columnar_table_ids {
-            let row_key_prefix = encode_row_key_prefix(table_id);
-            let mut row_key_prefix_next = row_key_prefix.clone();
-            convert_to_prefix_next(&mut row_key_prefix_next);
-            if bound_start >= row_key_prefix_next.as_slice()
-                || bound_end <= row_key_prefix.as_slice()
-            {
-                // The whole table is over bound.
-                continue;
-            }
             if !columnar_file.has_table(table_id) {
                 continue;
             }
@@ -5900,34 +5883,8 @@ async fn compact_trim_over_bound_for_columnar(
             )?;
             let mut compact_reader =
                 ColumnarCompactReader::new(Box::new(reader), level, schema, req.gc_safe_point);
-            if schema.is_common_handle() {
-                let start_handle = if bound_start > row_key_prefix.as_slice() {
-                    decode_common_handle(bound_start).unwrap()
-                } else {
-                    &[]
-                };
-                let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    decode_common_handle(bound_end).unwrap()
-                } else {
-                    GLOBAL_COMMON_HANDLE_END
-                };
-                compact_reader
-                    .set_handle_range(start_handle, end_handle)
-                    .await?;
-            } else {
-                let start_handle = if bound_start > row_key_prefix.as_slice() {
-                    decode_int_handle(bound_start).unwrap()
-                } else {
-                    i64::MIN
-                };
-                let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    decode_exclusive_end_int_handle(bound_end)
-                } else {
-                    None
-                };
-                compact_reader
-                    .set_int_handle_range(start_handle, end_handle)
-                    .await?;
+            if !set_columnar_reader_handle_range(&mut compact_reader, req, table_id).await? {
+                continue;
             }
             compact_table_for_columnar(
                 ctx,
@@ -6927,6 +6884,89 @@ async fn compact_table_for_columnar(
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TableHandleRange {
+    Common { start: Vec<u8>, end: Vec<u8> },
+    Int { start: i64, end: Option<i64> },
+}
+
+/// Returns the handle range owned by this shard for one table, if the table
+/// overlaps the shard at all. SSTs can be shared by adjacent shards after a
+/// split, so row-to-columnar conversion must not scan the whole table in them.
+fn shard_table_handle_range(
+    table_id: i64,
+    outer_start: &[u8],
+    outer_end: &[u8],
+    is_common_handle: bool,
+) -> Option<TableHandleRange> {
+    let bound_start = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(outer_start) {
+        &outer_start[keyspace_prefix.len()..]
+    } else {
+        outer_start
+    };
+    let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(outer_end) {
+        if outer_end.len() == keyspace_prefix.len() {
+            GLOBAL_SHARD_END_KEY
+        } else {
+            &outer_end[keyspace_prefix.len()..]
+        }
+    } else {
+        outer_end
+    };
+    let row_key_prefix = encode_row_key_prefix(table_id);
+    let mut row_key_prefix_next = row_key_prefix.clone();
+    convert_to_prefix_next(&mut row_key_prefix_next);
+    if bound_start >= row_key_prefix_next.as_slice() || bound_end <= row_key_prefix.as_slice() {
+        return None;
+    }
+
+    if is_common_handle {
+        let start = if bound_start > row_key_prefix.as_slice() {
+            decode_common_handle(bound_start).unwrap().to_vec()
+        } else {
+            vec![]
+        };
+        let end = if bound_end < row_key_prefix_next.as_slice() {
+            decode_common_handle(bound_end).unwrap().to_vec()
+        } else {
+            GLOBAL_COMMON_HANDLE_END.to_vec()
+        };
+        Some(TableHandleRange::Common { start, end })
+    } else {
+        let start = if bound_start > row_key_prefix.as_slice() {
+            decode_int_handle(bound_start).unwrap()
+        } else {
+            i64::MIN
+        };
+        let end = if bound_end < row_key_prefix_next.as_slice() {
+            decode_exclusive_end_int_handle(bound_end)
+        } else {
+            None
+        };
+        Some(TableHandleRange::Int { start, end })
+    }
+}
+
+async fn set_columnar_reader_handle_range(
+    reader: &mut dyn ColumnarFilterReader,
+    req: &CompactionRequest,
+    table_id: i64,
+) -> Result<bool> {
+    let Some(handle_range) = shard_table_handle_range(
+        table_id,
+        &req.outer_start,
+        &req.outer_end,
+        reader.get_schema().is_common_handle(),
+    ) else {
+        return Ok(false);
+    };
+    match handle_range {
+        TableHandleRange::Common { start, end } => reader.set_handle_range(&start, &end).await?,
+        TableHandleRange::Int { start, end } => reader.set_int_handle_range(start, end).await?,
+    }
+    Ok(true)
+}
+
 async fn transform_for_columnar(
     ctx: &CompactionCtx,
     tbls: &Vec<SsTable>,
@@ -6972,7 +7012,9 @@ async fn transform_for_columnar(
             ctx.req.gc_safe_point,
             target_lvl,
         )?;
-        compact_reader.set_unbounded_handle_range().await?;
+        if !set_columnar_reader_handle_range(&mut compact_reader, &ctx.req, table_id).await? {
+            continue;
+        }
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -7426,7 +7468,9 @@ async fn convert_row_file_to_columnar_file(
             ctx.req.gc_safe_point,
             0,
         )?;
-        compact_reader.set_unbounded_handle_range().await?;
+        if !set_columnar_reader_handle_range(&mut compact_reader, &ctx.req, table_id).await? {
+            continue;
+        }
         compact_table_for_columnar(
             ctx,
             &mut compact_reader,
@@ -8929,6 +8973,21 @@ mod tests {
         index_def.mut_index_fields().push(field);
     }
 
+    #[test]
+    fn test_shard_table_handle_range_limits_table_at_shard_end() {
+        let table_id = 20892;
+        let outer_start = encode_row_key(20677, 4_473_260);
+        let outer_end = encode_row_key(table_id, 1_890_042);
+
+        assert_eq!(
+            shard_table_handle_range(table_id, &outer_start, &outer_end, false),
+            Some(TableHandleRange::Int {
+                start: i64::MIN,
+                end: Some(1_890_042),
+            })
+        );
+    }
+
     fn tracked_field(col_id: i64) -> FullTextIndexFieldDef {
         let mut field = FullTextIndexFieldDef::new();
         field.set_col_id(col_id);
@@ -9477,64 +9536,57 @@ mod tests {
     }
 
     #[test]
-    fn test_tracked_meta_from_schema_for_new_index_respects_configured_layout() {
-        let mut single_col_index = FullTextIndexDef::new();
-        single_col_index.set_index_id(7);
-        single_col_index.set_col_id(101);
+    fn test_tracked_meta_from_schema_for_new_index_uses_initial_layout() {
+        let mut legacy_index = FullTextIndexDef::new();
+        legacy_index.set_index_id(7);
+        legacy_index.set_col_id(101);
+        add_fulltext_index_field(&mut legacy_index, 101);
+        legacy_index.set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutLegacyBody);
 
-        let single_col_schema = SchemaBuilder::<IntPk>::new(11)
+        let mut ordinal_single_col_index = legacy_index.clone();
+        ordinal_single_col_index.set_index_id(8);
+        ordinal_single_col_index
+            .set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString);
+
+        let mut ordinal_multi_col_index = FullTextIndexDef::new();
+        ordinal_multi_col_index.set_index_id(9);
+        ordinal_multi_col_index.set_col_id(101);
+        add_fulltext_index_field(&mut ordinal_multi_col_index, 101);
+        add_fulltext_index_field(&mut ordinal_multi_col_index, 202);
+        ordinal_multi_col_index
+            .set_initial_field_layout(FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString);
+
+        let schema = SchemaBuilder::<IntPk>::new(11)
             .column(101, FieldTypeTp::String)
-            .fts_index(single_col_index)
+            .column(202, FieldTypeTp::String)
+            .fts_index(legacy_index)
+            .fts_index(ordinal_single_col_index)
+            .fts_index(ordinal_multi_col_index)
             .schema();
-        let single_col_schema_file = new_schema_file(&[&single_col_schema]);
+        let schema_file = new_schema_file(&[&schema]);
 
-        let single_col_legacy_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, true).unwrap();
+        let legacy_meta = tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).unwrap();
+        assert_eq!(legacy_meta.get_index_fields()[0].get_col_id(), 101);
         assert_eq!(
-            single_col_legacy_meta.get_index_fields()[0].get_col_id(),
-            101
-        );
-        assert_eq!(
-            single_col_legacy_meta.get_field_layout(),
+            legacy_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutLegacyBody
         );
 
-        let single_col_meta =
-            tracked_meta_from_schema_for_new_index(&single_col_schema_file, 11, 7, false).unwrap();
-        assert_eq!(single_col_meta.get_index_fields()[0].get_col_id(), 101);
+        let ordinal_single_col_meta =
+            tracked_meta_from_schema_for_new_index(&schema_file, 11, 8).unwrap();
         assert_eq!(
-            single_col_meta.get_field_layout(),
+            ordinal_single_col_meta.get_index_fields()[0].get_col_id(),
+            101
+        );
+        assert_eq!(
+            ordinal_single_col_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
 
-        let mut multi_col_index = FullTextIndexDef::new();
-        multi_col_index.set_index_id(8);
-        multi_col_index.set_col_id(101);
-        add_fulltext_index_field(&mut multi_col_index, 101);
-        add_fulltext_index_field(&mut multi_col_index, 202);
-
-        let multi_col_schema = SchemaBuilder::<IntPk>::new(11)
-            .column(101, FieldTypeTp::String)
-            .column(202, FieldTypeTp::String)
-            .fts_index(multi_col_index)
-            .schema();
-        let multi_col_schema_file = new_schema_file(&[&multi_col_schema]);
-
-        let multi_col_legacy_meta =
-            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, true).unwrap();
+        let ordinal_multi_col_meta =
+            tracked_meta_from_schema_for_new_index(&schema_file, 11, 9).unwrap();
         assert_eq!(
-            multi_col_legacy_meta.get_index_fields()[0].get_col_id(),
-            101
-        );
-        assert_eq!(
-            multi_col_legacy_meta.get_field_layout(),
-            FtsFieldLayout::FtsFieldLayoutLegacyBody
-        );
-
-        let multi_col_meta =
-            tracked_meta_from_schema_for_new_index(&multi_col_schema_file, 11, 8, false).unwrap();
-        assert_eq!(
-            multi_col_meta
+            ordinal_multi_col_meta
                 .get_index_fields()
                 .iter()
                 .map(|field| field.get_col_id())
@@ -9542,9 +9594,40 @@ mod tests {
             vec![101, 202]
         );
         assert_eq!(
-            multi_col_meta.get_field_layout(),
+            ordinal_multi_col_meta.get_field_layout(),
             FtsFieldLayout::FtsFieldLayoutIndexFieldOrdinalString
         );
+    }
+
+    #[test]
+    fn test_tracked_meta_from_schema_for_new_index_defaults_unspecified_layout_to_legacy() {
+        let mut index = FullTextIndexDef::new();
+        index.set_index_id(7);
+        index.set_col_id(101);
+        add_fulltext_index_field(&mut index, 101);
+        assert_eq!(
+            index.get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+
+        let schema = SchemaBuilder::<IntPk>::new(11)
+            .column(101, FieldTypeTp::String)
+            .fts_index(index)
+            .schema();
+        // `new_schema_file` writes and reopens schema bytes. Old files omit field 21,
+        // so the opened definition must stay UNSPECIFIED until tracking maps it.
+        let schema_file = new_schema_file(&[&schema]);
+        assert_eq!(
+            schema_file.get_table(11).unwrap().fulltext_indexes[0].get_initial_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutUnspecified
+        );
+
+        let meta = tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).unwrap();
+        assert_eq!(
+            meta.get_field_layout(),
+            FtsFieldLayout::FtsFieldLayoutLegacyBody
+        );
+        assert_eq!(meta.get_index_fields()[0].get_col_id(), 101);
     }
 
     #[test]
@@ -9554,8 +9637,8 @@ mod tests {
             .schema();
         let schema_file = new_schema_file(&[&schema]);
 
-        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 11, 7, false).is_none());
-        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 99, 7, false).is_none());
+        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 11, 7).is_none());
+        assert!(tracked_meta_from_schema_for_new_index(&schema_file, 99, 7).is_none());
     }
 
     #[test]

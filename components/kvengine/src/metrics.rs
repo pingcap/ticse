@@ -1,7 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -346,7 +346,13 @@ lazy_static! {
         exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_SEEK_DURATION_STATIC: SeekDurationVec = auto_flush_from!(ENGINE_SEEK_DURATION_VEC, SeekDurationVec);
+    pub static ref ENGINE_SEEK_DURATION_STATIC: SeekDurationVec =
+        auto_flush_from!(ENGINE_SEEK_DURATION_VEC, SeekDurationVec);
+}
+
+// Split metric declarations to keep macro expansion within the default
+// recursion limit.
+lazy_static! {
     pub static ref ENGINE_WRITE_DURATION: Histogram = register_histogram!(
         "kv_engine_write_duration_seconds",
         "Bucketed histogram of KV Engine write duration",
@@ -454,12 +460,30 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_USAGE: IntGauge = register_int_gauge!(
         "kv_engine_dfs_load_memory_usage_bytes",
-        "kv engine dfs load memory usage in bytes",
+        "Required DFS load memory reservations in bytes",
+    )
+    .unwrap();
+    pub static ref ENGINE_DFS_LOAD_MEMORY_WAITING_REQUIRED_LOADS: IntGauge = register_int_gauge!(
+        "kv_engine_dfs_load_memory_waiting_required_loads",
+        "Number of required DFS loads waiting for memory admission",
     )
     .unwrap();
     pub static ref ENGINE_DFS_LOAD_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
         "kv_engine_dfs_load_memory_wait_duration_seconds",
         "Histogram of wait duration when acquiring DFS load memory",
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_materialization_remote_logical_read_bytes_total",
+        "Total logical DFS payload bytes returned while materializing files by I/O type",
+        &["io_type"]
+    )
+    .unwrap();
+    pub static ref ENGINE_MATERIALIZATION_REMOTE_READ_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_materialization_remote_read_duration_seconds",
+        "DFS read duration while materializing files by I/O type and transport result",
+        &["io_type", "result"],
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
@@ -533,6 +557,11 @@ lazy_static! {
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_ia_sync_read_counter",
         "Counter of sync read IA segments",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
+        "kv_engine_ia_cop_worker_sync_read_total",
+        "Synchronous IA reads entered on the cop-worker fair pool",
     )
     .unwrap();
     // `type`: reserved for more storage classes in the future.
@@ -641,6 +670,27 @@ lazy_static! {
 
     pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
         auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
+}
+
+/// Records one high-level DFS read used to materialize a file locally.
+///
+/// `bytes` is the logical payload returned by DFS, not physical object-store
+/// traffic. A successful transport read is recorded as success even if later
+/// file validation fails.
+pub(crate) fn observe_materialization_remote_read(
+    io_type: file_system::IoType,
+    bytes: Option<usize>,
+    elapsed: Duration,
+) {
+    let result = if bytes.is_some() { "success" } else { "error" };
+    ENGINE_MATERIALIZATION_REMOTE_READ_DURATION
+        .with_label_values(&[io_type.as_str(), result])
+        .observe(elapsed.as_secs_f64());
+    if let Some(bytes) = bytes {
+        ENGINE_MATERIALIZATION_REMOTE_LOGICAL_READ_BYTES
+            .with_label_values(&[io_type.as_str()])
+            .inc_by(bytes as u64);
+    }
 }
 
 // Keep compaction metrics in their own `lazy_static!` block to keep the
@@ -815,6 +865,22 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_TABLES_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_half_split_tables",
+        "Number of overlapping non-empty loaded WRITE SSTables examined for a half split",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_INDEX_ERROR: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_error",
+        "Half-split checks that failed to load at least one WRITE SST current index. Replaces tikv_load_base_split_event{type=fallback_index_error} for this path. The check continues with other overlapping tables and may still return a key or Ok(None) for bucket fallback.",
+    )
+    .unwrap();
+    pub static ref HALF_SPLIT_INDEX_BUDGET_EXHAUSTED: IntCounter = register_int_counter!(
+        "kv_engine_half_split_index_budget_exhausted",
+        "Half-split checks that hit the per-check file-load or byte budget. The file cap counts attempted index loads (cached and failed), not skipped oversized tables. Distinct from index-load errors. The check returns no in-span key so last-resort bucket fallback can still run.",
     )
     .unwrap();
 }

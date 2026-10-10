@@ -9,11 +9,12 @@ use std::{
         HashMap as StdHashMap, hash_map,
     },
     iter::FromIterator,
+    str::FromStr,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant as StdInstant, SystemTime},
 };
 
 use cloud_encryption::KeyspaceEncryptionConfig;
@@ -47,6 +48,7 @@ use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
 use tikv_util::{
     Either, HandyRwLock,
+    config::ReadableDuration,
     store::{QueryStats, check_key_in_region, find_peer, is_learner, new_learner_peer, new_peer},
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -1115,6 +1117,12 @@ impl PdCluster {
         Ok(new_safe_point)
     }
 
+    fn remove_gc_service_safe_point(&mut self, service: &str) {
+        info!("remove_gc_service_safe_point: {}", service);
+        self.gc_service_safe_points.remove(service);
+        self.refresh_gc_safe_point();
+    }
+
     fn refresh_gc_safe_point(&mut self) -> u64 {
         self.gc_safe_point = self
             .gc_service_safe_points
@@ -1192,6 +1200,20 @@ pub fn bootstrap_with_first_region(pd_client: Arc<TestPdClient>) -> Result<()> {
     Ok(())
 }
 
+/// Test-only simulation of pd-cse keyspace-group TSO domains.
+/// Each group is an independent monotonic TSO domain; allocation is a pure
+/// counter (no wall clock) so tests are fully deterministic.
+struct KeyspaceGroupTso {
+    /// keyspace_id -> group_id (unmapped keyspaces use group 0).
+    keyspace_to_group: HashMap<u32, u32>,
+    /// group_id -> last allocated ts (monotonic per group).
+    groups: HashMap<u32, AtomicU64>,
+    /// Max value ever returned by `get_min_tso`. A new group must be
+    /// initialized above this floor so its future allocations stay above
+    /// every min-ts already handed out.
+    min_tso_floor: AtomicU64,
+}
+
 pub struct TestPdClient {
     cluster_id: u64,
     cluster: Arc<RwLock<PdCluster>>,
@@ -1203,13 +1225,21 @@ pub struct TestPdClient {
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
     keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
+    scheduling_deny_rules: RwLock<StdHashMap<String, SchedulingDenyRule>>,
+    keyspace_group_tso: RwLock<Option<KeyspaceGroupTso>>,
+}
+
+struct SchedulingDenyRule {
+    ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    valid_until: StdInstant,
 }
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct GcServiceSafePoint {
     pub service: String,
     pub safe_point: u64,
-    // `expire_time` is not supported for simplicity.
+    // Positive-TTL expiration is not supported for simplicity. A zero TTL
+    // still removes the service, matching PD behavior.
     // pub expire_time: Option<Instant>,
 }
 
@@ -1229,7 +1259,74 @@ impl TestPdClient {
             feature_gate,
             keyspace_encryption: Default::default(),
             keyspace_config: Default::default(),
+            scheduling_deny_rules: Default::default(),
+            keyspace_group_tso: Default::default(),
         }
+    }
+
+    /// Replaces a Region label rule used by test schedulers.
+    pub fn set_region_label_rule(
+        &self,
+        rule: &pd_client::pd_control::LabelRule,
+    ) -> std::result::Result<(), String> {
+        let deny_label = rule
+            .labels
+            .iter()
+            .find(|label| label.key == "schedule" && label.value == "deny");
+        let mut rules = self.scheduling_deny_rules.write().unwrap();
+        rules.retain(|_, rule| StdInstant::now() < rule.valid_until);
+        let Some(label) = deny_label else {
+            rules.remove(&rule.id);
+            return Ok(());
+        };
+        if rule.rule_type != "key-range" {
+            return Err(format!(
+                "unsupported schedule=deny rule type {}",
+                rule.rule_type
+            ));
+        }
+        let ttl = ReadableDuration::from_str(&label.ttl)
+            .map_err(|err| format!("invalid schedule=deny TTL {}: {err}", label.ttl))?
+            .0;
+        let valid_until = StdInstant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| format!("schedule=deny TTL {} is too large", label.ttl))?;
+        let ranges = rule
+            .data
+            .iter()
+            .map(|range| {
+                Ok((
+                    hex::decode(&range.start_key)
+                        .map_err(|err| format!("invalid schedule=deny start key: {err}"))?,
+                    hex::decode(&range.end_key)
+                        .map_err(|err| format!("invalid schedule=deny end key: {err}"))?,
+                ))
+            })
+            .collect::<std::result::Result<Vec<_>, String>>()?;
+        rules.insert(
+            rule.id.clone(),
+            SchedulingDenyRule {
+                ranges,
+                valid_until,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns whether an active `schedule=deny` rule overlaps the Region.
+    pub fn is_scheduling_denied(&self, region: &metapb::Region) -> bool {
+        let now = StdInstant::now();
+        self.scheduling_deny_rules
+            .read()
+            .unwrap()
+            .values()
+            .filter(|rule| now < rule.valid_until)
+            .flat_map(|rule| &rule.ranges)
+            .any(|(start_key, end_key)| {
+                (end_key.is_empty() || region.get_start_key() < end_key.as_slice())
+                    && (region.get_end_key().is_empty()
+                        || start_key.as_slice() < region.get_end_key())
+            })
     }
 
     fn keyspace_meta_from_info(
@@ -1721,6 +1818,94 @@ impl TestPdClient {
                 old, ts
             );
         }
+    }
+
+    /// Maps a keyspace to a TSO group, enabling keyspace-group TSO mode.
+    ///
+    /// Test-only: simulates pd-cse per-keyspace-group TSO domains, where each
+    /// group is an independent monotonic TSO oracle.
+    pub fn set_keyspace_tso_group(&self, keyspace_id: u32, group_id: u32) {
+        let mut guard = self.keyspace_group_tso_config();
+        guard
+            .as_mut()
+            .unwrap()
+            .keyspace_to_group
+            .insert(keyspace_id, group_id);
+    }
+
+    /// Sets the last-allocated ts of a TSO group (deterministic skew/base),
+    /// enabling keyspace-group TSO mode.
+    ///
+    /// Test-only. Group TSOs never go backwards, so setting an existing group
+    /// to a smaller ts panics. Inserting a new group requires `ts` to exceed
+    /// every ts already returned by `get_min_tso`, so the new group's future
+    /// allocations stay above all handed-out min timestamps; otherwise it
+    /// panics.
+    pub fn set_group_tso(&self, group_id: u32, ts: u64) {
+        let mut guard = self.keyspace_group_tso_config();
+        let group_tso = guard.as_mut().unwrap();
+        match group_tso.groups.entry(group_id) {
+            HashMapEntry::Occupied(entry) => {
+                let prev = entry.get().fetch_max(ts, Ordering::SeqCst);
+                if ts < prev {
+                    panic!(
+                        "cannot rewind TSO of keyspace group {}: current {}, trying to set {}",
+                        group_id, prev, ts
+                    );
+                }
+            }
+            HashMapEntry::Vacant(entry) => {
+                let floor = group_tso.min_tso_floor.load(Ordering::SeqCst);
+                if ts <= floor {
+                    panic!(
+                        "cannot initialize keyspace group {} at ts {}: not exceeding min_tso_floor {}",
+                        group_id, ts, floor
+                    );
+                }
+                entry.insert(AtomicU64::new(ts));
+            }
+        }
+    }
+
+    /// Allocates the next ts from the TSO group of the given keyspace
+    /// (unmapped keyspaces use the default group 0).
+    ///
+    /// Test-only: for test scripts driving txn timestamps in keyspace-group
+    /// TSO mode. Panics if keyspace-group TSO mode is not enabled or the
+    /// mapped group was never initialized via `set_group_tso`.
+    pub fn get_tso_for_keyspace(&self, keyspace_id: u32) -> TimeStamp {
+        let guard = self.keyspace_group_tso.read().unwrap();
+        let group_tso = guard
+            .as_ref()
+            .expect("keyspace-group TSO mode is not enabled");
+        let group_id = group_tso
+            .keyspace_to_group
+            .get(&keyspace_id)
+            .copied()
+            .unwrap_or(0);
+        let counter = group_tso.groups.get(&group_id).unwrap_or_else(|| {
+            panic!(
+                "keyspace group {} is not initialized; call set_group_tso first",
+                group_id
+            )
+        });
+        (counter.fetch_add(1, Ordering::SeqCst) + 1).into()
+    }
+
+    /// Enables keyspace-group TSO mode on first use and returns a write guard
+    /// for configuration. The default group 0 is pre-seeded.
+    fn keyspace_group_tso_config(
+        &self,
+    ) -> std::sync::RwLockWriteGuard<'_, Option<KeyspaceGroupTso>> {
+        let mut guard = self.keyspace_group_tso.write().unwrap();
+        if guard.is_none() {
+            *guard = Some(KeyspaceGroupTso {
+                keyspace_to_group: HashMap::default(),
+                groups: HashMap::from_iter([(0, AtomicU64::new(0))]),
+                min_tso_floor: AtomicU64::new(0),
+            });
+        }
+        guard
     }
 
     pub fn reset_version(&self, version: &str) {
@@ -2315,6 +2500,20 @@ impl PdClient for TestPdClient {
         assert!(count > 0);
         assert!(count < (1 << TSO_PHYSICAL_SHIFT_BITS));
 
+        let group_mode_ts = {
+            let guard = self.keyspace_group_tso.read().unwrap();
+            guard.as_ref().map(|group_tso| {
+                // Keyspace-agnostic TSO requests are served by the default
+                // group 0 (matching pd-cse API-service mode), as a pure
+                // counter without wall clock.
+                let counter = group_tso.groups.get(&0).unwrap();
+                counter.fetch_add(count as u64, Ordering::SeqCst) + count as u64
+            })
+        };
+        if let Some(ts) = group_mode_ts {
+            return Box::pin(ok(ts.into()));
+        }
+
         let current_physical = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
@@ -2356,15 +2555,41 @@ impl PdClient for TestPdClient {
     }
 
     fn get_min_tso(&self) -> PdFuture<TimeStamp> {
-        self.get_tso()
+        let group_mode_min = {
+            let guard = self.keyspace_group_tso.read().unwrap();
+            guard.as_ref().map(|group_tso| {
+                // The min of the last allocated ts over all groups, matching
+                // pd-cse GetMinTS semantics. No group allocates here: any
+                // future allocation from an existing group is strictly
+                // greater, so the result is a safe resolved-ts candidate.
+                let min = group_tso
+                    .groups
+                    .values()
+                    .map(|counter| counter.load(Ordering::SeqCst))
+                    .min()
+                    .unwrap_or(0);
+                group_tso
+                    .min_tso_floor
+                    .fetch_max(min, Ordering::SeqCst)
+                    .max(min)
+            })
+        };
+        match group_mode_min {
+            Some(min) => Box::pin(ok(min.into())),
+            None => self.get_tso(),
+        }
     }
 
     fn update_service_safe_point(
         &self,
         name: String,
         safe_point: TimeStamp,
-        _ttl: Duration, // `ttl` is not supported yet.
+        ttl: Duration,
     ) -> PdFuture<()> {
+        if ttl.is_zero() {
+            self.cluster.wl().remove_gc_service_safe_point(&name);
+            return Box::pin(ok(()));
+        }
         match self
             .cluster
             .wl()
@@ -2463,6 +2688,17 @@ impl PdClient for TestPdClient {
     fn get_keyspace_encryption(&self, keyspace_id: u32) -> Result<KeyspaceEncryptionConfig> {
         let guard = self.keyspace_encryption.read().unwrap();
         Ok(guard.get(&keyspace_id).cloned().unwrap_or_default())
+    }
+
+    fn load_keyspace(&self, keyspace_name: String) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let keyspace = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .find(|info| info.name == keyspace_name)
+            .ok_or_else(|| Error::Other(format!("keyspace not found: {keyspace_name}").into()))?;
+        self.keyspace_meta_from_info(keyspace)
     }
 
     fn load_keyspace_by_id(&self, keyspace_id: u32) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
@@ -3073,5 +3309,69 @@ mod tests {
                 .gc_safe_point,
             30.into()
         );
+    }
+
+    #[test]
+    fn test_keyspace_group_tso() {
+        let pd_client = TestPdClient::new(1, false);
+
+        // Default mode: `get_min_tso` delegates to `get_tso`, so both are
+        // wall-clock based and non-decreasing.
+        let t = block_on(pd_client.get_tso()).unwrap();
+        let m = block_on(pd_client.get_min_tso()).unwrap();
+        assert!(t <= m);
+        let m_next = block_on(pd_client.get_min_tso()).unwrap();
+        assert!(m < m_next);
+
+        // Group mode: keyspace 100 uses group 1; keyspace-agnostic `get_tso`
+        // and unmapped keyspaces use the default group 0. Initialize any new
+        // group before raising an existing one, so a `get_min_tso` call
+        // interleaved with the setup can never raise `min_tso_floor` past a
+        // not-yet-inserted group's base (which would panic the insertion).
+        pd_client.set_group_tso(1, 500);
+        pd_client.set_group_tso(0, 1000);
+        pd_client.set_keyspace_tso_group(100, 1);
+
+        assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1001);
+        assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1002);
+
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 501);
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 502);
+        assert_eq!(block_on(pd_client.get_tso()).unwrap().into_inner(), 1003);
+        assert_eq!(pd_client.get_tso_for_keyspace(999).into_inner(), 1004);
+
+        // `get_min_tso` returns the cross-group min without allocating.
+        let m = block_on(pd_client.get_min_tso()).unwrap();
+        assert_eq!(m.into_inner(), 502);
+        let m_next = block_on(pd_client.get_min_tso()).unwrap();
+        assert_eq!(m_next.into_inner(), 502);
+        assert_eq!(pd_client.get_tso_for_keyspace(100).into_inner(), 503);
+        let m_next = block_on(pd_client.get_min_tso()).unwrap();
+        assert_eq!(m_next.into_inner(), 503);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot rewind TSO of keyspace group 0")]
+    fn test_keyspace_group_tso_rewind_panics() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_group_tso(0, 1000);
+        // pd-cse group TSOs never go backwards: a rewind would invalidate
+        // previously returned `get_min_tso` results.
+        pd_client.set_group_tso(0, 999);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot initialize keyspace group 1")]
+    fn test_keyspace_group_tso_new_group_below_min_tso_floor_panics() {
+        let pd_client = TestPdClient::new(1, false);
+        pd_client.set_group_tso(0, 1000);
+        // Publishes a min-ts floor of 1000.
+        assert_eq!(
+            block_on(pd_client.get_min_tso()).unwrap().into_inner(),
+            1000
+        );
+        // A new group's future allocations must exceed every min-ts already
+        // handed out.
+        pd_client.set_group_tso(1, 500);
     }
 }

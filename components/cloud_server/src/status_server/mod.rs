@@ -12,10 +12,10 @@ use std::{
     ops,
     str::{self, FromStr},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant as StdInstant},
+    time::Duration,
 };
 
 use api_version::{ApiV2, api_v2::TXN_KEY_PREFIX};
@@ -27,6 +27,7 @@ use encryption_conf_change::{
     CancelRolloutJobRequest, EncryptionConfChangeError, EncryptionConfChangeManager,
     OwnerCheckMode, StartRolloutJobRequest,
 };
+use file_system::IoType;
 use flate2::{Compression, write::GzEncoder};
 use futures::{compat::Compat01As03, future::ok, prelude::*};
 use hyper::{
@@ -77,22 +78,24 @@ use rfstore::{
         write_engine_meta_bytes, write_peer_state,
     },
 };
+use schema::schema::StorageClass;
 use security::{self, SecurityConfig, TlsStream};
 use serde_json::{Value, json};
 use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
-    server::status_server::profile::start_one_cpu_profile,
+    server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
     storage::CloudStore,
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
     codec::bytes::{decode_bytes, encode_bytes},
-    config::{AbsoluteOrPercentSize, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableSize, VersionTrack},
     future::paired_future_callback,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     init_task_local_sync,
     logger::set_log_level,
+    memory::MemoryLimiterGuard,
     metrics::{dump, dump_to},
     shutdown_runtimes,
     store::find_peer,
@@ -107,7 +110,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     runtime::{Builder, Runtime},
     sync::{
-        Notify, OwnedSemaphorePermit, Semaphore,
+        OwnedSemaphorePermit, Semaphore,
         oneshot::{self, Receiver, Sender},
     },
     task::JoinSet,
@@ -117,6 +120,8 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     server::Result,
     status_server::metrics::{
+        DFS_FILE_READ_ACTIVE, DFS_FILE_READ_IN_FLIGHT_BYTES, DFS_FILE_READ_REQUESTED_BYTES,
+        DFS_FILE_READ_RESPONSE_BODY_DURATION, DFS_FILE_READ_UNSUCCESSFUL_TOTAL,
         SNAPSHOT_BUILD_DURATION, SNAPSHOT_CACHE_VALIDATION_TOTAL, SNAPSHOT_LOCK_CHECK_DURATION,
         SNAPSHOT_PAYLOAD_BYTES, STATUS_REQUEST_DURATION,
     },
@@ -142,6 +147,87 @@ const BACKUP_TS_WAIT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+struct DfsFileReadRequestGuard(Arc<AtomicUsize>);
+
+impl DfsFileReadRequestGuard {
+    fn try_acquire(in_flight: &Arc<AtomicUsize>, limit: usize) -> std::result::Result<Self, usize> {
+        in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < limit).then_some(current + 1)
+            })
+            .map(|_| Self(in_flight.clone()))
+    }
+}
+
+impl Drop for DfsFileReadRequestGuard {
+    fn drop(&mut self) {
+        let previous = self.0.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous > 0);
+    }
+}
+
+struct DfsFileReadAdmissionGuard {
+    // Field order is intentional: release the byte reservation before making
+    // the request slot visible to another caller.
+    _bytes: MemoryLimiterGuard,
+    _request: DfsFileReadRequestGuard,
+    charged_bytes: u64,
+    response_started_at: Option<Instant>,
+}
+
+impl DfsFileReadAdmissionGuard {
+    fn new(
+        request: DfsFileReadRequestGuard,
+        bytes: MemoryLimiterGuard,
+        charged_bytes: u64,
+    ) -> Self {
+        DFS_FILE_READ_ACTIVE.inc();
+        DFS_FILE_READ_IN_FLIGHT_BYTES.add(charged_bytes as i64);
+        Self {
+            _bytes: bytes,
+            _request: request,
+            charged_bytes,
+            response_started_at: None,
+        }
+    }
+
+    fn start_response(&mut self) {
+        self.response_started_at = Some(Instant::now());
+    }
+}
+
+impl Drop for DfsFileReadAdmissionGuard {
+    fn drop(&mut self) {
+        DFS_FILE_READ_ACTIVE.dec();
+        DFS_FILE_READ_IN_FLIGHT_BYTES.sub(self.charged_bytes as i64);
+        if let Some(started_at) = self.response_started_at {
+            DFS_FILE_READ_RESPONSE_BODY_DURATION.observe(started_at.saturating_elapsed_secs());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DfsFileReadRangeError {
+    StartAfterEnd,
+    EndAfterFile,
+}
+
+enum DfsFileReadTaskResult {
+    Success {
+        data: Bytes,
+        admission: DfsFileReadAdmissionGuard,
+    },
+    Rejected(kvengine::limiter::DfsCacheMemoryRejection),
+    InvalidRange(DfsFileReadRangeError),
+    SizeError(kvengine::Error),
+    ReadError(kvengine::Error),
+    SizeChanged {
+        expected: u64,
+        actual: u64,
+    },
+}
 const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
 const SNAPSHOT_CACHE_VALIDATION_HIT: &str = "hit";
 const SNAPSHOT_CACHE_VALIDATION_LOCKED: &str = "locked";
@@ -163,8 +249,6 @@ const ONLINE_SNAPSHOT_MEMORY_PERMITS: usize =
     ONLINE_SNAPSHOT_MEMORY_BUDGET_BYTES / ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES;
 const ONLINE_SNAPSHOT_PREPARE_WAIT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const ONLINE_SNAPSHOT_BACKUP_TS_TTL: Duration = Duration::from_secs(60 * 60);
-const RESTORE_SHARD_FENCE_TTL: Duration = Duration::from_secs(60);
-const RESTORE_SHARD_FENCE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bounds for caller-controlled online-snapshot waits and renewable
 /// leases. Besides limiting resource retention, these keep durations within
 /// the range supported by platform timers.
@@ -286,191 +370,8 @@ struct OnlineSnapshotShardRequest {
 struct OnlineSnapshotAccess {
     store_id: u64,
     snap_access: SnapAccess,
+    term: u64,
     _dump_permit: OwnedSemaphorePermit,
-}
-
-struct RestoreShardFence {
-    owner: String,
-    expires_at: StdInstant,
-}
-
-#[derive(Default)]
-struct RestoreShardFenceState {
-    fences: HashMap<u32, RestoreShardFence>,
-    active_requests: HashMap<u32, usize>,
-}
-
-#[derive(Default)]
-struct RestoreShardFenceRegistry {
-    state: Mutex<RestoreShardFenceState>,
-    drained: Notify,
-}
-
-impl RestoreShardFenceRegistry {
-    fn expires_at(ttl: Duration) -> std::result::Result<StdInstant, String> {
-        StdInstant::now()
-            .checked_add(ttl)
-            .ok_or_else(|| "restore shard fence TTL is too large".to_owned())
-    }
-
-    fn remove_expired(state: &mut RestoreShardFenceState, keyspace_id: u32) {
-        if state
-            .fences
-            .get(&keyspace_id)
-            .is_some_and(|fence| fence.expires_at <= StdInstant::now())
-        {
-            state.fences.remove(&keyspace_id);
-        }
-    }
-
-    fn install(
-        &self,
-        keyspace_id: u32,
-        owner: &str,
-        ttl: Duration,
-    ) -> std::result::Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        if let Some(fence) = state.fences.get(&keyspace_id) {
-            if fence.owner != owner {
-                return Err(format!(
-                    "keyspace {} is fenced by another owner",
-                    keyspace_id
-                ));
-            }
-        }
-        let expires_at = Self::expires_at(ttl)?;
-        state.fences.insert(
-            keyspace_id,
-            RestoreShardFence {
-                owner: owner.to_owned(),
-                expires_at,
-            },
-        );
-        Ok(())
-    }
-
-    fn renew(
-        &self,
-        keyspace_id: u32,
-        owner: &str,
-        ttl: Duration,
-    ) -> std::result::Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        match state.fences.get_mut(&keyspace_id) {
-            Some(fence) if fence.owner == owner => {
-                fence.expires_at = Self::expires_at(ttl)?;
-                Ok(())
-            }
-            Some(_) => Err(format!(
-                "keyspace {} is fenced by another owner",
-                keyspace_id
-            )),
-            None => Err(format!(
-                "keyspace {} fence is missing or expired",
-                keyspace_id
-            )),
-        }
-    }
-
-    fn remove(&self, keyspace_id: u32, owner: &str) -> std::result::Result<(), String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        match state.fences.get(&keyspace_id) {
-            Some(fence) if fence.owner == owner => {
-                state.fences.remove(&keyspace_id);
-                Ok(())
-            }
-            Some(_) => Err(format!(
-                "keyspace {} is fenced by another owner",
-                keyspace_id
-            )),
-            None => Ok(()),
-        }
-    }
-
-    fn is_fenced(&self, keyspace_id: u32) -> bool {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        state.fences.contains_key(&keyspace_id)
-    }
-
-    fn try_enter_restore(
-        self: &Arc<Self>,
-        keyspace_id: u32,
-    ) -> std::result::Result<RestoreShardActivityGuard, String> {
-        let mut state = self.state.lock().unwrap();
-        Self::remove_expired(&mut state, keyspace_id);
-        if state.fences.contains_key(&keyspace_id) {
-            return Err(format!(
-                "RestoreShard is temporarily fenced for keyspace {}",
-                keyspace_id
-            ));
-        }
-        *state.active_requests.entry(keyspace_id).or_default() += 1;
-        Ok(RestoreShardActivityGuard {
-            registry: self.clone(),
-            keyspace_id,
-        })
-    }
-
-    fn is_drained(&self, keyspace_id: u32) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .active_requests
-            .get(&keyspace_id)
-            .copied()
-            .unwrap_or_default()
-            == 0
-    }
-
-    async fn wait_drained(&self, keyspace_id: u32, timeout: Duration) -> bool {
-        let start = StdInstant::now();
-        loop {
-            let notified = self.drained.notified();
-            if self.is_drained(keyspace_id) {
-                return true;
-            }
-            let Some(remaining) = timeout.checked_sub(start.elapsed()) else {
-                return false;
-            };
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                return false;
-            }
-        }
-    }
-}
-
-struct RestoreShardActivityGuard {
-    registry: Arc<RestoreShardFenceRegistry>,
-    keyspace_id: u32,
-}
-
-impl Drop for RestoreShardActivityGuard {
-    fn drop(&mut self) {
-        let mut state = self.registry.state.lock().unwrap();
-        let active = state
-            .active_requests
-            .get_mut(&self.keyspace_id)
-            .expect("RestoreShard activity counter must exist");
-        *active -= 1;
-        if *active == 0 {
-            state.active_requests.remove(&self.keyspace_id);
-            drop(state);
-            self.registry.drained.notify_waiters();
-        }
-    }
-}
-
-fn restore_shard_keyspace_id(cs: &kvenginepb::ChangeSet) -> Option<u32> {
-    let snapshot = if cs.has_restore_shard() {
-        cs.get_restore_shard()
-    } else {
-        cs.get_snapshot()
-    };
-    ApiV2::get_u32_keyspace_id_by_key(snapshot.get_outer_start())
 }
 
 pub struct StatusServer {
@@ -479,6 +380,7 @@ pub struct StatusServer {
     close_rx: Option<Receiver<()>>,
     close_handle: Option<std::thread::JoinHandle<()>>,
     addr: Option<SocketAddr>,
+    server_config: Arc<VersionTrack<ServerConfig>>,
     cfg_controller: ConfigController,
     router: RaftRouter,
     security_config: Arc<SecurityConfig>,
@@ -506,6 +408,7 @@ pub struct SstMeta {
 impl StatusServer {
     pub fn new(
         status_thread_pool_size: usize,
+        server_config: Arc<VersionTrack<ServerConfig>>,
         cfg_controller: ConfigController,
         security_config: Arc<SecurityConfig>,
         router: RaftRouter,
@@ -530,6 +433,7 @@ impl StatusServer {
             close_rx: Some(close_rx),
             close_handle: None,
             addr: None,
+            server_config,
             cfg_controller,
             router,
             security_config,
@@ -982,6 +886,62 @@ impl StatusServer {
             .unwrap())
     }
 
+    // URI: /kvengine/storage_class_status
+    // Query: keyspace_id=xxx&table_id=xxx&target=IA|STANDARD
+    // Collect local replicas whose immediate tier matches the target and which
+    // have no pending or transiting entry in the schema worker.
+    fn collect_storage_class_status(
+        req: Request<Body>,
+        ctx: &StatusContext,
+    ) -> hyper::Result<Response<Body>> {
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        if !query_pairs.contains_key("keyspace_id")
+            || !query_pairs.contains_key("table_id")
+            || !query_pairs.contains_key("target")
+        {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                "keyspace_id, table_id and target are required".to_string(),
+            ));
+        }
+        let keyspace_id = match u32::from_str(query_pairs.get("keyspace_id").unwrap()) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let table_id = match i64::from_str(query_pairs.get("table_id").unwrap()) {
+            Ok(id) => id,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err.to_string())),
+        };
+        let target = match query_pairs.get("target").unwrap().as_ref() {
+            "IA" => StorageClass::Ia,
+            "STANDARD" => StorageClass::Standard,
+            target => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported target storage class: {target}"),
+                ));
+            }
+        };
+
+        let mut table_prefix_key = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        table_prefix_key.extend(kvengine::table_id::encode_table_prefix_key(table_id).to_vec());
+        let table_prefix_end_key = next_key(&table_prefix_key);
+        let encoded_table_prefix_key = encode_bytes(&table_prefix_key);
+        let encoded_table_prefix_end_key = encode_bytes(&table_prefix_end_key);
+        let ids = ctx
+            .region_info_accessor
+            .get_region_ids_in_range(encoded_table_prefix_key, encoded_table_prefix_end_key);
+        let resp = ctx
+            .kvengine
+            .collect_storage_class_status(keyspace_id, table_id, target, ids);
+        let resp_json = serde_json::to_string_pretty(&resp).unwrap();
+        Ok(Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(resp_json))
+            .unwrap())
+    }
+
     /// URI: /kvengine/columnar_index_stats?keyspace_id=xxx
     /// Returns the columnar index coverage statistics for all tables and
     /// indexes in the keyspace
@@ -1122,92 +1082,6 @@ impl StatusServer {
         Ok(Response::new(Body::empty()))
     }
 
-    // PUT/DELETE /restore-shard/fence/<keyspace_id>?owner=xxx
-    //
-    // The caller installs this lease on every TiKV Store. Installing a lease
-    // rejects new RestoreShard requests first, then waits for requests already
-    // in flight on this Store to drain.
-    async fn handle_restore_shard_fence(
-        req: Request<Body>,
-        ctx: StatusContext,
-    ) -> hyper::Result<Response<Body>> {
-        let method = req.method().clone();
-        let keyspace_id = match get_last_path_segment(req.uri().path()).parse::<u32>() {
-            Ok(keyspace_id) if keyspace_id > 0 => keyspace_id,
-            _ => {
-                return Ok(make_response(
-                    StatusCode::BAD_REQUEST,
-                    "valid keyspace id is required",
-                ));
-            }
-        };
-        let query = req.uri().query().unwrap_or("");
-        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
-        let Some(owner) = query_pairs.get("owner").filter(|owner| !owner.is_empty()) else {
-            return Ok(make_response(StatusCode::BAD_REQUEST, "owner is required"));
-        };
-
-        if method == Method::DELETE {
-            return Ok(match ctx.restore_shard_fences.remove(keyspace_id, owner) {
-                Ok(()) => Response::builder().body(Body::empty()).unwrap(),
-                Err(err) => make_response(StatusCode::CONFLICT, err),
-            });
-        }
-
-        let ttl = match get_bounded_duration_param(
-            &query_pairs,
-            "ttl_secs",
-            RESTORE_SHARD_FENCE_TTL,
-            ONLINE_SNAPSHOT_MAX_TTL,
-        ) {
-            Ok(ttl) => ttl,
-            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
-        };
-        let wait_timeout = match get_bounded_duration_param(
-            &query_pairs,
-            "wait_timeout_secs",
-            RESTORE_SHARD_FENCE_WAIT_TIMEOUT,
-            ONLINE_SNAPSHOT_MAX_WAIT_TIMEOUT,
-        ) {
-            Ok(wait_timeout) => wait_timeout,
-            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
-        };
-        let renew = get_bool_param(&query_pairs, "renew").unwrap_or(false);
-        if renew {
-            return Ok(
-                match ctx.restore_shard_fences.renew(keyspace_id, owner, ttl) {
-                    Ok(()) => Response::new(Body::empty()),
-                    Err(err) => make_response(StatusCode::PRECONDITION_FAILED, err),
-                },
-            );
-        }
-        if let Err(err) = ctx.restore_shard_fences.install(keyspace_id, owner, ttl) {
-            return Ok(make_response(StatusCode::CONFLICT, err));
-        }
-        if !ctx
-            .restore_shard_fences
-            .wait_drained(keyspace_id, wait_timeout)
-            .await
-        {
-            let _ = ctx.restore_shard_fences.remove(keyspace_id, owner);
-            return Ok(make_response(
-                StatusCode::REQUEST_TIMEOUT,
-                format!(
-                    "timed out waiting for in-flight RestoreShard requests on keyspace {}",
-                    keyspace_id
-                ),
-            ));
-        }
-        // Draining may consume most of a short lease. Refresh it only after
-        // the old RestoreShard requests are gone so a successful response
-        // always grants the caller a complete TTL window.
-        if let Err(err) = ctx.restore_shard_fences.renew(keyspace_id, owner, ttl) {
-            return Ok(make_response(StatusCode::PRECONDITION_FAILED, err));
-        }
-
-        Ok(Response::new(Body::empty()))
-    }
-
     async fn check_kvengine_shard_leader(
         ctx: StatusContext,
         shard_id: u64,
@@ -1251,22 +1125,13 @@ impl StatusServer {
         ))
     }
 
-    fn validate_online_snapshot_shard(
-        ctx: &StatusContext,
-        shard: &Shard,
-    ) -> std::result::Result<(), String> {
+    fn validate_online_snapshot_shard(shard: &Shard) -> std::result::Result<(), String> {
         let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.outer_start.as_ref())
         else {
             return Err("online snapshot requires an API-v2 keyspace".to_string());
         };
         if ApiV2::is_default_keyspace(keyspace_id) {
             return Err("online snapshot does not support the default keyspace".to_string());
-        }
-        if !ctx.restore_shard_fences.is_fenced(keyspace_id) {
-            return Err(format!(
-                "RestoreShard fence is not installed for keyspace {}",
-                keyspace_id
-            ));
         }
         Ok(())
     }
@@ -1332,7 +1197,7 @@ impl StatusServer {
             .kvengine
             .get_shard_with_ver(request.shard_id, request.shard_ver)
             .map_err(|err| make_response(StatusCode::NOT_FOUND, err.to_string()))?;
-        Self::validate_online_snapshot_shard(&ctx, &shard)
+        Self::validate_online_snapshot_shard(&shard)
             .map_err(|err| make_response(StatusCode::PRECONDITION_FAILED, err))?;
 
         let store_id = ctx.kvengine.get_engine_id();
@@ -1351,9 +1216,20 @@ impl StatusServer {
         let snap_access = shard
             .try_new_snap_access()
             .map_err(|err| make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?;
+        let term = shard
+            .get_property(TERM_KEY)
+            .and_then(|term| term.as_ref().try_into().ok())
+            .map(u64::from_le_bytes)
+            .ok_or_else(|| {
+                make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{} has missing or malformed {}", shard.tag(), TERM_KEY),
+                )
+            })?;
         Ok(OnlineSnapshotAccess {
             store_id,
             snap_access,
+            term,
             _dump_permit: dump_permit,
         })
     }
@@ -1384,6 +1260,7 @@ impl StatusServer {
         let OnlineSnapshotAccess {
             store_id,
             snap_access,
+            term,
             _dump_permit,
         } = access;
         let mem_table_kv_size = snap_access.full_mem_table_kv_size();
@@ -1410,7 +1287,7 @@ impl StatusServer {
             let _dump_permit = _dump_permit;
             init_task_local_sync(move || {
                 let mem_data = snap_access.build_full_mem_data();
-                let snap_data = snap_access.marshal_online_snapshot();
+                let snap_data = snap_access.marshal_online_snapshot(term);
                 let mem_data_len = mem_data.len();
                 let snap_data_len = snap_data.len();
                 let mut response = DelegateResponse::default();
@@ -1490,6 +1367,7 @@ impl StatusServer {
         let OnlineSnapshotAccess {
             store_id,
             snap_access,
+            term: _,
             _dump_permit,
         } = access;
         let shard_id = request.shard_id;
@@ -1718,13 +1596,20 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
-                let cloud_store =
-                    CloudStore::new(region_snapshot, start_ts, TsSet::default(), true, false);
+                let cloud_store = CloudStore::new(
+                    region_snapshot,
+                    start_ts,
+                    TsSet::default(),
+                    TsSet::default(),
+                    true,
+                    false,
+                    Default::default(),
+                );
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
                 let lock_check_start = Instant::now_coarse();
                 let lock_check_res = cloud_store
-                    .check_locks_in_range(&outer_start, &outer_end, false)
+                    .check_locks_in_range(&outer_start, &outer_end, false, false)
                     .map_err(tikv::coprocessor::Error::from);
                 let lock_check_result = match &lock_check_res {
                     Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
@@ -2187,9 +2072,6 @@ impl StatusServer {
         engine: &RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let bad_request_resp = |msg: &str| make_response(StatusCode::BAD_REQUEST, msg.to_owned());
-        if !engine.is_lightweight_backup_enabled() {
-            return Ok(bad_request_resp("lightweight backup not enabled"));
-        }
 
         let query = req.uri().query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -2213,6 +2095,10 @@ impl StatusServer {
             Ok(end_off) => end_off,
             Err(err) => return Ok(bad_request_resp(err.to_string().as_str())),
         };
+        // Async WAL remains available when the DFS worker is disabled. Regular
+        // backups may legitimately need this local tail when it has not reached
+        // object storage, so WAL reads must not depend on the worker's runtime
+        // configuration. `dump_wal_chunk` reports unavailable or overwritten WAL.
         engine.dump_wal_chunk(epoch_id, start_off, end_off, callback);
 
         Ok(match future.await {
@@ -2545,17 +2431,13 @@ impl StatusServer {
                 );
 
                 keyspace_shards
-                    .iter()
-                    .map(|r| *r)
+                    .into_iter()
                     .filter_map(|shard_id| ctx.kvengine.get_shard(shard_id))
                     .filter(|shard| table_data_bound.overlap_bound(shard.data_bound()))
                     .map(|shard| shard.id)
                     .collect::<Vec<_>>()
             } else {
                 keyspace_shards
-                    .iter()
-                    .map(|shard_id| *shard_id)
-                    .collect::<Vec<_>>()
             }
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
@@ -2652,7 +2534,7 @@ impl StatusServer {
             ));
         };
         let mut table_key = Vec::new();
-        for shard_id in ks_shards.iter().map(|r| *r) {
+        for shard_id in ks_shards {
             let Some(shard) = ctx.kvengine.get_shard(shard_id) else {
                 continue;
             };
@@ -2933,8 +2815,70 @@ impl StatusServer {
         )
     }
 
-    const DFS_FILE_READ_CONCURRENCY: usize = 64;
     const DFS_FILE_READ_CHUNK_SIZE: usize = 1024 * 1024;
+
+    fn calculate_dfs_file_read_bytes(
+        start_off: u64,
+        end_off: u64,
+    ) -> std::result::Result<u64, DfsFileReadRangeError> {
+        if start_off > end_off {
+            return Err(DfsFileReadRangeError::StartAfterEnd);
+        }
+        Ok(end_off - start_off)
+    }
+
+    fn spawn_blocking_with_dfs_read_guard<T, F>(
+        handle: &tokio::runtime::Handle,
+        guard: DfsFileReadRequestGuard,
+        task: F,
+    ) -> tokio::task::JoinHandle<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(DfsFileReadRequestGuard) -> T + Send + 'static,
+    {
+        // Dropping a JoinHandle detaches its blocking task. Keep the guard in
+        // the task so request cancellation cannot admit another full-file read
+        // while this one is still running.
+        handle.spawn_blocking(move || task(guard))
+    }
+
+    fn make_dfs_file_read_response(
+        data: Bytes,
+        mut admission: DfsFileReadAdmissionGuard,
+    ) -> Response<Body> {
+        let content_length = data.len();
+        admission.start_response();
+        // A wrapped body bypasses Hyper's HTTP/1 whole-body fast path. The stream
+        // owns the admission guard for as long as it owns the complete source
+        // buffer.
+        let stream = futures::stream::unfold(
+            (data, 0, admission),
+            |(data, start_off, admission)| async move {
+                if start_off >= data.len() {
+                    return None;
+                }
+                fail_point!("before_dfs_file_read_response_chunk");
+                let end_off = start_off
+                    .saturating_add(Self::DFS_FILE_READ_CHUNK_SIZE)
+                    .min(data.len());
+                // Hyper can drop the body after queueing Content-Length bytes,
+                // before the transport flushes its final chunk. Detach a final
+                // slice from a larger source so it cannot retain the complete
+                // file after the stream and its permit are dropped.
+                let chunk = if end_off == data.len() && start_off > 0 {
+                    Bytes::copy_from_slice(&data[start_off..end_off])
+                } else {
+                    data.slice(start_off..end_off)
+                };
+                Some((Ok::<_, Infallible>(chunk), (data, end_off, admission)))
+            },
+        );
+        Response::builder()
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header(header::CONTENT_LENGTH, content_length.to_string())
+            .body(Body::wrap_stream(stream))
+            .unwrap()
+    }
 
     fn make_permit_guarded_response(
         data: Bytes,
@@ -2968,39 +2912,156 @@ impl StatusServer {
             .unwrap()
     }
 
-    fn spawn_blocking_with_dfs_read_permit<T, F>(
-        handle: &tokio::runtime::Handle,
-        permit: OwnedSemaphorePermit,
-        task: F,
-    ) -> tokio::task::JoinHandle<(T, OwnedSemaphorePermit)>
-    where
-        T: Send + 'static,
-        F: FnOnce() -> T + Send + 'static,
-    {
-        // Dropping a JoinHandle detaches its blocking task. Keep the permit in
-        // the task so request cancellation cannot admit another full-file read
-        // while this one is still running.
-        handle.spawn_blocking(move || (task(), permit))
+    fn read_dfs_file(
+        engine: &kvengine::Engine,
+        id: u64,
+        file_type: FileType,
+        start_off: u64,
+        end_off: Option<u64>,
+        check_exists_only: bool,
+        request_guard: DfsFileReadRequestGuard,
+    ) -> DfsFileReadTaskResult {
+        let requested_bytes = if check_exists_only {
+            0
+        } else if file_type == FileType::TxnChunk {
+            match engine.get_txn_chunk_manager().local_chunk_size(id) {
+                Ok(file_size) => file_size,
+                Err(err) => return DfsFileReadTaskResult::SizeError(err),
+            }
+        } else {
+            let file_size = match engine.local_file_size(id, file_type) {
+                Ok(file_size) => file_size,
+                Err(err) => return DfsFileReadTaskResult::SizeError(err),
+            };
+            let read_end_off = end_off.unwrap_or(file_size);
+            if read_end_off > file_size {
+                return DfsFileReadTaskResult::InvalidRange(DfsFileReadRangeError::EndAfterFile);
+            }
+            match Self::calculate_dfs_file_read_bytes(start_off, read_end_off) {
+                Ok(requested_bytes) => requested_bytes,
+                Err(err) => return DfsFileReadTaskResult::InvalidRange(err),
+            }
+        };
+
+        if !check_exists_only {
+            DFS_FILE_READ_REQUESTED_BYTES.observe(requested_bytes as f64);
+        }
+        let memory_guard = match engine.try_acquire_dfs_cache_memory(requested_bytes) {
+            Ok(guard) => guard,
+            Err(rejection) => return DfsFileReadTaskResult::Rejected(rejection),
+        };
+        let admission =
+            DfsFileReadAdmissionGuard::new(request_guard, memory_guard, requested_bytes);
+
+        let read_res = match file_type {
+            FileType::TxnChunk => {
+                debug_assert_eq!(start_off, 0);
+                engine
+                    .get_txn_chunk_manager()
+                    .read_local_chunk(id, check_exists_only)
+            }
+            _ => engine.read_local_file(id, file_type, start_off, end_off, check_exists_only),
+        };
+        let data = match read_res {
+            Ok(data) => data,
+            Err(err) => return DfsFileReadTaskResult::ReadError(err),
+        };
+        let actual_bytes = data.len() as u64;
+        // Local files are immutable once published; keep this check to defend the
+        // charge.
+        if actual_bytes != requested_bytes {
+            return DfsFileReadTaskResult::SizeChanged {
+                expected: requested_bytes,
+                actual: actual_bytes,
+            };
+        }
+        DfsFileReadTaskResult::Success { data, admission }
     }
 
-    fn make_dfs_file_read_response(data: Bytes, permit: OwnedSemaphorePermit) -> Response<Body> {
-        Self::make_permit_guarded_response(
-            data,
-            permit,
-            "application/octet-stream",
-            Self::DFS_FILE_READ_CHUNK_SIZE,
-        )
+    fn make_dfs_file_read_task_response(
+        id: u64,
+        check_exists_only: bool,
+        start: Instant,
+        task_result: DfsFileReadTaskResult,
+    ) -> Response<Body> {
+        let (data, admission) = match task_result {
+            DfsFileReadTaskResult::Success { data, admission } => (data, admission),
+            DfsFileReadTaskResult::Rejected(rejection) => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&[rejection.metric_label()])
+                    .inc();
+                debug!(
+                    "DFS file read admission rejected";
+                    "reason" => rejection.metric_label(),
+                );
+                return make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DFS file read admission limit exceeded",
+                );
+            }
+            DfsFileReadTaskResult::InvalidRange(range_err) => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["invalid_range"])
+                    .inc();
+                return make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid DFS file read range {:?}", range_err),
+                );
+            }
+            DfsFileReadTaskResult::SizeError(size_err) => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["size_lookup_error"])
+                    .inc();
+                error!("Failed to get DFS file size: {:?}", size_err);
+                return make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to get DFS file size {:?}", size_err),
+                );
+            }
+            DfsFileReadTaskResult::ReadError(read_err) => {
+                if check_exists_only && is_not_found_error(&read_err) {
+                    return make_response(StatusCode::NOT_FOUND, "");
+                }
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["read_error"])
+                    .inc();
+                error!("Failed to read file: {:?}", read_err);
+                return make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to read file {:?}", read_err),
+                );
+            }
+            DfsFileReadTaskResult::SizeChanged { expected, actual } => {
+                DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                    .with_label_values(&["size_changed"])
+                    .inc();
+                error!(
+                    "DFS file size changed while reading";
+                    "expected_bytes" => expected,
+                    "actual_bytes" => actual,
+                );
+                return make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "DFS file size changed while reading",
+                );
+            }
+        };
+        info!(
+            "read local dfs file";
+            "file_id" => id,
+            "size" => data.len(),
+            "takes" => ?start.saturating_elapsed(),
+        );
+        Self::make_dfs_file_read_response(data, admission)
     }
 
     async fn handle_dfs_file_read(
         req: Request<Body>,
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
-        let id_opt = Self::get_dfs_file_id(&req);
-        if id_opt.is_none() {
+        let Some(id) = Self::get_dfs_file_id(&req) else {
             return Ok(make_response(StatusCode::BAD_REQUEST, "invalid file id"));
-        }
-        let id = id_opt.unwrap();
+        };
         let (file_type, start_off, end_off, check_exists_only, meta) =
             Self::get_dfs_read_args(&req);
 
@@ -3008,64 +3069,70 @@ impl StatusServer {
             // Handle meta query: return file metadata as JSON
             return Self::handle_meta(id, file_type, ctx).await;
         }
-        let handle_res = tokio::runtime::Handle::try_current();
-        if let Err(handle_err) = handle_res {
-            error!("Failed to get tokio runtime handle: {:?}", handle_err);
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to get tokio runtime handle",
-            ));
-        }
-        let permit = match ctx.dfs_file_read_semaphore.clone().try_acquire_owned() {
-            Err(_) => {
-                warn!("too many concurrent DFS file read requests");
+        let handle = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => handle,
+            Err(handle_err) => {
+                error!("Failed to get tokio runtime handle: {:?}", handle_err);
                 return Ok(make_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many concurrent DFS file read requests",
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to get tokio runtime handle",
                 ));
             }
-            Ok(permit) => permit,
         };
-        let start = Instant::now_coarse();
-        let handle = handle_res.unwrap();
-        let engine = ctx.kvengine.clone();
-        let spawn_res =
-            Self::spawn_blocking_with_dfs_read_permit(&handle, permit, move || match file_type {
-                FileType::TxnChunk => {
-                    debug_assert_eq!(start_off, 0);
-                    engine
-                        .get_txn_chunk_manager()
-                        .read_local_chunk(id, check_exists_only)
+        let request_limit = ctx.server_config.value().dfs_file_read_concurrency;
+        let request_guard =
+            match DfsFileReadRequestGuard::try_acquire(&ctx.dfs_file_read_in_flight, request_limit)
+            {
+                Err(in_flight) => {
+                    DFS_FILE_READ_UNSUCCESSFUL_TOTAL
+                        .with_label_values(&["request_limit"])
+                        .inc();
+                    debug!(
+                        "too many concurrent DFS file read requests";
+                        "in_flight" => in_flight,
+                        "limit" => request_limit,
+                    );
+                    return Ok(make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "too many concurrent DFS file read requests",
+                    ));
                 }
-                _ => engine.read_local_file(id, file_type, start_off, end_off, check_exists_only),
-            })
-            .await;
-        if let Err(handle_err) = spawn_res {
-            error!("Failed to execute blocking task: {:?}", handle_err);
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to execute blocking task",
-            ));
-        }
-        let (read_res, permit) = spawn_res.unwrap();
-        if let Err(read_err) = read_res {
-            if check_exists_only && is_not_found_error(&read_err) {
-                return Ok(make_response(StatusCode::NOT_FOUND, ""));
+                Ok(guard) => guard,
+            };
+        let start = Instant::now_coarse();
+        let engine = ctx.kvengine.clone();
+        let task_result = Self::spawn_blocking_with_dfs_read_guard(
+            &handle,
+            request_guard,
+            move |request_guard| {
+                Self::read_dfs_file(
+                    &engine,
+                    id,
+                    file_type,
+                    start_off,
+                    end_off,
+                    check_exists_only,
+                    request_guard,
+                )
+            },
+        )
+        .await;
+        let task_result = match task_result {
+            Ok(task_result) => task_result,
+            Err(handle_err) => {
+                error!("Failed to execute blocking task: {:?}", handle_err);
+                return Ok(make_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to execute blocking task",
+                ));
             }
-
-            error!("Failed to read file: {:?}", read_err);
-            return Ok(make_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to read file {:?}", read_err),
-            ));
-        }
-        info!(
-            "read local dfs file {} takes {:?}",
+        };
+        Ok(Self::make_dfs_file_read_task_response(
             id,
-            start.saturating_elapsed()
-        );
-        let data = read_res.unwrap();
-        Ok(Self::make_dfs_file_read_response(data, permit))
+            check_exists_only,
+            start,
+            task_result,
+        ))
     }
 
     async fn handle_dfs_file_create(
@@ -3186,6 +3253,26 @@ impl StatusServer {
                 encryption_context,
             } => {
                 encryption_meta::derive_enable_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_context,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => {
+                encryption_meta::derive_switch_cmek(
                     existing_meta,
                     request.keyspace_id,
                     cmek_id,
@@ -3495,6 +3582,18 @@ impl StatusServer {
         }
     }
 
+    async fn get_rfengine_dfs_worker_status(
+        engine: &rfengine::RfEngine,
+    ) -> hyper::Result<Response<Body>> {
+        Ok(match engine.get_dfs_worker_status().await {
+            Ok(status) => json_response(StatusCode::OK, &status),
+            Err(err) => {
+                error!("rfengine dfs worker status error: {:?}", err);
+                make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+            }
+        })
+    }
+
     fn get_covered_shards_by_range(
         range: Option<(Vec<u8>, Vec<u8>)>,
         engine: &kvengine::Engine,
@@ -3530,6 +3629,7 @@ impl StatusServer {
 
     async fn get_restore_shard_request(
         raw_req: Request<Body>,
+        expected_conf_ver: Option<u64>,
     ) -> hyper::Result<RestoreShardRequest> {
         let mut body = Vec::new();
         raw_req
@@ -3541,7 +3641,10 @@ impl StatusServer {
             .await?;
         let mut cs = kvenginepb::ChangeSet::default();
         cs.merge_from_bytes(&body).unwrap();
-        Ok(RestoreShardRequest { cs })
+        Ok(RestoreShardRequest {
+            cs,
+            expected_conf_ver,
+        })
     }
 
     async fn restore_shard(
@@ -3549,24 +3652,16 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let accept_pb = req.headers().is_accept_protobuf();
-        let req = Self::get_restore_shard_request(req).await?;
+        let query = req.uri().query().unwrap_or("");
+        let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        let expected_conf_ver = match get_optional_uint_param(&query_pairs, "expected_conf_ver") {
+            Ok(value) => value,
+            Err(err) => return Ok(make_response(StatusCode::BAD_REQUEST, err)),
+        };
+        let req = Self::get_restore_shard_request(req, expected_conf_ver).await?;
         let tag = tag_from_cs(&ctx.kvengine, &req.cs);
         let shard_id = req.cs.get_shard_id();
         debug!("[{}] receive restore_shard request: {:?}", tag, req);
-
-        let _restore_activity_guard = if let Some(keyspace_id) = restore_shard_keyspace_id(&req.cs)
-        {
-            match ctx.restore_shard_fences.try_enter_restore(keyspace_id) {
-                Ok(guard) => Some(guard),
-                Err(err) => {
-                    warn!("[{}] reject restore shard because keyspace is fenced", tag;
-                            "keyspace_id" => keyspace_id);
-                    return Ok(make_response(StatusCode::CONFLICT, err));
-                }
-            }
-        } else {
-            None
-        };
 
         if let Err(errpb) = check_available_space(&ctx.kvengine) {
             warn!("[{}] reject restore shard, low space", tag; "err" => ?errpb);
@@ -3595,6 +3690,7 @@ impl StatusServer {
             req.cs.get_shard_id(),
             CasualMessage::RestoreShard {
                 cs: req.cs,
+                expected_conf_ver: req.expected_conf_ver,
                 callback,
             },
         );
@@ -3651,7 +3747,7 @@ impl StatusServer {
                 return Ok(bad_request_resp("file_id not found"));
             }
         };
-        let schema_file = match ctx.kvengine.load_schema_file(file_id).await {
+        let schema_file = match ctx.kvengine.load_schema_file(file_id, IoType::Other).await {
             Ok(file) => file,
             Err(e) => {
                 let msg = format!("failed to load schema file {:?}", e);
@@ -4159,6 +4255,18 @@ fn get_uint_param(query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>, key: &str) 
     query_pairs.get(key).and_then(|v| u64::from_str(v).ok())
 }
 
+fn get_optional_uint_param(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    key: &str,
+) -> std::result::Result<Option<u64>, String> {
+    query_pairs
+        .get(key)
+        .map(|value| {
+            u64::from_str(value).map_err(|_| format!("invalid {key}: expected an unsigned integer"))
+        })
+        .transpose()
+}
+
 fn get_online_snapshot_branch_ts(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
 ) -> std::result::Result<Option<u64>, String> {
@@ -4421,7 +4529,8 @@ impl StatusServer {
             kvengine: self.kvengine.clone(),
             rfengine: self.rfengine.clone(),
             concurrency_manager: self.concurrency_manager.clone(),
-            dfs_file_read_semaphore: Arc::new(Semaphore::new(Self::DFS_FILE_READ_CONCURRENCY)),
+            server_config: self.server_config.clone(),
+            dfs_file_read_in_flight: Arc::new(AtomicUsize::new(0)),
             online_snapshot_dump_semaphore: Arc::new(Semaphore::new(
                 online_snapshot_dump_concurrency(SysQuota::cpu_cores_quota()),
             )),
@@ -4429,7 +4538,6 @@ impl StatusServer {
                 ONLINE_SNAPSHOT_MEMORY_PERMITS,
             )),
             online_snapshot_prepared_ts: AtomicU64::new(0),
-            restore_shard_fences: Arc::new(RestoreShardFenceRegistry::default()),
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
@@ -4553,6 +4661,8 @@ impl StatusServer {
                                     Self::dump_kvengine_snapshot(req, ctx).await
                                 } else if path.starts_with("/kvengine/columnar_status") {
                                     Self::collect_columnar_status(req, &ctx)
+                                } else if path.starts_with("/kvengine/storage_class_status") {
+                                    Self::collect_storage_class_status(req, &ctx)
                                 } else if path.starts_with("/kvengine/columnar_index_stats") {
                                     Self::collect_columnar_index_stats(req, ctx).await
                                 } else if path.starts_with("/kvengine/meta/") {
@@ -4565,7 +4675,9 @@ impl StatusServer {
                                 Self::prepare_online_snapshot(req, ctx).await
                             }
                             (Method::GET, path) if path.starts_with("/rfengine") => {
-                                if path.starts_with("/rfengine/wal_chunk") {
+                                if path == "/rfengine/dfs_worker" {
+                                    Self::get_rfengine_dfs_worker_status(&ctx.rfengine).await
+                                } else if path.starts_with("/rfengine/wal_chunk") {
                                     Self::rfengine_wal_chunk(req, &ctx.rfengine).await
                                 } else {
                                     Self::dump_rfengine_stats(req, &ctx.rfengine).await
@@ -4591,11 +4703,6 @@ impl StatusServer {
                             }
                             (Method::POST, path) if path.starts_with("/restore-shard") => {
                                 Self::restore_shard(req, ctx).await
-                            }
-                            (Method::PUT | Method::DELETE, path)
-                                if path.starts_with("/restore-shard/fence/") =>
-                            {
-                                Self::handle_restore_shard_fence(req, ctx).await
                             }
                             (Method::POST, path) if path.starts_with("/kvengine/compactor") => {
                                 Self::add_remote_compactor(req, &ctx.kvengine.comp_client).await
@@ -4747,11 +4854,11 @@ struct StatusContextInner {
     kvengine: kvengine::Engine,
     rfengine: RfEngine,
     concurrency_manager: ConcurrencyManager,
-    dfs_file_read_semaphore: Arc<Semaphore>,
+    server_config: Arc<VersionTrack<ServerConfig>>,
+    dfs_file_read_in_flight: Arc<AtomicUsize>,
     online_snapshot_dump_semaphore: Arc<Semaphore>,
     online_snapshot_memory_semaphore: Arc<Semaphore>,
     online_snapshot_prepared_ts: AtomicU64,
-    restore_shard_fences: Arc<RestoreShardFenceRegistry>,
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
@@ -4894,9 +5001,10 @@ async fn handle_fail_points_request(req: Request<Body>) -> hyper::Result<Respons
     }
 }
 
-// check if the client allow return response with gzip compression
-// the following logic is port from prometheus's golang:
-// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L155-L176
+// Reports whether the client accepts gzip compression. Adapted from Prometheus:
+// https://github.com/prometheus/client_golang/blob/24172847e35ba46025c49d90b8846b59eb5d9ead/prometheus/promhttp/http.go#L367-L378
+// Copyright 2016 The Prometheus Authors
+// Modifications Copyright 2022 PingCAP, Inc.
 fn client_accept_gzip(req: &Request<Body>) -> bool {
     let encoding = req
         .headers()
@@ -5136,7 +5244,9 @@ async fn check_follower_available_space(
         );
     }
 
-    let low_space_threshold = ctx.cfg_controller.get_current().storage.low_space_threshold;
+    let storage_config = ctx.cfg_controller.get_current().storage;
+    let low_space_threshold = storage_config.low_space_threshold;
+    let low_space_threshold_max = storage_config.low_space_threshold_max;
 
     let mut disk_full_stores = vec![];
     let mut disk_full_stores_available_size = vec![];
@@ -5160,7 +5270,7 @@ async fn check_follower_available_space(
                         format!("store {} stats not ready", store_id),
                     ));
                 }
-                if is_store_low_space(stats, low_space_threshold) {
+                if is_store_low_space(stats, low_space_threshold, low_space_threshold_max) {
                     disk_full_stores.push(store_id);
                     disk_full_stores_available_size.push(ReadableSize(stats.available).as_mb_f64());
                 }
@@ -5197,10 +5307,19 @@ async fn check_follower_available_space(
     }
 }
 
-fn is_store_low_space(stats: StoreStatsLite, low_space_threshold: AbsoluteOrPercentSize) -> bool {
+fn is_store_low_space(
+    stats: StoreStatsLite,
+    low_space_threshold: AbsoluteOrPercentSize,
+    low_space_threshold_max: ReadableSize,
+) -> bool {
     fail::fail_point!("is_store_low_space", |_| true);
 
-    stats.available <= low_space_threshold.absolute(stats.capacity)
+    kvengine::is_low_space(
+        stats.capacity,
+        stats.available,
+        low_space_threshold,
+        low_space_threshold_max,
+    )
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -5263,6 +5382,7 @@ impl StoresInfo {
 #[derive(Debug)]
 struct RestoreShardRequest {
     pub cs: kvenginepb::ChangeSet,
+    pub expected_conf_ver: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize, Debug, PartialEq)]
@@ -5354,11 +5474,15 @@ mod tests {
     use std::{
         convert::Infallible,
         net::TcpListener,
-        sync::{Arc, mpsc},
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        },
+        thread,
         time::Duration,
     };
 
-    use api_version::ApiV2;
     use bytes::Bytes;
     use hyper::{
         Body, Client, Request, Server,
@@ -5366,16 +5490,27 @@ mod tests {
         header::{CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING},
         service::{make_service_fn, service_fn},
     };
+    use tikv_util::memory::MemoryLimiter;
     use tokio::sync::Semaphore;
 
     use super::{
+        DfsFileReadAdmissionGuard, DfsFileReadRangeError, DfsFileReadRequestGuard,
         ONLINE_SNAPSHOT_MAX_RESPONSE_BYTES, ONLINE_SNAPSHOT_MAX_TTL,
         ONLINE_SNAPSHOT_MEMORY_PERMITS, ONLINE_SNAPSHOT_MEMORY_UNIT_BYTES,
-        RestoreShardFenceRegistry, get_bounded_duration_param, get_first_path_segment,
+        get_bounded_duration_param, get_first_path_segment, get_optional_uint_param,
         online_snapshot_dump_concurrency, online_snapshot_memory_permits,
-        restore_shard_keyspace_id,
     };
     use crate::StatusServer;
+
+    fn admit(
+        request_in_flight: &Arc<AtomicUsize>,
+        memory_limiter: &MemoryLimiter,
+        requested_bytes: u64,
+    ) -> DfsFileReadAdmissionGuard {
+        let request = DfsFileReadRequestGuard::try_acquire(request_in_flight, 1).unwrap();
+        let bytes = memory_limiter.acquire(requested_bytes).unwrap();
+        DfsFileReadAdmissionGuard::new(request, bytes, requested_bytes)
+    }
 
     #[test]
     fn test_get_first_path_segment() {
@@ -5391,6 +5526,83 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(get_first_path_segment(input), expected);
         }
+    }
+
+    #[test]
+    fn test_get_optional_uint_param_rejects_malformed_value() {
+        let query_pairs = url::form_urlencoded::parse(b"expected_conf_ver=abc").collect();
+        let err = get_optional_uint_param(&query_pairs, "expected_conf_ver").unwrap_err();
+        assert_eq!(
+            err,
+            "invalid expected_conf_ver: expected an unsigned integer"
+        );
+    }
+
+    #[test]
+    fn test_dfs_file_read_range_is_charged_by_requested_bytes() {
+        assert_eq!(StatusServer::calculate_dfs_file_read_bytes(0, 100), Ok(100));
+        assert_eq!(StatusServer::calculate_dfs_file_read_bytes(10, 40), Ok(30));
+        assert_eq!(
+            StatusServer::calculate_dfs_file_read_bytes(40, 10),
+            Err(DfsFileReadRangeError::StartAfterEnd)
+        );
+    }
+
+    #[test]
+    fn test_dfs_file_read_request_limit_can_shrink_and_grow() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        let guard1 = DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap();
+        let guard2 = DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap();
+        assert_eq!(
+            DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap_err(),
+            2
+        );
+
+        // Shrinking never interrupts active responses, but blocks new ones
+        // until the in-flight count falls below the latest limit.
+        assert_eq!(
+            DfsFileReadRequestGuard::try_acquire(&in_flight, 1).unwrap_err(),
+            2
+        );
+        drop(guard1);
+        assert_eq!(
+            DfsFileReadRequestGuard::try_acquire(&in_flight, 1).unwrap_err(),
+            1
+        );
+
+        // Growing takes effect on the next admission attempt.
+        let guard3 = DfsFileReadRequestGuard::try_acquire(&in_flight, 2).unwrap();
+        assert_eq!(in_flight.load(Ordering::Acquire), 2);
+        drop((guard2, guard3));
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_dfs_file_read_request_limit_under_concurrency() {
+        const LIMIT: usize = 4;
+        const REQUESTS: usize = 32;
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(REQUESTS));
+        thread::scope(|scope| {
+            for _ in 0..REQUESTS {
+                let in_flight = in_flight.clone();
+                let admitted = admitted.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let guard = DfsFileReadRequestGuard::try_acquire(&in_flight, LIMIT).ok();
+                    if guard.is_some() {
+                        admitted.fetch_add(1, Ordering::AcqRel);
+                    }
+                    barrier.wait();
+                });
+            }
+        });
+
+        assert_eq!(admitted.load(Ordering::Acquire), LIMIT);
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -5422,82 +5634,6 @@ mod tests {
             online_snapshot_memory_permits(usize::MAX),
             ONLINE_SNAPSHOT_MEMORY_PERMITS as u32
         );
-    }
-
-    #[tokio::test]
-    async fn test_restore_shard_fence_blocks_new_requests_and_drains_old_ones() {
-        let mut cs = kvenginepb::ChangeSet::default();
-        cs.mut_restore_shard()
-            .set_outer_start(ApiV2::get_keyspace_prefix_by_id(42));
-        assert_eq!(restore_shard_keyspace_id(&cs), Some(42));
-
-        let registry = Arc::new(RestoreShardFenceRegistry::default());
-        let active = registry.try_enter_restore(42).unwrap();
-
-        registry
-            .install(42, "branch-attempt", Duration::from_secs(10))
-            .unwrap();
-        assert!(registry.try_enter_restore(42).is_err());
-
-        let wait_registry = registry.clone();
-        let waiter =
-            tokio::spawn(
-                async move { wait_registry.wait_drained(42, Duration::from_secs(1)).await },
-            );
-        drop(active);
-        assert!(waiter.await.unwrap());
-
-        registry
-            .renew(42, "branch-attempt", Duration::from_secs(10))
-            .unwrap();
-        assert!(
-            registry
-                .install(42, "other-attempt", Duration::from_secs(10))
-                .is_err()
-        );
-        registry.remove(42, "branch-attempt").unwrap();
-        assert!(
-            registry
-                .renew(42, "branch-attempt", Duration::from_secs(10))
-                .is_err()
-        );
-        drop(registry.try_enter_restore(42).unwrap());
-    }
-
-    #[tokio::test]
-    async fn test_restore_shard_fence_cannot_be_renewed_after_expiry() {
-        let registry = Arc::new(RestoreShardFenceRegistry::default());
-        let active = registry.try_enter_restore(42).unwrap();
-        registry
-            .install(42, "branch-attempt", Duration::from_millis(1))
-            .unwrap();
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        drop(active);
-        assert!(registry.wait_drained(42, Duration::from_secs(1)).await);
-        assert!(
-            registry
-                .renew(42, "branch-attempt", Duration::from_secs(10))
-                .is_err()
-        );
-        drop(registry.try_enter_restore(42).unwrap());
-    }
-
-    #[test]
-    fn test_restore_shard_fence_rejects_timer_overflow() {
-        let registry = RestoreShardFenceRegistry::default();
-        let overflowing_ttl = Duration::from_secs(u64::MAX);
-
-        registry
-            .install(42, "branch-attempt", overflowing_ttl)
-            .unwrap_err();
-        registry
-            .install(42, "branch-attempt", Duration::from_secs(10))
-            .unwrap();
-        registry
-            .renew(42, "branch-attempt", overflowing_ttl)
-            .unwrap_err();
-        assert!(registry.is_fenced(42));
     }
 
     #[test]
@@ -5603,15 +5739,17 @@ mod tests {
                 .map(|i| (i % u8::MAX as usize) as u8)
                 .collect::<Vec<_>>(),
         );
-        let semaphore = Arc::new(Semaphore::new(1));
-        let permit = semaphore.clone().try_acquire_owned().unwrap();
-        let response = StatusServer::make_dfs_file_read_response(expected.clone(), permit);
+        let admission = Arc::new(AtomicUsize::new(0));
+        let memory_limiter = MemoryLimiter::new(data_len as u64, None);
+        let guard = admit(&admission, &memory_limiter, data_len as u64);
+        let response = StatusServer::make_dfs_file_read_response(expected.clone(), guard);
 
         assert_eq!(
             response.headers().get(CONTENT_LENGTH).unwrap(),
             expected.len().to_string().as_str()
         );
-        assert_eq!(semaphore.available_permits(), 0);
+        assert_eq!(admission.load(Ordering::Acquire), 1);
+        assert_eq!(memory_limiter.used(), data_len as u64);
 
         let mut body = response.into_body();
         let mut actual = Vec::with_capacity(expected.len());
@@ -5634,20 +5772,25 @@ mod tests {
         );
         assert_eq!(chunk_uniqueness, vec![false, false, true]);
         assert_eq!(actual, expected);
-        assert_eq!(semaphore.available_permits(), 1);
+        assert_eq!(admission.load(Ordering::Acquire), 0);
+        assert_eq!(memory_limiter.used(), 0);
     }
 
     #[tokio::test]
-    async fn test_dfs_file_read_permit_outlives_detached_blocking_task() {
-        let semaphore = Arc::new(Semaphore::new(1));
-        let permit = semaphore.clone().try_acquire_owned().unwrap();
+    async fn test_dfs_file_read_admission_outlives_detached_blocking_task() {
+        let admission = Arc::new(AtomicUsize::new(0));
+        let memory_limiter = MemoryLimiter::new(8, None);
+        let request = DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap();
         let (started_tx, started_rx) = mpsc::channel();
         let (unblock_tx, unblock_rx) = mpsc::channel();
+        let task_memory_limiter = memory_limiter.clone();
 
-        let join_handle = StatusServer::spawn_blocking_with_dfs_read_permit(
+        let join_handle = StatusServer::spawn_blocking_with_dfs_read_guard(
             &tokio::runtime::Handle::current(),
-            permit,
-            move || {
+            request,
+            move |request| {
+                let bytes = task_memory_limiter.acquire(8).unwrap();
+                let _guard = DfsFileReadAdmissionGuard::new(request, bytes, 8);
                 started_tx.send(()).unwrap();
                 unblock_rx.recv().unwrap();
             },
@@ -5655,63 +5798,81 @@ mod tests {
         started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
         // Dropping the request-side handle detaches the blocking task, but the
-        // task must retain the only permit until the read itself finishes.
+        // task must retain both admission limits until the read itself finishes.
         drop(join_handle);
-        semaphore.clone().try_acquire_owned().unwrap_err();
+        DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap_err();
+        assert_eq!(memory_limiter.used(), 8);
 
         unblock_tx.send(()).unwrap();
-        let permit =
-            tokio::time::timeout(Duration::from_secs(5), semaphore.clone().acquire_owned())
-                .await
-                .unwrap()
-                .unwrap();
-        drop(permit);
+        let request = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(request) = DfsFileReadRequestGuard::try_acquire(&admission, 1) {
+                    return request;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(memory_limiter.used(), 0);
+        drop(request);
     }
 
     #[tokio::test]
-    async fn test_dfs_file_read_response_releases_permit_on_completion_and_drop() {
-        let semaphore = Arc::new(Semaphore::new(1));
+    async fn test_dfs_file_read_response_releases_admission_on_completion_and_drop() {
+        let admission = Arc::new(AtomicUsize::new(0));
+        let memory_limiter =
+            MemoryLimiter::new((StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64, None);
 
-        let permit = semaphore.clone().try_acquire_owned().unwrap();
-        let response = StatusServer::make_dfs_file_read_response(Bytes::new(), permit);
-        semaphore.clone().try_acquire_owned().unwrap_err();
+        let guard = admit(&admission, &memory_limiter, 0);
+        let response = StatusServer::make_dfs_file_read_response(Bytes::new(), guard);
+        DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap_err();
         assert!(
             hyper::body::to_bytes(response.into_body())
                 .await
                 .unwrap()
                 .is_empty()
         );
-        drop(semaphore.clone().try_acquire_owned().unwrap());
+        assert_eq!(admission.load(Ordering::Acquire), 0);
+        assert_eq!(memory_limiter.used(), 0);
 
         let data = Bytes::from(vec![42; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1]);
-        let permit = semaphore.clone().try_acquire_owned().unwrap();
-        let response = StatusServer::make_dfs_file_read_response(data, permit);
+        let guard = admit(&admission, &memory_limiter, data.len() as u64);
+        let response = StatusServer::make_dfs_file_read_response(data, guard);
         let mut body = response.into_body();
         assert_eq!(
             body.data().await.unwrap().unwrap().len(),
             StatusServer::DFS_FILE_READ_CHUNK_SIZE
         );
-        semaphore.clone().try_acquire_owned().unwrap_err();
+        DfsFileReadRequestGuard::try_acquire(&admission, 1).unwrap_err();
+        assert_eq!(
+            memory_limiter.used(),
+            (StatusServer::DFS_FILE_READ_CHUNK_SIZE + 1) as u64
+        );
 
         drop(body);
-        drop(semaphore.clone().try_acquire_owned().unwrap());
+        assert_eq!(admission.load(Ordering::Acquire), 0);
+        assert_eq!(memory_limiter.used(), 0);
     }
 
     #[tokio::test]
     async fn test_dfs_file_read_response_is_compatible_with_hyper_client() {
         let expected = Bytes::from(vec![7; StatusServer::DFS_FILE_READ_CHUNK_SIZE + 17]);
-        let semaphore = Arc::new(Semaphore::new(1));
+        let admission = Arc::new(AtomicUsize::new(0));
+        let memory_limiter = MemoryLimiter::new(expected.len() as u64, None);
         let response_data = expected.clone();
-        let response_semaphore = semaphore.clone();
+        let response_admission = admission.clone();
+        let response_memory_limiter = memory_limiter.clone();
         let make_service = make_service_fn(move |_| {
             let data = response_data.clone();
-            let semaphore = response_semaphore.clone();
+            let admission = response_admission.clone();
+            let memory_limiter = response_memory_limiter.clone();
             async move {
                 Ok::<_, Infallible>(service_fn(move |_| {
                     let data = data.clone();
-                    let permit = semaphore.clone().try_acquire_owned().unwrap();
+                    let guard = admit(&admission, &memory_limiter, data.len() as u64);
                     async move {
-                        Ok::<_, Infallible>(StatusServer::make_dfs_file_read_response(data, permit))
+                        Ok::<_, Infallible>(StatusServer::make_dfs_file_read_response(data, guard))
                     }
                 }))
             }
@@ -5740,7 +5901,8 @@ mod tests {
         assert!(response.headers().get(TRANSFER_ENCODING).is_none());
         let actual = hyper::body::to_bytes(response.into_body()).await.unwrap();
         assert_eq!(actual, expected);
-        assert_eq!(semaphore.available_permits(), 1);
+        assert_eq!(admission.load(Ordering::Acquire), 0);
+        assert_eq!(memory_limiter.used(), 0);
 
         drop(client);
         let _ = shutdown_tx.send(());

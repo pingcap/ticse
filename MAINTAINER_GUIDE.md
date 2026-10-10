@@ -324,6 +324,11 @@ Shutdown principles:
 cloud_worker intentionally uses a split runtime model.
 It builds separate Tokio runtimes for heavy work and HTTP serving.
 This prevents request parsing from being blocked by long-running tasks.
+The optional startup-only `coprocessor-fairness` executor moves HTTP cop snapshot
+preparation, prefetch, execution and encoding to a worker-owned keyspace-fair YATP
+pool with the same effective thread count. Tokio drives IO. There is no CPU cap.
+The pool owns cancellation and drains tasks before Tokio/resource-metering
+shutdown. See `components/cloud_worker/MAINTAINER_GUIDE.md` for lifetime rules.
 
 High-level sequence (simplified):
 1) Build worker-server runtime for heavy tasks.
@@ -426,6 +431,21 @@ Why this design exists:
 - It keeps raft log structure stable across versions of dependencies.
 - It provides a predictable mapping between log entries and rfengine batches.
 
+### 7.5 Foreground scheduler fairness
+
+- `storage.scheduler-keyspace-fairness` is startup-only, disabled by default,
+  and requires the separated YATP scheduler. It reuses the read pool's generic
+  fair queue and poll recorder with an independent ledger and no read CPU gate.
+- Preserve keyspace/priority/task metadata at every spawn. Charge every poll
+  independently of request diagnostics and RPC lifetime. High-priority
+  internal work must remain accepted; its priority applies within a keyspace.
+- Batch-command and MVCC-scan checkpoints require asynchronous execution of
+  both read and write commands, including local snapshots. They run between
+  completed keys or iterator operations, outside short-lived lock guards.
+  A zero write-pool time slice disables the cooperative context
+  for queue-only comparisons; it does not change read-pool slice semantics.
+- See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
+
 ## 8. Read path and coprocessor execution
 
 The read path balances latency and consistency with multiple mechanisms.
@@ -463,6 +483,14 @@ snapshot acquisition and value reading until the future completes, including
 asynchronous waits. The gRPC service still decodes requests and encodes
 responses.
 
+Storage and coprocessor share one atomically replaced, immutable lock-hint
+origin policy. Filter committed/resolved hints before memory-lock checks and
+remote request serialization; each request keeps one decision across later
+snapshot reads. Configuration names are parsed into the protocol's
+`RequestOrigin` enum before publication; extending that enum requires updating
+the explicit name mapping. See `src/storage/lock_hints.rs` for rule precedence.
+Declared origins are client metadata, not an authentication boundary.
+
 Keyspace fairness and admission:
 - Keyspace fairness is a Yatp read-pool feature. Do not enable it with the Tokio
   read pool unless that runtime grows an equivalent custom queue and accounting
@@ -470,8 +498,9 @@ Keyspace fairness and admission:
 - The implementation entry point is `components/tikv_util/src/yatp_pool/mod.rs`.
   `YatpPoolBuilder::build_keyspace_fair_pool` installs a custom Yatp queue,
   `YatpKeyspaceFairQueue` routes tasks by keyspace, and
-  `MultiLevelInnerQueue` preserves Yatp-style multilevel priority inside one
-  selected keyspace.
+  `KeyspaceInnerQueue` orders tasks inside the selected keyspace. The default
+  policy preserves Yatp-style multilevel priority. The HTTP coprocessor worker
+  selects FIFO for ready task slices, without query-history demotion.
 - `YatpKeyspaceFairQueue` wraps `tikv_util::fairness::MultiGroupFairQueue`.
   Virtual time is measured in microseconds and is charged by the read-pool
   execution path, not by queue pop itself.
@@ -508,8 +537,9 @@ Keyspace fairness and admission:
   exists. The context starts at the beginning of each `Future::poll`, is
   discarded whenever that poll returns, and is rebuilt after `Pending`.
   Deadline-bypassed tasks therefore still receive wall-time rescheduling even
-  without a fair-CPU permit, while fairness-disabled tasks, Tokio read pools,
-  and standalone remote-coprocessor execution do not.
+  without a fair-CPU permit, while fairness-disabled tasks and Tokio read pools
+  do not. The optional HTTP worker fair pool installs the same reschedule context
+  without attaching a global CPU gate.
 - `tikv_util::task_reschedule` owns only the poll's wall-time slice. Its context
   contains `poll_started_at` and the slice snapshotted when the context was
   installed, and its helper performs a work-conserving Yatp reschedule when that
@@ -558,14 +588,16 @@ Keyspace fairness and admission:
   `CloudStoreScanner` also checkpoints while its initialization scans lock
   entries and while `next_inner` skips bottom-level MVCC entries, so neither
   loop can hide arbitrarily long physical scans inside one upper `next` call.
+  KV ScanLock applies the same cadence to its persisted `LOCK_CF` scan,
+  including entries skipped by the initial seek or rejected by its filter.
   Physical lock/write entry deltas are accounted exactly once. A single engine
   iterator operation or lock-value parse remains non-interruptible and is
   charged at the next safe boundary.
 - Storage exposes online cadences for the range loop (32 operations), BatchGet
-  loop (32 keys), and bottom CloudStore cooperative checks (512 iterator
-  entries). A request snapshots all three values at its start. All three
-  cadences invoke both independent helpers. Zero disables only the checkpoint
-  owned by that setting.
+  loop (32 keys), and physical-entry checks shared by bottom CloudStore scans
+  and storage-backed KV ScanLock (512 iterator entries). A request snapshots
+  all three values at its start. All three cadences invoke both independent
+  helpers. Zero disables only the checkpoints owned by that setting.
 
 ### 8.3 Remote coprocessor execution
 
@@ -615,6 +647,8 @@ Why remote compaction exists:
 
 kvengine supports storage classes and an IA tier.
 cloud_worker runs local GC for IA segments when enabled.
+Spawned IA segment reads retain admission until they stop and abort on waiter
+cancellation. See the [IA manager invariants](components/kvengine/MAINTAINER_GUIDE.md#234-ia-manager).
 
 Why IA exists:
 - It reduces cost by migrating cold data to cheaper storage.
@@ -718,6 +752,8 @@ Key design choices:
 
 Row store and columnar store:
 - Row store is the default MVCC path.
+- Extra CF transaction-status keys use `raw_key + BigEndian(!start_ts)` for
+  reads and writes; point reads have no legacy-encoding fallback.
 - Columnar data relies on schema files stored in DFS.
 - Columnar and row paths share ChangeSet semantics for determinism.
 
@@ -841,6 +877,13 @@ Why it is designed this way:
 - Persisting keyspace metadata as raw KV preserves source fidelity across PD
   versions. Consumers may parse known records for policy decisions, but the
   retained bytes remain the source of truth.
+
+Temporary backup is client-orchestrated. The caller temporarily enables the
+normal DFS workers through `/config`, polls until every store reports healthy,
+and invokes the ordinary cloud-worker instant-backup API. That API uses the
+normal `/rfengine/backup` fan-out and cluster WAL Flush before returning the
+backup name; the caller then restores the initial disabled state. There is no
+dedicated on-demand task or native_br backup path.
 
 ### 13.2 WAL and snapshot artifacts
 
@@ -1020,6 +1063,9 @@ rfengine failures:
 - WAL corruption in non-last file implies storage corruption or mis-rotation.
 - Async WAL corruption is tolerated; sync WAL is authoritative.
 - Persistent compaction lag leads to WAL write throttling.
+- rfstore now self-terminates when a dedicated sync-WAL probe stays stuck past
+  `raftstore.disk-hang-timeout`; recent successful WAL persists veto that
+  signal to avoid killing a store that is still making sync-backed progress.
 
 kvengine failures:
 - ChangeSet apply errors usually indicate stale metadata or version mismatch.
@@ -1056,6 +1102,14 @@ Key rfstore signals:
 - Raft ready batching and persistence timing indicate IO pressure.
 - `tikv_rfstore_router_raft_message_dropped_total{type=full}` indicates pressure in the
   main router -> raft worker queue when raft-message backlog is being bounded.
+- `tikv_channel_full_total{type=normal}` preserves the cross-engine channel-full
+  signal for that same bounded peer-sender rejection.
+
+Cross-component error signals:
+- Every `ServerIsBusy` response intended for a client is constructed with
+  `tikv_util::metrics::new_server_is_busy`, which records
+  `tikv_server_is_busy_total{type}`; subsystem counters remain diagnostic
+  detail rather than complete response totals.
 
 Key kvengine signals:
 - Flush and compaction queue sizes indicate background IO backpressure.
@@ -1090,6 +1144,13 @@ Specific cautions:
   rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- A shared-holder removal emits a compact upgrade hint only when one holder
+  remains. The normal scheduler consumes hints before `ReleasedLocks` and
+  engine submission while holding every affected key latch: matching holders
+  retry, mismatches conservatively fence the pending upgrader, and
+  callback-triggered requests cannot re-read the key until write completion.
+  Ordinary waiter holder snapshots are not refreshed. Txn-file lacks per-key
+  latch coverage and must reject hints.
 - Non-prewrite txn-file commands compare the build-time optional txn-file
   snapshot with the process-time snapshot before emitting `WriteData.txn_file`.
   When present, the command snapshot starts from live txn-file lock metadata:

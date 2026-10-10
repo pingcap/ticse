@@ -8,7 +8,11 @@ use kvproto::{errorpb, metapb};
 use protobuf::ProtobufError;
 use raftstore::coprocessor::Error as CopError;
 use thiserror::Error;
-use tikv_util::{codec, deadline::set_deadline_exceeded_busy_error};
+use tikv_util::{
+    codec,
+    deadline::set_deadline_exceeded_busy_error,
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 
 use crate::store::PeerMsg;
 
@@ -258,9 +262,10 @@ impl From<Error> for errorpb::Error {
                 errorpb.mut_read_index_not_ready().set_region_id(region_id);
             }
             Error::Transport(DiscardReason::Full) => {
-                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-                server_is_busy_err.set_reason(RAFTSTORE_IS_BUSY.to_owned());
-                errorpb.set_server_is_busy(server_is_busy_err);
+                errorpb.set_server_is_busy(new_server_is_busy(
+                    ServerIsBusyType::Raftstore,
+                    RAFTSTORE_IS_BUSY,
+                ));
             }
             Error::Engine(engine_traits::Error::NotInRange {
                 key,

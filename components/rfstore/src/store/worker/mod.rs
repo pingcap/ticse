@@ -9,6 +9,7 @@ mod pd;
 pub mod raft_log_export;
 mod read;
 pub mod schema;
+mod split_check;
 mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;
@@ -27,6 +28,10 @@ pub use self::{
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    split_check::{
+        ScheduleOutcome as SplitCheckScheduleOutcome, Scheduler as SplitCheckScheduler,
+        Task as SplitCheckTask,
+    },
     split_controller::AutoSplitController,
     split_validator::SplitValidator,
     txn_file_lock_resolve::{

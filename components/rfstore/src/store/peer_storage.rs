@@ -188,7 +188,9 @@ pub(crate) struct PeerStorage {
     pub(crate) snap_state: SnapState,
 
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
-    pub(crate) restored_snapshot: Option<(kvenginepb::ChangeSet, u64)>,
+    /// Boxed because it's set only while a snapshot is being applied. Inline,
+    /// it would push every `PeerFsm` into a larger allocation size class.
+    pub(crate) restored_snapshot: Option<Box<(kvenginepb::ChangeSet, u64)>>,
     pub(crate) on_apply_snapshot_msgs: Vec<RaftMessage>,
     /// !initial_flushed peer can't generate snapshot until initial_flush change
     /// set is committed. If majority followers are created by raft msg
@@ -845,7 +847,7 @@ impl PeerStorage {
         self.shard_meta = Some(shard_meta);
         self.region = region;
         self.snap_state = SnapState::Applying;
-        self.restored_snapshot = Some((change_set, ready.number()));
+        self.restored_snapshot = Some(Box::new((change_set, ready.number())));
         Ok(())
     }
 

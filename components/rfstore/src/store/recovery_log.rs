@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use cloud_encryption::{EncryptionKey, EncryptionState, ToEncryptionState};
-use kvengine::{Engine, FilePrepareType, PrepareOpts, ShardMeta};
+use kvengine::{Engine, FilePrepareType, IoType, PrepareOpts, ShardMeta};
 use kvenginepb::ChangeSet;
 use kvproto::metapb;
 use raft_proto::eraftpb;
@@ -84,7 +84,11 @@ pub(super) fn prepare_txn_file_ref(
     encryption_state: EncryptionState,
 ) -> kvengine::Result<()> {
     let manager = kv.get_txn_chunk_manager();
-    manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_state)
+    manager.prepare_txn_chunks(
+        txn_file_ref.chunk_ids.clone(),
+        encryption_state,
+        IoType::Other,
+    )
 }
 
 pub(super) fn recover_change_set(

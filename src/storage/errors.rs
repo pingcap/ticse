@@ -12,7 +12,10 @@ use std::{
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use kvproto::{errorpb, kvrpcpb, kvrpcpb::ApiVersion};
 use thiserror::Error;
-use tikv_util::deadline::{DeadlineError, set_deadline_exceeded_busy_error};
+use tikv_util::{
+    deadline::{DeadlineError, set_deadline_exceeded_busy_error},
+    metrics::{ServerIsBusyType, new_server_is_busy},
+};
 use txn_types::{KvPair, TimeStamp};
 
 use crate::storage::{
@@ -285,16 +288,18 @@ pub fn extract_region_error_from_error(e: &Error) -> Option<errorpb::Error> {
         }
         Error(box ErrorInner::SchedTooBusy) => {
             let mut err = errorpb::Error::default();
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(SCHEDULER_IS_BUSY.to_owned());
-            err.set_server_is_busy(server_is_busy_err);
+            err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::Scheduler,
+                SCHEDULER_IS_BUSY,
+            ));
             Some(err)
         }
         Error(box ErrorInner::GcWorkerTooBusy) => {
             let mut err = errorpb::Error::default();
-            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
-            server_is_busy_err.set_reason(GC_WORKER_IS_BUSY.to_owned());
-            err.set_server_is_busy(server_is_busy_err);
+            err.set_server_is_busy(new_server_is_busy(
+                ServerIsBusyType::GcWorker,
+                GC_WORKER_IS_BUSY,
+            ));
             Some(err)
         }
         Error(box ErrorInner::Closed) => {
@@ -402,6 +407,29 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
             deadlock.set_deadlock_key_hash(*deadlock_key_hash);
             deadlock.set_wait_chain(wait_chain.clone().into());
             key_error.set_deadlock(deadlock);
+        }
+        Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+            box MvccErrorInner::LockUpgradeConflict {
+                start_ts,
+                owner_start_ts,
+                key,
+                reason,
+            },
+        ))))) => {
+            let mut conflict = kvrpcpb::LockUpgradeConflict::default();
+            conflict.set_key(key.to_owned());
+            conflict.set_start_ts(start_ts.into_inner());
+            conflict.set_owner_start_ts(owner_start_ts.into_inner());
+            conflict.set_reason(reason.to_owned());
+            key_error.set_lock_upgrade_conflict(conflict);
+        }
+        Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+            box MvccErrorInner::SharedLockLost { start_ts, key },
+        ))))) => {
+            let mut shared_lock_lost = kvrpcpb::SharedLockLost::default();
+            shared_lock_lost.set_key(key.to_owned());
+            shared_lock_lost.set_start_ts(start_ts.into_inner());
+            key_error.set_shared_lock_lost(shared_lock_lost);
         }
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
             box MvccErrorInner::CommitTsExpired {
@@ -536,9 +564,21 @@ impl TryFrom<SharedError> for Error {
 
 #[cfg(test)]
 mod test {
-    use kvproto::kvrpcpb::WriteConflictReason;
+    use kvproto::kvrpcpb::{LockUpgradeConflictReason, WriteConflictReason};
 
     use super::*;
+
+    #[test]
+    fn test_extract_region_error_server_is_busy() {
+        for (error, reason) in [
+            (ErrorInner::SchedTooBusy, SCHEDULER_IS_BUSY),
+            (ErrorInner::GcWorkerTooBusy, GC_WORKER_IS_BUSY),
+        ] {
+            let region_error = extract_region_error_from_error(&error.into()).unwrap();
+
+            assert_eq!(region_error.get_server_is_busy().reason, reason);
+        }
+    }
 
     #[test]
     fn test_extract_key_error_write_conflict() {
@@ -570,5 +610,52 @@ mod test {
 
         let got = extract_key_error(&case);
         assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn test_extract_key_error_lock_upgrade_conflict() {
+        let start_ts = 110.into();
+        let owner_start_ts = 120.into();
+        let key = b"key".to_vec();
+        let case = Error::from(TxnError::from(MvccError::from(
+            MvccErrorInner::LockUpgradeConflict {
+                start_ts,
+                owner_start_ts,
+                key: key.clone(),
+                reason: LockUpgradeConflictReason::SecondUpgrader,
+            },
+        )));
+        let mut expect = kvrpcpb::KeyError::default();
+        let mut conflict = kvrpcpb::LockUpgradeConflict::default();
+        conflict.set_key(key);
+        conflict.set_start_ts(start_ts.into_inner());
+        conflict.set_owner_start_ts(owner_start_ts.into_inner());
+        conflict.set_reason(LockUpgradeConflictReason::SecondUpgrader);
+        expect.set_lock_upgrade_conflict(conflict);
+
+        assert_eq!(case.error_code().code, "KV:Storage:LockUpgradeConflict");
+        let got = extract_key_error(&case);
+        assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn test_extract_key_error_shared_lock_lost() {
+        let start_ts = 110.into();
+        let key = b"key".to_vec();
+        let case = Error::from(TxnError::from(MvccError::from(
+            MvccErrorInner::SharedLockLost {
+                start_ts,
+                key: key.clone(),
+            },
+        )));
+
+        let mut expect = kvrpcpb::KeyError::default();
+        let mut shared_lock_lost = kvrpcpb::SharedLockLost::default();
+        shared_lock_lost.set_key(key);
+        shared_lock_lost.set_start_ts(start_ts.into_inner());
+        expect.set_shared_lock_lost(shared_lock_lost);
+
+        assert_eq!(case.error_code(), error_code::storage::SHARED_LOCK_LOST);
+        assert_eq!(extract_key_error(&case), expect);
     }
 }

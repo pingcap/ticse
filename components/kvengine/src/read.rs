@@ -18,6 +18,7 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY, ToEncryptionState};
+use futures::{StreamExt, TryStreamExt, stream};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -60,7 +61,9 @@ use crate::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
-            RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle, filter::TableScanCtx,
+            HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
+            HybridSourceReader, RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle,
+            filter::TableScanCtx,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -402,6 +405,7 @@ impl SnapAccess {
                     shard_ver,
                     refs.get_txn_file_refs(),
                     encryption_key.to_encryption_state(),
+                    IoType::ForegroundRead,
                 )
             })
             .await
@@ -663,6 +667,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts,
@@ -708,6 +713,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -740,6 +746,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -769,6 +776,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf: WRITE_CF,
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
@@ -1580,14 +1588,20 @@ impl SnapAccessCore {
     }
 
     /// Serializes full-shard online snapshot metadata with the exact write
-    /// sequence used by the paired full-CF memtable payload. Unresolved
-    /// txn-file locks are derived from the same captured shard data.
-    pub fn marshal_online_snapshot(&self) -> Vec<u8> {
+    /// sequence used by the paired full-CF memtable payload and the source
+    /// shard's Raft term. Unresolved txn-file locks are derived from the same
+    /// captured shard data.
+    pub fn marshal_online_snapshot(&self, term: u64) -> Vec<u8> {
         let ranges = [(self.clone_start_key(), self.clone_end_key())];
         let mut cs = self.to_change_set(&ranges, false);
         let snapshot = cs.mut_snapshot();
         snapshot.set_base_version(self.base_version);
         snapshot.set_data_sequence(self.write_sequence);
+        set_shard_property(
+            TERM_KEY,
+            snapshot.mut_properties(),
+            term.to_le_bytes().to_vec(),
+        );
 
         let deleting_prefixes = self
             .deleting_prefixes
@@ -1743,6 +1757,7 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
+            cf: WRITE_CF,
             all_versions,
             reversed: false,
             read_ts: start_ts,
@@ -2258,6 +2273,131 @@ impl SnapAccessCore {
         ann_query: Option<Arc<AnnQueryInfo>>,
     ) -> Result<Option<Box<dyn ColumnarFilterReader>>> {
         self.new_columnar_mvcc_reader_impl(table_id, columns, scan_ctx, read_ts, ann_query, false)
+    }
+
+    /// Builds the L2-only late-materialization source graph. The normal reader
+    /// remains the fallback for every ineligible scan; in particular this path
+    /// never uses pack-clean because it needs real handle/version values.
+    fn new_hybrid_columnar_mvcc_reader(
+        &self,
+        table_id: i64,
+        columns: &[ColumnInfo],
+        early_column_ids: &HashSet<i64>,
+        scan_ctx: Option<&TableScanCtx>,
+        read_ts: u64,
+    ) -> Result<Option<HybridMvccReader>> {
+        let Some(full_schema) = self.new_schema_from_columns(table_id, columns) else {
+            info!(
+                "{} late materialization unavailable: reason=schema_unavailable table_id={} early_columns={}",
+                self.tag,
+                table_id,
+                early_column_ids.len()
+            );
+            return Ok(None);
+        };
+        if !early_column_ids.contains(&full_schema.handle_column.get_column_id())
+            || !early_column_ids.contains(&full_schema.version_column.get_column_id())
+        {
+            info!(
+                "{} late materialization unavailable: reason=missing_handle_or_version table_id={} handle_column_id={} version_column_id={} early_columns={}",
+                self.tag,
+                table_id,
+                full_schema.handle_column.get_column_id(),
+                full_schema.version_column.get_column_id(),
+                early_column_ids.len()
+            );
+            return Ok(None);
+        }
+
+        let early_schema = Schema::new(
+            full_schema
+                .to_schema_buf()
+                .retain_columns(|column| early_column_ids.contains(&column.get_column_id())),
+        );
+        let late_columns = full_schema
+            .columns
+            .iter()
+            .filter(|column| !early_column_ids.contains(&column.get_column_id()))
+            .cloned()
+            .collect::<Vec<_>>();
+        if late_columns.is_empty() {
+            info!(
+                "{} late materialization unavailable: reason=no_late_columns table_id={} schema_columns={} early_columns={}",
+                self.tag,
+                table_id,
+                full_schema.columns.len(),
+                early_column_ids.len()
+            );
+            return Ok(None);
+        }
+
+        let filter_op = scan_ctx
+            .filter(|ctx| !ctx.is_empty_filter())
+            .map(TableScanCtx::to_filter_operator);
+        let mut sources = self
+            .collect_column_row_readers(&full_schema, read_ts)?
+            .into_iter()
+            .map(HybridSourceReader::Eager)
+            .collect::<Vec<_>>();
+
+        let mut l2_files = vec![];
+        let mut next_l2_reader_id = 0;
+        for columnar_level in &self.data.col_levels.levels {
+            if columnar_level.level == 2 {
+                if !columnar_level.has_strictly_non_overlapping_files_for_table(table_id) {
+                    info!(
+                        "{} late materialization unavailable: reason=l2_files_overlap table_id={} level={}",
+                        self.tag, table_id, columnar_level.level
+                    );
+                    return Ok(None);
+                }
+                let files = columnar_level
+                    .files
+                    .iter()
+                    .filter(|file| file.has_table(table_id))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if files.is_empty() {
+                    continue;
+                }
+                let l2_reader_id = next_l2_reader_id;
+                next_l2_reader_id += 1;
+                sources.push(HybridSourceReader::L2 {
+                    reader: ColumnarConcatReader::new(
+                        &files,
+                        early_schema.clone(),
+                        filter_op.clone(),
+                        self.encryption_key.clone(),
+                    ),
+                    l2_reader_id,
+                });
+                l2_files.push(files);
+                continue;
+            }
+
+            for file in &columnar_level.files {
+                if !file.has_table(table_id) {
+                    continue;
+                }
+                sources.push(HybridSourceReader::Eager(Box::new(
+                    ColumnarTableReader::new(
+                        file,
+                        full_schema.clone(),
+                        filter_op.clone(),
+                        self.encryption_key.clone(),
+                    )?,
+                )));
+            }
+        }
+        if l2_files.is_empty() {
+            info!(
+                "{} late materialization unavailable: reason=no_l2_files table_id={}",
+                self.tag, table_id
+            );
+            return Ok(None);
+        }
+        let merge = HybridMergeReader::new(early_schema, full_schema, late_columns, sources);
+        Ok(Some(HybridMvccReader::new(merge, read_ts, l2_files)))
     }
 
     fn new_columnar_mvcc_reader_impl(
@@ -3035,6 +3175,7 @@ impl ExtraCfPrefixBound {
 }
 
 pub struct Iterator {
+    cf: usize,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
@@ -3314,10 +3455,14 @@ impl Iterator {
             InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
         );
         let mut seeked = false;
-        // reset monotonic range can be optimized to avoid seek.
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
-            // If inner is not valid, the iterator has reached the end, there is no more
-            // data to return, we can avoid the seek.
+        // reset monotonic range can be optimized to avoid seek, unless the writable
+        // memtable has data in the new range. See `can_reuse_cursor_for_range`.
+        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound)
+            && self.can_reuse_cursor_for_range(inner_lower_bound, inner_upper_bound)
+        {
+            // If inner is not valid, the iterator has reached the end. As the writable
+            // memtable has no data in the new range either, there is no more data to
+            // return, we can avoid the seek.
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
@@ -3358,6 +3503,37 @@ impl Iterator {
         self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
         self.parse_item().await;
         seeked
+    }
+
+    /// Returns whether a monotonic `set_range` can keep the current cursor
+    /// instead of seeking.
+    ///
+    /// The snapshot shares its writable memtable with the apply thread, so it
+    /// is the only source that can change after the cursor was positioned. A
+    /// key inserted behind a source cursor, or after the cursor reached EOF, is
+    /// invisible to the reused cursor but visible to a fresh seek.
+    ///
+    /// For example, a scanner validates the locks of a new range before
+    /// positioning WRITE_CF. If a lock in that range is resolved after the
+    /// previous range positioned the cursor, the validation no longer sees the
+    /// lock, while the reused cursor may miss its committed record and return a
+    /// stale version. `Engine::write` inserts WRITE_CF before removing the
+    /// lock, so the committed record is visible to this check, which runs
+    /// after the validation.
+    ///
+    /// If the writable memtable has no key in the new range at this point, the
+    /// reused cursor cannot miss any key that a fresh seek would find.
+    fn can_reuse_cursor_for_range(
+        &self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+    ) -> bool {
+        // Transaction files of the writable memtable are immutable, so only its
+        // skiplist needs to be checked.
+        let skl = self.data.get_writable_mem_table().get_cf(self.cf).get_skl();
+        let mut iter = skl.new_iterator(false);
+        iter.seek(inner_lower_bound);
+        !(iter.valid() && iter.key() < inner_upper_bound)
     }
 
     fn is_reset_monotonic_range(
@@ -3613,6 +3789,34 @@ impl CloudColumnarReaders {
         self.concurrency > 0
     }
 
+    /// Number of tables still owned by this coordinator: the active sequential
+    /// reader (if any) plus queued table contexts.
+    fn lm_table_count(&self) -> usize {
+        self.tables.len() + usize::from(self.reader.is_some())
+    }
+
+    /// Hard gate for all LM entry points. Sequential multi-table iteration and
+    /// worker aggregation both break the single pending-batch LM protocol.
+    fn ensure_lm_single_table(&self) -> Result<()> {
+        if self.need_concurrency() {
+            return Err(crate::Error::Other(
+                "late materialization does not support multi-table worker aggregation"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.lm_table_count() > 1 {
+            return Err(crate::Error::Other(
+                format!(
+                    "late materialization does not support sequential multi-table readers, table_count={}",
+                    self.lm_table_count()
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn runtime_stats(&self) -> ColumnarRuntimeStats {
         let mut stats = self.runtime_stats;
         if let Some(reader) = self.reader.as_ref() {
@@ -3672,6 +3876,109 @@ impl CloudColumnarReaders {
                 Ok(0)
             }
         }
+    }
+
+    pub fn ffi_read_early_block(
+        &mut self,
+        read_limit: usize,
+        early_column_ids: &[i64],
+    ) -> Result<Option<(u64, usize, i64)>> {
+        self.ensure_lm_single_table()?;
+        if read_limit == 0 {
+            return Ok(None);
+        }
+
+        loop {
+            if self.reader.is_none() {
+                let Some(table_ctx) = self.tables.first().cloned() else {
+                    return Ok(None);
+                };
+                self.tables.remove(0);
+                self.reader = Some(self.make_sequential_reader(table_ctx)?);
+            }
+
+            let result = self
+                .reader
+                .as_mut()
+                .unwrap()
+                .ffi_read_early_block(read_limit, early_column_ids)?;
+            if result.is_some() {
+                return Ok(result);
+            }
+
+            let drained_reader = self.reader.take().unwrap();
+            self.runtime_stats.merge(&drained_reader.runtime_stats());
+        }
+    }
+
+    pub fn ffi_is_late_materialization_supported(
+        &mut self,
+        early_column_ids: &[i64],
+    ) -> Result<bool> {
+        // The pending LM batch is owned by one sequential reader. Keep the
+        // protocol disabled for both worker aggregation and sequential
+        // multi-table iteration; the legacy path can handle both safely.
+        if self.need_concurrency() {
+            info!(
+                "{} late materialization unavailable: reason=reader_concurrency table_count={} concurrency={}",
+                self.snap_access.core.tag,
+                self.lm_table_count(),
+                self.concurrency
+            );
+            return Ok(false);
+        }
+        if self.lm_table_count() > 1 {
+            info!(
+                "{} late materialization unavailable: reason=multiple_tables table_count={}",
+                self.snap_access.core.tag,
+                self.lm_table_count()
+            );
+            return Ok(false);
+        }
+        if self.reader.is_none() {
+            let Some(table_ctx) = self.tables.first().cloned() else {
+                info!(
+                    "{} late materialization unavailable: reason=no_tables table_count=0",
+                    self.snap_access.core.tag
+                );
+                return Ok(false);
+            };
+            self.tables.remove(0);
+            self.reader = Some(self.make_sequential_reader(table_ctx)?);
+        }
+        self.reader
+            .as_mut()
+            .expect("sequential reader is initialized")
+            .ffi_is_late_materialization_supported(early_column_ids)
+    }
+
+    pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
+        self.lm_reader_mut()?
+            .ffi_read_early_column(batch_id, column_id)
+    }
+
+    pub fn ffi_materialize_selected(
+        &mut self,
+        batch_id: u64,
+        selection: LateMaterializationSelection<'_>,
+    ) -> Result<usize> {
+        self.lm_reader_mut()?
+            .ffi_materialize_selected(batch_id, selection)
+    }
+
+    pub fn ffi_read_late_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
+        self.lm_reader_mut()?
+            .ffi_read_late_column(batch_id, column_id)
+    }
+
+    pub fn ffi_finish_materialized_block(&mut self, batch_id: u64) -> Result<()> {
+        self.lm_reader_mut()?
+            .ffi_finish_materialized_block(batch_id)
+    }
+
+    pub fn ffi_discard_late_materialization_batch(&mut self, batch_id: u64) -> Result<()> {
+        self.lm_reader_mut()?
+            .ffi_discard_late_materialization_batch(batch_id)
     }
 
     pub fn ffi_read_handle(&mut self) -> Vec<u8> {
@@ -3914,36 +4221,7 @@ impl CloudColumnarReaders {
                 return Ok(0);
             }
             let table_ctx = self.tables.remove(0);
-            let reader = match CloudColumnarReader::new(
-                self.runtime.clone(),
-                self.snap_access.clone(),
-                self.ia_ctx.clone(),
-                table_ctx.table_id,
-                table_ctx.ranges.clone(),
-                &self.columns,
-                &self.scan_ctx,
-                self.ann_query.clone(),
-                self.fts_query_info.clone(),
-                self.start_ts,
-            ) {
-                Ok(reader) => reader,
-                Err(err) => {
-                    Self::log_error_with_ctx(
-                        self.snap_access.get_tag(),
-                        &table_ctx,
-                        &self.scan_ctx,
-                        &self.columns,
-                        &self.ann_query,
-                        &self.fts_query_info,
-                        self.start_ts,
-                        &err,
-                    );
-                    return Err(crate::Error::from(crate::table::Error::Other(
-                        err.to_string(),
-                    )));
-                }
-            };
-            self.reader = Some(reader);
+            self.reader = Some(self.make_sequential_reader(table_ctx)?);
         }
 
         loop {
@@ -3957,40 +4235,50 @@ impl CloudColumnarReaders {
                     return Ok(0);
                 }
                 let table_ctx = self.tables.remove(0);
-                let reader = match CloudColumnarReader::new(
-                    self.runtime.clone(),
-                    self.snap_access.clone(),
-                    self.ia_ctx.clone(),
-                    table_ctx.table_id,
-                    table_ctx.ranges.clone(),
-                    &self.columns,
-                    &self.scan_ctx,
-                    self.ann_query.clone(),
-                    self.fts_query_info.clone(),
-                    self.start_ts,
-                ) {
-                    Ok(reader) => reader,
-                    Err(err) => {
-                        Self::log_error_with_ctx(
-                            self.snap_access.get_tag(),
-                            &table_ctx,
-                            &self.scan_ctx,
-                            &self.columns,
-                            &self.ann_query,
-                            &self.fts_query_info,
-                            self.start_ts,
-                            &err,
-                        );
-                        return Err(crate::Error::from(crate::table::Error::Other(
-                            err.to_string(),
-                        )));
-                    }
-                };
-                self.reader = Some(reader);
+                self.reader = Some(self.make_sequential_reader(table_ctx)?);
                 continue;
             }
             return Ok(read_count);
         }
+    }
+
+    fn lm_reader_mut(&mut self) -> Result<&mut CloudColumnarReader> {
+        self.ensure_lm_single_table()?;
+        self.reader.as_mut().ok_or_else(|| {
+            crate::Error::Other(
+                "no late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            )
+        })
+    }
+
+    fn make_sequential_reader(&self, table_ctx: TableCtx) -> Result<CloudColumnarReader> {
+        CloudColumnarReader::new(
+            self.runtime.clone(),
+            self.snap_access.clone(),
+            self.ia_ctx.clone(),
+            table_ctx.table_id,
+            table_ctx.ranges.clone(),
+            &self.columns,
+            &self.scan_ctx,
+            self.ann_query.clone(),
+            self.fts_query_info.clone(),
+            self.start_ts,
+        )
+        .map_err(|err| {
+            Self::log_error_with_ctx(
+                self.snap_access.get_tag(),
+                &table_ctx,
+                &self.scan_ctx,
+                &self.columns,
+                &self.ann_query,
+                &self.fts_query_info,
+                self.start_ts,
+                &err,
+            );
+            crate::Error::from(crate::table::Error::Other(err.to_string()))
+        })
     }
 }
 
@@ -4066,13 +4354,62 @@ pub struct CloudColumnarReader {
     tag: String,
     reader: Box<dyn ColumnarFilterReader>,
     ranges: Vec<tipb::KeyRange>,
+    hybrid_ranges: Vec<tipb::KeyRange>,
     block: Block,
     schema: Schema,
     keyspace_id: u32,
     ia_ctx: IaCtx,
     inited: bool,
     runtime_stats: ColumnarRuntimeStats,
+    next_lm_batch_id: u64,
+    pending_lm_batch: Option<PendingLateMaterializationBatch>,
+    hybrid_reader: Option<HybridMvccReader>,
+    lm_snap_access: SnapAccess,
+    lm_columns: Vec<ColumnInfo>,
+    lm_scan_ctx: TableScanCtx,
+    lm_start_ts: u64,
+    lm_eligible: bool,
+    /// Early projection used to construct `hybrid_reader`. Set when the hybrid
+    /// graph is first built so later LM calls can reject a mismatched
+    /// projection.
+    hybrid_early_column_ids: Option<HashSet<i64>>,
+    /// True after the hybrid reader has seeked the first key range and segment
+    /// stats have been recorded. Distinct from `hybrid_reader.is_some()`:
+    /// capability checks may construct the reader without initializing the
+    /// read cursor.
+    hybrid_inited: bool,
 }
+
+/// The exact selection is owned by TiFlash. CSE only validates and applies it
+/// after merge and MVCC have produced the pending row space.
+pub enum LateMaterializationSelection<'a> {
+    All,
+    None,
+    Bytes(&'a [u8]),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LateMaterializationBatchState {
+    PendingEarly,
+    Materialized,
+}
+
+struct PendingLateMaterializationBatch {
+    id: u64,
+    row_count: usize,
+    early_column_ids: HashSet<i64>,
+    late_column_ids: HashSet<i64>,
+    late_columns_taken: HashSet<i64>,
+    state: LateMaterializationBatchState,
+    hybrid: Option<HybridBatch>,
+    selection: Option<Vec<u8>>,
+    materialization_plan: Option<HybridMaterializationPlan>,
+    l2_files: Vec<Vec<ColumnarFile>>,
+    late_column_positions: HashMap<i64, usize>,
+    materialized_late_columns: HashMap<i64, Vec<u8>>,
+}
+
+const LATE_COLUMN_READ_CONCURRENCY: usize = 4;
 
 impl CloudColumnarReader {
     pub fn new(
@@ -4087,6 +4424,7 @@ impl CloudColumnarReader {
         fts_query_info: Option<Arc<tipb::FtsQueryInfo>>,
         start_ts: u64,
     ) -> Result<Self> {
+        let lm_eligible = ann_query.is_none() && fts_query_info.is_none();
         let reader: Box<dyn ColumnarFilterReader> = if let Some(query_info) = fts_query_info {
             let schema = snap_access
                 .new_schema_from_columns(table_id, columns)
@@ -4195,6 +4533,7 @@ impl CloudColumnarReader {
         };
         let schema_file = snap_access.get_schema_file().unwrap();
         let table_schema = schema_file.get_table(table_id).unwrap();
+        let lm_columns = columns.to_vec();
         let mut columns = columns.to_vec();
         columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
         let schema_buf = SchemaBuf::new(
@@ -4217,12 +4556,23 @@ impl CloudColumnarReader {
             tag: snap_access.get_tag().to_string(),
             reader,
             ranges,
+            hybrid_ranges: vec![],
             block,
             schema: schema.clone(),
             keyspace_id: snap_access.get_keyspace_id(),
             runtime_stats: ColumnarRuntimeStats::default(),
             ia_ctx,
             inited: false,
+            next_lm_batch_id: 1,
+            pending_lm_batch: None,
+            hybrid_reader: None,
+            lm_snap_access: snap_access.clone(),
+            lm_columns,
+            lm_scan_ctx: scan_ctx.clone(),
+            lm_start_ts: start_ts,
+            lm_eligible,
+            hybrid_early_column_ids: None,
+            hybrid_inited: false,
         };
         // Do not call init here to avoid blocking the dispatch thread.
         Ok(reader)
@@ -4274,6 +4624,161 @@ impl CloudColumnarReader {
         Ok(())
     }
 
+    /// Side-effect-free LM eligibility check for capability probes. Does not
+    /// construct or pin a hybrid reader; the first [`ensure_hybrid_reader`] on
+    /// the read path owns graph construction and early projection pinning.
+    fn check_hybrid_lm_eligible(&self, early_column_ids: &HashSet<i64>) -> Result<bool> {
+        if !self.lm_eligible {
+            return Ok(false);
+        }
+        if self.inited {
+            return Ok(false);
+        }
+        Ok(self
+            .lm_snap_access
+            .new_hybrid_columnar_mvcc_reader(
+                self.schema.table_id,
+                &self.lm_columns,
+                early_column_ids,
+                Some(&self.lm_scan_ctx),
+                self.lm_start_ts,
+            )?
+            .is_some())
+    }
+
+    /// Builds and pins the hybrid LM reader graph for the read path. Does not
+    /// seek key ranges or record segment stats; call [`init_hybrid_for_read`]
+    /// after this returns true. Must not be used for capability probes.
+    fn ensure_hybrid_reader(&mut self, early_column_ids: &HashSet<i64>) -> Result<bool> {
+        if !self.lm_eligible {
+            return Ok(false);
+        }
+        if self.inited {
+            return Err(crate::Error::Other(
+                "cannot switch an initialized legacy reader to late materialization"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if let Some(existing) = self.hybrid_early_column_ids.as_ref() {
+            if existing != early_column_ids {
+                return Err(crate::Error::Other(
+                    "late-materialization early projection changed after hybrid reader construction"
+                        .to_string()
+                        .into(),
+                ));
+            }
+            return Ok(self.hybrid_reader.is_some());
+        }
+        self.hybrid_reader = self.lm_snap_access.new_hybrid_columnar_mvcc_reader(
+            self.schema.table_id,
+            &self.lm_columns,
+            early_column_ids,
+            Some(&self.lm_scan_ctx),
+            self.lm_start_ts,
+        )?;
+        if self.hybrid_reader.is_none() {
+            info!(
+                "{} late materialization unavailable: reason=hybrid_reader_unavailable table_id={}",
+                self.tag, self.schema.table_id
+            );
+            return Ok(false);
+        }
+        self.hybrid_early_column_ids = Some(early_column_ids.clone());
+        Ok(true)
+    }
+
+    /// Seeks the first hybrid key range and records segment stats. Call only
+    /// from the LM read path after [`ensure_hybrid_reader`] returned true.
+    fn init_hybrid_for_read(&mut self) -> Result<bool> {
+        if self.hybrid_inited {
+            return Ok(true);
+        }
+        if self.hybrid_reader.is_none() {
+            return Ok(false);
+        }
+        if self.inited {
+            return Err(crate::Error::Other(
+                "cannot switch an initialized legacy reader to late materialization"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        if self.hybrid_ranges.is_empty() {
+            self.hybrid_ranges = self.ranges.clone();
+        }
+        if self.hybrid_ranges.is_empty() {
+            info!(
+                "{} late materialization unavailable: reason=no_hybrid_ranges table_id={}",
+                self.tag, self.schema.table_id
+            );
+            return Ok(false);
+        }
+        let (remote_segments, total_segments) = self
+            .hybrid_reader
+            .as_ref()
+            .expect("hybrid reader is initialized")
+            .remote_segments()?;
+        self.runtime_stats.remote_segments = self
+            .runtime_stats
+            .remote_segments
+            .saturating_add(remote_segments as u64);
+        self.runtime_stats.total_segments = self
+            .runtime_stats
+            .total_segments
+            .saturating_add(total_segments as u64);
+        self.runtime
+            .clone()
+            .block_on(self.update_hybrid_range_handle())?;
+        self.hybrid_inited = true;
+        Ok(true)
+    }
+
+    async fn update_hybrid_range_handle(&mut self) -> Result<bool> {
+        if self.hybrid_ranges.is_empty() {
+            return Ok(false);
+        }
+        let range = self.hybrid_ranges.remove(0);
+        let reader = self
+            .hybrid_reader
+            .as_mut()
+            .expect("hybrid reader is initialized");
+        if reader.schema().is_common_handle() {
+            let start =
+                decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
+            let end = decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                .unwrap_or(GLOBAL_COMMON_HANDLE_END);
+            reader.set_handle_range(start, end).await?;
+        } else {
+            let start =
+                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
+            let end = decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
+            reader.set_int_handle_range(start, end).await?;
+        }
+        Ok(true)
+    }
+
+    async fn read_hybrid_batch_with_range(
+        &mut self,
+        batch: &mut HybridBatch,
+        read_limit: usize,
+    ) -> Result<usize> {
+        loop {
+            let reader = self
+                .hybrid_reader
+                .as_mut()
+                .expect("hybrid reader is initialized");
+            let rows = reader.read(batch, read_limit).await?;
+            if rows > 0 {
+                return Ok(rows);
+            }
+            reader.reset()?;
+            if !self.update_hybrid_range_handle().await? {
+                return Ok(0);
+            }
+        }
+    }
+
     // Set next range handle.
     // Return Ok(true) if next range handle is set, Ok(false) if no more range.
     async fn update_range_handle(&mut self) -> Result<bool> {
@@ -4307,6 +4812,13 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_block(&mut self, read_limit: usize) -> Result<usize> {
+        if self.pending_lm_batch.is_some() {
+            return Err(crate::Error::Other(
+                "cannot read a legacy block while a late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            ));
+        }
         if !self.inited {
             // Postpone the initialization to here to use concurrent threads.
             self.init()
@@ -4322,6 +4834,490 @@ impl CloudColumnarReader {
             .read_block_ns
             .saturating_add(read_elapsed.as_nanos().min(u128::from(u64::MAX)) as u64);
         ret
+    }
+
+    /// Reads one merge/MVCC-visible batch for the late-materialization ABI.
+    /// Eligible readers construct an L2-only hybrid batch; ineligible readers
+    /// retain the legacy full block as a compatibility fallback.
+    pub fn ffi_read_early_block(
+        &mut self,
+        read_limit: usize,
+        early_column_ids: &[i64],
+    ) -> Result<Option<(u64, usize, i64)>> {
+        if self.pending_lm_batch.is_some() {
+            return Err(crate::Error::Other(
+                "cannot read an early block while a late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            ));
+        }
+
+        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
+        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
+            early_column_ids.insert(self.schema.handle_column.get_column_id());
+        }
+        self.validate_lm_projection(&early_column_ids)?;
+        if self.ensure_hybrid_reader(&early_column_ids)? && self.init_hybrid_for_read()? {
+            let hybrid = self
+                .hybrid_reader
+                .as_ref()
+                .expect("hybrid reader is initialized");
+            let late_columns = hybrid.late_columns().to_vec();
+            let l2_files = hybrid.l2_files().to_vec();
+            let mut batch = HybridBatch::new(
+                Block::new(hybrid.schema()),
+                late_columns
+                    .iter()
+                    .map(crate::table::columnar::ColumnBuffer::new_from_col_info)
+                    .collect(),
+            );
+            let start = Instant::now_coarse();
+            let row_count = self
+                .runtime
+                .clone()
+                .block_on(self.read_hybrid_batch_with_range(&mut batch, read_limit))?;
+            self.runtime_stats.read_block_ns = self.runtime_stats.read_block_ns.saturating_add(
+                start
+                    .saturating_elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
+            if row_count == 0 {
+                return Ok(None);
+            }
+            let batch_id = self.next_lm_batch_id;
+            self.next_lm_batch_id = self.next_lm_batch_id.checked_add(1).ok_or_else(|| {
+                crate::Error::Other("late-materialization batch ID overflow".to_string().into())
+            })?;
+            let late_column_ids = late_columns
+                .iter()
+                .map(|column| column.get_column_id())
+                .collect::<HashSet<_>>();
+            let late_column_positions = late_columns
+                .iter()
+                .enumerate()
+                .map(|(idx, column)| (column.get_column_id(), idx))
+                .collect();
+            self.pending_lm_batch = Some(PendingLateMaterializationBatch {
+                id: batch_id,
+                row_count,
+                early_column_ids,
+                late_column_ids,
+                late_columns_taken: HashSet::default(),
+                state: LateMaterializationBatchState::PendingEarly,
+                hybrid: Some(batch),
+                selection: None,
+                materialization_plan: None,
+                l2_files,
+                late_column_positions,
+                materialized_late_columns: HashMap::new(),
+            });
+            return Ok(Some((batch_id, row_count, self.physical_table_id())));
+        }
+        let row_count = self.ffi_read_block(read_limit)?;
+        if row_count == 0 {
+            return Ok(None);
+        }
+
+        let late_column_ids = self
+            .schema
+            .columns
+            .iter()
+            .filter_map(|column| {
+                let column_id = column.get_column_id();
+                (!column.get_pk_handle() && !early_column_ids.contains(&column_id))
+                    .then_some(column_id)
+            })
+            .collect();
+        let batch_id = self.next_lm_batch_id;
+        self.next_lm_batch_id = self.next_lm_batch_id.checked_add(1).ok_or_else(|| {
+            crate::Error::Other("late-materialization batch ID overflow".to_string().into())
+        })?;
+        self.pending_lm_batch = Some(PendingLateMaterializationBatch {
+            id: batch_id,
+            row_count,
+            early_column_ids,
+            late_column_ids,
+            late_columns_taken: HashSet::default(),
+            state: LateMaterializationBatchState::PendingEarly,
+            hybrid: None,
+            selection: None,
+            materialization_plan: None,
+            l2_files: vec![],
+            late_column_positions: HashMap::default(),
+            materialized_late_columns: HashMap::new(),
+        });
+        Ok(Some((batch_id, row_count, self.physical_table_id())))
+    }
+
+    /// Reports whether this reader can use L2 late materialization for the
+    /// given early projection. This is a side-effect-free capability probe: it
+    /// must not seek key ranges, record segment stats, or pin an early
+    /// projection. The first [`ffi_read_early_block`] owns hybrid construction.
+    pub fn ffi_is_late_materialization_supported(
+        &mut self,
+        early_column_ids: &[i64],
+    ) -> Result<bool> {
+        if !self.lm_eligible {
+            info!(
+                "{} late materialization unavailable: reason=ann_or_fts_query table_id={}",
+                self.tag, self.schema.table_id
+            );
+            return Ok(false);
+        }
+        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
+        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
+            early_column_ids.insert(self.schema.handle_column.get_column_id());
+        }
+        self.validate_lm_projection(&early_column_ids)?;
+        self.check_hybrid_lm_eligible(&early_column_ids)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_inited_for_test(&self) -> bool {
+        self.hybrid_inited
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_reader_is_some_for_test(&self) -> bool {
+        self.hybrid_reader.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_early_column_ids_is_some_for_test(&self) -> bool {
+        self.hybrid_early_column_ids.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hybrid_ranges_len_for_test(&self) -> usize {
+        self.hybrid_ranges.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ranges_len_for_test(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
+        // TiFlash identifies an integer handle as HANDLE_COL_ID, while CSE's
+        // schema keeps the actual primary-key column ID in the pending projection.
+        let column_id = if column_id == HANDLE_COL_ID as i64 {
+            self.schema.handle_column.get_column_id()
+        } else {
+            column_id
+        };
+        let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
+            crate::Error::Other(
+                "no late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            )
+        })?;
+        if pending.id != batch_id || pending.state != LateMaterializationBatchState::PendingEarly {
+            return Err(crate::Error::Other(
+                "invalid early-column batch state".to_string().into(),
+            ));
+        }
+        if !pending.early_column_ids.contains(&column_id) {
+            return Err(crate::Error::Other(
+                format!("column {} is not in the early projection", column_id).into(),
+            ));
+        }
+        if let Some(hybrid) = pending.hybrid.as_ref() {
+            let (column, column_info) = if column_id == self.schema.handle_column.get_column_id() {
+                (hybrid.early.get_handle_buf(), &self.schema.handle_column)
+            } else if column_id == self.schema.version_column.get_column_id() {
+                (hybrid.early.get_version_buf(), &self.schema.version_column)
+            } else {
+                (
+                    hybrid.early.get_column(column_id),
+                    self.schema.find_column_by_id(column_id).unwrap(),
+                )
+            };
+            return Ok(Self::serialize_column_for_tiflash(column, column_info));
+        }
+        if column_id == self.schema.handle_column.get_column_id() {
+            Ok(self.ffi_read_handle())
+        } else if column_id == self.schema.version_column.get_column_id() {
+            Ok(self.ffi_read_version())
+        } else {
+            Ok(self.ffi_read_column(column_id))
+        }
+    }
+
+    pub fn ffi_materialize_selected(
+        &mut self,
+        batch_id: u64,
+        selection: LateMaterializationSelection<'_>,
+    ) -> Result<usize> {
+        let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
+            crate::Error::Other(
+                "no late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            )
+        })?;
+        if pending.id != batch_id || pending.state != LateMaterializationBatchState::PendingEarly {
+            return Err(crate::Error::Other(
+                "invalid materialization batch state".to_string().into(),
+            ));
+        }
+
+        let selection = match selection {
+            LateMaterializationSelection::All => None,
+            LateMaterializationSelection::None => Some(vec![0; pending.row_count]),
+            LateMaterializationSelection::Bytes(bytes) => {
+                if bytes.len() != pending.row_count {
+                    return Err(crate::Error::Other(
+                        format!(
+                            "late-materialization selection length {} does not match batch row count {}",
+                            bytes.len(),
+                            pending.row_count
+                        )
+                        .into(),
+                    ));
+                }
+                Some(bytes.to_vec())
+            }
+        };
+
+        let selected_rows = selection
+            .as_ref()
+            .map(|bytes| bytes.iter().filter(|&&value| value != 0).count())
+            .unwrap_or(pending.row_count);
+        if let Some(hybrid) = pending.hybrid.as_ref() {
+            let selection = selection.unwrap_or_else(|| vec![1; pending.row_count]);
+            let materialization_plan = hybrid.build_materialization_plan(&selection)?;
+            let pending = self.pending_lm_batch.as_mut().unwrap();
+            pending.selection = Some(selection);
+            pending.materialization_plan = Some(materialization_plan);
+        } else if let Some(selection) = selection {
+            self.block.retain_rows(|row_idx| selection[row_idx] != 0);
+        }
+        self.pending_lm_batch.as_mut().unwrap().state = LateMaterializationBatchState::Materialized;
+        Ok(selected_rows)
+    }
+
+    fn materialize_late_columns_concurrently(&mut self) -> Result<()> {
+        let (plan, specs, files, hybrid) = {
+            let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
+                crate::Error::Other(
+                    "no late-materialization batch is pending"
+                        .to_string()
+                        .into(),
+                )
+            })?;
+            let Some(hybrid) = pending.hybrid.as_ref() else {
+                return Ok(());
+            };
+            if !pending.materialized_late_columns.is_empty() {
+                return Ok(());
+            }
+            (
+                pending.materialization_plan.clone().ok_or_else(|| {
+                    crate::Error::Other(
+                        "late-materialization materialization plan is missing"
+                            .to_string()
+                            .into(),
+                    )
+                })?,
+                pending
+                    .late_column_positions
+                    .iter()
+                    .map(|(&id, &idx)| (id, idx))
+                    .collect::<Vec<_>>(),
+                pending.l2_files.clone(),
+                hybrid,
+            )
+        };
+        let schema = self.schema.clone();
+        let key = self.lm_snap_access.encryption_key.clone();
+        let result = self.runtime.block_on(async {
+            stream::iter(specs.into_iter().map(|(id, idx)| {
+                let plan = &plan;
+                let schema = &schema;
+                let files = &files;
+                let key = key.clone();
+                async move {
+                    let (column, late_stats) = hybrid
+                        .materialize_selected_late_column(plan, idx, id, schema, files, key)
+                        .await?;
+                    Ok::<_, crate::Error>((id, column, late_stats))
+                }
+            }))
+            // Limit fan-out so a wide projection does not exhaust the runtime or remote IO slots.
+            .buffered(LATE_COLUMN_READ_CONCURRENCY)
+            .try_collect::<Vec<_>>()
+            .await
+        })?;
+        let mut output = HashMap::new();
+        for (id, column, late_stats) in result {
+            self.runtime_stats.lm_late_packs_loaded = self
+                .runtime_stats
+                .lm_late_packs_loaded
+                .saturating_add(late_stats.packs_loaded);
+            self.runtime_stats.lm_late_rows_gathered = self
+                .runtime_stats
+                .lm_late_rows_gathered
+                .saturating_add(late_stats.rows_gathered);
+            output.insert(
+                id,
+                Self::serialize_column_for_tiflash(
+                    &column,
+                    self.schema.find_column_by_id(id).unwrap(),
+                ),
+            );
+        }
+        self.pending_lm_batch
+            .as_mut()
+            .unwrap()
+            .materialized_late_columns = output;
+        Ok(())
+    }
+
+    pub fn ffi_read_late_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
+        let runtime = self.runtime.clone();
+        let schema = self.schema.clone();
+        let encryption_key = self.lm_snap_access.encryption_key.clone();
+        let pending = self.pending_lm_batch.as_mut().ok_or_else(|| {
+            crate::Error::Other(
+                "no late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            )
+        })?;
+        if pending.id != batch_id || pending.state != LateMaterializationBatchState::Materialized {
+            return Err(crate::Error::Other(
+                "invalid late-column batch state".to_string().into(),
+            ));
+        }
+        if !pending.late_column_ids.contains(&column_id) {
+            return Err(crate::Error::Other(
+                format!("invalid or duplicate late column {}", column_id).into(),
+            ));
+        }
+        if pending.late_columns_taken.contains(&column_id) {
+            return Err(crate::Error::Other(
+                format!("invalid or duplicate late column {}", column_id).into(),
+            ));
+        }
+        self.materialize_late_columns_concurrently()?;
+        let pending = self.pending_lm_batch.as_mut().unwrap();
+        if let Some(data) = pending.materialized_late_columns.remove(&column_id) {
+            pending.late_columns_taken.insert(column_id);
+            return Ok(data);
+        }
+        if let Some(hybrid) = pending.hybrid.as_ref() {
+            let materialization_plan = pending.materialization_plan.as_ref().ok_or_else(|| {
+                crate::Error::Other(
+                    "late-materialization materialization plan is missing"
+                        .to_string()
+                        .into(),
+                )
+            })?;
+            let late_column_idx =
+                *pending
+                    .late_column_positions
+                    .get(&column_id)
+                    .ok_or_else(|| {
+                        crate::Error::Other(
+                            "late-materialization column position is missing"
+                                .to_string()
+                                .into(),
+                        )
+                    })?;
+            let column_info = schema.find_column_by_id(column_id).unwrap();
+            let (column, late_stats) =
+                runtime.block_on(hybrid.materialize_selected_late_column(
+                    materialization_plan,
+                    late_column_idx,
+                    column_id,
+                    &schema,
+                    &pending.l2_files,
+                    encryption_key,
+                ))?;
+            self.runtime_stats.lm_late_packs_loaded = self
+                .runtime_stats
+                .lm_late_packs_loaded
+                .saturating_add(late_stats.packs_loaded);
+            self.runtime_stats.lm_late_rows_gathered = self
+                .runtime_stats
+                .lm_late_rows_gathered
+                .saturating_add(late_stats.rows_gathered);
+            pending.late_columns_taken.insert(column_id);
+            return Ok(Self::serialize_column_for_tiflash(&column, column_info));
+        }
+        let data = self.ffi_read_column(column_id);
+        self.pending_lm_batch
+            .as_mut()
+            .expect("late-materialization batch is still pending")
+            .late_columns_taken
+            .insert(column_id);
+        Ok(data)
+    }
+
+    pub fn ffi_finish_materialized_block(&mut self, batch_id: u64) -> Result<()> {
+        let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
+            crate::Error::Other(
+                "no late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            )
+        })?;
+        if pending.id != batch_id || pending.state != LateMaterializationBatchState::Materialized {
+            return Err(crate::Error::Other(
+                "invalid finish batch state".to_string().into(),
+            ));
+        }
+        if pending.late_columns_taken != pending.late_column_ids {
+            return Err(crate::Error::Other(
+                "not every late column was consumed".to_string().into(),
+            ));
+        }
+        self.pending_lm_batch = None;
+        self.block.reset();
+        Ok(())
+    }
+
+    pub fn ffi_discard_late_materialization_batch(&mut self, batch_id: u64) -> Result<()> {
+        let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
+            crate::Error::Other(
+                "no late-materialization batch is pending"
+                    .to_string()
+                    .into(),
+            )
+        })?;
+        if pending.id != batch_id {
+            return Err(crate::Error::Other(
+                "invalid discard batch ID".to_string().into(),
+            ));
+        }
+        self.pending_lm_batch = None;
+        self.block.reset();
+        Ok(())
+    }
+
+    fn validate_lm_projection(&self, early_column_ids: &HashSet<i64>) -> Result<()> {
+        for column_id in early_column_ids {
+            if *column_id != self.schema.handle_column.get_column_id()
+                && *column_id != self.schema.version_column.get_column_id()
+                && self.schema.find_column_by_id(*column_id).is_none()
+            {
+                return Err(crate::Error::Other(
+                    format!("unknown early projection column {}", column_id).into(),
+                ));
+            }
+        }
+        if !early_column_ids.contains(&self.schema.handle_column.get_column_id())
+            || !early_column_ids.contains(&self.schema.version_column.get_column_id())
+        {
+            return Err(crate::Error::Other(
+                "the early projection must include handle and version columns"
+                    .to_string()
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn read_block_with_range(&mut self, read_limit: usize) -> Result<usize> {
@@ -4382,6 +5378,20 @@ impl CloudColumnarReader {
         }
     }
 
+    fn serialize_column_for_tiflash(
+        column: &crate::table::columnar::ColumnBuffer,
+        col_info: &ColumnInfo,
+    ) -> Vec<u8> {
+        let mut data = vec![];
+        column.serialize_for_tiflash(
+            &mut data,
+            col_info.get_tp(),
+            Self::is_unsigned(col_info),
+            col_info.get_column_len() as usize,
+        );
+        data
+    }
+
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
         let start = Instant::now_coarse();
         let mut data = vec![];
@@ -4417,6 +5427,9 @@ impl CloudColumnarReader {
         let mut stats = self.runtime_stats;
         let reader_stats = self.reader.runtime_stats();
         stats.merge(&reader_stats);
+        if let Some(reader) = self.hybrid_reader.as_ref() {
+            stats.merge(&reader.runtime_stats());
+        }
         stats
     }
 
@@ -4550,8 +5563,8 @@ mod tests {
 
     use crate::{
         ChangeSet, DEL_PREFIXES_KEY, DeletePrefixes, ENCRYPTION_META_KEY, EXTRA_CF,
-        GLOBAL_SHARD_END_KEY, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange, SnapAccess,
-        TXN_FILE_REF, UserMeta, WRITE_CF,
+        GLOBAL_SHARD_END_KEY, IoType, LOCK_CF, NUM_CFS, STORAGE_CLASS_KEY, Shard, ShardRange,
+        SnapAccess, TERM_KEY, TXN_FILE_REF, UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, FileType, InMemFs},
@@ -4582,6 +5595,7 @@ mod tests {
     };
 
     const KEYSPACE_ID: u32 = 42;
+    const TERM: u64 = 11;
 
     #[test]
     fn test_reconstruct_large_remote_memtable_with_crossbeam() {
@@ -4716,7 +5730,7 @@ mod tests {
         let mem_data = snap.build_full_mem_data();
         let mut online_snapshot = kvenginepb::ChangeSet::default();
         online_snapshot
-            .merge_from_bytes(&snap.marshal_online_snapshot())
+            .merge_from_bytes(&snap.marshal_online_snapshot(TERM))
             .unwrap();
         assert_eq!(
             online_snapshot.get_snapshot().get_data_sequence(),
@@ -4844,7 +5858,7 @@ mod tests {
         assert_eq!(snap.get_mem_table_snap_version().into_inner(), 1_100);
         let mut online_snapshot = kvenginepb::ChangeSet::default();
         online_snapshot
-            .merge_from_bytes(&snap.marshal_online_snapshot())
+            .merge_from_bytes(&snap.marshal_online_snapshot(TERM))
             .unwrap();
         assert_eq!(online_snapshot.get_snapshot().get_base_version(), 1_000);
 
@@ -4906,7 +5920,6 @@ mod tests {
             &MasterKey::new(&[1u8; 32]),
             Arc::new(EncryptionKeyManager::new()),
         );
-
         let chunk_id = 77;
         let mut chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         chunk_builder.add_entry(
@@ -4925,7 +5938,7 @@ mod tests {
             ))
             .unwrap();
         txn_chunk_manager
-            .prepare(chunk_id, EncryptionState::Disabled)
+            .prepare(chunk_id, EncryptionState::Disabled, IoType::Other)
             .unwrap();
         let txn_chunk = txn_chunk_manager.get(chunk_id).unwrap();
 
@@ -4969,9 +5982,13 @@ mod tests {
             source_snapshot.get_all_files_with_type(),
             vec![(FileType::TxnChunk, chunk_id)]
         );
-        let snapshot_data = source_snapshot.marshal_online_snapshot();
+        let snapshot_data = source_snapshot.marshal_online_snapshot(TERM);
         let mut change_set = kvenginepb::ChangeSet::default();
         change_set.merge_from_bytes(&snapshot_data).unwrap();
+        assert_eq!(
+            get_shard_property(TERM_KEY, change_set.get_snapshot().get_properties()),
+            Some(TERM.to_le_bytes().to_vec())
+        );
         let txn_file_ref_data =
             get_shard_property(TXN_FILE_REF, change_set.get_snapshot().get_properties())
                 .expect("online snapshot must carry unresolved txn-file refs");
@@ -4995,6 +6012,7 @@ mod tests {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
@@ -5085,6 +6103,7 @@ mod tests {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
@@ -5664,6 +6683,7 @@ mod tests {
                 txn_chunk_manager,
                 ia_ctx: IaCtx::disabled(&Default::default()),
                 prepare_type: PrepareType::All,
+                prepare_on_caller: false,
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
                 columnar_meta_cache: ColumnarMetaCache::default(),
@@ -5961,6 +6981,7 @@ mod tests {
             txn_chunk_manager,
             ia_ctx: IaCtx::disabled(&Default::default()),
             prepare_type: PrepareType::All,
+            prepare_on_caller: false,
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),

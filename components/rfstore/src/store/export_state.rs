@@ -10,7 +10,7 @@ use rfenginepb::{FileDependency, RaftLogBaseline, RegionExportState};
 use tikv_util::{callback::Callback, error};
 
 use super::{
-    CommittedLogBackupRegion, Peer, PeerFsm, RaftContext, StoreMeta, WorkerType,
+    CommittedLogBackupRegion, Peer, PeerFsm, RaftContext, StoreMeta,
     export_control::ExportControl,
     metrics::{
         NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
@@ -246,11 +246,7 @@ impl Peer {
 
     fn broadcast_export_state(&self, ctx: &mut RaftContext, state: &RegionExportState) {
         let data = encode_raft_log_export_state(state);
-        let trans = if ctx.worker_type == WorkerType::Idle {
-            &mut ctx.global.trans_idle
-        } else {
-            &mut ctx.global.trans
-        };
+        let trans = &mut ctx.global.trans;
         for target in self
             .region()
             .get_peers()

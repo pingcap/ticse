@@ -58,6 +58,10 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        bypass_resolved,
+        readthrough,
+        readthrough_used,
+        readthrough_reread,
     }
 
     pub label_enum WaitType {
@@ -202,7 +206,7 @@ lazy_static! {
     ).unwrap();
     pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_remote_decision_total",
-        "Total number of remote coprocessor offload decisions",
+        "Total number of remote coprocessor routing decisions by result and reason",
         &["result", "reason"],
     )
     .unwrap();
@@ -304,6 +308,10 @@ impl From<GcKeysDetail> for ScanKind {
             GcKeysDetail::seek_tombstone => ScanKind::seek_tombstone,
             GcKeysDetail::seek_for_prev_tombstone => ScanKind::seek_for_prev_tombstone,
             GcKeysDetail::raw_value_tombstone => ScanKind::raw_value_tombstone,
+            GcKeysDetail::bypass_resolved => ScanKind::bypass_resolved,
+            GcKeysDetail::readthrough => ScanKind::readthrough,
+            GcKeysDetail::readthrough_used => ScanKind::readthrough_used,
+            GcKeysDetail::readthrough_reread => ScanKind::readthrough_reread,
         }
     }
 }

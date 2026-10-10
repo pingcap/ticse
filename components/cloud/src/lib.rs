@@ -16,3 +16,10 @@ pub mod blob;
 pub use blob::{BucketConf, StringNonEmpty, none_to_empty};
 
 pub mod metrics;
+
+pub mod io_capacity;
+pub use io_capacity::{
+    CapacityModification, CapacityModificationState, CapacityProbeIssue, IoCapacity,
+    IoCapacityProvider, IoCapacitySnapshot, IoDimension, LocalDevice, LocalDeviceRole,
+    VolumeCapacity, VolumeStorageKind, discover_local_device,
+};

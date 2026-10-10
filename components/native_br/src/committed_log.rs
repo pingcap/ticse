@@ -659,6 +659,7 @@ pub fn restore_keyspace_from_committed_log(
         context.limiter,
         None,
         None,
+        None,
     )
 }
 

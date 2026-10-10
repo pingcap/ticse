@@ -655,7 +655,6 @@ pub(crate) struct Peer {
     /// entry cannot be decrypted.
     pub(crate) encryption_paused_index: Option<u64>,
     pub(crate) encryption_buf: Vec<u8>,
-    pub(crate) last_active_time: tikv_util::time::Instant,
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
@@ -786,7 +785,6 @@ impl Peer {
             encryption_state,
             encryption_paused_index: None,
             encryption_buf: vec![],
-            last_active_time: tikv_util::time::Instant::now_coarse(),
             read_progress: Arc::new(RegionReadProgress::new(
                 region,
                 applied_index,
@@ -1364,11 +1362,7 @@ impl Peer {
     #[inline]
     pub fn send_raft_messages(&mut self, ctx: &mut RaftContext, msgs: Vec<RaftMessage>) {
         let start = tikv_util::time::Instant::now_coarse();
-        let trans = if ctx.worker_type == WorkerType::Idle {
-            &mut ctx.global.trans_idle
-        } else {
-            &mut ctx.global.trans
-        };
+        let trans = &mut ctx.global.trans;
         for msg in msgs {
             let msg_type = msg.get_message().get_msg_type();
             if msg_type == MessageType::MsgSnapshot {
@@ -2438,19 +2432,6 @@ impl Peer {
         if !ready.snapshot().is_empty() {
             self.mut_store().on_apply_snapshot_msgs = std::mem::take(&mut persist_messages);
         }
-        if ctx.worker_type == WorkerType::Idle {
-            // avoid persist ready message to wake up idle peer.
-            self.send_raft_messages(ctx, persist_messages);
-            let ready_number = ready.number();
-            self.raft_group.advance_append_async(ready);
-            self.on_persist_ready(ctx, ready_number);
-            let commit_index = self.get_store().commit_index();
-            if commit_index > self.durable_commit_index {
-                self.durable_commit_index = commit_index;
-                export.schedule();
-            }
-            return;
-        }
         ctx.persist_readies.push(PersistReady {
             region_id: self.region_id,
             ready_number: ready.number(),
@@ -2485,7 +2466,7 @@ impl Peer {
             .get_store()
             .restored_snapshot
             .as_ref()
-            .map(|(_, number)| *number == ready_number)
+            .map(|snapshot| snapshot.1 == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
             let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
@@ -4899,6 +4880,7 @@ impl Peer {
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            release_oversized_crypt_buf(buf);
             if !encryption_key.is_noop() {
                 RAFT_ENTRY_CRYPT_DURATION
                     .encrypt

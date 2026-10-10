@@ -396,6 +396,10 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        bypass_resolved,
+        readthrough,
+        readthrough_used,
+        readthrough_reread,
     }
 
     pub label_enum CheckMemLockResult {
@@ -552,11 +556,22 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
             ServerGcKeysDetail::seek_tombstone => GcKeysDetail::seek_tombstone,
             ServerGcKeysDetail::seek_for_prev_tombstone => GcKeysDetail::seek_for_prev_tombstone,
             ServerGcKeysDetail::raw_value_tombstone => GcKeysDetail::raw_value_tombstone,
+            ServerGcKeysDetail::bypass_resolved => GcKeysDetail::bypass_resolved,
+            ServerGcKeysDetail::readthrough => GcKeysDetail::readthrough,
+            ServerGcKeysDetail::readthrough_used => GcKeysDetail::readthrough_used,
+            ServerGcKeysDetail::readthrough_reread => GcKeysDetail::readthrough_reread,
         }
     }
 }
 
 make_static_metric! {
+    pub struct LockUpgradeConflictCounter: IntCounter {
+        "reason" => {
+            duplicate_in_flight,
+            second_upgrader,
+        },
+    }
+
     pub struct LockWaitQueueEntriesGauge: IntGauge {
         "type" => {
             waiters,
@@ -885,6 +900,21 @@ lazy_static! {
         "tikv_lock_wait_queue_entries_gauge_vec",
         "Statistics of the lock wait queue's state",
         &["type"]
+    )
+    .unwrap();
+
+    pub static ref LOCK_UPGRADE_CONFLICT_COUNTER_VEC: LockUpgradeConflictCounter = register_static_int_counter_vec!(
+        LockUpgradeConflictCounter,
+        "tikv_lock_upgrade_conflict_total",
+        "Total number of shared-lock upgrade conflicts by reason",
+        &["reason"]
+    )
+    .unwrap();
+
+    pub static ref SHARED_LOCK_HOLDER_COUNT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_shared_lock_holder_count",
+        "Holder count observed when writing a non-empty shared-lock wrapper",
+        exponential_buckets(1.0, 2.0, 16).unwrap()
     )
     .unwrap();
 

@@ -10,7 +10,7 @@ use online_config::{ConfigChange, ConfigManager, OnlineConfig};
 pub use raftstore::store::Config as RaftStoreConfig;
 use regex::Regex;
 use tikv_util::{
-    config::{self, ReadableDuration, ReadableSize, VersionTrack},
+    config::{self, ReadableDuration, ReadableSize, VersionTrack, cpu_tier_for_default_config},
     sys::SysQuota,
 };
 
@@ -25,14 +25,8 @@ const DEFAULT_STATUS_ADDR: &str = "127.0.0.1:20180";
 
 fn calculate_cpu_quota_base_num(cpu_quota: f64) -> usize {
     // Use 8c as the default quota unit for the limit calculations
-    const DEFAULT_CPU_QUOTA_UNIT: f64 = 8.0;
-    // For example, a 16-core TiDB X machine reserves one core for sidecars,
-    // leaving a 15-core quota for TiKV.
-    const RESERVED_CPU_CORES: f64 = 1.0;
-
-    // TiDB X reserves one machine core for sidecars. Add it back before applying
-    // the original floor-based tier calculation.
-    ((cpu_quota + RESERVED_CPU_CORES) / DEFAULT_CPU_QUOTA_UNIT).floor() as usize
+    const DEFAULT_CPU_QUOTA_UNIT: usize = 8;
+    cpu_tier_for_default_config(cpu_quota, DEFAULT_CPU_QUOTA_UNIT)
 }
 
 fn calculate_grpc_concurrency() -> usize {
@@ -67,6 +61,7 @@ const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;
 const DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS: usize = 4096;
 const DEFAULT_GRPC_CONNECTION_IDLE_SECS: u64 = 30 * 60;
+const DEFAULT_DFS_FILE_READ_CONCURRENCY: usize = 64;
 
 // Number of rows in each chunk.
 const DEFAULT_ENDPOINT_BATCH_ROW_LIMIT: usize = 64;
@@ -145,6 +140,9 @@ pub struct Config {
 
     #[online_config(skip)]
     pub status_thread_pool_size: usize,
+
+    /// Maximum number of concurrent `/dfs/<file_id>` read responses.
+    pub dfs_file_read_concurrency: usize,
 
     pub max_grpc_send_msg_len: i32,
 
@@ -305,6 +303,7 @@ impl Default for Config {
             status_addr: DEFAULT_STATUS_ADDR.to_owned(),
             advertise_status_addr: DEFAULT_ADVERTISE_LISTENING_ADDR.to_owned(),
             status_thread_pool_size: 2,
+            dfs_file_read_concurrency: DEFAULT_DFS_FILE_READ_CONCURRENCY,
             max_grpc_send_msg_len: DEFAULT_MAX_GRPC_SEND_MSG_LEN,
             raft_client_grpc_send_msg_buffer: 512 * 1024,
             raft_client_queue_size: 16384,
@@ -434,6 +433,7 @@ impl Config {
                 "grpc-memory-pool-quota",
                 self.grpc_memory_pool_quota.0 as usize,
             ),
+            ("dfs-file-read-concurrency", self.dfs_file_read_concurrency),
         ];
         for (label, value) in non_zero_entries {
             if value == 0 {

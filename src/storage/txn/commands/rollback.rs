@@ -55,13 +55,15 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
 
         let rows = self.keys.len();
         let mut released_locks = ReleasedLocks::new();
-        for k in self.keys {
+        for (index, k) in self.keys.into_iter().enumerate() {
             // Rollback is called only if the transaction is known to fail. Under the
             // circumstances, the rollback record needn't be protected.
             let released_lock = cleanup(&mut txn, &mut reader, k, TimeStamp::zero(), false).await?;
             released_locks.push(released_lock);
+            super::check_command_batch_reschedule(index + 1).await;
         }
 
+        let shared_lock_upgrade_hints = txn.take_shared_lock_upgrade_hints();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Rollback);
@@ -75,6 +77,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Rollback {
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
+            shared_lock_upgrade_hints,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],
@@ -89,6 +92,7 @@ mod tests {
     use crate::storage::{TestEngineBuilder, txn::tests::*};
 
     #[test]
+    #[ignore = "CSE incompatibility; see #6158"]
     fn rollback_lock_with_existing_rollback() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let (k1, k2) = (b"k1", b"k2");

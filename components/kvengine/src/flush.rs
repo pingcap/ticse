@@ -538,7 +538,7 @@ impl Engine {
                 encryption_key.clone(),
             );
             write_cf_builder.set_snap_version(m.get_snap_version());
-            let mut it = m.get_cf(WRITE_CF).new_iterator(false);
+            let mut it = m.get_cf(WRITE_CF).new_flush_iterator();
             it.seek(start);
             let mut last_key = vec![];
             while it.valid() {
@@ -582,7 +582,7 @@ impl Engine {
             if skl.is_empty() {
                 continue;
             }
-            let mut it = skl.new_iterator(false);
+            let mut it = skl.new_flush_iterator();
             // If CF is not managed, we only need to keep the latest version.
             let rc = !CF_MANAGED[cf];
             let mut prev_key = BytesMut::new();
@@ -783,8 +783,9 @@ pub(crate) struct ShardTaskManager {
     /// finished contains tasks that successfully flushed, but not yet notified
     /// to the meta listener.
     finished: HashMap<SnapVersion, kvenginepb::ChangeSet>,
-    /// The flush notified the meta listener but not yet committed.
-    notified: Option<kvenginepb::ChangeSet>,
+    /// The flush notified the meta listener but not yet committed. Boxed
+    /// because it's usually `None`, and the worker keeps one manager per shard.
+    notified: Option<Box<kvenginepb::ChangeSet>>,
     /// committed_snap_version is updated when the notified change set is
     /// committed in the raft group.
     committed_snap_version: SnapVersion,
@@ -877,11 +878,24 @@ impl ShardTaskManager {
         if let Some(task) = self.task_queue.front() {
             if let Some(cs) = self.finished.remove(&task.snap_version()) {
                 self.task_queue.pop_front();
-                self.notified = Some(cs.clone());
+                self.release_idle_buffers();
+                self.notified = Some(Box::new(cs.clone()));
                 return Some(cs);
             }
         }
         None
+    }
+
+    /// Frees the queues once they are drained. The worker keeps one manager
+    /// per shard, and most shards of a store with many small keyspaces are
+    /// idle, so retained capacity would cost memory for every shard.
+    fn release_idle_buffers(&mut self) {
+        if self.task_queue.is_empty() {
+            self.task_queue.shrink_to_fit();
+        }
+        if self.finished.is_empty() {
+            self.finished.shrink_to_fit();
+        }
     }
 }
 
@@ -949,5 +963,32 @@ mod tests {
             task.encryption_key_for_builder(),
             Err(Error::EncryptionKeyUnavailable(_))
         ));
+    }
+
+    #[test]
+    fn test_flush_task_manager_releases_drained_queues() {
+        let mem_table = CfTable::new();
+        mem_table.set_snap_version(SnapVersion::from(1));
+        let task = FlushTask {
+            id_ver: IdVer::new(10, 1),
+            range: ShardRange::new(&[], GLOBAL_SHARD_END_KEY),
+            normal: Some(mem_table),
+            initial: None,
+            encryption_state: pending_encryption_state(),
+        };
+        let mut task_manager = ShardTaskManager::new();
+        assert!(task_manager.enqueue_task(&task));
+
+        let res = FlushResult {
+            id_ver: task.id_ver,
+            snap_version: task.snap_version(),
+            term: task_manager.term,
+            res: Ok(kvenginepb::ChangeSet::default()),
+        };
+        let notified = task_manager.handle_flush_result(ShardTag::new(1, task.id_ver), res);
+        assert!(matches!(notified, Either::Left(Some(_))));
+        // An idle manager must not keep the capacity of its drained queues.
+        assert_eq!(task_manager.task_queue.capacity(), 0);
+        assert_eq!(task_manager.finished.capacity(), 0);
     }
 }

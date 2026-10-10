@@ -19,7 +19,7 @@
 
 
 # The prepare image avoid ruining the cache of the builder
-FROM amazonlinux:2023.5.20241001.1 as prepare
+FROM amazonlinux:2023.12.20260918.0 as prepare
 WORKDIR /tikv
 
 RUN yum install -y findutils
@@ -35,7 +35,7 @@ RUN for component in $(find . -type f -name 'Cargo.toml' -exec dirname {} \; | s
   ; done
 
 
-FROM amazonlinux:2023.5.20241001.1 as builder
+FROM amazonlinux:2023.12.20260918.0 as builder
 
 ARG GITHUB_TOKEN=
 ENV CARGO_NET_GIT_FETCH_WITH_CLI=true
@@ -95,8 +95,10 @@ COPY src/ ./src/
 # Build binaries now
 ARG GIT_FALLBACK="Unknown (no git or not git repo)"
 ARG GIT_HASH=${GIT_FALLBACK}
+ARG GIT_TAG
 ARG GIT_BRANCH=${GIT_FALLBACK}
 ENV TIKV_BUILD_GIT_HASH=${GIT_HASH}
+ENV TIKV_BUILD_GIT_TAG=${GIT_TAG}
 ENV TIKV_BUILD_GIT_BRANCH=${GIT_BRANCH}
 
 # Use --mount=type=cache for the dependencies. Ref: https://github.com/moby/buildkit/blob/v0.10/frontend/dockerfile/docs/syntax.md#run---mounttypecache
@@ -109,7 +111,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
   && cp /tikv/target/release/tikv-worker /tikv-worker
 
 # Export to a clean image
-FROM amazonlinux:2023.5.20241001.1
+FROM amazonlinux:2023.12.20260918.0
 
 RUN dnf update -y && dnf install -y procps-ng
 

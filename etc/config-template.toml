@@ -25,17 +25,20 @@
 # abort-on-panic = false
 
 ## Memory usage limit for the TiKV instance. Generally it's unnecessary to configure it
-## explicitly, in which case it will be set to 75% of total available system memory.
-## Considering the behavior of `block-cache.capacity`, it means 25% memory is reserved for
-## OS page cache.
+## explicitly, in which case it will be set to 75% of the process-visible memory quota.
+## The legacy value 0B is treated as omitted and uses the same derived default.
+## This leaves 25% memory for the OS and page cache. A percentage block-cache capacity is
+## independent of this limit, so reducing the cache does not reduce memory available to other
+## TiKV components.
 ##
 ## It's still unnecessary to configure it for deploying multiple TiKV nodes on a single
-## physical machine. It will be calculated as `5/3 * block-cache.capacity`.
+## physical machine when an absolute block-cache capacity is used. In that case it will be
+## calculated as `15/7 * block-cache.capacity`.
 ##
 ## For different system memory capacity, the default memory quota will be:
-## * system=8G    block-cache=3.6G    memory-usage-limit=6G   page-cache=2G.
-## * system=16G   block-cache=7.2G    memory-usage-limit=12G  page-cache=4G
-## * system=32G   block-cache=14.4G   memory-usage-limit=24G  page-cache=8G
+## * system=8G    block-cache=2.8G    memory-usage-limit=6G   page-cache=2G.
+## * system=16G   block-cache=5.6G    memory-usage-limit=12G  page-cache=4G
+## * system=32G   block-cache=11.2G   memory-usage-limit=24G  page-cache=8G
 ##
 ## So how can `memory-usage-limit` influence TiKV? When a TiKV's memory usage almost reaches
 ## this threshold, it can squeeze some internal components (e.g. evicting cached Raft entries)
@@ -149,8 +152,8 @@
 # use-tokio = false
 
 ## Whether to enable keyspace-level metrics for the YATP read pool.
-## Only effective with keyspace-fairness.enabled = true; otherwise ignored to
-## avoid creating one persistent metric series per keyspace.
+## This is independent of keyspace fairness and disabled by default to avoid
+## creating one persistent metric series per keyspace.
 # enable-yatp-keyspace-metrics = false
 
 [readpool.unified.keyspace-fairness]
@@ -178,7 +181,7 @@
 # use-wall-time = true
 
 ## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
-# max-tasks-per-keyspace = 2048
+# max-tasks-per-keyspace = 65536
 
 ## Wall time a read-pool task may poll before it cooperatively reschedules.
 ## A shorter slice lets a keyspace that is behind on virtual time reach the
@@ -249,6 +252,10 @@
 
 ## Set the maximum number of worker threads for the status report HTTP service.
 # status-thread-pool-size = 1
+
+## Maximum number of concurrent `/dfs/<file_id>` read responses.
+## This value can be updated online; excess requests return HTTP 503.
+# dfs-file-read-concurrency = 64
 
 ## Compression type for gRPC channel: none, deflate or gzip.
 # grpc-compression-type = "none"
@@ -331,8 +338,8 @@
 ## the BatchGet loop.
 # batch-get-fairness-checkpoint-keys = 32
 
-## Number of bottom-level CloudStore entries between cooperative checkpoints. Set to 0 to disable
-## checkpoints owned by CloudStore.
+## Number of physical iterator entries between cooperative checkpoints in bottom-level CloudStore
+## scans and the storage-backed KV ScanLock path. Set to 0 to disable checkpoints in both paths.
 # cloud-store-fair-cpu-checkpoint-entries = 512
 
 ## The number of slots in Scheduler latches, which controls write concurrency.
@@ -346,11 +353,30 @@
 ## named `sched-worker-pool` are busy.
 # scheduler-worker-pool-size = 4
 
+## Dedicated foreground write pool. Keyspace fairness requires separated YATP.
+# use-separated-scheduler-pool = true
+# scheduler-use-tokio = true
+
+## Per-keyspace queue and poll metrics for the separated YATP scheduler.
+## Independent of fairness; requires use-separated-scheduler-pool=true and
+## scheduler-use-tokio=false. Startup-only; off to limit metric cardinality.
+# scheduler-enable-yatp-keyspace-metrics = false
+
 ## Whether to run the entire storage-side transactional KvGet task on the read pool. This option
 ## can be updated online. Keyspace fairness takes precedence and always routes this task through
 ## the fair read pool. Read-pool admission can reject the task with ServerIsBusy when full. gRPC
 ## request decoding and response encoding are outside this task.
 # enable-get-in-read-pool = false
+
+## Online origin policies for read lock hints, evaluated before memory and persisted lock checks.
+## Rules: comma-separated `tidb`, `unknown`, or *; prefix ! to deny. Denials override allows,
+## regardless of order. Unsupported names are rejected. A nonempty deny-only list implicitly allows
+## all other origins.
+## "" denies all; "*" includes unset/unknown origins; "*,!unknown" excludes them.
+## Origin is client metadata, not authentication.
+## Updates apply to new requests; in-flight requests retain their original policy.
+# committed-locks-allowed-origins = "tidb"
+# resolved-locks-allowed-origins = "*"
 
 ## When the pending write bytes exceeds this threshold, the "scheduler too busy" error is displayed.
 # scheduler-pending-write-threshold = "100MB"
@@ -389,6 +415,13 @@
 ## Set it to 0 will cause no space is reserved at all. It's generally used for tests.
 # reserve-raft-space = "1GB"
 
+## Ingest and restore reject requests only when available space is below BOTH
+## thresholds. Percentages use the latest reported disk capacity after expansion.
+## Both settings are startup-only; setting either threshold to 0 disables this check.
+## The first setting also accepts an absolute size for compatibility.
+# low-space-threshold = "10%"
+# low-space-threshold-max = "200GiB"
+
 ## The maximum recovery time after rocksdb detects restorable background errors. When the data belonging
 ## to the data range is damaged, it will be reported to PD through heartbeat, and PD will add `remove-peer`
 ## operator to remove this damaged peer. When the damaged peer still exists in the current store, the
@@ -402,30 +435,40 @@
 # background-error-recovery-window = "1h"
 
 [storage.block-cache]
-## Whether to create a shared block cache for all RocksDB column families.
-##
-## Block cache is used by RocksDB to cache uncompressed blocks. Big block cache can speed up read.
-## It is recommended to turn on shared block cache. Since only the total cache size need to be
-## set, it is easier to config. In most cases it should be able to auto-balance cache usage
-## between column families with standard LRU algorithm.
-##
-## The rest of config in the storage.block-cache session is effective only when shared block cache
-## is on.
+## CSE uses one KVEngine block cache for data blocks, filters, and indexes.
+## `shared` is retained for compatibility with legacy RocksDB configurations; KVEngine always
+## uses one cache regardless of this value. When memory-usage-limit is omitted, setting this to
+## false only preserves the legacy per-column-family calculation for that limit. It does not
+## split or disable the KVEngine block cache.
 # shared = true
 
-## Size of the shared block cache. Normally it should be tuned to 30%-50% of system's total memory.
-## When the config is not set, it is decided by the sum of the following fields or their default
-## value:
-##   * rocksdb.defaultcf.block-cache-size or 25% of system's total memory
-##   * rocksdb.writecf.block-cache-size   or 15% of system's total memory
-##   * rocksdb.lockcf.block-cache-size    or  2% of system's total memory
-##   * raftdb.defaultcf.block-cache-size  or  2% of system's total memory
+## Capacity of the KVEngine block cache. It accepts either an absolute size such as "8GiB" or a
+## percentage of the process-visible memory quota such as "20%". Percentage capacities are
+## resolved when the configuration is applied; an existing cache is not automatically resized
+## after a later cgroup quota change. Normally this setting should be tuned according to the
+## workload. To deploy multiple TiKV nodes without per-process memory quotas on a single physical
+## machine, configure an absolute size to avoid overcommitting memory.
+## Percentage values must be finite, between 0% and 100% inclusive, and no larger than the
+## effective memory-usage-limit. KVEngine enforces a minimum capacity of 512 blocks (32MiB with
+## the default 64KiB block size); lower resolved capacities, including 0% and the legacy absolute
+## value 0B, are raised to that minimum. Set kvengine.block-cache-type to "none" at startup to
+## disable the cache. Absolute capacities retain their legacy validation behavior; operators are
+## responsible for keeping explicit fixed capacities within the process memory budget.
 ##
-## To deploy multiple TiKV nodes on a single physical machine, configure this parameter explicitly.
-## Otherwise, the OOM problem might occur in TiKV.
-##
-## If it's not set, 45% of available system memory will be used.
-# capacity = "1GB"
+## The default is 35% of the process-visible memory quota. The default memory-usage-limit
+## separately reserves 25% for the OS and page cache.
+# capacity = "35%"
+
+[storage.scheduler-keyspace-fairness]
+## Experimental fairness in the separated YATP write scheduler. All startup only.
+## Requires storage.use-separated-scheduler-pool=true and scheduler-use-tokio=false.
+## Independent of read-pool fairness and read CPU throttling.
+# enabled = false
+# use-wall-time = true
+## Per-poll reservation, reconciled to actual poll time. Range: 0..10000 us.
+# slice-precharge-us = 100
+## Cooperative poll slice: 100..100000 us; 0 selects queue-only fairness.
+# max-time-slice-us = 1000
 
 [storage.flow-control]
 ## Flow controller is used to throttle the write rate at scheduler level, aiming
@@ -450,6 +493,12 @@
 ## When the number of pending compaction bytes of kvdb reaches the threshold, the flow controller begins to 
 ## reject all write requests with `ServerIsBusy` error. 
 # hard-pending-compaction-bytes-limit = "1024GB"
+
+[storage.io-capacity]
+## Periodically publish provider-reported capacity and local-device mappings for
+## the volumes backing configured DATA and Raft paths. The observer does not
+## update I/O rate limits. This setting requires a restart.
+# enabled = true
 
 [storage.io-rate-limit]
 ## Maximum I/O bytes that this server can write to or read from disk (determined by mode)
@@ -521,6 +570,13 @@
 
 ## Store heartbeat tick interval for reporting to PD.
 # pd-store-heartbeat-tick-interval = "10s"
+
+## Enable background CMEK data-key auto rotation on this store. Requires restart.
+## Keep disabled for Starter; enable on all stores of Premium clusters that need it.
+## Keyspaces must also enable encryption and set a nonzero PD keyspace config
+## `encryption_meta_data_rotation_period`. When disabled, no auto-rotation tasks
+## or PD polling are started; manual encryption and rotation APIs remain available.
+# enable-cmek-auto-rotation = false
 
 ## The threshold of triggering Region split check.
 ## When Region size change exceeds this config, TiKV will check whether the Region should be split
@@ -1588,6 +1644,8 @@
 
 [import]
 ## Number of threads to handle RPC requests.
+## When omitted, the default is one thread per two process-visible CPU cores, using floor
+## division and limited to [1, 8]. An explicitly configured value overrides this default.
 # num-threads = 8
 
 ## Stream channel window size, stream will be blocked on channel full.
