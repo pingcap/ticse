@@ -154,6 +154,12 @@ const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
 
+fn config_for_logging(config: &TikvConfig) -> TikvConfig {
+    let mut log_config = config.clone();
+    log_config.dfs = config.dfs.redacted_for_logging();
+    log_config
+}
+
 /// Startup-fixed compatibility runtime for admission mechanisms that predate
 /// read-pool keyspace fairness.
 ///
@@ -681,9 +687,10 @@ impl TikvServer {
         // Init memory related settings.
         config.memory.init();
 
+        let log_config = config_for_logging(&config);
         info!(
             "using config";
-            "config" => serde_json::to_string(&config).unwrap(),
+            "config" => serde_json::to_string(&log_config).unwrap(),
         );
         if config.panic_when_unexpected_key_or_data {
             info!("panic-when-unexpected-key-or-data is on");
@@ -2316,6 +2323,34 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_startup_config_json_redacts_dfs_credentials() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_key_id = "server-s3-id-6503".to_string();
+        config.dfs.s3_secret_key = "server-s3-secret-6503".to_string();
+        config.dfs.s3_bucket = "server-bucket".to_string();
+        config.dfs.azure.connection_string = "server-azure-connection-6503".to_string();
+        config.dfs.azure.account_key = "server-azure-key-6503".to_string();
+
+        let log_json = serde_json::to_string(&config_for_logging(&config)).unwrap();
+        let original_json = serde_json::to_string(&config).unwrap();
+        for credential in [
+            &config.dfs.s3_key_id,
+            &config.dfs.s3_secret_key,
+            &config.dfs.azure.connection_string,
+            &config.dfs.azure.account_key,
+        ] {
+            assert!(!log_json.contains(credential));
+            assert!(original_json.contains(credential));
+        }
+        let logged: serde_json::Value = serde_json::from_str(&log_json).unwrap();
+        assert_eq!(logged["dfs"]["s3-key-id"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-secret-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["connection-string"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["account-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-bucket"], "server-bucket");
+    }
 
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {
