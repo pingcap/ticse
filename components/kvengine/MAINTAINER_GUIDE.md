@@ -1402,6 +1402,11 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- `ia.disk-cache-enabled` is a cloud-worker startup setting. When false, IA
+  remote reads and memory queues remain active, but existing local segment
+  files are not restored and new promotions stay memory-only. Existing files
+  are preserved for a later restart with disk caching enabled. The configured
+  memory capacity is split between the small and main queues in this mode.
 - `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and

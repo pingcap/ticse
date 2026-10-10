@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use tikv_util::{
     sys::thread::StdThreadBuildWrapper, time::UnixSecs, worker_pool::WorkerPoolHandle,
 };
@@ -24,7 +23,7 @@ use crate::ia::debug::*;
 use crate::{
     ia::{
         manager::SegmentDataContext,
-        types::{FileSegmentData, FileSegmentIdent},
+        types::{FileSegmentData, FileSegmentIdent, InMemSegmentData},
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
@@ -157,7 +156,12 @@ enum FifoTask {
     },
     TrimToCapacity,
     FinishRestore(Arc<AtomicBool>),
-    SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
+    SavedToMainStore(
+        FileSegmentIdent,
+        Arc<InMemSegmentData>,
+        bool,
+        Arc<()>, // task counter
+    ),
     Stop,
 
     #[cfg(any(test, feature = "testexport"))]
@@ -179,7 +183,7 @@ impl fmt::Debug for FifoTask {
                 .finish(),
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
-            FifoTask::SavedToMainStore(ident, _) => f
+            FifoTask::SavedToMainStore(ident, ..) => f
                 .debug_struct("SavedToMainStore")
                 .field("ident", ident)
                 .finish(),
@@ -245,8 +249,8 @@ impl S3Fifo {
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
-                FifoTask::SavedToMainStore(ident, _task_counter) => {
-                    self.post_move_item_to_store(ident);
+                FifoTask::SavedToMainStore(ident, expected_owner, succeeded, _task_counter) => {
+                    self.post_move_item_to_store(ident, expected_owner, succeeded);
                 }
                 FifoTask::Stop => {
                     break;
@@ -286,16 +290,23 @@ impl S3Fifo {
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertMain);
 
+        if !self.segment_data_ctx.disk_cache_enabled() {
+            self.queue_state.insert_main(ident);
+            self.trim_main_queue();
+            return;
+        }
+
         match self.segment_data_ctx.get_segment_data(ident) {
-            Some(FileSegmentData::InMem(_))
+            Some(FileSegmentData::InMem(data))
                 if ident.size() > self.queue_state.main_queue.capacity() as u64 =>
             {
                 // Do not write a segment that the main queue cannot retain.
-                self.segment_data_ctx.remove_segment_data(ident);
+                self.segment_data_ctx
+                    .remove_segment_data_if_owner(ident, &data);
                 return;
             }
             Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
+                self.spawn_save_to_main_store(ident, data);
             }
             Some(FileSegmentData::InStore) => {
                 // Restored files still need insertion and trimming to reclaim disk.
@@ -367,7 +378,7 @@ impl S3Fifo {
         let ctx = self.segment_data_ctx.clone();
         self.runtime.spawn_blocking(move || {
             for ident in idents {
-                let res = ctx.remove_from_main_store(ident);
+                let res = ctx.reconcile_main_store_after_removal(ident);
                 match &res {
                     Ok(Some(())) => {
                         debug!("remove from main store: done"; "ident" => %ident);
@@ -389,15 +400,20 @@ impl S3Fifo {
         });
     }
 
-    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
+    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, data: Arc<InMemSegmentData>) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
+        let data_owner = data.clone();
+        let bytes = data.bytes().clone();
         self.runtime.spawn_blocking(move || {
-            let res = ctx.save_to_main_store(ident, bytes);
+            let res = ctx.save_to_main_store_if_owner(ident, &data_owner, bytes);
             match &res {
-                Ok(()) => {
+                Ok(true) => {
                     debug!("save to main store: done"; "ident" => %ident);
+                }
+                Ok(false) => {
+                    debug!("save to main store: owner changed before save"; "ident" => %ident);
                 }
                 Err(err) => {
                     // The main store is full ?
@@ -413,28 +429,76 @@ impl S3Fifo {
             trace_segment_action(ident, SegmentAction::MoveToMainStore(res));
 
             // Hold the `task_counter` to help detecting there is another new task.
-            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(ident, task_counter)) {
+            if let Err(err) = task_tx.send(FifoTask::SavedToMainStore(
+                ident,
+                data_owner,
+                matches!(res, Ok(true)),
+                task_counter,
+            )) {
                 warn!("save to main store: send task failed"; "ident" => %ident, "err" => ?err);
             }
         });
     }
 
-    fn post_move_item_to_store(&self, ident: FileSegmentIdent) {
-        let res = self
-            .segment_data_ctx
-            .set_segment_data_from_mem_to_store(ident);
+    fn post_move_item_to_store(
+        &mut self,
+        ident: FileSegmentIdent,
+        expected_owner: Arc<InMemSegmentData>,
+        succeeded: bool,
+    ) {
+        let res = if succeeded {
+            self.segment_data_ctx
+                .set_segment_data_from_mem_to_store_if_owner(ident, &expected_owner)
+        } else {
+            Err(None)
+        };
         match &res {
             Ok(()) => {
                 debug!("post move item: done"; "ident" => %ident);
             }
-            Err(Some(FileSegmentData::InMem(_))) => unreachable!(),
+            Err(Some(FileSegmentData::InMem(_))) => {
+                warn!("move item: segment owner changed during save"; "ident" => %ident);
+                if succeeded {
+                    if let Some(FileSegmentData::InMem(data)) =
+                        self.segment_data_ctx.get_segment_data(ident)
+                    {
+                        self.spawn_save_to_main_store(ident, data);
+                    }
+                }
+            }
             Err(Some(FileSegmentData::InStore)) => {
                 warn!("post move item: duplicated, already in store"; "ident" => %ident);
             }
             Err(None) => {
-                // Aggressively remove from main store, as disk usage is more important.
-                warn!("move item: skip, segment has been evicted"; "ident" => %ident);
-                self.spawn_remove_from_main_store_batch(vec![ident]);
+                warn!("move item: stale save completion"; "ident" => %ident);
+                let removed = if !succeeded {
+                    self.segment_data_ctx
+                        .remove_segment_data_if_owner(ident, &expected_owner)
+                } else {
+                    false
+                };
+                if removed {
+                    self.queue_state.remove(ident);
+                } else {
+                    match self.segment_data_ctx.get_segment_data(ident) {
+                        Some(FileSegmentData::InMem(data))
+                            if !Arc::ptr_eq(&data, &expected_owner) =>
+                        {
+                            // A newer read can find the existing main-queue
+                            // entry and therefore not enqueue another
+                            // promotion. Retry its save explicitly after the
+                            // older save has completed.
+                            self.spawn_save_to_main_store(ident, data);
+                        }
+                        None if succeeded => {
+                            // Do not leave a completed stale save to be
+                            // restored after restart. Serialize removal with
+                            // same-key saves; a later save publishes its bytes.
+                            self.spawn_remove_from_main_store_batch(vec![ident]);
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
@@ -567,6 +631,17 @@ impl Queue {
         Some((ident, item))
     }
 
+    fn remove(&mut self, ident: FileSegmentIdent) -> bool {
+        let Some(item) = self.items.remove(&ident) else {
+            return false;
+        };
+        self.queue.retain(|queued| *queued != ident);
+        self.total_size
+            .fetch_sub(ident.size() as i64, Ordering::Relaxed);
+        drop(item);
+        true
+    }
+
     /// Pop item with `freq == 0`. Other items will decrease freq and push to
     /// queue again.
     fn pop_with_zero_freq(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
@@ -622,6 +697,11 @@ impl QueueState {
                     .get(ident)
                     .map(|item| (item, QueueItemPos::Main))
             })
+    }
+
+    fn remove(&mut self, ident: FileSegmentIdent) {
+        self.small_queue.remove(ident);
+        self.main_queue.remove(ident);
     }
 
     fn read(
@@ -737,6 +817,7 @@ impl QueueState {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use tikv_util::worker_pool::WorkerPool;
     use tokio::{
         runtime::Runtime,
@@ -1001,6 +1082,97 @@ mod tests {
 
         drop(fifo);
         drop(runtime);
+    }
+
+    #[test]
+    fn test_disk_cache_disabled_keeps_hot_segments_in_memory() {
+        let runtime = Runtime::new().unwrap();
+        let segment_data_ctx = SegmentDataContext::new_for_test_with_disk_cache(false);
+        let memory_budget = 2;
+        let small_cap = memory_budget / 2;
+        let main_cap = memory_budget - small_cap;
+        let mut fifo = S3FifoHandle::new(
+            Arc::new(AtomicI64::new(small_cap)),
+            Arc::new(AtomicI64::new(main_cap)),
+            1,
+            Duration::ZERO,
+            WorkerPool::from(runtime.handle().clone()).handle(),
+            segment_data_ctx.clone(),
+        );
+        let hot = test_ident(100);
+        let incoming = test_ident(101);
+        insert_in_mem_segment(&segment_data_ctx, hot);
+        insert_in_mem_segment(&segment_data_ctx, incoming);
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(hot, false).unwrap();
+        fifo.read(hot, false).unwrap();
+        fifo.read(incoming, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        assert_eq!(
+            runtime.block_on(fifo.get_item(hot)).unwrap().unwrap().pos,
+            QueueItemPos::Main
+        );
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(hot),
+            Some(FileSegmentData::InMem(_))
+        ));
+        assert!(runtime.block_on(fifo.get_item(incoming)).unwrap().is_some());
+        fifo.stop();
+    }
+
+    #[test]
+    fn test_failed_save_completion_removes_only_its_owner() {
+        let runtime = Runtime::new().unwrap();
+        let (mut fifo, ctx) = test_fifo(&runtime, 4, 4);
+        let ident = test_ident(200);
+        insert_in_mem_segment(&ctx, ident);
+        let Some(FileSegmentData::InMem(old_owner)) = ctx.get_segment_data(ident) else {
+            unreachable!()
+        };
+        fifo.read(ident, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        fifo.task_tx
+            .send(FifoTask::SavedToMainStore(
+                ident,
+                old_owner.clone(),
+                false,
+                Arc::new(()),
+            ))
+            .unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+        assert!(ctx.get_segment_data(ident).is_none());
+        assert!(runtime.block_on(fifo.get_item(ident)).unwrap().is_none());
+
+        let replaced = test_ident(201);
+        insert_in_mem_segment(&ctx, replaced);
+        let Some(FileSegmentData::InMem(old_owner)) = ctx.get_segment_data(replaced) else {
+            unreachable!()
+        };
+        fifo.read(replaced, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+        insert_in_mem_segment(&ctx, replaced);
+        let Some(FileSegmentData::InMem(new_owner)) = ctx.get_segment_data(replaced) else {
+            unreachable!()
+        };
+        fifo.task_tx
+            .send(FifoTask::SavedToMainStore(
+                replaced,
+                old_owner,
+                false,
+                Arc::new(()),
+            ))
+            .unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+        assert!(matches!(
+            ctx.get_segment_data(replaced),
+            Some(FileSegmentData::InStore)
+        ));
+        let saved = ctx.read_from_main_store(replaced).unwrap().unwrap();
+        assert_eq!(saved, new_owner.bytes().clone());
+        fifo.stop();
     }
 
     #[test]

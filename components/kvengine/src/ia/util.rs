@@ -386,6 +386,7 @@ impl IaCapacity {
 #[derive(Default)]
 pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
+    disk_cache_enabled: Option<bool>,
     segment_size: Option<i64>,
     freq_update_interval: Option<Duration>,
     dfs_concurrency: Option<usize>,
@@ -410,6 +411,11 @@ pub struct IaManagerOptionsBuilder {
 impl IaManagerOptionsBuilder {
     pub fn capacity(mut self, capacity: IaCapacity) -> Self {
         self.capacity = Some(capacity);
+        self
+    }
+
+    pub fn disk_cache_enabled(mut self, enabled: bool) -> Self {
+        self.disk_cache_enabled = Some(enabled);
         self
     }
 
@@ -570,6 +576,7 @@ impl IaManagerOptionsBuilder {
             mem_cap: mem_cap.into(),
             disk_cap: disk_cap.into(),
             main_store_paths,
+            disk_cache_enabled: self.disk_cache_enabled.unwrap_or(true),
             segment_size,
             freq_update_interval,
             dfs_concurrency,
@@ -608,6 +615,10 @@ impl IaManagerOptionsBuilder {
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
     pub mem_cap: AbsoluteOrPercentSize,
+    /// Enable the local disk tier for IA segments. This is read at startup;
+    /// changing it requires restarting the worker.
+    #[online_config(skip)]
+    pub disk_cache_enabled: bool,
     /// Absolute values cap IA cache bytes. Percentages use the filesystem
     /// total; ready dynamic managers subtract estimated non-IA usage from
     /// that budget.
@@ -655,6 +666,7 @@ impl Default for IaConfig {
     fn default() -> Self {
         Self {
             mem_cap: AbsoluteOrPercentSize::Percent(15.0),
+            disk_cache_enabled: true,
             disk_cap: AbsoluteOrPercentSize::Percent(90.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
             freq_update_interval: ReadableDuration(IA_FREQ_UPDATE_INTERVAL_DEF),
@@ -689,6 +701,7 @@ impl IaConfig {
         };
         IaManagerOptionsBuilder::default()
             .capacity(cap)
+            .disk_cache_enabled(self.disk_cache_enabled)
             .segment_size(self.segment_size)
             .freq_update_interval(self.freq_update_interval.0)
             .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
@@ -858,6 +871,7 @@ mod tests {
             ((total - options.mem_cap.load()) as u64).into()
         );
         assert!(options.main_store_paths.is_empty());
+        assert!(options.disk_cache_enabled);
 
         let temp_dir = TempDir::new().unwrap();
         let segment_path = temp_dir.path().join("missing/segments");

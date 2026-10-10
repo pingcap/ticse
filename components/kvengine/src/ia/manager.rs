@@ -19,6 +19,7 @@ use std::{
 use bytes::{Buf, BufMut, Bytes};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
@@ -41,8 +42,8 @@ use crate::{
         queue::S3FifoHandle,
         transition::TransitionLimiter,
         types::{
-            FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
-            SegmentHandle, TableMetaInfo,
+            FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, InMemSegmentData,
+            LocalSegmentMap, SegmentHandle, TableMetaInfo,
         },
         util::{LocalStore, new_local_store},
     },
@@ -250,6 +251,8 @@ pub struct IaManagerOptions {
     /// Raw disk limit, resolved against each fresh filesystem sample.
     pub disk_cap: AtomicCell<AbsoluteOrPercentSize>,
     pub main_store_paths: Vec<PathBuf>,
+    /// Whether this manager uses the local disk segment tier.
+    pub disk_cache_enabled: bool,
     pub segment_size: i64,
 
     /// The minimum interval to update "freq" counter in queue.
@@ -365,12 +368,23 @@ impl IaManager {
             }
         }
         let small_queue_max_cap = opts.mem_cap.load();
-        let (total, available) = match opts.disk_cap.load() {
-            AbsoluteOrPercentSize::Abs(_) => (0, 0),
-            AbsoluteOrPercentSize::Percent(_) => disk::get_disks_stats(&opts.main_store_paths)
-                .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
+        let (total, available) = if !opts.disk_cache_enabled {
+            (0, 0)
+        } else {
+            match opts.disk_cap.load() {
+                AbsoluteOrPercentSize::Abs(_) => (0, 0),
+                AbsoluteOrPercentSize::Percent(_) => disk::get_disks_stats(&opts.main_store_paths)
+                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
+            }
         };
-        let main_queue_max_cap = opts.main_queue_max_cap(total, available, None)?;
+        let main_queue_max_cap = if opts.disk_cache_enabled {
+            opts.main_queue_max_cap(total, available, None)?
+        } else {
+            // In memory-only mode the main queue still owns hot items after
+            // promotion. Bound it by the configured memory budget instead of
+            // deriving a zero capacity from the disk budget.
+            small_queue_max_cap
+        };
 
         info!("create IA manager"; "opts" => ?opts);
         let io_limiter = IaIoRateLimiter::new(
@@ -388,13 +402,22 @@ impl IaManager {
             opts.fd_cache_capacity,
             io_limiter.clone(),
         );
+        let disk_cache_enabled = opts.disk_cache_enabled;
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
             main_store: main_store.clone(),
+            disk_cache_enabled,
+            save_locks: Arc::new((0..64).map(|_| Mutex::new(())).collect()),
         };
 
-        let (small_queue_cap, main_queue_cap) = if opts.dynamic_capacity {
+        let (small_queue_cap, main_queue_cap) = if !opts.disk_cache_enabled {
+            // Both queues contain memory-backed entries in this mode. Split
+            // the configured memory budget between them instead of counting
+            // the full cap twice.
+            let small_cap = small_queue_max_cap / 2;
+            (small_cap, small_queue_max_cap - small_cap)
+        } else if opts.dynamic_capacity {
             (
                 small_queue_capacity_floor(opts.segment_size).min(small_queue_max_cap),
                 (opts.segment_size * MAIN_QUEUE_MIN_SEGMENT_COUNT).min(main_queue_max_cap),
@@ -536,6 +559,15 @@ impl IaManagerCore {
     }
 
     fn init(&self, main_queue_max_cap: i64) -> Result<()> {
+        if !self.opts.disk_cache_enabled {
+            // Keep the memory queue ready without touching preserved local
+            // files; a later restart can restore them if disk caching returns.
+            self.fifo.finish_restore()?;
+            ENGINE_IA_MAIN_QUEUE_CAPACITY.set(self.main_queue_cap.load(Ordering::Relaxed));
+            ENGINE_IA_SMALL_QUEUE_CAPACITY.set(self.small_queue_cap.load(Ordering::Relaxed));
+            ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY.set(self.local_segment_memory_cap());
+            return Ok(());
+        }
         if let Some(path) = self.main_store.main_paths().first() {
             match Manifest::read_from_path(path) {
                 Ok(Some(manifest)) => {
@@ -1385,15 +1417,23 @@ impl SegmentDataContext {
 pub(crate) struct SegmentDataContext {
     segments: Arc<LocalSegmentMap>,
     main_store: Arc<dyn LocalStore>,
+    disk_cache_enabled: bool,
+    save_locks: Arc<Vec<Mutex<()>>>,
 }
 
 impl SegmentDataContext {
     #[inline]
-    pub(crate) fn set_segment_data_from_mem_to_store(
+    pub(crate) fn disk_cache_enabled(&self) -> bool {
+        self.disk_cache_enabled
+    }
+    #[inline]
+    pub(crate) fn set_segment_data_from_mem_to_store_if_owner(
         &self,
         ident: FileSegmentIdent,
+        expected_owner: &Arc<InMemSegmentData>,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.segments.set_segment_data_from_mem_to_store(ident)
+        self.segments
+            .set_segment_data_from_mem_to_store_if_owner(ident, Some(expected_owner))
     }
 
     #[inline]
@@ -1407,15 +1447,66 @@ impl SegmentDataContext {
     }
 
     #[inline]
+    pub(crate) fn remove_segment_data_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: &Arc<InMemSegmentData>,
+    ) -> bool {
+        self.segments.remove_if_owner(ident, expected_owner)
+    }
+
+    #[inline]
     pub(crate) fn remove_from_main_store(&self, ident: FileSegmentIdent) -> Result<Option<()>> {
         self.main_store
             .remove(ident.file_id, &ident.local_filename())
     }
 
+    pub(crate) fn reconcile_main_store_after_removal(
+        &self,
+        ident: FileSegmentIdent,
+    ) -> Result<Option<()>> {
+        let stripe = ident.fingerprint() as usize % self.save_locks.len();
+        let _guard = self.save_locks[stripe].lock();
+        match self.get_segment_data(ident) {
+            Some(FileSegmentData::InMem(data)) if self.disk_cache_enabled => self
+                .main_store
+                .save(ident.file_id, &ident.local_filename(), data.bytes().clone())
+                .map(|_| Some(())),
+            Some(FileSegmentData::InMem(_)) | Some(FileSegmentData::InStore) => Ok(None),
+            None => self.remove_from_main_store(ident),
+        }
+    }
+
     #[inline]
+    pub(crate) fn save_to_main_store_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: &Arc<InMemSegmentData>,
+        bytes: Bytes,
+    ) -> Result<bool> {
+        let stripe = ident.fingerprint() as usize % self.save_locks.len();
+        let _guard = self.save_locks[stripe].lock();
+        if !matches!(
+            self.get_segment_data(ident),
+            Some(FileSegmentData::InMem(data)) if Arc::ptr_eq(&data, expected_owner)
+        ) {
+            return Ok(false);
+        }
+        self.main_store
+            .save(ident.file_id, &ident.local_filename(), bytes)?;
+        Ok(true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) -> Result<()> {
         self.main_store
             .save(ident.file_id, &ident.local_filename(), bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_from_main_store(&self, ident: FileSegmentIdent) -> Result<Option<Bytes>> {
+        self.main_store
+            .read(ident.file_id, &ident.local_filename(), 0, ident.size())
     }
 
     #[cfg(test)]
@@ -1423,6 +1514,16 @@ impl SegmentDataContext {
         Self {
             main_store: Arc::new(crate::ia::util::LocalMemoryStore::default()),
             segments: Arc::new(LocalSegmentMap::default()),
+            disk_cache_enabled: true,
+            save_locks: Arc::new((0..64).map(|_| Mutex::new(())).collect()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_disk_cache(enabled: bool) -> Self {
+        Self {
+            disk_cache_enabled: enabled,
+            ..Self::new_for_test()
         }
     }
 }
@@ -1496,7 +1597,7 @@ pub mod tests {
         dfs::{InMemFs, Options},
         ia::{
             queue::QueueItemPos,
-            util::{IaCapacity, IaManagerOptionsBuilder},
+            util::{IaCapacity, IaConfig, IaManagerOptionsBuilder},
         },
     };
 
@@ -1601,6 +1702,67 @@ pub mod tests {
         let mgr = IaManager::new(options, fs.clone(), None, runtime.into()).unwrap();
         assert_eq!(mgr.core.local_segment_memory_cap(), 128);
         (mgr, fs, reads)
+    }
+
+    #[test]
+    fn test_disk_disabled_manager_splits_configured_memory_budget() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut config = IaConfig::default();
+        config.mem_cap = 1024_u64.into();
+        config.disk_cache_enabled = false;
+        let options = config.to_manager_options(vec![]).unwrap();
+        let configured_memory = options.mem_cap.load();
+        let manager =
+            IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
+
+        assert_eq!(
+            manager.core.small_queue_cap.load(Ordering::Relaxed)
+                + manager.core.main_queue_cap.load(Ordering::Relaxed),
+            configured_memory
+        );
+        assert!(manager.core.main_queue_cap.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn test_stale_segment_cleanup_preserves_new_owner_bytes() {
+        let ctx = SegmentDataContext::new_for_test();
+        let ident = FileSegmentIdent::new(1, 0, 1);
+        let memory = Arc::new(Semaphore::new(2));
+        let old_permit = memory.clone().try_acquire_owned().unwrap();
+        let FileSegmentData::InMem(old) =
+            FileSegmentData::in_memory(Bytes::from_static(b"o"), old_permit)
+        else {
+            unreachable!()
+        };
+        ctx.set_segment_data_for_test(ident, FileSegmentData::InMem(old.clone()));
+        assert!(
+            ctx.save_to_main_store_if_owner(ident, &old, old.bytes().clone())
+                .unwrap()
+        );
+
+        let new_permit = memory.try_acquire_owned().unwrap();
+        let FileSegmentData::InMem(new) =
+            FileSegmentData::in_memory(Bytes::from_static(b"n"), new_permit)
+        else {
+            unreachable!()
+        };
+        ctx.set_segment_data_for_test(ident, FileSegmentData::InMem(new));
+        assert!(
+            !ctx.save_to_main_store_if_owner(ident, &old, old.bytes().clone())
+                .unwrap()
+        );
+        ctx.reconcile_main_store_after_removal(ident).unwrap();
+
+        let saved = ctx
+            .main_store
+            .read(ident.file_id, &ident.local_filename(), 0, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved, Bytes::from_static(b"n"));
     }
 
     async fn wait_remote_read_admission(

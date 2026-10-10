@@ -646,6 +646,7 @@ fn create_ia_ctx(
             .to_manager_options(vec![segment_path])
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
+        opts.disk_cache_enabled = config.ia.disk_cache_enabled;
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;

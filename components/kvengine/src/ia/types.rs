@@ -205,15 +205,17 @@ impl LocalSegmentMap {
         prev
     }
 
-    pub(crate) fn set_segment_data_from_mem_to_store(
+    pub(crate) fn set_segment_data_from_mem_to_store_if_owner(
         &self,
         ident: FileSegmentIdent,
+        expected_owner: Option<&Arc<InMemSegmentData>>,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
         // Keep the InMem -> InStore transition atomic under DashMap's entry
         // guard, and do not expose the guard to callers that may perform IO.
         match self.core.entry(ident) {
             Entry::Occupied(mut entry) => {
-                if !matches!(entry.get(), FileSegmentData::InMem(_)) {
+                if !matches!(entry.get(), FileSegmentData::InMem(data) if expected_owner.is_none_or(|owner| Arc::ptr_eq(data, owner)))
+                {
                     return Err(Some(entry.get().clone()));
                 }
 
@@ -230,6 +232,34 @@ impl LocalSegmentMap {
                 Ok(())
             }
             Entry::Vacant(_) => Err(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_segment_data_from_mem_to_store(
+        &self,
+        ident: FileSegmentIdent,
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        self.set_segment_data_from_mem_to_store_if_owner(ident, None)
+    }
+
+    pub(crate) fn remove_if_owner(
+        &self,
+        ident: FileSegmentIdent,
+        expected_owner: &Arc<InMemSegmentData>,
+    ) -> bool {
+        match self.core.entry(ident) {
+            Entry::Occupied(entry) if matches!(entry.get(), FileSegmentData::InMem(data) if Arc::ptr_eq(data, expected_owner)) =>
+            {
+                let (_, removed) = entry.remove_entry();
+                self.update_memory_size(-removed.memory_size());
+
+                #[cfg(feature = "debug-trace-ia-segments")]
+                trace_remove_segment_data(ident, Some(&removed));
+
+                true
+            }
+            Entry::Occupied(_) | Entry::Vacant(_) => false,
         }
     }
 
@@ -438,5 +468,32 @@ mod tests {
         segments.set_segment_data_from_mem_to_store(ident).unwrap();
         assert_eq!(segments.memory_size(), 0);
         let _permit = semaphore.try_acquire_many_owned(10).unwrap();
+    }
+
+    #[test]
+    fn test_owner_guard_preserves_replaced_segment() {
+        let segments = LocalSegmentMap::default();
+        let ident = FileSegmentIdent::new(1, 0, 10);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(20));
+        let old_permit = semaphore.clone().try_acquire_many_owned(10).unwrap();
+        let old = Arc::new(InMemSegmentData::new(Bytes::from(vec![1; 10]), old_permit));
+        let old_owner = old.clone();
+        segments.set_segment_data(ident, FileSegmentData::InMem(old));
+
+        let new_permit = semaphore.clone().try_acquire_many_owned(10).unwrap();
+        let new = Arc::new(InMemSegmentData::new(Bytes::from(vec![2; 10]), new_permit));
+        segments.set_segment_data(ident, FileSegmentData::InMem(new.clone()));
+
+        assert!(!segments.remove_if_owner(ident, &old_owner));
+        assert!(
+            segments
+                .set_segment_data_from_mem_to_store_if_owner(ident, Some(&old_owner))
+                .is_err()
+        );
+        assert!(matches!(
+            segments.get_segment(ident),
+            Some(FileSegmentData::InMem(data)) if Arc::ptr_eq(&data, &new)
+        ));
+        assert_eq!(segments.memory_size(), 10);
     }
 }

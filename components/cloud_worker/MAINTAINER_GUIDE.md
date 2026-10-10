@@ -186,6 +186,10 @@ IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
   `data_dir` is set, and IA mem/disk caps are non-zero.
 - This avoids IA overhead when the worker is not serving cop requests.
+- `ia.disk-cache-enabled` is startup-only and requires a worker restart.
+  Disabling it keeps remote reads and memory caching active, skips local
+  segment restoration and disk writes, and preserves local segment files for
+  a later restart with disk caching enabled.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch
