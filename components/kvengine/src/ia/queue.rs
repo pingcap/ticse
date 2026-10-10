@@ -632,13 +632,12 @@ impl Queue {
     }
 
     fn remove(&mut self, ident: FileSegmentIdent) -> bool {
-        let Some(item) = self.items.remove(&ident) else {
+        if self.items.remove(&ident).is_none() {
             return false;
-        };
+        }
         self.queue.retain(|queued| *queued != ident);
         self.total_size
             .fetch_sub(ident.size() as i64, Ordering::Relaxed);
-        drop(item);
         true
     }
 
