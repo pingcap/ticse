@@ -1250,6 +1250,21 @@ impl Config {
             if self.cop_cache_size.0 == 0 {
                 return Err("cop-cache-size must be greater than zero".into());
             }
+            let reserved_cache_capacity =
+                self.cop_cache_size
+                    .0
+                    .saturating_add(if self.is_remote_cop_enabled() {
+                        self.cop_block_cache_size.0
+                    } else {
+                        0
+                    });
+            let memory_upper_threshold = self.memory_upper_threshold.as_memory_size();
+            if reserved_cache_capacity >= memory_upper_threshold {
+                return Err(format!(
+                    "cop-cache-size plus cop-block-cache-size ({reserved_cache_capacity}) must be smaller than memory-upper-threshold ({memory_upper_threshold})"
+                )
+                .into());
+            }
             if self.dfs.backend.eq_ignore_ascii_case("azure") {
                 return Err(
                     "cop-cache-policy=cachefs is unsupported with the Azure DFS backend".into(),
@@ -1304,6 +1319,11 @@ mod tests {
         assert_eq!(parsed, config);
 
         config.cop_cache_size = ReadableSize(0);
+        assert!(config.validate().is_err());
+
+        config.cop_cache_size = ReadableSize::gb(1);
+        config.cop_block_cache_size = ReadableSize::gb(1);
+        config.memory_upper_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::gb(2));
         assert!(config.validate().is_err());
     }
 

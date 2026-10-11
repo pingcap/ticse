@@ -153,6 +153,20 @@ impl Dfs for RemoteCachedDfs {
         self.inner.read_file(file_id, opts).await
     }
 
+    async fn read_file_with_size_hint(
+        &self,
+        file_id: u64,
+        file_size: u64,
+        opts: Options,
+    ) -> crate::dfs::Result<Bytes> {
+        if let Some(data) = self.try_read_remote_cache(file_id, opts).await {
+            return Ok(data);
+        }
+        self.inner
+            .read_file_with_size_hint(file_id, file_size, opts)
+            .await
+    }
+
     async fn create(&self, _: u64, _: Bytes, _: Options) -> crate::dfs::Result<()> {
         unreachable!()
     }
