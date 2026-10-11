@@ -187,8 +187,8 @@ IA enablement (conceptual):
   `data_dir` is set, and IA mem/disk caps are non-zero.
 - This avoids IA overhead when the worker is not serving cop requests.
 - `cop-cache-policy=cachefs` is startup-only. It disables IA entirely and
-  wraps the worker DFS in `CacheFs`, so remote cop reads use the bounded
-  whole-object cache instead of IA's segment queues or local disk tier.
+  wraps only the remote cop snapshot DFS in `CacheFs`, so cop reads use the
+  bounded whole-object cache instead of IA's segment queues or local disk tier.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch

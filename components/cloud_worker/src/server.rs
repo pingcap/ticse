@@ -89,6 +89,7 @@ pub(crate) struct Context {
     pub checksum_type: ChecksumType,
     pub thread_pool: tokio::runtime::Handle,
     pub dfs: Arc<dyn Dfs>,
+    pub cop_cache_dfs: Option<Arc<dyn Dfs>>,
     pub load_manager: Arc<LoadDataManager>,
     pub br_manager: Arc<NativeBrManager>,
     pub rep_scheduler: Option<ReplicationScheduler>,
@@ -118,15 +119,19 @@ pub(crate) struct Context {
 
 impl Context {
     pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
+        let cop_dfs = self
+            .cop_cache_dfs
+            .clone()
+            .unwrap_or_else(|| self.dfs.clone());
         let dfs: Arc<dyn dfs::Dfs> = if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
             Arc::new(dfs::RemoteCachedDfs::new(
-                self.dfs.clone(),
+                cop_dfs,
                 dfs_cache_addr.to_string(),
                 self.http_client.clone(),
                 self.remote_cache_ttl,
             ))
         } else {
-            self.dfs.clone()
+            cop_dfs
         };
         let prepare_type = if self.read_columnar {
             PrepareType::All

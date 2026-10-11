@@ -220,13 +220,14 @@ fn start_server_impl(
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let base_dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
-    let dfs = match config.cop_cache_policy {
-        CopCachePolicy::Ia => base_dfs,
-        CopCachePolicy::Cachefs => Arc::new(
-            kvengine::dfs::CacheFs::new(config.cop_cache_size.0, base_dfs)
+    let cop_cache_dfs = match config.cop_cache_policy {
+        CopCachePolicy::Ia => None,
+        CopCachePolicy::Cachefs => Some(Arc::new(
+            kvengine::dfs::CacheFs::new(config.cop_cache_size.0, base_dfs.clone())
                 .expect("create CacheFs failed"),
-        ) as Arc<dyn kvengine::dfs::Dfs>,
+        ) as Arc<dyn kvengine::dfs::Dfs>),
     };
+    let dfs = base_dfs;
 
     init_keyspace_manager(pd.clone(), &config.pd);
 
@@ -465,6 +466,7 @@ fn start_server_impl(
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
         dfs: dfs.clone(),
+        cop_cache_dfs,
         pd: pd.clone(),
         load_manager: load_manager.clone(),
         br_manager,
