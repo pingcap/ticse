@@ -220,10 +220,10 @@ fn start_server_impl(
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let base_dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
-    let dfs = match config.ia_cache_policy {
-        IaCachePolicy::Ia => base_dfs,
-        IaCachePolicy::Cachefs => Arc::new(
-            kvengine::dfs::CacheFs::new(config.ia_cachefs_capacity.0, base_dfs)
+    let dfs = match config.cop_cache_policy {
+        CopCachePolicy::Ia => base_dfs,
+        CopCachePolicy::Cachefs => Arc::new(
+            kvengine::dfs::CacheFs::new(config.cop_cache_size.0, base_dfs)
                 .expect("create CacheFs failed"),
         ) as Arc<dyn kvengine::dfs::Dfs>,
     };
@@ -646,11 +646,11 @@ fn create_ia_ctx(
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
         let segment_path = ia_path.join("segment");
-        if config.ia_cache_policy == IaCachePolicy::Ia {
+        if config.cop_cache_policy == CopCachePolicy::Ia {
             fs::create_dir_all(&segment_path)
                 .map_err(|err| format!("create segment path failed: {err:?}"))?;
         }
-        let local_paths = if config.ia_cache_policy == IaCachePolicy::Ia {
+        let local_paths = if config.cop_cache_policy == CopCachePolicy::Ia {
             vec![segment_path]
         } else {
             vec![]
@@ -660,7 +660,7 @@ fn create_ia_ctx(
             .to_manager_options(local_paths)
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
-        if config.ia_cache_policy == IaCachePolicy::Cachefs {
+        if config.cop_cache_policy == CopCachePolicy::Cachefs {
             opts.disk_cap
                 .store(tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize(
                     0,
@@ -1009,7 +1009,7 @@ extern crate serde_derive;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum IaCachePolicy {
+pub enum CopCachePolicy {
     #[default]
     Ia,
     Cachefs,
@@ -1093,10 +1093,10 @@ pub struct Config {
     /// raise this.
     pub strict_file_memory_quota_wait_timeout: ReadableDuration,
 
-    /// Startup-only IA remote-cache policy.
-    pub ia_cache_policy: IaCachePolicy,
+    /// Startup-only coprocessor cache policy.
+    pub cop_cache_policy: CopCachePolicy,
     /// Byte capacity of the process-local CacheFs.
-    pub ia_cachefs_capacity: ReadableSize,
+    pub cop_cache_size: ReadableSize,
 
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
@@ -1163,8 +1163,8 @@ impl Default for Config {
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
             ia: IaConfig::disabled(),
-            ia_cache_policy: IaCachePolicy::Ia,
-            ia_cachefs_capacity: ReadableSize::gb(1),
+            cop_cache_policy: CopCachePolicy::Ia,
+            cop_cache_size: ReadableSize::gb(1),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
@@ -1244,13 +1244,13 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        if self.ia_cache_policy == IaCachePolicy::Cachefs {
-            if self.ia_cachefs_capacity.0 == 0 {
-                return Err("ia-cachefs-capacity must be greater than zero".into());
+        if self.cop_cache_policy == CopCachePolicy::Cachefs {
+            if self.cop_cache_size.0 == 0 {
+                return Err("cop-cache-size must be greater than zero".into());
             }
             if self.dfs.backend.eq_ignore_ascii_case("azure") {
                 return Err(
-                    "ia-cache-policy=cachefs is unsupported with the Azure DFS backend".into(),
+                    "cop-cache-policy=cachefs is unsupported with the Azure DFS backend".into(),
                 );
             }
         }
@@ -1265,7 +1265,7 @@ impl Config {
         self.is_remote_cop_enabled()
             && !self.data_dir.is_empty()
             && !self.ia.mem_cap.is_zero()
-            && (self.ia_cache_policy == IaCachePolicy::Cachefs || !self.ia.disk_cap.is_zero())
+            && (self.cop_cache_policy == CopCachePolicy::Cachefs || !self.ia.disk_cap.is_zero())
     }
 }
 
@@ -1294,13 +1294,13 @@ mod tests {
     #[test]
     fn test_cachefs_policy_roundtrips_and_validates() {
         let mut config = Config::default();
-        config.ia_cache_policy = IaCachePolicy::Cachefs;
-        config.ia_cachefs_capacity = ReadableSize::mb(64);
+        config.cop_cache_policy = CopCachePolicy::Cachefs;
+        config.cop_cache_size = ReadableSize::mb(64);
         let serialized = toml::to_string(&config).unwrap();
         let parsed: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(parsed, config);
 
-        config.ia_cachefs_capacity = ReadableSize(0);
+        config.cop_cache_size = ReadableSize(0);
         assert!(config.validate().is_err());
     }
 
@@ -1314,8 +1314,8 @@ mod tests {
         config.ia.mem_cap = 4_u64.into();
         config.ia.disk_cap = 0_u64.into();
         config.ia.segment_size = 1;
-        config.ia_cache_policy = IaCachePolicy::Cachefs;
-        config.ia_cachefs_capacity = ReadableSize::mb(64);
+        config.cop_cache_policy = CopCachePolicy::Cachefs;
+        config.cop_cache_size = ReadableSize::mb(64);
 
         let ia_ctx = create_ia_ctx(
             &config,

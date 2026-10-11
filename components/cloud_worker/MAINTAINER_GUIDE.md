@@ -186,7 +186,7 @@ IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
   `data_dir` is set, and IA mem/disk caps are non-zero.
 - This avoids IA overhead when the worker is not serving cop requests.
-- `ia-cache-policy=cachefs` is startup-only. It wraps the worker DFS in
+- `cop-cache-policy=cachefs` is startup-only. It wraps the worker DFS in
   `CacheFs`, skips local IA segment paths, and keeps remote reads in memory.
 
 --------------------------------------------------------------------------
