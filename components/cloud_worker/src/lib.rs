@@ -365,21 +365,29 @@ fn start_server_impl(
     // could sum past pod RSS limit and OOM under cop full-scan / checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
+    let cop_cache_size = if config.cop_cache_policy == CopCachePolicy::Cachefs {
+        config.cop_cache_size.0
+    } else {
+        0
+    };
     let remote_cop_enabled = config.is_remote_cop_enabled();
     // Remote coprocessor iterators fill the block cache regardless of whether
     // IA is selected. Reserve its configured capacity from the dynamic budget
     // so the block cache and in-flight snapshot files cannot exceed the worker
     // memory threshold together.
-    let memory_limiter_cap = if remote_cop_enabled {
-        memory_upper_threshold.saturating_sub(cop_block_cache_size)
+    let reserved_cache_capacity = cop_cache_size.saturating_add(if remote_cop_enabled {
+        cop_block_cache_size
     } else {
-        memory_upper_threshold
-    };
+        0
+    });
+    let memory_limiter_cap = memory_upper_threshold.saturating_sub(reserved_cache_capacity);
     info!(
         "memory limiter cap derived";
         "remote_cop_enabled" => remote_cop_enabled,
         "memory_upper_threshold" => memory_upper_threshold,
         "cop_block_cache_size" => cop_block_cache_size,
+        "cop_cache_size" => cop_cache_size,
+        "reserved_cache_capacity" => reserved_cache_capacity,
         "memory_limiter_cap" => memory_limiter_cap,
     );
     let memory_limiter = MemoryLimiter::new(
