@@ -183,12 +183,13 @@ Dynamic reloading:
 - Other config fields require restart to take effect.
 
 IA enablement (conceptual):
-- IA is enabled only with `cop-cache-policy=ia`, remote cop enabled,
-  `data_dir` is set, and IA mem/disk caps are non-zero.
+- IA is enabled only when remote cop is enabled, `data_dir` is set, and the
+  memory cap is non-zero. The normal `ia` policy also requires a non-zero disk
+  cap.
 - This avoids IA overhead when the worker is not serving cop requests.
-- `cop-cache-policy=cachefs` is startup-only. It disables IA entirely and
-  wraps only the remote cop snapshot DFS in `CacheFs`, so cop reads use the
-  bounded whole-object cache instead of IA's segment queues or local disk tier.
+- `cop-cache-policy=cachefs` is startup-only. It keeps IA's memory queue and
+  prefetch path, forces the IA disk cap to zero, and wraps only the remote cop
+  snapshot DFS in `CacheFs` as the disk-free fallback.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch

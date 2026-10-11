@@ -406,8 +406,12 @@ fn start_server_impl(
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
-    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
-        .expect("create IA context failed");
+    // The CacheFs policy disables IA's disk tier but keeps its memory queue and
+    // prefetch path. Give IA the same coprocessor-scoped DFS so a miss can use
+    // CacheFs before reaching object storage.
+    let ia_dfs = cop_cache_dfs.clone().unwrap_or_else(|| dfs.clone());
+    let ia_ctx =
+        create_ia_ctx(&config, ia_dfs, thread_pool.handle()).expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -669,6 +673,15 @@ fn create_ia_ctx(
             .to_manager_options(local_paths)
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
+        if config.cop_cache_policy == CopCachePolicy::Cachefs {
+            // CacheFs is the fallback for the disk-full mode. Keep IA's
+            // memory queue and prefetch behavior, but never create or use a
+            // local segment store.
+            opts.disk_cap
+                .store(tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize(
+                    0,
+                )));
+        }
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
@@ -1114,8 +1127,10 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
-    /// ia.disk_cap > 0`.
+    /// Enable IA by setting a data directory and non-zero memory capacity. The
+    /// normal `ia` policy also requires a non-zero disk capacity; the
+    /// `cachefs` policy keeps the memory path and forces the disk capacity to
+    /// zero.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1279,11 +1294,10 @@ impl Config {
     }
 
     pub fn is_ia_enabled(&self) -> bool {
-        self.cop_cache_policy == CopCachePolicy::Ia
-            && self.is_remote_cop_enabled()
+        self.is_remote_cop_enabled()
             && !self.data_dir.is_empty()
             && !self.ia.mem_cap.is_zero()
-            && !self.ia.disk_cap.is_zero()
+            && (self.cop_cache_policy == CopCachePolicy::Cachefs || !self.ia.disk_cap.is_zero())
     }
 }
 
@@ -1328,17 +1342,29 @@ mod tests {
     }
 
     #[test]
-    fn test_cachefs_policy_disables_ia() {
+    fn test_cachefs_policy_keeps_memory_only_ia() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.addr = "127.0.0.1:0".into();
-        config.data_dir = "unused".into();
+        config.data_dir = dir.path().to_str().unwrap().into();
         config.ia.mem_cap = 4_u64.into();
-        config.ia.disk_cap = 4_u64.into();
+        config.ia.disk_cap = 0_u64.into();
         config.ia.segment_size = 1;
         config.cop_cache_policy = CopCachePolicy::Cachefs;
         config.cop_cache_size = ReadableSize::mb(64);
 
-        assert!(!config.is_ia_enabled());
+        let ia_ctx = create_ia_ctx(
+            &config,
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            runtime.handle(),
+        )
+        .unwrap();
+        let IaCtx::Enabled(mgr, _) = ia_ctx else {
+            panic!("expected memory-only IA");
+        };
+        assert!(mgr.main_store_paths().is_empty());
+        assert!(!dir.path().join("ia/segment").exists());
     }
 
     #[test]
