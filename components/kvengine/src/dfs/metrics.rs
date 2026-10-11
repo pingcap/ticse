@@ -141,8 +141,13 @@ lazy_static! {
         .unwrap();
     pub static ref KVENGINE_CACHEFS_REQ_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_cachefs_req_count",
-        "Count of kvengine cachefs requests hit/miss",
+        "Count of kvengine CacheFs requests by hit or miss",
         &["type"]
+    )
+    .unwrap();
+    pub static ref KVENGINE_CACHEFS_RESIDENT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_cachefs_resident_bytes",
+        "Current byte weight of objects resident in the process-local CacheFs",
     )
     .unwrap();
     pub static ref STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(

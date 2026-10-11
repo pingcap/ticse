@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod azure;
+mod cachefs;
 mod config;
 mod gcs_oauth;
 mod metrics;
@@ -26,6 +27,7 @@ use std::{
 use async_trait::async_trait;
 pub use azure::*;
 use bytes::Bytes;
+pub use cachefs::*;
 pub use config::{
     AzureConfig as DFSAzureConfig, Config as DFSConfig, ConnOptions as DFSConnOptions,
 };

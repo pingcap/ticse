@@ -219,7 +219,14 @@ fn start_server_impl(
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
-    let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
+    let base_dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
+    let dfs = match config.ia_cache_policy {
+        IaCachePolicy::Ia => base_dfs,
+        IaCachePolicy::Cachefs => Arc::new(
+            kvengine::dfs::CacheFs::new(config.ia_cachefs_capacity.0, base_dfs)
+                .expect("create CacheFs failed"),
+        ) as Arc<dyn kvengine::dfs::Dfs>,
+    };
 
     init_keyspace_manager(pd.clone(), &config.pd);
 
@@ -639,13 +646,26 @@ fn create_ia_ctx(
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
         let segment_path = ia_path.join("segment");
-        fs::create_dir_all(&segment_path)
-            .map_err(|err| format!("create segment path failed: {err:?}"))?;
+        if config.ia_cache_policy == IaCachePolicy::Ia {
+            fs::create_dir_all(&segment_path)
+                .map_err(|err| format!("create segment path failed: {err:?}"))?;
+        }
+        let local_paths = if config.ia_cache_policy == IaCachePolicy::Ia {
+            vec![segment_path]
+        } else {
+            vec![]
+        };
         let mut opts = config
             .ia
-            .to_manager_options(vec![segment_path])
+            .to_manager_options(local_paths)
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
+        if config.ia_cache_policy == IaCachePolicy::Cachefs {
+            opts.disk_cap
+                .store(tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize(
+                    0,
+                )));
+        }
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
@@ -987,6 +1007,14 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IaCachePolicy {
+    #[default]
+    Ia,
+    Cachefs,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1065,6 +1093,11 @@ pub struct Config {
     /// raise this.
     pub strict_file_memory_quota_wait_timeout: ReadableDuration,
 
+    /// Startup-only IA remote-cache policy.
+    pub ia_cache_policy: IaCachePolicy,
+    /// Byte capacity of the process-local CacheFs.
+    pub ia_cachefs_capacity: ReadableSize,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1130,6 +1163,8 @@ impl Default for Config {
             txn_chunk_manager: TxnChunkManagerConfig::default(),
             txn_chunk_target_block_size: txn_chunk::TARGET_BLOCK_SIZE_DEF,
             ia: IaConfig::disabled(),
+            ia_cache_policy: IaCachePolicy::Ia,
+            ia_cachefs_capacity: ReadableSize::gb(1),
             push_metrics_addr: String::default(),
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
@@ -1209,6 +1244,16 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        if self.ia_cache_policy == IaCachePolicy::Cachefs {
+            if self.ia_cachefs_capacity.0 == 0 {
+                return Err("ia-cachefs-capacity must be greater than zero".into());
+            }
+            if self.dfs.backend.eq_ignore_ascii_case("azure") {
+                return Err(
+                    "ia-cache-policy=cachefs is unsupported with the Azure DFS backend".into(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1219,7 +1264,8 @@ impl Config {
     pub fn is_ia_enabled(&self) -> bool {
         self.is_remote_cop_enabled()
             && !self.data_dir.is_empty()
-            && (!self.ia.mem_cap.is_zero() && !self.ia.disk_cap.is_zero())
+            && !self.ia.mem_cap.is_zero()
+            && (self.ia_cache_policy == IaCachePolicy::Cachefs || !self.ia.disk_cap.is_zero())
     }
 }
 
@@ -1244,6 +1290,44 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[test]
+    fn test_cachefs_policy_roundtrips_and_validates() {
+        let mut config = Config::default();
+        config.ia_cache_policy = IaCachePolicy::Cachefs;
+        config.ia_cachefs_capacity = ReadableSize::mb(64);
+        let serialized = toml::to_string(&config).unwrap();
+        let parsed: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(parsed, config);
+
+        config.ia_cachefs_capacity = ReadableSize(0);
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_cachefs_policy_uses_memory_only_ia_store() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.addr = "127.0.0.1:0".into();
+        config.data_dir = dir.path().to_str().unwrap().into();
+        config.ia.mem_cap = 4_u64.into();
+        config.ia.disk_cap = 0_u64.into();
+        config.ia.segment_size = 1;
+        config.ia_cache_policy = IaCachePolicy::Cachefs;
+        config.ia_cachefs_capacity = ReadableSize::mb(64);
+
+        let ia_ctx = create_ia_ctx(
+            &config,
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            runtime.handle(),
+        )
+        .unwrap();
+        let IaCtx::Enabled(mgr, _) = ia_ctx else {
+            panic!("expected enabled IA");
+        };
+        assert!(mgr.main_store_paths().is_empty());
+    }
 
     #[test]
     fn test_apply_redact_info_log() {

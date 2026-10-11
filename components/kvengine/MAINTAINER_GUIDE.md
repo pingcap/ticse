@@ -1402,6 +1402,9 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- Cloud Worker `ia-cache-policy=cachefs` supplies an outer whole-object DFS
+  cache and starts IA without local segment paths; ranges are copied before
+  returning so a small range does not retain a larger cached object.
 - `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and
