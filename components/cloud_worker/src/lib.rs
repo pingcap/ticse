@@ -364,20 +364,19 @@ fn start_server_impl(
     // could sum past pod RSS limit and OOM under cop full-scan / checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
-    let ia_enabled = config.is_ia_enabled();
-    // Subtract the cop block cache only when IA is enabled: the coprocessor-
-    // worker's remote DAG reads actually fill it, so the limiter must leave
-    // room or cache + in-flight bytes OOM the pod. With IA disabled (tikv-
-    // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
-    // subtracting its 20% would just waste budget and cut memory utilization.
-    let memory_limiter_cap = if ia_enabled {
+    let remote_cop_enabled = config.is_remote_cop_enabled();
+    // Remote coprocessor iterators fill the block cache regardless of whether
+    // IA is selected. Reserve its configured capacity from the dynamic budget
+    // so the block cache and in-flight snapshot files cannot exceed the worker
+    // memory threshold together.
+    let memory_limiter_cap = if remote_cop_enabled {
         memory_upper_threshold.saturating_sub(cop_block_cache_size)
     } else {
         memory_upper_threshold
     };
     info!(
         "memory limiter cap derived";
-        "ia_enabled" => ia_enabled,
+        "remote_cop_enabled" => remote_cop_enabled,
         "memory_upper_threshold" => memory_upper_threshold,
         "cop_block_cache_size" => cop_block_cache_size,
         "memory_limiter_cap" => memory_limiter_cap,
@@ -660,13 +659,6 @@ fn create_ia_ctx(
             .to_manager_options(local_paths)
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
-        if config.cop_cache_policy == CopCachePolicy::Cachefs {
-            opts.disk_cap
-                .store(tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize(
-                    0,
-                )));
-        }
-
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
@@ -1169,9 +1161,9 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
-            // Only the IA-disabled tikv-worker honors this quota; it never fills
-            // the cop block cache, so 80% is a safe bound that keeps memory
-            // utilization high.
+            // IA-disabled reads, including the CacheFs fallback, honor this
+            // quota. Remote cop requests also reserve the block-cache capacity
+            // from the worker memory limiter above.
             strict_file_memory_quota: AbsoluteOrPercentSize::Percent(80.0),
             strict_file_memory_quota_wait_timeout: ReadableDuration::secs(2),
             local_gc: LocalGcConfig::default(),
@@ -1262,10 +1254,11 @@ impl Config {
     }
 
     pub fn is_ia_enabled(&self) -> bool {
-        self.is_remote_cop_enabled()
+        self.cop_cache_policy == CopCachePolicy::Ia
+            && self.is_remote_cop_enabled()
             && !self.data_dir.is_empty()
             && !self.ia.mem_cap.is_zero()
-            && (self.cop_cache_policy == CopCachePolicy::Cachefs || !self.ia.disk_cap.is_zero())
+            && !self.ia.disk_cap.is_zero()
     }
 }
 
@@ -1305,28 +1298,17 @@ mod tests {
     }
 
     #[test]
-    fn test_cachefs_policy_uses_memory_only_ia_store() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let dir = tempfile::tempdir().unwrap();
+    fn test_cachefs_policy_disables_ia() {
         let mut config = Config::default();
         config.addr = "127.0.0.1:0".into();
-        config.data_dir = dir.path().to_str().unwrap().into();
+        config.data_dir = "unused".into();
         config.ia.mem_cap = 4_u64.into();
-        config.ia.disk_cap = 0_u64.into();
+        config.ia.disk_cap = 4_u64.into();
         config.ia.segment_size = 1;
         config.cop_cache_policy = CopCachePolicy::Cachefs;
         config.cop_cache_size = ReadableSize::mb(64);
 
-        let ia_ctx = create_ia_ctx(
-            &config,
-            Arc::new(kvengine::dfs::InMemFs::new()),
-            runtime.handle(),
-        )
-        .unwrap();
-        let IaCtx::Enabled(mgr, _) = ia_ctx else {
-            panic!("expected enabled IA");
-        };
-        assert!(mgr.main_store_paths().is_empty());
+        assert!(!config.is_ia_enabled());
     }
 
     #[test]

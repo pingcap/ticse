@@ -84,12 +84,9 @@ impl CacheFs {
     }
 
     fn update_resident_metric(&self) {
-        let resident = self
-            .cache
-            .iter()
-            .map(|(key, value)| CacheWeighter.weight(&key, &value))
-            .sum::<u64>();
-        KVENGINE_CACHEFS_RESIDENT_BYTES.set(resident as i64);
+        // `quick_cache` maintains the aggregate weight per shard. Reading it
+        // avoids walking every resident object on each insert/remove.
+        KVENGINE_CACHEFS_RESIDENT_BYTES.set(self.cache.weight() as i64);
     }
 
     async fn read_full(
@@ -168,10 +165,12 @@ impl CacheFs {
                 value.len()
             )));
         }
-        // Do not return a slice backed by the cached whole object. IA's memory
-        // admission charges the requested range, so an escaped slice would
-        // otherwise keep a much larger evicted object alive without accounting
-        // for its backing allocation.
+        if start == 0 && end == value.len() {
+            return Ok(value);
+        }
+        // Do not return a partial slice backed by the cached whole object. A
+        // caller may retain the range after the cache evicts the object, so
+        // copying keeps the escaped allocation proportional to the request.
         Ok(Bytes::copy_from_slice(&value[start..end]))
     }
 }
@@ -403,6 +402,22 @@ mod tests {
             let full = cache.read_file(7, Options::default()).await.unwrap();
             assert_eq!(&full[..], b"0123456789");
             assert_eq!(cache.cache.iter().count(), 1);
+        });
+    }
+
+    #[test]
+    fn test_full_reads_share_the_cached_object() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(7, Bytes::from_static(b"0123456789"), Options::default())
+                .await
+                .unwrap();
+            let cache = CacheFs::new(1024, inner.clone()).unwrap();
+            let first = cache.read_file(7, Options::default()).await.unwrap();
+            let second = cache.read_file(7, Options::default()).await.unwrap();
+            assert_eq!(first.as_ptr(), second.as_ptr());
         });
     }
 
