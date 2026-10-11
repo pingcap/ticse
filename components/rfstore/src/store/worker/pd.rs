@@ -2006,8 +2006,11 @@ impl PdRunner {
             if let Some(shard) = self.kv.get_shard(region.get_id()) {
                 if shard.ver == region.get_region_epoch().get_version() {
                     let mut state = pdpb::RegionStorageState::default();
-                    state.set_restore_version(shard.restore_version());
-                    region_stat.storage_state = Some(state);
+                    if let Ok(key) = shard.try_get_encryption_key() {
+                        state.set_restore_version(shard.restore_version());
+                        state.set_encrypted(key.is_some());
+                        region_stat.storage_state = Some(state);
+                    }
                 }
             }
         }
@@ -2363,7 +2366,7 @@ impl PdRunner {
             .filter(|(_, score)| *score != 1)
             .collect();
         stats.set_network_slow_scores(network_scores);
-        stats.set_keyspace_id_reuse_protocol_version(3);
+        stats.set_keyspace_id_reuse_protocol_version(4);
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
@@ -2381,7 +2384,12 @@ impl PdRunner {
             .map(|_| self.cold_store_liveness_refreshing.clone());
         let f = async move {
             match resp.await {
-                Ok(_) => {
+                Ok(response) => {
+                    pd_client::keyspace::update_keyspace_name_revision(
+                        response.get_keyspace_name_revision(),
+                        response.get_invalidated_keyspace_ids(),
+                        response.get_invalidate_all_keyspace_names(),
+                    );
                     if let Some(dfs_measure) = dfs_measure {
                         dfs_measure.acknowledge();
                     }

@@ -11,7 +11,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -22,7 +22,23 @@ use crate::PdClient;
 
 thread_local! {
     // Thread local cache for all keyspaces
-    static LOCAL_KEYSPACE_CACHE: RefCell<HashMap<u32, Arc<String>>> = RefCell::new(HashMap::new());
+    static LOCAL_KEYSPACE_CACHE: RefCell<HashMap<u32, CachedName>> = RefCell::new(HashMap::new());
+}
+
+#[derive(Clone)]
+struct CachedName {
+    name: Arc<String>,
+    // Shared with thread-local entries so one Store notification invalidates
+    // this ID on every thread without walking unrelated thread-local caches.
+    valid: Arc<AtomicBool>,
+}
+impl CachedName {
+    fn new(name: Arc<String>) -> Self {
+        Self {
+            name,
+            valid: Arc::new(AtomicBool::new(true)),
+        }
+    }
 }
 
 /// Manages keyspace ID to name mapping with multi-level caching strategy.
@@ -40,7 +56,8 @@ thread_local! {
 /// When a keyspace is not found in either cache, a background task is spawned
 /// to fetch it from PD and update the global cache for future requests.
 struct KeyspaceManager {
-    global_cache: RwLock<HashMap<u32, Arc<String>>>,
+    global_cache: RwLock<HashMap<u32, CachedName>>,
+    name_revision: AtomicU64,
     // This flag prevents duplicate PD requests for the same keyspace ID in the same thread or
     // different threads. It's overkill that this also prevents requests for different keyspace
     // IDs, but we accept this because:
@@ -59,28 +76,58 @@ impl KeyspaceManager {
     fn new(pd_client: Arc<dyn PdClient>) -> Self {
         Self {
             global_cache: RwLock::new(HashMap::new()),
+            name_revision: AtomicU64::new(0),
             pd_fetch_in_progress: AtomicBool::new(false),
             pd_client,
         }
     }
 
+    fn update_name_revision(&self, revision: u64, ids: &[u32], invalidate_all: bool) {
+        if revision <= self.name_revision.load(Ordering::Acquire) {
+            return;
+        }
+        let mut cache = self.global_cache.write().unwrap();
+        if revision <= self.name_revision.load(Ordering::Relaxed) {
+            return;
+        }
+        if invalidate_all {
+            for name in cache.values() {
+                name.valid.store(false, Ordering::Release);
+            }
+            cache.clear();
+        } else {
+            for id in ids {
+                if let Some(name) = cache.remove(id) {
+                    name.valid.store(false, Ordering::Release);
+                }
+            }
+        }
+        self.name_revision.store(revision, Ordering::Release);
+    }
+
     fn get_keyspace_name(self: &Arc<Self>, keyspace_id: u32) -> Option<Arc<String>> {
-        // First try thread local cache
-        if let Some(name) =
-            LOCAL_KEYSPACE_CACHE.with(|cache| cache.borrow().get(&keyspace_id).cloned())
-        {
+        let revision = self.name_revision.load(Ordering::Acquire);
+        if let Some(name) = LOCAL_KEYSPACE_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .get(&keyspace_id)
+                .filter(|name| name.valid.load(Ordering::Acquire))
+                .map(|name| name.name.clone())
+        }) {
             return Some(name);
         }
 
-        // Check global cache
-        if let Some(name) = self.global_cache.read().unwrap().get(&keyspace_id).cloned() {
-            // Update thread local cache
-            LOCAL_KEYSPACE_CACHE.with(|cache| {
-                let mut cache = cache.borrow_mut();
-                cache.insert(keyspace_id, name.clone());
-            });
-            return Some(name);
+        let cache = self.global_cache.read().unwrap();
+        if self.name_revision.load(Ordering::Acquire) != revision {
+            return None;
         }
+        if let Some(name) = cache.get(&keyspace_id).cloned() {
+            LOCAL_KEYSPACE_CACHE.with(|cache| {
+                cache.borrow_mut().insert(keyspace_id, name.clone());
+            });
+            return Some(name.name);
+        }
+        drop(cache);
 
         // If not in any cache and no other thread is fetching, spawn a background task
         // to load from PD
@@ -95,22 +142,14 @@ impl KeyspaceManager {
             std::thread::spawn(move || {
                 if let Ok(meta) = pd_client.load_keyspace_by_id(keyspace_id) {
                     let name = meta.get_name().to_string();
-                    manager
-                        .global_cache
-                        .write()
-                        .unwrap()
-                        .insert(keyspace_id, Arc::new(name));
+                    let mut cache = manager.global_cache.write().unwrap();
+                    // A request started before ownership changed must not refill
+                    // the cache after a Store heartbeat invalidated it.
+                    if manager.name_revision.load(Ordering::Acquire) == revision {
+                        cache.insert(keyspace_id, CachedName::new(Arc::new(name)));
+                    }
                 } else {
-                    // Keyspace name by id not found. This can happen in two cases:
-                    // 1. Deleted keyspace: Currently, merging the region metadata of a deleted
-                    //    keyspace with regions from other keyspaces is not supported, so the region
-                    //    metadata will persist and will query keyspace id during PD heartbeat.
-                    // 2. Maximum range region: The region with the maximum range has a range of
-                    //    [last_valid_keyspace_id + 1, infinity). This region will also fail to find
-                    //    a keyspace id.
-                    // Note: The minimum range region (start key is empty) does not have
-                    // this problem because its keyspace is EMPTY_KEY (keyspace is none), so
-                    // it will not call the keyspace name lookup request.
+                    // Retired keyspaces and unallocated ranges have no tenant name.
                     info!("keyspace name by id not found"; "keyspace_id" => keyspace_id);
                 }
                 manager.pd_fetch_in_progress.store(false, Ordering::Release);
@@ -144,11 +183,34 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>, config: &crate::Confi
     let keyspace_manager = Arc::new(KeyspaceManager::new(pd_client.clone()));
     {
         let mut global_cache = keyspace_manager.global_cache.write().unwrap();
-        global_cache.extend(map);
+        global_cache.extend(
+            map.into_iter()
+                .map(|(id, name)| (id, CachedName::new(name))),
+        );
     }
 
     let mut manager = KEYSPACE_MANAGER.write().unwrap();
     *manager = Some(keyspace_manager);
+}
+
+/// Last cluster-wide name-cache revision applied by this Store.
+/// Zero also covers startup before the optional name manager is initialized.
+pub fn keyspace_name_revision() -> u64 {
+    KEYSPACE_MANAGER
+        .read()
+        .unwrap()
+        .as_ref()
+        .map(|manager| manager.name_revision.load(Ordering::Acquire))
+        .unwrap_or(0)
+}
+
+/// Invalidate metric-name caches on every Store when PD changes ID ownership.
+/// The revision is durable in PD; missed notifications and PD restarts are
+/// repaired by later Store heartbeats. Older responses cannot roll it back.
+pub fn update_keyspace_name_revision(revision: u64, ids: &[u32], invalidate_all: bool) {
+    if let Some(manager) = KEYSPACE_MANAGER.read().unwrap().as_ref() {
+        manager.update_name_revision(revision, ids, invalidate_all);
+    }
 }
 
 /// Convert keyspace id to keyspace name.
@@ -442,5 +504,127 @@ mod tests {
         // Verify that PD was called only twice: first for preload, then for
         // fetch specific keyspace.
         assert_eq!(mock_client.get_call_count(), 2);
+    }
+    #[test]
+    fn test_revision_invalidates_every_thread_cache() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_state_for_test_isolation();
+        let manager = Arc::new(KeyspaceManager::new(Arc::new(MockPdClient::new(
+            vec![],
+            false,
+            false,
+        ))));
+        manager
+            .global_cache
+            .write()
+            .unwrap()
+            .insert(42, CachedName::new(Arc::new("old".to_owned())));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let manager = manager.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    assert_eq!(*manager.get_keyspace_name(42).unwrap(), "old");
+                    barrier.wait();
+                    barrier.wait();
+                    assert_eq!(*manager.get_keyspace_name(42).unwrap(), "new");
+                })
+            })
+            .collect();
+        barrier.wait();
+        manager.update_name_revision(7, &[42], false);
+        assert!(manager.global_cache.read().unwrap().is_empty());
+        manager
+            .global_cache
+            .write()
+            .unwrap()
+            .insert(42, CachedName::new(Arc::new("new".to_owned())));
+        manager.update_name_revision(6, &[42], false);
+        assert_eq!(manager.name_revision.load(Ordering::Acquire), 7);
+        barrier.wait();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    struct DelayedNameClient {
+        started: std::sync::Barrier,
+        resume: std::sync::Barrier,
+    }
+    impl GetSecurityManager for DelayedNameClient {
+        fn get_security_mgr(&self) -> Arc<SecurityManager> {
+            Arc::new(SecurityManager::default())
+        }
+    }
+    impl PdClient for DelayedNameClient {
+        fn load_keyspace_by_id(&self, id: u32) -> Result<KeyspaceMeta> {
+            self.started.wait();
+            self.resume.wait();
+            Ok(create_test_keyspace(id, "old"))
+        }
+    }
+    #[test]
+    fn test_old_fetch_cannot_refill_invalidated_cache() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_state_for_test_isolation();
+        let client = Arc::new(DelayedNameClient {
+            started: std::sync::Barrier::new(2),
+            resume: std::sync::Barrier::new(2),
+        });
+        let manager = Arc::new(KeyspaceManager::new(client.clone()));
+        assert!(manager.get_keyspace_name(42).is_none());
+        client.started.wait();
+        manager.update_name_revision(8, &[], true);
+        client.resume.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while manager.pd_fetch_in_progress.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(manager.global_cache.read().unwrap().is_empty());
+    }
+    #[test]
+    fn test_targeted_revision_preserves_unrelated_names() {
+        let _lock = TEST_LOCK.lock().unwrap();
+        reset_global_state_for_test_isolation();
+        let client = Arc::new(MockPdClient::new(vec![], false, false));
+        let manager = Arc::new(KeyspaceManager::new(client.clone()));
+        manager
+            .global_cache
+            .write()
+            .unwrap()
+            .insert(42, CachedName::new(Arc::new("old".to_owned())));
+        manager
+            .global_cache
+            .write()
+            .unwrap()
+            .insert(43, CachedName::new(Arc::new("unchanged".to_owned())));
+        assert_eq!(*manager.get_keyspace_name(42).unwrap(), "old");
+        assert_eq!(*manager.get_keyspace_name(43).unwrap(), "unchanged");
+        manager.update_name_revision(1, &[42], false);
+        assert_eq!(*manager.get_keyspace_name(43).unwrap(), "unchanged");
+        assert_eq!(client.get_call_count(), 0);
+        LOCAL_KEYSPACE_CACHE.with(|cache| {
+            assert!(
+                !cache
+                    .borrow()
+                    .get(&42)
+                    .unwrap()
+                    .valid
+                    .load(Ordering::Acquire)
+            );
+        });
+        manager.update_name_revision(2, &[], true);
+        LOCAL_KEYSPACE_CACHE.with(|cache| {
+            assert!(
+                !cache
+                    .borrow()
+                    .get(&43)
+                    .unwrap()
+                    .valid
+                    .load(Ordering::Acquire)
+            );
+        });
     }
 }

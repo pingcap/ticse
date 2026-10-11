@@ -15,7 +15,6 @@ use etcd_client::{
     Client as EtcdClient, EventType, GetOptions, WatchOptions, WatchResponse, WatchStream, Watcher,
 };
 use futures::FutureExt;
-use kvengine::dfs::new_dfs_from_config;
 use pd_client::PdClient;
 use rfenginepb::ClusterBackupMeta;
 use slog_global::{info, warn};
@@ -24,7 +23,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::{
     backup::{BackupConfig, Result},
-    common::{generate_etcd_connect_opt, get_latest_backup_meta},
+    common::generate_etcd_connect_opt,
     error::{Error, PdMetaWatchCacheError},
     metrics::{
         NATIVE_BR_PD_META_BACKUP_SNAPSHOT_TOTAL, NATIVE_BR_PD_META_CACHE_KVS,
@@ -306,10 +305,8 @@ enum WatchCommand {
 
 #[derive(Clone)]
 enum BootstrapPlan {
-    LatestBackup,
     FullSnapshot,
     LocalSeed(PdMetaSnapshot),
-    IncrementalScan(PdMetaSnapshot),
 }
 
 struct BootstrapSnapshot {
@@ -319,7 +316,7 @@ struct BootstrapSnapshot {
 
 enum WatchLoopExit {
     Reconnect(&'static str),
-    IncrementalScan(&'static str),
+    FullResync(&'static str),
     Stopped,
 }
 
@@ -349,7 +346,7 @@ async fn run_cache_worker_async(
     mut command_rx: UnboundedReceiver<WatchCommand>,
 ) {
     let mut initialized = false;
-    let mut plan = BootstrapPlan::LatestBackup;
+    let mut plan = BootstrapPlan::FullSnapshot;
 
     while !inner.is_stopped() {
         inner.set_status(if initialized {
@@ -389,15 +386,7 @@ async fn run_cache_worker_async(
             }
         };
 
-        let bootstrap = match bootstrap_snapshot(
-            &config,
-            cluster_id,
-            &prefixes,
-            &mut etcd_client,
-            plan.clone(),
-        )
-        .await
-        {
+        let bootstrap = match bootstrap_snapshot(&prefixes, &mut etcd_client, plan.clone()).await {
             Ok(bootstrap) => bootstrap,
             Err(err) => {
                 warn!("pd meta watch cache: bootstrap failed"; "err" => ?err);
@@ -459,16 +448,14 @@ async fn run_cache_worker_async(
                     .map(BootstrapPlan::LocalSeed)
                     .unwrap_or(BootstrapPlan::FullSnapshot);
             }
-            WatchLoopExit::IncrementalScan(reason) => {
-                warn!("pd meta watch cache: incremental scan resync"; "reason" => reason);
+            WatchLoopExit::FullResync(reason) => {
+                warn!("pd meta watch cache: full snapshot resync"; "reason" => reason);
                 NATIVE_BR_PD_META_WATCH_RESYNC_TOTAL
                     .with_label_values(&[reason])
                     .inc();
                 inner.set_status(CacheStatus::Stale);
-                plan = inner
-                    .local_seed()
-                    .map(BootstrapPlan::IncrementalScan)
-                    .unwrap_or(BootstrapPlan::FullSnapshot);
+                // Compaction has discarded delete events; rebuild from live keys.
+                plan = BootstrapPlan::FullSnapshot;
             }
         }
     }
@@ -491,56 +478,17 @@ async fn wait_retry_or_stop(command_rx: &mut UnboundedReceiver<WatchCommand>) ->
 }
 
 async fn bootstrap_snapshot(
-    config: &BackupConfig,
-    cluster_id: u64,
     prefixes: &[Vec<u8>],
     etcd_client: &mut EtcdClient,
     plan: BootstrapPlan,
 ) -> Result<BootstrapSnapshot> {
     match plan {
-        BootstrapPlan::LatestBackup => {
-            if let Some(seed) = latest_backup_seed(config, cluster_id).await {
-                return Ok(BootstrapSnapshot {
-                    source: "latest_backup",
-                    snapshot: seed,
-                });
-            }
-            full_snapshot(etcd_client, prefixes).await
-        }
         BootstrapPlan::FullSnapshot => full_snapshot(etcd_client, prefixes).await,
         BootstrapPlan::LocalSeed(snapshot) => Ok(BootstrapSnapshot {
             source: "local_seed",
             snapshot,
         }),
-        BootstrapPlan::IncrementalScan(snapshot) => {
-            incremental_snapshot(etcd_client, prefixes, snapshot).await
-        }
     }
-}
-
-async fn latest_backup_seed(config: &BackupConfig, cluster_id: u64) -> Option<PdMetaSnapshot> {
-    let dfs = new_dfs_from_config(config.dfs.clone());
-    match get_latest_backup_meta(dfs.as_ref(), cluster_id).await {
-        Ok(meta) => backup_meta_seed(meta).inspect(|seed| {
-            info!("pd meta watch cache: seed from latest backup";
-                "revision" => seed.revision,
-                "kvs" => seed.kvs.len());
-        }),
-        Err(err) => {
-            warn!("pd meta watch cache: latest backup seed unavailable"; "err" => ?err);
-            None
-        }
-    }
-}
-
-fn backup_meta_seed(mut meta: ClusterBackupMeta) -> Option<PdMetaSnapshot> {
-    if meta.meta_revision == 0 || meta.keyspace_meta.is_empty() {
-        return None;
-    }
-    Some(PdMetaSnapshot {
-        revision: meta.meta_revision,
-        kvs: meta.take_keyspace_meta(),
-    })
 }
 
 async fn full_snapshot(
@@ -554,24 +502,6 @@ async fn full_snapshot(
     }
     Ok(BootstrapSnapshot {
         source: "full_snapshot",
-        snapshot: PdMetaSnapshot { revision, kvs },
-    })
-}
-
-async fn incremental_snapshot(
-    etcd_client: &mut EtcdClient,
-    prefixes: &[Vec<u8>],
-    seed: PdMetaSnapshot,
-) -> Result<BootstrapSnapshot> {
-    let old_revision = seed.revision;
-    let revision = latest_etcd_revision(etcd_client, prefixes).await?;
-    let mut kvs = seed.kvs;
-    for prefix in prefixes {
-        read_prefix_changes_at_revision(etcd_client, prefix, old_revision, revision, &mut kvs)
-            .await?;
-    }
-    Ok(BootstrapSnapshot {
-        source: "incremental_scan",
         snapshot: PdMetaSnapshot { revision, kvs },
     })
 }
@@ -602,43 +532,6 @@ async fn read_prefix_at_revision(
     let get_option = GetOptions::new()
         .with_range(get_prefix_range_end(prefix))
         .with_revision(revision)
-        .with_limit(MAX_BATCH_GET_CNT);
-    let mut seek_key = prefix.to_vec();
-    loop {
-        let resp = etcd_client
-            .get(seek_key.clone(), Some(get_option.clone()))
-            .await?;
-        let mut more = resp.more();
-        for kv in resp.kvs() {
-            if !kv.key().starts_with(prefix) {
-                more = false;
-                break;
-            }
-            kvs.insert(kv.key().to_vec(), kv.value().to_vec());
-        }
-        if !more {
-            break;
-        }
-        let Some(last_key) = resp.kvs().last().map(|kv| kv.key()) else {
-            break;
-        };
-        seek_key = last_key.to_vec();
-        seek_key.push(0);
-    }
-    Ok(())
-}
-
-async fn read_prefix_changes_at_revision(
-    etcd_client: &mut EtcdClient,
-    prefix: &[u8],
-    min_mod_revision: i64,
-    revision: i64,
-    kvs: &mut HashMap<Vec<u8>, Vec<u8>>,
-) -> Result<()> {
-    let get_option = GetOptions::new()
-        .with_range(get_prefix_range_end(prefix))
-        .with_revision(revision)
-        .with_min_mod_revision(min_mod_revision)
         .with_limit(MAX_BATCH_GET_CNT);
     let mut seek_key = prefix.to_vec();
     loop {
@@ -723,7 +616,7 @@ async fn watch_loop(
                         "compact_revision" => resp.compact_revision(),
                         "reason" => resp.cancel_reason());
                     return if resp.compact_revision() > 0 {
-                        WatchLoopExit::IncrementalScan("compacted")
+                        WatchLoopExit::FullResync("compacted")
                     } else {
                         WatchLoopExit::Reconnect("canceled")
                     };
@@ -869,46 +762,14 @@ async fn scan_pd_keyspace_meta(
 
     let mut etcd_client = connect_etcd_with_retry(config).await?;
 
-    let old_revision = cluster_backup_meta.meta_revision;
-    let mut min_revision = i64::MAX;
-    let mut new_meta_cnt = 0;
-    for prefix in pd_keyspace_meta_prefixes(cluster_id) {
-        let get_option = GetOptions::new()
-            .with_range(get_prefix_range_end(&prefix))
-            .with_min_mod_revision(old_revision)
-            .with_limit(MAX_BATCH_GET_CNT);
-        let mut seek_key = prefix.clone();
-        loop {
-            let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
-            let mut more = resp.more();
-            for kv in resp.kvs() {
-                if !kv.key().starts_with(&prefix) {
-                    more = false;
-                    break;
-                }
-                new_meta_cnt += 1;
-                cluster_backup_meta
-                    .mut_keyspace_meta()
-                    .insert(kv.key().to_vec(), kv.value().to_vec());
-            }
-            min_revision = std::cmp::min(min_revision, response_revision(resp.header())?);
-            if !more {
-                break;
-            }
-            seek_key = resp.kvs().last().unwrap().key().to_owned();
-            seek_key.push(0);
-        }
-    }
-    if min_revision != i64::MAX {
-        cluster_backup_meta.set_meta_revision(min_revision);
-    }
-    info!(
-        "Backed up {} pd meta kvs, including {} new meta, revision: {} -> {}",
-        cluster_backup_meta.keyspace_meta.len(),
-        new_meta_cnt,
-        old_revision,
-        cluster_backup_meta.meta_revision
-    );
+    // A mod-revision scan cannot observe deleted names, metadata or free buckets.
+    // Replace the inherited map only after a complete snapshot at one revision.
+    let snapshot = full_snapshot(&mut etcd_client, &pd_keyspace_meta_prefixes(cluster_id)).await?;
+    cluster_backup_meta.set_keyspace_meta(snapshot.snapshot.kvs);
+    cluster_backup_meta.set_meta_revision(snapshot.snapshot.revision);
+    info!("Backed up complete PD metadata";
+        "kvs" => cluster_backup_meta.keyspace_meta.len(),
+        "revision" => cluster_backup_meta.meta_revision);
     Ok(())
 }
 
@@ -1148,25 +1009,6 @@ mod tests {
         let seed = inner.local_seed().unwrap();
         assert_eq!(seed.revision, 100);
         assert_eq!(seed.revision + 1, 101);
-    }
-
-    #[test]
-    fn test_backup_meta_seed_requires_revision_and_meta() {
-        let mut meta = ClusterBackupMeta::new();
-        meta.set_meta_revision(10);
-        assert!(backup_meta_seed(meta.clone()).is_none());
-
-        meta.mut_keyspace_meta()
-            .insert(b"k".to_vec(), b"v".to_vec());
-        let seed = backup_meta_seed(meta).unwrap();
-        assert_eq!(seed.revision, 10);
-        assert_eq!(seed.kvs.get(b"k".as_slice()), Some(&b"v".to_vec()));
-
-        let mut zero_revision = ClusterBackupMeta::new();
-        zero_revision
-            .mut_keyspace_meta()
-            .insert(b"k".to_vec(), b"v".to_vec());
-        assert!(backup_meta_seed(zero_revision).is_none());
     }
 
     struct StaticProvider {

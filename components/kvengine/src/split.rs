@@ -521,13 +521,15 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
         // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
+        new_shard.range = ShardRange::from_bytes(
+            min(
+                old_shard.outer_start.clone(),
+                source_snap.outer_start.clone().into(),
+            ),
+            max(
+                old_shard.outer_end.clone(),
+                source_snap.outer_end.clone().into(),
+            ),
         );
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.

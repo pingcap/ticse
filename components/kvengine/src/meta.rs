@@ -1998,7 +1998,11 @@ impl ShardMeta {
         if self.range.outer_end == source.range.outer_start {
             self.range.outer_end = source.range.outer_end.clone();
         } else {
-            self.range.outer_start = source.range.outer_start.clone();
+            // Moving the start across keyspaces also changes the cached prefix.
+            self.range = ShardRange::from_bytes(
+                source.range.outer_start.clone(),
+                self.range.outer_end.clone(),
+            );
         }
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
@@ -2683,6 +2687,41 @@ mod tests {
             sstable::{BlockCache, L0Builder, L0Table},
         },
     };
+
+    #[test]
+    fn test_cross_keyspace_merge_updates_range_prefix() {
+        let target_start = ApiV2::get_txn_keyspace_prefix(42);
+        let target_end = ApiV2::get_txn_keyspace_prefix(43);
+        let cases = [
+            // The leftmost unused Region has no keyspace prefix.
+            (Vec::new(), target_start.clone(), 0),
+            (ApiV2::get_txn_keyspace_prefix(41), target_start.clone(), 41),
+            (target_end.clone(), ApiV2::get_txn_keyspace_prefix(44), 42),
+        ];
+        for (start, end, expected_id) in cases {
+            let mut target = ShardMeta::default();
+            target.id = 1;
+            target.ver = 1;
+            target.range = ShardRange::new(&target_start, &target_end);
+            let mut source = target.clone();
+            source.id = 2;
+            source.range = ShardRange::new(&start, &end);
+            target.commit_merge(&source, 10);
+
+            let recovered = ShardMeta::new(0, &target.to_change_set());
+            for meta in [&target, &recovered] {
+                assert_eq!(meta.range.keyspace_id, expected_id);
+                let prefix = if expected_id == 0 {
+                    Vec::new()
+                } else {
+                    ApiV2::get_txn_keyspace_prefix(expected_id)
+                };
+                assert_eq!(meta.range.keyspace_prefix(), prefix.as_slice());
+                // The next split constructs its property helper from this range.
+                crate::util::PropertiesHelper::new_from_shard_meta(meta);
+            }
+        }
+    }
 
     #[test]
     fn test_cross_keyspace_merge_clears_schema_and_tenant_properties() {

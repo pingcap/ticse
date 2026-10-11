@@ -252,8 +252,8 @@ Key design choices:
     initialization and advances it after successful batches. When periodic
     backup is disabled, instant requests do not manage the shared service
     safepoint.
-- **Incremental keyspace meta**: PD keyspace metadata is backed up
-  incrementally by revision to avoid full scans and preserve history.
+- **Keyspace metadata snapshots**: Each backup contains a complete image of
+  the selected PD prefixes, including deletions since the previous backup.
 
 ### backup_cluster and store fan-out
 
@@ -294,9 +294,9 @@ When `backup_pd_meta_watch_cache_enabled` is enabled for the worker,
 `BackupRunner` owns a long-lived PD metadata watch cache and asks it for a
 complete snapshot before falling back to the scan path.
 The cache:
-- Bootstraps from the latest backup meta when it has `keyspace_meta` and a
-  non-zero `meta_revision`; otherwise it takes a full etcd snapshot at one
-  fixed revision.
+- Bootstraps from a full etcd snapshot at one fixed revision. Older backups
+  may contain deleted records from the former insert-only scan, so they are
+  not used as cache seeds.
 - Watches all etcd keys on one stream, but applies only put/delete events
   whose keys are under the same raw prefixes as the scan path.
 - Tracks the resume-safe revision, not merely the response header revision:
@@ -307,13 +307,13 @@ The cache:
 - Marks itself stale and resyncs on compacted/canceled watch, stream EOF, or
   stream errors. Stream EOF/errors restart from the local snapshot revision.
   A compacted watch cannot restart from that old revision, so it first performs
-  an incremental scan with `min_mod_revision` from the local snapshot revision
-  and then watches from the scan revision.
+  a full snapshot at one fixed revision, then watches from that revision.
+  Live-key incremental scans cannot recover deleted metadata.
 
-Scan-mode incremental behavior is driven by `meta_revision`:
-- Only keys with modification revision >= last revision are included.
-- Deleted keys are not special-cased because keyspace meta is append-only
-  in practice for this deployment model.
+Scan mode replaces the inherited metadata map with a full image at one fixed
+revision. It publishes that image only after every prefix/page succeeds. This
+keeps deleted names, ownership records and empty free-ID buckets out of backups.
+Healthy watch-cache snapshots avoid repeated full scans.
 
 Why use several explicit PD paths?
 - Keyspace metadata spans several logical features (rules, labels, groups).

@@ -501,3 +501,112 @@ struct TestStats {
     last_revision: i64,
     last_snapshot_kvs: usize,
 }
+
+#[test]
+fn test_pd_meta_reuse_deletions() {
+    init_logger();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .unwrap();
+    let security = new_security_config();
+    let pd = PdServerGuard::new(&security).unwrap();
+    runtime.block_on(async {
+        pd.start().await;
+        let client = Arc::new(pd.servers.get_client()) as Arc<dyn PdClient>;
+        let id = client.get_cluster_id().unwrap();
+        let config = BackupConfig {
+            security,
+            pd: pd_client::Config::new(pd.servers.endpoints()),
+            ..Default::default()
+        };
+        let mut etcd = connect_etcd(&config.pd.endpoints).await.unwrap();
+        let prefix = format!("/pd/{id}/keyspaces/");
+        let owner = format!("{prefix}meta/0000000042");
+        let old_name = format!("{prefix}id/old-owner");
+        let new_name = format!("{prefix}id/new-owner");
+        let bucket = format!("{prefix}free/buckets/0000000000");
+        etcd.put(owner.clone(), "owner-A", None).await.unwrap();
+        etcd.put(old_name.clone(), "42", None).await.unwrap();
+        let mut backup = rfenginepb::ClusterBackupMeta::default();
+        backup.set_cluster_id(id);
+        native_br::pd_meta::backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        let old_backup = backup.clone();
+        let cache = start_watch_cache(&config, client.clone()).unwrap();
+        let prefixes = pd_keyspace_meta_prefixes_for_test(id);
+        wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+
+        // Releasing A removes both ownership records and creates a free bucket.
+        etcd.txn(etcd_client::Txn::new().and_then(vec![
+            etcd_client::TxnOp::delete(owner.clone(), None),
+            etcd_client::TxnOp::delete(old_name.clone(), None),
+            etcd_client::TxnOp::put(bucket.clone(), "free-42", None),
+        ]))
+        .await
+        .unwrap();
+        native_br::pd_meta::backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        assert!(!backup.keyspace_meta.contains_key(old_name.as_bytes()));
+        assert!(!backup.keyspace_meta.contains_key(owner.as_bytes()));
+        assert!(backup.keyspace_meta.contains_key(bucket.as_bytes()));
+
+        // B consumes the final free bit, so the bucket itself disappears.
+        etcd.txn(etcd_client::Txn::new().and_then(vec![
+            etcd_client::TxnOp::put(owner.clone(), "owner-B", None),
+            etcd_client::TxnOp::put(new_name.clone(), "42", None),
+            etcd_client::TxnOp::delete(bucket.clone(), None),
+        ]))
+        .await
+        .unwrap();
+        native_br::pd_meta::backup_pd_keyspace_meta(&config, &mut backup, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            backup.keyspace_meta.get(owner.as_bytes()).unwrap(),
+            b"owner-B"
+        );
+        assert!(!backup.keyspace_meta.contains_key(old_name.as_bytes()));
+        assert!(!backup.keyspace_meta.contains_key(bucket.as_bytes()));
+        let snapshot = wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.kvs, backup.keyspace_meta);
+        drop(cache);
+
+        // Compacted history and an old insert-only backup cannot seed a stale map.
+        etcd.compact(snapshot.revision, None).await.unwrap();
+        let cache = start_watch_cache(&config, client).unwrap();
+        wait_snapshot_matches_scan(&cache, &config, &prefixes, CACHE_READY_TIMEOUT)
+            .await
+            .unwrap();
+        let mut inherited = old_backup;
+        native_br::pd_meta::backup_pd_keyspace_meta(&config, &mut inherited, Some(cache.as_ref()))
+            .await
+            .unwrap();
+        assert_eq!(inherited.keyspace_meta, backup.keyspace_meta);
+        drop(cache);
+
+        // Full PD restore writes this complete raw map into a fresh etcd.
+        let target = PdServerGuard::new(&config.security).unwrap();
+        target.start().await;
+        let mut restored = connect_etcd(&target.servers.endpoints()).await.unwrap();
+        for (key, value) in &backup.keyspace_meta {
+            restored
+                .put(key.clone(), value.clone(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            restored.get(owner.clone(), None).await.unwrap().kvs()[0].value(),
+            b"owner-B"
+        );
+        assert!(restored.get(old_name, None).await.unwrap().kvs().is_empty());
+        assert!(restored.get(bucket, None).await.unwrap().kvs().is_empty());
+    });
+}
