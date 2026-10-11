@@ -25,6 +25,11 @@ struct CacheKey {
 
 const LOAD_UNIT_BYTES: u64 = 1024 * 1024;
 
+enum ReadResult {
+    Full(Bytes),
+    Ranged(Bytes),
+}
+
 #[derive(Clone, Copy)]
 struct CacheWeighter;
 
@@ -94,13 +99,13 @@ impl CacheFs {
         key: CacheKey,
         opts: Options,
         size_hint: Option<u64>,
-    ) -> Result<Bytes> {
+    ) -> Result<ReadResult> {
         match self.cache.get_value_or_guard_async(&key).await {
             Ok(value) => {
                 KVENGINE_CACHEFS_REQ_COUNTER_VEC
                     .with_label_values(&["hit"])
                     .inc();
-                Ok(value)
+                Ok(ReadResult::Full(value))
             }
             Err(guard) => {
                 KVENGINE_CACHEFS_REQ_COUNTER_VEC
@@ -115,12 +120,34 @@ impl CacheFs {
                     Some(size) => size,
                     None => self.inner.size(key.file_id, full_opts).await?,
                 };
+                if object_size > self.capacity && (opts.start_off != 0 || opts.end_off.is_some()) {
+                    // A partial read of an object that cannot fit in CacheFs
+                    // should not fetch and allocate the complete object just
+                    // to discard most of it below.
+                    return self
+                        .inner
+                        .read_file(key.file_id, opts)
+                        .await
+                        .map(ReadResult::Ranged);
+                }
                 let _load_permit = self.reserve_load(object_size).await?;
                 let value = self.inner.read_file(key.file_id, full_opts).await?;
                 let _ = guard.insert(value.clone());
                 self.update_resident_metric();
-                Ok(value)
+                Ok(ReadResult::Full(value))
             }
+        }
+    }
+
+    async fn read_cached(
+        &self,
+        key: CacheKey,
+        opts: Options,
+        size_hint: Option<u64>,
+    ) -> Result<Bytes> {
+        match self.read_full(key, opts, size_hint).await? {
+            ReadResult::Full(value) => Self::slice(value, opts),
+            ReadResult::Ranged(value) => Ok(value),
         }
     }
 
@@ -190,7 +217,7 @@ impl Dfs for CacheFs {
             file_id,
             file_type: opts.file_type,
         };
-        Self::slice(self.read_full(key, opts, None).await?, opts)
+        self.read_cached(key, opts, None).await
     }
 
     async fn read_file_with_size_hint(
@@ -203,7 +230,7 @@ impl Dfs for CacheFs {
             file_id,
             file_type: opts.file_type,
         };
-        Self::slice(self.read_full(key, opts, Some(file_size)).await?, opts)
+        self.read_cached(key, opts, Some(file_size)).await
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
@@ -418,6 +445,25 @@ mod tests {
             let first = cache.read_file(7, Options::default()).await.unwrap();
             let second = cache.read_file(7, Options::default()).await.unwrap();
             assert_eq!(first.as_ptr(), second.as_ptr());
+        });
+    }
+
+    #[test]
+    fn test_oversized_range_bypasses_whole_object_cache() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(7, Bytes::from_static(b"0123456789"), Options::default())
+                .await
+                .unwrap();
+            let cache = CacheFs::new(4, inner.clone()).unwrap();
+            let range = cache
+                .read_file(7, Options::default().with_start_off(2).with_end_off(5))
+                .await
+                .unwrap();
+            assert_eq!(&range[..], b"234");
+            assert!(cache.cache.is_empty());
         });
     }
 
