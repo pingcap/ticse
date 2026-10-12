@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod common;
+mod coprocessor_pool;
 mod encryption;
 mod error;
 mod load_data;
@@ -154,6 +155,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         config,
         config_file_path,
         thread_pool.clone(),
+        worker_threads as usize,
         hyper_runtime.clone(),
         pd,
         &running_ctl,
@@ -190,6 +192,7 @@ fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
@@ -200,6 +203,7 @@ fn start_server(
             config,
             config_file_path,
             thread_pool,
+            threads_cnt,
             hyper_runtime,
             pd,
             running_ctl,
@@ -212,11 +216,20 @@ fn start_server_impl(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    let coprocessor_pool = config.coprocessor_fairness.enabled.then(|| {
+        coprocessor_pool::CoprocessorPool::new(
+            config.coprocessor_fairness,
+            threads_cnt,
+            config.coprocessor_keyspace_metrics,
+            thread_pool.handle().clone(),
+        )
+    });
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
@@ -355,11 +368,7 @@ fn start_server_impl(
     // shared by CacheFs. Do not subtract CacheFs again from this estimate's
     // budget. Actual backing allocations use the separate file quota below.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
-    let reserved_block_cache = if config.is_remote_cop_enabled() {
-        config.cop_block_cache_size.0
-    } else {
-        0
-    };
+    let reserved_block_cache = config.reserved_block_cache_capacity();
     let memory_limiter_cap = memory_upper_threshold.saturating_sub(reserved_block_cache);
     info!(
         "memory limiter cap derived";
@@ -465,6 +474,7 @@ fn start_server_impl(
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
+        coprocessor_pool: coprocessor_pool.as_ref().map(|pool| pool.handle()),
         dfs: dfs.clone(),
         cop_cache_dfs,
         pd: pd.clone(),
@@ -571,6 +581,7 @@ fn start_server_impl(
             },
             Vec::new(),
         ),
+        coprocessor_pool,
         rep_handle,
         resource_metering_workers: vec![recorder_worker, reporter_worker],
     };
@@ -581,6 +592,8 @@ fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: 
     if let Some(observer) = svc_handles.io_capacity_observer {
         observer.abort();
     }
+    // Drain cop tasks while Tokio IO and resource metering are still available.
+    drop(svc_handles.coprocessor_pool);
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
         if force {
@@ -679,6 +692,7 @@ pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
 
@@ -721,6 +735,7 @@ impl CloudWorker {
             config,
             config_file_path,
             thread_pool,
+            threads_cnt,
             hyper_runtime,
             pd,
             server_handle: None,
@@ -744,6 +759,7 @@ impl CloudWorker {
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
+            self.threads_cnt,
             self.hyper_runtime.clone(),
             self.pd.clone(),
             &self.running_ctl,
@@ -1089,6 +1105,9 @@ pub struct Config {
     pub cop_cache_policy: CopCachePolicy,
     /// Byte capacity of the process-local CacheFs.
     pub cop_cache_size: ReadableSize,
+    /// Collect per-keyspace fair-pool metrics. Startup-only and disabled by
+    /// default because each active worker/keyspace pair adds histogram series.
+    pub coprocessor_keyspace_metrics: bool,
 
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
@@ -1097,6 +1116,9 @@ pub struct Config {
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
     pub worker_scaler: WorkerScalerConfig,
+    /// Startup-only HTTP coprocessor scheduling. No worker CPU cap is
+    /// supported.
+    pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
@@ -1104,7 +1126,7 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA by setting a data directory and non-zero memory capacity. The
+    /// Enable IA by setting a data directory and non-zero memory capacity.
     /// Both policies keep IA's memory path. The disk tier is controlled by
     /// `ia.disk-cap`; set it to zero for a disk-free configuration.
     pub ia: IaConfig,
@@ -1148,6 +1170,8 @@ impl Default for Config {
             worker_scaler: WorkerScalerConfig::default(),
             checksum_type: ChecksumType::Crc32,
             report_wru: None,
+            coprocessor_fairness: Default::default(),
+            coprocessor_keyspace_metrics: false,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
@@ -1232,6 +1256,11 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        coprocessor_pool::pool_config(
+            self.coprocessor_fairness,
+            1,
+            self.coprocessor_keyspace_metrics,
+        )?;
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
@@ -1253,6 +1282,18 @@ impl Config {
         Ok(())
     }
 
+    // Preserve IA policy's existing budget. CacheFs can serve full-file DAG
+    // reads with IA disabled, so its remote cop path also needs block-cache room.
+    fn reserved_block_cache_capacity(&self) -> u64 {
+        if self.is_ia_enabled()
+            || (self.cop_cache_policy == CopCachePolicy::Cachefs && self.is_remote_cop_enabled())
+        {
+            self.cop_block_cache_size.0
+        } else {
+            0
+        }
+    }
+
     // CacheFs residents and in-flight files consume the same physical budget.
     // Keep configured IA and block-cache residency outside that budget. This
     // does not account for all worker allocations (e.g. query output or IA
@@ -1262,11 +1303,7 @@ impl Config {
         if self.cop_cache_policy != CopCachePolicy::Cachefs {
             return configured;
         }
-        let block_cache = if self.is_remote_cop_enabled() {
-            self.cop_block_cache_size.0
-        } else {
-            0
-        };
+        let block_cache = self.reserved_block_cache_capacity();
         let ia_cache = if self.is_ia_enabled() {
             self.ia.mem_cap.as_memory_size()
         } else {
@@ -1294,6 +1331,7 @@ impl Config {
 
 struct ServiceHandles {
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
+    coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
     rep_handle: Option<thread::JoinHandle<()>>,
     resource_metering_workers: Vec<Box<dyn Stop>>,
 }
@@ -1364,6 +1402,14 @@ mod tests {
         assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(16).0);
         config.cop_cache_policy = CopCachePolicy::Ia;
         assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(20).0);
+        assert_eq!(config.reserved_block_cache_capacity(), 0);
+        config.addr = "127.0.0.1:0".into();
+        assert_eq!(config.reserved_block_cache_capacity(), 0);
+        config.ia.disk_cap = 1_u64.into();
+        assert_eq!(
+            config.reserved_block_cache_capacity(),
+            ReadableSize::gb(2).0
+        );
     }
 
     #[test]

@@ -215,6 +215,7 @@ impl CacheFs {
         // Insertion cannot make space while downloads wait for resident memory.
         // Evict through QuickCache's policy, serializing capacity changes. Limit
         // each attempt so concurrent insertions cannot keep this lock forever.
+        // Resizing also trims QuickCache's nonresident eviction history.
         let _lock = self.eviction_lock.lock().unwrap();
         if guard.alloc(size).is_ok() {
             return Some(guard);

@@ -265,6 +265,16 @@ Why:
 - Makes MVCC consistency independent of read/compaction order;
 - Lets non-managed CF participate in the same LSM structure.
 
+Lock removal order:
+
+- A commit or rollback writes its WRITE_CF or EXTRA_CF record and removes the
+  lock in the same batch. `Engine::write` applies WRITE_CF, then EXTRA_CF, then
+  LOCK_CF to the writable memtable (`MEM_TABLE_APPLY_CF_ORDER`).
+- Invariant: a reader that no longer sees a lock sees the record that resolved
+  it. Snapshots share the writable memtable with apply, so readers must also
+  check a key's lock before positioning or copying its WRITE_CF or EXTRA_CF
+  data (§8.7 capture, §9.4 range reuse).
+
 ### 6.2 Property Updates During Write
 
 Some properties affect behavior and need special handling:
@@ -424,6 +434,12 @@ Why:
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
+- `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
+  scheduler while entering the DFS runtime for each poll. Otherwise preparation
+  runs on DFS tasks. A caller using this mode must drain started preparation
+  before releasing request memory and admission: txn-file loads and IA-meta
+  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
+  caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -527,6 +543,12 @@ Why:
   separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
   from the same captured `ShardData` and recovery reloads those lock files
   before lock resolution.
+  Capture copies LOCK_CF before WRITE_CF and EXTRA_CF (§6.1 lock removal
+  order); copying LOCK_CF last can drop both the lock and the record of a
+  commit that lands between the copies. It must not skip a memtable by its
+  length counter either: Crossbeam's counter is `Relaxed`, so a capture can
+  see LOCK_CF emptied by a commit yet a stale empty WRITE_CF. Only skiplist
+  traversal orders the copies.
   Restore insertion must preserve tombstones so an old immutable value cannot
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
@@ -591,6 +613,23 @@ Why:
 - Grouping synchronous delta-scan sources keeps the outer merge heap bounded
   by the number of stable levels plus one, instead of the number of memtables,
   L0s, and stable levels combined.
+
+### 9.4 Range Reuse
+
+- `Iterator::set_range` keeps the current cursor for a monotonic range only
+  when the writable memtable has no key of the iterator's CF in the new range.
+  Otherwise it seeks every source.
+
+Why:
+
+- A snapshot shares its writable memtable with the apply thread. A key inserted
+  behind a source cursor, or after the cursor reached EOF, is invisible to a
+  reused cursor.
+- Scanners validate a new range's locks before positioning WRITE_CF. A lock
+  resolved after the previous range positioned the cursor passes validation,
+  while its committed record can be behind the reused cursor. The record is
+  inserted before the lock is removed (§6.1), so the check sees it.
+- Immutable sources never change, so reusing their cursors stays exact.
 
 ## 10. LSM Layout And File Types
 
