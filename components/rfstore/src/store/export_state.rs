@@ -6,7 +6,7 @@ use api_version::ApiV2;
 use kvengine::ShardMeta;
 use kvproto::raft_serverpb::{ExtraMessage, ExtraMessageType};
 use protobuf::Message;
-use rfenginepb::{FileDependency, RaftLogBaseline, RegionExportState};
+use rfenginepb::{FileDependency, RegionExportState};
 use tikv_util::{callback::Callback, error};
 
 use super::{
@@ -20,6 +20,7 @@ use super::{
     peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data},
     worker::{
         ExportAdvance, RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportScheduler, RaftLogExportTask,
+        raft_log_export::ExportPrologue,
     },
 };
 use crate::Result;
@@ -182,9 +183,9 @@ impl Peer {
         state.exported_index = update.exported_index;
         state.end_segment_id = update.segment_id;
         state.dependency_objects = update.new_file_deps.into();
-        if let Some((baseline, base_segment_id)) = update.prologue {
-            state.set_baseline(baseline);
-            state.base_segment_id = base_segment_id;
+        if let Some(prologue) = update.prologue {
+            state.set_baseline(prologue.baseline);
+            state.base_segment_id = prologue.base_segment_id;
         }
         if let Some(current) = current {
             let previous = current.clone();
@@ -417,7 +418,7 @@ fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
 /// The incremental contribution of one completed publication.
 pub struct Published {
     /// Initial snapshot and its segment filter lower bound, generated together.
-    pub prologue: Option<(RaftLogBaseline, u64)>,
+    pub prologue: Option<ExportPrologue>,
     pub segment_id: u64,
     pub exported_index: u64,
     pub new_file_deps: Vec<FileDependency>,

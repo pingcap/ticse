@@ -350,28 +350,23 @@ fn to_dependencies(
         .collect()
 }
 
-#[derive(Default)]
-struct EntryExportMetadata {
-    dependencies: Vec<FileDependency>,
-}
-
 // Ingest is encoded as an engine-meta ChangeSet. Replaying its ingest_files
 // opens the referenced SST/blob objects, while replaying a txn-file command
 // opens its chunks. Flush and compaction also use engine-meta ChangeSets, but
 // their files are physical outputs rather than entry dependencies.
-fn entry_export_metadata(
+fn entry_file_dependencies(
     tag: PeerTag,
     entry: &Entry,
     encryption_state: &mut cloud_encryption::EncryptionState,
     decryption_buf: &mut Vec<u8>,
-) -> Result<EntryExportMetadata> {
+) -> Result<Vec<FileDependency>> {
     if entry.get_entry_type() != eraftpb::EntryType::EntryNormal
         || entry.data.is_empty()
         // Only preprocessed entries can introduce external files. Avoid decrypting and
         // decoding every ordinary OLTP entry on the single export worker.
         || !ProposalContext::from_bytes(&entry.context).contains(ProposalContext::PRE_PROCESS)
     {
-        return Ok(EntryExportMetadata::default());
+        return Ok(Vec::new());
     }
     let command = util::try_parse_raft_cmd_with_encryption_state(
         tag,
@@ -381,7 +376,7 @@ fn entry_export_metadata(
     )
     .map_err(|err| -> crate::Error { box_err!(err) })?;
     let Some(custom) = rlog::get_custom_log(&command) else {
-        return Ok(EntryExportMetadata::default());
+        return Ok(Vec::new());
     };
     let dependencies = if custom.is_txn_file_ref() {
         custom
@@ -400,33 +395,22 @@ fn entry_export_metadata(
     } else {
         BTreeSet::new()
     };
-    Ok(EntryExportMetadata {
-        dependencies: to_dependencies(dependencies.into_iter().map(|file| (file, entry.index))),
-    })
+    Ok(to_dependencies(
+        dependencies.into_iter().map(|file| (file, entry.index)),
+    ))
 }
 
 pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
 
+/// A baseline paired with the Worker's segment filter lower bound at creation.
 #[derive(Clone)]
-struct RegionExportProgress {
-    region_id: u64,
-    peer_id: u64,
-    prologue: Option<(RaftLogBaseline, u64)>,
-    exported_index: u64,
-    dependencies: BTreeMap<(u32, u64), u64>,
-}
-
-impl RegionExportProgress {
-    fn stage_entries(&mut self, exported_index: u64, dependencies: Vec<FileDependency>) {
-        self.exported_index = exported_index;
-        for dep in dependencies {
-            let index = self
-                .dependencies
-                .entry((dep.file_type, dep.file_id))
-                .or_default();
-            *index = (*index).max(dep.index);
-        }
-    }
+#[non_exhaustive]
+pub struct ExportPrologue {
+    /// Initial snapshot.
+    // TODO: Rename baseline to initial_snapshot.
+    pub baseline: RaftLogBaseline,
+    /// Inclusive segment filter lower bound captured with the baseline.
+    pub base_segment_id: u64,
 }
 
 struct ProgressBuffer {
@@ -436,30 +420,24 @@ struct ProgressBuffer {
 }
 
 struct BufferedRegion {
-    progress: RegionExportProgress,
+    peer_id: u64,
+    prologue: Option<ExportPrologue>,
+    exported_index: u64,
+    dependencies: BTreeMap<(u32, u64), u64>,
     keyspace_id: u32,
     entries: Vec<Entry>,
     estimated_size: usize,
 }
 
 impl BufferedRegion {
-    fn new(progress: RegionExportProgress, keyspace_id: u32) -> Self {
-        Self {
-            progress,
-            keyspace_id,
-            entries: Vec::new(),
-            estimated_size: 0,
-        }
-    }
-
     /// A new cursor must connect to the buffered entries without skipping the
     /// interval after its own prologue.
     fn can_resume_from(&self, exported_index: u64) -> bool {
         let start = self
             .entries
             .first()
-            .map_or(self.progress.exported_index, |entry| entry.index - 1);
-        (start..=self.progress.exported_index).contains(&exported_index)
+            .map_or(self.exported_index, |entry| entry.index - 1);
+        (start..=self.exported_index).contains(&exported_index)
     }
 }
 
@@ -491,47 +469,34 @@ impl ProgressBuffer {
         self.estimated_size >= target_size
     }
 
-    fn stage_entries(
-        &mut self,
-        region_id: u64,
-        entries: Vec<Entry>,
-        exported_index: u64,
-        dependencies: Vec<FileDependency>,
-    ) {
-        let estimated_size = entries.iter().fold(0usize, |size, entry| {
-            size.saturating_add(estimated_record_size(region_id, entry))
-        });
-        let buffered = self.regions.get_mut(&region_id).unwrap();
-        if buffered.entries.is_empty() {
-            buffered.entries = entries;
-        } else {
-            buffered.entries.extend(entries);
-        }
-        buffered
-            .progress
-            .stage_entries(exported_index, dependencies);
-        buffered.estimated_size = buffered.estimated_size.saturating_add(estimated_size);
-        self.estimated_size = self.estimated_size.saturating_add(estimated_size);
-    }
-
     fn advance(
         &mut self,
         advance: ExportAdvance,
         fetch: impl FnOnce(u64, u64) -> Result<FetchedEntries>,
     ) -> Result<()> {
-        let previous_exported_index = self.regions[&advance.region_id].progress.exported_index;
-
-        if previous_exported_index < advance.commit_index {
-            let low = previous_exported_index + 1;
-            let high = advance.commit_index + 1;
-            let fetched = fetch(low, high)?;
-            self.stage_entries(
-                advance.region_id,
-                fetched.entries,
-                advance.commit_index,
-                fetched.dependencies,
-            );
+        let buffered = self.regions.get_mut(&advance.region_id).unwrap();
+        if buffered.exported_index >= advance.commit_index {
+            return Ok(());
         }
+        let fetched = fetch(buffered.exported_index + 1, advance.commit_index + 1)?;
+        let estimated_size = fetched.entries.iter().fold(0usize, |size, entry| {
+            size.saturating_add(estimated_record_size(advance.region_id, entry))
+        });
+        if buffered.entries.is_empty() {
+            buffered.entries = fetched.entries;
+        } else {
+            buffered.entries.extend(fetched.entries);
+        }
+        buffered.exported_index = advance.commit_index;
+        for dep in fetched.dependencies {
+            let index = buffered
+                .dependencies
+                .entry((dep.file_type, dep.file_id))
+                .or_default();
+            *index = (*index).max(dep.index);
+        }
+        buffered.estimated_size = buffered.estimated_size.saturating_add(estimated_size);
+        self.estimated_size = self.estimated_size.saturating_add(estimated_size);
         Ok(())
     }
 
@@ -545,16 +510,16 @@ impl ProgressBuffer {
     fn freeze(&mut self, compression_type: rfengine::CompressionType) -> PreparedPublication {
         let cluster_id = self.cluster_id;
         let mut data_files = BTreeMap::new();
-        let mut states = HashMap::new();
-        let mut regions = std::mem::take(&mut self.regions)
-            .into_iter()
-            .collect::<Vec<_>>();
-        regions.sort_unstable_by_key(|(region_id, buffered)| (buffered.keyspace_id, *region_id));
+        let mut regions = std::mem::take(&mut self.regions);
+        let mut ordered_regions = regions.iter_mut().collect::<Vec<_>>();
+        ordered_regions
+            .sort_unstable_by_key(|(region_id, buffered)| (buffered.keyspace_id, **region_id));
         let mut current_keyspace_id = None;
         let mut data = Vec::new();
         let mut region_blocks = Vec::new();
-        for (region_id, buffered) in regions {
-            if !buffered.entries.is_empty() {
+        for (&region_id, buffered) in ordered_regions {
+            let entries = std::mem::take(&mut buffered.entries);
+            if !entries.is_empty() {
                 if current_keyspace_id != Some(buffered.keyspace_id) {
                     if let Some(keyspace_id) = current_keyspace_id {
                         data_files.insert(
@@ -571,12 +536,11 @@ impl ProgressBuffer {
                     &mut data,
                     &mut region_blocks,
                     region_id,
-                    &buffered.entries,
+                    &entries,
                     cluster_id,
                     compression_type,
                 );
             }
-            states.insert(region_id, buffered.progress);
         }
         if let Some(keyspace_id) = current_keyspace_id {
             data_files.insert(
@@ -592,7 +556,7 @@ impl ProgressBuffer {
             cluster_id,
             compression_type: compression_type.to(),
             data_files,
-            states,
+            regions,
             object_ids: tokio::sync::OnceCell::new(),
         }
     }
@@ -602,7 +566,7 @@ struct PreparedPublication {
     cluster_id: u64,
     compression_type: u32,
     data_files: BTreeMap<u32, PreparedDataFile>,
-    states: HashMap<u64, RegionExportProgress>,
+    regions: HashMap<u64, BufferedRegion>,
     object_ids: tokio::sync::OnceCell<PublishObjectIds>,
 }
 
@@ -626,17 +590,17 @@ impl PreparedPublication {
     }
 
     fn publish_updates(&self, router: &RaftRouter, segment_id: u64) {
-        for progress in self.states.values() {
+        for (&region_id, buffered) in &self.regions {
             router.send_casual_msg(
-                progress.region_id,
+                region_id,
                 CasualMessage::RaftLogExportState {
-                    peer_id: progress.peer_id,
+                    peer_id: buffered.peer_id,
                     update: Published {
-                        prologue: progress.prologue.clone(),
+                        prologue: buffered.prologue.clone(),
                         segment_id,
-                        exported_index: progress.exported_index,
+                        exported_index: buffered.exported_index,
                         new_file_deps: to_dependencies(
-                            progress
+                            buffered
                                 .dependencies
                                 .iter()
                                 .map(|(file, index)| (*file, *index)),
@@ -648,14 +612,14 @@ impl PreparedPublication {
     }
 
     fn report_error(&self, router: &RaftRouter, error: &crate::Error) {
-        for progress in self.states.values() {
+        for (&region_id, buffered) in &self.regions {
             router.send_casual_msg(
-                progress.region_id,
+                region_id,
                 CasualMessage::RaftLogExportFailed {
-                    peer_id: progress.peer_id,
+                    peer_id: buffered.peer_id,
                     error: Box::new(crate::Error::ExportNotReady {
-                        region_id: progress.region_id,
-                        peer_id: progress.peer_id,
+                        region_id,
+                        peer_id: buffered.peer_id,
                         message: error.to_string(),
                     }),
                 },
@@ -699,9 +663,9 @@ impl RaftLogExportResources {
         let mut dependencies = BTreeMap::<_, u64>::new();
         let mut decryption_buf = Vec::new();
         for entry in &entries {
-            let metadata =
-                entry_export_metadata(tag, entry, &mut encryption_state, &mut decryption_buf)?;
-            for dependency in metadata.dependencies {
+            for dependency in
+                entry_file_dependencies(tag, entry, &mut encryption_state, &mut decryption_buf)?
+            {
                 let index = dependencies
                     .entry((dependency.file_type, dependency.file_id))
                     .or_default();
@@ -773,6 +737,35 @@ impl RaftLogExportRunner {
         }
     }
 
+    /// Creates the baseline and its segment bound from durable export metadata.
+    fn build_prologue(
+        &self,
+        advance: ExportAdvance,
+        shard_meta: &ShardMeta,
+    ) -> Result<ExportPrologue> {
+        if !shard_meta.initial_flushed()
+            || shard_meta.seq > advance.commit_index
+            || shard_meta.data_sequence > advance.commit_index
+        {
+            return Err(crate::Error::ExportNotReady {
+                region_id: advance.region_id,
+                peer_id: advance.peer_id,
+                message: "export baseline metadata is not durable and initial-flushed".to_owned(),
+            });
+        }
+        let peer_state = load_last_peer_state(&self.resources.raft, advance.peer_id)
+            .ok_or(crate::Error::RegionNotInitialized(advance.region_id))?;
+        let mut baseline = RaftLogBaseline::new();
+        baseline.index = shard_meta.data_sequence;
+        baseline.snapshot_data =
+            encode_snap_data(peer_state.get_region(), &shard_meta.to_change_set()).to_vec();
+        NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
+        Ok(ExportPrologue {
+            baseline,
+            base_segment_id: self.last_published_segment_id,
+        })
+    }
+
     fn prepare_export(&mut self, advance: ExportAdvance) -> Result<()> {
         let Some(shard_meta) = load_engine_meta(
             &self.resources.raft,
@@ -813,25 +806,7 @@ impl RaftLogExportRunner {
             self.progress_buffer.remove_region(advance.region_id);
         }
         let prologue = if cursor.is_none() {
-            if !shard_meta.initial_flushed()
-                || shard_meta.seq > advance.commit_index
-                || shard_meta.data_sequence > advance.commit_index
-            {
-                return Err(crate::Error::ExportNotReady {
-                    region_id: advance.region_id,
-                    peer_id: advance.peer_id,
-                    message: "export baseline metadata is not durable and initial-flushed"
-                        .to_owned(),
-                });
-            }
-            let peer_state = load_last_peer_state(&self.resources.raft, advance.peer_id)
-                .ok_or(crate::Error::RegionNotInitialized(advance.region_id))?;
-            let mut baseline = RaftLogBaseline::new();
-            baseline.index = shard_meta.data_sequence;
-            baseline.snapshot_data =
-                encode_snap_data(peer_state.get_region(), &shard_meta.to_change_set()).to_vec();
-            NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
-            Some((baseline, self.last_published_segment_id))
+            Some(self.build_prologue(advance, &shard_meta)?)
         } else {
             None
         };
@@ -839,27 +814,23 @@ impl RaftLogExportRunner {
             .progress_buffer
             .regions
             .entry(advance.region_id)
-            .or_insert_with(|| {
-                BufferedRegion::new(
-                    RegionExportProgress {
-                        region_id: advance.region_id,
-                        peer_id: advance.peer_id,
-                        prologue: None,
-                        exported_index,
-                        dependencies: BTreeMap::new(),
-                    },
-                    shard_meta.range.keyspace_id,
-                )
+            .or_insert_with(|| BufferedRegion {
+                peer_id: advance.peer_id,
+                prologue: None,
+                exported_index,
+                dependencies: BTreeMap::new(),
+                keyspace_id: shard_meta.range.keyspace_id,
+                entries: Vec::new(),
+                estimated_size: 0,
             });
-        buffered.progress.peer_id = advance.peer_id;
+        buffered.peer_id = advance.peer_id;
         if let Some(prologue) = prologue {
             if buffered
-                .progress
                 .prologue
                 .as_ref()
-                .is_none_or(|(baseline, _)| baseline.index < prologue.0.index)
+                .is_none_or(|current| current.baseline.index < prologue.baseline.index)
             {
-                buffered.progress.prologue = Some(prologue);
+                buffered.prologue = Some(prologue);
             }
         }
         let resources = &self.resources;
