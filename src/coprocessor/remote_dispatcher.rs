@@ -30,7 +30,6 @@ use resource_control::{CpuTokenHandle, TotalCpuMonitor};
 use security::{HttpClientOptions, SecurityManager};
 use tidb_query_common::execute_stats::ExecSummary;
 use tidb_query_executors::interface::CoprRuntimeBudgetRef;
-use tikv_alloc::MemoryTraceGuard;
 use tikv_kv::Statistics;
 use tikv_util::{
     backoff::ExponentialBackoff,
@@ -45,8 +44,8 @@ use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        Error, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext, RequestHandler, Result,
-        decode_query_digest, metrics::*,
+        Error, HandlerOutput, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext,
+        RequestHandler, Result, decode_query_digest, metrics::*,
     },
     storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
@@ -982,7 +981,7 @@ impl RemoteThenLocalFallbackDagHandler {
         admission: Option<FallbackLocalAdmission>,
         cpu_token_observer: Option<FallbackCpuTokenObserver>,
         local: &mut dyn RequestHandler,
-    ) -> Result<MemoryTraceGuard<Response>> {
+    ) -> Result<HandlerOutput> {
         let Some(admission) = admission else {
             return local.handle_request().await;
         };
@@ -1032,7 +1031,7 @@ impl RemoteThenLocalFallbackDagHandler {
 
 #[async_trait]
 impl RequestHandler for RemoteThenLocalFallbackDagHandler {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         match self.remote.handle_request().await {
             Ok(resp) => Ok(resp),
             Err(err) if should_fallback_to_local(&err) => {
@@ -1175,6 +1174,9 @@ impl RemoteDagDispatcher {
             check_locks(
                 &mut lock_iter,
                 &self.bypass_locks,
+                // Remote coprocessor does not read through committed lock hints yet.
+                &TsSet::Empty,
+                false,
                 self.req.start_ts,
                 &mut stats,
                 &mut met_uncacheable_lock,
@@ -1256,7 +1258,7 @@ impl RemoteDagDispatcher {
 
 #[async_trait]
 impl RequestHandler for RemoteDagDispatcher {
-    async fn handle_request(&mut self) -> Result<MemoryTraceGuard<kvproto::coprocessor::Response>> {
+    async fn handle_request(&mut self) -> Result<HandlerOutput> {
         let met_uncacheable_lock = self.check_locks()?;
         let ret = self.dispatch(self.deadline).await;
         match ret {
@@ -1279,13 +1281,15 @@ impl RequestHandler for RemoteDagDispatcher {
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(scan_detail_v2.get_processed_versions_size());
                 COPR_REMOTE_TOTAL_SIZE.inc_by(scan_detail_v2.get_total_versions_size());
                 self.exec_details = Some(resp.get_exec_details_v2().clone());
-                Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
+                Ok(HandlerOutput::ready_traced(
+                    MEMTRACE_ROOT.trace_guard(resp, memory_size),
+                ))
             }
             Err(Error::Other(e)) => {
                 error!("{} remote coprocessor failed, error {}", self.tag, e);
                 let mut resp = kvproto::coprocessor::Response::default();
                 resp.set_other_error(e);
-                Ok(resp.into())
+                Ok(HandlerOutput::ready(resp))
             }
             Err(e) => {
                 error!("{} remote coprocessor failed, error {:?}", self.tag, e);
@@ -1584,9 +1588,11 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for OkRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+            Ok(HandlerOutput::ready_traced(
+                MEMTRACE_ROOT.trace_guard(Response::default(), 0),
+            ))
         }
 
         async fn handle_streaming_request(&mut self) -> Result<(Option<Response>, bool)> {
@@ -1602,9 +1608,11 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for RuntimeBudgetAwareRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(MEMTRACE_ROOT.trace_guard(Response::default(), 0))
+            Ok(HandlerOutput::ready_traced(
+                MEMTRACE_ROOT.trace_guard(Response::default(), 0),
+            ))
         }
 
         fn set_copr_runtime_budget(&mut self, budget: Option<CoprRuntimeBudgetRef>) -> bool {
@@ -1621,7 +1629,7 @@ mod tests {
 
     #[async_trait]
     impl RequestHandler for ErrRequestHandler {
-        async fn handle_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
+        async fn handle_request(&mut self) -> Result<HandlerOutput> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             Err(self.err.clone())
         }
@@ -1825,7 +1833,7 @@ mod tests {
             None,
             "ks1:1:1:1".to_owned(),
         );
-        let err = handler.handle_request().await.unwrap_err();
+        let err = handler.handle_request().await.err().unwrap();
         assert!(matches!(err, Error::RemoteServiceUnavailable(_)));
 
         assert_eq!(remote_calls.load(Ordering::SeqCst), 1);

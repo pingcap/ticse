@@ -14,9 +14,10 @@
 use std::{
     mem::{self, size_of},
     ops::{Bound::Included, Deref},
+    ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -202,6 +203,10 @@ impl VersionChain {
         }
     }
 
+    fn head_ptr(&self) -> *const ValueNode {
+        self.head.load(Ordering::Acquire)
+    }
+
     fn store_head(&self, head: Arc<ValueNode>) {
         // Writes to this chain are serialized by `SkipListCore::write_lock`.
         let head = Arc::into_raw(head).cast_mut();
@@ -352,6 +357,27 @@ impl SkipList {
         }
     }
 
+    /// Creates a forward iterator for flushing this permanently sealed map.
+    ///
+    /// Unlike the concurrent iterator, this path borrows the immutable version
+    /// chain and does not clone an `Arc` for every key or older version.
+    pub fn new_flush_iterator(&self) -> FlushIterator<'_> {
+        assert!(
+            self.is_sealed(),
+            "cannot flush an unsealed Crossbeam memtable"
+        );
+        FlushIterator::new(&self.core)
+    }
+
+    /// Permanently prevents further writes to this map.
+    pub(crate) fn seal(&self) {
+        self.core.seal();
+    }
+
+    fn is_sealed(&self) -> bool {
+        self.core.sealed.load(Ordering::Acquire)
+    }
+
     pub fn has_over_bound_data(&self, start: InnerKey<'_>, end: InnerKey<'_>) -> bool {
         let mut iter = self.new_iterator(false);
         iter.rewind();
@@ -366,6 +392,10 @@ impl SkipList {
 
 pub struct SkipListCore {
     data: SkipMap<Bytes, VersionChain>,
+    // Sealing is permanent and synchronized with the last writer. It allows a
+    // flush iterator to borrow map values and version nodes without ownership
+    // traffic while this map remains alive.
+    sealed: AtomicBool,
     // Monotonic upper bound used to reject `get_newer` without a map lookup.
     data_max_ts: AtomicU64,
     // Writes are serialized so publishing a new version needs one atomic swap.
@@ -383,12 +413,18 @@ impl SkipListCore {
     fn new() -> Self {
         Self {
             data: SkipMap::new(),
+            sealed: AtomicBool::new(false),
             data_max_ts: AtomicU64::new(0),
             write_lock: Mutex::new(()),
             memory_tracker: Arc::new(MemoryTracker::default()),
             user_data_size: AtomicU64::new(0),
             user_data_entries: AtomicUsize::new(0),
         }
+    }
+
+    fn seal(&self) {
+        let _write_guard = self.write_lock.lock().unwrap();
+        self.sealed.store(true, Ordering::Release);
     }
 
     pub fn put_batch(&self, batch: &mut WriteBatch, snap: Option<&SnapAccess>, cf: usize) {
@@ -408,6 +444,10 @@ impl SkipListCore {
         preserve_tombstones: bool,
     ) {
         let _write_guard = self.write_lock.lock().unwrap();
+        assert!(
+            !self.sealed.load(Ordering::Acquire),
+            "cannot write a sealed Crossbeam memtable"
+        );
         let data_max_ts = self.data_max_ts.load(Ordering::Acquire);
         let mut batch_max_ts = 0;
         for entry in &batch.entries {
@@ -674,6 +714,110 @@ impl Iterator for SkIterator {
     }
 }
 
+/// A forward-only iterator over a permanently sealed Crossbeam memtable.
+///
+/// The borrowed `Entry` keeps the current map node and its `VersionChain`
+/// alive. Sealing prevents head replacement and node removal, so `current`
+/// remains valid until the iterator clears it before moving or dropping the
+/// entry. Each older node is owned by the preceding node's `Arc` for the full
+/// lifetime of the chain.
+pub struct FlushIterator<'a> {
+    list: &'a SkipListCore,
+    entry: Option<Entry<'a, Bytes, VersionChain>>,
+    current: *const ValueNode,
+}
+
+impl<'a> FlushIterator<'a> {
+    fn new(list: &'a SkipListCore) -> Self {
+        Self {
+            list,
+            entry: None,
+            current: ptr::null(),
+        }
+    }
+
+    fn load_entry(&mut self, entry: Option<Entry<'a, Bytes, VersionChain>>) {
+        self.current = ptr::null();
+        self.entry = entry;
+        self.current = self
+            .entry
+            .as_ref()
+            .map_or(ptr::null(), |entry| entry.value().head_ptr());
+    }
+
+    fn current_node(&self) -> Option<&ValueNode> {
+        // SAFETY: `current` comes from the current entry's VersionChain. The
+        // entry keeps that chain alive, and the permanent seal prevents head
+        // replacement or removal. Older nodes remain owned by the chain.
+        unsafe { self.current.as_ref() }
+    }
+
+    fn next_entry(&mut self) {
+        self.current = ptr::null();
+        let Some(entry) = self.entry.as_mut() else {
+            return;
+        };
+        if !entry.move_next() {
+            self.entry = None;
+            return;
+        }
+        self.current = entry.value().head_ptr();
+    }
+}
+
+// SAFETY: at pinned Crossbeam revision c4abd1b9, `Entry` contains only a map
+// reference and an atomically reference-counted node pointer; navigation and
+// release pin the calling thread. `current` points into a permanently sealed,
+// immutable chain owned by that entry. The borrowed map outlives the iterator.
+// Re-audit Entry/RefEntry, navigation, release, and drop order before changing
+// the pinned Crossbeam revision.
+unsafe impl Send for FlushIterator<'_> {}
+
+impl Iterator for FlushIterator<'_> {
+    fn next(&mut self) {
+        self.next_entry();
+    }
+
+    fn next_version(&mut self) -> bool {
+        let Some(older) = self.current_node().and_then(|node| node.older.as_deref()) else {
+            return false;
+        };
+        self.current = older;
+        true
+    }
+
+    fn rewind(&mut self) {
+        self.load_entry(self.list.data.front());
+    }
+
+    fn seek(&mut self, key: InnerKey<'_>) {
+        self.load_entry(self.list.data.lower_bound(Included(key.deref())));
+    }
+
+    fn key(&self) -> InnerKey<'_> {
+        let key = self
+            .entry
+            .as_ref()
+            .map_or(&[][..], |entry| entry.key().as_ref());
+        InnerKey::from_inner_buf(key)
+    }
+
+    fn value(&self) -> Value {
+        self.current_node()
+            .map(ValueNode::value)
+            .unwrap_or_else(Value::new)
+    }
+
+    fn valid(&self) -> bool {
+        self.entry.is_some() && !self.current.is_null()
+    }
+
+    #[cfg(debug_assertions)]
+    fn tag(&self) -> String {
+        "skl-flush".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -739,6 +883,133 @@ mod tests {
         assert_eq!(reverse.key().deref(), b"b");
         reverse.next();
         assert_eq!(reverse.key().deref(), b"a");
+    }
+
+    fn collect_entries(iterator: &mut dyn Iterator) -> Vec<(Vec<u8>, u64, bool, Vec<u8>)> {
+        let mut entries = Vec::new();
+        iterator.rewind();
+        while iterator.valid() {
+            let value = iterator.value();
+            entries.push((
+                iterator.key().to_vec(),
+                value.version,
+                value.is_deleted(),
+                value.get_value().to_vec(),
+            ));
+            iterator.next_all_version();
+        }
+        entries
+    }
+
+    #[test]
+    fn test_flush_iterator_matches_regular_iterator() {
+        let empty = SkipList::new();
+        empty.seal();
+        let mut empty_regular = empty.new_iterator(false);
+        let mut empty_flush = empty.new_flush_iterator();
+        assert_eq!(
+            collect_entries(&mut empty_regular),
+            collect_entries(&mut empty_flush)
+        );
+
+        let list = SkipList::new();
+        put(&list, b"a", 1, b"a1");
+        put(&list, b"b", 1, b"b1");
+        put(&list, b"b", 2, b"b2");
+        put(&list, b"d", 1, b"d1");
+        let mut tombstone = WriteBatch::new();
+        tombstone.put(
+            InnerKey::from_inner_buf(b"tombstone"),
+            BIT_DELETE,
+            &[],
+            3,
+            &[],
+        );
+        list.put_batch_preserve_tombstones(&mut tombstone, 0);
+        list.seal();
+        list.seal();
+
+        let mut regular = list.new_iterator(false);
+        let mut flush = list.new_flush_iterator();
+        assert_eq!(collect_entries(&mut regular), collect_entries(&mut flush));
+
+        flush.seek(InnerKey::from_inner_buf(b"b"));
+        assert_eq!(flush.key().deref(), b"b");
+        assert_eq!(flush.value().get_value(), b"b2");
+        assert!(flush.next_version());
+        let older_value = flush.value();
+        assert_eq!(older_value.get_value(), b"b1");
+        flush.next();
+        assert_eq!(flush.key().deref(), b"d");
+        assert_eq!(flush.value().get_value(), b"d1");
+        assert_eq!(older_value.get_value(), b"b1");
+        flush.rewind();
+        assert_eq!(flush.key().deref(), b"a");
+    }
+
+    #[test]
+    fn test_flush_iterator_does_not_clone_value_nodes() {
+        let list = SkipList::new();
+        put(&list, b"key", 1, b"value-1");
+        put(&list, b"key", 2, b"value-2");
+        list.seal();
+
+        let head = list.data.front().unwrap().value().load_head();
+        let older = head.older.as_ref().unwrap().clone();
+        let head_refs = Arc::strong_count(&head);
+        let older_refs = Arc::strong_count(&older);
+
+        let mut regular = list.new_iterator(false);
+        regular.rewind();
+        assert_eq!(Arc::strong_count(&head), head_refs + 1);
+        assert!(regular.next_version());
+        assert_eq!(Arc::strong_count(&older), older_refs + 1);
+        drop(regular);
+        assert_eq!(Arc::strong_count(&head), head_refs);
+        assert_eq!(Arc::strong_count(&older), older_refs);
+
+        let mut flush = list.new_flush_iterator();
+        flush.rewind();
+        assert_eq!(Arc::strong_count(&head), head_refs);
+        assert!(flush.next_version());
+        assert_eq!(Arc::strong_count(&older), older_refs);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot write a sealed Crossbeam memtable")]
+    fn test_sealed_memtable_rejects_writes() {
+        let list = SkipList::new();
+        list.seal();
+        put(&list, b"key", 1, b"value");
+    }
+
+    #[test]
+    fn test_positioned_flush_iterator_is_send() {
+        fn assert_send<T: Send>() {}
+
+        assert_send::<FlushIterator<'static>>();
+
+        let list = SkipList::new();
+        put(&list, b"a", 1, b"a1");
+        put(&list, b"a", 2, b"a2");
+        put(&list, b"b", 1, b"b1");
+        list.seal();
+        let mut iterator = list.new_flush_iterator();
+        iterator.rewind();
+        assert_eq!(iterator.key().deref(), b"a");
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    assert_eq!(iterator.value().get_value(), b"a2");
+                    assert!(iterator.next_version());
+                    assert_eq!(iterator.value().get_value(), b"a1");
+                    iterator.next();
+                    assert_eq!(iterator.key().deref(), b"b");
+                    assert_eq!(iterator.value().get_value(), b"b1");
+                })
+                .join()
+                .unwrap();
+        });
     }
 
     #[test]

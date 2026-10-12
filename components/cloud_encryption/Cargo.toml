@@ -16,6 +16,7 @@ cloud = { workspace = true }
 dashmap = { workspace = true }
 derive_more = { workspace = true }
 fxhash = { workspace = true }
+gcp = { workspace = true }
 hmac = "0.10.1"
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }

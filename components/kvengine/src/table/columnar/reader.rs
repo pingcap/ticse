@@ -40,7 +40,7 @@ use tikv_util::{
         bytes::{decode_bytes, decode_compact_bytes},
         number::{decode_f64, decode_i64, decode_u64, decode_var_i64, decode_var_u64},
     },
-    deadline::Deadline,
+    deadline::{Deadline, timeout_at},
 };
 use tipb::ColumnInfo;
 
@@ -1475,7 +1475,7 @@ async fn prefetch_ia_remote_segments_by_idents(
     }
     drop(_enter);
 
-    match tokio::time::timeout_at(deadline.to_tokio_instant(), try_join_all(tasks)).await {
+    match timeout_at(deadline, try_join_all(tasks)).await {
         Ok(res) => {
             let res = res.map_err(|err| -> crate::table::Error {
                 crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))

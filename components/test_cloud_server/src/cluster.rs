@@ -1026,6 +1026,7 @@ impl ServerCluster {
             };
 
             let mut tikv_worker_conf = cloud_worker::Config {
+                io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
                 addr: tikv_worker_addr(idx),
                 cop_addr: "".to_string(),
                 pd: pd_client::Config::new(pd_endpoints.clone()),
@@ -1039,6 +1040,8 @@ impl ServerCluster {
                 },
                 txn_chunk_target_block_size: TXN_CHUNK_TARGET_BLOCK_SIZE,
                 cop_block_cache_size: opts.cop_block_cache_size,
+                coprocessor_fairness: opts.coprocessor_fairness,
+                coprocessor_keyspace_metrics: opts.coprocessor_keyspace_metrics,
                 cop_block_size: tikv_config.rocksdb.writecf.block_size,
                 cop_max_resp_size: tikv_config.server.cop_max_resp_size,
                 data_dir: data_dir.to_string_lossy().into_owned(),
@@ -1068,6 +1071,14 @@ impl ServerCluster {
                 memory_upper_threshold,
                 ..Default::default()
             };
+            if let Some((global, keyspace)) = opts.coprocessor_concurrency_factors {
+                tikv_worker_conf
+                    .coprocessor_limiter
+                    .global_concurrency_factor = global;
+                tikv_worker_conf
+                    .coprocessor_limiter
+                    .keyspace_concurrency_factor = keyspace;
+            }
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1122,6 +1133,7 @@ impl ServerCluster {
         let mut dfs = tikv_config.dfs.clone();
         dfs.conn_options = DFSConnOptions::default();
         let config = cloud_worker::Config {
+            io_capacity: tikv::storage::config::IoCapacityConfig { enabled: false },
             addr: tikv_worker_addr(worker_id),
             cop_addr: String::new(),
             pd: pd_client::Config::new(self.pd_endpoints().to_vec()),
@@ -1634,6 +1646,7 @@ pub fn new_test_config(
     config.security.master_key.vendor = "test".to_string();
     config.storage.data_dir = format!("{}/{}", base_dir.to_str().unwrap(), node_id);
     config.storage.api_version = 2;
+    config.storage.io_capacity.enabled = false;
     config.storage.enable_ttl = true;
     config.storage.scheduler_concurrency = 4096;
     config.storage.low_space_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::mb(1));
@@ -1714,9 +1727,8 @@ fn update_config_by_total_mem(
     let total_mem =
         (SysQuota::memory_limit_in_bytes() / nodes_count as u64) as f64 * memory_capacity_ratio;
 
-    config.storage.block_cache.capacity = Some(ReadableSize(
-        (total_mem * tikv::config::BLOCK_CACHE_RATE) as u64,
-    ));
+    config.storage.block_cache.capacity =
+        Some(ReadableSize((total_mem * tikv::config::BLOCK_CACHE_RATE) as u64).into());
 
     let soft_store_mem_limit = total_mem * tikv::storage::config::SOFT_STORE_MEM_LIMIT_RATE;
     let hard_store_mem_limit = total_mem * tikv::storage::config::HARD_STORE_MEM_LIMIT_RATE;
@@ -1769,6 +1781,10 @@ pub fn tikv_worker_cop_url(idx: u16) -> String {
 
 #[derive(Clone)]
 pub struct TikvWorkerOptions {
+    pub coprocessor_fairness: tikv::config::FairnessConfig,
+    pub coprocessor_keyspace_metrics: bool,
+    /// Override request limits for admission and resource-lifetime tests.
+    pub coprocessor_concurrency_factors: Option<(f64, f64)>,
     pub threads_cnt: usize,
     pub kv_target_file_size: ReadableSize,
     pub cop_block_cache_size: ReadableSize,
@@ -1794,6 +1810,9 @@ pub struct TikvWorkerOptions {
 impl Default for TikvWorkerOptions {
     fn default() -> Self {
         Self {
+            coprocessor_fairness: Default::default(),
+            coprocessor_keyspace_metrics: false,
+            coprocessor_concurrency_factors: None,
             threads_cnt: 2,
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),

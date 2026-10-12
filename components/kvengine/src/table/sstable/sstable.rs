@@ -861,6 +861,11 @@ impl SsTableCore {
         (self.footer.index_len() + self.footer.old_index_len()) as u64
     }
 
+    /// Encoded current-version index bytes, excluding the old-version index.
+    pub fn current_index_size(&self) -> u64 {
+        self.footer.index_len() as u64
+    }
+
     fn data_end_offset(&self) -> u32 {
         self.start_off as u32 + self.footer.data_len() as u32
     }
@@ -1421,11 +1426,9 @@ impl BlockCache {
         match self {
             Self::Quick(_) => {
                 crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                tracker::with_tls_tracker(|t| {
-                    t.metrics.kv_engine_cache_miss += 1;
-                });
+                tracker::record_kv_engine_cache_miss();
             }
-            Self::None => {}
+            Self::None => tracker::record_kv_engine_block_read(),
         }
     }
 }
@@ -2896,5 +2899,45 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_block_read_collection_includes_disabled_cache_loads() {
+        let quick_cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        let key = BlockCacheKey::new(1, 1);
+        tracker::begin_kv_engine_block_read_collection();
+        quick_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        quick_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"unused")))
+            .unwrap();
+        assert_eq!(tracker::finish_kv_engine_block_read_collection(), 1);
+
+        let token = tracker::GLOBAL_TRACKERS.insert(tracker::Tracker::new(Default::default()));
+        let prev_token = tracker::get_tls_tracker_token();
+        tracker::set_tls_tracker_token(token);
+        tikv_util::defer! {{
+            tracker::finish_kv_engine_block_read_collection();
+            tracker::set_tls_tracker_token(prev_token);
+            tracker::GLOBAL_TRACKERS.remove(token);
+        }};
+
+        // Uncached loads count as backing reads without charging cache misses to RU.
+        let disabled_cache = BlockCache::None;
+        tracker::begin_kv_engine_block_read_collection();
+        disabled_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        disabled_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
+        assert_eq!(
+            tracker::GLOBAL_TRACKERS
+                .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)
+                .unwrap(),
+            0
+        );
     }
 }

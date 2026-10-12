@@ -3,6 +3,7 @@
 
 mod azure;
 mod config;
+mod gcs_oauth;
 mod metrics;
 mod multipart_upload;
 mod remote_cached;
@@ -31,6 +32,7 @@ pub use config::{
 use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use farmhash::fingerprint64;
 use file_system;
+pub use gcs_oauth::GcsOAuthDispatcher;
 pub use metrics::*;
 pub use multipart_upload::*;
 use rand::Rng;

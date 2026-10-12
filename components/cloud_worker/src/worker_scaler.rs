@@ -16,7 +16,7 @@ use http::{Method, Request, Uri};
 use hyper::Body;
 use k8s_openapi::{
     api::{
-        apps::v1::{StatefulSet, StatefulSetPersistentVolumeClaimRetentionPolicy},
+        apps::v1::StatefulSet,
         core::v1::{
             EnvVar, PersistentVolumeClaim, Pod, Service, ServicePort, ServiceSpec, VolumeMount,
         },
@@ -124,7 +124,6 @@ pub struct WorkerScalerConfig {
     pub worker_min_storage_gb: usize,
     pub worker_count_limit: usize,
     pub sts_configs: Vec<StsConfig>,
-    pub shared_sts_config: Option<StsConfig>,
     pub shared_pool_enabled: bool,
     pub shared_pool_name: String,
     pub shared_min_replicas: usize,
@@ -152,7 +151,6 @@ impl Default for WorkerScalerConfig {
             idle_task_expire_sec: IDLE_TASK_EXPIRE_SEC,
             worker_min_storage_gb: DEFAULT_LOAD_DATA_WORKER_MIN_STORAGE_GB,
             sts_configs: vec![],
-            shared_sts_config: None,
             worker_count_limit: DEFAULT_WORKER_COUNT_LIMIT,
             shared_pool_enabled: false,
             shared_pool_name: DEFAULT_SHARED_POOL_NAME.to_string(),
@@ -203,18 +201,6 @@ impl WorkerScalerConfig {
                 self.shared_scale_up_tasks_per_pod, self.shared_max_tasks_per_pod
             );
             self.shared_scale_up_tasks_per_pod = self.shared_max_tasks_per_pod;
-        }
-        if let Some(sts_config) = &self.shared_sts_config {
-            if sts_config.request_cpu == 0.0
-                || sts_config.limit_cpu == 0.0
-                || sts_config.worker_num == 0
-            {
-                warn!(
-                    "shared sts config is invalid (request_cpu={}, limit_cpu={}, worker_num={}), fallback to sts-configs profile",
-                    sts_config.request_cpu, sts_config.limit_cpu, sts_config.worker_num
-                );
-                self.shared_sts_config = None;
-            }
         }
     }
 
@@ -557,43 +543,24 @@ impl WorkerScaler {
         Ok(())
     }
 
+    /// Deployment owns the shared StatefulSet and Service; the scaler only
+    /// changes replicas.
     async fn ensure_shared_pool_resources(&self) -> kube::Result<()> {
         if !self.config.shared_pool_enabled {
             return Ok(());
         }
-        let shared_name = self.config.shared_pool_name.clone();
-        match self.sts_api.get(&shared_name).await {
-            Ok(sts) => {
-                let replicas = sts
-                    .spec
-                    .as_ref()
-                    .and_then(|spec| spec.replicas)
-                    .unwrap_or(0) as usize;
-                if replicas < self.config.shared_min_replicas {
-                    self.update_shared_replicas(
-                        shared_name.clone(),
-                        self.config.shared_min_replicas,
-                    )
-                    .await?;
-                }
-            }
-            Err(kube::Error::Api(e)) if e.code == 404 => {
-                let sts_config = get_shared_sts_config(&self.config);
-                self.create_shared_sts(shared_name.clone(), sts_config)
-                    .await?;
-                info!("created shared sts {}", shared_name);
-            }
-            Err(err) => return Err(err),
-        }
-
-        match self.svc_api.get(&shared_name).await {
-            Ok(_) => {}
-            Err(kube::Error::Api(e)) if e.code == 404 => {
-                self.create_shared_svc(shared_name.clone(), self.config.worker_port as i32)
-                    .await?;
-                info!("created shared svc {}", shared_name);
-            }
-            Err(err) => return Err(err),
+        let shared_name = &self.config.shared_pool_name;
+        let sts = self.sts_api.get(shared_name).await?;
+        self.svc_api.get(shared_name).await?;
+        let replicas = sts
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.replicas)
+            .unwrap_or(0)
+            .max(0) as usize;
+        if replicas < self.config.shared_min_replicas {
+            self.update_shared_replicas(shared_name.clone(), self.config.shared_min_replicas)
+                .await?;
         }
         Ok(())
     }
@@ -713,13 +680,7 @@ impl WorkerScaler {
             return Ok(());
         }
         let shared_name = self.config.shared_pool_name.clone();
-        let sts = match self.sts_api.get(&shared_name).await {
-            Ok(sts) => sts,
-            Err(kube::Error::Api(e)) if e.code == 404 => {
-                return Ok(());
-            }
-            Err(err) => return Err(err),
-        };
+        let sts = self.sts_api.get(&shared_name).await?;
         let current_replicas = sts
             .spec
             .as_ref()
@@ -880,174 +841,6 @@ impl WorkerScaler {
                 Err(Error::CheckError(err.to_string()))
             }
         }
-    }
-
-    async fn create_shared_sts(&self, sts_name: String, sts_config: StsConfig) -> kube::Result<()> {
-        let mut sts = self.sts_template.clone();
-        sts.metadata = serde_json::from_value(json!({
-            "name": sts_name.clone(),
-            "namespace": self.config.namespace.clone(),
-            "labels": {
-                K8S_LABEL_NAME: self.config.shared_pool_name.clone()
-            },
-        }))
-        .unwrap();
-        let spec = sts.spec.as_mut().unwrap();
-        spec.service_name = sts_name.clone();
-        spec.selector = serde_json::from_value(json!({
-            "matchLabels": {
-                K8S_LABEL_NAME: self.config.shared_pool_name.clone()
-            }
-        }))
-        .unwrap();
-        spec.persistent_volume_claim_retention_policy =
-            Some(StatefulSetPersistentVolumeClaimRetentionPolicy {
-                when_deleted: None,
-                when_scaled: Some("Delete".to_string()),
-            });
-        spec.replicas = Some(self.config.shared_min_replicas as i32);
-        let pod_template = &mut spec.template;
-        let pod_metadata = pod_template.metadata.as_mut().unwrap();
-        let mut labels = pod_metadata.labels.take().unwrap_or_default();
-        labels.insert(APP_LABEL.to_string(), self.config.shared_pool_name.clone());
-        labels.insert(
-            K8S_LABEL_NAME.to_string(),
-            self.config.shared_pool_name.clone(),
-        );
-        labels.insert(
-            K8S_LABEL_COMPONENT.to_string(),
-            self.config.shared_pool_name.clone(),
-        );
-        labels.insert(
-            K8S_LABEL_SERVICE.to_string(),
-            self.config.shared_pool_name.clone(),
-        );
-        pod_metadata.labels = Some(labels);
-        let pod_template_spec = pod_template.spec.as_mut().unwrap();
-
-        if !sts_config.node_group.is_empty() {
-            let node_selector = if !sts_config.node_selector_key.is_empty()
-                && !sts_config.node_selector_value.is_empty()
-            {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                    sts_config.node_selector_key: sts_config.node_selector_value,
-                })
-            } else {
-                json!({
-                    K8S_NODE_SELECTOR_NODE_NAME_KEY: sts_config.node_group,
-                })
-            };
-            pod_template_spec.node_selector = Some(serde_json::from_value(node_selector).unwrap());
-            let tolerations = pod_template_spec.tolerations.as_mut().unwrap();
-            tolerations.first_mut().unwrap().value = Some(sts_config.node_group);
-        }
-
-        let pod_container = pod_template_spec.containers.first_mut().unwrap();
-        let request_cpu = format!("{}", sts_config.request_cpu);
-        let request_memory = format!("{}Gi", sts_config.request_memory);
-        let limit_cpu = format!("{}", sts_config.limit_cpu);
-        let limit_memory = format!("{}Gi", sts_config.limit_memory);
-        let resources = serde_json::from_value(json!({
-            "requests": {
-                "cpu": request_cpu,
-                "memory": request_memory
-            },
-            "limits": {
-                "cpu": limit_cpu,
-                "memory": limit_memory
-            },
-        }))
-        .unwrap();
-        pod_container.resources = Some(resources);
-
-        pod_container.liveness_probe = None;
-        let env = pod_container.env.as_mut().unwrap();
-        env.push(EnvVar {
-            name: LOAD_DATA_WORKER_ENV.to_string(),
-            value: Some("true".to_string()),
-            value_from: None,
-        });
-        env.push(EnvVar {
-            name: LOAD_DATA_WORKER_WORKER_NUM_ENV.to_string(),
-            value: Some(sts_config.worker_num.to_string()),
-            value_from: None,
-        });
-
-        let pvcs = spec.volume_claim_templates.as_mut().unwrap();
-        let first_pvc = pvcs.first_mut().unwrap();
-        first_pvc.metadata.labels = Some(
-            serde_json::from_value(json!({
-                K8S_LABEL_NAME: self.config.shared_pool_name.clone()
-            }))
-            .unwrap(),
-        );
-        let pvc_spec = first_pvc.spec.as_mut().unwrap();
-        pvc_spec.resources = Some(
-            serde_json::from_value(json!({
-                "requests": {
-                    "storage": format!("{}Gi", sts_config.storage_size_gb)
-                }
-            }))
-            .unwrap(),
-        );
-
-        info!("create shared sts {:?}", sts_name);
-        self.sts_api.create(&PostParams::default(), &sts).await?;
-        Ok(())
-    }
-
-    async fn create_shared_svc(&self, name: String, port: i32) -> kube::Result<()> {
-        let svc = Service {
-            metadata: ObjectMeta {
-                name: Some(name.clone()),
-                labels: Some(
-                    [
-                        (
-                            K8S_LABEL_NAME.to_string(),
-                            self.config.shared_pool_name.to_string(),
-                        ),
-                        (
-                            K8S_LABEL_SERVICE.to_string(),
-                            self.config.shared_pool_name.to_string(),
-                        ),
-                    ]
-                    .iter()
-                    .cloned()
-                    .collect(),
-                ),
-                ..Default::default()
-            },
-            spec: Some(ServiceSpec {
-                cluster_ip: Some("None".to_string()),
-                selector: Some(
-                    [
-                        (
-                            K8S_LABEL_NAME.to_string(),
-                            self.config.shared_pool_name.to_string(),
-                        ),
-                        (
-                            K8S_LABEL_SERVICE.to_string(),
-                            self.config.shared_pool_name.to_string(),
-                        ),
-                    ]
-                    .iter()
-                    .cloned()
-                    .collect(),
-                ),
-                ports: Some(vec![ServicePort {
-                    port,
-                    protocol: Some(NETWORK_PROTOCOL.to_string()),
-                    target_port: Some(IntOrString::Int(port)),
-                    ..Default::default()
-                }]),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        info!("create shared svc {:?}", name);
-        self.svc_api.create(&PostParams::default(), &svc).await?;
-        Ok(())
     }
 
     async fn create_sts(
@@ -1661,7 +1454,7 @@ impl WorkerScaler {
             }
         });
         self.sts_api
-            .patch(&name, &PatchParams::default(), &Patch::Merge(&patch))
+            .patch_scale(&name, &PatchParams::default(), &Patch::Merge(&patch))
             .await?;
         info!("scaled shared pool {} to {}", name, replicas);
         Ok(())
@@ -1975,18 +1768,6 @@ async fn get_proc_output(mut attached: AttachedProcess) -> String {
     out
 }
 
-fn gen_default_shared_sts_configs() -> StsConfig {
-    StsConfig {
-        request_cpu: 4.0,
-        request_memory: 15.0,
-        limit_cpu: 4.0,
-        limit_memory: 15.0,
-        storage_size_gb: 64,
-        worker_num: 1,
-        ..Default::default()
-    }
-}
-
 fn gen_default_sts_configs() -> HashMap<usize, StsConfig> {
     // In order to let the load data worker pod exclusively occupy the node of the
     // node group, we use one-half of the node's CPU number as the request.
@@ -2060,21 +1841,6 @@ fn get_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig
     sts_config
 }
 
-fn get_shared_sts_config(config: &WorkerScalerConfig) -> StsConfig {
-    let Some(mut sts_config) = config.shared_sts_config.clone() else {
-        return gen_default_shared_sts_configs();
-    };
-
-    sts_config.request_cpu = config.worker_max_cores.min(sts_config.request_cpu);
-    if sts_config.request_memory == 0.0 {
-        sts_config.request_memory = sts_config.request_cpu * 4.0;
-    }
-    if sts_config.limit_memory == 0.0 {
-        sts_config.limit_memory = sts_config.limit_cpu * 4.0;
-    }
-    sts_config
-}
-
 fn find_sts_config(data_size_gb: usize, config: &WorkerScalerConfig) -> StsConfig {
     let index = config
         .sts_configs
@@ -2093,10 +1859,145 @@ mod tests {
 
     use crate::worker_scaler::{
         SharedWorkerPod, StsConfig, WORKER_SCALER_QUERY_FAILURES_LIMIT, WorkerPod, WorkerScaler,
-        WorkerScalerConfig, find_sts_config, gen_default_shared_sts_configs,
-        gen_default_sts_configs, get_shared_sts_config, new_worker_pod_name, new_worker_svc_name,
-        parse_task_id_by_pod_name, parse_task_id_by_pvc_name, shared_desired_replicas,
+        WorkerScalerConfig, find_sts_config, gen_default_sts_configs, new_worker_pod_name,
+        new_worker_svc_name, parse_task_id_by_pod_name, parse_task_id_by_pvc_name,
+        shared_desired_replicas,
     };
+
+    // A mock API verifies that an existing deployment is only scaled and that
+    // missing shared resources never trigger a create request.
+    #[tokio::test]
+    async fn test_shared_pool_uses_external_deployment() {
+        use std::{
+            convert::TryFrom,
+            sync::{Arc, Mutex},
+        };
+
+        use hyper::{
+            Body, Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+        use k8s_openapi::{api::apps::v1::StatefulSet, serde_json::json};
+        use kube::{Client, Config, api::Api};
+        use security::SecurityManager;
+
+        use super::WorkerScalerCore;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let missing = Arc::new(Mutex::new(String::new()));
+        let service = make_service_fn({
+            let requests = requests.clone();
+            let missing = missing.clone();
+            move |_| {
+                let requests = requests.clone();
+                let missing = missing.clone();
+                async move {
+                    Ok::<_, hyper::Error>(service_fn(move |request: hyper::Request<Body>| {
+                        let requests = requests.clone();
+                        let missing = missing.clone();
+                        async move {
+                            let method = request.method().clone();
+                            let path = request.uri().path().to_string();
+                            let body = hyper::body::to_bytes(request.into_body()).await?;
+                            requests.lock().unwrap().push((method, path.clone(), body));
+                            let missing = missing.lock().unwrap();
+                            let (status, body) = if !missing.is_empty()
+                                && path.contains(missing.as_str())
+                            {
+                                (
+                                    404,
+                                    json!({
+                                        "apiVersion": "v1", "kind": "Status", "status": "Failure",
+                                        "reason": "NotFound", "message": "ldw-shared is not deployed", "code": 404
+                                    }),
+                                )
+                            } else if path.ends_with("/scale") {
+                                (
+                                    200,
+                                    json!({"apiVersion": "autoscaling/v1", "kind": "Scale", "spec": {"replicas": 2}}),
+                                )
+                            } else if path.contains("/statefulsets/") {
+                                (
+                                    200,
+                                    json!({
+                                        "apiVersion": "apps/v1", "kind": "StatefulSet",
+                                        "metadata": {"name": "ldw-shared"},
+                                        "spec": {"replicas": 0, "serviceName": "ldw-shared", "selector": {}, "template": {}}
+                                    }),
+                                )
+                            } else {
+                                (
+                                    200,
+                                    json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ldw-shared"}}),
+                                )
+                            };
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(status)
+                                    .body(Body::from(body.to_string()))
+                                    .unwrap(),
+                            )
+                        }
+                    }))
+                }
+            }
+        });
+        let server = Server::bind(&"127.0.0.1:0".parse().unwrap()).serve(service);
+        let client = Client::try_from(Config::new(
+            format!("http://{}", server.local_addr()).parse().unwrap(),
+        ))
+        .unwrap();
+        let server = tokio::spawn(server);
+        let security_mgr =
+            Arc::new(SecurityManager::new(&security::SecurityConfig::default()).unwrap());
+        let scaler = WorkerScaler {
+            core: Arc::new(WorkerScalerCore {
+                sts_template: StatefulSet::default(),
+                sts_api: Api::namespaced(client.clone(), "tidb-serverless"),
+                svc_api: Api::namespaced(client.clone(), "tidb-serverless"),
+                pvc_api: Api::namespaced(client.clone(), "tidb-serverless"),
+                pod_api: Api::namespaced(client, "tidb-serverless"),
+                config: WorkerScalerConfig {
+                    shared_pool_enabled: true,
+                    shared_min_replicas: 2,
+                    ..Default::default()
+                },
+                cluster_id: 1,
+                in_k8s: true,
+                http_client: security_mgr.http_client(hyper::Client::builder()).unwrap(),
+                pods_map: Default::default(),
+                shared_pods: Default::default(),
+                shared_task_map: Default::default(),
+                security_mgr,
+            }),
+        };
+
+        scaler.ensure_shared_pool_resources().await.unwrap();
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0].0, hyper::Method::GET);
+            assert_eq!(requests[1].0, hyper::Method::GET);
+            assert_eq!(requests[2].0, hyper::Method::PATCH);
+            assert!(requests[2].1.ends_with("/statefulsets/ldw-shared/scale"));
+            let patch: serde_json::Value = serde_json::from_slice(&requests[2].2).unwrap();
+            assert_eq!(patch, json!({"spec": {"replicas": 2}}));
+        }
+        for resource in ["statefulsets", "services"] {
+            requests.lock().unwrap().clear();
+            *missing.lock().unwrap() = resource.to_string();
+            let error = scaler.ensure_shared_pool_resources().await.unwrap_err();
+            assert!(matches!(error, kube::Error::Api(error) if error.code == 404));
+            assert!(
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(method, ..)| method == hyper::Method::GET)
+            );
+        }
+        server.abort();
+    }
 
     fn new_worker_pvc_name(pvc_template_name: &str, task_id: &str) -> String {
         format!("{}-ldw-{}-0", pvc_template_name, task_id)
@@ -2497,29 +2398,5 @@ mod tests {
             let target_sts_config = default_sts_configs.get(&key).unwrap().clone();
             assert_eq!(sts_config, target_sts_config);
         }
-    }
-
-    #[test]
-    fn test_get_shared_sts_config() {
-        let mut config = WorkerScalerConfig::default();
-        config.merge_sts_configs(gen_default_sts_configs());
-
-        let fallback = gen_default_shared_sts_configs();
-        assert_eq!(get_shared_sts_config(&config), fallback);
-
-        config.shared_sts_config = Some(StsConfig {
-            request_cpu: 8.0,
-            limit_cpu: 10.0,
-            worker_num: 2,
-            storage_size_gb: 8,
-            ..Default::default()
-        });
-
-        let shared = get_shared_sts_config(&config);
-        assert_eq!(shared.request_cpu, config.worker_max_cores);
-        assert_eq!(shared.request_memory, config.worker_max_cores * 4.0);
-        assert_eq!(shared.limit_memory, 40.0);
-        assert_eq!(shared.worker_num, 2);
-        assert_eq!(shared.storage_size_gb, 8);
     }
 }

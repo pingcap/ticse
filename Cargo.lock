@@ -100,6 +100,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.6",
  "tokio",
+ "uuid 0.8.2",
  "workspace-hack",
 ]
 
@@ -613,6 +614,7 @@ dependencies = [
  "async-trait",
  "aws-config",
  "aws-credential-types",
+ "aws-sdk-ec2",
  "aws-sdk-kms",
  "aws-sdk-s3",
  "aws-smithy-runtime",
@@ -634,6 +636,8 @@ dependencies = [
  "md5",
  "prometheus",
  "rusoto_credential",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "thiserror 1.0.69",
@@ -706,6 +710,30 @@ dependencies = [
  "pin-project-lite",
  "tracing",
  "uuid 1.2.2",
+]
+
+[[package]]
+name = "aws-sdk-ec2"
+version = "1.96.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eca1dc40d52f385619d63b9855ed624b69dfb7f17cace6c764a6b015c1fba389"
+dependencies = [
+ "aws-credential-types",
+ "aws-runtime",
+ "aws-smithy-async",
+ "aws-smithy-http 0.60.12",
+ "aws-smithy-json 0.61.2",
+ "aws-smithy-query",
+ "aws-smithy-runtime",
+ "aws-smithy-runtime-api",
+ "aws-smithy-types",
+ "aws-smithy-xml",
+ "aws-types",
+ "fastrand 2.3.0",
+ "http 0.2.9",
+ "once_cell",
+ "regex-lite",
+ "tracing",
 ]
 
 [[package]]
@@ -2099,9 +2127,11 @@ dependencies = [
  "futures-io",
  "kvproto",
  "lazy_static",
+ "libc",
  "openssl",
  "prometheus",
  "protobuf 2.8.0",
+ "tempfile",
  "thiserror 1.0.69",
  "tikv_util",
  "url",
@@ -2120,6 +2150,7 @@ dependencies = [
  "dashmap 5.5.3",
  "derive_more",
  "fxhash",
+ "gcp",
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
@@ -2148,8 +2179,10 @@ dependencies = [
 name = "cloud_server"
 version = "0.0.1"
 dependencies = [
+ "aliyun",
  "api_version",
  "async-stream 0.2.0",
+ "aws",
  "backtrace",
  "backup",
  "builtin_dfs",
@@ -2157,6 +2190,7 @@ dependencies = [
  "cdc",
  "chrono",
  "clap 2.34.0",
+ "cloud",
  "cloud_encryption",
  "collections",
  "concurrency_manager",
@@ -2267,6 +2301,7 @@ dependencies = [
  "crc32fast",
  "dashmap 5.5.3",
  "encryption_conf_change",
+ "fail 0.5.0",
  "file_system",
  "flate2",
  "fs2",
@@ -2320,6 +2355,7 @@ dependencies = [
  "tracker",
  "url",
  "workspace-hack",
+ "yatp",
 ]
 
 [[package]]
@@ -2380,7 +2416,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
 dependencies = [
  "lazy_static",
- "windows-sys 0.48.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4148,6 +4184,7 @@ name = "gcp"
 version = "0.0.1"
 dependencies = [
  "async-trait",
+ "base64 0.13.0",
  "cloud",
  "futures-util",
  "http 0.2.9",
@@ -4157,10 +4194,14 @@ dependencies = [
  "kvproto",
  "matches",
  "pin-project",
+ "rusoto_credential",
+ "serde",
+ "serde_json",
  "slog",
  "slog-global",
  "tame-gcs",
  "tame-oauth",
+ "thiserror 1.0.69",
  "tikv_util",
  "tokio",
  "url",
@@ -5402,6 +5443,7 @@ dependencies = [
  "bytemuck",
  "byteorder",
  "bytes",
+ "chrono",
  "clara_fts",
  "cloud_encryption",
  "codec",
@@ -5422,6 +5464,7 @@ dependencies = [
  "fs2",
  "fslock",
  "futures 0.3.28",
+ "gcp",
  "hex 0.4.3",
  "http 0.2.9",
  "hyper 0.14.26",
@@ -5501,7 +5544,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git?rev=9327469#9327469bb3ce7bec31507d3090b39d2127f019d3"
+source = "git+https://github.com/pingcap/kvproto.git?rev=107095f#107095f1d2508bb8b9aaba877a9e2450ff7d0ab0"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -6339,6 +6382,7 @@ name = "native_br"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "async-stream 0.2.0",
  "async-trait",
  "bstr",
  "byteorder",
@@ -7510,7 +7554,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
  "heck 0.5.0",
- "itertools 0.10.5",
+ "itertools 0.12.1",
  "log",
  "multimap",
  "once_cell",
@@ -7543,7 +7587,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.12.1",
  "proc-macro2",
  "quote",
  "syn 2.0.104",
@@ -7556,7 +7600,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27c6023962132f4b30eb4c172c91ce92d933da334c59c23cddee82358ddafb0b"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.12.1",
  "proc-macro2",
  "quote",
  "syn 2.0.104",
@@ -8303,6 +8347,8 @@ dependencies = [
  "slog",
  "slog-global",
  "tikv_util",
+ "toml",
+ "tracker",
  "workspace-hack",
 ]
 
@@ -8395,6 +8441,7 @@ dependencies = [
  "derivative",
  "dyn-clone",
  "encryption",
+ "encryption_conf_change",
  "engine_traits",
  "error_code",
  "fail 0.5.0",
@@ -10704,6 +10751,7 @@ dependencies = [
  "pd_client",
  "procinfo",
  "profiler",
+ "prometheus",
  "proptest",
  "protobuf 2.8.0",
  "raft",
@@ -10746,6 +10794,7 @@ dependencies = [
  "tidb_query_expr",
  "tikv",
  "tikv-client",
+ "tikv_alloc",
  "tikv_kv",
  "tikv_util",
  "tipb",
@@ -11001,6 +11050,7 @@ version = "26.3.99"
 dependencies = [
  "anyhow",
  "api_version",
+ "arc-swap 1.7.1",
  "async-channel",
  "async-stream 0.2.0",
  "async-trait",
@@ -11151,7 +11201,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=dda06dbf58f34e9c7633b8a55dc7a1141683cafe#dda06dbf58f34e9c7633b8a55dc7a1141683cafe"
+source = "git+https://github.com/tikv/client-rust.git?rev=ab4be1c2cdd58d4e593202991fb520221c83bdfd#ab4be1c2cdd58d4e593202991fb520221c83bdfd"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
@@ -12022,6 +12072,7 @@ dependencies = [
  "panic_hook",
  "rand 0.8.5",
  "slog",
+ "slog-global",
  "thiserror 1.0.69",
  "tikv_alloc",
  "tikv_util",

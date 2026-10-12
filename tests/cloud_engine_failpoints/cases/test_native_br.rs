@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -28,6 +28,7 @@ use kvproto::{
 use native_br::{
     archive, backup,
     common::send_request_to_store,
+    online_snapshot::restore_keyspace_from_online_snapshot_with_cfg,
     packing::CopiedPackedBackup,
     restore::RestoreConfig,
     restore_keyspace,
@@ -48,14 +49,15 @@ use test_cloud_server::{
     oss::prepare_dfs,
     util::Mutation,
 };
-use test_pd_client::PdWrapper;
+use test_pd_client::{PdWrapper, TestPdControlServer};
 use tikv::{config::TikvConfig, storage::mvcc::TimeStamp};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration, info};
 use tokio::runtime::Runtime;
 use txn_types::Key;
 
 use crate::cases::{
-    cfg_notify_after, cfg_notify_once, i_to_keyspace_key, new_security_config, random_value,
+    FailpointGuard, cfg_notify_after, cfg_notify_once, i_to_keyspace_key, new_security_config,
+    random_value,
 };
 
 const TEST_CMEK_ID: &str = "random";
@@ -403,11 +405,10 @@ fn test_native_br_service() {
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
 
+    let mock_get_keyspace = "pd_ctl::mock_get_keyspace_by_name";
     let mock_get_keyspace_offline_pd = "offline_pd::mock_get_keyspace_by_name";
     let mock_no_tiflash = "pd_ctl::mock_no_tiflash_placement_rule_group";
-    let fail_load_keyspace = "test_pd::load_keyspace";
     fail::cfg(mock_get_keyspace_offline_pd, "return").unwrap();
-    fail::cfg(fail_load_keyspace, "return").unwrap();
 
     let runtime = Runtime::new().unwrap();
     let _enter = runtime.enter();
@@ -542,8 +543,8 @@ fn test_native_br_service() {
             || "restore not error".to_string(),
         );
 
-    // Restore PD keyspace lookup and retry.
-    fail::remove(fail_load_keyspace);
+    // Mock PD control & retry.
+    fail::cfg(mock_get_keyspace, "return").unwrap();
     fail::cfg(mock_no_tiflash, "return").unwrap();
 
     // Restore tikv worker.
@@ -628,8 +629,233 @@ fn test_native_br_service() {
         assert_eq!(deleted, 0);
     }
 
+    fail::remove(mock_get_keyspace);
     fail::remove(mock_no_tiflash);
     fail::remove(mock_get_keyspace_offline_pd);
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnlineSnapshotFinalCheckFailure {
+    ConcurrentRestoreShard,
+    SourceFileRefs,
+}
+
+#[test]
+fn test_online_snapshot_reports_concurrent_restore_shard_at_final_check() {
+    run_online_snapshot_final_check_failure(
+        OnlineSnapshotFinalCheckFailure::ConcurrentRestoreShard,
+    );
+}
+
+#[test]
+fn test_online_snapshot_propagates_file_refs_error_before_retention() {
+    run_online_snapshot_final_check_failure(OnlineSnapshotFinalCheckFailure::SourceFileRefs);
+}
+
+fn run_online_snapshot_final_check_failure(failure: OnlineSnapshotFinalCheckFailure) {
+    const SOURCE_KEYSPACE_ID: u32 = 1;
+    const TARGET_KEYSPACE_ID: u32 = 2;
+    const DATA_LEN: usize = 100;
+    const VALUE_SIZE: usize = 64;
+    const SOURCE_CAPTURE_FAILPOINT: &str = "online_snapshot_after_source_capture";
+
+    native_br::common::step_to_stdout();
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+    let (temp_dir, mut oss, dfs_config) = prepare_dfs("t_");
+    let dfs = new_dfs_from_config(dfs_config.clone());
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
+        conf.dfs = dfs_config.clone();
+        conf.rfengine.lightweight_backup = true;
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.wait_region_replicated(&[], 3);
+
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        SOURCE_KEYSPACE_ID,
+        format!("ks{SOURCE_KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        TARGET_KEYSPACE_ID,
+        format!("ks{TARGET_KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+    let mut client = cluster.new_client();
+    client.split_keyspace(SOURCE_KEYSPACE_ID);
+    client.split_keyspace(TARGET_KEYSPACE_ID);
+    client.put_kv(
+        0..DATA_LEN,
+        i_to_keyspace_key(SOURCE_KEYSPACE_ID),
+        random_value::<VALUE_SIZE>,
+    );
+
+    let backup_name = generate_backup_name();
+    backup::backup_cluster_with_ts(
+        backup::BackupConfig {
+            dfs: dfs_config.clone(),
+            backup_delay: ReadableDuration::secs(1),
+            skip_keyspace_meta: true,
+            ..Default::default()
+        },
+        backup::BackupType::Lightweight,
+        backup_name.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup source before concurrent RestoreShard");
+
+    let keyspace_manager = cluster.keyspace_manager().clone();
+    let pd_control_server =
+        TestPdControlServer::start(&runtime, cluster.get_pd_client(), move |keyspace_name| {
+            keyspace_manager
+                .get_all_keyspaces()
+                .into_iter()
+                .find_map(|keyspace_id| {
+                    let keyspace = keyspace_manager.get_keyspace_meta(keyspace_id)?;
+                    (keyspace.name() == keyspace_name).then_some(keyspace_id)
+                })
+        });
+    let pd_config = pd_client::Config::new(vec![pd_control_server.endpoint().to_string()]);
+    let restore_config = RestoreConfig {
+        pd: pd_config,
+        dfs: dfs_config.clone(),
+        timeout_pd_control: ReadableDuration::secs(3),
+        online_snapshot_attempt_timeout: ReadableDuration::secs(60),
+        ..RestoreConfig::default_for_test()
+    };
+    let reporter = Arc::new(DummyStepReporter::default());
+    let gate = Arc::new((Mutex::new(0_u8), Condvar::new()));
+    let callback_gate = gate.clone();
+    let _source_capture_guard =
+        FailpointGuard::new().cfg_callback(SOURCE_CAPTURE_FAILPOINT, move || {
+            let (state, changed) = &*callback_gate;
+            let mut state = state.lock().unwrap();
+            if *state != 0 {
+                return;
+            }
+            *state = 1;
+            changed.notify_all();
+            while *state == 1 {
+                state = changed.wait(state).unwrap();
+            }
+        });
+    let _no_tiflash_guard =
+        FailpointGuard::new().cfg("pd_ctl::mock_no_tiflash_placement_rule_group", "return");
+    let retain_calls = Arc::new(AtomicUsize::new(0));
+    let (_file_refs_guard, _retain_guard) = if failure
+        == OnlineSnapshotFinalCheckFailure::SourceFileRefs
+    {
+        let callback_retain_calls = retain_calls.clone();
+        (
+            Some(FailpointGuard::new().cfg("online_snapshot_source_file_refs_request", "return")),
+            Some(FailpointGuard::new().cfg_callback(
+                "restore_keyspace_before_retain_sst_files",
+                move || {
+                    callback_retain_calls.fetch_add(1, Ordering::SeqCst);
+                },
+            )),
+        )
+    } else {
+        (None, None)
+    };
+
+    thread::scope(|scope| {
+        let branch_dfs = dfs.clone();
+        let branch_pd_client = cluster.get_pd_client();
+        let branch_reporter = reporter.clone();
+        let branch_config = restore_config.clone();
+        let working_path = temp_dir.path().join("online-snapshot-conflict");
+        let branch = scope.spawn(|| {
+            restore_keyspace_from_online_snapshot_with_cfg(
+                branch_config,
+                &format!("ks{SOURCE_KEYSPACE_ID}"),
+                &format!("ks{TARGET_KEYSPACE_ID}"),
+                working_path,
+                branch_dfs,
+                branch_pd_client,
+                &runtime,
+                None,
+                branch_reporter,
+                None,
+            )
+        });
+
+        let (state, changed) = &*gate;
+        let state = state.lock().unwrap();
+        let (mut state, wait) = changed
+            .wait_timeout_while(state, Duration::from_secs(30), |state| *state == 0)
+            .unwrap();
+        if wait.timed_out() {
+            *state = 2;
+            changed.notify_all();
+            drop(state);
+            let branch_result = branch.join().unwrap();
+            panic!(
+                "online snapshot did not reach the post-capture failpoint: {:?}",
+                branch_result
+            );
+        }
+        drop(state);
+
+        let restore_result = (failure == OnlineSnapshotFinalCheckFailure::ConcurrentRestoreShard)
+            .then(|| {
+                // Apply a real in-place RestoreShard after source capture but
+                // before the mandatory leader-local file_refs observation.
+                restore_keyspace::restore_keyspace(
+                    SOURCE_KEYSPACE_ID,
+                    SOURCE_KEYSPACE_ID,
+                    &backup_name,
+                    None,
+                    dfs.clone(),
+                    restore_config.clone(),
+                    cluster.get_pd_client(),
+                    None,
+                    &runtime,
+                    None,
+                    None,
+                    reporter.clone(),
+                    None,
+                    None,
+                )
+            });
+
+        let mut state = gate.0.lock().unwrap();
+        *state = 2;
+        gate.1.notify_all();
+        drop(state);
+        if let Some(result) = restore_result {
+            result.expect("concurrent in-place RestoreShard");
+        }
+
+        let err = branch
+            .join()
+            .unwrap()
+            .expect_err("branch must reject the injected final-check failure");
+        let err = err.to_string();
+        let expected = match failure {
+            OnlineSnapshotFinalCheckFailure::ConcurrentRestoreShard => {
+                "source Region version did not follow a split-only transition"
+            }
+            OnlineSnapshotFinalCheckFailure::SourceFileRefs => {
+                "injected source file_refs request failure"
+            }
+        };
+        assert!(err.contains(expected), "{}", err);
+        assert!(
+            failure != OnlineSnapshotFinalCheckFailure::SourceFileRefs
+                || retain_calls.load(Ordering::SeqCst) == 0,
+            "retain_sst_files ran after file_refs failed"
+        );
+    });
 
     cluster.stop();
     oss.shutdown();
