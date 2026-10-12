@@ -75,7 +75,7 @@ impl ExportContext {
             self.fail_log_export(
                 peer,
                 &mut ctx.export_batch,
-                "export baseline metadata is not durable and initial-flushed",
+                "export initial_snapshot metadata is not durable and initial-flushed",
             );
             return;
         }
@@ -114,7 +114,7 @@ impl ExportContext {
                         message: "export state was removed".to_owned(),
                     }
                 })?;
-                let (region, _) = decode_snap_data(&state.get_baseline().snapshot_data)?;
+                let (region, _) = decode_snap_data(&state.get_initial_snapshot().snapshot_data)?;
                 let mut export = rfenginepb::RegionExport::new();
                 export.region_id = region.id;
                 export.epoch_version = region.get_region_epoch().version;
@@ -138,7 +138,7 @@ impl ExportContext {
     }
 
     fn on_progress(&mut self, batch: &mut ExportBatch, state: &RegionExportState) {
-        if !state.has_baseline() {
+        if !state.has_initial_snapshot() {
             return;
         }
         for (_, callback) in self
@@ -184,7 +184,7 @@ impl Peer {
         state.end_segment_id = update.segment_id;
         state.dependency_objects = update.new_file_deps.into();
         if let Some(prologue) = update.prologue {
-            state.set_baseline(prologue.baseline);
+            state.set_initial_snapshot(prologue.initial_snapshot);
             state.base_segment_id = prologue.base_segment_id;
         }
         if let Some(current) = current {
@@ -194,7 +194,9 @@ impl Peer {
                 return;
             }
         }
-        if !state.has_baseline() || state.exported_index < self.get_store().truncated_index() {
+        if !state.has_initial_snapshot()
+            || state.exported_index < self.get_store().truncated_index()
+        {
             return;
         }
         self.install_export_state(ctx, &state, export);
@@ -228,7 +230,7 @@ impl Peer {
         export.on_progress(&mut ctx.export_batch, state);
         // Export can finish after apply stopped at a GC fence. Retry using the
         // joined state, without waiting for another entry or reading it back.
-        let export_index = if state.has_baseline() {
+        let export_index = if state.has_initial_snapshot() {
             state.exported_index
         } else {
             self.get_store().truncated_index()
@@ -292,7 +294,9 @@ impl Peer {
         }
         // A publication or gossip message queued before snapshot restore must
         // not reinstall progress that cannot cover the current truncation.
-        if !state.has_baseline() || state.exported_index < self.get_store().truncated_index() {
+        if !state.has_initial_snapshot()
+            || state.exported_index < self.get_store().truncated_index()
+        {
             return true;
         }
         self.install_export_state(ctx, &state, export);
@@ -338,7 +342,7 @@ impl Peer {
         }
         let truncated_index = self.get_store().truncated_index();
         state
-            .filter(|state| state.has_baseline())
+            .filter(|state| state.has_initial_snapshot())
             .map_or(truncated_index, |state| state.exported_index)
     }
 
@@ -391,7 +395,8 @@ pub(crate) fn restore_export_state(
         ctx.export_batch.clear(region.id, peer_id);
         return;
     }
-    let previous = previous.filter(|state| state.has_baseline() && state.exported_index >= index);
+    let previous =
+        previous.filter(|state| state.has_initial_snapshot() && state.exported_index >= index);
     if let Some(state) = previous {
         write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
         ctx.export_batch.changes.record(region.id, peer_id, &state);
@@ -433,12 +438,12 @@ pub(crate) struct ExportCursor {
 
 impl ExportCursor {
     fn from_state(state: &RegionExportState) -> Option<Self> {
-        state.baseline.as_ref().map(|baseline| {
-            let (region, _) = decode_snap_data(&baseline.snapshot_data)
-                .expect("export baseline contains a Raft snapshot");
+        state.initial_snapshot.as_ref().map(|initial_snapshot| {
+            let (region, _) = decode_snap_data(&initial_snapshot.snapshot_data)
+                .expect("export initial_snapshot contains a Raft snapshot");
             Self {
                 epoch_version: region.get_region_epoch().version,
-                initial_snapshot_index: baseline.index,
+                initial_snapshot_index: initial_snapshot.index,
                 exported_index: state.exported_index,
             }
         })
@@ -524,39 +529,40 @@ pub fn load_ready_export_state(
         return None;
     }
     load_export_state(raft, peer_id)
-        .filter(|state| state.has_baseline() && state.exported_index >= min_index)
+        .filter(|state| state.has_initial_snapshot() && state.exported_index >= min_index)
 }
 
-/// Select the baseline with its scan start, and retain only later file
+/// Select the initial_snapshot with its scan start, and retain only later file
 /// references.
 fn join_export_state(state: &mut RegionExportState, mut other: RegionExportState) {
     // Ties choose one complete prologue deterministically, without combining
     // a snapshot payload with another prologue's segment bound.
     let order = other
-        .get_baseline()
+        .get_initial_snapshot()
         .index
-        .cmp(&state.get_baseline().index)
+        .cmp(&state.get_initial_snapshot().index)
         .then_with(|| state.base_segment_id.cmp(&other.base_segment_id))
         .then_with(|| {
             other
-                .get_baseline()
+                .get_initial_snapshot()
                 .snapshot_data
-                .cmp(&state.get_baseline().snapshot_data)
+                .cmp(&state.get_initial_snapshot().snapshot_data)
         });
-    let take_other = other.has_baseline() && (!state.has_baseline() || order.is_gt());
+    let take_other =
+        other.has_initial_snapshot() && (!state.has_initial_snapshot() || order.is_gt());
     if take_other {
-        state.set_baseline(other.take_baseline());
+        state.set_initial_snapshot(other.take_initial_snapshot());
         state.base_segment_id = other.base_segment_id;
     }
     state.exported_index = state.exported_index.max(other.exported_index);
     state.end_segment_id = state.end_segment_id.max(other.end_segment_id);
-    let baseline_index = state.get_baseline().index;
+    let initial_snapshot_index = state.get_initial_snapshot().index;
     let mut dependencies = std::collections::BTreeMap::<_, FileDependency>::new();
     for dep in state
         .take_dependency_objects()
         .into_iter()
         .chain(other.take_dependency_objects().into_iter())
-        .filter(|dep| dep.index > baseline_index)
+        .filter(|dep| dep.index > initial_snapshot_index)
     {
         match dependencies.entry((dep.file_type, dep.file_id)) {
             std::collections::btree_map::Entry::Vacant(entry) => {

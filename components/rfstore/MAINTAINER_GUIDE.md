@@ -508,7 +508,7 @@ Per-Region committed-log export.
   reason. Metadata replay uses change-set sequence.
 - Rfstore owns the full `RegionExportState`, its join, gossip, and backup request
   scheduling. The exporter retains only an exported-index cursor scoped by peer,
-  initial snapshot index and baseline range version, plus the entries
+  initial_snapshot index and range version, plus the entries
   and new dependencies belonging to its current work. It generates each prologue
   (initial snapshot and segment filter lower bound) together, using its last
   published segment ID; before the first publication the filter starts at 1.
@@ -522,8 +522,8 @@ Per-Region committed-log export.
   processing, rfstore prepares advances from current metadata and recovered export
   state, without a separate startup protocol. Leadership changes reconsider the
   last durable boundary. Advances follow the batch's state notifications.
-  A missing baseline for the current range requires a new baseline;
-  initial flush and the metadata's commit must be durable before it is generated.
+  A missing initial_snapshot for the current range must be generated after
+  initial flush and the metadata's commit are durable.
 - The exporter retains fetched Raft `Entry` objects until freezing them into
   immutable compressed data-file bytes. Each Region is an independently
   checksummed entries-only block, sorted by Region ID within its keyspace.
@@ -532,10 +532,11 @@ Per-Region committed-log export.
   bytes and IDs. The index permits one range read covering assigned Regions.
 - Publication sends the optional complete prologue, segment filter upper bound,
   exported index and new file dependencies to rfstore. Rfstore joins the delta
-  without assigning it a different baseline. Baseline-only work retains the last
-  published segment ID as its upper bound. The publisher has no
+  without assigning it a different initial_snapshot. Work containing only an
+  initial_snapshot retains the last published segment ID as its upper bound
+  and needs no segment object. The publisher has no
   per-Peer installation callback or backup callbacks; its async completion only
-  controls upload cleanup and retries. Baseline-only work needs no segment object.
+  controls upload cleanup and retries.
 - Rfstore collects cursor updates and small completion callbacks while handling
   Peers. After all rfengine writes for a raft-worker batch are visible, it sends
   one `StatesUpdated` message to the exporter. The exporter first updates cursors,
@@ -546,8 +547,8 @@ Per-Region committed-log export.
   after the coordinator obtained `backup_ts`, schedules export/partial flush,
   and retains its backup targets independently of publication batches. The
   post-write callbacks collect successful states from rfengine and return errors
-  per Region. The backup identity comes from the selected baseline. A farther
-  installed state is sufficient; a request need not win a particular publication
+  per Region. The backup identity comes from the selected initial_snapshot.
+  A farther installed state is sufficient; a request need not win a particular publication
   or wait for the Region to become idle. Membership-only changes do not invalidate
   the requested range version.
 - Ordinary export-state installation uses rfengine's in-memory `apply`, without
@@ -561,8 +562,8 @@ Per-Region committed-log export.
   Exported index and segment filter upper bound independently take their maxima.
   Segment bounds are nonzero inclusive filters, not object-existence markers.
   File dependencies keep their highest referencing entry index; join unions
-  both sets and removes references at or before the selected baseline index.
-  The body contains no Region ID, epoch or range: its Raft-group namespace comes
+  both sets and removes references at or before the selected initial_snapshot
+  index. The body contains no Region ID, epoch or range: its Raft-group namespace comes
   from routing and storage. The snapshot payload remains opaque to the join.
   Snapshot restore retains published state only when it covers the received
   snapshot; otherwise it clears progress so export creates a complete prologue.
@@ -597,7 +598,7 @@ Per-Region committed-log export.
   truncation coverage. Any additional rejection rule must identify a concrete
   violation of those data invariants.
 - The complete dependency set is the union of incremental `dependency_objects`
-  and files referenced by the baseline snapshot. File IDs retain their original
+  and files referenced by the initial_snapshot. File IDs retain their original
   cluster identity. External services own object retention and GC; the exporter
   must not proactively archive dependencies or collect exported objects.
 - `raft_log_export_segment_size` is restart-only and defaults to 200 MiB.
@@ -1160,7 +1161,7 @@ Recover handler overview.
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
 - `CommittedLogReplayer` is a separate fail-closed path for native BR. It
-  accepts streamed entries after baseline shards are loaded directly into
+  accepts streamed entries after initial_snapshot shards are loaded directly into
   KVEngine, enforces gap-free per-Region index order, replays only logical
   changes, and owns the replay-side shard metadata. At entry boundaries it
   flushes each 256 MiB of applied KV writes and each completed Region's tail,

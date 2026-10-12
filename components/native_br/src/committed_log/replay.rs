@@ -11,7 +11,7 @@ use futures::{
 use kvengine::ShardMeta;
 use kvproto::metapb;
 use raft::eraftpb;
-use rfenginepb::{CommittedLogBackupMeta, RaftLogBaseline, RegionExport, RegionExportState};
+use rfenginepb::{CommittedLogBackupMeta, InitialSnapshot, RegionExport, RegionExportState};
 use rfstore::store::{
     CommittedLogReplayTarget, CommittedLogReplayer, peer_storage::decode_snap_data,
     replay_committed_logs, worker::raft_log_export::RaftEntrySegmentBlock,
@@ -22,11 +22,11 @@ use super::{
     COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error, region_export_matches_region,
     segment_trace::{ReplayBatch, SegmentObjectTrace},
 };
-use crate::{error::Result, restore_keyspace::CommittedLogBaselineShard};
+use crate::{error::Result, restore_keyspace::CommittedLogInitialSnapshotShard};
 
 struct ReplayRegion {
     target: RegionExportState,
-    baseline: CommittedLogBaselineShard,
+    initial_snapshot: CommittedLogInitialSnapshotShard,
 }
 
 impl ReplayRegion {
@@ -38,19 +38,19 @@ impl ReplayRegion {
             )));
         }
         let target = export.take_state();
-        if !target.has_baseline() {
+        if !target.has_initial_snapshot() {
             return Err(committed_log_error(format!(
-                "region {region_id} has no baseline"
+                "region {region_id} has no initial_snapshot"
             )));
         }
-        let baseline = target.get_baseline().clone();
-        if baseline.index > target.exported_index {
+        let initial_snapshot = target.get_initial_snapshot().clone();
+        if initial_snapshot.index > target.exported_index {
             return Err(committed_log_error(format!(
-                "region {region_id} has a mismatched baseline"
+                "region {region_id} has a mismatched initial_snapshot"
             )));
         }
-        let baseline = Self::load_baseline(&baseline)?;
-        if !region_export_matches_region(&export, &baseline.region) {
+        let initial_snapshot = Self::load_initial_snapshot(&initial_snapshot)?;
+        if !region_export_matches_region(&export, &initial_snapshot.region) {
             return Err(committed_log_error(format!(
                 "region {region_id} has mismatched backup metadata"
             )));
@@ -59,38 +59,43 @@ impl ReplayRegion {
             return Err(committed_log_error(format!(
                 "region {} has no segment for indexes {} through {}",
                 region_id,
-                target.get_baseline().index.saturating_add(1),
+                target.get_initial_snapshot().index.saturating_add(1),
                 target.exported_index
             )));
         }
-        Ok(Self { target, baseline })
+        Ok(Self {
+            target,
+            initial_snapshot,
+        })
     }
 
-    fn load_baseline(baseline: &RaftLogBaseline) -> Result<CommittedLogBaselineShard> {
-        let (region, change_set) = decode_snap_data(&baseline.snapshot_data)
-            .map_err(|err| committed_log_error(format!("invalid baseline snapshot: {err}")))?;
+    fn load_initial_snapshot(
+        initial_snapshot: &InitialSnapshot,
+    ) -> Result<CommittedLogInitialSnapshotShard> {
+        let (region, change_set) = decode_snap_data(&initial_snapshot.snapshot_data)
+            .map_err(|err| committed_log_error(format!("invalid initial_snapshot: {err}")))?;
         let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
 
         // The exporter waits for an initial-flushed shard and archives its complete
         // current snapshot. Its lineage parent is only needed to reconstruct an
         // unflushed child in the source engine. Keeping that parent in the synthetic
         // restore shard would make recovery look for historical epoch state that is
-        // outside this region's self-contained baseline.
+        // outside this region's self-contained initial_snapshot.
         meta.parent = None;
-        Ok(CommittedLogBaselineShard {
+        Ok(CommittedLogInitialSnapshotShard {
             region,
             change_set: meta.to_change_set(),
         })
     }
 }
 
-/// Validated snapshot baselines and log boundaries for the selected Regions.
+/// Validated initial_snapshots and log boundaries for the selected Regions.
 pub(super) struct SegmentReplayPlan {
     regions: HashMap<u64, ReplayRegion>,
 }
 
 impl SegmentReplayPlan {
-    /// Validates each Region's export state and decodes its baseline.
+    /// Validates each Region's export state and decodes its initial_snapshot.
     pub(super) fn new(meta: &CommittedLogBackupMeta) -> Result<Self> {
         let mut regions = HashMap::with_capacity(meta.regions.len());
         for export in meta.regions.iter().cloned() {
@@ -101,17 +106,23 @@ impl SegmentReplayPlan {
         Ok(Self { regions })
     }
 
-    /// Returns the baselines used to initialize the restore-side KVEngine.
-    pub(super) fn baselines(&self) -> impl Iterator<Item = &CommittedLogBaselineShard> {
-        self.regions.values().map(|region| &region.baseline)
+    /// Returns the initial_snapshots used to initialize the restore-side
+    /// KVEngine.
+    pub(super) fn initial_snapshots(
+        &self,
+    ) -> impl Iterator<Item = &CommittedLogInitialSnapshotShard> {
+        self.regions.values().map(|region| &region.initial_snapshot)
     }
 
-    /// Returns Regions whose exported logs extend beyond their baseline.
+    /// Returns Regions whose exported logs extend beyond their
+    /// initial_snapshot.
     pub(super) fn shards_need_flush(&self) -> Vec<u64> {
         self.regions
             .values()
-            .filter(|region| region.target.get_baseline().index < region.target.exported_index)
-            .map(|region| region.baseline.region.id)
+            .filter(|region| {
+                region.target.get_initial_snapshot().index < region.target.exported_index
+            })
+            .map(|region| region.initial_snapshot.region.id)
             .collect()
     }
 
@@ -126,10 +137,10 @@ impl SegmentReplayPlan {
         let mut ordered_regions = self.regions.into_iter().collect::<Vec<_>>();
         ordered_regions.sort_unstable_by_key(|(id, _)| *id);
         for (region_id, region) in ordered_regions {
-            let shard_ver = region.baseline.region.get_region_epoch().version;
+            let shard_ver = region.initial_snapshot.region.get_region_epoch().version;
             let shard = engine.get_shard_with_ver(region_id, shard_ver)?;
-            let meta = ShardMeta::new(engine_id, &region.baseline.change_set);
-            let mut region_meta = region.baseline.region;
+            let meta = ShardMeta::new(engine_id, &region.initial_snapshot.change_set);
+            let mut region_meta = region.initial_snapshot.region;
             let mut peer = metapb::Peer::default();
             peer.set_id(region_id);
             peer.set_store_id(engine_id);
@@ -200,14 +211,15 @@ fn region_entries(
 }
 
 impl SegmentReplay {
-    /// Returns whether any Region needs archived entries beyond its baseline.
+    /// Returns whether any Region needs archived entries beyond its
+    /// initial_snapshot.
     pub(super) fn requires_entries(&self) -> bool {
         self.replayers.values().any(|replay| !replay.is_complete())
     }
 
     /// Runs each Region once over its input stream. A single file window covers
     /// downloads, queued blocks, and apply, with independent Region progress.
-    /// Baseline-only restores do not poll the input stream.
+    /// Restores containing only initial_snapshots do not poll the input stream.
     pub(super) fn run<F>(
         self,
         io_runtime: &Runtime,
@@ -358,8 +370,8 @@ mod tests {
         let (start_key, end_key) = keyspace_region_range(keyspace_id);
         let region_id = 7;
         let epoch_version = 9;
-        let baseline_index = 5;
-        let baseline_term = 3_u64;
+        let initial_snapshot_index = 5;
+        let initial_snapshot_term = 3_u64;
 
         let mut region = metapb::Region::default();
         region.id = region_id;
@@ -375,22 +387,22 @@ mod tests {
         shard_meta.id = region_id;
         shard_meta.ver = epoch_version;
         shard_meta.range = ShardRange::new(&raw_start_key, &raw_end_key);
-        shard_meta.seq = baseline_index;
-        shard_meta.data_sequence = baseline_index;
-        shard_meta.set_property(TERM_KEY, &baseline_term.to_le_bytes());
+        shard_meta.seq = initial_snapshot_index;
+        shard_meta.data_sequence = initial_snapshot_index;
+        shard_meta.set_property(TERM_KEY, &initial_snapshot_term.to_le_bytes());
         let mut parent_meta = shard_meta.clone();
         parent_meta.ver -= 1;
         shard_meta.parent = Some(Box::new(parent_meta));
         let snapshot_data = encode_snap_data(&region, &shard_meta.to_change_set());
-        let mut baseline = RaftLogBaseline::new();
-        baseline.index = baseline_index;
-        baseline.snapshot_data = snapshot_data.to_vec();
+        let mut initial_snapshot = InitialSnapshot::new();
+        initial_snapshot.index = initial_snapshot_index;
+        initial_snapshot.snapshot_data = snapshot_data.to_vec();
 
         let mut region_state = RegionExportState::new();
         region_state.base_segment_id = 10;
         region_state.end_segment_id = 12;
         region_state.exported_index = exported_index;
-        region_state.set_baseline(baseline);
+        region_state.set_initial_snapshot(initial_snapshot);
         let mut export = RegionExport::new();
         export.region_id = region_id;
         export.epoch_version = epoch_version;
@@ -407,14 +419,14 @@ mod tests {
     fn test_replay_plan_clears_parent_and_marks_delta_for_flush() {
         let meta = replay_fixture(8);
         let plan = SegmentReplayPlan::new(&meta).unwrap();
-        let baseline = &plan.regions.get(&7).unwrap().baseline.change_set;
-        assert_eq!(baseline.get_snapshot().get_data_sequence(), 5);
-        assert!(!baseline.has_parent());
+        let initial_snapshot = &plan.regions.get(&7).unwrap().initial_snapshot.change_set;
+        assert_eq!(initial_snapshot.get_snapshot().get_data_sequence(), 5);
+        assert!(!initial_snapshot.has_parent());
         assert_eq!(plan.shards_need_flush(), vec![7]);
     }
 
     #[test]
-    fn test_replay_plan_accepts_baseline_only_region() {
+    fn test_replay_plan_accepts_initial_snapshot_only_region() {
         let mut meta = replay_fixture(5);
         meta.mut_regions()[0].mut_state().base_segment_id = 10;
         meta.mut_regions()[0].mut_state().end_segment_id = 10;
@@ -458,7 +470,7 @@ mod tests {
                 id,
                 ReplayRegion {
                     target,
-                    baseline: CommittedLogBaselineShard {
+                    initial_snapshot: CommittedLogInitialSnapshotShard {
                         region,
                         change_set: meta.to_change_set(),
                     },
@@ -768,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn test_parallel_replay_does_not_poll_source_for_baseline_only_regions() {
+    fn test_parallel_replay_does_not_poll_source_for_initial_snapshot_only_regions() {
         let (engine, replay, reporter) = parallel_replay_fixture(&[0, 0], 2);
         let batches = replay_inputs(
             stream::poll_fn(

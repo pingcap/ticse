@@ -28,10 +28,11 @@ pub struct CommittedLogStorageStats {
     pub generated_segment_count: u64,
     /// Number of committed-log backup manifest objects currently present.
     pub committed_log_backup_manifest_count: u64,
-    /// Number of distinct baselines selected by all manifests.
-    pub referenced_baseline_count: u64,
-    /// Physical bytes of distinct SST objects selected baselines refer to.
-    pub referenced_baseline_sst_bytes: u64,
+    /// Number of distinct initial_snapshots selected by all manifests.
+    pub referenced_initial_snapshot_count: u64,
+    /// Physical bytes of distinct SST objects selected initial_snapshots refer
+    /// to.
+    pub referenced_initial_snapshot_sst_bytes: u64,
     /// Number of distinct `(Region ID, epoch version)` pairs in all manifests.
     pub distinct_region_epoch_count: u64,
     /// Physical bytes of distinct export segment and segment-data objects
@@ -40,7 +41,7 @@ pub struct CommittedLogStorageStats {
 }
 
 #[derive(Eq, Hash, PartialEq)]
-struct BaselineIdentity {
+struct InitialSnapshotIdentity {
     region_id: u64,
     epoch_version: u64,
     index: u64,
@@ -50,7 +51,7 @@ struct BaselineIdentity {
 struct ManifestInventory {
     manifest_count: u64,
     region_epochs: HashSet<(u64, u64)>,
-    baselines: HashSet<BaselineIdentity>,
+    initial_snapshots: HashSet<InitialSnapshotIdentity>,
     sst_ids: HashSet<u64>,
     segment_ranges: Vec<(u64, u64)>,
 }
@@ -62,16 +63,17 @@ impl ManifestInventory {
             self.region_epochs
                 .insert((region.region_id, region.epoch_version));
             let state = region.get_state();
-            let baseline = state.get_baseline();
-            let identity = BaselineIdentity {
+            let initial_snapshot = state.get_initial_snapshot();
+            let identity = InitialSnapshotIdentity {
                 region_id: region.region_id,
                 epoch_version: region.epoch_version,
-                index: baseline.index,
+                index: initial_snapshot.index,
             };
-            if self.baselines.insert(identity) {
-                let (_, change_set) = decode_snap_data(&baseline.snapshot_data).map_err(|err| {
-                    committed_log_error(format!("invalid baseline snapshot: {err}"))
-                })?;
+            if self.initial_snapshots.insert(identity) {
+                let (_, change_set) =
+                    decode_snap_data(&initial_snapshot.snapshot_data).map_err(|err| {
+                        committed_log_error(format!("invalid initial_snapshot: {err}"))
+                    })?;
                 let shard_meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
                 self.sst_ids.extend(
                     shard_meta
@@ -142,7 +144,7 @@ pub async fn collect_committed_log_storage_stats(
     let ManifestInventory {
         manifest_count,
         region_epochs,
-        baselines,
+        initial_snapshots,
         sst_ids,
         segment_ranges,
     } = inventory;
@@ -217,7 +219,7 @@ pub async fn collect_committed_log_storage_stats(
         start_after = next_start_after;
     }
 
-    stats.referenced_baseline_count = baselines.len() as u64;
+    stats.referenced_initial_snapshot_count = initial_snapshots.len() as u64;
     let mut size_reads = stream::iter(sst_ids)
         .map(|file_id| async move {
             dfs.size(file_id, Options::default().with_type(FileType::Sst))
@@ -225,8 +227,9 @@ pub async fn collect_committed_log_storage_stats(
         })
         .buffer_unordered(concurrency);
     while let Some(size) = size_reads.next().await {
-        stats.referenced_baseline_sst_bytes =
-            stats.referenced_baseline_sst_bytes.saturating_add(size?);
+        stats.referenced_initial_snapshot_sst_bytes = stats
+            .referenced_initial_snapshot_sst_bytes
+            .saturating_add(size?);
     }
     let mut size_reads = stream::iter(referenced_data_file_ids)
         .map(|file_id| async move {
@@ -245,17 +248,17 @@ mod tests {
     use kvengine::{FileMeta, ShardRange};
     use kvenginepb::L0Create;
     use kvproto::metapb::Region;
-    use rfenginepb::{RaftLogBaseline, RegionExport, RegionExportState};
+    use rfenginepb::{InitialSnapshot, RegionExport, RegionExportState};
     use rfstore::store::peer_storage::encode_snap_data;
 
     use super::*;
 
-    fn baseline(
+    fn initial_snapshot(
         region_id: u64,
         epoch_version: u64,
         index: u64,
         sst_ids: &[u64],
-    ) -> RaftLogBaseline {
+    ) -> InitialSnapshot {
         let mut region = Region::default();
         region.id = region_id;
         region.mut_region_epoch().version = epoch_version;
@@ -273,10 +276,11 @@ mod tests {
             shard_meta.add_file(*id, FileMeta::from_l0_table(&l0));
         }
 
-        let mut baseline = RaftLogBaseline::new();
-        baseline.index = index;
-        baseline.snapshot_data = encode_snap_data(&region, &shard_meta.to_change_set()).to_vec();
-        baseline
+        let mut initial_snapshot = InitialSnapshot::new();
+        initial_snapshot.index = index;
+        initial_snapshot.snapshot_data =
+            encode_snap_data(&region, &shard_meta.to_change_set()).to_vec();
+        initial_snapshot
     }
 
     #[test]
@@ -288,13 +292,13 @@ mod tests {
     }
 
     #[test]
-    fn test_manifest_inventory_deduplicates_region_epochs_and_baselines() {
+    fn test_manifest_inventory_deduplicates_region_epochs_and_initial_snapshots() {
         let export = |epoch_version, base_segment_id, end_segment_id, sst_ids: &[u64]| {
             let mut state = RegionExportState::new();
             state.base_segment_id = base_segment_id;
             state.end_segment_id = end_segment_id;
             state.exported_index = 5;
-            state.set_baseline(baseline(1, epoch_version, 5, sst_ids));
+            state.set_initial_snapshot(initial_snapshot(1, epoch_version, 5, sst_ids));
 
             let mut export = RegionExport::new();
             export.region_id = 1;
@@ -317,7 +321,7 @@ mod tests {
 
         assert_eq!(inventory.manifest_count, 1);
         assert_eq!(inventory.region_epochs.len(), 2);
-        assert_eq!(inventory.baselines.len(), 2);
+        assert_eq!(inventory.initial_snapshots.len(), 2);
         assert_eq!(inventory.sst_ids, HashSet::from([100, 101, 102]));
         assert_eq!(
             merge_segment_ranges(inventory.segment_ranges),
@@ -330,8 +334,8 @@ mod tests {
         let stats = CommittedLogStorageStats {
             generated_segment_count: 1,
             committed_log_backup_manifest_count: 2,
-            referenced_baseline_count: 3,
-            referenced_baseline_sst_bytes: 4,
+            referenced_initial_snapshot_count: 3,
+            referenced_initial_snapshot_sst_bytes: 4,
             distinct_region_epoch_count: 5,
             referenced_segment_bytes: 6,
         };
@@ -341,8 +345,8 @@ mod tests {
             serde_json::json!({
                 "generated_segment_count": 1,
                 "committed_log_backup_manifest_count": 2,
-                "referenced_baseline_count": 3,
-                "referenced_baseline_sst_bytes": 4,
+                "referenced_initial_snapshot_count": 3,
+                "referenced_initial_snapshot_sst_bytes": 4,
                 "distinct_region_epoch_count": 5,
                 "referenced_segment_bytes": 6,
             })

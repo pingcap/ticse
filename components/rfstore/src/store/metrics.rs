@@ -90,10 +90,10 @@ lazy_static! {
             exponential_buckets(1024.0 * 1024.0, 2.0, 20).unwrap()
         )
         .unwrap();
-    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER: IntCounter =
+    pub static ref NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER: IntCounter =
         register_int_counter!(
-            "native_br_raft_log_export_baselines_total",
-            "Total number of Raft log export baselines created"
+            "native_br_raft_log_export_initial_snapshots_total",
+            "Total number of Raft log export initial_snapshots created"
         )
         .unwrap();
     pub static ref NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER: IntCounter =

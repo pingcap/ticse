@@ -42,7 +42,7 @@ fn replay_flush_bytes() -> u64 {
     REPLAY_FLUSH_BYTES
 }
 
-/// One Region to replay from a committed-log baseline.
+/// One Region to replay from a committed-log initial_snapshot.
 pub struct CommittedLogReplayTarget {
     region: metapb::Region,
     shard: Arc<Shard>,
@@ -51,7 +51,8 @@ pub struct CommittedLogReplayTarget {
 }
 
 impl CommittedLogReplayTarget {
-    /// Creates a replay target whose shard has already loaded its baseline.
+    /// Creates a replay target whose shard has already loaded its
+    /// initial_snapshot.
     pub fn new(
         region: metapb::Region,
         shard: Arc<Shard>,
@@ -79,7 +80,7 @@ pub struct CommittedLogReplayer {
 
 impl CommittedLogReplayer {
     /// Creates a direct replayer for a shard that has already loaded its
-    /// committed-log baseline.
+    /// committed-log initial_snapshot.
     pub fn new(engine: Engine, target: CommittedLogReplayTarget) -> kvengine::Result<Self> {
         let store_id = engine.get_engine_id();
         let region_id = target.shard.id;
@@ -93,20 +94,21 @@ impl CommittedLogReplayer {
                 region_id, target.shard.ver
             )));
         }
-        let baseline_index = target.shard.get_write_sequence();
-        if baseline_index > target.exported_index {
+        let initial_snapshot_index = target.shard.get_write_sequence();
+        if initial_snapshot_index > target.exported_index {
             return Err(kvengine::Error::ErrOpen(format!(
-                "committed-log Region {} baseline index {} exceeds exported index {}",
-                region_id, baseline_index, target.exported_index
+                "committed-log Region {} initial_snapshot index {} exceeds exported index {}",
+                region_id, initial_snapshot_index, target.exported_index
             )));
         }
-        let baseline_term = target.shard.get_property(TERM_KEY).unwrap().get_u64_le();
-        let sequence = CommittedLogReplaySequence::new(baseline_index, target.exported_index);
+        let initial_snapshot_term = target.shard.get_property(TERM_KEY).unwrap().get_u64_le();
+        let sequence =
+            CommittedLogReplaySequence::new(initial_snapshot_index, target.exported_index);
         let stats = CommittedLogReplayStats::new(
             &target.region,
             store_id,
-            baseline_index,
-            baseline_term,
+            initial_snapshot_index,
+            initial_snapshot_term,
             target.exported_index,
         );
         let stats = if sequence.is_complete() {
@@ -123,7 +125,7 @@ impl CommittedLogReplayer {
                 store_id,
                 applier: None,
                 sequence,
-                final_term: baseline_term,
+                final_term: initial_snapshot_term,
                 bytes_at_last_flush: 0,
                 stats,
             },
@@ -451,11 +453,11 @@ struct CommittedLogReplaySequence {
 }
 
 impl CommittedLogReplaySequence {
-    fn new(baseline_index: u64, exported_index: u64) -> Self {
+    fn new(initial_snapshot_index: u64, exported_index: u64) -> Self {
         Self {
-            next_index: baseline_index.saturating_add(1),
+            next_index: initial_snapshot_index.saturating_add(1),
             exported_index,
-            complete: baseline_index == exported_index,
+            complete: initial_snapshot_index == exported_index,
         }
     }
 
@@ -508,9 +510,10 @@ fn should_replay_logical_change_set(change_set: &ChangeSet) -> kvengine::Result<
     if is_property_change_set(change_set) || change_set.has_ingest_files() {
         return Ok(true);
     }
-    // A baseline is published only after initial flush and already contains its
-    // physical layout. The corresponding Raft record can still sort after the
-    // baseline's data sequence, so treat it like other physical-only changes.
+    // An initial_snapshot is published only after initial flush and already
+    // contains its physical layout. The corresponding Raft record can still sort
+    // after the initial_snapshot's data sequence, so treat it like other
+    // physical-only changes.
     if change_set.has_snapshot()
         || change_set.has_split()
         || change_set.get_shard_delete()
@@ -537,8 +540,8 @@ impl CommittedLogReplayStats {
     fn new(
         region: &metapb::Region,
         store_id: u64,
-        baseline_index: u64,
-        baseline_term: u64,
+        initial_snapshot_index: u64,
+        initial_snapshot_term: u64,
         exported_index: u64,
     ) -> Self {
         let span_id = rand::random::<u64>();
@@ -546,8 +549,8 @@ impl CommittedLogReplayStats {
             "span_id" => format_args!("r{span_id:016x}"),
             "region" => ?region,
             "store_id" => store_id,
-            "baseline_index" => baseline_index,
-            "baseline_term" => baseline_term,
+            "initial_snapshot_index" => initial_snapshot_index,
+            "initial_snapshot_term" => initial_snapshot_term,
             "exported_index" => exported_index);
         Self {
             span_id,

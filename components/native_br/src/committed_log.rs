@@ -385,9 +385,9 @@ fn select_region_tree(
             .then_with(|| {
                 right
                     .get_state()
-                    .get_baseline()
+                    .get_initial_snapshot()
                     .index
-                    .cmp(&left.get_state().get_baseline().index)
+                    .cmp(&left.get_state().get_initial_snapshot().index)
             })
             .then_with(|| left.region_id.cmp(&right.region_id))
     });
@@ -596,13 +596,13 @@ pub fn restore_keyspace_from_committed_log(
         .collect();
     let shards_need_flush = replay_plan.shards_need_flush();
 
-    // Baseline initialization is the first part of direct replay. Keep the
+    // Loading initial_snapshots is the first part of direct replay. Keep the
     // externally visible replay/extract step order monotonic.
     reporter.report_step(RestoreStep::ReplayCommittedLog);
-    let mut cluster = BackupCluster::of_committed_log_baselines(
+    let mut cluster = BackupCluster::of_committed_log_initial_snapshots(
         backup_meta.cluster_id,
         keyspace_id,
-        replay_plan.baselines(),
+        replay_plan.initial_snapshots(),
         txn_chunk_ids,
         working_path,
         context.pd_client,
@@ -731,9 +731,9 @@ mod tests {
         state.base_segment_id = region_id;
         state.end_segment_id = region_id;
         state.exported_index = exported_index;
-        let mut baseline = rfenginepb::RaftLogBaseline::new();
-        baseline.index = exported_index;
-        state.set_baseline(baseline);
+        let mut initial_snapshot = rfenginepb::InitialSnapshot::new();
+        initial_snapshot.index = exported_index;
+        state.set_initial_snapshot(initial_snapshot);
         let mut export = RegionExport::new();
         export.region_id = region_id;
         export.epoch_version = epoch_version;

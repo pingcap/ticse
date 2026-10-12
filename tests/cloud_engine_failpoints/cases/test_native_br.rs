@@ -1190,7 +1190,8 @@ fn test_api_v1_x_committed_log_backup_and_restore() {
             .unwrap(),
         enabled
     );
-    // Establish baselines, then publish the two Regions' writes in separate files.
+    // Establish initial_snapshots, then publish the two Regions' writes in separate
+    // files.
     br_cli
         .create_committed_log_backup(SOURCE_KEYSPACE_ID)
         .unwrap();

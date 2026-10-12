@@ -52,7 +52,7 @@ pub(super) fn read_files(
         .iter()
         .filter_map(|region| {
             let state = region.get_state();
-            if state.get_baseline().index == state.exported_index {
+            if state.get_initial_snapshot().index == state.exported_index {
                 return None;
             }
             Some((

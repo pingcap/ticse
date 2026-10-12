@@ -116,7 +116,7 @@ message FileDependency {
 // Raft-group-scoped export state. Its storage or message envelope supplies the
 // Region identity.
 message RegionExportState {
-    RaftLogBaseline baseline = 1;
+    InitialSnapshot initial_snapshot = 1;
     uint64 base_segment_id = 2;
     uint64 exported_index = 3;
     repeated FileDependency dependency_objects = 4;
@@ -125,7 +125,7 @@ message RegionExportState {
 }
 
 // Opaque snapshot selected by its Raft log index.
-message RaftLogBaseline {
+message InitialSnapshot {
     uint64 index = 1;
     bytes snapshot_data = 2;
 }

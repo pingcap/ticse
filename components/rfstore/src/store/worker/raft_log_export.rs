@@ -20,8 +20,8 @@ use pd_client::PdClient;
 use protobuf::{Message, ProtobufEnum};
 use raft_proto::eraftpb::{self, Entry};
 use rfenginepb::{
-    FileDependency, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
-    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock, RaftLogBaseline,
+    FileDependency, InitialSnapshot, RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData,
+    RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
 };
 use tikv_util::{
     box_err,
@@ -36,7 +36,7 @@ use crate::{
         CasualMessage, PeerTag, ProposalContext, RegionIdVer,
         export_state::{ExportCursor, ExportStateChanges, Published},
         metrics::{
-            NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER,
+            NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
         },
         peer_storage::{encode_snap_data, load_engine_meta, load_last_peer_state},
@@ -402,14 +402,14 @@ fn entry_file_dependencies(
 
 pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
 
-/// A baseline paired with the Worker's segment filter lower bound at creation.
+/// An initial_snapshot paired with the Worker's segment filter lower bound at
+/// creation.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ExportPrologue {
     /// Initial snapshot.
-    // TODO: Rename baseline to initial_snapshot.
-    pub baseline: RaftLogBaseline,
-    /// Inclusive segment filter lower bound captured with the baseline.
+    pub initial_snapshot: InitialSnapshot,
+    /// Inclusive segment filter lower bound captured with the initial_snapshot.
     pub base_segment_id: u64,
 }
 
@@ -737,7 +737,8 @@ impl RaftLogExportRunner {
         }
     }
 
-    /// Creates the baseline and its segment bound from durable export metadata.
+    /// Creates the initial_snapshot and its segment bound from durable export
+    /// metadata.
     fn build_prologue(
         &self,
         advance: ExportAdvance,
@@ -750,18 +751,19 @@ impl RaftLogExportRunner {
             return Err(crate::Error::ExportNotReady {
                 region_id: advance.region_id,
                 peer_id: advance.peer_id,
-                message: "export baseline metadata is not durable and initial-flushed".to_owned(),
+                message: "export initial_snapshot metadata is not durable and initial-flushed"
+                    .to_owned(),
             });
         }
         let peer_state = load_last_peer_state(&self.resources.raft, advance.peer_id)
             .ok_or(crate::Error::RegionNotInitialized(advance.region_id))?;
-        let mut baseline = RaftLogBaseline::new();
-        baseline.index = shard_meta.data_sequence;
-        baseline.snapshot_data =
+        let mut initial_snapshot = InitialSnapshot::new();
+        initial_snapshot.index = shard_meta.data_sequence;
+        initial_snapshot.snapshot_data =
             encode_snap_data(peer_state.get_region(), &shard_meta.to_change_set()).to_vec();
-        NATIVE_BR_RAFT_LOG_EXPORT_BASELINE_COUNTER.inc();
+        NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
         Ok(ExportPrologue {
-            baseline,
+            initial_snapshot,
             base_segment_id: self.last_published_segment_id,
         })
     }
@@ -825,11 +827,9 @@ impl RaftLogExportRunner {
             });
         buffered.peer_id = advance.peer_id;
         if let Some(prologue) = prologue {
-            if buffered
-                .prologue
-                .as_ref()
-                .is_none_or(|current| current.baseline.index < prologue.baseline.index)
-            {
+            if buffered.prologue.as_ref().is_none_or(|current| {
+                current.initial_snapshot.index < prologue.initial_snapshot.index
+            }) {
                 buffered.prologue = Some(prologue);
             }
         }

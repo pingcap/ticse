@@ -508,7 +508,7 @@ Important invariants:
 
 ### Committed-log restore source
 
-Committed-log PITR loads its snapshot baselines directly into the restore-side
+Committed-log PITR loads its initial_snapshots directly into the restore-side
 temporary KVEngine, then reuses the keyspace restore pipeline:
 - Committed-log backup is an explicit backup type. Ordinary backup requests do
   not request committed-log export or return export positions.
@@ -534,10 +534,9 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   exact, gap-free Region tree.
 - Restore reads only that committed-log meta. Each `RegionExport` stores Region
   ID, range version, and range beside its selected `RegionExportState`; Region
-  identity is not a field of the export state or baseline envelope, and the
-  snapshot payload remains opaque to the state join. A backup position must
-  have a baseline.
-  Restore validates the manifest Region against the baseline snapshot before
+  identity is not a field of the export state or initial_snapshot envelope.
+  The snapshot payload remains opaque to the state join. A backup position must
+  have an initial_snapshot, validated against the manifest Region before
   streaming any log segments.
 - Restore validates the embedded cluster identity and per-Region block checksums
   while streaming segments directly into KVEngine recovery. Data files contain
@@ -555,9 +554,9 @@ temporary KVEngine, then reuses the keyspace restore pipeline:
   and the same list drives archive-order downloads; listing reads no metadata
   contents or data files.
   The source then validates and decodes those objects on the polling thread.
-  Construction does no I/O, so baseline-only restores can drop the stream
-  without starting downloads. Record index bounds remain the replayer's
-  responsibility; baselines come only from the manifest.
+  Construction does no I/O, so restores containing only initial_snapshots can
+  drop the stream without starting downloads. Record index bounds remain the replayer's
+  responsibility; initial_snapshots come only from the manifest.
   Each Region owns one YATP task consuming a bounded stream across files.
   Channel backpressure limits pending batches; file dispatch drives tracing
   and progress. Each worker reuses one thread-local `ApplyContext`.

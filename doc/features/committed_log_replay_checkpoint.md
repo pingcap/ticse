@@ -10,7 +10,7 @@
 256 MiB 的 apply KV 写入量后, 在完整 entry 边界同步 flush; region 完成时也
 flush 尾部. Replay Applier 自己维护 metadata, 释放缓存的 snapshot 和 lock cache
 后复用 KVEngine 的 L0 flush, 保留源 Raft index 和 metadata sequence. 完成后把
-完整的内存 metadata 交回恢复流程. 失败仍从原始 baseline 重做.
+完整的内存 metadata 交回恢复流程. 失败仍从原始 initial_snapshot 重做.
 
 这个阈值不包含预取, 解码, txn 文件和所有 region 的总内存, 单条 entry 也可能
 超过阈值, 因此它缓解 memtable 增长, 不提供进程级内存上限. 下文的 checkpoint
@@ -62,17 +62,17 @@ Restore 当前因文件尚未完全加载而禁用了 background compaction. 拟
 
 ## Split/merge 带来的依赖
 
-### 从 baseline 重建起点
+### 从 initial_snapshot 重建起点
 
-在 split/merge 扩展中, baseline 描述一个 `(region, epoch)` 被创建时的依赖, checkpoint 则描述该 epoch 在某个 index 的持久化状态. 前者确定起点如何产生, 后者提供已有的恢复进度.
+在 split/merge 扩展中, initial_snapshot 描述一个 `(region, epoch)` 被创建时的依赖, checkpoint 则描述该 epoch 在某个 index 的持久化状态. 前者确定起点如何产生, 后者提供已有的恢复进度.
 
-一个 baseline 可能要等另一个 epoch 执行到特定 index 才能创建, 而后者又有自己的创建依赖. 恢复因此需要从最终目标递归追溯, 直到找到可加载的 snapshot.
+一个 initial_snapshot 可能要等另一个 epoch 执行到特定 index 才能创建, 而后者又有自己的创建依赖. 恢复因此需要从最终目标递归追溯, 直到找到可加载的 snapshot.
 
 Backup 应分别描述最终 region coverage 和历史 replay 依赖. 即使 ancestor region 已被 split 或 merge, 其创建依赖, 恢复起点, log 和文件仍须可定位. Coverage 校验使用最终目标集合, 文件则按所有 backup 和 consumer 的引用保留.
 
 ### 以实际生效的 command 为边界
 
-Baseline 需要指明创建 command 的依赖边界和 output 身份. Parent log 中触发 command 的 index, 与 child region 的起始 index, 分别按各自语义记录. Command 及其 output region 信息应足以还原 range 和 property.
+initial_snapshot 需要指明创建 command 的依赖边界和 output 身份. Parent log 中触发 command 的 index, 与 child region 的起始 index, 分别按各自语义记录. Command 及其 output region 信息应足以还原 range 和 property.
 
 已 committed 的 split 或 prepare-merge 仍可能被拒绝. 建立依赖时, 须以 source 端实际生效的转换为准, 覆盖 prepare, rollback 以及 region ID 不变但 epoch 改变的情况. Source 端的生效结果与恢复端文件布局所要求的安全前置条件, 分别处理.
 

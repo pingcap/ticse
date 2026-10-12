@@ -1426,9 +1426,10 @@ pub(crate) struct OnlineSnapshotShard {
     pub(crate) mem_table_data: Vec<u8>,
 }
 
-/// One committed-log baseline used to initialize the restore-side KVEngine.
+/// One committed-log initial_snapshot used to initialize the restore-side
+/// KVEngine.
 #[derive(Clone)]
-pub(crate) struct CommittedLogBaselineShard {
+pub(crate) struct CommittedLogInitialSnapshotShard {
     pub(crate) region: metapb::Region,
     pub(crate) change_set: pb::ChangeSet,
 }
@@ -2846,11 +2847,12 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    /// Builds the restore-side KVEngine directly from committed-log baselines.
-    pub(crate) fn of_committed_log_baselines<'a>(
+    /// Builds the restore-side KVEngine directly from committed-log
+    /// initial_snapshots.
+    pub(crate) fn of_committed_log_initial_snapshots<'a>(
         source_cluster_id: u64,
         keyspace_id: u32,
-        baselines: impl IntoIterator<Item = &'a CommittedLogBaselineShard>,
+        initial_snapshots: impl IntoIterator<Item = &'a CommittedLogInitialSnapshotShard>,
         txn_chunk_ids: Vec<u64>,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
@@ -2861,7 +2863,7 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let baselines = baselines.into_iter().collect::<Vec<_>>();
+        let initial_snapshots = initial_snapshots.into_iter().collect::<Vec<_>>();
         let mut cluster = Self::new_snapshot_restore_cluster(
             source_cluster_id,
             keyspace_id,
@@ -2874,20 +2876,25 @@ impl BackupCluster {
             truncate_ts,
             master_key,
         )?;
-        cluster
-            .initialize_snapshot_shards(baselines.iter().map(|baseline| &baseline.change_set))?;
+        cluster.initialize_snapshot_shards(
+            initial_snapshots
+                .iter()
+                .map(|initial_snapshot| &initial_snapshot.change_set),
+        )?;
         cluster.verify_snapshot_shards()?;
 
-        cluster.initialize_static_region_metas(baselines.into_iter().map(|baseline| {
-            let mut peer = metapb::Peer::default();
-            peer.set_id(SNAPSHOT_RESTORE_PEER_ID);
-            peer.set_store_id(SNAPSHOT_RESTORE_STORE_ID);
-            (
-                baseline.change_set.get_shard_id(),
-                baseline.region.clone(),
-                peer,
-            )
-        }));
+        cluster.initialize_static_region_metas(initial_snapshots.into_iter().map(
+            |initial_snapshot| {
+                let mut peer = metapb::Peer::default();
+                peer.set_id(SNAPSHOT_RESTORE_PEER_ID);
+                peer.set_store_id(SNAPSHOT_RESTORE_STORE_ID);
+                (
+                    initial_snapshot.change_set.get_shard_id(),
+                    initial_snapshot.region.clone(),
+                    peer,
+                )
+            },
+        ));
         cluster.txn_chunk_ids_in_wal = Some(txn_chunk_ids);
         cluster.check_all_shard_files()?;
 

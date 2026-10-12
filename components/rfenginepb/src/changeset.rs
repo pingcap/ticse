@@ -3890,7 +3890,7 @@ impl ::protobuf::reflect::ProtobufValue for FileDependency {
 #[derive(PartialEq,Clone,Default)]
 pub struct RegionExportState {
     // message fields
-    pub baseline: ::protobuf::SingularPtrField<RaftLogBaseline>,
+    pub initial_snapshot: ::protobuf::SingularPtrField<InitialSnapshot>,
     pub base_segment_id: u64,
     pub exported_index: u64,
     pub dependency_objects: ::protobuf::RepeatedField<FileDependency>,
@@ -3911,37 +3911,37 @@ impl RegionExportState {
         ::std::default::Default::default()
     }
 
-    // .rfpb.RaftLogBaseline baseline = 1;
+    // .rfpb.InitialSnapshot initial_snapshot = 1;
 
 
-    pub fn get_baseline(&self) -> &RaftLogBaseline {
-        self.baseline.as_ref().unwrap_or_else(|| RaftLogBaseline::default_instance())
+    pub fn get_initial_snapshot(&self) -> &InitialSnapshot {
+        self.initial_snapshot.as_ref().unwrap_or_else(|| InitialSnapshot::default_instance())
     }
-    pub fn clear_baseline(&mut self) {
-        self.baseline.clear();
+    pub fn clear_initial_snapshot(&mut self) {
+        self.initial_snapshot.clear();
     }
 
-    pub fn has_baseline(&self) -> bool {
-        self.baseline.is_some()
+    pub fn has_initial_snapshot(&self) -> bool {
+        self.initial_snapshot.is_some()
     }
 
     // Param is passed by value, moved
-    pub fn set_baseline(&mut self, v: RaftLogBaseline) {
-        self.baseline = ::protobuf::SingularPtrField::some(v);
+    pub fn set_initial_snapshot(&mut self, v: InitialSnapshot) {
+        self.initial_snapshot = ::protobuf::SingularPtrField::some(v);
     }
 
     // Mutable pointer to the field.
     // If field is not initialized, it is initialized with default value first.
-    pub fn mut_baseline(&mut self) -> &mut RaftLogBaseline {
-        if self.baseline.is_none() {
-            self.baseline.set_default();
+    pub fn mut_initial_snapshot(&mut self) -> &mut InitialSnapshot {
+        if self.initial_snapshot.is_none() {
+            self.initial_snapshot.set_default();
         }
-        self.baseline.as_mut().unwrap()
+        self.initial_snapshot.as_mut().unwrap()
     }
 
     // Take field
-    pub fn take_baseline(&mut self) -> RaftLogBaseline {
-        self.baseline.take().unwrap_or_else(|| RaftLogBaseline::new())
+    pub fn take_initial_snapshot(&mut self) -> InitialSnapshot {
+        self.initial_snapshot.take().unwrap_or_else(|| InitialSnapshot::new())
     }
 
     // uint64 base_segment_id = 2;
@@ -4017,7 +4017,7 @@ impl RegionExportState {
 
 impl ::protobuf::Message for RegionExportState {
     fn is_initialized(&self) -> bool {
-        for v in &self.baseline {
+        for v in &self.initial_snapshot {
             if !v.is_initialized() {
                 return false;
             }
@@ -4035,7 +4035,7 @@ impl ::protobuf::Message for RegionExportState {
             let (field_number, wire_type) = is.read_tag_unpack()?;
             match field_number {
                 1 => {
-                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.baseline)?;
+                    ::protobuf::rt::read_singular_message_into(wire_type, is, &mut self.initial_snapshot)?;
                 },
                 2 => {
                     if wire_type != ::protobuf::wire_format::WireTypeVarint {
@@ -4073,7 +4073,7 @@ impl ::protobuf::Message for RegionExportState {
     #[allow(unused_variables)]
     fn compute_size(&self) -> u32 {
         let mut my_size = 0;
-        if let Some(ref v) = self.baseline.as_ref() {
+        if let Some(ref v) = self.initial_snapshot.as_ref() {
             let len = v.compute_size();
             my_size += 1 + ::protobuf::rt::compute_raw_varint32_size(len) + len;
         }
@@ -4096,7 +4096,7 @@ impl ::protobuf::Message for RegionExportState {
     }
 
     fn write_to_with_cached_sizes(&self, os: &mut ::protobuf::CodedOutputStream) -> ::protobuf::ProtobufResult<()> {
-        if let Some(ref v) = self.baseline.as_ref() {
+        if let Some(ref v) = self.initial_snapshot.as_ref() {
             os.write_tag(1, ::protobuf::wire_format::WireTypeLengthDelimited)?;
             os.write_raw_varint32(v.get_cached_size())?;
             v.write_to_with_cached_sizes(os)?;
@@ -4157,10 +4157,10 @@ impl ::protobuf::Message for RegionExportState {
         unsafe {
             descriptor.get(|| {
                 let mut fields = ::std::vec::Vec::new();
-                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RaftLogBaseline>>(
-                    "baseline",
-                    |m: &RegionExportState| { &m.baseline },
-                    |m: &mut RegionExportState| { &mut m.baseline },
+                fields.push(::protobuf::reflect::accessor::make_singular_ptr_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<InitialSnapshot>>(
+                    "initial_snapshot",
+                    |m: &RegionExportState| { &m.initial_snapshot },
+                    |m: &mut RegionExportState| { &mut m.initial_snapshot },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "base_segment_id",
@@ -4204,7 +4204,7 @@ impl ::protobuf::Message for RegionExportState {
 
 impl ::protobuf::Clear for RegionExportState {
     fn clear(&mut self) {
-        self.baseline.clear();
+        self.initial_snapshot.clear();
         self.base_segment_id = 0;
         self.exported_index = 0;
         self.dependency_objects.clear();
@@ -4218,7 +4218,7 @@ impl ::protobuf::PbPrint for RegionExportState {
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
         let old_len = buf.len();
-        ::protobuf::PbPrint::fmt(&self.baseline, "baseline", buf);
+        ::protobuf::PbPrint::fmt(&self.initial_snapshot, "initial_snapshot", buf);
         ::protobuf::PbPrint::fmt(&self.base_segment_id, "base_segment_id", buf);
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", buf);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", buf);
@@ -4233,7 +4233,7 @@ impl ::std::fmt::Debug for RegionExportState {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
-        ::protobuf::PbPrint::fmt(&self.baseline, "baseline", &mut s);
+        ::protobuf::PbPrint::fmt(&self.initial_snapshot, "initial_snapshot", &mut s);
         ::protobuf::PbPrint::fmt(&self.base_segment_id, "base_segment_id", &mut s);
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", &mut s);
@@ -4249,7 +4249,7 @@ impl ::protobuf::reflect::ProtobufValue for RegionExportState {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct RaftLogBaseline {
+pub struct InitialSnapshot {
     // message fields
     pub index: u64,
     pub snapshot_data: ::std::vec::Vec<u8>,
@@ -4258,14 +4258,14 @@ pub struct RaftLogBaseline {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a RaftLogBaseline {
-    fn default() -> &'a RaftLogBaseline {
-        <RaftLogBaseline as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a InitialSnapshot {
+    fn default() -> &'a InitialSnapshot {
+        <InitialSnapshot as ::protobuf::Message>::default_instance()
     }
 }
 
-impl RaftLogBaseline {
-    pub fn new() -> RaftLogBaseline {
+impl InitialSnapshot {
+    pub fn new() -> InitialSnapshot {
         ::std::default::Default::default()
     }
 
@@ -4311,7 +4311,7 @@ impl RaftLogBaseline {
     }
 }
 
-impl ::protobuf::Message for RaftLogBaseline {
+impl ::protobuf::Message for InitialSnapshot {
     fn is_initialized(&self) -> bool {
         true
     }
@@ -4390,8 +4390,8 @@ impl ::protobuf::Message for RaftLogBaseline {
         Self::descriptor_static()
     }
 
-    fn new() -> RaftLogBaseline {
-        RaftLogBaseline::new()
+    fn new() -> InitialSnapshot {
+        InitialSnapshot::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -4404,16 +4404,16 @@ impl ::protobuf::Message for RaftLogBaseline {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "index",
-                    |m: &RaftLogBaseline| { &m.index },
-                    |m: &mut RaftLogBaseline| { &mut m.index },
+                    |m: &InitialSnapshot| { &m.index },
+                    |m: &mut InitialSnapshot| { &mut m.index },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeBytes>(
                     "snapshot_data",
-                    |m: &RaftLogBaseline| { &m.snapshot_data },
-                    |m: &mut RaftLogBaseline| { &mut m.snapshot_data },
+                    |m: &InitialSnapshot| { &m.snapshot_data },
+                    |m: &mut InitialSnapshot| { &mut m.snapshot_data },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<RaftLogBaseline>(
-                    "RaftLogBaseline",
+                ::protobuf::reflect::MessageDescriptor::new::<InitialSnapshot>(
+                    "InitialSnapshot",
                     fields,
                     file_descriptor_proto()
                 )
@@ -4421,18 +4421,18 @@ impl ::protobuf::Message for RaftLogBaseline {
         }
     }
 
-    fn default_instance() -> &'static RaftLogBaseline {
-        static mut instance: ::protobuf::lazy::Lazy<RaftLogBaseline> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static InitialSnapshot {
+        static mut instance: ::protobuf::lazy::Lazy<InitialSnapshot> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const RaftLogBaseline,
+            ptr: 0 as *const InitialSnapshot,
         };
         unsafe {
-            instance.get(RaftLogBaseline::new)
+            instance.get(InitialSnapshot::new)
         }
     }
 }
 
-impl ::protobuf::Clear for RaftLogBaseline {
+impl ::protobuf::Clear for InitialSnapshot {
     fn clear(&mut self) {
         self.index = 0;
         self.snapshot_data.clear();
@@ -4440,7 +4440,7 @@ impl ::protobuf::Clear for RaftLogBaseline {
     }
 }
 
-impl ::protobuf::PbPrint for RaftLogBaseline {
+impl ::protobuf::PbPrint for InitialSnapshot {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -4453,7 +4453,7 @@ impl ::protobuf::PbPrint for RaftLogBaseline {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for RaftLogBaseline {
+impl ::std::fmt::Debug for InitialSnapshot {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -4463,7 +4463,7 @@ impl ::std::fmt::Debug for RaftLogBaseline {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for RaftLogBaseline {
+impl ::protobuf::reflect::ProtobufValue for InitialSnapshot {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -7183,42 +7183,42 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     y\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySp\
     aceBackupMeta:\x028\x01:\0\"K\n\x0eFileDependency\x12\x13\n\tfile_type\
     \x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0\x12\
-    \x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xc3\x01\n\x11RegionExportSt\
-    ate\x12)\n\x08baseline\x18\x01\x20\x01(\x0b2\x15.rfpb.RaftLogBaselineB\0\
-    \x12\x19\n\x0fbase_segment_id\x18\x02\x20\x01(\x04B\0\x12\x18\n\x0eexpor\
-    ted_index\x18\x03\x20\x01(\x04B\0\x122\n\x12dependency_objects\x18\x04\
-    \x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x18\n\x0eend_segment_id\
-    \x18\x05\x20\x01(\x04B\0:\0\"=\n\x0fRaftLogBaseline\x12\x0f\n\x05index\
-    \x18\x01\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x02\x20\x01(\x0cB\
-    \0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\x20\
-    \x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\n\x04ter\
-    m\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01(\rB\0\
-    \x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04data\
-    \x18\x06\x20\x01(\x0cB\0:\0\"\x82\x01\n\x18RaftEntrySegmentDataFile\x12\
-    \x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\x18\
-    \x02\x20\x01(\rB\0\x12:\n\rregion_blocks\x18\x03\x20\x03(\x0b2!.rfpb.Raf\
-    tEntrySegmentRegionBlockB\0:\0\"n\n\x1bRaftEntrySegmentRegionBlock\x12\
-    \x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11compressed_offset\
-    \x18\x02\x20\x01(\x04B\0\x12\x1b\n\x11compressed_length\x18\x03\x20\x01(\
-    \x04B\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeyspace_id\x18\x01\
-    \x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\x1e.rfpb.RaftEnt\
-    rySegmentDataFileB\0:\0\"\xc5\x01\n\x10RaftEntrySegment\x12\x11\n\x07ver\
-    sion\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\x01(\x04B\0\
-    \x12(\n\x07entries\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftEntryRecordB\0\x12\
-    \x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_id\x18\x05\
-    \x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x06\x20\x03(\x0b2\x1a.rfpb.R\
-    aftEntrySegmentDataB\0:\0\"l\n\x16CommittedLogBackupMeta\x12\x14\n\nclus\
-    ter_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04\
-    B\0\x12%\n\x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.RegionExportB\0:\0\
-    \"K\n\x1aCommittedLogBackupResponse\x12+\n\x07results\x18\x01\x20\x03(\
-    \x0b2\x18.rfpb.RegionExportResultB\0:\0\"p\n\x12RegionExportResult\x12\
-    \x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12&\n\x06export\x18\x02\x20\
-    \x01(\x0b2\x12.rfpb.RegionExportH\0B\0\x12\x11\n\x05error\x18\x05\x20\
-    \x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x90\x01\n\x0cRegionExport\x12\x13\
-    \n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\
-    \x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\
-    \x07end_key\x18\x04\x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\x20\x01(\x0b\
-    2\x17.rfpb.RegionExportStateB\0:\0B\0b\x06proto3\
+    \x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xcb\x01\n\x11RegionExportSt\
+    ate\x121\n\x10initial_snapshot\x18\x01\x20\x01(\x0b2\x15.rfpb.InitialSna\
+    pshotB\0\x12\x19\n\x0fbase_segment_id\x18\x02\x20\x01(\x04B\0\x12\x18\n\
+    \x0eexported_index\x18\x03\x20\x01(\x04B\0\x122\n\x12dependency_objects\
+    \x18\x04\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x18\n\x0eend_segme\
+    nt_id\x18\x05\x20\x01(\x04B\0:\0\"=\n\x0fInitialSnapshot\x12\x0f\n\x05in\
+    dex\x18\x01\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x02\x20\x01(\
+    \x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\
+    \x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\n\
+    \x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01(\
+    \rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04d\
+    ata\x18\x06\x20\x01(\x0cB\0:\0\"\x82\x01\n\x18RaftEntrySegmentDataFile\
+    \x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\
+    \x18\x02\x20\x01(\rB\0\x12:\n\rregion_blocks\x18\x03\x20\x03(\x0b2!.rfpb\
+    .RaftEntrySegmentRegionBlockB\0:\0\"n\n\x1bRaftEntrySegmentRegionBlock\
+    \x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x1b\n\x11compressed_of\
+    fset\x18\x02\x20\x01(\x04B\0\x12\x1b\n\x11compressed_length\x18\x03\x20\
+    \x01(\x04B\0:\0\"e\n\x14RaftEntrySegmentData\x12\x15\n\x0bkeyspace_id\
+    \x18\x01\x20\x01(\rB\0\x124\n\ndata_files\x18\x02\x20\x03(\x0b2\x1e.rfpb\
+    .RaftEntrySegmentDataFileB\0:\0\"\xc5\x01\n\x10RaftEntrySegment\x12\x11\
+    \n\x07version\x18\x01\x20\x01(\rB\0\x12\x14\n\nsegment_id\x18\x02\x20\
+    \x01(\x04B\0\x12(\n\x07entries\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftEntryR\
+    ecordB\0\x12\x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_\
+    id\x18\x05\x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x06\x20\x03(\x0b2\
+    \x1a.rfpb.RaftEntrySegmentDataB\0:\0\"l\n\x16CommittedLogBackupMeta\x12\
+    \x14\n\ncluster_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\
+    \x20\x01(\x04B\0\x12%\n\x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.Region\
+    ExportB\0:\0\"K\n\x1aCommittedLogBackupResponse\x12+\n\x07results\x18\
+    \x01\x20\x03(\x0b2\x18.rfpb.RegionExportResultB\0:\0\"p\n\x12RegionExpor\
+    tResult\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12&\n\x06export\
+    \x18\x02\x20\x01(\x0b2\x12.rfpb.RegionExportH\0B\0\x12\x11\n\x05error\
+    \x18\x05\x20\x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x90\x01\n\x0cRegionExp\
+    ort\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_versio\
+    n\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
+    \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\
+    \x20\x01(\x0b2\x17.rfpb.RegionExportStateB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
