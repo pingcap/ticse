@@ -2,9 +2,7 @@
 
 use kvengine::SnapAccess;
 use rand::{RngCore as _, thread_rng};
-use tikv::storage::{
-    config::DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES, txn::CloudStoreScanner,
-};
+use tikv::storage::{config::StorageRuntimeConfig, txn::CloudStoreScanner};
 use txn_types::{Key, TsSet};
 
 pub(crate) const KEY_PREFIX: &str = "x123";
@@ -44,7 +42,7 @@ pub(crate) fn new_scanner(
         false,
         false,
         false,
-        DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        StorageRuntimeConfig::default(),
     )
     .unwrap()
 }

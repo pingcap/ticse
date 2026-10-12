@@ -15,7 +15,7 @@ use txn_types::{
 
 use crate::storage::{
     REQUEST_EXCEED_BOUND,
-    config::ReadRescheduleOptions,
+    config::StorageRuntimeConfig,
     mvcc,
     mvcc::NewerTsCheckState,
     txn::{Error, ErrorInner, Result, TxnEntry, TxnEntryStore},
@@ -69,7 +69,7 @@ pub struct CloudStore<S: Snapshot> {
     stats: Statistics,
     incremental_get_met_newer_ts_data: NewerTsCheckState,
     check_has_newer_ts_data: bool,
-    read_reschedule_options: ReadRescheduleOptions,
+    runtime_config: StorageRuntimeConfig,
 }
 
 #[maybe_async::async_trait]
@@ -229,12 +229,12 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Value>>>> {
         self.trace_batch_get_entry(keys);
+        let read_reschedule_options = self.runtime_config.read_reschedule().snapshot();
         let res_vec = super::store::batch_get_with_reschedule(
             self,
             keys,
             statistics,
-            self.read_reschedule_options
-                .batch_get_fairness_checkpoint_keys,
+            read_reschedule_options.batch_get_fairness_checkpoint_keys,
         )
         .await?;
         self.trace_batch_get_result(keys, &res_vec);
@@ -302,6 +302,8 @@ impl<S: Snapshot> CloudStore<S> {
     /// whose conflicting Put or Delete locks can be read through. Each read
     /// operation decides whether it can honor the hints. Reads that require an
     /// exact commit timestamp cannot because the hint contains only start_ts.
+    /// Each operation snapshots the settings it needs from `runtime_config` so
+    /// an online update cannot change that operation while it is running.
     pub fn new(
         snapshot: S,
         start_ts: u64,
@@ -309,7 +311,7 @@ impl<S: Snapshot> CloudStore<S> {
         access_locks: TsSet,
         fill_cache: bool,
         check_has_newer_ts_data: bool,
-        read_reschedule_options: ReadRescheduleOptions,
+        runtime_config: StorageRuntimeConfig,
     ) -> Self {
         Self {
             marker: PhantomData,
@@ -326,7 +328,7 @@ impl<S: Snapshot> CloudStore<S> {
                 NewerTsCheckState::Unknown
             },
             check_has_newer_ts_data,
-            read_reschedule_options,
+            runtime_config,
         }
     }
 
@@ -572,8 +574,7 @@ impl<S: Snapshot> CloudStore<S> {
             output_delete,
             check_has_newer_ts_data,
             load_commit_ts,
-            self.read_reschedule_options
-                .cloud_store_fair_cpu_checkpoint_entries,
+            self.runtime_config.clone(),
         )
         .await
     }
@@ -1109,8 +1110,6 @@ impl IterRescheduler {
     }
 }
 
-const MAX_READ_THROUGH_LOCK_CACHE_BYTES: usize = 1024 * 1024;
-
 /// Iterates over the locks whose values a snapshot read may read through.
 ///
 /// A new iterator is invalid until `begin_scan` positions it. `begin_scan` and
@@ -1315,10 +1314,11 @@ impl LockScanner {
         bypass_locks: TsSet,
         access_locks: TsSet,
         start_ts: u64,
+        max_read_through_lock_cache_bytes: usize,
         rescheduler: IterRescheduler,
     ) -> Self {
         Self {
-            max_read_through_lock_cache_bytes: MAX_READ_THROUGH_LOCK_CACHE_BYTES,
+            max_read_through_lock_cache_bytes,
             cached_read_through_locks: VecDeque::new(),
             read_through_iter: LockReadThroughIter::new(
                 snap,
@@ -1490,8 +1490,12 @@ impl CloudStoreScanner {
         output_delete: bool,
         check_has_newer_ts_data: bool,
         load_commit_ts: bool,
-        fair_cpu_checkpoint_entries: usize,
+        runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
+        let read_reschedule_options = runtime_config.read_reschedule().snapshot();
+        let read_through_lock_cache_bytes = runtime_config.read_through_lock_cache_bytes();
+        let fair_cpu_checkpoint_entries =
+            read_reschedule_options.cloud_store_fair_cpu_checkpoint_entries;
         let stats = Statistics::default();
         let iter = snap
             .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
@@ -1504,6 +1508,7 @@ impl CloudStoreScanner {
             bypass_locks,
             access_locks,
             start_ts,
+            read_through_lock_cache_bytes,
             IterRescheduler::new(fair_cpu_checkpoint_entries),
         );
         Ok(Self {
@@ -1900,7 +1905,7 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        config::DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        config::{Config, DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE},
         txn::{Scanner as TxnScanner, Store as TxnStore, TxnEntryScanner, nextgen_scanned_bytes},
     };
 
@@ -2049,6 +2054,7 @@ mod tests {
             bypass_locks,
             access_locks,
             20,
+            DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE.0 as usize,
             rescheduler,
         )
     }
@@ -3033,8 +3039,14 @@ mod tests {
             TsSet::Empty,
             false,
             check_has_newer_ts_data,
-            ReadRescheduleOptions::default(),
+            StorageRuntimeConfig::default(),
         )
+    }
+
+    fn runtime_config_with_fair_cpu_checkpoint_entries(entries: usize) -> StorageRuntimeConfig {
+        let mut config = Config::default();
+        config.cloud_store_fair_cpu_checkpoint_entries = entries;
+        StorageRuntimeConfig::new(&config)
     }
 
     fn cloud_store(engine: &TestEngine, start_ts: u64) -> CloudStore<RegionSnapshot> {
@@ -3062,7 +3074,7 @@ mod tests {
             false,
             check_has_newer_ts_data,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap()
     }
@@ -3115,7 +3127,7 @@ mod tests {
                     output_delete,
                     true,
                     false,
-                    0,
+                    runtime_config_with_fair_cpu_checkpoint_entries(0),
                 )
                 .unwrap();
                 let mut actual = Vec::new();
@@ -3286,7 +3298,7 @@ mod tests {
                 true,
                 true,
                 load_commit_ts,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
             .unwrap()
         };
@@ -3420,7 +3432,7 @@ mod tests {
                 false,
                 true,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
             .unwrap();
             let (key, value) = scanner.next().unwrap().unwrap();
@@ -3509,7 +3521,7 @@ mod tests {
                 false,
                 false,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             ))
         } else {
             CloudStoreScanner::new(
@@ -3524,7 +3536,7 @@ mod tests {
                 false,
                 false,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
         };
         scanner.unwrap()
@@ -3780,7 +3792,7 @@ mod tests {
                 false,
                 true,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
             .unwrap()
         };
@@ -3914,7 +3926,7 @@ mod tests {
                     false,
                     false,
                     false,
-                    CHECKPOINT_ENTRIES,
+                    runtime_config_with_fair_cpu_checkpoint_entries(CHECKPOINT_ENTRIES),
                 ))
                 .unwrap();
                 let checkpoint_counter = Arc::new(AtomicUsize::new(0));
@@ -4210,7 +4222,7 @@ mod tests {
             false,
             false,
             false,
-            CHECKPOINT_ENTRIES,
+            runtime_config_with_fair_cpu_checkpoint_entries(CHECKPOINT_ENTRIES),
         ))
         .unwrap();
 
@@ -4337,7 +4349,7 @@ mod tests {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
         assert!(scanner.next().unwrap().is_none());

@@ -39,6 +39,7 @@ const DEFAULT_MAX_KEY_SIZE: usize = 8 * 1024;
 pub const DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS: usize = 32;
 pub const DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS: usize = 32;
 pub const DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES: usize = 512;
+pub const DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE: ReadableSize = ReadableSize::mb(1);
 const MIN_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100;
 const MAX_RANGE_SCAN_MAX_TIME_SLICE_US: u64 = 100_000;
 const DEFAULT_SCHED_CONCURRENCY: usize = 1024 * 512;
@@ -247,6 +248,7 @@ impl Default for ReadRescheduleConfig {
 #[derive(Clone, Debug)]
 pub struct StorageRuntimeConfig {
     read_reschedule: ReadRescheduleConfig,
+    read_through_lock_cache_bytes: Arc<AtomicUsize>,
     enable_get_in_read_pool: Arc<AtomicBool>,
     lock_hints: LockHintConfig,
 }
@@ -256,6 +258,9 @@ impl StorageRuntimeConfig {
     pub fn new(config: &Config) -> Self {
         Self {
             read_reschedule: ReadRescheduleConfig::new(config),
+            read_through_lock_cache_bytes: Arc::new(AtomicUsize::new(
+                usize::try_from(config.read_through_lock_cache_size.0).unwrap_or(usize::MAX),
+            )),
             enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
             lock_hints: LockHintConfig::new(
                 &config.committed_locks_allowed_origins,
@@ -268,6 +273,14 @@ impl StorageRuntimeConfig {
     /// Returns the shared online read-reschedule configuration.
     pub fn read_reschedule(&self) -> &ReadRescheduleConfig {
         &self.read_reschedule
+    }
+
+    /// Returns the current maximum total bytes of committed-lock keys and
+    /// values that a CloudStore scanner may cache while validating one range.
+    /// Read requests should load it once to keep the limit stable while they
+    /// run.
+    pub fn read_through_lock_cache_bytes(&self) -> usize {
+        self.read_through_lock_cache_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns the lock-hint policy shared with coprocessor and the config
@@ -284,6 +297,13 @@ impl StorageRuntimeConfig {
 
     pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
         self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_read_through_lock_cache_size(&self, value: ReadableSize) {
+        self.read_through_lock_cache_bytes.store(
+            usize::try_from(value.0).unwrap_or(usize::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -387,6 +407,10 @@ pub struct Config {
     /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
     /// Zero disables checkpoints in both paths.
     pub cloud_store_fair_cpu_checkpoint_entries: usize,
+    /// Maximum total size of committed-lock keys and values cached while a
+    /// CloudStore scanner validates one range. Zero disables read-through for
+    /// scans by returning `KeyIsLocked` for the first matching lock.
+    pub read_through_lock_cache_size: ReadableSize,
     #[online_config(skip)]
     pub scheduler_concurrency: usize,
     pub scheduler_worker_pool_size: usize,
@@ -479,6 +503,7 @@ impl Default for Config {
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            read_through_lock_cache_size: DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,
             scheduler_worker_pool_size: default_scheduler_worker_pool_size(cpu_num),
             scheduler_low_priority_worker_pool_size: None,
