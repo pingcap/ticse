@@ -3,8 +3,8 @@
 use std::{thread, time::Duration};
 
 use futures::executor::block_on;
-use kvproto::kvrpcpb::{GetRequest, Mutation, Op, PrewriteRequest};
 use pd_client::PdClient;
+use rstest::rstest;
 use test_cloud_server::{
     ServerCluster,
     client::{ClusterClient, RequestOptions},
@@ -354,14 +354,24 @@ fn test_region_merge_keyspaces() {
 /// A 1PC prewrite on the merged region must commit above a read ts that the
 /// source leader served on another store before the merge. Otherwise a later
 /// read at the same ts sees data that the earlier read did not.
-#[test]
-fn test_one_pc_after_merge_commits_above_source_read_ts() {
+///
+/// With `linearizability`, `min_commit_ts` comes from a TSO taken after
+/// `start_ts` and before the read, like a client with
+/// `tidb_guarantee_linearizability` on. Otherwise it is `start_ts + 1`.
+#[rstest]
+#[case::causal_consistency(false)]
+#[case::linearizability(true)]
+fn test_one_pc_after_merge_commits_above_source_read_ts(#[case] linearizability: bool) {
     test_util::init_log_for_test();
     let node_ids = vec![alloc_node_id(), alloc_node_id(), alloc_node_id()];
-    let mut cluster = ServerCluster::new(node_ids, |_, _| {});
+    let mut cluster = ServerCluster::new(node_ids, |_, cfg| {
+        // A long election timeout keeps the leaders stable during the merge.
+        cfg.raft_store.raft_election_timeout_ticks = 50;
+    });
     cluster.wait_region_replicated(&[], 3);
-    let mut client = cluster.new_client();
     let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    let mut client = cluster.new_client();
     // Split a keyspace region, because the first region start key is empty
     // and it can't be merged with keyspace region within data.
     client.split(&i_to_key(0));
@@ -383,45 +393,57 @@ fn test_one_pc_after_merge_commits_above_source_read_ts() {
     let (source_store, target_store) = (stores[0], stores[1]);
     cluster.transfer_leader(source_id, find_peer(&source, source_store).unwrap().clone());
     cluster.transfer_leader(target_id, find_peer(&target, target_store).unwrap().clone());
-    // Wait for the target leader's become-leader max ts sync, so the max ts of
-    // the target store comes from a TSO taken before `start_ts` and `read_ts`.
-    assert!(
-        try_wait(
-            || cluster
-                .get_txn_ext(target_id)
-                .is_some_and(|txn_ext| txn_ext.is_max_ts_synced()),
-            5
-        ),
-        "become-leader max ts sync not finished"
-    );
+    // Wait for the become-leader max ts syncs of all regions, so the max ts of
+    // the target store comes from TSOs taken before `start_ts` and `read_ts`.
+    for region_id in [client.get_region_id(&[]), source_id, target_id] {
+        assert!(
+            cluster.wait_max_ts_synced(region_id, Duration::from_secs(5)),
+            "become-leader max ts sync of region {} not finished",
+            region_id
+        );
+    }
 
     let start_ts = client.get_ts();
+    let min_commit_ts = if linearizability {
+        client.get_ts().next()
+    } else {
+        start_ts.next()
+    };
     let read_ts = client.get_ts();
     // Read the key on the source leader. It pushes the max ts of the source
     // store, but not the target store.
-    let value = kv_get_on_leader(&mut client, source_id, &key, read_ts, source_store);
+    let (value, ctx) = client
+        .get_key_version_from_leader(&key, read_ts.into_inner())
+        .unwrap();
+    assert_eq!(
+        ctx.get_peer().get_store_id(),
+        source_store,
+        "leader changed"
+    );
     assert_eq!(value, None);
 
     client.merge(&key, &i_to_key(10));
     pd_client.check_merged_timeout(source_id, Duration::from_secs(30));
-    assert_eq!(
-        cluster.leader_of_region(target_id).unwrap().get_store_id(),
-        target_store
-    );
 
-    // Prewrite with 1PC on the merged region. `min_commit_ts` is `start_ts + 1`,
-    // the same as a client that doesn't fetch a newer TSO for linearizability,
-    // so the commit ts is decided by the max ts of the target store.
-    let commit_ts =
-        must_one_pc_prewrite_on_leader(&mut client, target_id, &key, b"v", start_ts, target_store);
+    // Prewrite with 1PC on the merged region. The commit ts is decided by the
+    // max ts of the target store and `min_commit_ts`.
+    let commit_ts = must_one_pc_prewrite(&mut client, &key, start_ts, min_commit_ts, target_store);
     // A read at the same ts must still not see the write.
-    let value = kv_get_on_leader(&mut client, target_id, &key, read_ts, target_store);
+    let (value, ctx) = client
+        .get_key_version_from_leader(&key, read_ts.into_inner())
+        .unwrap();
+    assert_eq!(
+        ctx.get_peer().get_store_id(),
+        target_store,
+        "leader changed"
+    );
     assert!(
         commit_ts > read_ts && value.is_none(),
-        "1PC commit ts {} (start ts {}) is not greater than read ts {} served by the source \
-         leader, read at {} after merge returns {:?}",
+        "1PC commit ts {} (start ts {}, min commit ts {}) is not greater than read ts {} served \
+         by the source leader, read at {} after merge returns {:?}",
         commit_ts,
         start_ts,
+        min_commit_ts,
         read_ts,
         read_ts,
         value
@@ -429,59 +451,19 @@ fn test_one_pc_after_merge_commits_above_source_read_ts() {
     cluster.stop();
 }
 
-fn kv_get_on_leader(
+/// Prewrites `key` with 1PC, retrying while max ts is not synced. Returns the
+/// 1PC commit ts.
+fn must_one_pc_prewrite(
     client: &mut ClusterClient,
-    region_id: u64,
     key: &[u8],
-    version: TimeStamp,
-    expected_store: u64,
-) -> Option<Vec<u8>> {
-    client.clear_region_cache();
-    let ctx = client.new_rpc_ctx(region_id, key).unwrap();
-    assert_eq!(ctx.get_peer().get_store_id(), expected_store);
-    let kv_client = client.get_kv_client(expected_store);
-    let mut req = GetRequest::default();
-    req.set_context(ctx);
-    req.set_key(key.to_vec());
-    req.set_version(version.into_inner());
-    let resp = kv_client.kv_get(&req).unwrap();
-    assert!(
-        !resp.has_region_error() && !resp.has_error(),
-        "resp {:?}",
-        resp
-    );
-    (!resp.get_not_found()).then(|| resp.get_value().to_vec())
-}
-
-/// Prewrite a single key with 1PC, retrying while max ts is not synced.
-/// Returns the 1PC commit ts.
-fn must_one_pc_prewrite_on_leader(
-    client: &mut ClusterClient,
-    region_id: u64,
-    key: &[u8],
-    value: &[u8],
     start_ts: TimeStamp,
+    min_commit_ts: TimeStamp,
     expected_store: u64,
 ) -> TimeStamp {
     for _ in 0..50 {
-        client.clear_region_cache();
-        let ctx = client.new_rpc_ctx(region_id, key).unwrap();
-        assert_eq!(ctx.get_peer().get_store_id(), expected_store);
-        let kv_client = client.get_kv_client(expected_store);
-        let mut mutation = Mutation::default();
-        mutation.set_op(Op::Put);
-        mutation.set_key(key.to_vec());
-        mutation.set_value(value.to_vec());
-        let mut req = PrewriteRequest::default();
-        req.set_context(ctx);
-        req.set_mutations(vec![mutation].into());
-        req.set_primary_lock(key.to_vec());
-        req.set_start_version(start_ts.into_inner());
-        req.set_lock_ttl(3000);
-        req.set_txn_size(1);
-        req.set_min_commit_ts(start_ts.into_inner() + 1);
-        req.set_try_one_pc(true);
-        let resp = kv_client.kv_prewrite(&req).unwrap();
+        let (resp, ctx) = client
+            .kv_one_pc_prewrite(key, b"v", start_ts, min_commit_ts)
+            .unwrap();
         if resp.get_region_error().has_max_timestamp_not_synced() {
             thread::sleep(Duration::from_millis(100));
             continue;
@@ -491,8 +473,13 @@ fn must_one_pc_prewrite_on_leader(
             "resp {:?}",
             resp
         );
+        assert_eq!(
+            ctx.get_peer().get_store_id(),
+            expected_store,
+            "leader changed"
+        );
         assert_ne!(resp.get_one_pc_commit_ts(), 0, "resp {:?}", resp);
         return resp.get_one_pc_commit_ts().into();
     }
-    panic!("max ts of region {} is not synced", region_id);
+    panic!("max ts is not synced for key {:?}", key);
 }
