@@ -1,15 +1,21 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread::JoinHandle,
     time::Duration,
 };
 
+use futures::executor::block_on;
 use kvproto::raft_serverpb::PeerState;
+use pd_client::PdClient;
 use rfstore::store::load_last_peer_state;
-use test_cloud_server::{ServerCluster, client::ClusterClient};
-use tikv_util::{info, time::Instant};
+use test_cloud_server::{ServerCluster, client::ClusterClient, try_wait};
+use tikv_util::{info, store::find_peer, time::Instant};
+use txn_types::TimeStamp;
 
 use crate::cases::{alloc_node_id_vec, i_to_key, i_to_val};
 
@@ -157,5 +163,148 @@ fn test_async_io_apply_before_leader_persist_merge() {
         assert_eq!(state.get_state(), PeerState::Tombstone, "{:?}", state);
     }
 
+    cluster.stop();
+}
+
+/// Async-commit and 1PC on the merged region must wait for the max ts re-sync
+/// started by commit merge. A become-leader sync that started before the merge
+/// must not mark the merged region synced when it finishes late.
+#[test]
+fn test_one_pc_after_merge_waits_for_max_ts_resync() {
+    test_util::init_log_for_test();
+    let pause_before_get_tso_fp = "pause_update_max_ts_before_get_tso";
+    let pause_after_get_tso_fp = "pause_update_max_ts_after_get_tso";
+    let sync_finished_fp = "update_max_ts_finished";
+
+    let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        // A long election timeout keeps the leaders stable during the merge.
+        cfg.raft_store.raft_election_timeout_ticks = 50;
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    let mut client = cluster.new_client();
+    client.split(&i_to_key(0));
+    client.split(&i_to_key(5));
+    cluster.wait_pd_region_count(3);
+
+    let key = i_to_key(1);
+    let first_id = client.get_region_id(&[]);
+    let source_id = client.get_region_id(&key);
+    let target_id = client.get_region_id(&i_to_key(10));
+    let source = block_on(pd_client.get_region_by_id(source_id))
+        .unwrap()
+        .unwrap();
+    let target = block_on(pd_client.get_region_by_id(target_id))
+        .unwrap()
+        .unwrap();
+
+    // Choose a new store for the target leader, so that moving the leader there
+    // starts a become-leader sync, and put the source leader on another store.
+    let old_target_store = cluster.leader_of_region(target_id).unwrap().get_store_id();
+    let stores = cluster.get_stores();
+    let target_store = *stores.iter().find(|&&s| s != old_target_store).unwrap();
+    let source_store = *stores.iter().find(|&&s| s != target_store).unwrap();
+    cluster.transfer_leader(source_id, find_peer(&source, source_store).unwrap().clone());
+    // Wait for all running max ts syncs, so the syncs below are the only ones.
+    for region_id in [first_id, source_id, target_id] {
+        assert!(
+            cluster.wait_max_ts_synced(region_id, Duration::from_secs(5)),
+            "max ts sync of region {} not finished",
+            region_id
+        );
+    }
+
+    // Move the target leader, and hold its become-leader sync after it gets a
+    // TSO.
+    fail::cfg(pause_after_get_tso_fp, "return").unwrap();
+    cluster.transfer_leader(target_id, find_peer(&target, target_store).unwrap().clone());
+    let txn_ext = cluster.get_txn_ext(target_id).unwrap();
+    assert!(!txn_ext.is_max_ts_synced());
+
+    let start_ts = client.get_ts();
+    let read_ts = client.get_ts();
+    // Read the key on the source leader.
+    let (value, ctx) = client
+        .get_key_version_from_leader(&key, read_ts.into_inner())
+        .unwrap();
+    assert_eq!(
+        ctx.get_peer().get_store_id(),
+        source_store,
+        "leader changed"
+    );
+    assert_eq!(value, None);
+
+    // Hold the syncs started by commit merge before they get a TSO.
+    fail::cfg(pause_before_get_tso_fp, "return").unwrap();
+    client.merge(&key, &i_to_key(10));
+    pd_client.check_merged_timeout(source_id, Duration::from_secs(30));
+
+    // Let the become-leader sync finish. It is the only sync that can finish
+    // now. It started before the merge, so it must not mark the merged region
+    // synced, and 1PC must be rejected.
+    let finished_syncs = Arc::new(AtomicUsize::new(0));
+    let finished_syncs_clone = finished_syncs.clone();
+    fail::cfg_callback(sync_finished_fp, move || {
+        finished_syncs_clone.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    fail::remove(pause_after_get_tso_fp);
+    assert!(
+        try_wait(|| finished_syncs.load(Ordering::SeqCst) >= 1, 5),
+        "become-leader max ts sync not finished"
+    );
+    assert_eq!(
+        finished_syncs.load(Ordering::SeqCst),
+        1,
+        "unexpected max ts sync, a leader may have changed"
+    );
+    assert!(!txn_ext.is_max_ts_synced());
+    let (resp, ctx) = client
+        .kv_one_pc_prewrite(&key, b"v", start_ts, start_ts.next())
+        .unwrap();
+    assert_eq!(
+        ctx.get_peer().get_store_id(),
+        target_store,
+        "leader changed"
+    );
+    assert!(
+        resp.get_region_error().has_max_timestamp_not_synced(),
+        "resp {:?}",
+        resp
+    );
+
+    // Let the commit merge syncs finish. 1PC now commits above `read_ts`.
+    fail::remove(pause_before_get_tso_fp);
+    assert!(
+        cluster.wait_max_ts_synced(target_id, Duration::from_secs(5)),
+        "commit merge max ts sync not finished"
+    );
+    fail::remove(sync_finished_fp);
+    let (resp, ctx) = client
+        .kv_one_pc_prewrite(&key, b"v", start_ts, start_ts.next())
+        .unwrap();
+    assert_eq!(
+        ctx.get_peer().get_store_id(),
+        target_store,
+        "leader changed"
+    );
+    assert!(
+        !resp.has_region_error() && resp.get_errors().is_empty(),
+        "resp {:?}",
+        resp
+    );
+    let commit_ts = TimeStamp::from(resp.get_one_pc_commit_ts());
+    let (value, _) = client
+        .get_key_version_from_leader(&key, read_ts.into_inner())
+        .unwrap();
+    assert!(
+        commit_ts > read_ts && value.is_none(),
+        "1PC commit ts {} is not greater than read ts {}, read at {} after merge returns {:?}",
+        commit_ts,
+        read_ts,
+        read_ts,
+        value
+    );
     cluster.stop();
 }
