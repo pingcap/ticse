@@ -6108,12 +6108,12 @@ fn persist_sst(
 }
 
 fn persist_blob_table(
-    id: u64,
     builder: &mut BlobTableBuilder,
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     mut opts: dfs::Options,
 ) {
+    let id = builder.get_fid();
     let buf = builder.finish();
     let (smallest, biggest) = builder.smallest_biggest_key();
     let meta_off = builder.meta_offset() as u32;
@@ -6381,7 +6381,6 @@ async fn compact_for_cf(
     if let (WRITE_CF, Some(min_blob_size)) = (cf, ctx.req.min_blob_size) {
         sst_builder.set_min_blob_size(min_blob_size);
     }
-    let mut cur_blob_table_id = 0;
     // Own the blob record read from the original blob table and its decoded
     // value. `Value::fill_in_blob` only keeps a pointer, so they must outlive
     // the `sst_builder.add` call of the entry.
@@ -6390,11 +6389,11 @@ async fn compact_for_cf(
     let mut decryption_buf = vec![];
     let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
     let mut blob_table_builder = if let Some(config) = effective_bt_config {
-        cur_blob_table_id = id_allocator.alloc_id().await?;
+        let blob_table_id = id_allocator.alloc_id().await?;
         Some((
             config,
             BlobTableBuilder::new_with_checksum_type(
-                cur_blob_table_id,
+                blob_table_id,
                 config.compression_type,
                 compression_lvl,
                 config.min_blob_size,
@@ -6506,14 +6505,12 @@ async fn compact_for_cf(
             if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
                 cnt += 1;
                 persist_blob_table(
-                    cur_blob_table_id,
                     bt_builder,
                     tx.clone(),
                     fs.clone(),
                     opts.with_type(FileType::Blob),
                 );
-                cur_blob_table_id = id_allocator.alloc_id().await?;
-                bt_builder.reset(cur_blob_table_id);
+                bt_builder.reset(id_allocator.alloc_id().await?);
             }
             let mut need_recompress_blob = false;
             if val.is_blob_ref() {
@@ -6627,13 +6624,7 @@ async fn compact_for_cf(
     if let Some((_, bt_builder)) = &mut blob_table_builder {
         if !bt_builder.is_empty() {
             cnt += 1;
-            persist_blob_table(
-                cur_blob_table_id,
-                bt_builder,
-                tx,
-                fs.clone(),
-                opts.with_type(FileType::Blob),
-            );
+            persist_blob_table(bt_builder, tx, fs.clone(), opts.with_type(FileType::Blob));
         }
     }
     let mut errors = vec![];

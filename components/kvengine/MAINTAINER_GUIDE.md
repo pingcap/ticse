@@ -739,9 +739,8 @@ Why:
   key with a long history of large values cannot exceed the 4GiB blob format.
 - Compaction writes blob records with its checksum type; the blob footer records
   it per file.
-- Every SST records `blob_refs`, its reference count and stored bytes per blob
-  file, next to the aggregate `in_use_total_blob_size`. Tables built before the
-  property existed have no `blob_refs` even when they reference blobs.
+- Every SST records `in_use_total_blob_size`, the stored bytes of all blob
+  references including old versions, for shard-level blob GC accounting.
 - Blob tables follow the shard storage class like L1+ WRITE_CF SSTs, including
   auto IA by their `max_ts` (the newest value version) and reloads on storage
   class changes. See [Blob Store](../../doc/features/blob_store.md#storage-class).

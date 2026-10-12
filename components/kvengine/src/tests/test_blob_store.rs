@@ -738,7 +738,7 @@ fn test_l1_plus_compaction_separates_large_values() {
 }
 
 #[test]
-fn test_compaction_records_blob_refs_per_blob_file() {
+fn test_compaction_counts_new_and_passed_through_blob_bytes() {
     let engine = new_blob_engine(|opts| {
         opts.blob_table_build_options.compression_type = NO_COMPRESSION;
     });
@@ -746,7 +746,6 @@ fn test_compaction_records_blob_refs_per_blob_file() {
     // passes through, while the inline large values of the L2 table are
     // separated into a new blob table.
     let (upper, blob_table, _) = build_blob_layout(&engine, 0, 50, true);
-    let passed_through = blob_table.id();
     let lower = build_sst(&engine, 25, 75, VERSION - 1, NO_COMPRESSION);
     let shard = install_layout(
         &engine,
@@ -767,46 +766,19 @@ fn test_compaction_records_blob_refs_per_blob_file() {
     );
 
     let comp = cs.get_compaction();
-    let new_blob_ids = comp
-        .get_blob_tables()
-        .iter()
-        .map(|b| b.get_id())
-        .collect::<Vec<_>>();
     assert!(
-        !new_blob_ids.is_empty(),
+        !comp.get_blob_tables().is_empty(),
         "large values were not separated: {:?}",
         comp
     );
-    let (mut passed_through_count, mut passed_through_bytes) = (0u32, 0u32);
-    for create in comp.get_table_creates() {
-        let sst = load_sst(&engine, create.get_id());
-        // The per-file references name only the blob tables the compaction
-        // read or wrote, and add up to the aggregate property.
-        for refs in sst.blob_refs() {
-            assert!(
-                refs.fid == passed_through || new_blob_ids.contains(&refs.fid),
-                "SST {} references unexpected blob table {}",
-                create.get_id(),
-                refs.fid
-            );
-            if refs.fid == passed_through {
-                passed_through_count += refs.ref_count;
-                passed_through_bytes += refs.ref_bytes;
-            }
-        }
-        assert_eq!(
-            sst.blob_refs()
-                .iter()
-                .map(|r| r.ref_bytes as u64)
-                .sum::<u64>(),
-            sst.total_blob_size()
-        );
-    }
-    // Every reference of the L1 table is passed through unchanged.
-    assert_eq!(
-        (passed_through_count, passed_through_bytes),
-        (50, 50 * VALUE_LEN as u32)
-    );
+    let total_blob_size = comp
+        .get_table_creates()
+        .iter()
+        .map(|create| load_sst(&engine, create.get_id()).total_blob_size())
+        .sum::<u64>();
+    // Both the 50 existing references and the 50 separated values count,
+    // including old versions of the overlapping keys.
+    assert_eq!(total_blob_size, 100 * VALUE_LEN as u64);
 }
 
 /// Builds a blob engine whose shard 1 has storage class `sc_spec`, with IA
@@ -954,6 +926,7 @@ fn test_storage_class_change_reloads_blob_tables() {
     let blob_ids = shard.get_all_blob_files();
     assert!(!blob_ids.is_empty());
     assert_eq!(shard.get_local_blob_files(), (blob_ids.clone(), vec![]));
+    let old_snap = shard.new_snap_access();
 
     // Change the storage class to IA. Like the raft store, reload the files
     // that the shard meta collects for the change.
@@ -976,7 +949,20 @@ fn test_storage_class_change_reloads_blob_tables() {
     // The existing blob tables move to IA with the SSTs.
     assert_eq!(shard.get_storage_class_spec(), ia_spec);
     assert_eq!(shard.get_local_blob_files(), (vec![], blob_ids));
+    let data = shard.get_data();
+    for level in &data.cfs[WRITE_CF].levels {
+        for sst in level.tables.iter() {
+            assert!(!sst.is_sync(), "SST {} was not reloaded as IA", sst.id());
+        }
+    }
     assert_values_readable_async(&engine, &shard);
+    // A reader holding the pre-transition file view can still read it.
+    for i in 0..75 {
+        let key = engine.key_builder.i_to_outer_key(i);
+        let item = old_snap.get(WRITE_CF, &key, u64::MAX);
+        assert!(item.is_valid(), "key {} not found in old snapshot", i);
+        assert_eq!(item.get_value(), large_value(i), "key {}", i);
+    }
 }
 
 #[test]

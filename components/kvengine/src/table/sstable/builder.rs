@@ -1,7 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp::Ordering, collections::BTreeMap, convert::TryFrom, mem, ops::Deref};
+use std::{cmp::Ordering, convert::TryFrom, mem, ops::Deref};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
@@ -27,9 +27,6 @@ pub const PROP_KEY_OLD_ENTRIES: &[u8] = b"old_entries";
 pub const PROP_KEY_TOMBS: &[u8] = b"tombs";
 pub const PROP_KEY_KV_SIZE: &[u8] = b"kv_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
-/// The [`BlobFileRefs`] of the table. Every builder writes it, so a table
-/// without it predates per-file blob accounting.
-pub const PROP_KEY_BLOB_REFS: &[u8] = b"blob_refs";
 /// The bytes of inline values at least `min_blob_size` long, the bytes a
 /// compaction would separate into blob tables. Written only by builders given
 /// the threshold with [`Builder::set_min_blob_size`].
@@ -51,48 +48,6 @@ pub const BLOCK_ADDR_SIZE: usize = mem::size_of::<BlockAddress>();
 /// large and exceed LZ4's supported input size, causing block corruption.
 /// See https://github.com/tidbcloud/cloud-storage-engine/issues/4615.
 pub const DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT: usize = 1536 * 1024 * 1024; // 1.5 GiB
-
-/// The references from an SST to one blob file: how many of its values are
-/// stored there and their stored (compressed) size. The
-/// `in_use_total_blob_size` property is the sum of `ref_bytes` over all blob
-/// files. A blob file is below 4GB (`BlobOffset` is a u32), so `ref_bytes`
-/// fits in a u32.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BlobFileRefs {
-    pub fid: u64,
-    pub ref_count: u32,
-    pub ref_bytes: u32,
-}
-
-impl BlobFileRefs {
-    const ENCODED_LEN: usize = mem::size_of::<u64>() + 2 * mem::size_of::<u32>();
-
-    /// Encodes `refs` as the `blob_refs` property value: fixed-size entries of
-    /// `fid, ref_count, ref_bytes` in little endian.
-    pub fn encode_all(refs: impl Iterator<Item = Self>, buf: &mut Vec<u8>) {
-        for r in refs {
-            buf.put_u64_le(r.fid);
-            buf.put_u32_le(r.ref_count);
-            buf.put_u32_le(r.ref_bytes);
-        }
-    }
-
-    /// Decodes a `blob_refs` property value written by [`Self::encode_all`].
-    pub fn decode_all(mut val: &[u8]) -> Result<Vec<Self>> {
-        if !val.len().is_multiple_of(Self::ENCODED_LEN) {
-            return Err(Error::InvalidFileSize);
-        }
-        let mut refs = Vec::with_capacity(val.len() / Self::ENCODED_LEN);
-        while !val.is_empty() {
-            refs.push(Self {
-                fid: val.get_u64_le(),
-                ref_count: val.get_u32_le(),
-                ref_bytes: val.get_u32_le(),
-            });
-        }
-        Ok(refs)
-    }
-}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct TableBuilderOptions {
@@ -217,8 +172,6 @@ pub struct Builder {
     /// The total size of values stored in the blob table that are currently in
     /// use.
     total_blob_size: u64,
-    /// The references to each blob file, keyed by blob file ID.
-    blob_refs: BTreeMap<u64, BlobFileRefs>,
     /// The threshold of `blob_eligible_inline_size`, or `None` to not record
     /// the property.
     min_blob_size: Option<u32>,
@@ -255,7 +208,6 @@ impl Default for Builder {
             tombs: 0,
             kv_size: 0,
             total_blob_size: 0,
-            blob_refs: BTreeMap::new(),
             min_blob_size: None,
             blob_eligible_inline_size: 0,
             encryption_key: None,
@@ -316,35 +268,9 @@ impl Builder {
         self.max_lock_ts = 0;
         self.tombs = 0;
         self.total_blob_size = 0;
-        self.blob_refs.clear();
         self.blob_eligible_inline_size = 0;
         self.old_entries = 0;
         self.kv_size = 0;
-    }
-
-    /// Accounts an inline value toward `blob_eligible_inline_size`.
-    fn count_inline_value(&mut self, val: &Value) {
-        if self
-            .min_blob_size
-            .is_some_and(|min_blob_size| val.value_len() >= min_blob_size as usize)
-        {
-            self.blob_eligible_inline_size += val.value_len() as u64;
-        }
-    }
-
-    /// Accounts a value stored in a blob file, whether it was separated into
-    /// `blob_ref` by this build or is a `BlobRef` passed through.
-    fn count_blob_ref(&mut self, blob_ref: &BlobRef) {
-        self.total_blob_size += blob_ref.len as u64;
-        let refs = self
-            .blob_refs
-            .entry(blob_ref.fid)
-            .or_insert_with(|| BlobFileRefs {
-                fid: blob_ref.fid,
-                ..Default::default()
-            });
-        refs.ref_count += 1;
-        refs.ref_bytes += blob_ref.len;
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -363,6 +289,7 @@ impl Builder {
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
         let key = inner_key.deref();
+        let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.block_builder
@@ -374,13 +301,6 @@ impl Builder {
                         size: uncompressed_size,
                         limit: self.old_block_uncompressed_size_limit,
                     });
-                }
-                if let Some(blob_ref) = blob_ref {
-                    self.count_blob_ref(&blob_ref);
-                } else if val.is_blob_ref() {
-                    self.count_blob_ref(&val.get_blob_ref());
-                } else {
-                    self.count_inline_value(val);
                 }
                 self.old_entries += 1;
             }
@@ -400,18 +320,8 @@ impl Builder {
                     self.old_builder
                         .finish_block(self.sst_fid, self.checksum_type)?;
                 }
-                self.kv_size += (key.len() + val.user_meta_len()) as u64;
-                if let Some(blob_ref) = blob_ref {
-                    self.count_blob_ref(&blob_ref);
-                    self.kv_size += blob_ref.original_len as u64;
-                } else if val.is_blob_ref() {
-                    let blob_ref = val.get_blob_ref();
-                    self.count_blob_ref(&blob_ref);
-                    self.kv_size += blob_ref.original_len as u64;
-                } else {
-                    self.count_inline_value(val);
-                    self.kv_size += val.value_len() as u64;
-                }
+                self.kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
                 self.block_builder.add_entry(key, *val, blob_ref);
                 self.key_hashes.push(farmhash::fingerprint64(key));
                 if self.smallest.is_empty() {
@@ -430,6 +340,16 @@ impl Builder {
                     self.tombs += 1;
                 }
             }
+        }
+        // Blob and eligible-inline totals include every version; `kv_size`
+        // above only counts the latest version of each key.
+        if let Some(blob_ref) = value_blob_ref {
+            self.total_blob_size += blob_ref.len as u64;
+        } else if self
+            .min_blob_size
+            .is_some_and(|min_blob_size| val.value_len() >= min_blob_size as usize)
+        {
+            self.blob_eligible_inline_size += val.value_len() as u64;
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
             // Lock-CF files in generic engine tests may contain arbitrary bytes
@@ -582,9 +502,6 @@ impl Builder {
             PROP_KEY_IN_USE_TOTAL_BLOB_SIZE,
             &self.total_blob_size.to_le_bytes(),
         );
-        let mut blob_refs = Vec::with_capacity(self.blob_refs.len() * BlobFileRefs::ENCODED_LEN);
-        BlobFileRefs::encode_all(self.blob_refs.values().copied(), &mut blob_refs);
-        Builder::add_property(buf, PROP_KEY_BLOB_REFS, &blob_refs);
         if self.min_blob_size.is_some() {
             Builder::add_property(
                 buf,

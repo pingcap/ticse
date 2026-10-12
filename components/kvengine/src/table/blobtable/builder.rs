@@ -185,25 +185,15 @@ impl BlobTableBuilder {
         block_size: u32,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
-        Self {
+        Self::new_with_checksum_type(
             fid,
-            buf: vec![],
-            block_indexes: vec![],
-            current_block_size: 0,
-            block_size,
-            // Tables built by compaction carry checksums, see `new_with_checksum_type`.
-            checksum_tp: 0,
             compression_tp,
             compression_lvl,
             min_blob_size,
-            total_blob_size: 0,
-            smallest_key: vec![],
-            biggest_key: vec![],
-            max_ts: 0,
+            block_size,
             encryption_key,
-            compressed_buf: vec![],
-            table_meta_off: 0,
-        }
+            ChecksumType::None,
+        )
     }
 
     pub fn new_with_checksum_type(

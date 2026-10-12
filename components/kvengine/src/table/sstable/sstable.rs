@@ -329,9 +329,6 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
-    /// The references to each blob file, sorted by blob file ID. Empty for
-    /// tables built before the property existed even if they reference blobs.
-    pub blob_refs: Vec<BlobFileRefs>,
     /// The bytes of inline values at least `min_blob_size` long, or `None` for
     /// tables whose builder did not record it.
     pub blob_eligible_inline_size: Option<u64>,
@@ -394,7 +391,6 @@ impl SsTableCore {
         let mut tombs = 0;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
-        let mut blob_refs = vec![];
         let mut blob_eligible_inline_size = None;
         let mut encryption_ver = 0;
         let mut snap_version = SnapVersion::default();
@@ -419,8 +415,6 @@ impl SsTableCore {
                 kv_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = parse_u64_property(val)?;
-            } else if key == PROP_KEY_BLOB_REFS {
-                blob_refs = BlobFileRefs::decode_all(val)?;
             } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
                 blob_eligible_inline_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ENCRYPTION_VER {
@@ -445,7 +439,6 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
-            blob_refs,
             blob_eligible_inline_size,
             encryption_ver,
             encryption_state,
@@ -920,11 +913,6 @@ impl SsTableCore {
 
     pub fn total_blob_size(&self) -> u64 {
         self.in_use_total_blob_size
-    }
-
-    /// Returns the references to each blob file, sorted by blob file ID.
-    pub fn blob_refs(&self) -> &[BlobFileRefs] {
-        &self.blob_refs
     }
 
     pub fn encryption_ver(&self) -> u32 {
@@ -1776,7 +1764,7 @@ mod tests {
     }
 
     #[test]
-    fn test_blob_refs_property_counts_references_per_blob_file() {
+    fn test_total_blob_size_counts_new_and_passed_through_versions() {
         use crate::table::blobtable::BlobRef;
 
         let mut builder = new_table_builder_for_test(1);
@@ -1813,6 +1801,27 @@ mod tests {
         let mut buf = vec![];
         builder.finish(0, &mut buf).unwrap();
 
+        // SSTs written by the earlier branch may still contain per-file
+        // accounting. Ignore it while reading the aggregate property.
+        let mut legacy_refs = vec![];
+        for (fid, ref_bytes) in [(3u64, 100u32), (7, 200)] {
+            legacy_refs.extend_from_slice(&fid.to_le_bytes());
+            legacy_refs.extend_from_slice(&2u32.to_le_bytes());
+            legacy_refs.extend_from_slice(&ref_bytes.to_le_bytes());
+        }
+        let footer_off = buf.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&buf[footer_off..]);
+        let legacy_property = encode_test_property(b"blob_refs", &legacy_refs);
+        buf.splice(footer_off..footer_off, legacy_property);
+        let footer_off = buf.len() - FOOTER_SIZE;
+        rewrite_test_checksum(
+            &mut buf,
+            footer.properties_offset as usize,
+            footer_off,
+            footer.checksum_type,
+        );
+
         let sst = SsTable::new(
             Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
             BlockCache::None,
@@ -1820,22 +1829,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(
-            sst.blob_refs(),
-            &[
-                BlobFileRefs {
-                    fid: 3,
-                    ref_count: 2,
-                    ref_bytes: 100,
-                },
-                BlobFileRefs {
-                    fid: 7,
-                    ref_count: 2,
-                    ref_bytes: 200,
-                },
-            ]
-        );
         assert_eq!(sst.total_blob_size(), 300);
+        assert_eq!(sst.kv_size, 259);
+        assert_eq!(sst.entries, 3);
+        assert_eq!(sst.old_entries, 2);
     }
 
     #[test]
