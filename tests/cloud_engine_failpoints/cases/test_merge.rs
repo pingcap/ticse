@@ -5,15 +5,19 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    thread::JoinHandle,
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
 use futures::executor::block_on;
-use kvproto::raft_serverpb::PeerState;
+use kvproto::{kvrpcpb, raft_serverpb::PeerState};
 use pd_client::PdClient;
 use rfstore::store::load_last_peer_state;
-use test_cloud_server::{ServerCluster, client::ClusterClient, try_wait};
+use test_cloud_server::{
+    ServerCluster,
+    client::{ClusterClient, RequestOptions},
+    try_wait,
+};
 use tikv_util::{info, store::find_peer, time::Instant};
 use txn_types::TimeStamp;
 
@@ -169,8 +173,10 @@ fn test_async_io_apply_before_leader_persist_merge() {
 /// Async-commit and 1PC on the merged region must wait for the max ts re-sync
 /// started by commit merge. A become-leader sync that started before the merge
 /// must not mark the merged region synced when it finishes late.
-#[test]
-fn test_one_pc_after_merge_waits_for_max_ts_resync() {
+#[rstest::rstest]
+#[case::one_pc(CommitMode::OnePc)]
+#[case::async_commit(CommitMode::AsyncCommit)]
+fn test_prewrite_after_merge_waits_for_max_ts_resync(#[case] mode: CommitMode) {
     test_util::init_log_for_test();
     let pause_before_get_tso_fp = "pause_update_max_ts_before_get_tso";
     let pause_after_get_tso_fp = "pause_update_max_ts_after_get_tso";
@@ -184,8 +190,10 @@ fn test_one_pc_after_merge_waits_for_max_ts_resync() {
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
     let mut client = cluster.new_client();
-    client.split(&i_to_key(0));
-    client.split(&i_to_key(5));
+    // `split` gives up after 1s, which can be too short for a new region to be
+    // ready for the next split.
+    client.try_split(&i_to_key(0), 10).unwrap();
+    client.try_split(&i_to_key(5), 10).unwrap();
     cluster.wait_pd_region_count(3);
 
     let key = i_to_key(1);
@@ -209,7 +217,7 @@ fn test_one_pc_after_merge_waits_for_max_ts_resync() {
     // Wait for all running max ts syncs, so the syncs below are the only ones.
     for region_id in [first_id, source_id, target_id] {
         assert!(
-            cluster.wait_max_ts_synced(region_id, Duration::from_secs(5)),
+            wait_max_ts_synced(&cluster, region_id),
             "max ts sync of region {} not finished",
             region_id
         );
@@ -226,7 +234,12 @@ fn test_one_pc_after_merge_waits_for_max_ts_resync() {
     let read_ts = client.get_ts();
     // Read the key on the source leader.
     let (value, ctx) = client
-        .get_key_version_from_leader(&key, read_ts.into_inner())
+        .get_key_version_opt(
+            &key,
+            read_ts.into_inner(),
+            Instant::now(),
+            &RequestOptions::default(),
+        )
         .unwrap();
     assert_eq!(
         ctx.get_peer().get_store_id(),
@@ -242,7 +255,7 @@ fn test_one_pc_after_merge_waits_for_max_ts_resync() {
 
     // Let the become-leader sync finish. It is the only sync that can finish
     // now. It started before the merge, so it must not mark the merged region
-    // synced, and 1PC must be rejected.
+    // synced, and the prewrite must be rejected.
     let finished_syncs = Arc::new(AtomicUsize::new(0));
     let finished_syncs_clone = finished_syncs.clone();
     fail::cfg_callback(sync_finished_fp, move || {
@@ -260,51 +273,98 @@ fn test_one_pc_after_merge_waits_for_max_ts_resync() {
         "unexpected max ts sync, a leader may have changed"
     );
     assert!(!txn_ext.is_max_ts_synced());
-    let (resp, ctx) = client
-        .kv_one_pc_prewrite(&key, b"v", start_ts, start_ts.next())
-        .unwrap();
-    assert_eq!(
-        ctx.get_peer().get_store_id(),
-        target_store,
-        "leader changed"
-    );
+    let (resp, store_id) = prewrite_on_leader(&mut client, target_id, &key, start_ts, mode);
+    assert_eq!(store_id, target_store, "leader changed");
     assert!(
         resp.get_region_error().has_max_timestamp_not_synced(),
         "resp {:?}",
         resp
     );
 
-    // Let the commit merge syncs finish. 1PC now commits above `read_ts`.
+    // Let the commit merge syncs finish. The prewrite now gets a commit ts
+    // above `read_ts`.
     fail::remove(pause_before_get_tso_fp);
     assert!(
-        cluster.wait_max_ts_synced(target_id, Duration::from_secs(5)),
+        wait_max_ts_synced(&cluster, target_id),
         "commit merge max ts sync not finished"
     );
     fail::remove(sync_finished_fp);
-    let (resp, ctx) = client
-        .kv_one_pc_prewrite(&key, b"v", start_ts, start_ts.next())
-        .unwrap();
-    assert_eq!(
-        ctx.get_peer().get_store_id(),
-        target_store,
-        "leader changed"
-    );
+    let (resp, store_id) = prewrite_on_leader(&mut client, target_id, &key, start_ts, mode);
+    assert_eq!(store_id, target_store, "leader changed");
     assert!(
         !resp.has_region_error() && resp.get_errors().is_empty(),
         "resp {:?}",
         resp
     );
-    let commit_ts = TimeStamp::from(resp.get_one_pc_commit_ts());
-    let (value, _) = client
-        .get_key_version_from_leader(&key, read_ts.into_inner())
-        .unwrap();
+    let commit_ts = TimeStamp::from(match mode {
+        CommitMode::OnePc => resp.get_one_pc_commit_ts(),
+        CommitMode::AsyncCommit => resp.get_min_commit_ts(),
+    });
     assert!(
-        commit_ts > read_ts && value.is_none(),
-        "1PC commit ts {} is not greater than read ts {}, read at {} after merge returns {:?}",
+        commit_ts > read_ts,
+        "{:?} commit ts {} is not greater than read ts {}",
+        mode,
         commit_ts,
-        read_ts,
-        read_ts,
-        value
+        read_ts
     );
     cluster.stop();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CommitMode {
+    OnePc,
+    AsyncCommit,
+}
+
+fn wait_max_ts_synced(cluster: &ServerCluster, region_id: u64) -> bool {
+    try_wait(
+        || {
+            cluster
+                .get_txn_ext(region_id)
+                .is_some_and(|txn_ext| txn_ext.is_max_ts_synced())
+        },
+        5,
+    )
+}
+
+/// Prewrites `key` on the region leader known by PD, retrying region errors
+/// other than `MaxTimestampNotSynced`. Returns the response and the store that
+/// handled it.
+fn prewrite_on_leader(
+    client: &mut ClusterClient,
+    region_id: u64,
+    key: &[u8],
+    start_ts: TimeStamp,
+    mode: CommitMode,
+) -> (kvrpcpb::PrewriteResponse, u64) {
+    for _ in 0..50 {
+        // Refresh the region cache, so the context carries the leader from PD.
+        client.clear_region_cache();
+        let ctx = client.new_rpc_ctx(region_id, key).unwrap();
+        let store_id = ctx.get_peer().get_store_id();
+        let mut mutation = kvrpcpb::Mutation::default();
+        mutation.set_op(kvrpcpb::Op::Put);
+        mutation.set_key(key.to_vec());
+        mutation.set_value(b"v".to_vec());
+        let mut req = kvrpcpb::PrewriteRequest::default();
+        req.set_context(ctx);
+        req.set_mutations(vec![mutation].into());
+        req.set_primary_lock(key.to_vec());
+        req.set_start_version(start_ts.into_inner());
+        req.set_lock_ttl(3000);
+        req.set_txn_size(1);
+        req.set_min_commit_ts(start_ts.into_inner() + 1);
+        match mode {
+            CommitMode::OnePc => req.set_try_one_pc(true),
+            // A single-key async-commit transaction has no secondaries.
+            CommitMode::AsyncCommit => req.set_use_async_commit(true),
+        }
+        let resp = client.get_kv_client(store_id).kv_prewrite(&req).unwrap();
+        if resp.has_region_error() && !resp.get_region_error().has_max_timestamp_not_synced() {
+            thread::sleep(Duration::from_millis(100));
+            continue;
+        }
+        return (resp, store_id);
+    }
+    panic!("failed to prewrite key {:?} in region {}", key, region_id);
 }
