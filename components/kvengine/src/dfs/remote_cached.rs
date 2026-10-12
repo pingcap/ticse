@@ -167,6 +167,44 @@ impl Dfs for RemoteCachedDfs {
             .await
     }
 
+    async fn read_file_with_quota(
+        &self,
+        file_id: u64,
+        file_size: u64,
+        opts: Options,
+        quota: &Arc<tikv_util::memory::MemoryQuota>,
+        timeout: Duration,
+    ) -> crate::dfs::Result<Bytes> {
+        if !self.cache_expired(file_id) {
+            let size = usize::try_from(file_size)
+                .map_err(|_| super::Error::Other("file size overflows usize".to_string()))?;
+            let mut guard = tikv_util::memory::OwnedAllocated::new(quota.clone());
+            // Under pressure, use the inner cache directly: reserving a new
+            // remote buffer must not prevent reuse of an already charged file.
+            if guard.alloc(size).is_ok() {
+                if let Some(bytes) = self.try_read_remote_cache(file_id, opts).await {
+                    let expected = opts
+                        .end_off
+                        .unwrap_or(file_size)
+                        .checked_sub(opts.start_off);
+                    if expected == Some(bytes.len() as u64) {
+                        return Ok(Bytes::from_owner(super::FileWithQuota {
+                            bytes,
+                            _quota: guard,
+                        }));
+                    }
+                    warn!("remote cache file size mismatch";
+                        "file_id" => file_id, "size" => bytes.len(), "expected" => ?expected);
+                }
+            }
+            // The fallback may already own these bytes. Release the remote
+            // download reservation before asking it for a shared reference.
+        }
+        self.inner
+            .read_file_with_quota(file_id, file_size, opts, quota, timeout)
+            .await
+    }
+
     async fn create(&self, _: u64, _: Bytes, _: Options) -> crate::dfs::Result<()> {
         unreachable!()
     }
@@ -248,6 +286,135 @@ mod tests {
 
     use super::*;
     use crate::dfs::InMemFs;
+
+    async fn start_cache_server(
+        status: StatusCode,
+        body: Bytes,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (
+        String,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), hyper::Error>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let make_service = make_service_fn(move |_| {
+            let body = body.clone();
+            let requests = requests.clone();
+            async move {
+                Ok::<_, Infallible>(service_fn(move |_| {
+                    let body = body.clone();
+                    requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(status)
+                                .body(Body::from(body))
+                                .unwrap(),
+                        )
+                    }
+                }))
+            }
+        });
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = Server::from_tcp(listener)
+            .unwrap()
+            .serve(make_service)
+            .with_graceful_shutdown(async {
+                let _ = shutdown_rx.await;
+            });
+        (addr, shutdown_tx, tokio::spawn(server))
+    }
+
+    #[test]
+    fn test_remote_cache_quota_released_with_last_byte_reference() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let file_id = TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner();
+            let quota = Arc::new(tikv_util::memory::MemoryQuota::new(32));
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (addr, shutdown, server) =
+                start_cache_server(StatusCode::OK, Bytes::from(vec![7; 32]), requests.clone())
+                    .await;
+            let cached = RemoteCachedDfs::new(
+                inner.clone(),
+                addr,
+                Arc::new(HttpClient::Http(hyper::Client::new())),
+                Duration::from_secs(60),
+            );
+            let bytes = cached
+                .read_file_with_quota(file_id, 32, Options::default(), &quota, Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], &[7; 32]);
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let slice = bytes.slice(2..5);
+            drop(bytes);
+            assert_eq!(quota.in_use(), 32);
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+            drop(cached);
+            shutdown.send(()).unwrap();
+            server.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn test_remote_cache_503_releases_quota_before_shared_fallback() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let file_id = TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner();
+            inner
+                .create(file_id, Bytes::from(vec![7; 32]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(tikv_util::memory::MemoryQuota::new(64));
+            let timeout = Duration::from_millis(100);
+            let local = Arc::new(
+                crate::dfs::CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap(),
+            );
+            let first = local
+                .read_file_with_quota(file_id, 32, Options::default(), &quota, timeout)
+                .await
+                .unwrap();
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (addr, shutdown, server) = start_cache_server(
+                StatusCode::SERVICE_UNAVAILABLE,
+                Bytes::new(),
+                requests.clone(),
+            )
+            .await;
+            let cached = RemoteCachedDfs::new(
+                local.clone(),
+                addr,
+                Arc::new(HttpClient::Http(hyper::Client::new())),
+                Duration::from_secs(60),
+            );
+            let fallback = cached
+                .read_file_with_quota(file_id, 32, Options::default(), &quota, timeout)
+                .await
+                .unwrap();
+            assert_eq!(first.as_ptr(), fallback.as_ptr());
+            assert_eq!(quota.in_use(), 32);
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+            // A full budget still allows the existing shared file to be read.
+            let mut pinned = tikv_util::memory::OwnedAllocated::new(quota.clone());
+            pinned.alloc(32).unwrap();
+            let warm = cached
+                .read_file_with_quota(file_id, 32, Options::default(), &quota, timeout)
+                .await
+                .unwrap();
+            assert_eq!(first.as_ptr(), warm.as_ptr());
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert_eq!(quota.in_use(), 64);
+            drop((first, fallback, warm, pinned, cached, local));
+            assert_eq!(quota.in_use(), 0);
+            shutdown.send(()).unwrap();
+            server.await.unwrap().unwrap();
+        });
+    }
 
     #[test]
     fn test_remote_cache_503_falls_back_to_inner_dfs() {

@@ -1627,6 +1627,14 @@ Why:
   a bounded allowance uses current required reservations, while larger cache
   reservations preserve the complete future required quota in the process
   headroom check.
+- Size-known snapshot reads use `Dfs::read_file_with_quota`. CacheFs attaches
+  one reservation to the shared backing bytes before downloading; cache hits
+  and request slices reuse it. Eviction releases only the resident reference,
+  so the last reader controls quota release. Downloads make room through
+  QuickCache eviction before waiting for reader-held bytes.
+- Ordinary CacheFs range reads copy into separately charged small buffers to
+  avoid whole-file retention by IA metadata. If copy headroom is unavailable,
+  release the full-file reference before reserving a direct range read.
 - Callers hold the byte reservation for the source buffer's lifetime. `/dfs`
   responses transfer it to the HTTP body so completion or drop releases it.
 - DFS read throughput can be capped via `dfs.max-read-throughput` (implemented in

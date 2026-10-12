@@ -219,15 +219,7 @@ fn start_server_impl(
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
-    let base_dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
-    let cop_cache_dfs = match config.cop_cache_policy {
-        CopCachePolicy::Ia => None,
-        CopCachePolicy::Cachefs => Some(Arc::new(
-            kvengine::dfs::CacheFs::new(config.cop_cache_size.0, base_dfs.clone())
-                .expect("create CacheFs failed"),
-        ) as Arc<dyn kvengine::dfs::Dfs>),
-    };
-    let dfs = base_dfs;
+    let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
     init_keyspace_manager(pd.clone(), &config.pd);
 
@@ -359,35 +351,20 @@ fn start_server_impl(
         WorkerType::WriteSst,
     );
 
-    // `memory_upper_threshold` represents the total cop-worker memory budget;
-    // subtract `cop_block_cache_size` so the residual MemoryLimiter cap covers
-    // only dynamic in-flight bytes. Without this, block cache + MemoryLimiter
-    // could sum past pod RSS limit and OOM under cop full-scan / checksum.
+    // Request admission is an estimate of work, including files that may be
+    // shared by CacheFs. Do not subtract CacheFs again from this estimate's
+    // budget. Actual backing allocations use the separate file quota below.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
-    let cop_block_cache_size = config.cop_block_cache_size.0;
-    let cop_cache_size = if config.cop_cache_policy == CopCachePolicy::Cachefs {
-        config.cop_cache_size.0
+    let reserved_block_cache = if config.is_remote_cop_enabled() {
+        config.cop_block_cache_size.0
     } else {
         0
     };
-    let remote_cop_enabled = config.is_remote_cop_enabled();
-    // Remote coprocessor iterators fill the block cache regardless of whether
-    // IA is selected. Reserve its configured capacity from the dynamic budget
-    // so the block cache and in-flight snapshot files cannot exceed the worker
-    // memory threshold together.
-    let reserved_cache_capacity = cop_cache_size.saturating_add(if remote_cop_enabled {
-        cop_block_cache_size
-    } else {
-        0
-    });
-    let memory_limiter_cap = memory_upper_threshold.saturating_sub(reserved_cache_capacity);
+    let memory_limiter_cap = memory_upper_threshold.saturating_sub(reserved_block_cache);
     info!(
         "memory limiter cap derived";
-        "remote_cop_enabled" => remote_cop_enabled,
         "memory_upper_threshold" => memory_upper_threshold,
-        "cop_block_cache_size" => cop_block_cache_size,
-        "cop_cache_size" => cop_cache_size,
-        "reserved_cache_capacity" => reserved_cache_capacity,
+        "reserved_block_cache" => reserved_block_cache,
         "memory_limiter_cap" => memory_limiter_cap,
     );
     let memory_limiter = MemoryLimiter::new(
@@ -395,7 +372,7 @@ fn start_server_impl(
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
 
-    let strict_file_memory_quota_cap = config.strict_file_memory_quota.as_memory_size() as usize;
+    let strict_file_memory_quota_cap = config.file_memory_quota_capacity() as usize;
     let strict_file_memory_quota_wait_timeout = config.strict_file_memory_quota_wait_timeout.0;
     let strict_file_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
         strict_file_memory_quota_cap,
@@ -405,6 +382,19 @@ fn start_server_impl(
         "cap" => strict_file_memory_quota_cap,
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
+
+    let cop_cache_dfs = match config.cop_cache_policy {
+        CopCachePolicy::Ia => None,
+        CopCachePolicy::Cachefs => Some(Arc::new(
+            kvengine::dfs::CacheFs::new(
+                config.cop_cache_size.0,
+                dfs.clone(),
+                strict_file_memory_quota.clone(),
+                strict_file_memory_quota_wait_timeout,
+            )
+            .expect("create CacheFs failed"),
+        ) as Arc<dyn kvengine::dfs::Dfs>),
+    };
 
     // CacheFs is the outer DAG snapshot cache. IA remains an independent
     // memory-and-disk cache backed by the original DFS, as in the legacy path.
@@ -1064,9 +1054,13 @@ pub struct Config {
     /// request fails with HTTP 503 so TiKV retries elsewhere. Accepts
     /// "10GiB" or "60%".
     ///
-    /// Coverage: the quota only tracks reads whose caller provides a size
-    /// hint (SST downloads on the cop-worker path). Reads without a size
-    /// hint (Schema / TxnChunk / Fts) bypass the quota and are counted by
+    /// CacheFs also charges residents and evicted files held by readers here,
+    /// once per backing allocation. Its effective quota is capped by the worker
+    /// memory threshold minus configured IA and block-cache residency.
+    ///
+    /// Without CacheFs, only reads whose caller provides a size hint are
+    /// tracked. Reads without a size hint (Schema / TxnChunk / Fts) bypass
+    /// the quota and are counted by
     /// `kv_engine_strict_file_memory_quota_nohint_fallback_total`.
     /// These file types are expected to stay low-volume; sustained growth
     /// on that counter means they now contribute meaningful bytes and the
@@ -1247,20 +1241,8 @@ impl Config {
             if self.cop_cache_size.0 == 0 {
                 return Err("cop-cache-size must be greater than zero".into());
             }
-            let reserved_cache_capacity =
-                self.cop_cache_size
-                    .0
-                    .saturating_add(if self.is_remote_cop_enabled() {
-                        self.cop_block_cache_size.0
-                    } else {
-                        0
-                    });
-            let memory_upper_threshold = self.memory_upper_threshold.as_memory_size();
-            if reserved_cache_capacity >= memory_upper_threshold {
-                return Err(format!(
-                    "cop-cache-size plus cop-block-cache-size ({reserved_cache_capacity}) must be smaller than memory-upper-threshold ({memory_upper_threshold})"
-                )
-                .into());
+            if self.file_memory_quota_capacity() == 0 {
+                return Err("CacheFs file memory quota must be greater than zero after reserving IA and block-cache memory".into());
             }
             if self.dfs.backend.eq_ignore_ascii_case("azure") {
                 return Err(
@@ -1269,6 +1251,33 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    // CacheFs residents and in-flight files consume the same physical budget.
+    // Keep configured IA and block-cache residency outside that budget. This
+    // does not account for all worker allocations (e.g. query output or IA
+    // transient reads), so memory_upper_threshold must retain process headroom.
+    fn file_memory_quota_capacity(&self) -> u64 {
+        let configured = self.strict_file_memory_quota.as_memory_size();
+        if self.cop_cache_policy != CopCachePolicy::Cachefs {
+            return configured;
+        }
+        let block_cache = if self.is_remote_cop_enabled() {
+            self.cop_block_cache_size.0
+        } else {
+            0
+        };
+        let ia_cache = if self.is_ia_enabled() {
+            self.ia.mem_cap.as_memory_size()
+        } else {
+            0
+        };
+        configured.min(
+            self.memory_upper_threshold
+                .as_memory_size()
+                .saturating_sub(block_cache)
+                .saturating_sub(ia_cache),
+        )
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {
@@ -1315,12 +1324,46 @@ mod tests {
         assert_eq!(parsed, config);
 
         config.cop_cache_size = ReadableSize(0);
-        assert!(config.validate().is_err());
+        config.validate().unwrap_err();
 
         config.cop_cache_size = ReadableSize::gb(1);
         config.cop_block_cache_size = ReadableSize::gb(1);
         config.memory_upper_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::gb(2));
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
+        config.cop_block_cache_size = ReadableSize::gb(2);
+        config.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_cachefs_file_budget_reserves_enabled_caches() {
+        let mut config = Config::default();
+        config.cop_cache_policy = CopCachePolicy::Cachefs;
+        config.memory_upper_threshold = AbsoluteOrPercentSize::Abs(ReadableSize::gb(16));
+        config.strict_file_memory_quota = AbsoluteOrPercentSize::Abs(ReadableSize::gb(20));
+        config.cop_block_cache_size = ReadableSize::gb(2);
+        config.ia.mem_cap = ReadableSize::gb(3).into();
+        config.addr = "127.0.0.1:0".into();
+        config.data_dir.clear();
+        assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(14).0);
+        config.data_dir = "/tmp/worker-ia".into();
+        config.ia.disk_cap = 0_u64.into();
+        assert!(config.is_ia_enabled());
+        assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(11).0);
+        config.strict_file_memory_quota = AbsoluteOrPercentSize::Abs(ReadableSize::gb(4));
+        assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(4).0);
+        // Resident capacity is a maximum; physical file quota bounds it too.
+        config.cop_cache_size = ReadableSize::gb(32);
+        config.validate().unwrap();
+        config.ia.mem_cap = ReadableSize::gb(14).into();
+        config.validate().unwrap_err();
+        config.addr.clear();
+        config.cop_addr.clear();
+        assert!(!config.is_ia_enabled());
+        assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(4).0);
+        config.strict_file_memory_quota = AbsoluteOrPercentSize::Abs(ReadableSize::gb(20));
+        assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(16).0);
+        config.cop_cache_policy = CopCachePolicy::Ia;
+        assert_eq!(config.file_memory_quota_capacity(), ReadableSize::gb(20).0);
     }
 
     #[test]

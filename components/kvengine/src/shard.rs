@@ -803,17 +803,14 @@ impl Shard {
                 let opts = opts.with_type(fm.file_type);
                 let data = match fm.size_hint_for_download() {
                     Some(size) => {
-                        let guard = dfs::reserve_quota_async(
+                        fs.read_file_with_quota(
+                            id,
+                            size,
+                            opts,
                             &strict_file_memory_quota,
-                            size as usize,
                             strict_file_memory_quota_wait_timeout,
                         )
-                        .await?;
-                        let bytes = fs.read_file_with_size_hint(id, size, opts).await?;
-                        Bytes::from_owner(dfs::FileWithQuota {
-                            bytes,
-                            _quota: guard,
-                        })
+                        .await?
                     }
                     None => {
                         dfs::STRICT_FILE_MEMORY_QUOTA_NOHINT_FALLBACK.inc();

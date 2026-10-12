@@ -111,6 +111,31 @@ pub trait Dfs: Any + Sync + Send {
         self.read_file(file_id, opts).await
     }
 
+    /// Reads a size-known file with quota held until its last byte reference is
+    /// dropped. Shared caches override this to charge the backing allocation
+    /// once, rather than reserving the same file separately for every reader.
+    /// `file_size` is the immutable full object size, even for a range read.
+    /// The default implementation conservatively reserves that full size.
+    async fn read_file_with_quota(
+        &self,
+        file_id: u64,
+        file_size: u64,
+        opts: Options,
+        quota: &Arc<MemoryQuota>,
+        timeout: Duration,
+    ) -> Result<Bytes> {
+        let size = usize::try_from(file_size)
+            .map_err(|_| Error::Other("file size overflows usize".to_string()))?;
+        let guard = reserve_quota_async(quota, size, timeout).await?;
+        let bytes = self
+            .read_file_with_size_hint(file_id, file_size, opts)
+            .await?;
+        Ok(Bytes::from_owner(FileWithQuota {
+            bytes,
+            _quota: guard,
+        }))
+    }
+
     /// Create creates a new File.
     /// The shard_id and shard_ver can be used determine where to write the
     /// file.
@@ -985,6 +1010,33 @@ mod tests {
 
     use super::*;
     use crate::dfs::LocalFs;
+
+    #[test]
+    fn test_uncached_file_quota_survives_until_last_slice_drops() {
+        let fs = InMemFs::new();
+        fs.get_runtime().block_on(async {
+            fs.create(1, Bytes::from(vec![1; 32]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(MemoryQuota::new(32));
+            let bytes = fs
+                .read_file_with_quota(1, 32, Options::default(), &quota, Duration::ZERO)
+                .await
+                .unwrap();
+            let slice = bytes.slice(2..5);
+            drop(bytes);
+            assert_eq!(quota.in_use(), 32);
+            fs.read_file_with_quota(1, 32, Options::default(), &quota, Duration::ZERO)
+                .await
+                .unwrap_err();
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+            fs.read_file_with_quota(999, 32, Options::default(), &quota, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
 
     #[test]
     fn test_retry_sleep_duration_is_checked_and_bounded() {

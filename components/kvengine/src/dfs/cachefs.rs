@@ -1,15 +1,20 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::{convert::TryFrom, sync::Arc};
+use std::{
+    convert::TryFrom,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use quick_cache::{Weighter, sync::Cache};
-use tokio::{
-    runtime::Runtime,
-    sync::{OwnedSemaphorePermit, Semaphore},
+use tikv_util::{
+    memory::{MemoryQuota, OwnedAllocated},
+    time::Instant,
 };
+use tokio::runtime::Runtime;
 
 use super::{
     Dfs, FileType, GetObjectOptions, KVENGINE_CACHEFS_REQ_COUNTER_VEC,
@@ -22,8 +27,6 @@ struct CacheKey {
     file_id: u64,
     file_type: FileType,
 }
-
-const LOAD_UNIT_BYTES: u64 = 1024 * 1024;
 
 enum ReadResult {
     Full(Bytes),
@@ -41,26 +44,30 @@ impl Weighter<CacheKey, Bytes> for CacheWeighter {
 
 /// A bounded, process-local whole-object cache layered over a DFS.
 ///
-/// `read_file` always loads the complete object on a miss, even when the
-/// caller asks for a range. Returned ranges own their bytes so an escaped small
-/// range cannot retain the complete cached object. The key includes the file
-/// type because file ids are not a cross-type namespace. `quick_cache`
-/// coordinates concurrent misses for one key, so only one request reaches the
-/// wrapped DFS.
+/// Cache residents, downloads and evicted-but-referenced files share one byte
+/// quota. The reservation belongs to the backing `Bytes`, not to a request.
+/// `quick_cache` coalesces concurrent misses by file id and type. Partial reads
+/// of oversized objects bypass the whole-object cache.
 pub struct CacheFs {
     inner: Arc<dyn Dfs>,
     cache: Cache<CacheKey, Bytes, CacheWeighter>,
     capacity: u64,
-    loading_bytes: Arc<Semaphore>,
-    oversized_load: Arc<Semaphore>,
+    memory_quota: Arc<MemoryQuota>,
+    quota_timeout: Duration,
+    eviction_lock: Mutex<()>,
 }
 
 impl CacheFs {
     /// Creates a cache with a byte-weighted resident capacity.
-    pub fn new(capacity: u64, inner: Arc<dyn Dfs>) -> Result<Self> {
-        if capacity == 0 {
+    pub fn new(
+        capacity: u64,
+        inner: Arc<dyn Dfs>,
+        memory_quota: Arc<MemoryQuota>,
+        quota_timeout: Duration,
+    ) -> Result<Self> {
+        if capacity == 0 || memory_quota.capacity() == 0 {
             return Err(super::Error::Other(
-                "cachefs capacity must be greater than zero".to_string(),
+                "cachefs capacity and file quota must be greater than zero".to_string(),
             ));
         }
         let estimated_items = usize::try_from(capacity / (1024 * 1024))
@@ -76,15 +83,13 @@ impl CacheFs {
             quick_cache::DefaultHashBuilder::default(),
             quick_cache::sync::DefaultLifecycle::default(),
         );
-        let load_units = capacity
-            .div_ceil(LOAD_UNIT_BYTES)
-            .min(Semaphore::MAX_PERMITS as u64) as usize;
         Ok(Self {
             inner,
             cache,
             capacity,
-            loading_bytes: Arc::new(Semaphore::new(load_units.max(1))),
-            oversized_load: Arc::new(Semaphore::new(1)),
+            memory_quota,
+            quota_timeout,
+            eviction_lock: Mutex::new(()),
         })
     }
 
@@ -120,18 +125,30 @@ impl CacheFs {
                     Some(size) => size,
                     None => self.inner.size(key.file_id, full_opts).await?,
                 };
-                if object_size > self.capacity && (opts.start_off != 0 || opts.end_off.is_some()) {
-                    // A partial read of an object that cannot fit in CacheFs
-                    // should not fetch and allocate the complete object just
-                    // to discard most of it below.
+                let range = Self::range(object_size, opts)?;
+                if object_size > self.capacity.min(self.memory_quota.capacity() as u64)
+                    && (opts.start_off != 0 || opts.end_off.is_some())
+                {
                     return self
-                        .inner
-                        .read_file(key.file_id, opts)
+                        .read_range(key, opts, range.len())
                         .await
                         .map(ReadResult::Ranged);
                 }
-                let _load_permit = self.reserve_load(object_size).await?;
-                let value = self.inner.read_file(key.file_id, full_opts).await?;
+                let size = usize::try_from(object_size)
+                    .map_err(|_| super::Error::Other("file size overflows usize".to_string()))?;
+                let quota = self.reserve_bytes(size).await?;
+                let bytes = self.inner.read_file(key.file_id, full_opts).await?;
+                if bytes.len() != size {
+                    return Err(super::Error::Io(format!(
+                        "cachefs file {} size {} differs from size hint {size}",
+                        key.file_id,
+                        bytes.len()
+                    )));
+                }
+                let value = Bytes::from_owner(super::FileWithQuota {
+                    bytes,
+                    _quota: quota,
+                });
                 let _ = guard.insert(value.clone());
                 self.update_resident_metric();
                 Ok(ReadResult::Full(value))
@@ -144,61 +161,121 @@ impl CacheFs {
         key: CacheKey,
         opts: Options,
         size_hint: Option<u64>,
+        share_range: bool,
     ) -> Result<Bytes> {
         match self.read_full(key, opts, size_hint).await? {
-            ReadResult::Full(value) => Self::slice(value, opts),
+            ReadResult::Full(value) => {
+                let range = Self::range(value.len() as u64, opts)?;
+                if share_range || range.len() == value.len() {
+                    return Ok(value.slice(range));
+                }
+                // IA metadata caches account for the small range, not the full
+                // object. Copy there to avoid pinning whole files indefinitely.
+                if let Some(quota) = self.try_reserve_bytes(range.len()) {
+                    let bytes = Bytes::copy_from_slice(&value[range]);
+                    return Ok(Bytes::from_owner(super::FileWithQuota {
+                        bytes,
+                        _quota: quota,
+                    }));
+                }
+                // Do not wait while holding a full file needed to make space
+                // for this copy. A range GET can proceed after resident eviction.
+                let size = range.len();
+                drop(value);
+                self.read_range(key, opts, size).await
+            }
             ReadResult::Ranged(value) => Ok(value),
         }
     }
 
-    async fn reserve_load(&self, object_size: u64) -> Result<OwnedSemaphorePermit> {
-        if object_size > self.capacity {
-            // Preserve whole-object miss semantics for oversized files, but
-            // serialize them so multiple transient full-object buffers cannot
-            // accumulate without bound. One such buffer may still exceed the
-            // resident cache capacity by design.
-            return self
-                .oversized_load
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|err| {
-                    super::Error::Other(format!("CacheFs oversized load limiter closed: {err}"))
-                });
-        }
-        let permits = object_size
-            .div_ceil(LOAD_UNIT_BYTES)
-            .max(1)
-            .min(u64::from(u32::MAX)) as u32;
-        self.loading_bytes
-            .clone()
-            .acquire_many_owned(permits)
-            .await
-            .map_err(|err| super::Error::Other(format!("CacheFs load limiter closed: {err}")))
-    }
-
-    fn slice(value: Bytes, opts: Options) -> Result<Bytes> {
-        let start = usize::try_from(opts.start_off)
-            .map_err(|_| super::Error::Io("cachefs range start overflows usize".to_string()))?;
-        let end = opts
-            .end_off
-            .map(usize::try_from)
-            .transpose()
-            .map_err(|_| super::Error::Io("cachefs range end overflows usize".to_string()))?
-            .unwrap_or(value.len());
-        if start > end || end > value.len() {
+    async fn read_range(&self, key: CacheKey, opts: Options, size: usize) -> Result<Bytes> {
+        let quota = self.reserve_bytes(size).await?;
+        let bytes = self.inner.read_file(key.file_id, opts).await?;
+        if bytes.len() != size {
             return Err(super::Error::Io(format!(
-                "cachefs range [{start}, {end}) exceeds object length {}",
-                value.len()
+                "cachefs file {} range size {} differs from expected {size}",
+                key.file_id,
+                bytes.len()
             )));
         }
-        if start == 0 && end == value.len() {
-            return Ok(value);
+        Ok(Bytes::from_owner(super::FileWithQuota {
+            bytes,
+            _quota: quota,
+        }))
+    }
+
+    fn try_reserve_bytes(&self, size: usize) -> Option<OwnedAllocated> {
+        let mut guard = OwnedAllocated::new(self.memory_quota.clone());
+        if guard.alloc(size).is_ok() {
+            return Some(guard);
         }
-        // Do not return a partial slice backed by the cached whole object. A
-        // caller may retain the range after the cache evicts the object, so
-        // copying keeps the escaped allocation proportional to the request.
-        Ok(Bytes::copy_from_slice(&value[start..end]))
+        if size > self.memory_quota.capacity() {
+            return None;
+        }
+        // Insertion cannot make space while downloads wait for resident memory.
+        // Evict through QuickCache's policy, serializing capacity changes. Limit
+        // each attempt so concurrent insertions cannot keep this lock forever.
+        let _lock = self.eviction_lock.lock().unwrap();
+        if guard.alloc(size).is_ok() {
+            return Some(guard);
+        }
+        let weight = self.cache.weight();
+        if weight == 0 {
+            return None;
+        }
+        let needed = self
+            .memory_quota
+            .in_use()
+            .saturating_add(size)
+            .saturating_sub(self.memory_quota.capacity());
+        self.cache
+            .set_capacity(weight.saturating_sub(needed as u64));
+        if self.cache.weight() >= weight {
+            // Per-shard capacity rounding may prevent a small reduction.
+            self.cache.set_capacity(weight / 2);
+        }
+        self.cache.set_capacity(self.capacity);
+        self.update_resident_metric();
+        // Eviction does not release reservations still held by readers.
+        guard.alloc(size).ok().map(|()| guard)
+    }
+
+    async fn reserve_bytes(&self, size: usize) -> Result<OwnedAllocated> {
+        let start = Instant::now_coarse();
+        let mut prev = Duration::ZERO;
+        loop {
+            if let Some(guard) = self.try_reserve_bytes(size) {
+                super::STRICT_FILE_MEMORY_QUOTA_WAIT_SECONDS
+                    .observe(start.saturating_elapsed_secs());
+                return Ok(guard);
+            }
+            let elapsed = start.saturating_elapsed();
+            let remaining = self.quota_timeout.saturating_sub(elapsed);
+            if size > self.memory_quota.capacity() || remaining.is_zero() {
+                super::STRICT_FILE_MEMORY_QUOTA_WAIT_TIMEOUT.inc();
+                super::STRICT_FILE_MEMORY_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());
+                return Err(super::Error::MemoryQuotaWaitTimeout {
+                    requested_size: size as u64,
+                    waited_ms: elapsed.as_millis() as u64,
+                });
+            }
+            let sleep = super::next_quota_backoff(prev, remaining);
+            tokio::time::sleep(sleep).await;
+            prev = sleep;
+        }
+    }
+
+    fn range(object_size: u64, opts: Options) -> Result<std::ops::Range<usize>> {
+        let start = usize::try_from(opts.start_off)
+            .map_err(|_| super::Error::Io("cachefs range start overflows usize".to_string()))?;
+        let end = usize::try_from(opts.end_off.unwrap_or(object_size))
+            .map_err(|_| super::Error::Io("cachefs range end overflows usize".to_string()))?;
+        if start > end || end as u64 > object_size {
+            return Err(super::Error::Io(format!(
+                "cachefs range [{start}, {end}) exceeds object length {object_size}"
+            )));
+        }
+        Ok(start..end)
     }
 }
 
@@ -217,7 +294,7 @@ impl Dfs for CacheFs {
             file_id,
             file_type: opts.file_type,
         };
-        self.read_cached(key, opts, None).await
+        self.read_cached(key, opts, None, false).await
     }
 
     async fn read_file_with_size_hint(
@@ -230,7 +307,29 @@ impl Dfs for CacheFs {
             file_id,
             file_type: opts.file_type,
         };
-        self.read_cached(key, opts, Some(file_size)).await
+        self.read_cached(key, opts, Some(file_size), false).await
+    }
+
+    async fn read_file_with_quota(
+        &self,
+        file_id: u64,
+        file_size: u64,
+        opts: Options,
+        quota: &Arc<MemoryQuota>,
+        _timeout: Duration,
+    ) -> Result<Bytes> {
+        // A worker installs one shared file budget. Using another budget here
+        // would make shared hits disappear from the caller's accounting.
+        if !Arc::ptr_eq(quota, &self.memory_quota) {
+            return Err(super::Error::Other(
+                "cachefs file quota differs from caller quota".to_string(),
+            ));
+        }
+        let key = CacheKey {
+            file_id,
+            file_type: opts.file_type,
+        };
+        self.read_cached(key, opts, Some(file_size), true).await
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
@@ -420,7 +519,13 @@ mod tests {
                 .create(7, Bytes::from_static(b"0123456789"), Options::default())
                 .await
                 .unwrap();
-            let cache = CacheFs::new(1024, inner.clone()).unwrap();
+            let cache = CacheFs::new(
+                1024,
+                inner.clone(),
+                Arc::new(MemoryQuota::new(4096)),
+                Duration::from_millis(100),
+            )
+            .unwrap();
             let range = cache
                 .read_file(7, Options::default().with_start_off(2).with_end_off(5))
                 .await
@@ -441,7 +546,13 @@ mod tests {
                 .create(7, Bytes::from_static(b"0123456789"), Options::default())
                 .await
                 .unwrap();
-            let cache = CacheFs::new(1024, inner.clone()).unwrap();
+            let cache = CacheFs::new(
+                1024,
+                inner.clone(),
+                Arc::new(MemoryQuota::new(4096)),
+                Duration::from_millis(100),
+            )
+            .unwrap();
             let first = cache.read_file(7, Options::default()).await.unwrap();
             let second = cache.read_file(7, Options::default()).await.unwrap();
             assert_eq!(first.as_ptr(), second.as_ptr());
@@ -457,7 +568,13 @@ mod tests {
                 .create(7, Bytes::from_static(b"0123456789"), Options::default())
                 .await
                 .unwrap();
-            let cache = CacheFs::new(4, inner.clone()).unwrap();
+            let cache = CacheFs::new(
+                4,
+                inner.clone(),
+                Arc::new(MemoryQuota::new(16)),
+                Duration::from_millis(100),
+            )
+            .unwrap();
             let range = cache
                 .read_file(7, Options::default().with_start_off(2).with_end_off(5))
                 .await
@@ -467,54 +584,288 @@ mod tests {
         });
     }
 
+    struct CountingFs {
+        inner: InMemFs,
+        reads: Arc<AtomicUsize>,
+        sizes: Arc<AtomicUsize>,
+        storage_class: Arc<Mutex<Option<StorageClass>>>,
+    }
+    #[async_trait]
+    impl Dfs for CountingFs {
+        async fn exists(&self, id: u64, opts: Options) -> Result<bool> {
+            self.inner.exists(id, opts).await
+        }
+        async fn size(&self, id: u64, opts: Options) -> Result<u64> {
+            self.sizes.fetch_add(1, Ordering::SeqCst);
+            self.inner.size(id, opts).await
+        }
+        async fn read_file(&self, id: u64, opts: Options) -> Result<Bytes> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            self.inner.read_file(id, opts).await
+        }
+        async fn create(&self, id: u64, data: Bytes, opts: Options) -> Result<()> {
+            self.inner.create(id, data, opts).await
+        }
+        async fn remove(&self, id: u64, len: Option<u64>, opts: Options) {
+            self.inner.remove(id, len, opts).await
+        }
+        async fn permanently_remove(&self, id: u64, opts: Options) -> Result<()> {
+            self.inner.permanently_remove(id, opts).await
+        }
+        async fn put_object_with_storage_class(
+            &self,
+            _key: String,
+            _data: Bytes,
+            _file_name: String,
+            storage_class: StorageClass,
+        ) -> Result<()> {
+            *self.storage_class.lock().unwrap() = Some(storage_class);
+            Ok(())
+        }
+        fn get_runtime(&self) -> &Runtime {
+            self.inner.get_runtime()
+        }
+        fn get_prefix(&self) -> String {
+            self.inner.get_prefix()
+        }
+    }
+
+    #[test]
+    fn test_shared_file_quota_survives_eviction_until_last_slice_drops() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(1, Bytes::from(vec![1; 32]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(MemoryQuota::new(32));
+            let timeout = Duration::from_millis(30);
+            let cache = CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap();
+            let first = cache
+                .read_file_with_quota(1, 32, Options::default(), &quota, timeout)
+                .await
+                .unwrap();
+            let second = cache
+                .read_file_with_quota(1, 32, Options::default(), &quota, timeout)
+                .await
+                .unwrap();
+            let slice = cache
+                .read_file_with_quota(
+                    1,
+                    32,
+                    Options::default().with_start_off(2).with_end_off(5),
+                    &quota,
+                    timeout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(first.as_ptr(), second.as_ptr());
+            assert_eq!(slice.as_ptr(), first[2..].as_ptr());
+            assert_eq!(quota.in_use(), 32);
+            cache.cache.clear();
+            drop(first);
+            drop(second);
+            assert_eq!(quota.in_use(), 32);
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_quota_pressure_evicts_residents_but_preserves_pinned_charges() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            for id in 1..=3 {
+                inner
+                    .create(id, Bytes::from(vec![id as u8; 32]), Options::default())
+                    .await
+                    .unwrap();
+            }
+            let quota = Arc::new(MemoryQuota::new(32));
+            let cache =
+                CacheFs::new(128, inner.clone(), quota.clone(), Duration::from_millis(30)).unwrap();
+            drop(cache.read_file(1, Options::default()).await.unwrap());
+            assert_eq!(quota.in_use(), 32);
+            // No spare download capacity: making room must happen before GET.
+            let pinned = cache.read_file(2, Options::default()).await.unwrap();
+            assert_eq!(quota.in_use(), 32);
+            assert_eq!(pinned[0], 2);
+            let err = cache.read_file(3, Options::default()).await.unwrap_err();
+            assert!(matches!(
+                err,
+                super::super::Error::MemoryQuotaWaitTimeout { .. }
+            ));
+            assert_eq!(quota.in_use(), 32);
+            drop(pinned);
+            assert_eq!(quota.in_use(), 0);
+            assert_eq!(cache.read_file(3, Options::default()).await.unwrap()[0], 3);
+        });
+    }
+
+    #[test]
+    fn test_ia_range_copy_does_not_pin_full_file() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(1, Bytes::from(vec![1; 32]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(MemoryQuota::new(64));
+            let cache =
+                CacheFs::new(128, inner.clone(), quota.clone(), Duration::from_millis(30)).unwrap();
+            let slice = cache
+                .read_file(1, Options::default().with_start_off(2).with_end_off(5))
+                .await
+                .unwrap();
+            assert_eq!(quota.in_use(), 35);
+            cache.cache.clear();
+            assert_eq!(quota.in_use(), 3);
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_ia_range_copy_progresses_without_full_file_headroom() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(1, Bytes::from(vec![1; 32]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(MemoryQuota::new(32));
+            let cache = CacheFs::new(
+                128,
+                inner.clone(),
+                quota.clone(),
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let slice = cache
+                .read_file(1, Options::default().with_start_off(2).with_end_off(5))
+                .await
+                .unwrap();
+            assert_eq!(&slice[..], &[1; 3]);
+            assert_eq!(quota.in_use(), 3);
+            assert!(cache.cache.is_empty());
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_concurrent_distinct_files_make_progress_under_quota_pressure() {
+        let inner = Arc::new(InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            for id in 1..=16 {
+                inner
+                    .create(id, Bytes::from(vec![id as u8; 32]), Options::default())
+                    .await
+                    .unwrap();
+            }
+            let quota = Arc::new(MemoryQuota::new(64));
+            let cache = Arc::new(
+                CacheFs::new(128, inner.clone(), quota.clone(), Duration::from_secs(2)).unwrap(),
+            );
+            let reads = (1..=16).map(|id| {
+                let cache = cache.clone();
+                tokio::spawn(async move {
+                    let bytes = cache.read_file(id, Options::default()).await.unwrap();
+                    assert_eq!(bytes[0], id as u8);
+                    tokio::task::yield_now().await;
+                    drop(bytes);
+                })
+            });
+            for result in futures::future::join_all(reads).await {
+                result.unwrap();
+            }
+            assert!(quota.in_use() <= 64);
+            cache.cache.clear();
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_failed_cancelled_and_oversized_loads_release_quota() {
+        let inner = Arc::new(CountingFs {
+            inner: InMemFs::new(),
+            reads: Arc::new(AtomicUsize::new(0)),
+            sizes: Arc::new(AtomicUsize::new(0)),
+            storage_class: Arc::new(Mutex::new(None)),
+        });
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(1, Bytes::from(vec![1; 16]), Options::default())
+                .await
+                .unwrap();
+            inner
+                .create(2, Bytes::from(vec![2; 128]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(MemoryQuota::new(32));
+            let timeout = Duration::from_millis(30);
+            let cache = CacheFs::new(256, inner.clone(), quota.clone(), timeout).unwrap();
+            let mut read =
+                Box::pin(cache.read_file_with_quota(1, 16, Options::default(), &quota, timeout));
+            assert!(futures::poll!(&mut read).is_pending());
+            assert_eq!(quota.in_use(), 16);
+            drop(read);
+            assert_eq!(quota.in_use(), 0);
+            // Cancellation must also release the single-flight placeholder.
+            let (first, second) = tokio::join!(
+                cache.read_file_with_quota(1, 16, Options::default(), &quota, timeout),
+                cache.read_file_with_quota(1, 16, Options::default(), &quota, timeout),
+            );
+            let first = first.unwrap();
+            let second = second.unwrap();
+            assert_eq!(first.as_ptr(), second.as_ptr());
+            assert_eq!(quota.in_use(), 16);
+            assert_eq!(inner.reads.load(Ordering::SeqCst), 2);
+            drop((first, second));
+            cache.cache.clear();
+            cache
+                .read_file_with_quota(999, 16, Options::default(), &quota, timeout)
+                .await
+                .unwrap_err();
+            assert_eq!(quota.in_use(), 0);
+            cache
+                .read_file_with_quota(1, 8, Options::default(), &quota, timeout)
+                .await
+                .unwrap_err();
+            assert_eq!(quota.in_use(), 0);
+            let reads = inner.reads.load(Ordering::SeqCst);
+            cache
+                .read_file_with_quota(2, 128, Options::default(), &quota, timeout)
+                .await
+                .unwrap_err();
+            assert_eq!(inner.reads.load(Ordering::SeqCst), reads);
+            assert_eq!(quota.in_use(), 0);
+            let slice = cache
+                .read_file_with_quota(
+                    2,
+                    128,
+                    Options::default().with_start_off(4).with_end_off(12),
+                    &quota,
+                    timeout,
+                )
+                .await
+                .unwrap();
+            assert_eq!(slice.len(), 8);
+            assert_eq!(quota.in_use(), 8);
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
     #[test]
     fn test_cache_eviction_and_single_flight() {
-        struct CountingFs {
-            inner: InMemFs,
-            reads: Arc<AtomicUsize>,
-            sizes: Arc<AtomicUsize>,
-            storage_class: Arc<Mutex<Option<StorageClass>>>,
-        }
-        #[async_trait]
-        impl Dfs for CountingFs {
-            async fn exists(&self, id: u64, opts: Options) -> Result<bool> {
-                self.inner.exists(id, opts).await
-            }
-            async fn size(&self, id: u64, opts: Options) -> Result<u64> {
-                self.sizes.fetch_add(1, Ordering::SeqCst);
-                self.inner.size(id, opts).await
-            }
-            async fn read_file(&self, id: u64, opts: Options) -> Result<Bytes> {
-                self.reads.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                self.inner.read_file(id, opts).await
-            }
-            async fn create(&self, id: u64, data: Bytes, opts: Options) -> Result<()> {
-                self.inner.create(id, data, opts).await
-            }
-            async fn remove(&self, id: u64, len: Option<u64>, opts: Options) {
-                self.inner.remove(id, len, opts).await
-            }
-            async fn permanently_remove(&self, id: u64, opts: Options) -> Result<()> {
-                self.inner.permanently_remove(id, opts).await
-            }
-            async fn put_object_with_storage_class(
-                &self,
-                _key: String,
-                _data: Bytes,
-                _file_name: String,
-                storage_class: StorageClass,
-            ) -> Result<()> {
-                *self.storage_class.lock().unwrap() = Some(storage_class);
-                Ok(())
-            }
-            fn get_runtime(&self) -> &Runtime {
-                self.inner.get_runtime()
-            }
-            fn get_prefix(&self) -> String {
-                self.inner.get_prefix()
-            }
-        }
         let inner = Arc::new(CountingFs {
             inner: InMemFs::new(),
             reads: Arc::new(AtomicUsize::new(0)),
@@ -531,7 +882,15 @@ mod tests {
                 .create(2, Bytes::from(vec![2; 16]), Options::default())
                 .await
                 .unwrap();
-            let cache = Arc::new(CacheFs::new(48, inner.clone()).unwrap());
+            let cache = Arc::new(
+                CacheFs::new(
+                    48,
+                    inner.clone(),
+                    Arc::new(MemoryQuota::new(128)),
+                    Duration::from_millis(100),
+                )
+                .unwrap(),
+            );
             let (a, b) = tokio::join!(
                 cache.read_file(1, Options::default()),
                 cache.read_file(1, Options::default())

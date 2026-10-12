@@ -254,7 +254,15 @@ stress different resources.
 
 ### MemoryLimiter
 
-- Constructed from `memory_upper_threshold`.
+- Request work admission uses `memory_upper_threshold` minus enabled block
+  cache capacity. Snapshot file estimates can repeat across requests, so
+  CacheFs residency is not subtracted from this admission budget again.
+- CacheFs residents, downloads and reader-held evicted files share the strict
+  file quota, charged once per backing allocation. Its capacity is the smaller
+  of configured strict quota and the memory threshold minus enabled block/IA
+  cache residency. IA keeps its independent DFS and memory/disk policy.
+- These budgets do not cover all process allocations; query output, metadata,
+  IA transient read headroom and allocator/runtime memory still require room.
 - Used when building snapshots for remote coprocessor.
 - Used when performing remote compaction.
 - Returns `SERVICE_UNAVAILABLE` for memory exhaustion.
