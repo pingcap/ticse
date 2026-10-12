@@ -39,7 +39,7 @@ During iteration, you can choose to dereference the blob or not. If dereferencin
 
 ## GC Blob
 
-Each SST has a property called `in_use_total_blob_size` that records the stored (compressed) length of the blobs referenced by that SST, and a property called `blob_refs` that breaks it down per blob table: the number of referenced blobs and their stored length for each blob table ID. Additionally, each shard keeps track of all referenced blob tables, whose footers record their stored blob size. The difference is the blob garbage:
+Each SST has a property called `in_use_total_blob_size` that records the stored (compressed) length of all blobs referenced by that SST, including old versions. Additionally, each shard keeps track of all referenced blob tables, whose footers record their stored blob size. The difference is the blob garbage:
 
 $$Garbage = \sum_{}^{all\space blob\space tables}{StoredBlobSizeInShardRange} - \sum_{}^{all\space ssts}{InUseTotalBlobSize}$$
 

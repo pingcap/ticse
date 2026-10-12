@@ -1274,32 +1274,30 @@ impl EngineCore {
     fn apply_update_storage_class(&self, shard: &Shard, cs: &ChangeSet) {
         assert_eq!(cs.get_property_key(), STORAGE_CLASS_KEY);
         info!("{} apply update storage class", shard.tag(); "cs" => ?cs);
-        if !cs.ln_tables.is_empty() {
+        if !cs.ln_tables.is_empty() || !cs.blob_tables.is_empty() {
             let old_data = shard.get_data();
-            let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
-            for level in &old_data.cfs[WRITE_CF].levels {
-                for old_tbl in level.tables.as_ref() {
-                    let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
-                    scf_builder.add_table(new_tbl, level.level);
+            let mut builder = ShardDataBuilder::new(old_data.clone());
+            if !cs.ln_tables.is_empty() {
+                let mut scf_builder = ShardCfBuilder::new(WRITE_CF);
+                for level in &old_data.cfs[WRITE_CF].levels {
+                    for old_tbl in level.tables.as_ref() {
+                        let new_tbl = cs.ln_tables.get(&old_tbl.id()).unwrap().clone();
+                        scf_builder.add_table(new_tbl, level.level);
+                    }
                 }
+                let mut new_cfs = old_data.cfs.clone();
+                new_cfs[WRITE_CF] = scf_builder.build();
+                builder.set_cfs(new_cfs);
             }
-            let new_cf = scf_builder.build();
-            let mut new_cfs = old_data.cfs.clone();
-            new_cfs[WRITE_CF] = new_cf;
-            let mut builder = ShardDataBuilder::new(old_data);
-            builder.set_cfs(new_cfs);
-            shard.set_data(builder.build());
-        }
-        // Blob tables follow the storage class like L1+ WRITE_CF tables.
-        if !cs.blob_tables.is_empty() {
-            let old_data = shard.get_data();
-            let new_blob_tbl_map = old_data
-                .blob_tbl_map
-                .keys()
-                .map(|id| (*id, cs.blob_tables.get(id).unwrap().clone()))
-                .collect();
-            let mut builder = ShardDataBuilder::new(old_data);
-            builder.set_blob_tbls(new_blob_tbl_map);
+            // Publish the reloaded SSTs and blob tables in one file view.
+            if !cs.blob_tables.is_empty() {
+                let new_blob_tbl_map = old_data
+                    .blob_tbl_map
+                    .keys()
+                    .map(|id| (*id, cs.blob_tables.get(id).unwrap().clone()))
+                    .collect();
+                builder.set_blob_tbls(new_blob_tbl_map);
+            }
             shard.set_data(builder.build());
         }
         let sc_spec = StorageClassSpec::unmarshal(Some(cs.get_property_value()));
