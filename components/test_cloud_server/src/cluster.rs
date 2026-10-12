@@ -1479,17 +1479,6 @@ impl ServerCluster {
         // Get TxnExt from the server
         server.get_txn_ext(region_id)
     }
-
-    /// Wait until the max ts of the region leader is synced from PD.
-    pub fn wait_max_ts_synced(&self, region_id: u64, timeout: Duration) -> bool {
-        try_wait(
-            || {
-                self.get_txn_ext(region_id)
-                    .is_some_and(|txn_ext| txn_ext.is_max_ts_synced())
-            },
-            timeout.as_secs() as usize,
-        )
-    }
 }
 
 impl Drop for ServerCluster {

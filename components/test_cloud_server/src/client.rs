@@ -1154,69 +1154,6 @@ impl ClusterClient {
         Ok(prewrite_resp)
     }
 
-    /// Prewrites a single key with 1PC, sending the first request to the leader
-    /// known by PD.
-    ///
-    /// Retries retryable region errors, and returns any other response to the
-    /// caller together with the context of the request, e.g.
-    /// `MaxTimestampNotSynced` or a successful 1PC commit.
-    pub fn kv_one_pc_prewrite(
-        &mut self,
-        key: &[u8],
-        value: &[u8],
-        start_ts: TimeStamp,
-        min_commit_ts: TimeStamp,
-    ) -> Result<(kvrpcpb::PrewriteResponse, Context)> {
-        self.refresh_region_leader(key);
-        let mut errors: Vec<(ShardTag, Error)> = vec![];
-        let start_time = Instant::now();
-        while start_time.saturating_elapsed() < self.opts.req_timeout {
-            let region_id = self.get_region_id(key);
-            let Some(ctx) = self.new_rpc_ctx(region_id, key) else {
-                continue;
-            };
-            let tag = Self::tag_from_ctx(&ctx);
-            let kv_client = self.get_kv_client(ctx.get_peer().get_store_id());
-            let mut mutation = kvrpcpb::Mutation::default();
-            mutation.set_op(Op::Put);
-            mutation.set_key(key.to_vec());
-            mutation.set_value(value.to_vec());
-            let mut prewrite_req = PrewriteRequest::default();
-            prewrite_req.set_context(ctx.clone());
-            prewrite_req.set_mutations(vec![mutation].into());
-            prewrite_req.primary_lock = key.to_vec();
-            prewrite_req.start_version = start_ts.into_inner();
-            prewrite_req.lock_ttl = 3000;
-            prewrite_req.txn_size = 1;
-            prewrite_req.min_commit_ts = min_commit_ts.into_inner();
-            prewrite_req.try_one_pc = true;
-            let prewrite_resp = match kv_client.kv_prewrite(&prewrite_req) {
-                Ok(resp) => resp,
-                Err(err) => {
-                    errors.push((tag, err.into()));
-                    sleep(Duration::from_millis(100));
-                    self.update_cache_by_id(region_id, None);
-                    continue;
-                }
-            };
-            if prewrite_resp.has_region_error() {
-                let region_err = prewrite_resp.get_region_error();
-                if self.handle_retryable_error(&tag, region_err)
-                    || self.handle_region_epoch_not_match_or_not_found(region_err)
-                {
-                    errors.push((tag, Error::RegionError(region_err.clone())));
-                    continue;
-                }
-            }
-            return Ok((prewrite_resp, ctx));
-        }
-        Err(box_err!(
-            "failed to 1PC prewrite key {}, errors {:?}",
-            log_wrappers::hex_encode_upper(key),
-            errors
-        ))
-    }
-
     // Return the actual commit_ts, which would be larger than commit_ts in request.
     pub fn kv_commit(
         &mut self,
@@ -1791,15 +1728,6 @@ impl ClusterClient {
         if let Some(region) = self.regions.remove(&region_id) {
             self.region_ranges.remove(&region.raw_end);
         }
-    }
-
-    /// Refreshes the cached region of `key` with its leader from PD. If PD
-    /// doesn't know the leader, the next lookup falls back to the first peer.
-    fn refresh_region_leader(&mut self, key: &[u8]) {
-        let region_id = self.get_region_id(key);
-        self.invalidate_region_cache(region_id);
-        let region_id = self.get_region_id(key);
-        self.update_cache_by_id(region_id, None);
     }
 
     fn update_cache_by_id(&mut self, region_id: u64, opt_region: Option<RawRegion>) {
@@ -2480,19 +2408,6 @@ impl ClusterClient {
             store_id_errors,
             put_time.saturating_elapsed()
         ))
-    }
-
-    /// Gets `key` at `version` like `get_key_version_opt`, but sends the first
-    /// request to the leader known by PD instead of the first peer. A request
-    /// to a follower can have side effects before it returns `NotLeader`,
-    /// e.g. pushing the max ts of that store.
-    pub fn get_key_version_from_leader(
-        &mut self,
-        key: &[u8],
-        version: u64,
-    ) -> Result<(Option<Vec<u8>>, Context)> {
-        self.refresh_region_leader(key);
-        self.get_key_version_opt(key, version, Instant::now(), &RequestOptions::default())
     }
 
     pub fn verify_data_with_ref_store(&mut self) -> (usize /* existed */, usize /* deleted */) {
