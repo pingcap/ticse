@@ -170,13 +170,28 @@ impl Dfs for RemoteCachedDfs {
     async fn read_file_with_quota(
         &self,
         file_id: u64,
-        file_size: u64,
+        file_size: Option<u64>,
         opts: Options,
         quota: &Arc<tikv_util::memory::MemoryQuota>,
         timeout: Duration,
     ) -> crate::dfs::Result<Bytes> {
-        if !self.cache_expired(file_id) {
-            let size = usize::try_from(file_size)
+        if !self.cache_expired(file_id) && quota.in_use() < quota.capacity() {
+            let full_size = match file_size {
+                Some(size) => size,
+                None => {
+                    self.inner
+                        .size(
+                            file_id,
+                            Options {
+                                start_off: 0,
+                                end_off: None,
+                                ..opts
+                            },
+                        )
+                        .await?
+                }
+            };
+            let size = usize::try_from(full_size)
                 .map_err(|_| super::Error::Other("file size overflows usize".to_string()))?;
             let mut guard = tikv_util::memory::OwnedAllocated::new(quota.clone());
             // Under pressure, use the inner cache directly: reserving a new
@@ -185,7 +200,7 @@ impl Dfs for RemoteCachedDfs {
                 if let Some(bytes) = self.try_read_remote_cache(file_id, opts).await {
                     let expected = opts
                         .end_off
-                        .unwrap_or(file_size)
+                        .unwrap_or(full_size)
                         .checked_sub(opts.start_off);
                     if expected == Some(bytes.len() as u64) {
                         return Ok(Bytes::from_owner(super::FileWithQuota {
@@ -332,6 +347,10 @@ mod tests {
         let runtime = inner.get_runtime().handle().clone();
         runtime.block_on(async {
             let file_id = TimeStamp::compose(TimeStamp::physical_now(), 0).into_inner();
+            inner
+                .create(file_id, Bytes::from(vec![7; 32]), Options::default())
+                .await
+                .unwrap();
             let quota = Arc::new(tikv_util::memory::MemoryQuota::new(32));
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let (addr, shutdown, server) =
@@ -344,7 +363,7 @@ mod tests {
                 Duration::from_secs(60),
             );
             let bytes = cached
-                .read_file_with_quota(file_id, 32, Options::default(), &quota, Duration::ZERO)
+                .read_file_with_quota(file_id, None, Options::default(), &quota, Duration::ZERO)
                 .await
                 .unwrap();
             assert_eq!(&bytes[..], &[7; 32]);
@@ -376,7 +395,7 @@ mod tests {
                 crate::dfs::CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap(),
             );
             let first = local
-                .read_file_with_quota(file_id, 32, Options::default(), &quota, timeout)
+                .read_file_with_quota(file_id, None, Options::default(), &quota, timeout)
                 .await
                 .unwrap();
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -393,7 +412,7 @@ mod tests {
                 Duration::from_secs(60),
             );
             let fallback = cached
-                .read_file_with_quota(file_id, 32, Options::default(), &quota, timeout)
+                .read_file_with_quota(file_id, None, Options::default(), &quota, timeout)
                 .await
                 .unwrap();
             assert_eq!(first.as_ptr(), fallback.as_ptr());
@@ -403,7 +422,7 @@ mod tests {
             let mut pinned = tikv_util::memory::OwnedAllocated::new(quota.clone());
             pinned.alloc(32).unwrap();
             let warm = cached
-                .read_file_with_quota(file_id, 32, Options::default(), &quota, timeout)
+                .read_file_with_quota(file_id, None, Options::default(), &quota, timeout)
                 .await
                 .unwrap();
             assert_eq!(first.as_ptr(), warm.as_ptr());

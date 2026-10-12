@@ -301,20 +301,20 @@ impl Dfs for CacheFs {
     async fn read_file_with_size_hint(
         &self,
         file_id: u64,
-        file_size: u64,
+        _file_size: u64,
         opts: Options,
     ) -> Result<Bytes> {
         let key = CacheKey {
             file_id,
             file_type: opts.file_type,
         };
-        self.read_cached(key, opts, Some(file_size), false).await
+        self.read_cached(key, opts, None, false).await
     }
 
     async fn read_file_with_quota(
         &self,
         file_id: u64,
-        file_size: u64,
+        file_size: Option<u64>,
         opts: Options,
         quota: &Arc<MemoryQuota>,
         _timeout: Duration,
@@ -330,7 +330,7 @@ impl Dfs for CacheFs {
             file_id,
             file_type: opts.file_type,
         };
-        self.read_cached(key, opts, Some(file_size), true).await
+        self.read_cached(key, opts, file_size, true).await
     }
 
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> Result<()> {
@@ -645,17 +645,17 @@ mod tests {
             let timeout = Duration::from_millis(30);
             let cache = CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap();
             let first = cache
-                .read_file_with_quota(1, 32, Options::default(), &quota, timeout)
+                .read_file_with_quota(1, Some(32), Options::default(), &quota, timeout)
                 .await
                 .unwrap();
             let second = cache
-                .read_file_with_quota(1, 32, Options::default(), &quota, timeout)
+                .read_file_with_quota(1, Some(32), Options::default(), &quota, timeout)
                 .await
                 .unwrap();
             let slice = cache
                 .read_file_with_quota(
                     1,
-                    32,
+                    Some(32),
                     Options::default().with_start_off(2).with_end_off(5),
                     &quota,
                     timeout,
@@ -813,16 +813,21 @@ mod tests {
             let quota = Arc::new(MemoryQuota::new(32));
             let timeout = Duration::from_millis(30);
             let cache = CacheFs::new(256, inner.clone(), quota.clone(), timeout).unwrap();
-            let mut read =
-                Box::pin(cache.read_file_with_quota(1, 16, Options::default(), &quota, timeout));
+            let mut read = Box::pin(cache.read_file_with_quota(
+                1,
+                Some(16),
+                Options::default(),
+                &quota,
+                timeout,
+            ));
             assert!(futures::poll!(&mut read).is_pending());
             assert_eq!(quota.in_use(), 16);
             drop(read);
             assert_eq!(quota.in_use(), 0);
             // Cancellation must also release the single-flight placeholder.
             let (first, second) = tokio::join!(
-                cache.read_file_with_quota(1, 16, Options::default(), &quota, timeout),
-                cache.read_file_with_quota(1, 16, Options::default(), &quota, timeout),
+                cache.read_file_with_quota(1, Some(16), Options::default(), &quota, timeout),
+                cache.read_file_with_quota(1, Some(16), Options::default(), &quota, timeout),
             );
             let first = first.unwrap();
             let second = second.unwrap();
@@ -832,18 +837,18 @@ mod tests {
             drop((first, second));
             cache.cache.clear();
             cache
-                .read_file_with_quota(999, 16, Options::default(), &quota, timeout)
+                .read_file_with_quota(999, Some(16), Options::default(), &quota, timeout)
                 .await
                 .unwrap_err();
             assert_eq!(quota.in_use(), 0);
             cache
-                .read_file_with_quota(1, 8, Options::default(), &quota, timeout)
+                .read_file_with_quota(1, Some(8), Options::default(), &quota, timeout)
                 .await
                 .unwrap_err();
             assert_eq!(quota.in_use(), 0);
             let reads = inner.reads.load(Ordering::SeqCst);
             cache
-                .read_file_with_quota(2, 128, Options::default(), &quota, timeout)
+                .read_file_with_quota(2, Some(128), Options::default(), &quota, timeout)
                 .await
                 .unwrap_err();
             assert_eq!(inner.reads.load(Ordering::SeqCst), reads);
@@ -851,7 +856,7 @@ mod tests {
             let slice = cache
                 .read_file_with_quota(
                     2,
-                    128,
+                    Some(128),
                     Options::default().with_start_off(4).with_end_off(12),
                     &quota,
                     timeout,
@@ -862,6 +867,55 @@ mod tests {
             assert_eq!(quota.in_use(), 8);
             drop(slice);
             assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_data_section_hint_resolves_full_size_only_on_cache_miss() {
+        let inner = Arc::new(CountingFs {
+            inner: InMemFs::new(),
+            reads: Arc::new(AtomicUsize::new(0)),
+            sizes: Arc::new(AtomicUsize::new(0)),
+            storage_class: Arc::new(Mutex::new(None)),
+        });
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(1, Bytes::from(vec![1; 32]), Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(MemoryQuota::new(32));
+            let timeout = Duration::from_millis(30);
+            let cache = CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap();
+            let first = cache
+                .read_file_with_size_hint(1, 24, Options::default())
+                .await
+                .unwrap();
+            let warm = cache
+                .read_file_with_quota(1, None, Options::default(), &quota, timeout)
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 32);
+            assert_eq!(first.as_ptr(), warm.as_ptr());
+            assert_eq!(quota.in_use(), 32);
+            assert_eq!(inner.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(inner.sizes.load(Ordering::SeqCst), 1);
+            let small_quota = Arc::new(MemoryQuota::new(24));
+            let small_cache =
+                CacheFs::new(128, inner.clone(), small_quota.clone(), timeout).unwrap();
+            let err = small_cache
+                .read_file_with_quota(1, None, Options::default(), &small_quota, timeout)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                super::super::Error::MemoryQuotaWaitTimeout {
+                    requested_size: 32,
+                    ..
+                }
+            ));
+            assert_eq!(inner.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(small_quota.in_use(), 0);
         });
     }
 
@@ -901,12 +955,13 @@ mod tests {
             cache.read_file(2, Options::default()).await.unwrap();
             assert_eq!(cache.cache.iter().count(), 1);
 
+            cache.cache.clear();
             let before = inner.sizes.load(Ordering::SeqCst);
             cache
                 .read_file_with_size_hint(1, 16, Options::default())
                 .await
                 .unwrap();
-            assert_eq!(inner.sizes.load(Ordering::SeqCst), before);
+            assert_eq!(inner.sizes.load(Ordering::SeqCst), before + 1);
             cache
                 .put_object_with_storage_class(
                     "key".to_string(),

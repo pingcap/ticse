@@ -98,10 +98,10 @@ pub trait Dfs: Any + Sync + Send {
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
 
-    /// Like `read_file`, but with a caller-known full file size so impls
-    /// that reserve memory can skip an internal HEAD round-trip before the
-    /// GET. The default just delegates to `read_file`, so impls that don't
-    /// benefit from the size can leave it.
+    /// Like `read_file`, with a caller's download size estimate. The estimate
+    /// may exclude metadata and footers; it must not be used as an exact length
+    /// for validation or memory accounting. The default delegates to
+    /// `read_file`.
     async fn read_file_with_size_hint(
         &self,
         file_id: u64,
@@ -111,19 +111,34 @@ pub trait Dfs: Any + Sync + Send {
         self.read_file(file_id, opts).await
     }
 
-    /// Reads a size-known file with quota held until its last byte reference is
+    /// Reads a file with quota held until its last byte reference is
     /// dropped. Shared caches override this to charge the backing allocation
     /// once, rather than reserving the same file separately for every reader.
-    /// `file_size` is the immutable full object size, even for a range read.
-    /// The default implementation conservatively reserves that full size.
+    /// `file_size` is an exact immutable full object size, even for a range
+    /// read. Pass `None` when only a data-section size estimate is available;
+    /// the implementation resolves the full size before reserving memory.
     async fn read_file_with_quota(
         &self,
         file_id: u64,
-        file_size: u64,
+        file_size: Option<u64>,
         opts: Options,
         quota: &Arc<MemoryQuota>,
         timeout: Duration,
     ) -> Result<Bytes> {
+        let file_size = match file_size {
+            Some(size) => size,
+            None => {
+                self.size(
+                    file_id,
+                    Options {
+                        start_off: 0,
+                        end_off: None,
+                        ..opts
+                    },
+                )
+                .await?
+            }
+        };
         let size = usize::try_from(file_size)
             .map_err(|_| Error::Other("file size overflows usize".to_string()))?;
         let guard = reserve_quota_async(quota, size, timeout).await?;
@@ -1020,18 +1035,18 @@ mod tests {
                 .unwrap();
             let quota = Arc::new(MemoryQuota::new(32));
             let bytes = fs
-                .read_file_with_quota(1, 32, Options::default(), &quota, Duration::ZERO)
+                .read_file_with_quota(1, None, Options::default(), &quota, Duration::ZERO)
                 .await
                 .unwrap();
             let slice = bytes.slice(2..5);
             drop(bytes);
             assert_eq!(quota.in_use(), 32);
-            fs.read_file_with_quota(1, 32, Options::default(), &quota, Duration::ZERO)
+            fs.read_file_with_quota(1, Some(32), Options::default(), &quota, Duration::ZERO)
                 .await
                 .unwrap_err();
             drop(slice);
             assert_eq!(quota.in_use(), 0);
-            fs.read_file_with_quota(999, 32, Options::default(), &quota, Duration::ZERO)
+            fs.read_file_with_quota(999, Some(32), Options::default(), &quota, Duration::ZERO)
                 .await
                 .unwrap_err();
             assert_eq!(quota.in_use(), 0);

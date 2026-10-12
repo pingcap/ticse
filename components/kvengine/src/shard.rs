@@ -834,7 +834,8 @@ impl Shard {
                     Some(size) => {
                         fs.read_file_with_quota(
                             id,
-                            size,
+                            // Only L0 metadata carries the complete file size.
+                            fm.is_l0_sst_with_size().then_some(size),
                             opts,
                             &strict_file_memory_quota,
                             strict_file_memory_quota_wait_timeout,
@@ -5361,10 +5362,132 @@ mod tests {
     use protobuf::Message;
 
     use super::*;
-    use crate::table::{
-        file::InMemFile,
-        sstable::{BlockCache, SsTable},
+    use crate::{
+        dfs::Dfs,
+        table::{
+            file::InMemFile,
+            sstable::{BlockCache, SsTable},
+        },
     };
+
+    #[test]
+    fn test_prepare_l1_sst_charges_complete_file_and_reuses_cache() {
+        let (engine, _) = crate::test_engine::new_test_engine_opt(false, 256, "");
+        let mut builder = table::sstable::builder::Builder::new(
+            101,
+            256,
+            engine.opts.table_builder_options.compression_tps[0],
+            engine.opts.table_builder_options.compression_lvl,
+            table::ChecksumType::Crc32,
+            None,
+        );
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"key"),
+                &table::Value::new_with_meta_version(0, 1, 0, b"value"),
+                None,
+            )
+            .unwrap();
+        let mut data = Vec::new();
+        builder.finish(0, &mut data).unwrap();
+        let full_size = data.len();
+        let table = SsTable::new(
+            Arc::new(InMemFile::new(101, Bytes::from(data.clone()))),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let fm = FileMeta::from_table(&table.to_table_create(WRITE_CF, 1));
+        assert_eq!(
+            fm.size_hint_for_download(),
+            Some(table.meta_offset() as u64)
+        );
+        assert!((table.meta_offset() as usize) < full_size);
+        let inner = Arc::new(dfs::InMemFs::new());
+        let runtime = inner.get_runtime().handle().clone();
+        runtime.block_on(async {
+            inner
+                .create(101, Bytes::from(data), dfs::Options::default())
+                .await
+                .unwrap();
+            let quota = Arc::new(tikv_util::memory::MemoryQuota::new(full_size));
+            let timeout = std::time::Duration::from_millis(50);
+            let cache = dfs::CacheFs::new(
+                (full_size * 2) as u64,
+                inner.clone(),
+                quota.clone(),
+                timeout,
+            )
+            .unwrap();
+            let ia_ctx = IaCtx::disabled(&crate::ia::util::IaConfig::disabled());
+            let meta_cache = crate::context::new_meta_file_cache(1024);
+            // Use the real snapshot file preparation path with data-only metadata.
+            let first = Shard::prepare_file(
+                101,
+                &fm,
+                &cache,
+                &dfs::Options::default(),
+                &ia_ctx,
+                meta_cache.clone(),
+                quota.clone(),
+                timeout,
+                false,
+            )
+            .await
+            .unwrap();
+            let second = Shard::prepare_file(
+                101,
+                &fm,
+                &cache,
+                &dfs::Options::default(),
+                &ia_ctx,
+                meta_cache.clone(),
+                quota.clone(),
+                timeout,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(first.size(), full_size as u64);
+            assert_eq!(quota.in_use(), full_size);
+            assert_eq!(
+                first.read_all().unwrap().as_ptr(),
+                second.read_all().unwrap().as_ptr()
+            );
+            let prepared =
+                SsTable::new(first.clone(), BlockCache::None, EncryptionState::Disabled).unwrap();
+            assert_eq!(prepared.meta_offset(), table.meta_offset());
+            // Both metadata and footer must fit the budget before a full read.
+            let small_quota = Arc::new(tikv_util::memory::MemoryQuota::new(
+                fm.table_meta_off as usize,
+            ));
+            let small_cache = dfs::CacheFs::new(
+                (full_size * 2) as u64,
+                inner.clone(),
+                small_quota.clone(),
+                timeout,
+            )
+            .unwrap();
+            let result = Shard::prepare_file(
+                101,
+                &fm,
+                &small_cache,
+                &dfs::Options::default(),
+                &ia_ctx,
+                meta_cache,
+                small_quota.clone(),
+                timeout,
+                false,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(Error::MemoryLimitExceeded(size)) if size == full_size as u64)
+            );
+            assert_eq!(small_quota.in_use(), 0);
+            drop((prepared, first, second, cache));
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
 
     #[test]
     fn test_approx_split_index_budget_counts_failed_loads_and_bytes() {

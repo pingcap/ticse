@@ -1667,7 +1667,9 @@ Why:
   reservations preserve the complete future required quota in the process
   headroom check.
 - Size-known snapshot reads use `Dfs::read_file_with_quota`. CacheFs attaches
-  one reservation to the shared backing bytes before downloading; cache hits
+  one reservation to the shared backing bytes before downloading. Only L0
+  metadata carries an exact full-file size; data-section offsets require a DFS
+  size lookup on a cache miss, including metadata and footers. Cache hits
   and request slices reuse it. Eviction releases only the resident reference,
   so the last reader controls quota release. Downloads make room through
   QuickCache eviction before waiting for reader-held bytes.
