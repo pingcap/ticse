@@ -18,6 +18,15 @@ use crate::{
     *,
 };
 
+/// The order in which `Engine::write` applies a batch's CFs to the writable
+/// memtable, which snapshots share with apply.
+///
+/// A commit or rollback writes its WRITE_CF or EXTRA_CF record and removes the
+/// lock in the same batch. Removing the lock last guarantees that a reader that
+/// no longer sees the lock sees the record that resolved it.
+const MEM_TABLE_APPLY_CF_ORDER: [usize; NUM_CFS] = [WRITE_CF, EXTRA_CF, LOCK_CF];
+const _: () = assert!(MEM_TABLE_APPLY_CF_ORDER[NUM_CFS - 1] == LOCK_CF);
+
 // IMPORTANT: All fields MUST be reset.
 pub struct WriteBatch {
     shard_id: u64,
@@ -252,7 +261,7 @@ impl Engine {
         let mut data = shard.get_data();
         let snap = shard.try_new_snap_access()?;
         let mut mem_tbl = data.get_writable_mem_table();
-        for cf in 0..NUM_CFS {
+        for cf in MEM_TABLE_APPLY_CF_ORDER {
             mem_tbl
                 .get_cf(cf)
                 .put_batch(wb.get_cf_mut(cf), Some(&snap), cf);
