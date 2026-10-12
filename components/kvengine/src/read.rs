@@ -1682,6 +1682,12 @@ impl SnapAccessCore {
 
     /// Serializes a coherent full-shard, full-CF memtable snapshot for online
     /// branch capture. All versions and tombstones are preserved.
+    ///
+    /// The writable memtable keeps changing while it is copied, so LOCK_CF is
+    /// copied first. `Engine::write` removes a lock only after inserting the
+    /// WRITE_CF or EXTRA_CF record that resolved it, so a lock that is gone by
+    /// the time LOCK_CF is copied has its record copied later. Copying LOCK_CF
+    /// last could miss both the record and the lock of a concurrent commit.
     pub fn build_full_mem_data(&self) -> Vec<u8> {
         let data_bounds = [DataBound::new(
             self.get_inner_start(),
@@ -1693,7 +1699,9 @@ impl SnapAccessCore {
         mem_data.put_u32_le(ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION);
         mem_data.put_u32_le(NUM_CFS as u32);
         let mut write_txn_file_refs = TxnFileRefs::default();
-        for cf in 0..NUM_CFS {
+        // Each CF section carries its CF id, so the copy order does not change the
+        // format.
+        for cf in [LOCK_CF, WRITE_CF, EXTRA_CF] {
             let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(cf, &data_bounds);
             mem_data.put_u32_le(cf as u32);
             self.build_raw_skl_data(cf, skls, &mut mem_data);
@@ -1702,6 +1710,7 @@ impl SnapAccessCore {
             } else {
                 debug_assert!(txn_file_refs.get_txn_file_refs().is_empty());
             }
+            fail::fail_point!("online_snapshot_after_copy_mem_table_cf");
         }
         self.build_txn_file_data(write_txn_file_refs, &mut mem_data);
         mem_data
@@ -1860,10 +1869,12 @@ impl SnapAccessCore {
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
             }
 
-            let skl = skl_ext.get_skl();
-            if !skl.is_empty() {
-                skls.push(skl);
-            }
+            // Keep empty skiplists too. Skipping them by `is_empty` would read the
+            // Crossbeam length counter, which is `Relaxed`: a capture could see the
+            // writable LOCK_CF emptied by a commit yet a stale empty WRITE_CF, and
+            // drop both the lock and its record. Iterating the skiplist uses
+            // ordered loads, and an empty one costs almost nothing.
+            skls.push(skl_ext.get_skl());
         }
         (skls, txn_file_refs)
     }
