@@ -77,11 +77,11 @@ impl KvEngineConfigManager {
         if mem_cap_changed {
             let mem_cap = new_config.ia.mem_cap.as_memory_size();
             let min_mem_cap = small_queue_capacity_floor(new_config.ia.segment_size);
-            if min_mem_cap <= 0 || mem_cap < min_mem_cap as u64 {
+            if mem_cap != 0 && (min_mem_cap <= 0 || mem_cap < min_mem_cap as u64) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
-                        "kvengine.ia.mem-cap must be at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
+                        "kvengine.ia.mem-cap must be zero or at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
                     ),
                 )
                 .into());
@@ -407,6 +407,20 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{err:?}").contains("capacity: 64"));
+
+        // Disabling the small queue takes effect on the next periodic report.
+        let snapshot_before = track.value().clone();
+        let mut disk_only = snapshot_before.clone();
+        disk_only.ia.mem_cap = 0_u64.into();
+        manager.dispatch(snapshot_before.diff(&disk_only)).unwrap();
+        assert_eq!(track.value().ia.mem_cap, 0_u64.into());
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 200));
+        ia_mgr.notify_total_data_size(10_000, 0, 0).unwrap();
+        assert_eq!(ia_mgr.cache_queue_capacities(), (0, 200));
+
+        manager.dispatch(disk_only.diff(&snapshot_before)).unwrap();
+        ia_mgr.notify_total_data_size(10_000, 0, 0).unwrap();
+        assert_eq!(ia_mgr.cache_queue_capacities(), (64, 200));
     }
 
     #[test]

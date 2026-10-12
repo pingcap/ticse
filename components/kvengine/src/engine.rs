@@ -1882,7 +1882,7 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
-    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
+    if !opts.ia.disk_cap.is_zero() {
         let segment_paths = opts
             .local_dirs
             .iter()
@@ -1959,6 +1959,25 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_ia_enabled_with_zero_mem_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![dir.path().to_path_buf()];
+        opts.ia.mem_cap = 0_u64.into();
+        opts.ia.disk_cap = (1_u64 << 20).into();
+        opts.ia.dynamic_capacity = false;
+        let mut opts = Arc::new(opts);
+        let fs = Arc::new(dfs::InMemFs::new());
+
+        let ctx = create_ia_ctx(opts.clone(), fs.clone(), FdCache::new(16));
+        assert!(ctx.is_enabled());
+        drop(ctx);
+
+        Arc::get_mut(&mut opts).unwrap().ia.disk_cap = 0_u64.into();
+        assert!(!create_ia_ctx(opts, fs, FdCache::new(16)).is_enabled());
+    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {

@@ -672,7 +672,7 @@ impl IaManagerCore {
     ) -> Result<()> {
         self.segments
             .set_segment_data(ident, FileSegmentData::in_memory(data, memory_permit));
-        if let Err(err) = self.fifo.read(ident, false) {
+        if let Err(err) = self.fifo.admit(ident) {
             self.segments.remove(ident);
             return Err(err);
         }
@@ -1070,7 +1070,13 @@ impl IaManagerCore {
         shrink_step: Option<ReadableSize>,
     ) -> Result<()> {
         let small_queue_max_cap = mem_cap
-            .map(|cap| Self::cache_cap_to_i64("ia.mem-cap", cap.as_memory_size()))
+            .map(|cap| {
+                if cap.is_zero() {
+                    Ok(0)
+                } else {
+                    Self::cache_cap_to_i64("ia.mem-cap", cap.as_memory_size())
+                }
+            })
             .transpose()?;
         if let Some(ratio) = cache_cap_to_total_data_size_ratio {
             validate_cache_capacity_ratio(ratio)?;
@@ -3079,6 +3085,14 @@ pub mod tests {
         mgr.update_cache_capacity_config(Some(u64::MAX.into()), Some(500_u64.into()), None, None)
             .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
+        for mem_cap in [
+            AbsoluteOrPercentSize::Percent(-1.0),
+            AbsoluteOrPercentSize::Percent(f64::NAN),
+        ] {
+            mgr.update_cache_capacity_config(Some(mem_cap), None, None, None)
+                .unwrap_err();
+            assert_eq!(capacity_options(&mgr), before);
+        }
         mgr.update_cache_capacity_config(None, Some(500_u64.into()), Some(f64::NAN), None)
             .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
@@ -3086,6 +3100,89 @@ pub mod tests {
             .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
         assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
+    }
+
+    #[test]
+    fn test_disk_only_startup_and_main_refills_release_memory() {
+        for dynamic in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            Manifest {
+                main_queue_cap: GIB as i64,
+            }
+            .persist_to_path(dir.path())
+            .unwrap();
+            let fs = Arc::new(InMemFs::new());
+            let options = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::MemoryAndDiskCap(
+                    0_u64.into(),
+                    vec![dir.path().to_path_buf()],
+                    GIB.into(),
+                ))
+                .segment_size(1 << 20)
+                .dfs_concurrency(1, 1)
+                .dynamic_capacity(dynamic)
+                .build()
+                .unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let mgr = IaManager::new(options, fs.clone(), None, runtime.into()).unwrap();
+            assert_eq!(mgr.cache_queue_capacities().0, 0);
+            let reader = mgr.clone();
+            mgr.runtime_handle().block_on(async move {
+                let mgr = reader;
+                let bytes = Bytes::from(vec![7; 1 << 20]);
+                fs.create(42, bytes.clone(), Options::default())
+                    .await
+                    .unwrap();
+                let ident = FileSegmentIdent::new(42, 0, bytes.len() as u64);
+                let mut buf = vec![0; bytes.len()];
+
+                // Read before any report, then refill the main entry in both queue modes.
+                for mem_cap in [0_u64, 64 << 20, 0] {
+                    if mgr.cache_queue_capacities().0 != mem_cap as i64 {
+                        mgr.update_cache_capacity(mem_cap.into(), GIB.into())
+                            .unwrap();
+                        mgr.notify_total_data_size(GIB, 0, 0).unwrap();
+                        assert_eq!(mgr.cache_queue_capacities().0, mem_cap as i64);
+                        mgr.main_store.remove(42, &ident.local_filename()).unwrap();
+                    }
+                    let file = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        mgr.get_segment_handle(ident, FileType::Sst, None, true),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_inner();
+                    buf.fill(0);
+                    file.read_at(&mut buf, 0).unwrap();
+                    assert_eq!(buf.as_slice(), bytes.as_ref());
+                    mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+                    assert_eq!(mgr.segments.memory_size(), 0);
+                    assert_eq!(
+                        mgr.local_segment_memory_limiter.available_permits(),
+                        mgr.local_segment_memory_cap() as usize
+                    );
+                    assert_eq!(
+                        std::fs::read(dir.path().join(ident.local_filename())).unwrap(),
+                        bytes
+                    );
+                }
+
+                // Later reports keep the small queue disabled; cached data survives remote
+                // removal.
+                mgr.notify_total_data_size(64 * GIB, 0, 0).unwrap();
+                assert_eq!(mgr.cache_queue_capacities().0, 0);
+                fs.permanently_remove(42, Options::default()).await.unwrap();
+                buf.fill(0);
+                mgr.get_segment_handle(ident, FileType::Sst, None, true)
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .read_at(&mut buf, 0)
+                    .unwrap();
+                assert_eq!(buf.as_slice(), bytes.as_ref());
+            });
+        }
     }
 
     #[test]

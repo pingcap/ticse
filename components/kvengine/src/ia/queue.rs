@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use tikv_util::{
     sys::thread::StdThreadBuildWrapper, time::UnixSecs, worker_pool::WorkerPoolHandle,
 };
@@ -24,7 +23,7 @@ use crate::ia::debug::*;
 use crate::{
     ia::{
         manager::SegmentDataContext,
-        types::{FileSegmentData, FileSegmentIdent},
+        types::{FileSegmentData, FileSegmentIdent, InMemSegmentData},
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
     table::{Error, Result},
@@ -42,7 +41,7 @@ pub(crate) struct S3FifoHandle {
 }
 
 impl S3FifoHandle {
-    /// `small_cap` can be `0` to disable small queue for test.
+    /// `small_cap` can be `0` to disable the small queue.
     pub(crate) fn new(
         small_cap: Arc<AtomicI64>,
         main_cap: Arc<AtomicI64>,
@@ -92,6 +91,15 @@ impl S3FifoHandle {
         self.task_tx
             .send(FifoTask::Read { ident, insert_main })
             .map_err(|e| Error::IaMgr(format!("read: send failed: {ident}: {e:?}")))?;
+        Ok(())
+    }
+
+    /// Admit newly fetched remote data, including refills of tracked main
+    /// entries.
+    pub(crate) fn admit(&self, ident: FileSegmentIdent) -> Result<()> {
+        self.task_tx
+            .send(FifoTask::Admit(ident))
+            .map_err(|e| Error::IaMgr(format!("admit: send failed: {ident}: {e:?}")))?;
         Ok(())
     }
 
@@ -151,6 +159,7 @@ impl Drop for S3FifoHandle {
 }
 
 enum FifoTask {
+    Admit(FileSegmentIdent),
     Read {
         ident: FileSegmentIdent,
         insert_main: bool,
@@ -172,6 +181,7 @@ enum FifoTask {
 impl fmt::Debug for FifoTask {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            FifoTask::Admit(ident) => f.debug_tuple("Admit").field(ident).finish(),
             FifoTask::Read { ident, insert_main } => f
                 .debug_struct("Read")
                 .field("ident", ident)
@@ -210,7 +220,7 @@ struct S3Fifo {
 }
 
 impl S3Fifo {
-    /// `small_cap` can be `0` to disable small queue for test.
+    /// `small_cap` can be `0` to disable the small queue.
     fn new(
         small_cap: Arc<AtomicI64>,
         main_cap: Arc<AtomicI64>,
@@ -222,7 +232,7 @@ impl S3Fifo {
         segment_data_ctx: SegmentDataContext,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
-        assert!(small_cap.load(Ordering::Relaxed) > 0);
+        assert!(small_cap.load(Ordering::Relaxed) >= 0);
 
         Self {
             queue_state: QueueState::new(small_cap, main_cap, avg_item_size),
@@ -239,8 +249,11 @@ impl S3Fifo {
         info!("s3fifo core started");
         while let Ok(task) = self.task_rx.recv() {
             match task {
+                FifoTask::Admit(ident) => {
+                    self.read(ident, false, true);
+                }
                 FifoTask::Read { ident, insert_main } => {
-                    let pos = self.read(ident, insert_main);
+                    let pos = self.read(ident, insert_main, false);
                     debug!("read"; "ident" => %ident, "pos" => ?pos);
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
@@ -262,13 +275,29 @@ impl S3Fifo {
         }
     }
 
-    fn read(&mut self, ident: FileSegmentIdent, insert_main: bool) -> QueueItemPos {
+    fn read(
+        &mut self,
+        ident: FileSegmentIdent,
+        insert_main: bool,
+        is_admission: bool,
+    ) -> QueueItemPos {
         debug!("fifo.read"; "ident" => %ident);
         match self
             .queue_state
             .read(ident, insert_main, self.freq_update_interval)
         {
-            QueueReadResult::Hit(pos) => pos,
+            QueueReadResult::Hit(pos) => {
+                // A remote reload can replace InStore data after a disk-cache miss
+                // while the main queue still tracks the segment.
+                if is_admission && pos == QueueItemPos::Main {
+                    if let Some(FileSegmentData::InMem(data)) =
+                        self.segment_data_ctx.get_segment_data(ident)
+                    {
+                        self.spawn_save_to_main_store(ident, data);
+                    }
+                }
+                pos
+            }
             QueueReadResult::InsertSmall => {
                 self.queue_state.insert_small(ident);
                 self.trim_small_queue();
@@ -295,7 +324,7 @@ impl S3Fifo {
                 return;
             }
             Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
+                self.spawn_save_to_main_store(ident, data);
             }
             Some(FileSegmentData::InStore) => {
                 // Restored files still need insertion and trimming to reclaim disk.
@@ -389,12 +418,15 @@ impl S3Fifo {
         });
     }
 
-    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
+    fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, data: Arc<InMemSegmentData>) {
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
         self.runtime.spawn_blocking(move || {
-            let res = ctx.save_to_main_store(ident, bytes);
+            // Keep the memory permit while the write is pending, even if FIFO
+            // evicts the segment before the blocking task finishes.
+            let res = ctx.save_to_main_store(ident, data.bytes().clone());
+            drop(data);
             match &res {
                 Ok(()) => {
                     debug!("save to main store: done"; "ident" => %ident);
@@ -737,6 +769,7 @@ impl QueueState {
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use tikv_util::worker_pool::WorkerPool;
     use tokio::{
         runtime::Runtime,
@@ -788,13 +821,13 @@ mod tests {
     }
 
     #[test]
-    fn test_s3fifo_first_read_inserts_small() {
+    fn test_s3fifo_admission_inserts_small() {
         let runtime = Runtime::new().unwrap();
         let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
         let ident = test_ident(0);
 
         insert_in_mem_segment(&segment_data_ctx, ident);
-        fifo.read(ident, false).unwrap();
+        fifo.admit(ident).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
         let queue_item = runtime.block_on(fifo.get_item(ident)).unwrap().unwrap();
@@ -806,6 +839,52 @@ mod tests {
 
         drop(fifo);
         drop(runtime);
+    }
+
+    #[test]
+    fn test_evicted_pending_write_keeps_memory_permit_until_save_finishes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (fifo, ctx) = test_fifo(&runtime, 0, 1);
+        let memory = Arc::new(tokio::sync::Semaphore::new(2));
+
+        // Hold the only blocking worker so both cache writes stay queued.
+        // Dropping resume also releases the worker if an assertion panics.
+        let (resume, resume_rx) = std::sync::mpsc::channel::<()>();
+        let (ready, ready_rx) = std::sync::mpsc::channel();
+        runtime.spawn_blocking(move || {
+            ready.send(()).unwrap();
+            let _ = resume_rx.recv();
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        for offset in 0..2 {
+            let ident = test_ident(offset);
+            ctx.set_segment_data_for_test(
+                ident,
+                FileSegmentData::in_memory(
+                    Bytes::from_static(b"x"),
+                    memory.clone().try_acquire_owned().unwrap(),
+                ),
+            );
+            fifo.admit(ident).unwrap();
+            assert!(runtime.block_on(fifo.get_item(ident)).unwrap().is_some());
+        }
+
+        // A hit during a pending write must not submit another save.
+        fifo.read(test_ident(1), false).unwrap();
+        assert_eq!(runtime.block_on(fifo.flush_tasks()).unwrap(), 2);
+
+        // Main-queue eviction must not unaccount bytes still owned by a write.
+        assert!(ctx.get_segment_data(test_ident(0)).is_none());
+        assert_eq!(memory.available_permits(), 0);
+        drop(resume);
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+        assert_eq!(memory.available_permits(), 2);
     }
 
     #[test]
@@ -859,16 +938,16 @@ mod tests {
 
                 if promote_hot {
                     for _ in 0..3 {
-                        fifo.read(ident, false);
+                        fifo.read(ident, false, false);
                     }
                 }
                 main_cap.store(main_capacity, Ordering::Relaxed);
                 if promote_hot {
                     let incoming = test_ident(2);
                     insert_in_mem_segment(&ctx, incoming);
-                    fifo.read(incoming, false);
+                    fifo.read(incoming, false, false);
                 } else {
-                    fifo.read(ident, true);
+                    fifo.read(ident, true, false);
                 }
 
                 // A save retains its task counter until the completion is consumed.
@@ -887,7 +966,7 @@ mod tests {
                     ident,
                     FileSegmentData::in_memory(Bytes::from_static(b"xx"), permit),
                 );
-                fifo.read(ident, true);
+                fifo.read(ident, true, false);
                 assert_eq!(fifo.pending_tasks(), 1);
                 assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Main);
             }
