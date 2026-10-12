@@ -1402,9 +1402,10 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Cloud Worker `cop-cache-policy=cachefs` keeps IA's memory queue and prefetch,
-  forces IA's disk cap to zero, and supplies an outer whole-object DFS cache
-  for remote cop snapshots without a local segment store.
+- Cloud Worker `cop-cache-policy=cachefs` supplies an outer whole-object DFS
+  cache for remote cop snapshots while IA remains an independent cache. Its
+  disk tier follows `ia.disk-cap`; setting it to zero makes the fallback
+  disk-free.
 - `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and

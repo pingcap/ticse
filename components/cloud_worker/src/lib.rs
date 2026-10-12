@@ -406,12 +406,10 @@ fn start_server_impl(
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
-    // The CacheFs policy disables IA's disk tier but keeps its memory queue and
-    // prefetch path. Give IA the same coprocessor-scoped DFS so a miss can use
-    // CacheFs before reaching object storage.
-    let ia_dfs = cop_cache_dfs.clone().unwrap_or_else(|| dfs.clone());
-    let ia_ctx =
-        create_ia_ctx(&config, ia_dfs, thread_pool.handle()).expect("create IA context failed");
+    // CacheFs is the outer DAG snapshot cache. IA remains an independent
+    // memory-and-disk cache backed by the original DFS, as in the legacy path.
+    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
+        .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -659,29 +657,14 @@ fn create_ia_ctx(
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
         let segment_path = ia_path.join("segment");
-        if config.cop_cache_policy == CopCachePolicy::Ia {
-            fs::create_dir_all(&segment_path)
-                .map_err(|err| format!("create segment path failed: {err:?}"))?;
-        }
-        let local_paths = if config.cop_cache_policy == CopCachePolicy::Ia {
-            vec![segment_path]
-        } else {
-            vec![]
-        };
+        fs::create_dir_all(&segment_path)
+            .map_err(|err| format!("create segment path failed: {err:?}"))?;
+        let local_paths = vec![segment_path];
         let mut opts = config
             .ia
             .to_manager_options(local_paths)
             .map_err(|err| format!("build IA options failed: {err:?}"))?;
         opts.dynamic_capacity = false; // Always disable dynamic capacity.
-        if config.cop_cache_policy == CopCachePolicy::Cachefs {
-            // CacheFs is the fallback for the disk-full mode. Keep IA's
-            // memory queue and prefetch behavior, but never create or use a
-            // local segment store.
-            opts.disk_cap
-                .store(tikv_util::config::AbsoluteOrPercentSize::Abs(ReadableSize(
-                    0,
-                )));
-        }
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
 
@@ -1128,9 +1111,8 @@ pub struct Config {
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
     /// Enable IA by setting a data directory and non-zero memory capacity. The
-    /// normal `ia` policy also requires a non-zero disk capacity; the
-    /// `cachefs` policy keeps the memory path and forces the disk capacity to
-    /// zero.
+    /// Both policies keep IA's memory path. The disk tier is controlled by
+    /// `ia.disk-cap`; set it to zero for a disk-free configuration.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1342,14 +1324,14 @@ mod tests {
     }
 
     #[test]
-    fn test_cachefs_policy_keeps_memory_only_ia() {
+    fn test_cachefs_policy_keeps_ia_disk_cache() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::default();
         config.addr = "127.0.0.1:0".into();
         config.data_dir = dir.path().to_str().unwrap().into();
         config.ia.mem_cap = 4_u64.into();
-        config.ia.disk_cap = 0_u64.into();
+        config.ia.disk_cap = ReadableSize::mb(4).into();
         config.ia.segment_size = 1;
         config.cop_cache_policy = CopCachePolicy::Cachefs;
         config.cop_cache_size = ReadableSize::mb(64);
@@ -1361,10 +1343,10 @@ mod tests {
         )
         .unwrap();
         let IaCtx::Enabled(mgr, _) = ia_ctx else {
-            panic!("expected memory-only IA");
+            panic!("expected enabled IA");
         };
-        assert!(mgr.main_store_paths().is_empty());
-        assert!(!dir.path().join("ia/segment").exists());
+        assert_eq!(mgr.main_store_paths(), &[dir.path().join("ia/segment")]);
+        assert!(dir.path().join("ia/segment").exists());
     }
 
     #[test]

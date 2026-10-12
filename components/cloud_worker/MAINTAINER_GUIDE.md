@@ -187,9 +187,9 @@ IA enablement (conceptual):
   memory cap is non-zero. The normal `ia` policy also requires a non-zero disk
   cap.
 - This avoids IA overhead when the worker is not serving cop requests.
-- `cop-cache-policy=cachefs` is startup-only. It keeps IA's memory queue and
-  prefetch path, forces the IA disk cap to zero, and wraps only the remote cop
-  snapshot DFS in `CacheFs` as the disk-free fallback.
+- `cop-cache-policy=cachefs` is startup-only. It wraps the remote cop snapshot
+  DFS in `CacheFs`; IA remains an independent cache and its disk tier follows
+  `ia.disk-cap`. Set `ia.disk-cap=0` for a disk-free fallback.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch
