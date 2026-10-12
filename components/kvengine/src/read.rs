@@ -1831,10 +1831,12 @@ impl SnapAccessCore {
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
             }
 
-            let skl = skl_ext.get_skl();
-            if !skl.is_empty() {
-                skls.push(skl);
-            }
+            // Keep empty skiplists too. Skipping them by `is_empty` would read the
+            // Crossbeam length counter, which is `Relaxed`: a capture could see the
+            // writable LOCK_CF emptied by a commit yet a stale empty WRITE_CF, and
+            // drop both the lock and its record. Iterating the skiplist uses
+            // ordered loads, and an empty one costs almost nothing.
+            skls.push(skl_ext.get_skl());
         }
         (skls, txn_file_refs)
     }
