@@ -107,6 +107,8 @@ reserve-raft-space = "2GB"
 enable-ttl = true
 ttl-check-poll-interval = "0s"
 low-space-threshold = "10%"
+low-space-threshold-max = "400GiB"
+check-backup-ts = false
 txn-status-cache-capacity = 1000
 
 [storage.max-ts]

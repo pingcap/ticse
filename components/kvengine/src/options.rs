@@ -11,6 +11,7 @@ use std::{
 
 use async_trait::async_trait;
 use dyn_clone::DynClone;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
 
 use self::config::{
     DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB, DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC,
@@ -124,9 +125,11 @@ pub struct Options {
     /// Enable columnar table read.
     pub read_columnar: bool,
 
-    /// Threshold of low available space. Reject some requests when available
-    /// space is lower than this.
-    pub low_space_threshold: u64,
+    /// Low-space threshold, evaluated against the latest disk capacity and
+    /// capped by `low_space_threshold_max` for ingest and restore admission.
+    pub low_space_threshold: AbsoluteOrPercentSize,
+    /// Absolute upper bound on the ingest and restore low-space threshold.
+    pub low_space_threshold_max: ReadableSize,
 
     /// File TTL in seconds for idle file expiration.
     pub file_ttl: u64,
@@ -176,7 +179,8 @@ impl Default for Options {
             ignore_columnar_table_load: false,
             build_columnar: AtomicBool::new(false),
             read_columnar: false,
-            low_space_threshold: 0,
+            low_space_threshold: AbsoluteOrPercentSize::default(),
+            low_space_threshold_max: ReadableSize::gb(200),
             file_ttl: 1800, // 30 minutes
         }
     }

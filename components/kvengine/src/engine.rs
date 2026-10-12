@@ -27,7 +27,9 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    box_err, mpsc,
+    box_err,
+    config::{AbsoluteOrPercentSize, ReadableSize},
+    mpsc,
     rolling_retriever::RollingRetriever,
     spawn_anonymous_thread_with,
     sys::{disk, thread::StdThreadBuildWrapper},
@@ -1349,7 +1351,12 @@ impl EngineCore {
     pub fn is_low_space(&self) -> bool {
         fail::fail_point!("engine_is_low_space", |_| true);
 
-        self.available_space() < self.opts.low_space_threshold
+        is_low_space(
+            disk::get_disk_capacity(),
+            self.available_space(),
+            self.opts.low_space_threshold,
+            self.opts.low_space_threshold_max,
+        )
     }
 
     /// Returns whether kvengine local disk space is critically low.
@@ -1386,6 +1393,16 @@ impl EngineCore {
             }
         }
     }
+}
+
+/// Checks ingest and restore admission against the current disk capacity.
+pub fn is_low_space(
+    capacity: u64,
+    available: u64,
+    threshold: AbsoluteOrPercentSize,
+    max_threshold: ReadableSize,
+) -> bool {
+    available < threshold.absolute(capacity).min(max_threshold.0)
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -1670,5 +1687,82 @@ mod tests {
 
         free_tx.send(FreeMemMsg::Stop).unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_low_space_percentage_tracks_disk_expansion() {
+        let threshold = AbsoluteOrPercentSize::Percent(10.0);
+        let max_threshold = ReadableSize::gb(200);
+        let gb = |value| ReadableSize::gb(value).0;
+
+        assert!(is_low_space(gb(1_000), gb(99), threshold, max_threshold));
+        assert!(!is_low_space(gb(1_000), gb(100), threshold, max_threshold));
+        assert!(is_low_space(gb(4_000), gb(199), threshold, max_threshold));
+        assert!(!is_low_space(gb(4_000), gb(200), threshold, max_threshold));
+    }
+
+    #[test]
+    fn test_low_space_absolute_threshold_respects_configured_cap() {
+        let threshold = AbsoluteOrPercentSize::Abs(ReadableSize::gb(300));
+        assert!(!is_low_space(
+            0,
+            ReadableSize::gb(250).0,
+            threshold,
+            ReadableSize::gb(200)
+        ));
+        assert!(is_low_space(
+            0,
+            ReadableSize::gb(250).0,
+            threshold,
+            ReadableSize::gb(400)
+        ));
+        assert!(!is_low_space(
+            0,
+            ReadableSize::gb(300).0,
+            threshold,
+            ReadableSize::gb(400)
+        ));
+    }
+
+    #[test]
+    fn test_low_space_requires_both_thresholds() {
+        let threshold = AbsoluteOrPercentSize::Percent(10.0);
+        let max_threshold = ReadableSize::gb(200);
+        let gb = |value| ReadableSize::gb(value).0;
+
+        assert!(is_low_space(gb(1_000), gb(99), threshold, max_threshold));
+        assert!(!is_low_space(gb(1_000), gb(100), threshold, max_threshold));
+        assert!(!is_low_space(gb(1_000), gb(150), threshold, max_threshold));
+        assert!(is_low_space(gb(4_000), gb(199), threshold, max_threshold));
+        assert!(!is_low_space(gb(4_000), gb(200), threshold, max_threshold));
+        assert!(!is_low_space(gb(4_000), gb(250), threshold, max_threshold));
+        assert!(!is_low_space(0, 0, threshold, max_threshold));
+    }
+
+    #[test]
+    fn test_low_space_thresholds_are_independently_configurable() {
+        let capacity = ReadableSize::gb(4_000).0;
+        let available = ReadableSize::gb(250).0;
+        let threshold = AbsoluteOrPercentSize::Percent(10.0);
+
+        assert!(!is_low_space(
+            capacity,
+            available,
+            threshold,
+            ReadableSize::gb(200)
+        ));
+        assert!(is_low_space(
+            capacity,
+            available,
+            threshold,
+            ReadableSize::gb(300)
+        ));
+        assert!(!is_low_space(
+            capacity,
+            available,
+            AbsoluteOrPercentSize::Percent(5.0),
+            ReadableSize::gb(300),
+        ));
+        assert!(!is_low_space(capacity, 0, threshold, ReadableSize(0)));
     }
 }
