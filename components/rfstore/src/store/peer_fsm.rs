@@ -909,18 +909,11 @@ impl<'a> PeerMsgHandler<'a> {
                     .export
                     .request_log_export(&self.fsm.peer, self.ctx, requested, callback);
             }
-            CasualMessage::RaftLogExportState {
-                peer_id,
-                generation,
-                update,
-            } => {
+            CasualMessage::RaftLogExportState { peer_id, update } => {
                 if peer_id == self.fsm.peer.peer_id() {
-                    self.fsm.peer.apply_export_update(
-                        self.ctx,
-                        generation,
-                        update,
-                        &mut self.fsm.export,
-                    );
+                    self.fsm
+                        .peer
+                        .apply_export_update(self.ctx, update, &mut self.fsm.export);
                 }
             }
             CasualMessage::RaftLogExportFailed { peer_id, error } => {

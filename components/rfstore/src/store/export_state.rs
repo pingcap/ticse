@@ -64,7 +64,6 @@ impl ExportContext {
         let commit_index = peer.durable_commit_index;
         let cursor = current
             .as_ref()
-            .filter(|state| control.accepts(state))
             .and_then(ExportCursor::from_state)
             .filter(|cursor| cursor.epoch_version == meta.ver);
         if cursor.is_none()
@@ -87,7 +86,6 @@ impl ExportContext {
         ctx.export_batch.advances.push(ExportAdvance {
             region_id: peer.region_id,
             peer_id: peer.peer_id(),
-            generation: control.generation,
             cursor,
             commit_index,
             flush: !self.waiters.is_empty(),
@@ -173,17 +171,14 @@ impl Peer {
     pub(crate) fn apply_export_update(
         &mut self,
         ctx: &mut RaftContext,
-        generation: u64,
         update: Published,
         export: &mut ExportContext,
     ) {
-        let control = self.export_control();
-        if !control.is_running() || control.generation != generation {
+        if !self.export_control().is_running() {
             return;
         }
         let current = current_export_state(ctx, self.peer_id());
         let mut state = RegionExportState::new();
-        state.generation = generation;
         state.exported_index = update.exported_index;
         state.end_segment_id = update.segment_id;
         state.dependency_objects = update.new_file_deps.into();
@@ -283,7 +278,7 @@ impl Peer {
         ) else {
             return false;
         };
-        if !self.export_control().accepts(&state) {
+        if !self.export_control().is_running() {
             return false;
         }
         let mut state = state;
@@ -347,9 +342,10 @@ impl Peer {
     }
 
     pub(crate) fn export_transfer_state(&self, ctx: &RaftContext) -> Option<Vec<u8>> {
-        let control = self.export_control();
+        if !self.export_control().is_running() {
+            return None;
+        }
         load_export_state(&ctx.global.engines.raft, self.peer_id())
-            .filter(|state| control.accepts(state))
             .map(|state| encode_raft_log_export_state(&state))
     }
 }
@@ -394,9 +390,7 @@ pub(crate) fn restore_export_state(
         ctx.export_batch.clear(region.id, peer_id);
         return;
     }
-    let previous = previous.filter(|state| {
-        control.accepts(state) && state.has_baseline() && state.exported_index >= index
-    });
+    let previous = previous.filter(|state| state.has_baseline() && state.exported_index >= index);
     if let Some(state) = previous {
         write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
         ctx.export_batch.changes.record(region.id, peer_id, &state);
@@ -431,7 +425,6 @@ pub struct Published {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ExportCursor {
-    pub generation: u64,
     pub epoch_version: u64,
     pub initial_snapshot_index: u64,
     pub exported_index: u64,
@@ -443,7 +436,6 @@ impl ExportCursor {
             let (region, _) = decode_snap_data(&baseline.snapshot_data)
                 .expect("export baseline contains a Raft snapshot");
             Self {
-                generation: state.generation,
                 epoch_version: region.get_region_epoch().version,
                 initial_snapshot_index: baseline.index,
                 exported_index: state.exported_index,
@@ -527,10 +519,11 @@ pub fn load_ready_export_state(
     peer_id: u64,
     min_index: u64,
 ) -> Option<RegionExportState> {
-    let control = ExportControl::load(raft, peer_id);
-    load_export_state(raft, peer_id).filter(|state| {
-        control.accepts(state) && state.has_baseline() && state.exported_index >= min_index
-    })
+    if !ExportControl::load(raft, peer_id).is_running() {
+        return None;
+    }
+    load_export_state(raft, peer_id)
+        .filter(|state| state.has_baseline() && state.exported_index >= min_index)
 }
 
 /// Select the baseline with its scan start, and retain only later file

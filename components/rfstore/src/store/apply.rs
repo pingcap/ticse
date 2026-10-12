@@ -4245,14 +4245,12 @@ mod tests {
         ctx.exec_log_term = 1;
 
         // Prepare every request before any apply, including Stop followed by Start.
-        let first_generation = 1_000_000_000_009;
         let requests = [true, true, false, false, true]
             .iter()
             .copied()
             .enumerate()
             .map(|(i, enabled)| {
                 let requested = ExportControl {
-                    generation: first_generation + i as u64,
                     current: if enabled {
                         ExportMode::Running
                     } else {
@@ -4266,13 +4264,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        for ((cs, log_index), expected_generation) in requests.iter().zip([
-            first_generation,
-            first_generation,
-            first_generation + 2,
-            first_generation + 2,
-            first_generation + 4,
-        ]) {
+        for (cs, log_index) in &requests {
             let requested = ExportControl::decode(Some(&cs.property_value));
             ctx.exec_log_index = *log_index;
             let mut applied = cs.clone();
@@ -4296,7 +4288,6 @@ mod tests {
                 ExportControl::decode(shard.get_property(EXPORT_CONTROL_KEY).as_deref());
             assert_eq!(kv_control, ExportControl::load(&engines.raft, 1));
             assert_eq!(kv_control.is_running(), requested.is_running());
-            assert_eq!(kv_control.generation, expected_generation);
         }
 
         // Recovery starts with metadata already preprocessed through the final Start.

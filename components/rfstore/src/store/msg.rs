@@ -767,7 +767,6 @@ pub enum CasualMessage {
     },
     RaftLogExportState {
         peer_id: u64,
-        generation: u64,
         update: super::export_state::Published,
     },
     RaftLogExportFailed {

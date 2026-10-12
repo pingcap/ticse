@@ -3028,8 +3028,7 @@ impl PreprocessRef<'_> {
         write_peer_state(ctx.raft_wb, peer_id, &new_region, PeerState::Normal, None);
         *self.preprocessed_region = Some(new_region);
 
-        // Restoring data preserves the target Region's control, not the source's
-        // lifecycle identity in a different Raft log space.
+        // Restoring data preserves the target Region's export control.
         let control = super::export_control::ExportControl::from_meta(self.shard_meta());
         // Set raft term & index.
         let snap = cs.mut_restore_shard();

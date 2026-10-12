@@ -57,7 +57,6 @@ pub(crate) struct ExportAdvance {
     pub(crate) region_id: u64,
     pub(crate) peer_id: u64,
     pub(crate) commit_index: u64,
-    pub(crate) generation: u64,
     pub(crate) cursor: Option<ExportCursor>,
     pub(crate) flush: bool,
 }
@@ -412,7 +411,6 @@ pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
 struct RegionExportProgress {
     region_id: u64,
     peer_id: u64,
-    generation: u64,
     prologue: Option<(RaftLogBaseline, u64)>,
     exported_index: u64,
     dependencies: BTreeMap<(u32, u64), u64>,
@@ -633,7 +631,6 @@ impl PreparedPublication {
                 progress.region_id,
                 CasualMessage::RaftLogExportState {
                     peer_id: progress.peer_id,
-                    generation: progress.generation,
                     update: Published {
                         prologue: progress.prologue.clone(),
                         segment_id,
@@ -785,15 +782,13 @@ impl RaftLogExportRunner {
             return Err(crate::Error::RegionNotFound(advance.region_id, None));
         };
         let region = region_from_shard_meta(&shard_meta);
-        let mut cursor = advance.cursor.filter(|cursor| {
-            cursor.generation == advance.generation && cursor.epoch_version == shard_meta.ver
-        });
+        let mut cursor = advance
+            .cursor
+            .filter(|cursor| cursor.epoch_version == shard_meta.ver);
         if let Some(observed) = self
             .exported_indexes
             .get(&advance.peer_id)
-            .filter(|cursor| {
-                cursor.generation == advance.generation && cursor.epoch_version == shard_meta.ver
-            })
+            .filter(|cursor| cursor.epoch_version == shard_meta.ver)
         {
             match cursor.as_mut() {
                 Some(cursor) => {
@@ -849,7 +844,6 @@ impl RaftLogExportRunner {
                     RegionExportProgress {
                         region_id: advance.region_id,
                         peer_id: advance.peer_id,
-                        generation: advance.generation,
                         prologue: None,
                         exported_index,
                         dependencies: BTreeMap::new(),
@@ -858,7 +852,6 @@ impl RaftLogExportRunner {
                 )
             });
         buffered.progress.peer_id = advance.peer_id;
-        buffered.progress.generation = advance.generation;
         if let Some(prologue) = prologue {
             if buffered
                 .progress

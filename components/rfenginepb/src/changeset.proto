@@ -121,9 +121,7 @@ message RegionExportState {
     uint64 exported_index = 3;
     repeated FileDependency dependency_objects = 4;
     uint64 end_segment_id = 5;
-    reserved 6;
-    // Opaque Raft control generation captured when this export state was created.
-    uint64 generation = 7;
+    reserved 6, 7;
 }
 
 // Opaque snapshot selected by its Raft log index.

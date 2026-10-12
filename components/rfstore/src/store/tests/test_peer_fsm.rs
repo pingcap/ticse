@@ -3276,7 +3276,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
 
     for (case_name, expect_skip_ids) in cases {
         let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
-        let control = export_control::ExportControl::default().transition(true, 4);
+        let control = export_control::ExportControl::default().transition(true);
         fsm.peer
             .mut_store()
             .shard_meta
@@ -3379,8 +3379,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
                         )
                         .as_deref(),
                     );
-                    assert!(inherited.is_running());
-                    assert_eq!(inherited.generation, 4);
+                    assert_eq!(inherited, control);
                 }
                 assert_eq!(pending_split.cs.get_sequence(), entry_index, "{case_name}");
                 assert_eq!(

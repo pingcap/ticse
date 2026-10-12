@@ -503,13 +503,12 @@ Why persistence is split.
 Per-Region committed-log export.
 - One store-level worker exports Regions enabled through Raft. Control lives in
   the `raft-log-export-control` shard property; missing control means Stopped.
-  The TiKV worker allocates one opaque generation for a keyspace control
-  operation and reuses it across Store batches and retries. A mode change clears
-  progress in the same persisted batch. Metadata replay uses change-set sequence,
-  not generation ordering.
+  Control requests carry only the requested mode. A mode change clears progress
+  in the same persisted batch. Repeated requests preserve progress and any stop
+  reason. Metadata replay uses change-set sequence.
 - Rfstore owns the full `RegionExportState`, its join, gossip, and backup request
   scheduling. The exporter retains only an exported-index cursor scoped by peer,
-  generation, initial snapshot index and baseline range version, plus the entries
+  initial snapshot index and baseline range version, plus the entries
   and new dependencies belonging to its current work. It generates each prologue
   (initial snapshot and segment filter lower bound) together, using its last
   published segment ID; before the first publication the filter starts at 1.
@@ -523,7 +522,7 @@ Per-Region committed-log export.
   processing, rfstore prepares advances from current metadata and recovered export
   state, without a separate startup protocol. Leadership changes reconsider the
   last durable boundary. Advances follow the batch's state notifications.
-  A missing baseline for the current generation/range requires a new baseline;
+  A missing baseline for the current range requires a new baseline;
   initial flush and the metadata's commit must be durable before it is generated.
 - The exporter retains fetched Raft `Entry` objects until freezing them into
   immutable compressed data-file bytes. Each Region is an independently
@@ -557,8 +556,8 @@ Per-Region committed-log export.
   but cannot recover truncation ahead of its export progress. Updating export
   state also retries truncation waiting on that fence, using the already computed
   state rather than reading it back.
-- Within a Running generation, join selects a complete prologue by its initial
-  snapshot index. Equal-index ties select one complete candidate deterministically.
+- While Running, join selects a complete prologue by its initial snapshot index.
+  Equal-index ties select one complete candidate deterministically.
   Exported index and segment filter upper bound independently take their maxima.
   Segment bounds are nonzero inclusive filters, not object-existence markers.
   File dependencies keep their highest referencing entry index; join unions
@@ -571,6 +570,32 @@ Per-Region committed-log export.
 - Any local Peer, including a follower, may install and broadcast state.
   Leadership selects automatic export work, not ownership of export state.
   Planned leader transfer also joins progress before acknowledging the transfer.
+- Repeated Enable/Disable safety follows from admission and data integrity being
+  independent. Each installed state has a complete prologue and published logs
+  and dependencies through its exported index. Disabling export clears local
+  progress and buffers, but does not modify those immutable recovery objects.
+  Thus a previously completed state remains a valid recovery description through
+  any number of toggles. Stopped Peers reject publications and gossip; Running
+  Peers may join a previously completed state using the ordinary state join.
+  After clearing progress, export can either resume a received complete state
+  or construct a new prologue from durable, initial-flushed metadata.
+  Publication deltas without a prologue require an installed complete state;
+  otherwise they are discarded. Clear notifications precede subsequent advances,
+  so new work cannot skip entries using a cleared cursor or buffer. A fresh
+  prologue requires durable enabling metadata, and its publication exports
+  through that commit boundary. Publications prepared before Disable end before
+  that boundary, so an earlier completion cannot extend the fresh state's replay
+  ceiling. Resumed work uses the received state's complete recovery interval.
+  While Stopped, GC may advance independently; installation still requires the
+  joined state to cover current truncation. Snapshot restore applies the same
+  coverage rule, and range versions continue to select reusable export cursors.
+  See [`export_state.rs`](src/store/export_state.rs) and the exporter's
+  [`prepare_export`](src/store/worker/raft_log_export.rs).
+  Do not bind export progress to Enable/Disable operation tokens or toggle
+  counters: they enforce no additional recovery invariant. Keep admission in the
+  Raft mode and integrity in the prologue, contiguous logs, dependencies and
+  truncation coverage. Any additional rejection rule must identify a concrete
+  violation of those data invariants.
 - The complete dependency set is the union of incremental `dependency_objects`
   and files referenced by the baseline snapshot. File IDs retain their original
   cluster identity. External services own object retention and GC; the exporter

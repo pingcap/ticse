@@ -3505,12 +3505,6 @@ impl StatusServer {
             Ok(request) => request,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };
-        if request.generation == 0 {
-            return Ok(make_response(
-                StatusCode::BAD_REQUEST,
-                "Control generation must be non-zero",
-            ));
-        }
         if let Err(response) = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id) {
             return Ok(response);
         }
@@ -3519,7 +3513,6 @@ impl StatusServer {
             ctx.router.clone(),
             &request.regions,
             enabled,
-            request.generation,
         )
         .await;
         let results: Vec<_> = results

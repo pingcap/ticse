@@ -169,7 +169,6 @@ impl RangeOperation for BackupOperation {
 
 struct ControlOperation {
     enabled: bool,
-    generation: u64,
 }
 
 #[async_trait]
@@ -188,13 +187,8 @@ impl RangeOperation for ControlOperation {
             "/committed-log/disable"
         };
         let response = async {
-            let body = request_store(
-                context,
-                store,
-                path,
-                &control_request(context, self.generation, regions),
-            )
-            .await?;
+            let body =
+                request_store(context, store, path, &control_request(context, regions)).await?;
             let results =
                 serde_json::from_slice::<Vec<(u64, std::result::Result<(), Vec<u8>>)>>(&body)
                     .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
@@ -260,11 +254,7 @@ pub async fn set_export_enabled(
     enabled: bool,
     timeout: Duration,
 ) -> Result<Vec<u64>> {
-    let generation = pd.get_tso().await?.into_inner();
-    let operation = ControlOperation {
-        enabled,
-        generation,
-    };
+    let operation = ControlOperation { enabled };
     Ok(request_keyspace(pd, keyspace_id, timeout, &operation)
         .await?
         .into_iter()
@@ -274,12 +264,10 @@ pub async fn set_export_enabled(
 
 fn control_request(
     context: &RequestContext,
-    generation: u64,
     regions: &[metapb::Region],
 ) -> CommittedLogControlRequest {
     CommittedLogControlRequest {
         cluster_id: context.cluster_id,
-        generation,
         regions: regions
             .iter()
             .map(CommittedLogBackupRegion::from_region)

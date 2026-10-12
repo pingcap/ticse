@@ -50,9 +50,6 @@ pub struct CommittedLogBackupRequest {
 pub struct CommittedLogControlRequest {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
-    /// Opaque lifecycle generation allocated once for the whole control
-    /// operation.
-    pub generation: u64,
     /// Regions whose committed-log export mode must change.
     pub regions: Vec<CommittedLogBackupRegion>,
 }
