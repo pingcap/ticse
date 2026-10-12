@@ -539,7 +539,10 @@ Why:
   before lock resolution.
   Capture copies LOCK_CF before WRITE_CF and EXTRA_CF (§6.1 lock removal
   order); copying LOCK_CF last can drop both the lock and the record of a
-  commit that lands between the copies.
+  commit that lands between the copies. It must not skip a memtable by its
+  length counter either: Crossbeam's counter is `Relaxed`, so a capture can
+  see LOCK_CF emptied by a commit yet a stale empty WRITE_CF. Only skiplist
+  traversal orders the copies.
   Restore insertion must preserve tombstones so an old immutable value cannot
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
