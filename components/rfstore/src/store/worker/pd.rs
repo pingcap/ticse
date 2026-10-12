@@ -744,9 +744,16 @@ fn cmek_auto_rotate_min_rotation_period() -> Duration {
     CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD
 }
 
-/// Holds a max ts sync task while the failpoint is enabled. Unlike a `pause`
-/// action, it does not block the PD worker pool.
+/// Holds a max ts sync task while the failpoint `fp` is enabled, and evaluates
+/// `update_max_ts_paused` once when the task starts to wait, so tests can know
+/// that it has arrived. Unlike a `pause` action, it does not block the PD
+/// worker pool.
+#[cfg(feature = "failpoints")]
 async fn pause_update_max_ts(fp: &str) {
+    if fail::eval(fp, |_| ()).is_none() {
+        return;
+    }
+    fail_point!("update_max_ts_paused");
     while fail::eval(fp, |_| ()).is_some() {
         let _ = GLOBAL_TIMER_HANDLE
             .delay(Instant::now() + Duration::from_millis(10))
@@ -2777,11 +2784,13 @@ impl PdRunner {
         let concurrency_manager = self.concurrency_manager.clone();
         let tag = PeerTag::new(self.store_id, RegionIdVer::new(region_id, 0));
         let f = async move {
+            #[cfg(feature = "failpoints")]
             pause_update_max_ts("pause_update_max_ts_before_get_tso").await;
             let mut success = false;
             while txn_ext.max_ts_sync_status.load(Ordering::SeqCst) == initial_status {
                 match pd_client.get_tso().await {
                     Ok(ts) => {
+                        #[cfg(feature = "failpoints")]
                         pause_update_max_ts("pause_update_max_ts_after_get_tso").await;
                         if let Err(e) =
                             concurrency_manager.update_max_ts(ts, "pd_runner_update_max_ts")

@@ -180,6 +180,7 @@ fn test_prewrite_after_merge_waits_for_max_ts_resync(#[case] mode: CommitMode) {
     test_util::init_log_for_test();
     let pause_before_get_tso_fp = "pause_update_max_ts_before_get_tso";
     let pause_after_get_tso_fp = "pause_update_max_ts_after_get_tso";
+    let sync_paused_fp = "update_max_ts_paused";
     let sync_finished_fp = "update_max_ts_finished";
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
@@ -224,9 +225,21 @@ fn test_prewrite_after_merge_waits_for_max_ts_resync(#[case] mode: CommitMode) {
     }
 
     // Move the target leader, and hold its become-leader sync after it gets a
-    // TSO.
+    // TSO. Wait until the sync arrives there, so its TSO is older than the
+    // timestamps below.
+    let paused_syncs = count_failpoint(sync_paused_fp);
     fail::cfg(pause_after_get_tso_fp, "return").unwrap();
     cluster.transfer_leader(target_id, find_peer(&target, target_store).unwrap().clone());
+    assert!(
+        try_wait(|| paused_syncs.load(Ordering::SeqCst) >= 1, 5),
+        "become-leader max ts sync not paused"
+    );
+    assert_eq!(
+        paused_syncs.load(Ordering::SeqCst),
+        1,
+        "unexpected max ts sync, a leader may have changed"
+    );
+    fail::remove(sync_paused_fp);
     let txn_ext = cluster.get_txn_ext(target_id).unwrap();
     assert!(!txn_ext.is_max_ts_synced());
 
@@ -256,12 +269,7 @@ fn test_prewrite_after_merge_waits_for_max_ts_resync(#[case] mode: CommitMode) {
     // Let the become-leader sync finish. It is the only sync that can finish
     // now. It started before the merge, so it must not mark the merged region
     // synced, and the prewrite must be rejected.
-    let finished_syncs = Arc::new(AtomicUsize::new(0));
-    let finished_syncs_clone = finished_syncs.clone();
-    fail::cfg_callback(sync_finished_fp, move || {
-        finished_syncs_clone.fetch_add(1, Ordering::SeqCst);
-    })
-    .unwrap();
+    let finished_syncs = count_failpoint(sync_finished_fp);
     fail::remove(pause_after_get_tso_fp);
     assert!(
         try_wait(|| finished_syncs.load(Ordering::SeqCst) >= 1, 5),
@@ -314,6 +322,17 @@ fn test_prewrite_after_merge_waits_for_max_ts_resync(#[case] mode: CommitMode) {
 enum CommitMode {
     OnePc,
     AsyncCommit,
+}
+
+/// Counts the evaluations of the failpoint `name` from now on.
+fn count_failpoint(name: &str) -> Arc<AtomicUsize> {
+    let count = Arc::new(AtomicUsize::new(0));
+    let count_clone = count.clone();
+    fail::cfg_callback(name, move || {
+        count_clone.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+    count
 }
 
 fn wait_max_ts_synced(cluster: &ServerCluster, region_id: u64) -> bool {
