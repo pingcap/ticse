@@ -31,7 +31,7 @@ use tikv::{
     coprocessor::dag::TikvStorage,
     storage::{
         Scanner,
-        config::DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        config::StorageRuntimeConfig,
         mvcc::CloudReader,
         txn::{CloudStore, CloudStoreScanner},
     },
@@ -182,7 +182,7 @@ fn test_tikv_storage_reused_scanner_updates_load_commit_ts() {
         TsSet::Empty,
         true,
         false,
-        Default::default(),
+        StorageRuntimeConfig::default(),
     );
     let mut storage = TikvStorage::new(store, false);
 
@@ -376,7 +376,7 @@ fn test_backward_cloud_store_scanner_returns_put_commit_ts_below_many_locks() {
         false,
         false,
         true,
-        DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        StorageRuntimeConfig::default(),
     )
     .unwrap();
     let (actual_key, entry) = scanner.next_entry().unwrap().unwrap();
@@ -480,7 +480,7 @@ fn test_cloud_store_scanner_commit_ts_ignores_lock_and_rollback() {
             false,
             false,
             true,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
 

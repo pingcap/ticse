@@ -10,7 +10,7 @@ use kvengine::{SnapAccess, WRITE_CF};
 use pd_client::PdClient;
 use rfstore::store::RegionSnapshot;
 use test_cloud_server::{ServerCluster, alloc_node_id, must_wait};
-use tikv::storage::{CloudStore, Scanner, Store as _};
+use tikv::storage::{CloudStore, Scanner, Store as _, config::StorageRuntimeConfig};
 use tikv_util::{config::ReadableSize, info};
 use txn_types::{Key, TsSet};
 
@@ -115,7 +115,7 @@ fn cloud_store_async_get(b: &mut Bencher<'_>, options: &(usize, bool, SnapAccess
             TsSet::Empty,
             true,
             false,
-            Default::default(),
+            StorageRuntimeConfig::default(),
         );
         if use_async {
             block_on(async move {
