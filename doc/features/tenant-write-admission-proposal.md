@@ -7,6 +7,12 @@ Admission 位于 TxnFile 转换之后、scheduler latch 之前；Raft IO fairnes
 leader/follower 持久化队列的租户公平。本方案不改变 Raft 日志顺序、持久化语义，
 也不试图在 TiKV 内提高实例或云盘的物理带宽。
 
+当前 PR 已实现实验性静态 ceiling 与诊断；动态 ceiling、独立保证账本
+和资源保留的具体初值、收缩、恢复与 Regulated 规则见
+[`dynamic-tenant-write-admission.md`](dynamic-tenant-write-admission.md)。
+本文件保留策略背景和公共 follower 的总体边界，未实现的 guarantee
+不能被理解为当前已经可兑现的服务份额。
+
 三台 8C TiKV 的 256 KiB 复现中，offender 平稳完成 38.99 MiB/s 时，victim
 服务 P99 为 21.2 ms；平稳目标提高到约 42 MiB/s 后开始出现明显尾延迟。
 当前 Store-wide Auto 的整段 offender 完成吞吐降到 37.88 MiB/s，victim P99 却为
@@ -20,8 +26,9 @@ leader/follower 持久化队列的租户公平。本方案不改变 Raft 日志�
 沿用当前相对成本 C = B + αK + β，策略速率单位为 cost/s，不把它直接等同于
 逻辑 payload MiB/s 或物理盘吞吐。Store 有经压力反馈得到的有效预算 R；
 每个受控 keyspace i 有显式配置的最大速率 ceiling C_i、最低服务份额
-guarantee G_i，以及最大突发 credit B_i。第一阶段通过配置中心下发受控
-keyspace 的策略，其他 keyspace 保持当前默认行为；不在数据面根据短时流量
+guarantee G_i，以及最大突发 credit B_i。通过配置中心下发受保护
+keyspace 的策略；动态控制启用后其他 keyspace 以零 guarantee 和默认权重
+参与受总额度约束的弹性分配。不在数据面根据短时流量
 自动给某个租户贴“offender”标签。
 策略校验要求 `0 <= G_i <= C_i`、`B_i >= 0`，并明确未配置租户的默认
 ceiling、权重和内存上限；任何策略更新都不能重置已经产生的 token 债务。
@@ -63,7 +70,8 @@ follower 的剩余容量。后续阶段由 follower 周期性发布带 TTL 的�
 
 ## 指标与归因
 
-本 PR 先补齐当前 Auto 最缺的可观测性，保持 admission 逻辑不变：
+当前 PR 已补齐以下归因指标，并新增默认空列表的静态 tenant ceiling；
+独立 guarantee 与动态策略仍需随对应机制补齐状态指标：
 
 | 指标 | 含义与使用方式 |
 | --- | --- |

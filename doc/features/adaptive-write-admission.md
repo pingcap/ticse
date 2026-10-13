@@ -1,8 +1,9 @@
 # Adaptive foreground write admission (experimental)
 
 CSE can bound foreground writes before scheduler latches, using one adaptive
-Store budget and equal-cost service across active keyspaces. It does not configure
-per-tenant throughput or claim physical disk IO isolation. The default is **off**.
+Store budget and equal-cost service across active keyspaces. Optional static
+keyspace ceilings pace foreground grants; they do not provide a minimum service
+guarantee or physical disk IO isolation. The default is **off**.
 
 ```toml
 [storage.write-admission]
@@ -161,6 +162,9 @@ The Store-wide `resources` gauge also exposes a token-blocked reserved head's
 presence, keyspace ID, cost and age. These observations do not change admission
 policy. The proposed tenant ceiling, guarantee and burst policy is described in
 [`tenant-write-admission-proposal.md`](tenant-write-admission-proposal.md).
+The dynamic IO-feedback algorithm and independent guarantee accounting are
+specified in [`dynamic-tenant-write-admission.md`](dynamic-tenant-write-admission.md);
+they are proposed extensions, not behavior of the current static ceiling.
 Configured ceiling rate, burst capacity and current tokens are exported as
 `tikv_storage_write_admission_tenant_ceiling{keyspace_id,kind}`. Grant timing
 comes from `tikv_storage_write_admission_work_total{stage="admitted"}` when
