@@ -1583,6 +1583,7 @@ mod tests {
                 .build()
                 .unwrap();
             options.bounded_memory_store = memory_store;
+            options.memory_limiter = Some(tikv_util::memory::MemoryLimiter::new(16, None));
             let mgr =
                 IaManager::new(options, fs.clone(), None, runtime.handle().clone().into()).unwrap();
             let cache = VectorIndexCache::new(

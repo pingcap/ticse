@@ -23,6 +23,7 @@ use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
     config::{AbsoluteOrPercentSize, GIB, ReadableSize},
     deadline::Deadline,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     sys::disk,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
@@ -252,6 +253,8 @@ pub struct IaManagerOptions {
     pub main_store_paths: Vec<PathBuf>,
     /// Bound shared payload backing when main_store_paths is empty.
     pub bounded_memory_store: bool,
+    /// Shared request and segment budget; memory storage requires this limiter.
+    pub memory_limiter: Option<MemoryLimiter>,
     pub segment_size: i64,
 
     /// The minimum interval to update "freq" counter in queue.
@@ -327,12 +330,6 @@ impl IaManagerOptions {
         Ok(capacity)
     }
 
-    /// Read-buffer admission budget derived from the configured small queue.
-    pub fn remote_read_memory_capacity(&self) -> Result<u64> {
-        IaManagerCore::calc_local_segment_memory_cap_for_small_queue(self, self.mem_cap.load())
-            .map(|cap| cap as u64)
-    }
-
     fn main_queue_max_cap(
         &self,
         total: u64,
@@ -398,7 +395,21 @@ impl IaManager {
         validate_cache_capacity_ratio(opts.cache_cap_to_total_data_size_ratio.load())?;
         validate_cache_capacity_shrink_step(opts.cache_capacity_shrink_step.load())?;
         let memory_store_capacity = if opts.bounded_memory_store {
-            Some(opts.memory_store_capacity()?)
+            let capacity = opts.memory_store_capacity()?;
+            let budget = opts.memory_limiter.as_ref().ok_or_else(|| {
+                Error::IaMgr("memory store requires a shared memory limiter".into())
+            })?;
+            let minimum = (opts.segment_size as u64).saturating_mul(2);
+            if budget.capacity() < minimum {
+                return Err(Error::IaMgr(
+                    "memory budget cannot hold one segment and its normalization buffer".into(),
+                ));
+            }
+            // Leave runtime headroom for demand reads and request admission.
+            let headroom = minimum
+                .saturating_mul(opts.dfs_concurrency as u64)
+                .min(budget.capacity() / 2);
+            Some(capacity.min(budget.capacity() - headroom))
         } else {
             None
         };
@@ -698,7 +709,8 @@ impl IaManagerCore {
             } else {
                 None
             };
-            let (data, memory_permit, _reservation) = self
+            let prefetch = prefetch_permit.is_some();
+            let remote = self
                 .read_segment_from_remote(
                     ident,
                     ftype,
@@ -706,11 +718,26 @@ impl IaManagerCore {
                     deadline,
                     dfs,
                     charge_ia_remote_read,
+                    prefetch,
                 )
-                .await?;
+                .await;
+            let (data, memory_permit, mut reservation) = match remote {
+                Err(Error::MemoryLimitExceeded(_)) if prefetch => {
+                    crate::metrics::ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL
+                        .with_label_values(&["prefetch_skipped"])
+                        .inc();
+                    return Ok(());
+                }
+                result => result?,
+            };
             let (data, admission_result) = if let Some(cache_limiter) = &self.memory_store_limiter {
                 if data.len() as u64 != ident.size() {
                     return Err(Error::InvalidFileSize);
+                }
+                let backing = reservation.as_mut().unwrap().take_backing();
+                let available = cache_limiter.available_permits();
+                if !prefetch && available < data.len() {
+                    self.reclaim_memory((data.len() - available) as u64).await?;
                 }
                 let cache_permit = match prefetch_permit {
                     Some(permit) => Ok(permit),
@@ -720,7 +747,7 @@ impl IaManagerCore {
                 };
                 match cache_permit {
                     Ok(cache_permit) => {
-                        let data = SegmentBytesOwner::wrap(data, cache_permit, true);
+                        let data = SegmentBytesOwner::wrap(data, cache_permit, backing, true);
                         drop(memory_permit);
                         self.segments.set_segment_data(
                             ident,
@@ -736,7 +763,10 @@ impl IaManagerCore {
                         crate::metrics::ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL
                             .with_label_values(&["cache_bypass"])
                             .inc();
-                        (SegmentBytesOwner::wrap(data, memory_permit, false), Ok(()))
+                        (
+                            SegmentBytesOwner::wrap(data, memory_permit, backing, false),
+                            Ok(()),
+                        )
                     }
                 }
             } else {
@@ -779,6 +809,34 @@ impl IaManagerCore {
         Ok(())
     }
 
+    /// Reclaim cache references under memory pressure. Pinned readers retain
+    /// their charges; reclamation never waits for them. Disk caches are
+    /// untouched.
+    pub async fn reclaim_memory(&self, bytes: u64) -> Result<()> {
+        if self.opts.bounded_memory_store {
+            self.fifo.reclaim_memory(bytes).await?;
+        }
+        Ok(())
+    }
+
+    async fn acquire_segment_memory(
+        &self,
+        bytes: u64,
+        prefetch: bool,
+    ) -> Result<MemoryLimiterGuard> {
+        let limiter = self.opts.memory_limiter.as_ref().unwrap();
+        match limiter.acquire(bytes) {
+            Ok(guard) => Ok(guard),
+            Err(exceeded) => {
+                if prefetch || bytes > limiter.capacity() {
+                    return Err(Error::MemoryLimitExceeded(exceeded));
+                }
+                self.reclaim_memory(exceeded).await?;
+                limiter.acquire(bytes).map_err(Error::MemoryLimitExceeded)
+            }
+        }
+    }
+
     async fn read_segment_from_remote(
         &self,
         ident: FileSegmentIdent,
@@ -787,6 +845,7 @@ impl IaManagerCore {
         deadline: Option<Deadline>,
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
+        prefetch: bool,
     ) -> Result<(Bytes, OwnedSemaphorePermit, Option<SegmentReadReservation>)> {
         let permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
@@ -813,10 +872,13 @@ impl IaManagerCore {
         // InMem segment, so concurrent reads cannot accumulate unbounded Bytes
         // while waiting for S3-FIFO to move data into the main store.
         let memory_permit = self.acquire_remote_read_memory(ident).await?;
-        let reservation = self
-            .memory_store_limiter
-            .as_ref()
-            .map(|_| SegmentReadReservation::new(ident.size()));
+        let reservation = if self.opts.bounded_memory_store {
+            let source = self.acquire_segment_memory(ident.size(), prefetch).await?;
+            let backing = self.acquire_segment_memory(ident.size(), prefetch).await?;
+            Some(SegmentReadReservation::new(ident.size(), source, backing))
+        } else {
+            None
+        };
         // Keep the same deadline semantics as `acquire_concurrency_permit`: the
         // wait itself is not wrapped in a timeout; callers observe deadline
         // expiration at the next checkpoint after the permit is acquired.
@@ -1626,7 +1688,15 @@ pub mod tests {
     };
 
     fn memory_store_manager(runtime: &tokio::runtime::Runtime, fs: Arc<dyn Dfs>) -> IaManager {
-        let options = IaManagerOptionsBuilder::default()
+        memory_store_manager_with_budget(runtime, fs, MemoryLimiter::new(16, None))
+    }
+
+    fn memory_store_manager_with_budget(
+        runtime: &tokio::runtime::Runtime,
+        fs: Arc<dyn Dfs>,
+        budget: MemoryLimiter,
+    ) -> IaManager {
+        let mut options = IaManagerOptionsBuilder::default()
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions {
                     paths: vec![],
@@ -1643,7 +1713,109 @@ pub mod tests {
             .freq_update_interval(Duration::ZERO)
             .build()
             .unwrap();
+        options.memory_limiter = Some(budget);
         IaManager::new(options, fs, None, runtime.handle().clone().into()).unwrap()
+    }
+
+    #[test]
+    fn test_memory_store_shared_budget_reclaims_and_keeps_pinned_bytes_charged() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let budget = MemoryLimiter::new(6, None);
+        let mgr = memory_store_manager_with_budget(&runtime, fs.clone(), budget.clone());
+        runtime.block_on(async {
+            // Requests and cache payload compete for the same six-byte pool.
+            let request = budget.acquire(3).unwrap();
+            let mut pinned = None;
+            for id in 1..=12 {
+                fs.create(id, Bytes::from_static(b"x"), Options::default())
+                    .await
+                    .unwrap();
+                let mut buf = [0];
+                let mut read = ReadAt::new(&mut buf, 0, id == 12);
+                mgr.read_segment(
+                    FileSegmentIdent::new(id, 0, 1),
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut read,
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+                if id == 12 {
+                    pinned = read.segment_handle.take();
+                }
+                assert_eq!(buf, [b'x']);
+                assert!(budget.used() <= budget.capacity());
+            }
+            mgr.reclaim_memory(100).await.unwrap();
+            assert_eq!(budget.used(), 4);
+            drop(request);
+            assert_eq!(budget.used(), 1);
+            drop(pinned);
+            assert_eq!(budget.used(), 0);
+        });
+    }
+
+    #[test]
+    fn test_memory_store_reserves_copy_before_get_and_recovers_after_pressure() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let budget = MemoryLimiter::new(6, None);
+        let mgr = memory_store_manager_with_budget(&runtime, fs.clone(), budget.clone());
+        runtime.block_on(async {
+            let request = budget.acquire(5).unwrap();
+            let ident = FileSegmentIdent::new(1, 0, 1);
+            // The missing object would fail with an IO error if GET were issued.
+            let mut buf = [0];
+            let result = mgr
+                .read_segment(
+                    ident,
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut ReadAt::new(&mut buf, 0, false),
+                    None,
+                    true,
+                )
+                .await;
+            assert!(matches!(result, Err(Error::MemoryLimitExceeded(1))));
+            assert_eq!(budget.used(), 5);
+            mgr.read_segment(
+                ident,
+                FileType::Sst,
+                None,
+                None,
+                &mut ReadAt::new(&mut [], 0, false),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(budget.used(), 5);
+            assert!(!mgr.segments.contains(ident));
+            drop(request);
+            fs.create(1, Bytes::from_static(b"x"), Options::default())
+                .await
+                .unwrap();
+            mgr.read_segment(
+                ident,
+                FileType::Sst,
+                None,
+                None,
+                &mut ReadAt::new(&mut buf, 0, false),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(buf, [b'x']);
+            assert_eq!(budget.used(), 1);
+            mgr.reclaim_memory(1).await.unwrap();
+            assert_eq!(budget.used(), 0);
+        });
     }
 
     #[test]
@@ -1875,7 +2047,7 @@ pub mod tests {
             .unwrap();
         runtime.block_on(async {
             for id in 1..=128 {
-                let mut read = ReadAt::new(&mut [], 0, false);
+                let mut read = ReadAt::new(&mut [], 0, true);
                 assert!(matches!(
                     mgr.read_segment(
                         FileSegmentIdent::new(id, 0, 1),
@@ -2055,6 +2227,7 @@ pub mod tests {
             .build()
             .unwrap();
         options.bounded_memory_store = bounded_memory_store;
+        options.memory_limiter = Some(MemoryLimiter::new(4096, None));
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -2075,6 +2248,9 @@ pub mod tests {
             while mgr.core.dfs_concurrency.available_permits() != concurrency
                 || mgr.core.local_segment_memory_limiter.available_permits() != memory
                 || mgr.remote_read_total_bytes_consumed() != charged
+                || (charged == 0
+                    && mgr.opts.bounded_memory_store
+                    && mgr.opts.memory_limiter.as_ref().unwrap().used() != 0)
             {
                 tokio::task::yield_now().await;
             }
@@ -2156,6 +2332,9 @@ pub mod tests {
                     64
                 );
                 assert_eq!(mgr.remote_read_total_bytes_consumed(), 64);
+                if bounded_memory_store {
+                    assert_eq!(mgr.opts.memory_limiter.as_ref().unwrap().used(), 128);
+                }
                 assert_eq!(fs.dropped.load(Ordering::SeqCst), cancelled);
 
                 let mut retry = Box::pin(mgr.read_segment(

@@ -1534,9 +1534,13 @@ Why:
   follows every `Bytes` slice and reader through promotion and eviction.
   Its capacity includes both queue targets plus one largest legal incoming
   item, so filling both queues does not prevent insertion-driven eviction.
-  Demand reads can bypass full cache admission using a separate read pool;
-  speculative prefetch reserves cache space first or skips the GET. Admission
-  never waits for pinned reader bytes. Main residence does not imply disk
+  A worker-supplied memory limiter additionally shares actual payload admission
+  with requests: source and normalization buffers reserve before GET, and the
+  normalized backing keeps its charge until the last reader drops. Cache
+  admission leaves bounded demand headroom within that shared budget. Demand
+  reads reclaim FIFO references once, then bypass full cache admission or fail
+  fast if memory remains pinned. Speculative prefetch skips instead of reclaiming.
+  Queue targets are not summed into a startup reservation. Main residence does not imply disk
   backing for mmap/cache validity. These capacities require restart.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain

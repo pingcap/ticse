@@ -573,6 +573,7 @@ impl IaManagerOptionsBuilder {
         };
         let options = IaManagerOptions {
             bounded_memory_store: self.bounded_memory_store,
+            memory_limiter: None,
             mem_cap: mem_cap.into(),
             disk_cap: disk_cap.into(),
             main_store_paths,

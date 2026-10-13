@@ -111,6 +111,17 @@ impl S3FifoHandle {
         Ok(())
     }
 
+    /// Drop entries up to the requested logical byte count (rounded to whole
+    /// segments), even if readers pin backing.
+    pub(crate) async fn reclaim_memory(&self, bytes: u64) -> Result<()> {
+        let (done, wait) = tokio::sync::oneshot::channel();
+        self.task_tx
+            .send(FifoTask::ReclaimMemory { bytes, done })
+            .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))?;
+        wait.await
+            .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))
+    }
+
     pub(crate) fn trim_to_capacity(&self) -> Result<()> {
         self.task_tx
             .send(FifoTask::TrimToCapacity)
@@ -156,6 +167,10 @@ enum FifoTask {
         insert_main: bool,
     },
     TrimToCapacity,
+    ReclaimMemory {
+        bytes: u64,
+        done: tokio::sync::oneshot::Sender<()>,
+    },
     FinishRestore(Arc<AtomicBool>),
     SavedToMainStore(FileSegmentIdent, Arc<()> /* task counter */),
     Stop,
@@ -178,6 +193,10 @@ impl fmt::Debug for FifoTask {
                 .field("insert_main", insert_main)
                 .finish(),
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
+            FifoTask::ReclaimMemory { bytes, .. } => f
+                .debug_struct("ReclaimMemory")
+                .field("bytes", bytes)
+                .finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
             FifoTask::SavedToMainStore(ident, _) => f
                 .debug_struct("SavedToMainStore")
@@ -244,6 +263,10 @@ impl S3Fifo {
                     debug!("read"; "ident" => %ident, "pos" => ?pos);
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
+                FifoTask::ReclaimMemory { bytes, done } => {
+                    self.reclaim_memory(bytes);
+                    let _ = done.send(());
+                }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
                 FifoTask::SavedToMainStore(ident, _task_counter) => {
                     self.post_move_item_to_store(ident);
@@ -311,6 +334,26 @@ impl S3Fifo {
         }
         self.queue_state.insert_main(ident);
         self.trim_main_queue();
+    }
+
+    fn reclaim_memory(&mut self, mut bytes: u64) {
+        assert!(self.segment_data_ctx.bounded_memory_store);
+        let mut removals = Vec::new();
+        while bytes > 0 {
+            let item = self
+                .queue_state
+                .main_queue
+                .pop_with_zero_freq()
+                .or_else(|| self.queue_state.small_queue.pop_with_zero_freq());
+            let Some((ident, _)) = item else {
+                break;
+            };
+            bytes = bytes.saturating_sub(ident.size());
+            self.evict_item(ident, &mut removals);
+        }
+        self.spawn_remove_from_main_store_batch(removals);
+        crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
+            .set(self.queue_state.main_queue_total_size());
     }
 
     fn trim_to_capacity(&mut self) {

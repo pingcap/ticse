@@ -269,7 +269,14 @@ impl SnapAccess {
         if matches!(ctx.ia_ctx, IaCtx::Disabled(_)) {
             tables_size += estimate_tables_size_from_snapshot(snap, ctx.prepare_type);
         }
-        let mem_limiter_guard = match memory_limiter.acquire(tables_size as u64) {
+        let mut admission = memory_limiter.acquire(tables_size as u64);
+        if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
+            if tables_size as u64 <= memory_limiter.capacity() {
+                manager.reclaim_memory(*exceeded).await?;
+                admission = memory_limiter.acquire(tables_size as u64);
+            }
+        }
+        let mem_limiter_guard = match admission {
             Ok(guard) => guard,
             Err(exceeded_size) => {
                 warn!("{} memory limit exceeded", tag;

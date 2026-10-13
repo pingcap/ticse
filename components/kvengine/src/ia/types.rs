@@ -134,18 +134,34 @@ impl FileSegmentData {
 }
 
 /// Tracks download reservations, including completed but unreceived results.
-pub(crate) struct SegmentReadReservation(u64);
+pub(crate) struct SegmentReadReservation {
+    bytes: u64,
+    _source: tikv_util::memory::MemoryLimiterGuard,
+    backing: Option<tikv_util::memory::MemoryLimiterGuard>,
+}
 
 impl SegmentReadReservation {
-    pub(crate) fn new(bytes: u64) -> Self {
+    pub(crate) fn new(
+        bytes: u64,
+        source: tikv_util::memory::MemoryLimiterGuard,
+        backing: tikv_util::memory::MemoryLimiterGuard,
+    ) -> Self {
         crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
-        Self(bytes)
+        Self {
+            bytes,
+            _source: source,
+            backing: Some(backing),
+        }
+    }
+
+    pub(crate) fn take_backing(&mut self) -> tikv_util::memory::MemoryLimiterGuard {
+        self.backing.take().unwrap()
     }
 }
 
 impl Drop for SegmentReadReservation {
     fn drop(&mut self) {
-        crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.sub(self.0 as i64);
+        crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.sub(self.bytes as i64);
     }
 }
 
@@ -154,11 +170,17 @@ impl Drop for SegmentReadReservation {
 pub(crate) struct SegmentBytesOwner {
     data: Box<[u8]>,
     _permit: OwnedSemaphorePermit,
+    _budget: tikv_util::memory::MemoryLimiterGuard,
     gauge: prometheus::IntGauge,
 }
 
 impl SegmentBytesOwner {
-    pub(crate) fn wrap(data: Bytes, permit: OwnedSemaphorePermit, cache: bool) -> Bytes {
+    pub(crate) fn wrap(
+        data: Bytes,
+        permit: OwnedSemaphorePermit,
+        budget: tikv_util::memory::MemoryLimiterGuard,
+        cache: bool,
+    ) -> Bytes {
         let gauge = crate::metrics::ENGINE_IA_MEMORY_STORE_BACKING_BYTES
             .with_label_values(&[if cache { "cache" } else { "transient" }]);
         gauge.add(data.len() as i64);
@@ -168,6 +190,7 @@ impl SegmentBytesOwner {
         Bytes::from_owner(Self {
             data,
             _permit: permit,
+            _budget: budget,
             gauge,
         })
     }
@@ -494,6 +517,9 @@ mod tests {
         let data = SegmentBytesOwner::wrap(
             source.slice(100..104),
             quota.clone().try_acquire_many_owned(4).unwrap(),
+            tikv_util::memory::MemoryLimiter::new(4, None)
+                .acquire(4)
+                .unwrap(),
             true,
         );
         let store = Arc::new(LocalMemoryStore::default());
@@ -507,6 +533,9 @@ mod tests {
         let replacement = SegmentBytesOwner::wrap(
             Bytes::from_static(b"next"),
             quota.clone().try_acquire_many_owned(4).unwrap(),
+            tikv_util::memory::MemoryLimiter::new(4, None)
+                .acquire(4)
+                .unwrap(),
             true,
         );
         store.save(1, "segment", replacement).unwrap();

@@ -386,7 +386,16 @@ async fn execute_remote_compaction(
     // for both reading and writing. If the limit is exceeded, returns HTTP 503.
     let memory_limiter = ctx.memory_limiter.clone();
     let request_size = comp_req.input_size * 2;
-    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
+    let mut admission = memory_limiter.acquire(request_size);
+    if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
+        if request_size <= memory_limiter.capacity() {
+            if let Err(err) = manager.reclaim_memory(*exceeded).await {
+                warn!("cache reclamation failed"; "err" => ?err);
+            }
+            admission = memory_limiter.acquire(request_size);
+        }
+    }
+    let mem_limiter_guard = match admission {
         Ok(guard) => guard,
         Err(exceeded_size) => {
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();

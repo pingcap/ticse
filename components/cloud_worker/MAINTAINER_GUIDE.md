@@ -189,8 +189,12 @@ IA enablement (conceptual):
 - `ia-segment-store=memory` selects a bounded code-memory main store at restart;
   `disk` remains the default. Memory mode requires positive static queue caps
   and an absolute `ia.disk-cap`. The main target retains its FIFO meaning.
-  Segment backing (including readers after eviction), read/normalization
-  headroom, and meta-file cache are reserved before deriving request admission.
+  Requests, segment backing (including readers after eviction), and download/
+  normalization buffers share runtime `MemoryLimiter` admission. Only block
+  and metadata caches are reserved upfront. Queue targets may exceed the shared
+  budget; pressure reclaims cache references, skips prefetch, or rejects demand
+  reads with retryable memory errors. Accounting bounds admitted payload and
+  request estimates, not total RSS or untracked decoder/network allocations.
   Metadata and other worker state still use disk; this mode bypasses segment
   IO, and does not provide a wholly disk-independent worker.
 

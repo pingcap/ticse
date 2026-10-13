@@ -366,8 +366,9 @@ fn start_server_impl(
 
     // `memory_upper_threshold` represents the total cop-worker memory budget;
     // subtract `cop_block_cache_size` so the residual MemoryLimiter cap covers
-    // only dynamic in-flight bytes. Without this, block cache + MemoryLimiter
-    // could sum past pod RSS limit and OOM under cop full-scan / checksum.
+    // admitted request and memory-store bytes. Otherwise block cache +
+    // MemoryLimiter could sum past pod RSS limit and OOM under cop full-scan /
+    // checksum.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
     let ia_enabled = config.is_ia_enabled();
@@ -410,7 +411,7 @@ fn start_server_impl(
         "wait_timeout" => ?strict_file_memory_quota_wait_timeout,
     );
 
-    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
+    let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle(), &memory_limiter)
         .expect("create IA context failed");
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
@@ -657,11 +658,13 @@ fn create_ia_ctx(
     config: &Config,
     dfs: Arc<dyn Dfs>,
     runtime: &tokio::runtime::Handle,
+    memory_limiter: &MemoryLimiter,
 ) -> Result<IaCtx, String> {
     if config.is_ia_enabled() {
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
-        let opts = config.ia_manager_options()?;
+        let mut opts = config.ia_manager_options()?;
+        opts.memory_limiter = Some(memory_limiter.clone());
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
@@ -1265,7 +1268,10 @@ impl Config {
             if budget > SysQuota::memory_limit_in_bytes()
                 || reservation
                     .checked_add(self.cop_block_cache_size.0)
-                    .is_none_or(|used| used >= budget)
+                    .is_none_or(|used| {
+                        budget.saturating_sub(used)
+                            < (self.ia.segment_size as u64).saturating_mul(2)
+                    })
             {
                 return Err(
                     "IA memory store leaves no request budget within memory-upper-threshold".into(),
@@ -1294,19 +1300,11 @@ impl Config {
             return Ok(0);
         }
         let opts = self.ia_manager_options()?;
-        let cache = opts
-            .memory_store_capacity()
+        opts.memory_store_capacity()
             .map_err(|err| err.to_string())?;
-        let reads = opts
-            .remote_read_memory_capacity()
-            .map_err(|err| err.to_string())?;
-        // In-flight reads and non-cached reader handles share the read pool.
-        // Allow a second read pool for normalization of shared DFS Bytes into
-        // independent segment allocations. Metadata uses the existing cache.
-        cache
-            .checked_add(reads.checked_mul(2).ok_or("IA read budget overflow")?)
-            .and_then(|n| n.checked_add(self.cop_block_cache_size.0 / 4))
-            .ok_or_else(|| "IA memory budget overflow".into())
+        // Payload and request bytes share runtime admission. Only the independent
+        // metadata cache is reserved upfront, in addition to the block cache.
+        Ok(self.cop_block_cache_size.0 / 4)
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {
@@ -1362,10 +1360,10 @@ mod tests {
             ..Default::default()
         };
         config.validate().unwrap();
-        // Cache 48 MiB + reads/normalization 32 MiB + meta cache 1 MiB.
+        // Only the independent metadata cache is reserved upfront.
         assert_eq!(
             config.ia_memory_reservation().unwrap(),
-            ReadableSize::mb(81).0
+            ReadableSize::mb(1).0
         );
         let serialized = toml::to_string(&config).unwrap();
         let decoded: Config = toml::from_str(&serialized).unwrap();
@@ -1373,7 +1371,8 @@ mod tests {
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(kvengine::dfs::InMemFs::new());
-        let ctx = create_ia_ctx(&config, fs.clone(), runtime.handle()).unwrap();
+        let memory_limiter = MemoryLimiter::new(ReadableSize::mb(123).0, None);
+        let ctx = create_ia_ctx(&config, fs.clone(), runtime.handle(), &memory_limiter).unwrap();
         let IaCtx::Enabled(manager, meta_paths) = ctx else {
             panic!("IA must be enabled")
         };
@@ -1384,7 +1383,7 @@ mod tests {
 
         config.ia_segment_store = IaSegmentStore::Disk;
         assert_eq!(config.ia_memory_reservation().unwrap(), 0);
-        let ctx = create_ia_ctx(&config, fs, runtime.handle()).unwrap();
+        let ctx = create_ia_ctx(&config, fs, runtime.handle(), &memory_limiter).unwrap();
         let IaCtx::Enabled(manager, _) = ctx else {
             panic!("IA must be enabled")
         };
@@ -1401,8 +1400,21 @@ mod tests {
                 .to_string()
                 .contains("absolute")
         );
+        config.ia.disk_cap = ReadableSize::gb(4).into();
+        config.ia.mem_cap = ReadableSize(24 * ReadableSize::gb(1).0 / 10).into();
+        // Queue targets may exceed the actual shared budget, including the
+        // previously rejected 2.4 GiB + 4 GiB configuration.
+        config.validate().unwrap();
+        let ctx = create_ia_ctx(
+            &config,
+            Arc::new(kvengine::dfs::InMemFs::new()),
+            runtime.handle(),
+            &memory_limiter,
+        )
+        .unwrap();
+        drop(ctx);
         config.ia.disk_cap = ReadableSize::mb(32).into();
-        config.memory_upper_threshold = ReadableSize::mb(80).into();
+        config.memory_upper_threshold = ReadableSize::mb(6).into();
         assert!(
             config
                 .validate()
