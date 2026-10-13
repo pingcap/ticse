@@ -585,6 +585,27 @@ impl Config {
             return Err("storage.scheduler-keyspace-fairness requires use-separated-scheduler-pool=true and scheduler-use-tokio=false".into());
         }
         self.write_admission.validate()?;
+        if self.write_admission.dynamic_ceiling.enabled {
+            let policies = &self.write_admission.dynamic_ceiling.tenants;
+            let pending: u128 = policies
+                .iter()
+                .map(|p| p.reserved_pending_bytes.0 as u128)
+                .sum();
+            let inflight: u128 = policies
+                .iter()
+                .map(|p| p.reserved_inflight_bytes.0 as u128)
+                .sum();
+            let slots: u128 = policies.iter().map(|p| p.reserved_slots as u128).sum();
+            if pending >= self.scheduler_pending_write_threshold.0 as u128 / 2
+                || inflight >= self.scheduler_pending_write_threshold.0 as u128 / 2
+                || slots >= self.scheduler_worker_pool_size.saturating_mul(64).max(1) as u128
+            {
+                return Err(
+                    "guarantee resource reserves must leave room in the Store admission limits"
+                        .into(),
+                );
+            }
+        }
         if self.write_path_metrics_keyspaces.len() > tracker::write_path::MAX_KEYSPACES {
             return Err(
                 "storage.write-path-metrics-keyspaces supports at most 16 keyspaces".into(),
@@ -986,6 +1007,163 @@ pub struct TenantWriteCeilingConfig {
     pub burst: ReadableDuration,
 }
 
+/// Startup policy for one protected tenant. Reserved resources are never lent.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct TenantWriteGuaranteeConfig {
+    pub keyspace_id: u32,
+    pub guarantee_cost_per_sec: u64,
+    pub maximum_cost_per_sec: u64,
+    pub weight: u32,
+    pub protected_command_cost: u64,
+    pub reserved_pending_bytes: ReadableSize,
+    pub reserved_inflight_bytes: ReadableSize,
+    pub reserved_slots: usize,
+}
+
+/// Experimental local IO ceiling; remote voting-follower coordination is not
+/// part of this policy. Cost rates use the admission model, never WAL bytes.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct DynamicWriteCeilingConfig {
+    pub enabled: bool,
+    pub bootstrap_cost_per_sec: u64,
+    pub maximum_cost_per_sec: u64,
+    pub burst: ReadableDuration,
+    pub large_command_debt: ReadableDuration,
+    pub max_command_cost: u64,
+    pub persist_high: ReadableDuration,
+    pub persist_low: ReadableDuration,
+    pub queue_high: ReadableDuration,
+    pub queue_low: ReadableDuration,
+    pub live_stall: ReadableDuration,
+    pub tenants: Vec<TenantWriteGuaranteeConfig>,
+}
+
+impl Default for DynamicWriteCeilingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bootstrap_cost_per_sec: 200 * 1024 * 1024,
+            maximum_cost_per_sec: 400 * 1024 * 1024,
+            burst: ReadableDuration::millis(20),
+            large_command_debt: ReadableDuration::millis(20),
+            max_command_cost: 8 * 1024 * 1024,
+            persist_high: ReadableDuration::millis(1),
+            persist_low: ReadableDuration::micros(500),
+            queue_high: ReadableDuration::millis(1),
+            queue_low: ReadableDuration::micros(500),
+            live_stall: ReadableDuration::millis(10),
+            tenants: vec![],
+        }
+    }
+}
+
+impl DynamicWriteCeilingConfig {
+    pub fn runtime(&self) -> Option<crate::storage::txn::write_admission::IoConfig> {
+        use crate::storage::txn::write_admission::{IoConfig as Config, IoPolicy as Policy};
+        self.enabled.then(|| Config {
+            seed: self.bootstrap_cost_per_sec as f64,
+            maximum: self.maximum_cost_per_sec as f64,
+            burst: self.burst.0,
+            debt: self.large_command_debt.0,
+            max_command_cost: self.max_command_cost,
+            persist_high: self.persist_high.0,
+            persist_low: self.persist_low.0,
+            queue_high: self.queue_high.0,
+            queue_low: self.queue_low.0,
+            stall: self.live_stall.0,
+            policies: self
+                .tenants
+                .iter()
+                .map(|p| Policy {
+                    tenant: p.keyspace_id,
+                    guarantee: p.guarantee_cost_per_sec as f64,
+                    maximum: p.maximum_cost_per_sec as f64,
+                    weight: p.weight as f64,
+                    guard: p.protected_command_cost as f64,
+                    pending_bytes: p.reserved_pending_bytes.0 as usize,
+                    inflight_bytes: p.reserved_inflight_bytes.0 as usize,
+                    slots: p.reserved_slots,
+                })
+                .collect(),
+        })
+    }
+
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let finite_cost = |v: u64| v > 0 && v <= (1 << 53);
+        if !finite_cost(self.bootstrap_cost_per_sec)
+            || !finite_cost(self.maximum_cost_per_sec)
+            || self.bootstrap_cost_per_sec > self.maximum_cost_per_sec
+            || !finite_cost(self.max_command_cost)
+        {
+            return Err(
+                "dynamic ceiling rates/command cost must be in (0, 2^53], seed <= maximum".into(),
+            );
+        }
+        if self.burst.0.is_zero()
+            || self.burst.0 > std::time::Duration::from_millis(100)
+            || self.large_command_debt.0 > std::time::Duration::from_millis(100)
+        {
+            return Err("dynamic ceiling burst must be in (0, 100ms], debt in [0, 100ms]".into());
+        }
+        for (low, high) in [
+            (self.persist_low.0, self.persist_high.0),
+            (self.queue_low.0, self.queue_high.0),
+        ] {
+            if low.is_zero() || low >= high || high >= self.live_stall.0 {
+                return Err(
+                    "dynamic ceiling thresholds require 0 < low < high < live-stall".into(),
+                );
+            }
+        }
+        if self.live_stall.0 > std::time::Duration::from_secs(1) || self.tenants.len() > 16 {
+            return Err("dynamic ceiling supports at most 16 policies and live-stall <= 1s".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        let mut nominal = 0_u64;
+        let mut guards = 0_u64;
+        for p in &self.tenants {
+            if !ids.insert(p.keyspace_id)
+                || !finite_cost(p.maximum_cost_per_sec)
+                || p.guarantee_cost_per_sec > p.maximum_cost_per_sec
+                || p.weight == 0
+            {
+                return Err("dynamic ceiling requires unique tenants, positive weights and guarantee <= maximum".into());
+            }
+            nominal = nominal
+                .checked_add(p.guarantee_cost_per_sec)
+                .ok_or("guarantee rate overflow")?;
+            guards = guards
+                .checked_add(p.protected_command_cost)
+                .ok_or("guarantee guard overflow")?;
+            if p.guarantee_cost_per_sec > 0
+                && (p.protected_command_cost == 0
+                    || p.protected_command_cost > self.max_command_cost
+                    || p.reserved_slots == 0
+                    || p.reserved_pending_bytes.0 <= 1024
+                    || p.reserved_inflight_bytes.0 <= 1024)
+            {
+                return Err("guarantee requires a bounded protected command cost and reserved pending/inflight memory and slots".into());
+            }
+            if p.guarantee_cost_per_sec == 0
+                && (p.protected_command_cost > 0
+                    || p.reserved_slots > 0
+                    || p.reserved_pending_bytes.0 > 0
+                    || p.reserved_inflight_bytes.0 > 0)
+            {
+                return Err(
+                    "unprotected tenants must not reserve guarantee credit or resources".into(),
+                );
+            }
+        }
+        if nominal > (1 << 53) || guards > (nominal as f64 * self.burst.0.as_secs_f64()) as u64 {
+            return Err("guarantee rates must sum <= 2^53 and guards must fit the nominal Store guarantee burst".into());
+        }
+        Ok(())
+    }
+}
+
 /// Store-local adaptive foreground-write admission. Resource caps derive from
 /// scheduler_pending_write_threshold.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -1005,6 +1183,8 @@ pub struct WriteAdmissionConfig {
     /// Maximum time retained before acquiring any scheduler latch.
     #[online_config(skip)]
     pub max_wait: ReadableDuration,
+    #[online_config(skip)]
+    pub dynamic_ceiling: DynamicWriteCeilingConfig,
     /// Startup-only experimental per-keyspace grant ceilings. Off/DryRun do
     /// not enforce them; Auto does, including while its Store budget is open.
     #[online_config(skip)]
@@ -1021,6 +1201,7 @@ impl Default for WriteAdmissionConfig {
             request_cost: cost_model.request_cost,
             max_wait: ReadableDuration::secs(3),
             tenant_ceilings: vec![],
+            dynamic_ceiling: DynamicWriteCeilingConfig::default(),
         }
     }
 }
@@ -1035,6 +1216,10 @@ impl WriteAdmissionConfig {
         .validate()?;
         if self.max_wait.0.is_zero() || self.max_wait.0 > std::time::Duration::from_secs(60) {
             return Err("storage.write-admission.max-wait must be in (0s, 60s]".into());
+        }
+        self.dynamic_ceiling.validate()?;
+        if self.dynamic_ceiling.enabled && !self.tenant_ceilings.is_empty() {
+            return Err("dynamic ceiling and static tenant-ceilings are mutually exclusive".into());
         }
         if self.tenant_ceilings.len() > 16 {
             return Err(

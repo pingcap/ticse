@@ -440,8 +440,11 @@ impl super::Engine {
             lsm_ratio =
                 lsm_ratio.max(store_stats.mem_tables_memory_usage as f64 / store_limit as f64);
         }
-        self.write_pressure
-            .record_lsm(supported.then_some(lsm_ratio));
+        self.write_pressure.record_lsm_with_store(
+            supported.then_some(lsm_ratio),
+            (store_limit > 0)
+                .then(|| store_stats.mem_tables_memory_usage as f64 / store_limit as f64),
+        );
         let obsolete = &store_stats.obsolete_file_buckets;
         for (i, &label) in SIZE_BUCKETS.iter().enumerate() {
             ENGINE_FILE_GC_OBSOLETE_SIZE

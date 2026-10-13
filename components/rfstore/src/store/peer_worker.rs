@@ -1041,6 +1041,13 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         ctx.cfg.io_worker_keyspace_fairness,
         persist_barrier,
     );
+    let feedback = &ctx.global.engines.kv.write_pressure.raft_io;
+    let bytes = units.iter().map(|unit| unit.raft_wb.estimated_size()).sum();
+    let ticket = feedback.start(units.len(), bytes);
+    for unit in &mut units {
+        unit.io_ticket = Some(ticket.clone());
+    }
+    drop(ticket);
     if !ctx.cfg.io_worker_metrics_keyspaces.is_empty() {
         let channel_send_time = Instant::now();
         for unit in &mut units {
@@ -1076,6 +1083,8 @@ fn build_persist_units(
             remove_dependents,
             raft_wb_entry_trackers,
             send_time,
+            io_ticket: None,
+            control_receive_time: None,
             channel_send_time: None,
             receive_time: None,
             selected_time: None,
@@ -1115,6 +1124,8 @@ fn build_persist_units(
             remove_dependents,
             raft_wb_entry_trackers,
             send_time,
+            io_ticket: None,
+            control_receive_time: None,
             channel_send_time: None,
             receive_time: None,
             selected_time: None,
@@ -1149,6 +1160,8 @@ fn build_persist_units(
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![trackers],
             send_time,
+            io_ticket: None,
+            control_receive_time: None,
             channel_send_time: None,
             receive_time: None,
             selected_time: None,
@@ -1166,6 +1179,8 @@ fn build_persist_units(
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time,
+            io_ticket: None,
+            control_receive_time: None,
             channel_send_time: None,
             receive_time: None,
             selected_time: None,
@@ -1486,6 +1501,7 @@ impl PersistQueue {
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
     wal_pressure: kvengine::write_pressure::WorkTracker,
+    io_feedback: kvengine::write_pressure::RaftIoFeedback,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
     trans: Box<dyn Transport>,
@@ -1525,6 +1541,7 @@ impl IoWorker {
             Self {
                 engine: engines.raft,
                 wal_pressure: engines.kv.write_pressure.wal.clone(),
+                io_feedback: engines.kv.write_pressure.raft_io.clone(),
                 receiver,
                 router,
                 trans,
@@ -1553,6 +1570,13 @@ impl IoWorker {
 
     fn handle_io_task(&self, mut io_task: PersistUnit, tasks: &mut Vec<PersistUnit>) -> usize {
         let now = StdInstant::now();
+        if let Some(received) = io_task
+            .control_receive_time
+            .filter(|_| io_task.io_ticket.is_some())
+        {
+            self.io_feedback
+                .select(received, io_task.raft_wb.estimated_size());
+        }
         if self.diagnostics.enabled() {
             let diagnostic_now = Instant::now();
             let receive_time = io_task
@@ -1655,11 +1679,18 @@ impl IoWorker {
 
     fn append_fifo_units(
         &mut self,
-        units: Vec<PersistUnit>,
+        mut units: Vec<PersistUnit>,
         receive_time: Instant,
         tasks: &mut Vec<PersistUnit>,
         total_estimated_size: &mut usize,
     ) {
+        let control_now = StdInstant::now();
+        for unit in &mut units {
+            if let Some(ticket) = &unit.io_ticket {
+                ticket.receive(control_now);
+            }
+            unit.control_receive_time = Some(control_now);
+        }
         for mut unit in units {
             if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
                 self.handle_tasks(mem::take(tasks));
@@ -1729,7 +1760,12 @@ impl IoWorker {
         match task {
             IoWorkerTask::PersistUnits(units) => {
                 let receive_time = self.diagnostics.enabled().then(Instant::now);
+                let control_now = StdInstant::now();
                 for mut unit in units {
+                    if let Some(ticket) = &unit.io_ticket {
+                        ticket.receive(control_now);
+                    }
+                    unit.control_receive_time = Some(control_now);
                     unit.receive_time = receive_time;
                     self.pending.push(unit);
                 }
@@ -1791,9 +1827,12 @@ impl IoWorker {
                 self.engine.get_engine_id() == 1,
                 |_| {}
             );
+            self.io_feedback.begin_persist();
             let write_size = self.engine.persist(wb).unwrap();
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
+            self.io_feedback
+                .finish_persist(write_raft_db_dur, write_size);
             if write_raft_db_dur > Duration::from_millis(40) {
                 info!(
                     "io worker write raft db takes too long {:?}， size {}",
@@ -1836,6 +1875,7 @@ impl IoWorker {
                 }
             }
             drop(task.pressure_ticket);
+            drop(task.io_ticket);
             observe_write_end(&mut task.raft_wb_entry_trackers, &self.metrics, now);
 
             for mut ready in task.readies {
@@ -1868,6 +1908,7 @@ impl IoWorker {
         if self.min_write_duration > handle_time {
             let duration = self.min_write_duration - handle_time;
             self.wal_pressure.record_batching_pause(duration);
+            self.io_feedback.record_batching_pause(duration);
             std::thread::sleep(duration);
             STORE_WRITE_MIN_WRITE_PAUSE_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         }

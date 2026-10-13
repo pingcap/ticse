@@ -415,6 +415,7 @@ impl PendingCommand {
             Rejection::Memory => "memory",
             Rejection::ModeChange => "mode_change",
             Rejection::Closed => "closed",
+            Rejection::Cost => "command_cost",
         };
         self.record_admission(
             outcome,
@@ -424,10 +425,11 @@ impl PendingCommand {
             )),
         );
         if let Some((_, callback, _)) = self.task.take() {
-            let err = if reason == Rejection::Deadline {
-                StorageErrorInner::DeadlineExceeded
-            } else {
-                StorageErrorInner::SchedTooBusy
+            let err = match reason {
+                Rejection::Deadline => StorageErrorInner::DeadlineExceeded,
+                Rejection::Cost => StorageErrorInner::Other(
+                    "write command exceeds the configured admission cost/burst/debt envelope; split the command or increase the policy bound".into()),
+                _ => StorageErrorInner::SchedTooBusy,
             };
             callback.execute(ProcessResult::Failed { err: err.into() });
         }
@@ -777,7 +779,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
             engine: engine.get_kvengine(),
-            write_admission: Admission::new(
+            write_admission: Admission::new_with_io(
                 AdmissionLimits {
                     pending_bytes: sched_pending_write_threshold / 2,
                     tenant_pending_bytes: sched_pending_write_threshold_per_keyspace / 2,
@@ -800,6 +802,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         burst: policy.burst.0,
                     })
                     .collect::<Vec<_>>(),
+                config.write_admission.dynamic_ceiling.runtime(),
             ),
             write_admission_max_wait: config.write_admission.max_wait.0,
             running_write_bytes: AtomicUsize::new(0).into(),

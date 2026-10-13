@@ -5,8 +5,9 @@ use std::{collections::BTreeMap, time::Instant};
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
 use prometheus::{
-    GaugeVec, HistogramVec, IntCounter, IntCounterVec, exponential_buckets, register_gauge_vec,
-    register_histogram_vec, register_int_counter, register_int_counter_vec,
+    Counter, CounterVec, GaugeVec, HistogramVec, IntCounter, IntCounterVec, exponential_buckets,
+    register_counter_vec, register_gauge_vec, register_histogram_vec, register_int_counter,
+    register_int_counter_vec,
 };
 
 use super::{
@@ -101,7 +102,74 @@ pub fn record_work(work: Work, stage: WorkStage) {
     WORK.write().record_new_keyspace(work, stage);
 }
 
+type LaneCounters = [[Counter; 2]; 2];
+
+struct GrantCounters {
+    keyspaces: BTreeMap<u32, LaneCounters>,
+    overflow: LaneCounters,
+    family: CounterVec,
+}
+
+impl GrantCounters {
+    fn labels(family: &CounterVec, id: &str) -> LaneCounters {
+        ["granted", "refunded_before_start"].map(|stage| {
+            ["guarantee", "elastic"].map(|lane| family.with_label_values(&[id, stage, lane]))
+        })
+    }
+    fn new() -> Self {
+        let family = register_counter_vec!("tikv_storage_write_admission_lane_cost_total", "Actual grant/refund cost by source, independent of detailed diagnostics; first 128 keyspaces plus overflow", &["keyspace_id", "stage", "lane"]).unwrap();
+        Self {
+            overflow: Self::labels(&family, "overflow"),
+            family,
+            keyspaces: BTreeMap::new(),
+        }
+    }
+}
+
+pub fn record_lane_cost(id: u32, charge: super::budget::Charge, refund: bool) {
+    let counters = LANE_COST.read();
+    let record = |lane: &LaneCounters| {
+        let lane = &lane[usize::from(refund)];
+        lane[0].inc_by(charge.guarantee);
+        lane[1].inc_by(charge.elastic);
+    };
+    if let Some(lane) = counters.keyspaces.get(&id) {
+        record(lane);
+        return;
+    }
+    if counters.keyspaces.len() >= MAX_METRIC_KEYSPACES {
+        record(&counters.overflow);
+        return;
+    }
+    drop(counters);
+    let mut counters = LANE_COST.write();
+    if !counters.keyspaces.contains_key(&id) && counters.keyspaces.len() < MAX_METRIC_KEYSPACES {
+        let labels = GrantCounters::labels(&counters.family, &id.to_string());
+        counters.keyspaces.insert(id, labels);
+    }
+    record(counters.keyspaces.get(&id).unwrap_or(&counters.overflow));
+}
+
 lazy_static! {
+    static ref LANE_COST: RwLock<GrantCounters> = RwLock::new(GrantCounters::new());
+    static ref IO_FEEDBACK: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_raft_io_feedback", "Completed trailing-second physical IO feedback; latency seconds, bytes encoded; missing percentiles are NaN", &["kind"]
+    ).unwrap();
+    static ref IO_SIZE_CLASS: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_raft_io_size_class", "Physical persist latency seconds and sample count by bounded encoded-byte size class", &["class", "kind"]
+    ).unwrap();
+    static ref IO_BUDGET: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_io_budget", "Local IO and safety cost rates, token balance, action generation and shortfall; Open safety rate is +Inf", &["kind"]
+    ).unwrap();
+    static ref IO_REASON: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_io_reason", "Current local IO controller reason (one-hot)", &["reason"]
+    ).unwrap();
+    static ref TENANT_BUDGET: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_tenant_budget", "Configured/effective tenant guarantee and elastic rates, credit, shortfall and retained resources", &["keyspace_id", "kind"]
+    ).unwrap();
+    static ref TENANT_BLOCK: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_tenant_block", "Policy tenant head block reason (one-hot); full waiting duration remains in admission_wait", &["keyspace_id", "reason"]
+    ).unwrap();
     static ref WORK: RwLock<WorkCounters> = RwLock::new(WorkCounters::new(
         register_int_counter_vec!(
             "tikv_storage_write_admission_work_total",
@@ -266,6 +334,154 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
             Health::Hold => 0.5,
             Health::Pressured => 1.0,
         });
+    }
+}
+
+/// Export the same internal source used by control, including with diagnostics
+/// off.
+pub fn record_io<T>(
+    c: &Controller<T>,
+    sample: Option<kvengine::write_pressure::RaftIoSample>,
+    now: Instant,
+) {
+    if let Some(sample) = sample {
+        let percentile = |hist: kvengine::write_pressure::IoHistogram| {
+            hist.quantile(0.99).map_or(f64::NAN, |v| v / 1e6)
+        };
+        for (kind, value) in [
+            ("generation", sample.generation as f64),
+            (
+                "source_age_seconds",
+                now.saturating_duration_since(sample.observed_at)
+                    .as_secs_f64(),
+            ),
+            (
+                "fresh",
+                if now.saturating_duration_since(sample.observed_at) <= SAMPLE_INTERVAL * 5 {
+                    1.0
+                } else {
+                    0.0
+                },
+            ),
+            ("persist_samples", sample.persist.count as f64),
+            (
+                "persist_p99_seconds",
+                if sample.persist.count >= 200 {
+                    percentile(sample.persist)
+                } else {
+                    f64::NAN
+                },
+            ),
+            ("persist_max_seconds", sample.persist.max / 1e6),
+            (
+                "batch_p99_bytes",
+                sample.bytes.quantile(0.99).unwrap_or(f64::NAN),
+            ),
+            ("channel_samples", sample.channel.count as f64),
+            ("channel_p99_seconds", percentile(sample.channel)),
+            ("pending_samples", sample.pending.count as f64),
+            ("pending_p99_seconds", percentile(sample.pending)),
+            ("queued_units", sample.queued_units as f64),
+            ("queued_bytes", sample.queued_bytes as f64),
+            ("oldest_age_seconds", sample.oldest_age.as_secs_f64()),
+            (
+                "active_persist_age_seconds",
+                sample.active_persist_age.as_secs_f64(),
+            ),
+            ("submitted_through", sample.submitted_through as f64),
+            ("completed_through", sample.completed_through as f64),
+        ] {
+            IO_FEEDBACK.with_label_values(&[kind]).set(value);
+        }
+        for (class, hist) in ["le_64k", "le_256k", "le_1m", "gt_1m"]
+            .into_iter()
+            .zip(sample.size_classes)
+        {
+            IO_SIZE_CLASS
+                .with_label_values(&[class, "samples"])
+                .set(hist.count as f64);
+            IO_SIZE_CLASS
+                .with_label_values(&[class, "p99_seconds"])
+                .set(percentile(hist));
+        }
+    }
+    let Some(budget) = &c.io_budget else {
+        return;
+    };
+    for (kind, value) in [
+        (
+            "safe_rate",
+            if c.state == State::Open {
+                f64::INFINITY
+            } else {
+                c.rate.unwrap_or(f64::NAN)
+            },
+        ),
+        ("io_elastic_rate", budget.io_rate),
+        ("effective_elastic_rate", budget.effective_rate),
+        ("elastic_tokens", budget.store_tokens()),
+        ("last_good_rate", budget.last_good.unwrap_or(f64::NAN)),
+        ("changes", budget.changes as f64),
+        ("capacity_shortfall", budget.shortfall),
+        ("relief_ineffective", budget.relief_ineffective as f64),
+    ] {
+        IO_BUDGET.with_label_values(&[kind]).set(value);
+    }
+    for reason in [
+        "seed",
+        "live_stall",
+        "io_pressure",
+        "insufficient_samples",
+        "stale",
+        "ineffective_relief",
+        "stall_recovery",
+        "healthy_probe",
+    ] {
+        IO_REASON
+            .with_label_values(&[reason])
+            .set(if budget.reason == reason { 1.0 } else { 0.0 });
+    }
+    for tenant in budget.tenant_status() {
+        let id = tenant.tenant.to_string();
+        for (kind, value) in [
+            ("configured_guarantee", tenant.nominal),
+            ("effective_guarantee", tenant.guaranteed),
+            ("elastic_rate", tenant.elastic),
+            ("ceiling_rate", tenant.guaranteed + tenant.elastic),
+            ("guarantee_tokens", tenant.guarantee_tokens),
+            ("elastic_tokens", tenant.elastic_tokens),
+            ("burst_cost", tenant.burst),
+            ("capacity_shortfall", tenant.nominal - tenant.guaranteed),
+            ("granted_guarantee_cost", tenant.grants[0]),
+            ("granted_elastic_cost", tenant.grants[1]),
+            ("refunded_guarantee_cost", tenant.refunds[0]),
+            ("refunded_elastic_cost", tenant.refunds[1]),
+        ] {
+            TENANT_BUDGET.with_label_values(&[&id, kind]).set(value);
+        }
+    }
+    for (tenant, count, cost, inflight, bytes, block) in c.tenant_resources() {
+        let id = tenant.to_string();
+        for (kind, value) in [
+            ("pending_count", count as f64),
+            ("pending_cost", cost as f64),
+            ("inflight_count", inflight as f64),
+            ("inflight_bytes", bytes as f64),
+        ] {
+            TENANT_BUDGET.with_label_values(&[&id, kind]).set(value);
+        }
+        for reason in [
+            "none",
+            "memory",
+            "resources",
+            "ready",
+            "tenant_credit",
+            "elastic_credit",
+        ] {
+            TENANT_BLOCK
+                .with_label_values(&[&id, reason])
+                .set(if reason == block { 1.0 } else { 0.0 });
+        }
     }
 }
 

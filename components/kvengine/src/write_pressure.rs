@@ -3,6 +3,9 @@
 //! Store-local observations for foreground write admission. These observers do
 //! not throttle engine work: committed work must always be allowed to finish.
 
+#[path = "write_pressure/raft_io.rs"]
+mod raft_io;
+
 use std::{
     collections::BTreeMap,
     sync::{
@@ -11,6 +14,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+pub use raft_io::{IoHistogram, RaftIoFeedback, RaftIoSample, RaftIoTicket};
 
 /// Tracks a batch from enqueue through completion, including pauses. Cloning a
 /// ticket when a batch is split retains the original start until both parts
@@ -192,12 +197,16 @@ pub struct LsmPressure {
     pub generation: u64,
     pub observed_at: Instant,
     pub ratio: Option<f64>,
+    /// Store memtable pressure only; Region pressure remains scoped to its
+    /// limiter.
+    pub store_ratio: Option<f64>,
 }
 
 /// Shared by rfstore producers and the scheduler of one engine instance.
 #[derive(Default, Debug)]
 pub struct WritePressure {
     pub wal: WorkTracker,
+    pub raft_io: RaftIoFeedback,
     pub apply: WorkTracker,
     supported: AtomicBool,
     lsm: Mutex<Option<LsmPressure>>,
@@ -217,6 +226,12 @@ impl WritePressure {
     /// Publishes one completed engine-usage collection without rescanning
     /// shards.
     pub fn record_lsm(&self, ratio: Option<f64>) {
+        self.record_lsm_with_store(ratio, ratio);
+    }
+
+    /// Publish independent Store and Region pressure from the same collector
+    /// pass.
+    pub fn record_lsm_with_store(&self, ratio: Option<f64>, store_ratio: Option<f64>) {
         let mut sample = self.lsm.lock().unwrap();
         let generation = sample
             .as_ref()
@@ -225,6 +240,7 @@ impl WritePressure {
             generation,
             observed_at: Instant::now(),
             ratio,
+            store_ratio,
         });
     }
 

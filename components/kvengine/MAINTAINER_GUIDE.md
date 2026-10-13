@@ -1499,6 +1499,11 @@ Why:
   max Store/region memtable and region L0 occupancy relative to soft limits.
   A missing usable limit means Unknown, not Healthy. Reading a snapshot must
   not refresh its timestamp or epoch; do not add a full shard-stat scan here.
+- `write_pressure::RaftIoFeedback` is an independent, bounded trailing-window
+  observer: one physical sample per persist call, channel reception deduplicated
+  per envelope, and producer-owned outstanding watermarks. Read-only snapshots
+  never refresh producer timestamps. Dynamic admission uses the independent
+  Store memtable ratio; Region pressure retains its existing limiter scope.
 - TxnFile admission memory uses retained metadata/index sizes, independently
   of command cost and file bytes; it must not load data or refresh cache TTLs.
 - See [adaptive write admission](../../doc/features/adaptive-write-admission.md)

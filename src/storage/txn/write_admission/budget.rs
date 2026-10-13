@@ -1,0 +1,855 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! Store-local elastic IO control and private guarantee ledgers. Every cost
+//! token has one source; guarantees never wait on an elastic reservation.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
+
+use kvengine::write_pressure::RaftIoSample;
+
+use super::controller::Health;
+
+const WINDOW: Duration = Duration::from_secs(1);
+const FRESHNESS: Duration = Duration::from_millis(500);
+const COOLDOWN: Duration = Duration::from_secs(2);
+const HEALTHY: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub tenant: u32,
+    pub guarantee: f64,
+    pub maximum: f64,
+    pub weight: f64,
+    /// Maximum command cost eligible for private guarantee credit.
+    pub guard: f64,
+    pub pending_bytes: usize,
+    pub inflight_bytes: usize,
+    pub slots: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub seed: f64,
+    pub maximum: f64,
+    pub burst: Duration,
+    pub debt: Duration,
+    pub max_command_cost: u64,
+    pub persist_high: Duration,
+    pub persist_low: Duration,
+    pub queue_high: Duration,
+    pub queue_low: Duration,
+    pub stall: Duration,
+    pub policies: Vec<Policy>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Charge {
+    pub guarantee: f64,
+    pub elastic: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Bucket {
+    rate: f64,
+    capacity: f64,
+    tokens: f64,
+}
+
+impl Bucket {
+    fn refill(&mut self, elapsed: f64) {
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.capacity);
+    }
+
+    fn set_rate(&mut self, rate: f64, burst: Duration, guard: f64) {
+        self.rate = rate;
+        self.capacity = (rate * burst.as_secs_f64()).max(guard);
+        self.tokens = self.tokens.min(self.capacity);
+    }
+
+    fn required(&self, cost: f64, debt: Duration) -> Option<f64> {
+        if cost <= self.capacity {
+            return Some(cost);
+        }
+        if self.rate > 0.0 && cost - self.capacity <= self.rate * debt.as_secs_f64() {
+            Some(self.capacity)
+        } else {
+            None
+        }
+    }
+
+    fn wait(&self, cost: f64, debt: Duration) -> Option<Duration> {
+        let needed = self.required(cost, debt)?;
+        if self.tokens >= needed {
+            return Some(Duration::ZERO);
+        }
+        (self.rate > 0.0).then(|| Duration::from_secs_f64((needed - self.tokens) / self.rate))
+    }
+
+    fn refund(&mut self, cost: f64, current_epoch: bool) {
+        self.tokens = (self.tokens + cost).min(if current_epoch { self.capacity } else { 0.0 });
+    }
+}
+
+#[derive(Debug)]
+struct Tenant {
+    policy: Policy,
+    active: bool,
+    guarantee: Bucket,
+    elastic: Bucket,
+    guarantee_service: u128,
+    granted: [f64; 2],
+    refunded: [f64; 2],
+    last_refill: Instant,
+}
+
+impl Tenant {
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.guarantee.refill(elapsed);
+        self.elastic.refill(elapsed);
+        self.last_refill = now;
+    }
+
+    fn balance(&self, bucket: &Bucket, now: Instant) -> f64 {
+        (bucket.tokens
+            + now
+                .saturating_duration_since(self.last_refill)
+                .as_secs_f64()
+                * bucket.rate)
+            .min(bucket.capacity)
+    }
+}
+
+/// Debug/metric snapshot, restricted to the bounded configured policy set.
+pub struct TenantStatus {
+    pub tenant: u32,
+    pub nominal: f64,
+    pub guaranteed: f64,
+    pub elastic: f64,
+    pub guarantee_tokens: f64,
+    pub elastic_tokens: f64,
+    pub burst: f64,
+    pub grants: [f64; 2],
+    pub refunds: [f64; 2],
+}
+
+pub struct Budget {
+    pub config: Config,
+    pub io_rate: f64,
+    pub effective_rate: f64,
+    pub last_good: Option<f64>,
+    pub reason: &'static str,
+    pub changes: u64,
+    pub shortfall: f64,
+    pub relief_ineffective: u64,
+    tenants: BTreeMap<u32, Tenant>,
+    elastic: Bucket,
+    last_refill: Instant,
+    last_window: Instant,
+    last_generation: u64,
+    action_at: Instant,
+    action_watermark: u64,
+    high_windows: usize,
+    healthy_since: Option<Instant>,
+    demand_windows: usize,
+    backlog_since: Option<Instant>,
+    backlog_time: Duration,
+    granted_elastic: f64,
+    rate_time: f64,
+    window_rate: f64,
+    healthy_rates: VecDeque<f64>,
+    previous_bytes: usize,
+    previous_persist: Option<f64>,
+    previous_batch: Option<f64>,
+    cut_persist: Option<f64>,
+    cut_batch: Option<f64>,
+    awaiting_relief: bool,
+    stall_samples: usize,
+    stalled: bool,
+    ineffective: bool,
+}
+
+impl Budget {
+    pub fn new(config: Config, now: Instant) -> Self {
+        let mut tenants = BTreeMap::new();
+        for policy in &config.policies {
+            tenants.insert(
+                policy.tenant,
+                Tenant {
+                    policy: policy.clone(),
+                    active: false,
+                    guarantee: Bucket::default(),
+                    elastic: Bucket::default(),
+                    guarantee_service: 0,
+                    granted: [0.0; 2],
+                    refunded: [0.0; 2],
+                    last_refill: now,
+                },
+            );
+        }
+        Self {
+            io_rate: config.seed,
+            effective_rate: 0.0,
+            config,
+            last_good: None,
+            reason: "seed",
+            changes: 0,
+            shortfall: 0.0,
+            relief_ineffective: 0,
+            tenants,
+            elastic: Bucket::default(),
+            last_refill: now,
+            last_window: now,
+            last_generation: 0,
+            action_at: now,
+            action_watermark: 0,
+            high_windows: 0,
+            healthy_since: None,
+            demand_windows: 0,
+            backlog_since: None,
+            backlog_time: Duration::ZERO,
+            granted_elastic: 0.0,
+            rate_time: 0.0,
+            window_rate: 0.0,
+            healthy_rates: VecDeque::new(),
+            previous_bytes: 0,
+            previous_persist: None,
+            previous_batch: None,
+            cut_persist: None,
+            cut_batch: None,
+            awaiting_relief: false,
+            stall_samples: 0,
+            stalled: false,
+            ineffective: false,
+        }
+    }
+
+    pub fn accepts_tenant(&self, id: u32) -> bool {
+        self.tenants.contains_key(&id) || self.tenants.len() < 8192
+    }
+
+    pub fn has_debt(&self) -> bool {
+        self.elastic.tokens < 0.0
+            || self
+                .tenants
+                .values()
+                .any(|tenant| tenant.guarantee.tokens < 0.0 || tenant.elastic.tokens < 0.0)
+    }
+
+    pub fn reset_positive(&mut self, now: Instant) {
+        self.refill(now);
+        self.elastic.tokens = self.elastic.tokens.min(0.0);
+        for tenant in self.tenants.values_mut() {
+            tenant.refill(now);
+            tenant.guarantee.tokens = tenant.guarantee.tokens.min(0.0);
+            tenant.elastic.tokens = tenant.elastic.tokens.min(0.0);
+        }
+        self.high_windows = 0;
+        self.healthy_since = None;
+        self.demand_windows = 0;
+        self.healthy_rates.clear();
+        self.last_window = now;
+        self.granted_elastic = 0.0;
+        self.rate_time = 0.0;
+        self.backlog_time = Duration::ZERO;
+        self.backlog_since = None;
+    }
+
+    pub fn refill(&mut self, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.rate_time += elapsed * self.effective_rate;
+        self.elastic.refill(elapsed);
+        self.last_refill = now;
+    }
+
+    /// Partition the safe Store rate once, then water-fill elastic among active
+    /// tenants. Idle guarantee is never lent. Preserve cost debt across
+    /// changes.
+    pub fn allocate(&mut self, safe: f64, now: Instant) {
+        self.refill(now);
+        let nominal: f64 = self.config.policies.iter().map(|p| p.guarantee).sum();
+        let scale = if nominal > 0.0 {
+            (safe / nominal).min(1.0)
+        } else {
+            1.0
+        };
+        self.shortfall = nominal * (1.0 - scale);
+        let guarantee = nominal * scale;
+        let available = self.io_rate.min((safe - guarantee).max(0.0));
+        self.effective_rate = if self.stalled { 0.0 } else { available };
+        self.elastic
+            .set_rate(self.effective_rate, self.config.burst, 0.0);
+        for tenant in self.tenants.values_mut() {
+            tenant.refill(now);
+            tenant.guarantee.set_rate(
+                tenant.policy.guarantee * scale,
+                self.config.burst,
+                if tenant.policy.guarantee > 0.0 {
+                    tenant.policy.guard
+                } else {
+                    0.0
+                },
+            );
+        }
+        self.tenants.retain(|id, tenant| {
+            tenant.active
+                || tenant.elastic.tokens < 0.0
+                || self.config.policies.iter().any(|p| p.tenant == *id)
+        });
+        let mut remaining = self.effective_rate;
+        let mut weight: f64 = self
+            .tenants
+            .values()
+            .filter(|t| t.active)
+            .map(|t| t.policy.weight)
+            .sum();
+        // Capped tenants leave the water-fill set; at least one leaves each pass.
+        let mut rates = BTreeMap::new();
+        loop {
+            let mut capped = false;
+            for (&id, tenant) in &self.tenants {
+                if !tenant.active || rates.contains_key(&id) {
+                    continue;
+                }
+                let cap = (tenant.policy.maximum - tenant.guarantee.rate).max(0.0);
+                let share = if weight > 0.0 {
+                    remaining * tenant.policy.weight / weight
+                } else {
+                    0.0
+                };
+                if cap <= share {
+                    rates.insert(id, cap);
+                    remaining = (remaining - cap).max(0.0);
+                    weight -= tenant.policy.weight;
+                    capped = true;
+                }
+            }
+            if !capped {
+                break;
+            }
+        }
+        for (&id, tenant) in &mut self.tenants {
+            let rate = if !tenant.active {
+                0.0
+            } else {
+                rates.get(&id).copied().unwrap_or_else(|| {
+                    if weight > 0.0 {
+                        remaining * tenant.policy.weight / weight
+                    } else {
+                        0.0
+                    }
+                })
+            };
+            if tenant.active {
+                tenant.elastic.set_rate(rate, self.config.burst, 0.0);
+            } else {
+                tenant
+                    .elastic
+                    .set_rate(tenant.elastic.rate, Duration::ZERO, 0.0);
+            }
+        }
+    }
+
+    pub fn set_active(&mut self, id: u32, active: bool, safe: f64, now: Instant) {
+        self.refill(now);
+        let tenant = self.tenants.entry(id).or_insert_with(|| Tenant {
+            policy: Policy {
+                tenant: id,
+                guarantee: 0.0,
+                maximum: self.config.maximum,
+                weight: 1.0,
+                guard: 0.0,
+                pending_bytes: 0,
+                inflight_bytes: 0,
+                slots: 0,
+            },
+            active: false,
+            guarantee: Bucket::default(),
+            elastic: Bucket::default(),
+            guarantee_service: 0,
+            granted: [0.0; 2],
+            refunded: [0.0; 2],
+            last_refill: now,
+        });
+        if tenant.active == active {
+            return;
+        }
+        tenant.active = active;
+        self.allocate(safe, now);
+    }
+
+    /// Requests outside the current finite atomic envelope need upstream
+    /// splitting. A stopped elastic lane is temporary and is not a size error.
+    pub fn oversized(&self, id: u32, cost: u64) -> bool {
+        let tenant = &self.tenants[&id];
+        if cost as f64 <= tenant.policy.guard || self.stalled {
+            return false;
+        }
+        let envelope =
+            tenant.elastic.capacity + tenant.elastic.rate * self.config.debt.as_secs_f64();
+        (tenant.elastic.rate > 0.0 && cost as f64 > envelope)
+            || (tenant.policy.maximum <= tenant.guarantee.rate && cost as f64 > tenant.policy.guard)
+    }
+
+    pub fn guarantee_candidate(&self, id: u32, cost: u64) -> Option<u128> {
+        let tenant = self.tenants.get(&id)?;
+        ((cost as f64) <= tenant.policy.guard
+            && tenant.balance(&tenant.guarantee, self.last_refill) >= cost as f64)
+            .then_some(tenant.guarantee_service)
+    }
+
+    /// Eligibility of this tenant's head; does not reserve any partial credit.
+    pub fn elastic_eligible(&self, id: u32, cost: u64) -> bool {
+        let tenant = &self.tenants[&id];
+        let guarantee = if cost as f64 <= tenant.policy.guard {
+            tenant
+                .balance(&tenant.guarantee, self.last_refill)
+                .max(0.0)
+                .min(cost as f64)
+        } else {
+            0.0
+        };
+        let elastic = cost as f64 - guarantee;
+        tenant
+            .elastic
+            .required(elastic, self.config.debt)
+            .is_some_and(|n| tenant.balance(&tenant.elastic, self.last_refill) >= n)
+            && self.elastic.required(elastic, self.config.debt).is_some()
+            && (elastic <= self.elastic.capacity || self.elastic.tokens >= 0.0)
+    }
+
+    pub fn charge(&mut self, id: u32, cost: u64, private: bool) -> Option<Charge> {
+        let tenant = self.tenants.get_mut(&id).unwrap();
+        tenant.refill(self.last_refill);
+        let guarantee = if private {
+            cost as f64
+        } else if cost as f64 <= tenant.policy.guard {
+            tenant
+                .balance(&tenant.guarantee, self.last_refill)
+                .max(0.0)
+                .min(cost as f64)
+        } else {
+            0.0
+        };
+        let elastic = cost as f64 - guarantee;
+        if elastic > 0.0 {
+            let needed = self.elastic.required(elastic, self.config.debt)?;
+            if self.elastic.tokens < needed {
+                return None;
+            }
+        }
+        tenant.guarantee.tokens -= guarantee;
+        tenant.elastic.tokens -= elastic;
+        self.elastic.tokens -= elastic;
+        tenant.granted[0] += guarantee;
+        tenant.granted[1] += elastic;
+        tenant.guarantee_service = tenant.guarantee_service.saturating_add(guarantee as u128);
+        self.granted_elastic += elastic;
+        Some(Charge { guarantee, elastic })
+    }
+
+    pub fn refund(&mut self, id: u32, charge: Charge, current_epoch: bool) {
+        let tenant = self.tenants.get_mut(&id).unwrap();
+        tenant.refill(self.last_refill);
+        tenant.guarantee.refund(charge.guarantee, current_epoch);
+        tenant.elastic.refund(charge.elastic, current_epoch);
+        self.elastic.refund(charge.elastic, current_epoch);
+        tenant.refunded[0] += charge.guarantee;
+        tenant.refunded[1] += charge.elastic;
+        tenant.guarantee_service = tenant
+            .guarantee_service
+            .saturating_sub(charge.guarantee as u128);
+    }
+
+    pub fn weight(&self, id: u32) -> f64 {
+        self.tenants[&id].policy.weight
+    }
+
+    pub fn wait(&self, id: u32, cost: u64) -> Option<Duration> {
+        let tenant = &self.tenants[&id];
+        let guarantee_bucket = Bucket {
+            tokens: tenant.balance(&tenant.guarantee, self.last_refill),
+            ..tenant.guarantee
+        };
+        let elastic_bucket = Bucket {
+            tokens: tenant.balance(&tenant.elastic, self.last_refill),
+            ..tenant.elastic
+        };
+        let private = if cost as f64 <= tenant.policy.guard {
+            guarantee_bucket.wait(cost as f64, Duration::ZERO)
+        } else {
+            None
+        };
+        let guarantee = if cost as f64 <= tenant.policy.guard {
+            tenant
+                .balance(&tenant.guarantee, self.last_refill)
+                .max(0.0)
+                .min(cost as f64)
+        } else {
+            0.0
+        };
+        let elastic = cost as f64 - guarantee;
+        let shared = elastic_bucket
+            .wait(elastic, self.config.debt)
+            .zip(self.elastic.wait(elastic, self.config.debt))
+            .map(|(a, b)| a.max(b));
+        match (private, shared) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    pub fn pending_backlog(&mut self, present: bool, now: Instant) {
+        if let Some(start) = self.backlog_since.take() {
+            self.backlog_time += now.saturating_duration_since(start);
+        }
+        self.backlog_since = present.then_some(now);
+    }
+
+    fn change(&mut self, rate: f64, reason: &'static str, sample: RaftIoSample, now: Instant) {
+        self.io_rate = rate.min(self.config.maximum).max(0.0);
+        self.reason = reason;
+        self.changes += 1;
+        self.action_at = now;
+        self.action_watermark = sample.submitted_through;
+        self.high_windows = 0;
+        self.healthy_since = None;
+        self.demand_windows = 0;
+    }
+
+    /// Consume each fast epoch once. Ordinary cuts use disjoint one-second
+    /// windows; post-cut evidence waits for both propagation and old-work
+    /// retirement.
+    pub fn update(&mut self, sample: RaftIoSample, safety: Health, now: Instant) {
+        self.refill(now);
+        if sample.generation <= self.last_generation {
+            return;
+        }
+        self.last_generation = sample.generation;
+        let live_stall = sample.oldest_age >= self.config.stall
+            || sample.active_persist_age >= self.config.stall;
+        self.stall_samples = if live_stall {
+            self.stall_samples + 1
+        } else {
+            0
+        };
+        if self.stall_samples >= 3 && !self.stalled {
+            self.stalled = true;
+            self.change(self.io_rate, "live_stall", sample, now);
+        }
+        if now.saturating_duration_since(self.last_window) < WINDOW {
+            return;
+        }
+        let elapsed = now
+            .saturating_duration_since(self.last_window)
+            .as_secs_f64();
+        self.pending_backlog(self.backlog_since.is_some(), now);
+        let utilization = if self.rate_time > 0.0 {
+            self.granted_elastic / self.rate_time
+        } else {
+            0.0
+        };
+        let backlog = self.backlog_time.as_secs_f64() / elapsed;
+        self.window_rate = self.granted_elastic / elapsed;
+        self.granted_elastic = 0.0;
+        self.rate_time = 0.0;
+        self.backlog_time = Duration::ZERO;
+        self.last_window = now;
+        let fresh = now.saturating_duration_since(sample.observed_at) <= FRESHNESS
+            && sample.elapsed >= WINDOW;
+        let persist = sample.persist.quantile(0.99).map(|v| v / 1e6);
+        let queue = sample
+            .channel
+            .quantile(0.99)
+            .into_iter()
+            .chain(sample.pending.quantile(0.99))
+            .fold(None, |max: Option<f64>, v| {
+                Some(max.unwrap_or(0.0).max(v / 1e6))
+            });
+        let usable = fresh && sample.persist.count > 0 && queue.is_some();
+        let growing = sample.queued_bytes > self.previous_bytes;
+        self.previous_bytes = sample.queued_bytes;
+        self.previous_persist = persist;
+        self.previous_batch = sample.bytes.quantile(0.99);
+        if !usable || safety != Health::Healthy {
+            self.healthy_since = None;
+            self.demand_windows = 0;
+            self.high_windows = 0;
+            self.reason = if fresh {
+                "insufficient_samples"
+            } else {
+                "stale"
+            };
+            return;
+        }
+        let persist_signal = if sample.persist.count >= 200 {
+            persist.unwrap()
+        } else {
+            sample.persist.max / 1e6
+        };
+        let pressure = persist_signal > self.config.persist_high.as_secs_f64()
+            || queue.unwrap() > self.config.queue_high.as_secs_f64();
+        let healthy = sample.persist.count >= 200
+            && !live_stall
+            && !growing
+            && persist.unwrap() < self.config.persist_low.as_secs_f64()
+            && queue.unwrap() < self.config.queue_low.as_secs_f64();
+        self.high_windows = if pressure { self.high_windows + 1 } else { 0 };
+        if !healthy {
+            self.healthy_since = None;
+            self.demand_windows = 0;
+        }
+        if sample.completed_through < self.action_watermark
+            || now.saturating_duration_since(self.action_at) < COOLDOWN
+        {
+            return;
+        }
+        if self.awaiting_relief {
+            self.awaiting_relief = false;
+            if self
+                .cut_persist
+                .zip(persist)
+                .is_some_and(|(before, after)| after >= before * 0.95)
+                && self
+                    .cut_batch
+                    .zip(self.previous_batch)
+                    .is_some_and(|(before, after)| after < before * 0.8)
+                && !growing
+            {
+                self.ineffective = true;
+                self.relief_ineffective += 1;
+            }
+        }
+        if self.high_windows >= 2 && !self.stalled && !self.ineffective {
+            let mut base = self.io_rate;
+            if self.changes == 0 && self.healthy_rates.len() >= 5 {
+                let mut history: Vec<_> = self.healthy_rates.iter().copied().collect();
+                history.sort_by(f64::total_cmp);
+                base = base.min(history[(history.len() * 95 / 100).min(history.len() - 1)] * 1.1);
+            }
+            let next = (base * 0.8).min(self.last_good.unwrap_or(f64::INFINITY));
+            self.cut_persist = persist;
+            self.cut_batch = self.previous_batch;
+            self.awaiting_relief = true;
+            self.change(next, "io_pressure", sample, now);
+            return;
+        }
+        if self.ineffective {
+            self.reason = "ineffective_relief";
+        }
+        if !healthy {
+            return;
+        }
+        let since = *self.healthy_since.get_or_insert(now);
+        let binding = self.effective_rate >= self.io_rate * 0.999 && self.io_rate > 0.0;
+        self.demand_windows = if binding && utilization >= 0.95 && backlog >= 0.8 {
+            self.demand_windows + 1
+        } else {
+            0
+        };
+        if self.window_rate > 0.0 {
+            self.healthy_rates.push_back(self.window_rate);
+            if self.healthy_rates.len() > 30 {
+                self.healthy_rates.pop_front();
+            }
+        }
+        if now.saturating_duration_since(since) < HEALTHY {
+            return;
+        }
+        if self.stalled {
+            self.stalled = false;
+            let seed = self
+                .config
+                .seed
+                .min(self.last_good.unwrap_or(self.io_rate) * 0.8);
+            self.change(seed, "stall_recovery", sample, now);
+        } else if self.demand_windows >= 3 && !self.ineffective {
+            self.last_good = Some(self.io_rate);
+            self.change(self.io_rate * 1.05, "healthy_probe", sample, now);
+        }
+    }
+
+    pub fn tenant_status(&self) -> impl Iterator<Item = TenantStatus> + '_ {
+        self.config.policies.iter().map(|p| {
+            let tenant = &self.tenants[&p.tenant];
+            TenantStatus {
+                tenant: p.tenant,
+                nominal: p.guarantee,
+                guaranteed: tenant.guarantee.rate,
+                elastic: tenant.elastic.rate,
+                guarantee_tokens: tenant.balance(&tenant.guarantee, self.last_refill),
+                elastic_tokens: tenant.balance(&tenant.elastic, self.last_refill),
+                burst: tenant.guarantee.capacity + tenant.elastic.capacity,
+                grants: tenant.granted,
+                refunds: tenant.refunded,
+            }
+        })
+    }
+
+    pub fn store_tokens(&self) -> f64 {
+        self.elastic.tokens
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+
+    pub fn config() -> Config {
+        Config {
+            seed: 2000.0,
+            maximum: 4000.0,
+            burst: Duration::from_millis(100),
+            debt: Duration::from_millis(100),
+            max_command_cost: 800,
+            persist_high: Duration::from_millis(1),
+            persist_low: Duration::from_micros(500),
+            queue_high: Duration::from_millis(1),
+            queue_low: Duration::from_micros(500),
+            stall: Duration::from_millis(10),
+            policies: vec![Policy {
+                tenant: 1,
+                guarantee: 200.0,
+                maximum: 200.0,
+                weight: 1.0,
+                guard: 10.0,
+                pending_bytes: 2000,
+                inflight_bytes: 2000,
+                slots: 1,
+            }],
+        }
+    }
+
+    fn sample(at: Instant, generation: u64, micros: u64) -> RaftIoSample {
+        let source = kvengine::write_pressure::RaftIoFeedback::default();
+        for _ in 0..200 {
+            source.finish_persist(Duration::from_micros(micros), 1000);
+        }
+        let ticket = source.start(1, 100);
+        let now = Instant::now();
+        ticket.receive(now);
+        source.select(now, 100);
+        drop(ticket);
+        let mut sample = source.sample(now + Duration::from_millis(101));
+        sample.generation = generation;
+        sample.observed_at = at;
+        sample.elapsed = Duration::from_secs(2);
+        sample.oldest_age = Duration::ZERO;
+        sample.submitted_through = 100;
+        sample.completed_through = 100;
+        sample
+    }
+
+    #[test]
+    fn test_guarantee_partitions_safe_rate_and_refunds_only_original_sources() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, 1500.0, now);
+        budget.set_active(3, true, 1500.0, now);
+        assert_eq!(budget.effective_rate, 1300.0);
+        budget.refill(now + Duration::from_millis(100));
+        let private = budget.charge(1, 10, true).unwrap();
+        let elastic = budget.charge(3, 200, false).unwrap();
+        assert_eq!(budget.elastic.tokens, -70.0);
+        budget.refund(1, private, true);
+        assert_eq!(budget.elastic.tokens, -70.0);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, 20.0);
+        budget.refund(3, elastic, false);
+        assert_eq!(budget.elastic.tokens, 0.0);
+        budget.allocate(100.0, now + Duration::from_millis(100));
+        assert_eq!(budget.tenants[&1].guarantee.rate, 100.0);
+        assert_eq!(budget.effective_rate, 0.0);
+        assert_eq!(budget.shortfall, 100.0);
+    }
+
+    #[test]
+    fn test_rate_changes_and_idle_rejoin_preserve_elastic_debt() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        let at = now + Duration::from_millis(100);
+        budget.refill(at);
+        budget.charge(3, 350, false).unwrap();
+        assert_eq!(budget.store_tokens(), -150.0);
+        budget.set_active(3, false, f64::INFINITY, at);
+        budget.io_rate = 1000.0;
+        budget.allocate(f64::INFINITY, at);
+        assert_eq!(budget.store_tokens(), -150.0);
+        budget.reset_positive(at);
+        budget.set_active(3, true, f64::INFINITY, at);
+        assert_eq!(budget.tenants[&3].elastic.tokens, -150.0);
+        budget.refill(at + Duration::from_millis(150));
+        assert_eq!(budget.store_tokens(), 0.0);
+    }
+
+    #[test]
+    fn test_two_new_windows_cut_once_then_wait_for_old_watermark() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        for i in 1..=20 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.update(sample(at, i, 2000), Health::Healthy, at);
+        }
+        assert_eq!(budget.io_rate, 1600.0);
+        assert_eq!(budget.changes, 1);
+        for i in 21..=60 {
+            let at = now + Duration::from_millis(100 * i);
+            let mut old_work = sample(at, i, 2000);
+            old_work.completed_through = 90;
+            budget.update(old_work, Health::Healthy, at);
+        }
+        assert_eq!(budget.changes, 1);
+        let at = now + Duration::from_secs(7);
+        budget.update(sample(at, 70, 2000), Health::Healthy, at);
+        assert_eq!(budget.changes, 2);
+    }
+
+    #[test]
+    fn test_idle_and_stale_feedback_never_probe_or_forget_finite_ceiling() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        for i in 1..=100 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.update(sample(at, i, 100), Health::Healthy, at);
+        }
+        assert_eq!(budget.io_rate, 2000.0);
+        assert_eq!(budget.changes, 0);
+        let at = now + Duration::from_secs(11);
+        budget.update(sample(now, 110, 2000), Health::Healthy, at);
+        assert_eq!(budget.io_rate, 2000.0);
+        assert_eq!(budget.reason, "stale");
+    }
+
+    #[test]
+    fn test_single_stall_incident_stops_elastic_and_recovers_with_bounded_seed() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        for i in 1..=30 {
+            let at = now + Duration::from_millis(100 * i);
+            let mut stalled = sample(at, i, 2000);
+            stalled.oldest_age = Duration::from_millis(30);
+            budget.update(stalled, Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.effective_rate, 0.0);
+        assert_eq!(budget.changes, 1);
+        for i in 31..=100 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.update(sample(at, i, 100), Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.changes, 2);
+        assert_eq!(budget.io_rate, 1600.0);
+        assert!(!budget.stalled);
+    }
+}

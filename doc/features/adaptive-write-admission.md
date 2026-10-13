@@ -3,7 +3,9 @@
 CSE can bound foreground writes before scheduler latches, using one adaptive
 Store budget and equal-cost service across active keyspaces. Optional static
 keyspace ceilings pace foreground grants; they do not provide a minimum service
-guarantee or physical disk IO isolation. The default is **off**.
+guarantee or physical disk IO isolation. The default is **off**. An opt-in local dynamic IO ceiling additionally partitions
+private tenant guarantees from elastic credit; it does not coordinate remote
+voting followers.
 
 ```toml
 [storage.write-admission]
@@ -164,7 +166,8 @@ policy. The proposed tenant ceiling, guarantee and burst policy is described in
 [`tenant-write-admission-proposal.md`](tenant-write-admission-proposal.md).
 The dynamic IO-feedback algorithm and independent guarantee accounting are
 specified in the [Lark design document](https://pingcap.feishu.cn/wiki/OWsZwPj0TiuNTekxHTfcHwgdnLb);
-they are proposed extensions, not behavior of the current static ceiling.
+the implementation now supports the local Store phase described below.
+Remote follower coordination remains a proposed extension.
 Configured ceiling rate, burst capacity and current tokens are exported as
 `tikv_storage_write_admission_tenant_ceiling{keyspace_id,kind}`. Grant timing
 comes from `tikv_storage_write_admission_work_total{stage="admitted"}` when
@@ -193,3 +196,77 @@ resource attribution and policy (weights, guarantees, ceilings). Physical IO
 isolation additionally needs attribution and arbitration in WAL, flush,
 compaction, ingest/restore and read paths. The foreground admission budget is one
 layer in that direction; it cannot substitute for those physical IO controls.
+
+## Experimental local dynamic ceiling
+
+Enable this startup-only policy instead of `tenant-ceilings`:
+
+```toml
+[storage.write-admission.dynamic-ceiling]
+enabled = true
+bootstrap-cost-per-sec = 209715200
+maximum-cost-per-sec = 419430400
+burst = "20ms"
+large-command-debt = "20ms"
+max-command-cost = 8388608
+persist-high = "1ms"
+persist-low = "500us"
+queue-high = "1ms"
+queue-low = "500us"
+live-stall = "10ms"
+
+[[storage.write-admission.dynamic-ceiling.tenants]]
+keyspace-id = 1
+guarantee-cost-per-sec = 20971520
+maximum-cost-per-sec = 20971520
+weight = 1
+protected-command-cost = 65536
+reserved-pending-bytes = "128KiB"
+reserved-inflight-bytes = "128KiB"
+reserved-slots = 1
+
+[[storage.write-admission.dynamic-ceiling.tenants]]
+keyspace-id = 3
+guarantee-cost-per-sec = 0
+maximum-cost-per-sec = 419430400
+weight = 1
+protected-command-cost = 0
+reserved-pending-bytes = "0B"
+reserved-inflight-bytes = "0B"
+reserved-slots = 0
+```
+
+These are IDC experiment parameters, not production defaults for every device.
+The IO ceiling remains finite in Open. Regulated safety rate partitions into
+private guarantee refill and remaining elastic refill exactly once. Below the
+sum of nominal guarantees, guarantees scale proportionally and elastic stops.
+Region-only LSM pressure stays with the existing Region limiter; dynamic mode
+uses Store memtable pressure for the Store safety budget.
+
+Each poll checks private-credit heads before an elastic-only reservation.
+Guarantee guards and pending/inflight memory and slots are never lent. Private
+credit is not charged against the shared elastic bucket or a mixed ceiling.
+Commands beyond a finite cost/burst/debt envelope return an explicit size-policy
+error, requiring upstream splitting or a policy adjustment. Rate/mode changes
+settle old-rate credit, preserve debt and grant no positive token windfall.
+Bootstrap still permits one bounded probe and does not promise a guarantee.
+
+Internal feedback counts physical persist once per call, deduplicates channel
+samples per envelope, and records unit pending samples. It retains ten completed
+100ms slices, physical size-class latency, outstanding sequence watermarks and
+live ages. Queue samples exclude only actual announced batching-pause overlap.
+Two disjoint pressured seconds cut elastic by 20%; at least two seconds and
+retirement of pre-action work separate cuts. Three live-stall ticks stop elastic.
+Fresh low latency for five seconds plus three seconds of >=95% elastic grant
+utilization and >=80% eligible backlog permit a 5% probe. Idle, insufficient
+samples, stale feedback and ineffective relief cannot cause unbounded recovery.
+No P99 is used below 200 physical samples; low-volume pressure uses the completed
+maximum and live age, and cannot establish healthy recovery.
+
+Metrics with `raft_io_feedback`, `raft_io_size_class`, `io_budget`, `io_reason`,
+`tenant_budget`, `tenant_block` and `lane_cost_total` suffixes under the existing
+admission prefix expose the control source, independent ledgers, actual grants
+and unstarted refunds without detailed diagnostics. Keyspace labels are bounded;
+physical IO samples do not attribute replicated work to an admission tenant.
+This local guarantee is an eligible admission share, not an end-to-end latency
+SLO or a guarantee on other voting-follower Stores.

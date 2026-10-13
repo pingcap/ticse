@@ -478,6 +478,11 @@ In raft thread persistence.
   `PersistUnit`s. A unit owns the write batch fragment, persisted readies,
   trackers, post-persist dependency work, and a shared pressure ticket.
 - Cross-peer atomic state changes remain one barrier unit.
+- Internal IO feedback registers an envelope after preparation, before channel
+  send. Split units share its lifetime through the final completion; reception
+  is deduplicated, selection removes queued bytes, and each physical persist
+  contributes exactly one size/latency sample. This observer never gates
+  committed work and does not depend on diagnostic keyspace labels.
 
 IO worker flow.
 - `IoWorker` receives persistence units and merges selected write batches.

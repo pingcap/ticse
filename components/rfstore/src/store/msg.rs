@@ -373,6 +373,8 @@ pub(crate) struct PersistUnit {
     /// to all surrounding persistence work.
     pub(crate) keyspace_id: Option<u32>,
     pub(crate) pressure_ticket: kvengine::write_pressure::WorkTicket,
+    pub(crate) io_ticket: Option<kvengine::write_pressure::RaftIoTicket>,
+    pub(crate) control_receive_time: Option<StdInstant>,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,

@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::budget::{Budget, Charge, Config as IoConfig};
+
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const BURST: Duration = Duration::from_millis(100);
 const MAX_LARGE_REQUEST_DEBT: Duration = Duration::from_millis(250);
@@ -222,6 +224,7 @@ pub enum Rejection {
     Memory,
     ModeChange,
     Closed,
+    Cost,
 }
 
 /// Accounting follows the reservation until actual scheduler completion.
@@ -233,6 +236,17 @@ pub struct Reservation {
     charged: bool,
     ceiling_charged: bool,
     epoch: u64,
+    io_charge: Option<Charge>,
+    service_cost: u128,
+}
+
+impl Reservation {
+    pub fn tenant(&self) -> u32 {
+        self.tenant
+    }
+    pub fn io_charge(&self) -> Option<Charge> {
+        self.io_charge
+    }
 }
 
 pub enum Action<T> {
@@ -250,6 +264,7 @@ struct Tenant {
     pending: BTreeSet<u64>,
     memory: usize,
     inflight: usize,
+    inflight_bytes: usize,
     service: u128,
 }
 
@@ -264,6 +279,7 @@ pub struct Controller<T> {
     pub inflight_count: usize,
     pub reason: &'static str,
     pub memory_pressure: bool,
+    pub io_budget: Option<Budget>,
     limits: Limits,
     requests: BTreeMap<u64, Pending<T>>,
     deadlines: BTreeSet<(Instant, u64)>,
@@ -304,6 +320,7 @@ impl<T> Controller<T> {
             inflight_count: 0,
             reason: "disabled",
             memory_pressure: false,
+            io_budget: None,
             limits,
             requests: BTreeMap::new(),
             deadlines: BTreeSet::new(),
@@ -349,7 +366,10 @@ impl<T> Controller<T> {
         // Even a completed large request can leave token debt. Do not forgive
         // it, or reinterpret it in a different cost unit, when switching models.
         self.refill(now);
-        if self.tokens < 0.0 || self.ceilings.values().any(|ceiling| ceiling.tokens < 0.0) {
+        if self.tokens < 0.0
+            || self.ceilings.values().any(|ceiling| ceiling.tokens < 0.0)
+            || self.io_budget.as_ref().is_some_and(Budget::has_debt)
+        {
             return Err("wait for write-admission token debt to settle before changing costs");
         }
         let policies: Vec<_> = self
@@ -360,6 +380,9 @@ impl<T> Controller<T> {
         let mut reset = Self::new(self.limits, now);
         reset.cost_model = model;
         reset.set_tenant_ceilings(&policies, now);
+        if let Some(budget) = &self.io_budget {
+            reset.set_io_budget(budget.config.clone(), now);
+        }
         reset.set_mode(self.mode, now);
         reset.reason = "cost_model_change";
         reset.memory_pressure = self.memory_pressure;
@@ -392,6 +415,101 @@ impl<T> Controller<T> {
         })
     }
 
+    /// Install the startup-only local IO policy before accepting requests.
+    pub fn set_io_budget(&mut self, config: IoConfig, now: Instant) {
+        debug_assert!(self.requests.is_empty() && self.inflight_count == 0);
+        self.io_budget = Some(Budget::new(config, now));
+        self.allocate_io(now);
+    }
+
+    fn safe_rate(&self) -> f64 {
+        match self.state {
+            State::Open => f64::INFINITY,
+            State::Regulated => self.rate.unwrap(),
+            State::Bootstrap => 0.0,
+        }
+    }
+
+    fn allocate_io(&mut self, now: Instant) {
+        let safe = self.safe_rate();
+        if let Some(budget) = &mut self.io_budget {
+            budget.allocate(safe, now);
+        }
+    }
+
+    /// Local IO feedback is independent of detailed diagnostic histograms.
+    pub fn update_io(
+        &mut self,
+        sample: kvengine::write_pressure::RaftIoSample,
+        safety: Health,
+        now: Instant,
+    ) {
+        if self.mode == Mode::Off {
+            return;
+        }
+        let safe = self.safe_rate();
+        if let Some(budget) = &mut self.io_budget {
+            budget.update(sample, safety, now);
+            budget.allocate(safe, now);
+        }
+    }
+
+    /// Bounded policy-tenant queue/permit diagnostics, including empty tenants.
+    pub fn tenant_resources(&self) -> Vec<(u32, usize, u64, usize, usize, &'static str)> {
+        let Some(budget) = &self.io_budget else {
+            return vec![];
+        };
+        budget
+            .config
+            .policies
+            .iter()
+            .map(|policy| {
+                let tenant = self.tenants.get(&policy.tenant);
+                let pending = tenant.map_or(0, |t| t.pending.len());
+                let cost = tenant.map_or(0, |t| {
+                    t.pending
+                        .iter()
+                        .map(|id| self.requests[id].request.cost)
+                        .sum()
+                });
+                let head = tenant
+                    .and_then(|t| t.pending.first())
+                    .map(|id| self.requests[id].request);
+                let reason = head.map_or("none", |r| {
+                    if self.memory_pressure {
+                        "memory"
+                    } else if !self.fits(r) {
+                        "resources"
+                    } else if budget.guarantee_candidate(r.tenant, r.cost).is_some() {
+                        "ready"
+                    } else if !budget.elastic_eligible(r.tenant, r.cost) {
+                        "tenant_credit"
+                    } else {
+                        "elastic_credit"
+                    }
+                });
+                (
+                    policy.tenant,
+                    pending,
+                    cost,
+                    tenant.map_or(0, |t| t.inflight),
+                    tenant.map_or(0, |t| t.inflight_bytes),
+                    reason,
+                )
+            })
+            .collect()
+    }
+
+    pub fn has_elastic_backlog(&self) -> bool {
+        self.io_budget.as_ref().is_some_and(|budget| {
+            self.ready.iter().any(|(_, tenant)| {
+                let id = *self.tenants[tenant].pending.first().unwrap();
+                let r = self.requests[&id].request;
+                self.fits(r) && budget.guarantee_candidate(r.tenant, r.cost).is_none()
+            })
+        })
+    }
+
     pub fn set_mode(&mut self, mode: Mode, now: Instant) {
         if mode == self.mode {
             return;
@@ -405,6 +523,10 @@ impl<T> Controller<T> {
         for ceiling in self.ceilings.values_mut() {
             ceiling.tokens = ceiling.tokens.min(0.0);
         }
+        if let Some(budget) = &mut self.io_budget {
+            budget.reset_positive(now);
+        }
+        self.allocate_io(now);
         self.observed_cost = 0.0;
         self.observation_start = now;
         self.recent_rate = None;
@@ -469,12 +591,31 @@ impl<T> Controller<T> {
             Some(memory) => memory,
             None => return Err((payload, Rejection::Memory)),
         };
+        if self
+            .io_budget
+            .as_ref()
+            .is_some_and(|b| request.cost > b.config.max_command_cost)
+        {
+            return Err((payload, Rejection::Cost));
+        }
+        if self
+            .io_budget
+            .as_ref()
+            .is_some_and(|b| !b.accepts_tenant(request.tenant))
+        {
+            return Err((payload, Rejection::Memory));
+        }
         let tenant_memory = self.tenants.get(&request.tenant).map_or(0, |t| t.memory);
         if !self.tenants.contains_key(&request.tenant) && self.tenants.len() >= MAX_ACTIVE_TENANTS {
             return Err((payload, Rejection::Memory));
         }
         if request.memory > self.limits.inflight_bytes
-            || request.memory > self.limits.pending_bytes.saturating_sub(self.pending_bytes)
+            || request.memory
+                > self
+                    .limits
+                    .pending_bytes
+                    .saturating_sub(self.pending_bytes)
+                    .saturating_sub(self.pending_reserve(request))
             || request.memory
                 > self
                     .limits
@@ -498,6 +639,12 @@ impl<T> Controller<T> {
             None => return Err((payload, Rejection::Closed)),
         };
         let id = self.next_id;
+        if !self.tenants.contains_key(&request.tenant) {
+            let safe = self.safe_rate();
+            if let Some(budget) = &mut self.io_budget {
+                budget.set_active(request.tenant, true, safe, now);
+            }
+        }
         let floor = self.floor;
         let tenant = self
             .tenants
@@ -526,7 +673,7 @@ impl<T> Controller<T> {
             return None;
         }
         let pending = self.remove(id);
-        self.forget_idle(pending.request.tenant);
+        self.forget_idle(pending.request.tenant, self.last_refill);
         Some(pending.payload)
     }
 
@@ -549,21 +696,73 @@ impl<T> Controller<T> {
         pending
     }
 
-    fn forget_idle(&mut self, tenant_id: u32) {
+    fn forget_idle(&mut self, tenant_id: u32, now: Instant) {
         let tenant = self.tenants.get(&tenant_id).unwrap();
         if tenant.pending.is_empty() && tenant.inflight == 0 {
             self.tenants.remove(&tenant_id);
+            let safe = self.safe_rate();
+            if let Some(budget) = &mut self.io_budget {
+                budget.set_active(tenant_id, false, safe, now);
+            }
         }
     }
 
+    fn pending_reserve(&self, request: Request) -> usize {
+        self.io_budget.as_ref().map_or(0, |budget| {
+            budget
+                .config
+                .policies
+                .iter()
+                .map(|p| {
+                    if p.tenant == request.tenant
+                        && request.cost as f64 <= p.guard
+                        && request.memory <= p.pending_bytes
+                    {
+                        0
+                    } else {
+                        p.pending_bytes
+                            .saturating_sub(self.tenants.get(&p.tenant).map_or(0, |t| t.memory))
+                    }
+                })
+                .sum()
+        })
+    }
+
+    fn inflight_reserve(&self, request: Request) -> (usize, usize) {
+        self.io_budget.as_ref().map_or((0, 0), |budget| {
+            budget
+                .config
+                .policies
+                .iter()
+                .fold((0, 0), |(bytes, slots), p| {
+                    if p.tenant == request.tenant
+                        && request.cost as f64 <= p.guard
+                        && request.memory <= p.inflight_bytes
+                    {
+                        (bytes, slots)
+                    } else {
+                        let tenant = self.tenants.get(&p.tenant);
+                        (
+                            bytes
+                                + p.inflight_bytes
+                                    .saturating_sub(tenant.map_or(0, |t| t.inflight_bytes)),
+                            slots + p.slots.saturating_sub(tenant.map_or(0, |t| t.inflight)),
+                        )
+                    }
+                })
+        })
+    }
+
     fn fits(&self, request: Request) -> bool {
+        let (bytes, slots) = self.inflight_reserve(request);
         !self.memory_pressure
-            && self.inflight_count < self.limits.inflight_count
+            && self.inflight_count < self.limits.inflight_count.saturating_sub(slots)
             && request.memory
                 <= self
                     .limits
                     .inflight_bytes
                     .saturating_sub(self.inflight_bytes)
+                    .saturating_sub(bytes)
     }
 
     fn eligible(&self, request: Request) -> bool {
@@ -594,7 +793,7 @@ impl<T> Controller<T> {
         if let Some(&(deadline, id)) = self.deadlines.first() {
             if self.closed || self.mode != Mode::Auto || deadline <= now {
                 let pending = self.remove(id);
-                self.forget_idle(pending.request.tenant);
+                self.forget_idle(pending.request.tenant, now);
                 let reason = if self.closed {
                     Rejection::Closed
                 } else if deadline <= now {
@@ -626,38 +825,60 @@ impl<T> Controller<T> {
         {
             return None;
         }
-        let id = self
-            .reserved_head
-            .filter(|id| {
-                self.requests
-                    .get(id)
-                    .is_some_and(|p| self.eligible(p.request))
-            })
-            .or_else(|| {
-                self.ready.iter().find_map(|(_, tenant_id)| {
-                    let id = *self.tenants[tenant_id].pending.first().unwrap();
-                    self.eligible(self.requests[&id].request).then_some(id)
-                })
+        let mut io_charge = None;
+        let id = if self.io_budget.is_some() && self.state != State::Bootstrap {
+            let budget = self.io_budget.as_ref().unwrap();
+            let oversized = self.ready.iter().find_map(|(_, tenant)| {
+                let id = *self.tenants[tenant].pending.first().unwrap();
+                budget
+                    .oversized(*tenant, self.requests[&id].request.cost)
+                    .then_some(id)
             });
-        let Some(id) = id else {
-            // A budget too small for every oversized head is still a lack of
-            // budget, not lack of demand. Healthy recovery must be able to grow
-            // out of this situation without admitting unbounded debt.
-            if self.state == State::Regulated
-                && self.ready.iter().any(|(_, tenant)| {
-                    let id = self.tenants[tenant].pending.first().unwrap();
-                    self.fits(self.requests[id].request)
-                })
-            {
-                self.token_bound = true;
+            if let Some(id) = oversized {
+                let pending = self.remove(id);
+                self.forget_idle(pending.request.tenant, now);
+                return Some(Action::Reject(pending.payload, Rejection::Cost));
             }
-            return None;
-        };
-        let request = self.requests[&id].request;
-        if self.state == State::Regulated {
-            let capacity = self.rate.unwrap() * BURST.as_secs_f64();
-            let needed = (request.cost as f64).min(capacity);
-            if self.tokens < needed {
+            let budget = self.io_budget.as_ref().unwrap();
+            let private = budget
+                .config
+                .policies
+                .iter()
+                .filter_map(|policy| {
+                    let tenant = self.tenants.get(&policy.tenant)?;
+                    let id = *tenant.pending.first()?;
+                    let request = self.requests[&id].request;
+                    self.fits(request)
+                        .then(|| budget.guarantee_candidate(policy.tenant, request.cost))
+                        .flatten()
+                        .map(|service| (service, id))
+                })
+                .min()
+                .map(|(_, id)| id);
+            let candidate = private
+                .or_else(|| {
+                    self.reserved_head.filter(|id| {
+                        self.requests.get(id).is_some_and(|p| {
+                            self.fits(p.request)
+                                && budget.elastic_eligible(p.request.tenant, p.request.cost)
+                        })
+                    })
+                })
+                .or_else(|| {
+                    self.ready.iter().find_map(|(_, tenant)| {
+                        let id = *self.tenants[tenant].pending.first().unwrap();
+                        let r = self.requests[&id].request;
+                        (self.fits(r) && budget.elastic_eligible(r.tenant, r.cost)).then_some(id)
+                    })
+                });
+            let id = candidate?;
+            let request = self.requests[&id].request;
+            io_charge = self.io_budget.as_mut().unwrap().charge(
+                request.tenant,
+                request.cost,
+                private == Some(id),
+            );
+            if io_charge.is_none() {
                 if self.reserved_head != Some(id) {
                     self.reserved_since = Some(now);
                 }
@@ -665,20 +886,74 @@ impl<T> Controller<T> {
                 self.token_bound = true;
                 return None;
             }
-        }
+            id
+        } else {
+            let id = self
+                .reserved_head
+                .filter(|id| {
+                    self.requests
+                        .get(id)
+                        .is_some_and(|p| self.eligible(p.request))
+                })
+                .or_else(|| {
+                    self.ready.iter().find_map(|(_, tenant_id)| {
+                        let id = *self.tenants[tenant_id].pending.first().unwrap();
+                        self.eligible(self.requests[&id].request).then_some(id)
+                    })
+                });
+            let Some(id) = id else {
+                // A budget too small for every oversized head is still a lack of
+                // budget, not lack of demand. Healthy recovery must be able to grow
+                // out of this situation without admitting unbounded debt.
+                if self.state == State::Regulated
+                    && self.ready.iter().any(|(_, tenant)| {
+                        let id = self.tenants[tenant].pending.first().unwrap();
+                        self.fits(self.requests[id].request)
+                    })
+                {
+                    self.token_bound = true;
+                }
+                return None;
+            };
+            let request = self.requests[&id].request;
+            if self.state == State::Regulated {
+                let capacity = self.rate.unwrap() * BURST.as_secs_f64();
+                let needed = (request.cost as f64).min(capacity);
+                if self.tokens < needed {
+                    if self.reserved_head != Some(id) {
+                        self.reserved_since = Some(now);
+                    }
+                    self.reserved_head = Some(id);
+                    self.token_bound = true;
+                    return None;
+                }
+            }
+            id
+        };
+        let request = self.requests[&id].request;
         let pending = self.remove(id);
         let tenant = self.tenants.get_mut(&request.tenant).unwrap();
         self.ready.remove(&(tenant.service, request.tenant));
         self.floor = self.floor.max(tenant.service);
-        tenant.service = tenant.service.saturating_add(request.cost as u128);
+        let service_cost = self
+            .io_budget
+            .as_ref()
+            .map_or(request.cost as u128, |budget| {
+                let elastic = io_charge.map_or(request.cost as f64, |c| c.elastic);
+                (elastic / budget.weight(request.tenant)).ceil() as u128
+            });
+        tenant.service = tenant.service.saturating_add(service_cost);
         tenant.inflight += 1;
+        tenant.inflight_bytes += request.memory;
         if !tenant.pending.is_empty() {
             self.ready.insert((tenant.service, request.tenant));
         }
         self.inflight_count += 1;
         self.inflight_bytes += request.memory;
-        let charged = self.state == State::Regulated;
-        let ceiling_charged = if let Some(ceiling) = self.ceilings.get_mut(&request.tenant) {
+        let charged = self.state == State::Regulated && self.io_budget.is_none();
+        let ceiling_charged = if self.io_budget.is_some() {
+            false
+        } else if let Some(ceiling) = self.ceilings.get_mut(&request.tenant) {
             ceiling.tokens -= request.cost as f64;
             true
         } else {
@@ -700,6 +975,8 @@ impl<T> Controller<T> {
                 charged,
                 ceiling_charged,
                 epoch: self.budget_epoch,
+                io_charge,
+                service_cost,
             },
         ))
     }
@@ -714,11 +991,19 @@ impl<T> Controller<T> {
         let tenant = self.tenants.get_mut(&reservation.tenant).unwrap();
         self.ready.remove(&(tenant.service, reservation.tenant));
         tenant.inflight -= 1;
+        tenant.inflight_bytes -= reservation.memory;
         if !started {
             tenant.service = tenant
                 .service
-                .saturating_sub(reservation.cost as u128)
+                .saturating_sub(reservation.service_cost)
                 .max(self.floor);
+            if let Some(charge) = reservation.io_charge {
+                self.io_budget.as_mut().unwrap().refund(
+                    reservation.tenant,
+                    charge,
+                    reservation.epoch == self.budget_epoch,
+                );
+            }
             if reservation.charged {
                 self.tokens += reservation.cost as f64;
                 if reservation.epoch != self.budget_epoch {
@@ -738,7 +1023,7 @@ impl<T> Controller<T> {
         if !tenant.pending.is_empty() {
             self.ready.insert((tenant.service, reservation.tenant));
         }
-        self.forget_idle(reservation.tenant);
+        self.forget_idle(reservation.tenant, now);
     }
 
     fn clip_tokens(&mut self) {
@@ -755,6 +1040,9 @@ impl<T> Controller<T> {
             self.clip_tokens();
         }
         self.last_refill = now;
+        if let Some(budget) = &mut self.io_budget {
+            budget.refill(now);
+        }
         for ceiling in self.ceilings.values_mut() {
             ceiling.refill(now);
         }
@@ -828,6 +1116,7 @@ impl<T> Controller<T> {
             self.pressured_since = [None; 3];
             if self.state != State::Bootstrap {
                 self.bootstrap(now, "unknown_pressure");
+                self.allocate_io(now);
             }
             return;
         }
@@ -847,6 +1136,7 @@ impl<T> Controller<T> {
                         self.state = State::Regulated;
                         self.reason = reason;
                         self.last_adjust = now;
+                        self.allocate_io(now);
                         self.decrease_pending = [false; 3];
                     } else {
                         self.bootstrap(now, "budget_precision");
@@ -889,6 +1179,7 @@ impl<T> Controller<T> {
             }
             _ => {}
         }
+        self.allocate_io(now);
     }
 
     pub fn next_wakeup(&self, now: Instant) -> Instant {
@@ -920,6 +1211,18 @@ impl<T> Controller<T> {
                 }
             }
         }
+        if self.mode == Mode::Auto && !self.closed {
+            if let Some(budget) = &self.io_budget {
+                for (_, tenant) in &self.ready {
+                    let id = *self.tenants[tenant].pending.first().unwrap();
+                    if let Some(wait) = budget.wait(*tenant, self.requests[&id].request.cost) {
+                        if !wait.is_zero() {
+                            next = next.min(now + wait);
+                        }
+                    }
+                }
+            }
+        }
         next.max(now + Duration::from_millis(1))
     }
 }
@@ -927,6 +1230,84 @@ impl<T> Controller<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dynamic_controller(now: Instant) -> Controller<u64> {
+        let mut c = controller(now);
+        c.set_io_budget(super::super::budget::tests::config(), now);
+        c.state = State::Open;
+        c.allocate_io(now);
+        c
+    }
+
+    #[test]
+    fn test_private_guarantee_bypasses_elastic_debt_and_reserved_head() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.enqueue(request(3, 350, now), 3, now).unwrap();
+        let at = now + Duration::from_millis(100);
+        let (_, offender) = run(&mut c, at);
+        assert_eq!(c.io_budget.as_ref().unwrap().store_tokens(), -150.0);
+        c.enqueue(request(3, 100, now), 4, at).unwrap();
+        assert!(c.poll(at).is_none());
+        c.enqueue(request(1, 10, now), 1, at).unwrap();
+        c.reserved_head = Some(c.next_id - 1);
+        c.reserved_since = Some(at);
+        let (id, victim) = run(&mut c, at);
+        assert_eq!(id, 1);
+        assert_eq!(victim.io_charge().unwrap().elastic, 0.0);
+        assert_eq!(c.io_budget.as_ref().unwrap().store_tokens(), -150.0);
+        c.complete(victim, false, at);
+        c.complete(offender, true, at);
+    }
+
+    #[test]
+    fn test_general_work_cannot_consume_victim_pending_memory_or_last_slot() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.limits.inflight_count = 2;
+        c.limits.pending_bytes = 4000;
+        c.enqueue(request(3, 10, now), 3, now).unwrap();
+        assert_eq!(
+            c.enqueue(request(3, 10, now), 4, now),
+            Err((4, Rejection::Memory))
+        );
+        let at = now + Duration::from_millis(100);
+        let (_, offender) = run(&mut c, at);
+        c.enqueue(request(3, 10, now), 4, at).unwrap();
+        assert!(c.poll(at).is_none());
+        c.enqueue(request(1, 10, now), 1, at).unwrap();
+        let (id, victim) = run(&mut c, at);
+        assert_eq!(id, 1);
+        assert_eq!(c.inflight_count, 2);
+        c.complete(victim, true, at);
+        c.complete(offender, true, at);
+    }
+
+    #[test]
+    fn test_regulated_guarantee_is_not_charged_twice_and_shortfall_is_explicit() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1500.0);
+        c.allocate_io(now);
+        c.enqueue(request(3, 200, now), 3, now).unwrap();
+        let at = now + Duration::from_millis(100);
+        let (_, offender) = run(&mut c, at);
+        c.enqueue(request(1, 10, now), 1, at).unwrap();
+        let (_, victim) = run(&mut c, at);
+        assert!(!victim.charged);
+        assert_eq!(victim.io_charge().unwrap().guarantee, 10.0);
+        c.complete(victim, true, at);
+        c.complete(offender, true, at);
+        c.rate = Some(100.0);
+        c.allocate_io(at);
+        assert_eq!(c.io_budget.as_ref().unwrap().shortfall, 100.0);
+        assert_eq!(c.io_budget.as_ref().unwrap().effective_rate, 0.0);
+        assert_eq!(
+            c.enqueue(request(3, 801, now), 4, at),
+            Err((4, Rejection::Cost))
+        );
+    }
 
     #[test]
     fn test_wal_latency_requires_activity_and_has_a_hold_band() {

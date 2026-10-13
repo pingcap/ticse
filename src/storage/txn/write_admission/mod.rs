@@ -3,6 +3,7 @@
 //! Store-local admission before scheduler latches. The controller owns no
 //! scheduler references and never executes callbacks while holding its lock.
 
+pub(super) mod budget;
 pub(super) mod controller;
 mod metrics;
 
@@ -21,6 +22,7 @@ use self::controller::{
     Action as Decision, Controller, Health, Limits, Pressure, Request, Reservation, Sample,
 };
 pub use self::{
+    budget::{Config as IoConfig, Policy as IoPolicy},
     controller::{CostModel, Mode, Rejection, TenantCeilingPolicy},
     metrics::outcome,
 };
@@ -63,6 +65,7 @@ pub struct Admission<T> {
 }
 
 impl<T> Admission<T> {
+    #[cfg(test)]
     pub fn new(
         limits: Limits,
         mode: Mode,
@@ -70,11 +73,32 @@ impl<T> Admission<T> {
         cost_model: CostModel,
         tenant_ceilings: &[TenantCeilingPolicy],
     ) -> Arc<Self> {
+        Self::new_with_io(
+            limits,
+            mode,
+            detailed_diagnostics,
+            cost_model,
+            tenant_ceilings,
+            None,
+        )
+    }
+
+    pub fn new_with_io(
+        limits: Limits,
+        mode: Mode,
+        detailed_diagnostics: bool,
+        cost_model: CostModel,
+        tenant_ceilings: &[TenantCeilingPolicy],
+        io_config: Option<budget::Config>,
+    ) -> Arc<Self> {
         let mut controller = Controller::new(limits, Instant::now());
         controller
             .set_cost_model(cost_model, Instant::now())
             .unwrap();
         controller.set_tenant_ceilings(tenant_ceilings, Instant::now());
+        if let Some(config) = io_config {
+            controller.set_io_budget(config, Instant::now());
+        }
         controller.set_mode(mode, Instant::now());
         Arc::new(Self {
             controller: Mutex::new(controller),
@@ -221,6 +245,9 @@ impl<T> Admission<T> {
         match decision {
             Decision::Run(measured, reservation) => {
                 metrics::ADMITTED_COST.inc_by(reservation.cost);
+                if let Some(charge) = reservation.io_charge() {
+                    metrics::record_lane_cost(reservation.tenant(), charge, false);
+                }
                 if let Some(work) = measured.diagnostic_work {
                     metrics::record_work(work, metrics::WorkStage::Admitted);
                 }
@@ -253,9 +280,36 @@ impl<T> Admission<T> {
         let now = Instant::now();
         let before = (controller.state, controller.rate);
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
-        controller.update_pressure(observation.pressure, now);
+        let mut pressure = observation.pressure;
+        if controller.io_budget.is_some() {
+            pressure.lsm.health = match observation.store_lsm_ratio {
+                Some(ratio) if ratio >= 1.0 => Health::Pressured,
+                Some(ratio) if ratio.is_finite() && ratio >= 0.0 => Health::Healthy,
+                _ => Health::Unknown,
+            };
+        }
+        controller.update_pressure(pressure, now);
         let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
+        let safety =
+            if controller.state == controller::State::Bootstrap || controller.memory_pressure {
+                Health::Unknown
+            } else if [pressure.apply.health, pressure.lsm.health]
+                .iter()
+                .any(|h| *h != Health::Healthy)
+            {
+                Health::Hold
+            } else {
+                Health::Healthy
+            };
+        if let Some(sample) = observation.io {
+            controller.update_io(sample, safety, now);
+        }
+        let pending = controller.has_elastic_backlog();
+        if let Some(budget) = &mut controller.io_budget {
+            budget.pending_backlog(pending, now);
+        }
         metrics::record(&controller, observation.pressure, now, detailed);
+        metrics::record_io(&controller, observation.io, now);
         if detailed {
             self.diagnostics
                 .lock()
@@ -301,6 +355,12 @@ impl<T> Drop for Permit<T> {
                 metrics::record_work(work, metrics::WorkStage::Canceled);
             }
         }
+        let reservation = self.reservation.as_ref().unwrap();
+        if !self.started {
+            if let Some(charge) = reservation.io_charge() {
+                metrics::record_lane_cost(reservation.tenant(), charge, true);
+            }
+        }
         self.admission.controller.lock().complete(
             self.reservation.take().unwrap(),
             self.started,
@@ -327,6 +387,8 @@ pub struct Observation {
     pub wal: Option<kvengine::write_pressure::WorkSample>,
     pub apply: Option<kvengine::write_pressure::WorkSample>,
     pub lsm_ratio: Option<f64>,
+    pub store_lsm_ratio: Option<f64>,
+    pub io: Option<kvengine::write_pressure::RaftIoSample>,
 }
 
 impl Sampler {
@@ -361,6 +423,8 @@ impl Sampler {
             wal: None,
             apply: None,
             lsm_ratio: None,
+            store_lsm_ratio: None,
+            io: None,
         };
         let Some(source) = source.filter(|source| source.is_supported()) else {
             return observation;
@@ -372,6 +436,7 @@ impl Sampler {
                 Health::Healthy
             }
         };
+        observation.io = Some(source.raft_io.sample(now));
         let wal = source.wal.sample(now);
         let apply = source.apply.sample(now);
         observation.wal = Some(wal);
@@ -386,6 +451,7 @@ impl Sampler {
         observation.pressure.apply.health = health(apply.peak, Duration::from_millis(100));
         if let Some(lsm) = source.lsm() {
             observation.lsm_ratio = lsm.ratio;
+            observation.store_lsm_ratio = lsm.store_ratio;
             observation.pressure.lsm = Sample {
                 generation: lsm.generation,
                 at: lsm.observed_at,
