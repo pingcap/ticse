@@ -2993,7 +2993,7 @@ impl<'a> PeerMsgHandler<'a> {
         // recompute it on the staggered slot. Do it before the leader gate: a
         // follower must also refresh in the window so it carries a fresh hint into
         // a later leadership -- the leader-only path below would never rebuild it.
-        let changed_at = kv.opts.file_gc_compaction_config_changed_at;
+        let changed_at = kv.opts.file_gc_compaction_config_changed_at();
         if changed_at != 0 {
             if let Some(shard) = kv.get_shard(self.region_id()) {
                 let now = tikv_util::time::timespec_to_ns(tikv_util::time::monotonic_raw_now());

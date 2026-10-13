@@ -3047,7 +3047,7 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub rfengine: RfEngineConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub kvengine: KvEngineConfig,
 
     #[online_config(skip)]
@@ -4186,6 +4186,7 @@ pub enum Module {
     ResourceControl,
     BackupStream,
     Quota,
+    Kvengine,
     Log,
     Memory,
     Unknown(String),
@@ -4217,6 +4218,7 @@ impl From<&str> for Module {
             "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
+            "kvengine" => Module::Kvengine,
             "log" => Module::Log,
             "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
@@ -5947,6 +5949,7 @@ mod tests {
             ("cdc", Module::Cdc),
             ("resolved_ts", Module::ResolvedTs),
             ("resource_metering", Module::ResourceMetering),
+            ("kvengine", Module::Kvengine),
             ("unknown", Module::Unknown("unknown".to_string())),
         ];
         for (name, module) in cases {

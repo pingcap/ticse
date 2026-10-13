@@ -8,11 +8,16 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{atomic::Ordering, Arc},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use cloud_encryption::EncryptionState;
-use tikv_util::time::Instant;
+use online_config::{ConfigManager, OnlineConfig};
+use tikv_util::{
+    config::{ReadableDuration, ReadableSize, VersionTrack},
+    time::Instant,
+};
 use txn_types::{ClusterGcStates, GcState};
 
 use crate::{
@@ -20,6 +25,8 @@ use crate::{
         file_gc_priority_score, file_gc_ratio, l0_file_gc_ratio, CompactionPriority,
         FileGcCompactionTriggerLimiter,
     },
+    config::Config,
+    config_manager::KvEngineConfigManager,
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder, ShardRange},
     table,
     table::{
@@ -37,11 +44,11 @@ fn new_engine_with_ratio(ratio: f64) -> TestEngine {
     ::test_util::init_log_for_test();
     let (engine, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.file_gc_compaction_ratio = ratio;
+            opts.set_file_gc_compaction_ratio(ratio);
             // Exercise the full file-GC behavior including the bottommost-level (L3)
             // in-place rewrite. Production defaults this off for rolling-upgrade
             // safety; the gate itself is covered by the dedicated L3-gate tests.
-            opts.file_gc_compaction_allow_l3 = true;
+            opts.set_file_gc_compaction_allow_l3(true);
         });
     engine
 }
@@ -1668,7 +1675,7 @@ fn test_l3_gate_blocks_the_full_drop_change_set() {
     // bottommost-level candidate, so the producer never emits that change set.
     let (engine_off, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.file_gc_compaction_ratio = 0.3;
+            opts.set_file_gc_compaction_ratio(0.3);
         });
     let off_tombstones = build_sst_with_tombs(&engine_off, 812, 0, 200, 50, 1);
     let shard_off = install_layout(&engine_off, vec![], vec![(3, vec![off_tombstones])]);
@@ -2286,7 +2293,7 @@ fn test_file_gc_hint_mirrors_allow_l3_gate() {
     // the finder agrees there is nothing to do.
     let (engine_off, _) =
         new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
-            opts.file_gc_compaction_ratio = 0.3;
+            opts.set_file_gc_compaction_ratio(0.3);
         });
     let off_file = build_sst_with_tombs(&engine_off, 814, 0, 200, 60, 1);
     let shard_off = install_layout(&engine_off, vec![], vec![(3, vec![off_file])]);
@@ -2980,4 +2987,202 @@ fn test_file_gc_maturity_boundary_at_exact_safe_point() {
         !comp.get_top_deletes().contains(&8423),
         "max_ts == safe point + 1 must be skipped"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Online config change end-to-end: real dispatch path changes finder behavior
+// ---------------------------------------------------------------------------
+
+// Lowering the ratio through the real `KvEngineConfigManager::dispatch` path
+// lets the finder accept a candidate the previous high ratio rejected.
+#[test]
+fn test_online_lowering_ratio_enables_finder_candidate() {
+    let engine = new_engine_with_ratio(0.9);
+    let candidate = build_sst_with_tombs(&engine, 8171, 0, 200, 50, 2);
+    let lower = build_sst_with_tombs(&engine, 8172, 0, 20, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![candidate]), (3, vec![lower])],
+    );
+    set_gc_safe_point(&engine, 100);
+    // At ratio 0.9 the 50%-tombstone candidate is below threshold.
+    assert!(shard.find_file_gc_candidate_level(100).is_none());
+    let cfg = Config {
+        file_gc_compaction_ratio: 0.9,
+        file_gc_compaction_allow_l3: true,
+        ..Default::default()
+    };
+    let new_cfg = Config {
+        file_gc_compaction_ratio: 0.3,
+        ..cfg.clone()
+    };
+    let change = cfg.diff(&new_cfg);
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        engine.opts.clone(),
+    );
+    manager.dispatch(change).unwrap();
+    assert_eq!(engine.opts.file_gc_compaction_ratio(), 0.3);
+    // The finder now accepts the candidate the high ratio used to reject.
+    assert_eq!(
+        shard.find_file_gc_candidate_level(100).map(|(l, _)| l),
+        Some(2)
+    );
+}
+
+// Flipping `allow_l3` on through the real dispatch path exposes a
+// bottommost-level candidate the production default (off) keeps gated.
+#[test]
+fn test_online_enabling_allow_l3_exposes_last_level_candidate() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_file_gc_compaction_ratio(0.3);
+            opts.set_file_gc_compaction_allow_l3(false);
+        });
+    let bottommost_level = engine
+        .get_shard(1)
+        .unwrap()
+        .get_data()
+        .get_cf(WRITE_CF)
+        .levels
+        .last()
+        .unwrap()
+        .level;
+    let candidate = build_sst_with_tombs(&engine, 8181, 0, 200, 50, 2);
+    let shard = install_layout(&engine, vec![], vec![(bottommost_level, vec![candidate])]);
+    set_gc_safe_point(&engine, 100);
+    // allow_l3 off: the bottommost-level candidate is gated.
+    assert!(shard.find_file_gc_candidate_level(100).is_none());
+    let cfg = Config {
+        file_gc_compaction_ratio: 0.3,
+        ..Default::default()
+    };
+    let new_cfg = Config {
+        file_gc_compaction_allow_l3: true,
+        ..cfg.clone()
+    };
+    let change = cfg.diff(&new_cfg);
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        engine.opts.clone(),
+    );
+    manager.dispatch(change).unwrap();
+    assert!(engine.opts.file_gc_compaction_allow_l3());
+    assert_eq!(
+        shard.find_file_gc_candidate_level(100).map(|(l, _)| l),
+        Some(bottommost_level)
+    );
+}
+
+// Raising `max_overlap_ratio` through the real dispatch path admits a
+// candidate whose lower-level overlap the tighter cap rejected.
+#[test]
+fn test_online_raising_max_overlap_ratio_admits_bloated_candidate() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_file_gc_compaction_ratio(0.3);
+            opts.set_file_gc_compaction_max_overlap_ratio(0.01);
+        });
+    let candidate = build_sst_with_tombs(&engine, 8191, 0, 200, 50, 2);
+    let lower = build_sst_with_tombs(&engine, 8192, 0, 200, 40, 0);
+    let shard = install_layout(
+        &engine,
+        vec![],
+        vec![(2, vec![candidate]), (3, vec![lower])],
+    );
+    set_gc_safe_point(&engine, 100);
+    // The L3 file fully covers the candidate, so the 0.01 cap rejects it.
+    assert!(shard.find_file_gc_candidate_level(100).is_none());
+    let cfg = Config {
+        file_gc_compaction_ratio: 0.3,
+        file_gc_compaction_max_overlap_ratio: 0.01,
+        ..Default::default()
+    };
+    let new_cfg = Config {
+        file_gc_compaction_max_overlap_ratio: 50.0,
+        ..cfg.clone()
+    };
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        engine.opts.clone(),
+    );
+    manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+    assert_eq!(engine.opts.file_gc_compaction_max_overlap_ratio(), 50.0);
+    assert_eq!(
+        shard.find_file_gc_candidate_level(100).map(|(l, _)| l),
+        Some(2)
+    );
+}
+
+// Clearing `min_interval` through the real dispatch path lifts the per-node
+// trigger rate limit the previous interval kept a claimed window under.
+#[test]
+fn test_online_clearing_min_interval_lifts_trigger_rate_limit() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |opts| {
+            opts.set_file_gc_compaction_min_interval_ns(
+                Duration::from_secs(3600).as_nanos() as u64
+            );
+        });
+    // The first trigger always passes and claims the window.
+    assert!(engine.try_trigger_file_gc_compaction());
+    assert!(engine.is_file_gc_compaction_trigger_rate_limited());
+    let cfg = Config {
+        file_gc_compaction_min_interval: ReadableDuration::hours(1),
+        ..Default::default()
+    };
+    let new_cfg = Config {
+        file_gc_compaction_min_interval: ReadableDuration::secs(0),
+        ..cfg.clone()
+    };
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        engine.opts.clone(),
+    );
+    manager.dispatch(cfg.diff(&new_cfg)).unwrap();
+    assert_eq!(engine.opts.file_gc_compaction_min_interval_ns(), 0);
+    assert!(!engine.is_file_gc_compaction_trigger_rate_limited());
+}
+
+// Lowering the old-data size and ratio thresholds through the real dispatch
+// path lets the shard-aggregate major trigger fire on a shard both defaults
+// kept below the bar.
+#[test]
+fn test_online_lowering_old_data_thresholds_triggers_major() {
+    let (engine, _) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, |_| {});
+    let shard = engine.get_shard(1).unwrap();
+    shard.lv2plus_data_size.store(100 << 20, Ordering::Relaxed);
+    shard
+        .lv2plus_old_data_size
+        .store(25 << 20, Ordering::Relaxed);
+    // 25MiB of old data is below the 64MiB default size threshold.
+    assert!(!shard.check_need_gc_compaction(100));
+
+    let cfg = Config::default();
+    let mut manager = KvEngineConfigManager::new(
+        Arc::new(VersionTrack::new(cfg.clone())),
+        engine.opts.clone(),
+    );
+
+    let size_cfg = Config {
+        compaction_old_data_size: ReadableSize::mb(16),
+        ..cfg.clone()
+    };
+    manager.dispatch(cfg.diff(&size_cfg)).unwrap();
+    assert_eq!(
+        engine.opts.compaction_old_data_size(),
+        ReadableSize::mb(16).0
+    );
+    // The size gate passes now, but 0.25 is still below the 0.3 default ratio.
+    assert!(!shard.check_need_gc_compaction(100));
+
+    let ratio_cfg = Config {
+        compaction_old_data_ratio: 0.2,
+        ..size_cfg.clone()
+    };
+    manager.dispatch(size_cfg.diff(&ratio_cfg)).unwrap();
+    assert_eq!(engine.opts.compaction_old_data_ratio(), 0.2);
+    assert!(shard.check_need_gc_compaction(100));
 }

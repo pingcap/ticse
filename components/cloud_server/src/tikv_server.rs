@@ -39,8 +39,10 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
+    config_manager::KvEngineConfigManager,
     dfs::Dfs,
     limiter::{LimiterOptions, StoreLimiter},
+    KvEngineConfig,
 };
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
@@ -959,31 +961,17 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
-        copr.set_resource_controller(self.resource_controller.clone());
-        copr.set_remote_url(
-            self.config.kvengine.remote_worker_addr.clone(),
-            self.config.kvengine.remote_coprocessor_addr.clone(),
-            self.config.kvengine.remote_coprocessor_min_blocks_size,
-            self.config.kvengine.remote_coprocessor_num_ranges,
-            self.config
-                .kvengine
-                .remote_coprocessor_min_process_duration
-                .0,
-            self.config.kvengine.remote_coprocessor_load_aware,
-            self.config
-                .kvengine
-                .remote_coprocessor_load_aware_idle_threshold,
-            self.config
-                .kvengine
-                .remote_coprocessor_load_aware_busy_threshold,
-            self.config
-                .kvengine
-                .remote_coprocessor_load_aware_force_blocks_size,
-            self.config
-                .kvengine
-                .remote_coprocessor_load_aware_force_num_ranges,
+        let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
+            Arc::new(VersionTrack::new(self.config.kvengine.clone()));
+        copr.configure_remote_coprocessor(
+            kvengine_config.clone(),
+            self.resource_controller.clone(),
         );
         let copr_config_manager = copr.config_manager();
+        let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
+            kvengine_config,
+            self.raw_engines.kv.opts.clone(),
+        ));
 
         // Create server
         let server = Server::new(
@@ -1011,6 +999,7 @@ impl TikvServer {
                 copr_config_manager,
             )),
         );
+        cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -1459,14 +1448,16 @@ impl TikvServer {
         kv_opts.compaction_request_version = conf.kvengine.compaction_request_version;
         kv_opts.compaction_tombs_ratio = conf.kvengine.compaction_tombs_ratio;
         kv_opts.compaction_tombs_count = conf.kvengine.compaction_tombs_count;
-        kv_opts.compaction_old_data_ratio = conf.kvengine.compaction_old_data_ratio;
-        kv_opts.compaction_old_data_size = conf.kvengine.compaction_old_data_size.0;
-        kv_opts.file_gc_compaction_ratio = conf.kvengine.file_gc_compaction_ratio;
-        kv_opts.file_gc_compaction_max_overlap_ratio =
-            conf.kvengine.file_gc_compaction_max_overlap_ratio;
-        kv_opts.file_gc_compaction_min_interval_ns =
-            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64;
-        kv_opts.file_gc_compaction_allow_l3 = conf.kvengine.file_gc_compaction_allow_l3;
+        kv_opts.set_compaction_old_data_ratio(conf.kvengine.compaction_old_data_ratio);
+        kv_opts.set_compaction_old_data_size(conf.kvengine.compaction_old_data_size.0);
+        kv_opts.set_file_gc_compaction_ratio(conf.kvengine.file_gc_compaction_ratio);
+        kv_opts.set_file_gc_compaction_max_overlap_ratio(
+            conf.kvengine.file_gc_compaction_max_overlap_ratio,
+        );
+        kv_opts.set_file_gc_compaction_min_interval_ns(
+            conf.kvengine.file_gc_compaction_min_interval.0.as_nanos() as u64,
+        );
+        kv_opts.set_file_gc_compaction_allow_l3(conf.kvengine.file_gc_compaction_allow_l3);
         kv_opts.for_restore = for_restore;
 
         kv_opts.flow_control.enable = conf.storage.flow_control.enable;

@@ -1493,7 +1493,7 @@ impl Shard {
             }
         }
 
-        let old_data_size_threshold = self.opt.compaction_old_data_size;
+        let old_data_size_threshold = self.opt.compaction_old_data_size();
         if old_data_size_threshold == 0 {
             return false;
         }
@@ -1506,7 +1506,7 @@ impl Shard {
             return false;
         }
         let old_data_ratio = old_data_size as f64 / data_size as f64;
-        let old_data_ratio_threshold = self.opt.compaction_old_data_ratio;
+        let old_data_ratio_threshold = self.opt.compaction_old_data_ratio();
         if old_data_ratio >= old_data_ratio_threshold {
             let mut priority = self.compaction_priority.write().unwrap();
             if priority.is_some() {
@@ -1540,7 +1540,7 @@ impl Shard {
         lower_tables: &[SsTable],
     ) -> bool {
         file_gc_overlap_ratio(bound, candidate_size, lower_tables)
-            <= self.opt.file_gc_compaction_max_overlap_ratio
+            <= self.opt.file_gc_compaction_max_overlap_ratio()
     }
 
     /// The reclaim ratio of an L1+ WRITE_CF file at `level` if it is a static
@@ -1557,7 +1557,7 @@ impl Shard {
         bottommost_level: usize,
     ) -> Option<f64> {
         let ratio = file_gc_ratio(tbl)?;
-        if ratio < self.opt.file_gc_compaction_ratio {
+        if ratio < self.opt.file_gc_compaction_ratio() {
             return None;
         }
         // The bottommost level rewrites in place with no lower-level input, so the
@@ -1585,7 +1585,7 @@ impl Shard {
             return None;
         }
         let ratio = l0_file_gc_ratio(l0)?;
-        if ratio < self.opt.file_gc_compaction_ratio {
+        if ratio < self.opt.file_gc_compaction_ratio() {
             return None;
         }
         let l1_tables = &data.get_cf(WRITE_CF).get_level(1).tables;
@@ -1620,7 +1620,7 @@ impl Shard {
             // A bottommost-level full drop emits an empty change set; peers whose
             // is_move_down lacks the empty-top_deletes guard panic on it. Gate
             // the whole L3 path until the cluster is fully upgraded.
-            if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3 {
+            if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                 continue;
             }
             let lh = scf.get_level(target_level);
@@ -1724,7 +1724,7 @@ impl Shard {
     /// ones, because this runs in a per-shard refresh with no GC safe
     /// point. Overlap is counted only for ratio-passing files.
     pub(crate) fn classify_write_cf_obsolete(&self, buckets: &mut ObsoleteFileBuckets) {
-        let ratio_threshold = self.opt.file_gc_compaction_ratio;
+        let ratio_threshold = self.opt.file_gc_compaction_ratio();
         let data = self.get_data();
         let scf = data.get_cf(WRITE_CF);
         let Some(bottommost_level) = scf.levels.last().map(|lh| lh.level) else {
@@ -1851,7 +1851,7 @@ impl Shard {
                 // Mirror `find_file_gc_candidate_level`'s bottommost-level allow_l3
                 // gate so a shard with only bottommost-level data is not woken for an
                 // always-empty scan.
-                if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3 {
+                if target_level == bottommost_level && !self.opt.file_gc_compaction_allow_l3() {
                     continue;
                 }
                 for tbl in scf.get_level(target_level).tables.iter() {
