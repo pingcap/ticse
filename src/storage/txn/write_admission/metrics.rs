@@ -398,7 +398,8 @@ pub fn record_io<T>(
             IO_FEEDBACK.with_label_values(&[kind]).set(value);
         }
         for (class, hist) in ["le_64k", "le_256k", "le_1m", "gt_1m"]
-            .into_iter()
+            .iter()
+            .copied()
             .zip(sample.size_classes)
         {
             IO_SIZE_CLASS
@@ -444,6 +445,9 @@ pub fn record_io<T>(
         IO_REASON
             .with_label_values(&[reason])
             .set(if budget.reason == reason { 1.0 } else { 0.0 });
+    }
+    for (kind, value) in budget.feedback_status(now) {
+        IO_BUDGET.with_label_values(&[kind]).set(value);
     }
     for tenant in budget.tenant_status() {
         let id = tenant.tenant.to_string();

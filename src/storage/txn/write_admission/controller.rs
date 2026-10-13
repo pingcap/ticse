@@ -455,12 +455,13 @@ impl<T> Controller<T> {
             return;
         }
         let safe = self.safe_rate();
+        let watermark = self.action_grant_watermark;
         if let Some(budget) = &mut self.io_budget {
             let before = budget.changes;
             budget.old_grants_drained = self
                 .inflight_grants
                 .first()
-                .is_none_or(|id| *id > self.action_grant_watermark);
+                .is_none_or(|id| *id > watermark);
             budget.update(sample, safety, now);
             if budget.changes != before {
                 self.action_grant_watermark = self.next_grant_id;

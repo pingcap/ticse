@@ -163,6 +163,8 @@ pub struct Budget {
     granted_elastic: f64,
     rate_time: f64,
     window_rate: f64,
+    window_utilization: f64,
+    window_backlog_ratio: f64,
     healthy_rates: VecDeque<f64>,
     previous_bytes: usize,
     previous_persist: Option<f64>,
@@ -218,6 +220,8 @@ impl Budget {
             granted_elastic: 0.0,
             rate_time: 0.0,
             window_rate: 0.0,
+            window_utilization: 0.0,
+            window_backlog_ratio: 0.0,
             healthy_rates: VecDeque::new(),
             previous_bytes: 0,
             previous_persist: None,
@@ -300,10 +304,9 @@ impl Budget {
                 },
             );
         }
+        let policies = &self.config.policies;
         self.tenants.retain(|id, tenant| {
-            tenant.active
-                || tenant.elastic.tokens < 0.0
-                || self.config.policies.iter().any(|p| p.tenant == *id)
+            tenant.active || tenant.elastic.tokens < 0.0 || policies.iter().any(|p| p.tenant == *id)
         });
         let mut remaining = self.effective_rate;
         let mut weight: f64 = self
@@ -361,11 +364,12 @@ impl Budget {
 
     pub fn set_active(&mut self, id: u32, active: bool, safe: f64, now: Instant) {
         self.refill(now);
+        let maximum = self.config.maximum;
         let tenant = self.tenants.entry(id).or_insert_with(|| Tenant {
             policy: Policy {
                 tenant: id,
                 guarantee: 0.0,
-                maximum: self.config.maximum,
+                maximum,
                 weight: 1.0,
                 guard: 0.0,
                 pending_bytes: 0,
@@ -559,6 +563,8 @@ impl Budget {
             0.0
         };
         let backlog = self.backlog_time.as_secs_f64() / elapsed;
+        self.window_utilization = utilization;
+        self.window_backlog_ratio = backlog;
         self.window_rate = self.granted_elastic / elapsed;
         self.granted_elastic = 0.0;
         self.rate_time = 0.0;
@@ -687,7 +693,7 @@ impl Budget {
     }
 
     pub fn tenant_status(&self) -> impl Iterator<Item = TenantStatus> + '_ {
-        self.config.policies.iter().map(|p| {
+        self.config.policies.iter().map(move |p| {
             let tenant = &self.tenants[&p.tenant];
             TenantStatus {
                 tenant: p.tenant,
@@ -701,6 +707,40 @@ impl Budget {
                 refunds: tenant.refunded,
             }
         })
+    }
+
+    /// Current control evidence and settings, using the same internal window.
+    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 17] {
+        [
+            ("elastic_grant_rate_1s", self.window_rate),
+            ("elastic_utilization_1s", self.window_utilization),
+            ("elastic_backlog_ratio_1s", self.window_backlog_ratio),
+            ("demand_windows", self.demand_windows as f64),
+            (
+                "cooldown_remaining_seconds",
+                COOLDOWN
+                    .saturating_sub(now.saturating_duration_since(self.action_at))
+                    .as_secs_f64(),
+            ),
+            (
+                "old_grants_drained",
+                if self.old_grants_drained { 1.0 } else { 0.0 },
+            ),
+            ("action_io_watermark", self.action_watermark as f64),
+            ("burst_seconds", self.config.burst.as_secs_f64()),
+            ("large_command_debt_seconds", self.config.debt.as_secs_f64()),
+            ("max_command_cost", self.config.max_command_cost as f64),
+            (
+                "persist_high_seconds",
+                self.config.persist_high.as_secs_f64(),
+            ),
+            ("persist_low_seconds", self.config.persist_low.as_secs_f64()),
+            ("queue_high_seconds", self.config.queue_high.as_secs_f64()),
+            ("queue_low_seconds", self.config.queue_low.as_secs_f64()),
+            ("live_stall_seconds", self.config.stall.as_secs_f64()),
+            ("stalled", if self.stalled { 1.0 } else { 0.0 }),
+            ("feedback_generation", self.last_generation as f64),
+        ]
     }
 
     pub fn store_tokens(&self) -> f64 {
@@ -821,6 +861,32 @@ pub(super) mod tests {
         let at = now + Duration::from_secs(7);
         budget.update(sample(at, 70, 2000), Health::Healthy, at);
         assert_eq!(budget.changes, 2);
+    }
+
+    #[test]
+    fn test_recovery_requires_sustained_grant_utilization_and_stops_when_idle() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
+        for i in 1..=75 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.refill(at);
+            assert!(budget.elastic_eligible(3, 200));
+            budget.charge(3, 200, false).unwrap();
+            budget.update(sample(at, i, 100), Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.io_rate, 2100.0);
+        assert_eq!(budget.last_good, Some(2000.0));
+        assert_eq!(budget.changes, 1);
+        budget.pending_backlog(false, now + Duration::from_millis(7500));
+        for i in 76..=180 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.update(sample(at, i, 100), Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.io_rate, 2100.0);
     }
 
     #[test]
