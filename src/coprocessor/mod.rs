@@ -23,6 +23,7 @@
 
 #![allow(clippy::diverging_sub_expression)]
 
+mod batch;
 mod cache;
 mod checksum;
 mod config_manager;
@@ -41,14 +42,15 @@ mod scan_limiter;
 mod statistics;
 mod tracker;
 
-use std::{ops::Deref, sync::Arc};
+use std::{any::Any, ops::Deref, sync::Arc};
 
 use async_trait::async_trait;
 pub use checksum::checksum_crc64_xor;
 pub use endpoint::{
-    RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult, RemoteCopScanStats,
-    make_error_response, parse_request_and_handle_remote_cop, prefetch_ia_remote_segments,
-    remote_cop_request_type,
+    RemoteCopBatchOutput, RemoteCopRequestKind, RemoteCopRequestType, RemoteCopResult,
+    RemoteCopScanStats, finalize_remote_cop_batch, make_error_response,
+    parse_request_and_handle_remote_cop, parse_request_and_handle_remote_cop_for_batch,
+    prefetch_ia_remote_segments, remote_cop_request_type,
 };
 use kvproto::{coprocessor as coppb, kvrpcpb};
 use lazy_static::lazy_static;
@@ -93,6 +95,18 @@ pub fn decode_query_digest(resource_group_tag: &[u8]) -> String {
 
 type HandlerStreamStepResult = Result<(Option<coppb::Response>, bool)>;
 
+/// An in-memory result that can be combined before serialization.
+pub(crate) trait MergeableResult: Any + Send {
+    /// Merges another result of the same concrete type. Callers may choose any
+    /// merge order, so implementations must produce the same logical result
+    /// independent of that order.
+    fn merge(&mut self, other: Box<dyn MergeableResult>);
+
+    /// Serializes the result into response data. The result must keep any
+    /// memory it holds tracked until it is merged away or serialized.
+    fn into_data(self: Box<Self>) -> Result<Vec<u8>>;
+}
+
 /// A coprocessor response with its response-data memory trace.
 pub(crate) type TracedResponse = MemoryTraceGuard<coppb::Response>;
 
@@ -106,6 +120,14 @@ pub struct HandlerOutput {
 /// Whether the response data is ready or still mergeable and unserialized.
 enum HandlerOutputState {
     Ready,
+    Mergeable(Box<dyn MergeableResult>),
+}
+
+/// A serialization failure that retains the partial response's trace guard so
+/// batch finalization can reuse it when constructing an error response.
+struct ResponseMaterializationFailure {
+    error: Error,
+    partial_response: Box<TracedResponse>,
 }
 
 impl HandlerOutput {
@@ -135,6 +157,45 @@ impl HandlerOutput {
             state: HandlerOutputState::Ready,
         }
     }
+
+    /// A response whose data still lives in `result` as an in-memory
+    /// [`MergeableResult`]. Finalization merges compatible results, serializes
+    /// them into `partial_response`, and retraces the data against `trace`.
+    /// `partial_response` must not carry data yet.
+    pub(crate) fn mergeable_with_trace(
+        partial_response: coppb::Response,
+        result: Box<dyn MergeableResult>,
+        trace: &Arc<MemoryTrace>,
+    ) -> Self {
+        debug_assert!(partial_response.get_data().is_empty());
+        let data_capacity = partial_response.data.capacity();
+        Self {
+            response: trace.trace_guard(partial_response, data_capacity),
+            state: HandlerOutputState::Mergeable(result),
+        }
+    }
+
+    fn into_response(self) -> std::result::Result<TracedResponse, ResponseMaterializationFailure> {
+        let Self {
+            mut response,
+            state,
+        } = self;
+        match state {
+            HandlerOutputState::Ready => Ok(response),
+            HandlerOutputState::Mergeable(result) => match result.into_data() {
+                Ok(data) => {
+                    response.set_data(data);
+                    let data_capacity = response.data.capacity();
+                    response.retrace(data_capacity);
+                    Ok(response)
+                }
+                Err(error) => Err(ResponseMaterializationFailure {
+                    error,
+                    partial_response: Box::new(response),
+                }),
+            },
+        }
+    }
 }
 
 /// An interface for all kind of Coprocessor request handlers.
@@ -144,6 +205,15 @@ pub trait RequestHandler: Send {
     /// result kept unserialized for merging.
     async fn handle_request(&mut self) -> Result<HandlerOutput> {
         panic!("unary request is not supported for this handler");
+    }
+
+    /// Processes the current request as one item of a worker batch. Unlike
+    /// `handle_request`, the output may keep its result mergeable (see
+    /// `HandlerOutput::mergeable_with_trace`) so the batch finalizer can merge
+    /// it with sibling items before serialization. The default materializes
+    /// through `handle_request`.
+    async fn handle_request_for_batch(&mut self) -> Result<HandlerOutput> {
+        self.handle_request().await
     }
 
     /// Processes current request and produces streaming responses.
