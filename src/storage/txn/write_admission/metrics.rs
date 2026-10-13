@@ -439,6 +439,7 @@ pub fn record_io<T>(
         "insufficient_samples",
         "stale",
         "ineffective_relief",
+        "service_floor",
         "stall_recovery",
         "healthy_probe",
     ] {

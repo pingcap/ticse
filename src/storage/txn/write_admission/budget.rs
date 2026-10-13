@@ -165,7 +165,7 @@ pub struct Budget {
     window_rate: f64,
     window_utilization: f64,
     window_backlog_ratio: f64,
-    healthy_rates: VecDeque<f64>,
+    healthy_rates: VecDeque<(Instant, f64)>,
     previous_bytes: usize,
     previous_persist: Option<f64>,
     previous_batch: Option<f64>,
@@ -586,6 +586,8 @@ impl Budget {
         self.previous_bytes = sample.queued_bytes;
         self.previous_persist = persist;
         self.previous_batch = sample.bytes.quantile(0.99);
+        self.healthy_rates
+            .retain(|(at, _)| now.saturating_duration_since(*at) <= Duration::from_secs(30));
         if !usable || safety != Health::Healthy {
             self.healthy_since = None;
             self.demand_windows = 0;
@@ -602,8 +604,21 @@ impl Budget {
         } else {
             sample.persist.max / 1e6
         };
-        let pressure = persist_signal > self.config.persist_high.as_secs_f64()
-            || queue.unwrap() > self.config.queue_high.as_secs_f64();
+        let small_service_floor = !growing
+            && queue.unwrap() < self.config.queue_high.as_secs_f64()
+            && self
+                .previous_batch
+                .is_some_and(|bytes| bytes <= 64.0 * 1024.0)
+            && sample.size_classes[0].count >= 200
+            && sample.size_classes[0]
+                .quantile(0.99)
+                .is_some_and(|us| us / 1e6 > self.config.persist_high.as_secs_f64());
+        let pressure = !small_service_floor
+            && (persist_signal > self.config.persist_high.as_secs_f64()
+                || queue.unwrap() > self.config.queue_high.as_secs_f64());
+        if small_service_floor {
+            self.reason = "service_floor";
+        }
         let healthy = sample.persist.count >= 200
             && !live_stall
             && !growing
@@ -643,7 +658,8 @@ impl Budget {
         {
             let mut base = self.io_rate;
             if self.changes == 0 && self.healthy_rates.len() >= 5 {
-                let mut history: Vec<_> = self.healthy_rates.iter().copied().collect();
+                let mut history: Vec<_> =
+                    self.healthy_rates.iter().map(|(_, rate)| *rate).collect();
                 history.sort_by(f64::total_cmp);
                 base = base.min(history[(history.len() * 95 / 100).min(history.len() - 1)] * 1.1);
             }
@@ -667,8 +683,8 @@ impl Budget {
         } else {
             0
         };
-        if self.window_rate > 0.0 {
-            self.healthy_rates.push_back(self.window_rate);
+        if self.window_rate > 0.0 && binding && utilization >= 0.95 && backlog >= 0.8 {
+            self.healthy_rates.push_back((now, self.window_rate));
             if self.healthy_rates.len() > 30 {
                 self.healthy_rates.pop_front();
             }
@@ -780,7 +796,7 @@ pub(super) mod tests {
     fn sample(at: Instant, generation: u64, micros: u64) -> RaftIoSample {
         let source = kvengine::write_pressure::RaftIoFeedback::default();
         for _ in 0..200 {
-            source.finish_persist(Duration::from_micros(micros), 1000);
+            source.finish_persist(Duration::from_micros(micros), 512 * 1024);
         }
         let ticket = source.start(1, 100);
         let now = Instant::now();
@@ -887,6 +903,34 @@ pub(super) mod tests {
             budget.allocate(f64::INFINITY, at);
         }
         assert_eq!(budget.io_rate, 2100.0);
+    }
+
+    #[test]
+    fn test_small_batch_service_floor_holds_even_with_elastic_demand() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
+        let source = kvengine::write_pressure::RaftIoFeedback::default();
+        for _ in 0..200 {
+            source.finish_persist(Duration::from_millis(2), 1024);
+        }
+        let ticket = source.start(1, 100);
+        ticket.receive(Instant::now());
+        source.select(Instant::now(), 100);
+        drop(ticket);
+        let mut feedback = source.sample(Instant::now() + Duration::from_millis(101));
+        feedback.elapsed = Duration::from_secs(2);
+        feedback.oldest_age = Duration::ZERO;
+        for i in 1..=100 {
+            let at = now + Duration::from_millis(100 * i);
+            feedback.observed_at = at;
+            feedback.generation = i;
+            budget.update(feedback, Health::Healthy, at);
+        }
+        assert_eq!(budget.io_rate, 2000.0);
+        assert_eq!(budget.changes, 0);
+        assert_eq!(budget.reason, "service_floor");
     }
 
     #[test]
