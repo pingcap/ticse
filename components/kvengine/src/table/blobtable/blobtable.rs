@@ -460,7 +460,7 @@ impl BlobTable {
         &self,
         data_bound: DataBound<'_>,
     ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if self.is_sync() {
+        if self.is_sync() || !self.data_bound().overlap_bound(data_bound) {
             return Ok((vec![], 0));
         }
 
