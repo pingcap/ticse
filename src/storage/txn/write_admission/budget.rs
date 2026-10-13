@@ -1077,7 +1077,7 @@ pub(super) mod tests {
             budget.set_active(3, true, safe, now);
             budget.pending_backlog(true, now);
             let guarantee = safe.min(200.0) / 10.0;
-            let elastic = (safe - 200.0).max(0.0).min(2000.0) / 10.0;
+            let elastic = (safe - 200.0).clamp(0.0, 2000.0) / 10.0;
             for i in 1..=20 {
                 let at = now + Duration::from_millis(100 * i);
                 budget.refill(at);
