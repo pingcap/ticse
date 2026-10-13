@@ -2350,8 +2350,8 @@ impl FileMeta {
     /// `None` for file types whose size is not carried in meta (Schema /
     /// TxnChunk / Fts); callers should fall back to `read_file` in that
     /// case. L1+ SST / Columnar / Blob: `table_meta_off` is the body
-    /// length, excluding the meta section and footer. Use DFS `size` to
-    /// resolve the complete object length before strict quota admission.
+    /// length, excluding the meta section and footer. Quota reads use the
+    /// complete response length before allocating the file buffer.
     pub fn size_hint_for_download(&self) -> Option<u64> {
         if self.is_l0_sst_with_size() {
             Some(self.l0_size as u64)

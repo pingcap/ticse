@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
+    convert::TryFrom,
     fmt::{Debug, Formatter},
     io::Write,
     ops::{Deref, DerefMut},
@@ -1152,11 +1153,11 @@ impl S3FsCore {
         let mut writer =
             build_writer().map_err(|e| HttpDispatchError::new(format!("build_writer: {:?}", e)))?;
         // Some interfaces may not return Content-Length header, e.g. ListObjects.
-        let cap = resp
+        let declared_length = resp
             .headers
             .get("Content-Length")
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or_default();
+            .and_then(|value| value.parse::<u64>().ok());
+        let cap = declared_length.unwrap_or_default();
         debug!("headers: {:?}, cap: {}", resp.headers, cap);
         if cap > 0 {
             writer.reserve_capacity(cap);
@@ -1169,6 +1170,11 @@ impl S3FsCore {
         {
             let chunk = res.map_err(|e| HttpDispatchError::new(format!("{:?}", e)))?;
             read_len += chunk.len() as u64;
+            if declared_length.is_some_and(|limit| read_len > limit) {
+                return Err(HttpDispatchError::new(
+                    "response body exceeds Content-Length".into(),
+                ));
+            }
             writer
                 .write_all(&chunk)
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
@@ -1182,7 +1188,7 @@ impl S3FsCore {
                 }
             }
         }
-        if cap > 0 && read_len != cap {
+        if declared_length.is_some_and(|length| read_len != length) {
             return Err(HttpDispatchError::new(format!(
                 "content length mismatch: expected {}, got {}",
                 cap, read_len
@@ -1214,6 +1220,24 @@ impl S3FsCore {
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
     {
+        let (writer, size, _) = self
+            .get_object_to_writer_with_quota(key, file_name, opts, build_writer, None)
+            .await?;
+        Ok((writer, size))
+    }
+
+    async fn get_object_to_writer_with_quota<W, F>(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        build_writer: F,
+        quota: Option<&dyn dfs::FileQuota>,
+    ) -> crate::dfs::Result<(W, u64, Option<tikv_util::memory::OwnedAllocated>)>
+    where
+        W: ReservableWriter + Send + 'static,
+        F: Fn() -> std::io::Result<W> + 'static,
+    {
         let mut retry_cnt = 0;
         let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -1227,6 +1251,24 @@ impl S3FsCore {
 
             if result.is_ok() {
                 let mut resp = result.unwrap();
+                let reservation = match quota {
+                    Some(quota) => {
+                        let length = resp
+                            .headers
+                            .get("Content-Length")
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .ok_or_else(|| {
+                                dfs::Error::Other(
+                                    "quota GET requires a valid Content-Length".into(),
+                                )
+                            })?;
+                        let size = usize::try_from(length)
+                            .map_err(|_| dfs::Error::Other("file size overflows usize".into()))?;
+                        // Keep response/body unconsumed until file-buffer admission.
+                        Some(quota.reserve(size).await?)
+                    }
+                    None => None,
+                };
                 let res = self
                     .read_body_to_writer(&mut resp, &build_writer, true)
                     .await;
@@ -1265,7 +1307,7 @@ impl S3FsCore {
                             .get
                             .get(MetricsFileType::from(file_type))
                             .inc();
-                        return Ok((writer, object_len));
+                        return Ok((writer, object_len, reservation));
                     }
                     Err(err) => result = Err(err.into()),
                 }
@@ -2340,6 +2382,33 @@ impl Dfs for S3Fs {
         .await
     }
 
+    async fn read_file_with_quota(
+        &self,
+        file_id: u64,
+        _file_size: Option<u64>,
+        opts: Options,
+        quota: &dyn dfs::FileQuota,
+    ) -> crate::dfs::Result<Bytes> {
+        let file_name = format!("{}.{}", file_id, opts.file_type.suffix());
+        let (writer, _, reservation) = self
+            .core
+            .get_object_to_writer_with_quota(
+                self.file_key(file_id, opts.file_type),
+                file_name,
+                GetObjectOptions {
+                    start_off: Some(opts.start_off),
+                    end_off: opts.end_off,
+                },
+                || Ok(BytesMut::new().writer()),
+                Some(quota),
+            )
+            .await?;
+        Ok(Bytes::from_owner(dfs::FileWithQuota {
+            bytes: writer.into_inner().freeze(),
+            _quota: reservation.expect("quota GET must own its body reservation"),
+        }))
+    }
+
     async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> crate::dfs::Result<()> {
         // Calculate checksum for the file. This can be used to ensure the data
         // integrity when saving to dfs (s3 only) and verify the data integrity when
@@ -3278,6 +3347,318 @@ mod tests {
         s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
+    }
+
+    struct QuotaGetDispatcher {
+        quota: Arc<tikv_util::memory::MemoryQuota>,
+        requests: Arc<AtomicUsize>,
+        body_polls: Arc<AtomicUsize>,
+        body: Bytes,
+        length: Option<usize>,
+        gate: Option<Arc<tokio::sync::Notify>>,
+        truncate_first: bool,
+    }
+
+    impl rusoto_core::request::DispatchSignedRequest for QuotaGetDispatcher {
+        fn dispatch(
+            &self,
+            request: SignedRequest,
+            _timeout: Option<Duration>,
+        ) -> rusoto_core::request::DispatchSignedRequestFuture {
+            assert_eq!(request.method, "GET", "quota reads must not issue HEAD");
+            let attempt = self.requests.fetch_add(1, Ordering::SeqCst);
+            let ranged = request.headers.contains_key("range");
+            let mut body = if ranged {
+                assert_eq!(request.headers["range"][0], b"bytes=4-11");
+                self.body.slice(4..12)
+            } else {
+                self.body.clone()
+            };
+            let length = if ranged {
+                Some(body.len())
+            } else {
+                self.length
+            };
+            if self.truncate_first && attempt == 0 {
+                body = body.slice(..body.len() / 2);
+            }
+            let quota = self.quota.clone();
+            let polls = self.body_polls.clone();
+            let gate = self.gate.clone();
+            let mut headers = http::HeaderMap::<String>::default();
+            if let Some(length) = length {
+                headers.insert(http::header::CONTENT_LENGTH, length.to_string());
+            }
+            let stream = rusoto_core::ByteStream::new(futures::stream::once(async move {
+                polls.fetch_add(1, Ordering::SeqCst);
+                assert!(
+                    quota.in_use() >= length.unwrap_or_default(),
+                    "body polled before admission"
+                );
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                Ok(body)
+            }));
+            Box::pin(async move {
+                Ok(HttpResponse {
+                    status: StatusCode::OK,
+                    headers,
+                    body: stream,
+                })
+            })
+        }
+    }
+
+    fn quota_get_fs(dispatcher: QuotaGetDispatcher) -> Arc<S3Fs> {
+        let retry_count = u32::from(dispatcher.truncate_first);
+        let client = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        Arc::new(S3Fs::new_for_test_with_opts(
+            client,
+            "shard-db".into(),
+            "prefix".into(),
+            ConnOptions {
+                max_retry_count: retry_count,
+                ..Default::default()
+            },
+        ))
+    }
+
+    #[test]
+    fn test_quota_get_headers_charge_full_body_without_head() {
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(32));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let fs = quota_get_fs(QuotaGetDispatcher {
+            quota: quota.clone(),
+            requests: requests.clone(),
+            body_polls: polls.clone(),
+            body: Bytes::from(vec![7; 32]),
+            length: Some(32),
+            gate: None,
+            truncate_first: false,
+        });
+        let runtime = fs.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let admission = dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO);
+            let cache = dfs::CacheFs::new(128, fs.clone(), quota.clone(), Duration::ZERO).unwrap();
+            let first = cache
+                .read_file_with_quota(1, None, Options::default(), &admission)
+                .await
+                .unwrap();
+            let warm = cache
+                .read_file_with_quota(1, None, Options::default(), &admission)
+                .await
+                .unwrap();
+            assert_eq!(first.as_ptr(), warm.as_ptr());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            let slice = first.slice(4..12);
+            drop((first, warm, cache));
+            assert_eq!(quota.in_use(), 32);
+            drop(slice);
+            assert_eq!(quota.in_use(), 0);
+            // The default worker S3 path also obtains length from GET headers.
+            let uncached = fs
+                .read_file_with_quota(2, None, Options::default(), &admission)
+                .await
+                .unwrap();
+            assert_eq!(quota.in_use(), 32);
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            drop(uncached);
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_quota_get_rejection_does_not_poll_body_and_cancellation_releases() {
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(16));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let fs = quota_get_fs(QuotaGetDispatcher {
+            quota: quota.clone(),
+            requests: requests.clone(),
+            body_polls: polls.clone(),
+            body: Bytes::from(vec![7; 32]),
+            length: Some(32),
+            gate: Some(gate),
+            truncate_first: false,
+        });
+        let runtime = fs.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let admission = dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO);
+            let err = fs
+                .read_file_with_quota(1, None, Options::default(), &admission)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                dfs::Error::MemoryQuotaWaitTimeout {
+                    requested_size: 32,
+                    ..
+                }
+            ));
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            assert_eq!(quota.in_use(), 0);
+            quota.set_capacity(32);
+            let mut read =
+                Box::pin(fs.read_file_with_quota(1, None, Options::default(), &admission));
+            assert!(futures::poll!(&mut read).is_pending());
+            assert_eq!(quota.in_use(), 32);
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            drop(read);
+            assert_eq!(quota.in_use(), 0);
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn test_quota_get_retry_releases_failed_buffer_and_oversized_range_skips_full_body() {
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(32));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let fs = quota_get_fs(QuotaGetDispatcher {
+            quota: quota.clone(),
+            requests: requests.clone(),
+            body_polls: polls.clone(),
+            body: Bytes::from(vec![7; 32]),
+            length: Some(32),
+            gate: None,
+            truncate_first: true,
+        });
+        let runtime = fs.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let admission = dfs::FileMemoryQuota::new(quota.clone(), Duration::from_millis(50));
+            let bytes = fs
+                .read_file_with_quota(1, None, Options::default(), &admission)
+                .await
+                .unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            assert_eq!(quota.in_use(), 32);
+            drop(bytes);
+            assert_eq!(quota.in_use(), 0);
+            let cache = dfs::CacheFs::new(16, fs.clone(), quota.clone(), Duration::ZERO).unwrap();
+            let range = cache
+                .read_file(2, Options::default().with_start_off(4).with_end_off(12))
+                .await
+                .unwrap();
+            assert_eq!(&range[..], &[7; 8]);
+            assert_eq!(requests.load(Ordering::SeqCst), 4);
+            assert_eq!(polls.load(Ordering::SeqCst), 3);
+            assert_eq!(quota.in_use(), 8);
+            drop(range);
+            assert_eq!(quota.in_use(), 0);
+        });
+    }
+
+    #[test]
+    fn test_quota_get_remote_503_fallback_and_full_budget_warm_hit_have_no_head() {
+        use std::{convert::Infallible, net::TcpListener};
+
+        use hyper::{
+            Body, Response, Server,
+            service::{make_service_fn, service_fn},
+        };
+        let quota = Arc::new(tikv_util::memory::MemoryQuota::new(32));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let polls = Arc::new(AtomicUsize::new(0));
+        let fs = quota_get_fs(QuotaGetDispatcher {
+            quota: quota.clone(),
+            requests: requests.clone(),
+            body_polls: polls.clone(),
+            body: Bytes::from(vec![7; 32]),
+            length: Some(32),
+            gate: None,
+            truncate_first: false,
+        });
+        let runtime = fs.get_runtime().handle().clone();
+        runtime.block_on(async {
+            let remote_requests = Arc::new(AtomicUsize::new(0));
+            let counted = remote_requests.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let make_service = make_service_fn(move |_| {
+                let counted = counted.clone();
+                async move {
+                    Ok::<_, Infallible>(service_fn(move |_| {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(Body::empty())
+                                    .unwrap(),
+                            )
+                        }
+                    }))
+                }
+            });
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            let server = Server::from_tcp(listener)
+                .unwrap()
+                .serve(make_service)
+                .with_graceful_shutdown(async {
+                    let _ = shutdown_rx.await;
+                });
+            let task = tokio::spawn(server);
+            let cache = Arc::new(
+                dfs::CacheFs::new(128, fs.clone(), quota.clone(), Duration::ZERO).unwrap(),
+            );
+            let remote = dfs::RemoteCachedDfs::new(
+                cache.clone(),
+                addr.to_string(),
+                Arc::new(security::HttpClient::Http(hyper::Client::new())),
+                Duration::from_secs(60),
+            );
+            let admission = dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO);
+            let id =
+                txn_types::TimeStamp::compose(txn_types::TimeStamp::physical_now(), 0).into_inner();
+            let first = remote
+                .read_file_with_quota(id, None, Options::default(), &admission)
+                .await
+                .unwrap();
+            let warm = remote
+                .read_file_with_quota(id, None, Options::default(), &admission)
+                .await
+                .unwrap();
+            assert_eq!(first.as_ptr(), warm.as_ptr());
+            assert_eq!(remote_requests.load(Ordering::SeqCst), 1);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+            drop((first, warm, remote, cache));
+            assert_eq!(quota.in_use(), 0);
+            shutdown_tx.send(()).unwrap();
+            task.await.unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn test_quota_get_missing_and_exceeded_length_release_reservations() {
+        for length in [None, Some(0), Some(1)] {
+            let quota = Arc::new(tikv_util::memory::MemoryQuota::new(32));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let polls = Arc::new(AtomicUsize::new(0));
+            let fs = quota_get_fs(QuotaGetDispatcher {
+                quota: quota.clone(),
+                requests: requests.clone(),
+                body_polls: polls.clone(),
+                body: Bytes::from(vec![7; 32]),
+                length,
+                gate: None,
+                truncate_first: false,
+            });
+            let runtime = fs.get_runtime().handle().clone();
+            runtime.block_on(async {
+                let admission = dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO);
+                fs.read_file_with_quota(1, None, Options::default(), &admission)
+                    .await
+                    .unwrap_err();
+                assert_eq!(quota.in_use(), 0);
+                assert_eq!(requests.load(Ordering::SeqCst), 1);
+                assert_eq!(polls.load(Ordering::SeqCst), usize::from(length.is_some()));
+            });
+        }
     }
 
     // Ensure read_body_to_writer returns Err when the S3 body is shorter

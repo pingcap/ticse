@@ -3,8 +3,9 @@
 use std::{convert::TryFrom, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::{StatusCode, Uri};
+use hyper::body::HttpBody;
 use security::HttpClient;
 use tikv_util::time::Instant;
 use tokio::runtime::Runtime;
@@ -53,7 +54,12 @@ impl RemoteCachedDfs {
         now.saturating_sub(file_ts) > self.remote_cache_ttl.as_millis() as u64
     }
 
-    async fn try_read_remote_cache(&self, file_id: u64, opts: Options) -> Option<Bytes> {
+    async fn try_read_remote_cache(
+        &self,
+        file_id: u64,
+        opts: Options,
+        quota: Option<&dyn super::FileQuota>,
+    ) -> Option<Bytes> {
         if self.cache_expired(file_id) {
             debug!("cache expired"; "file_id" => file_id);
             return None;
@@ -103,11 +109,45 @@ impl RemoteCachedDfs {
             }
             return None;
         }
-        let res = tokio::time::timeout(
-            READ_REMOTE_CACHE_TIMEOUT,
-            hyper::body::to_bytes(resp.into_body()),
-        )
-        .await;
+        let reservation = if let Some(quota) = quota {
+            let size = resp
+                .headers()
+                .get(http::header::CONTENT_LENGTH)?
+                .to_str()
+                .ok()?
+                .parse::<usize>()
+                .ok()?;
+            let mut guard = tikv_util::memory::OwnedAllocated::new(quota.memory_quota().clone());
+            guard.alloc(size).ok()?;
+            Some((guard, size))
+        } else {
+            None
+        };
+        let body_read = async move {
+            let mut body = resp.into_body();
+            if let Some((guard, size)) = reservation {
+                let mut bytes = BytesMut::with_capacity(size);
+                while let Some(chunk) = body.data().await {
+                    let chunk = chunk?;
+                    if chunk.len() > size.saturating_sub(bytes.len()) {
+                        return Err(super::Error::Io(
+                            "remote cache body exceeds Content-Length".into(),
+                        ));
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                if bytes.len() != size {
+                    return Err(super::Error::Io("remote cache body length mismatch".into()));
+                }
+                Ok::<_, super::Error>(Bytes::from_owner(super::FileWithQuota {
+                    bytes: bytes.freeze(),
+                    _quota: guard,
+                }))
+            } else {
+                Ok(hyper::body::to_bytes(body).await?)
+            }
+        };
+        let res = tokio::time::timeout(READ_REMOTE_CACHE_TIMEOUT, body_read).await;
         if res.is_err() {
             warn!("read body from cache timeout";
                 "file_id" => file_id,
@@ -147,7 +187,7 @@ impl Dfs for RemoteCachedDfs {
     }
 
     async fn read_file(&self, file_id: u64, opts: Options) -> crate::dfs::Result<Bytes> {
-        if let Some(data) = self.try_read_remote_cache(file_id, opts).await {
+        if let Some(data) = self.try_read_remote_cache(file_id, opts, None).await {
             return Ok(data);
         }
         self.inner.read_file(file_id, opts).await
@@ -159,7 +199,7 @@ impl Dfs for RemoteCachedDfs {
         file_size: u64,
         opts: Options,
     ) -> crate::dfs::Result<Bytes> {
-        if let Some(data) = self.try_read_remote_cache(file_id, opts).await {
+        if let Some(data) = self.try_read_remote_cache(file_id, opts, None).await {
             return Ok(data);
         }
         self.inner
@@ -172,51 +212,21 @@ impl Dfs for RemoteCachedDfs {
         file_id: u64,
         file_size: Option<u64>,
         opts: Options,
-        quota: &Arc<tikv_util::memory::MemoryQuota>,
-        timeout: Duration,
+        quota: &dyn super::FileQuota,
     ) -> crate::dfs::Result<Bytes> {
-        if !self.cache_expired(file_id) && quota.in_use() < quota.capacity() {
-            let full_size = match file_size {
-                Some(size) => size,
-                None => {
-                    self.inner
-                        .size(
-                            file_id,
-                            Options {
-                                start_off: 0,
-                                end_off: None,
-                                ..opts
-                            },
-                        )
-                        .await?
-                }
-            };
-            let size = usize::try_from(full_size)
-                .map_err(|_| super::Error::Other("file size overflows usize".to_string()))?;
-            let mut guard = tikv_util::memory::OwnedAllocated::new(quota.clone());
-            // Under pressure, use the inner cache directly: reserving a new
-            // remote buffer must not prevent reuse of an already charged file.
-            if guard.alloc(size).is_ok() {
-                if let Some(bytes) = self.try_read_remote_cache(file_id, opts).await {
-                    let expected = opts
-                        .end_off
-                        .unwrap_or(full_size)
-                        .checked_sub(opts.start_off);
-                    if expected == Some(bytes.len() as u64) {
-                        return Ok(Bytes::from_owner(super::FileWithQuota {
-                            bytes,
-                            _quota: guard,
-                        }));
-                    }
-                    warn!("remote cache file size mismatch";
-                        "file_id" => file_id, "size" => bytes.len(), "expected" => ?expected);
-                }
+        // Opportunistic remote downloads must leave a full-budget local warm
+        // hit usable. Admission is nonblocking and uses the GET response length.
+        if !self.cache_expired(file_id)
+            && quota.memory_quota().in_use() < quota.memory_quota().capacity()
+        {
+            if let Some(bytes) = self.try_read_remote_cache(file_id, opts, Some(quota)).await {
+                return Ok(bytes);
             }
-            // The fallback may already own these bytes. Release the remote
-            // download reservation before asking it for a shared reference.
         }
+        // Failure/cancellation drops the response and its reservation before
+        // asking the fallback for bytes it may already own.
         self.inner
-            .read_file_with_quota(file_id, file_size, opts, quota, timeout)
+            .read_file_with_quota(file_id, file_size, opts, quota)
             .await
     }
 
@@ -363,7 +373,12 @@ mod tests {
                 Duration::from_secs(60),
             );
             let bytes = cached
-                .read_file_with_quota(file_id, None, Options::default(), &quota, Duration::ZERO)
+                .read_file_with_quota(
+                    file_id,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO),
+                )
                 .await
                 .unwrap();
             assert_eq!(&bytes[..], &[7; 32]);
@@ -395,7 +410,12 @@ mod tests {
                 crate::dfs::CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap(),
             );
             let first = local
-                .read_file_with_quota(file_id, None, Options::default(), &quota, timeout)
+                .read_file_with_quota(
+                    file_id,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
+                )
                 .await
                 .unwrap();
             let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -412,7 +432,12 @@ mod tests {
                 Duration::from_secs(60),
             );
             let fallback = cached
-                .read_file_with_quota(file_id, None, Options::default(), &quota, timeout)
+                .read_file_with_quota(
+                    file_id,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
+                )
                 .await
                 .unwrap();
             assert_eq!(first.as_ptr(), fallback.as_ptr());
@@ -422,7 +447,12 @@ mod tests {
             let mut pinned = tikv_util::memory::OwnedAllocated::new(quota.clone());
             pinned.alloc(32).unwrap();
             let warm = cached
-                .read_file_with_quota(file_id, None, Options::default(), &quota, timeout)
+                .read_file_with_quota(
+                    file_id,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
+                )
                 .await
                 .unwrap();
             assert_eq!(first.as_ptr(), warm.as_ptr());

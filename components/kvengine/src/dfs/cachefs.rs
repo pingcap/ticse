@@ -57,6 +57,38 @@ pub struct CacheFs {
     eviction_lock: Mutex<()>,
 }
 
+// A partial miss may abandon a full-object response at its headers and issue
+// a range GET. No full-file buffer or quota is acquired for that response.
+struct CacheLoadQuota<'a> {
+    cache: &'a CacheFs,
+    partial: bool,
+}
+
+#[async_trait]
+impl super::FileQuota for CacheLoadQuota<'_> {
+    fn memory_quota(&self) -> &Arc<MemoryQuota> {
+        &self.cache.memory_quota
+    }
+    async fn reserve(&self, size: usize) -> Result<OwnedAllocated> {
+        if self.partial && size as u64 > self.cache.full_read_limit() {
+            return Err(super::Error::FullFileReadTooLarge {
+                file_size: size as u64,
+            });
+        }
+        self.cache.reserve_bytes(size).await
+    }
+}
+
+#[async_trait]
+impl super::FileQuota for CacheFs {
+    fn memory_quota(&self) -> &Arc<MemoryQuota> {
+        &self.memory_quota
+    }
+    async fn reserve(&self, size: usize) -> Result<OwnedAllocated> {
+        self.reserve_bytes(size).await
+    }
+}
+
 impl CacheFs {
     /// Creates a cache with a byte-weighted resident capacity.
     pub fn new(
@@ -121,34 +153,31 @@ impl CacheFs {
                     end_off: None,
                     ..opts
                 };
-                let object_size = match size_hint {
-                    Some(size) => size,
-                    None => self.inner.size(key.file_id, full_opts).await?,
-                };
-                let range = Self::range(object_size, opts)?;
-                if object_size > self.capacity.min(self.memory_quota.capacity() as u64)
-                    && (opts.start_off != 0 || opts.end_off.is_some())
-                {
+                let partial = opts.start_off != 0 || opts.end_off.is_some();
+                if partial && size_hint.is_some_and(|size| size > self.full_read_limit()) {
                     return self
-                        .read_range(key, opts, range.len())
+                        .read_range(key, opts, None)
                         .await
                         .map(ReadResult::Ranged);
                 }
-                let size = usize::try_from(object_size)
-                    .map_err(|_| super::Error::Other("file size overflows usize".to_string()))?;
-                let quota = self.reserve_bytes(size).await?;
-                let bytes = self.inner.read_file(key.file_id, full_opts).await?;
-                if bytes.len() != size {
-                    return Err(super::Error::Io(format!(
-                        "cachefs file {} size {} differs from size hint {size}",
-                        key.file_id,
-                        bytes.len()
-                    )));
-                }
-                let value = Bytes::from_owner(super::FileWithQuota {
-                    bytes,
-                    _quota: quota,
-                });
+                let admission = CacheLoadQuota {
+                    cache: self,
+                    partial,
+                };
+                let value = match self
+                    .inner
+                    .read_file_with_quota(key.file_id, size_hint, full_opts, &admission)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(super::Error::FullFileReadTooLarge { .. }) if partial => {
+                        return self
+                            .read_range(key, opts, None)
+                            .await
+                            .map(ReadResult::Ranged);
+                    }
+                    Err(err) => return Err(err),
+                };
                 let _ = guard.insert(value.clone());
                 self.update_resident_metric();
                 Ok(ReadResult::Full(value))
@@ -182,26 +211,27 @@ impl CacheFs {
                 // for this copy. A range GET can proceed after resident eviction.
                 let size = range.len();
                 drop(value);
-                self.read_range(key, opts, size).await
+                self.read_range(key, opts, Some(size)).await
             }
             ReadResult::Ranged(value) => Ok(value),
         }
     }
 
-    async fn read_range(&self, key: CacheKey, opts: Options, size: usize) -> Result<Bytes> {
-        let quota = self.reserve_bytes(size).await?;
-        let bytes = self.inner.read_file(key.file_id, opts).await?;
-        if bytes.len() != size {
-            return Err(super::Error::Io(format!(
-                "cachefs file {} range size {} differs from expected {size}",
-                key.file_id,
-                bytes.len()
-            )));
+    fn full_read_limit(&self) -> u64 {
+        self.capacity.min(self.memory_quota.capacity() as u64)
+    }
+
+    async fn read_range(&self, key: CacheKey, opts: Options, size: Option<usize>) -> Result<Bytes> {
+        let bytes = self
+            .inner
+            .read_file_with_quota(key.file_id, None, opts, self)
+            .await?;
+        if size.is_some_and(|size| bytes.len() != size) {
+            return Err(super::Error::Io(
+                "cachefs range response length mismatch".into(),
+            ));
         }
-        Ok(Bytes::from_owner(super::FileWithQuota {
-            bytes,
-            _quota: quota,
-        }))
+        Ok(bytes)
     }
 
     fn try_reserve_bytes(&self, size: usize) -> Option<OwnedAllocated> {
@@ -316,12 +346,11 @@ impl Dfs for CacheFs {
         file_id: u64,
         file_size: Option<u64>,
         opts: Options,
-        quota: &Arc<MemoryQuota>,
-        _timeout: Duration,
+        quota: &dyn super::FileQuota,
     ) -> Result<Bytes> {
         // A worker installs one shared file budget. Using another budget here
         // would make shared hits disappear from the caller's accounting.
-        if !Arc::ptr_eq(quota, &self.memory_quota) {
+        if !Arc::ptr_eq(quota.memory_quota(), &self.memory_quota) {
             return Err(super::Error::Other(
                 "cachefs file quota differs from caller quota".to_string(),
             ));
@@ -645,11 +674,21 @@ mod tests {
             let timeout = Duration::from_millis(30);
             let cache = CacheFs::new(128, inner.clone(), quota.clone(), timeout).unwrap();
             let first = cache
-                .read_file_with_quota(1, Some(32), Options::default(), &quota, timeout)
+                .read_file_with_quota(
+                    1,
+                    Some(32),
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
+                )
                 .await
                 .unwrap();
             let second = cache
-                .read_file_with_quota(1, Some(32), Options::default(), &quota, timeout)
+                .read_file_with_quota(
+                    1,
+                    Some(32),
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
+                )
                 .await
                 .unwrap();
             let slice = cache
@@ -657,8 +696,7 @@ mod tests {
                     1,
                     Some(32),
                     Options::default().with_start_off(2).with_end_off(5),
-                    &quota,
-                    timeout,
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
                 )
                 .await
                 .unwrap();
@@ -813,21 +851,17 @@ mod tests {
             let quota = Arc::new(MemoryQuota::new(32));
             let timeout = Duration::from_millis(30);
             let cache = CacheFs::new(256, inner.clone(), quota.clone(), timeout).unwrap();
-            let mut read = Box::pin(cache.read_file_with_quota(
-                1,
-                Some(16),
-                Options::default(),
-                &quota,
-                timeout,
-            ));
+            let admission = crate::dfs::FileMemoryQuota::new(quota.clone(), timeout);
+            let mut read =
+                Box::pin(cache.read_file_with_quota(1, Some(16), Options::default(), &admission));
             assert!(futures::poll!(&mut read).is_pending());
             assert_eq!(quota.in_use(), 16);
             drop(read);
             assert_eq!(quota.in_use(), 0);
             // Cancellation must also release the single-flight placeholder.
             let (first, second) = tokio::join!(
-                cache.read_file_with_quota(1, Some(16), Options::default(), &quota, timeout),
-                cache.read_file_with_quota(1, Some(16), Options::default(), &quota, timeout),
+                cache.read_file_with_quota(1, Some(16), Options::default(), &admission),
+                cache.read_file_with_quota(1, Some(16), Options::default(), &admission),
             );
             let first = first.unwrap();
             let second = second.unwrap();
@@ -837,18 +871,18 @@ mod tests {
             drop((first, second));
             cache.cache.clear();
             cache
-                .read_file_with_quota(999, Some(16), Options::default(), &quota, timeout)
+                .read_file_with_quota(999, Some(16), Options::default(), &admission)
                 .await
                 .unwrap_err();
             assert_eq!(quota.in_use(), 0);
             cache
-                .read_file_with_quota(1, Some(8), Options::default(), &quota, timeout)
+                .read_file_with_quota(1, Some(8), Options::default(), &admission)
                 .await
                 .unwrap_err();
             assert_eq!(quota.in_use(), 0);
             let reads = inner.reads.load(Ordering::SeqCst);
             cache
-                .read_file_with_quota(2, Some(128), Options::default(), &quota, timeout)
+                .read_file_with_quota(2, Some(128), Options::default(), &admission)
                 .await
                 .unwrap_err();
             assert_eq!(inner.reads.load(Ordering::SeqCst), reads);
@@ -858,8 +892,7 @@ mod tests {
                     2,
                     Some(128),
                     Options::default().with_start_off(4).with_end_off(12),
-                    &quota,
-                    timeout,
+                    &admission,
                 )
                 .await
                 .unwrap();
@@ -892,7 +925,12 @@ mod tests {
                 .await
                 .unwrap();
             let warm = cache
-                .read_file_with_quota(1, None, Options::default(), &quota, timeout)
+                .read_file_with_quota(
+                    1,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), timeout),
+                )
                 .await
                 .unwrap();
             assert_eq!(first.len(), 32);
@@ -904,7 +942,12 @@ mod tests {
             let small_cache =
                 CacheFs::new(128, inner.clone(), small_quota.clone(), timeout).unwrap();
             let err = small_cache
-                .read_file_with_quota(1, None, Options::default(), &small_quota, timeout)
+                .read_file_with_quota(
+                    1,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(small_quota.clone(), timeout),
+                )
                 .await
                 .unwrap_err();
             assert!(matches!(

@@ -837,8 +837,10 @@ impl Shard {
                             // Only L0 metadata carries the complete file size.
                             fm.is_l0_sst_with_size().then_some(size),
                             opts,
-                            &strict_file_memory_quota,
-                            strict_file_memory_quota_wait_timeout,
+                            &dfs::FileMemoryQuota::new(
+                                strict_file_memory_quota.clone(),
+                                strict_file_memory_quota_wait_timeout,
+                            ),
                         )
                         .await?
                     }

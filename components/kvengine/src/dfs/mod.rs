@@ -85,6 +85,40 @@ pub struct MultipartUploadPart {
     pub checksum_crc32: Option<u32>,
 }
 
+/// Admission policy for a downloaded file body. Streaming backends call this
+/// after receiving its length and before allocating or consuming body bytes.
+#[async_trait]
+pub trait FileQuota: Sync + Send {
+    /// Shared accounting source used for opportunistic remote admission.
+    fn memory_quota(&self) -> &Arc<MemoryQuota>;
+    /// Reserves body bytes, evicting cache residents when the policy requires
+    /// it.
+    async fn reserve(&self, size: usize) -> Result<OwnedAllocated>;
+}
+
+/// File-body admission using the worker's quota and bounded wait timeout.
+pub struct FileMemoryQuota {
+    quota: Arc<MemoryQuota>,
+    timeout: Duration,
+}
+
+impl FileMemoryQuota {
+    /// Creates a bounded admission policy for the shared file budget.
+    pub fn new(quota: Arc<MemoryQuota>, timeout: Duration) -> Self {
+        Self { quota, timeout }
+    }
+}
+
+#[async_trait]
+impl FileQuota for FileMemoryQuota {
+    fn memory_quota(&self) -> &Arc<MemoryQuota> {
+        &self.quota
+    }
+    async fn reserve(&self, size: usize) -> Result<OwnedAllocated> {
+        reserve_quota_async(&self.quota, size, self.timeout).await
+    }
+}
+
 // DFS represents a distributed file system.
 #[async_trait]
 pub trait Dfs: Any + Sync + Send {
@@ -116,14 +150,14 @@ pub trait Dfs: Any + Sync + Send {
     /// once, rather than reserving the same file separately for every reader.
     /// `file_size` is an exact immutable full object size, even for a range
     /// read. Pass `None` when only a data-section size estimate is available;
-    /// the implementation resolves the full size before reserving memory.
+    /// streaming backends use the GET response length before allocating the
+    /// body. Backends without streaming support resolve the size separately.
     async fn read_file_with_quota(
         &self,
         file_id: u64,
         file_size: Option<u64>,
         opts: Options,
-        quota: &Arc<MemoryQuota>,
-        timeout: Duration,
+        quota: &dyn FileQuota,
     ) -> Result<Bytes> {
         let file_size = match file_size {
             Some(size) => size,
@@ -139,12 +173,23 @@ pub trait Dfs: Any + Sync + Send {
                 .await?
             }
         };
-        let size = usize::try_from(file_size)
+        let range_end = opts.end_off.unwrap_or(file_size);
+        let read_size = range_end
+            .checked_sub(opts.start_off)
+            .filter(|_| range_end <= file_size)
+            .ok_or_else(|| Error::Io("file range exceeds object length".into()))?;
+        let size = usize::try_from(read_size)
             .map_err(|_| Error::Other("file size overflows usize".to_string()))?;
-        let guard = reserve_quota_async(quota, size, timeout).await?;
+        let guard = quota.reserve(size).await?;
         let bytes = self
             .read_file_with_size_hint(file_id, file_size, opts)
             .await?;
+        if bytes.len() != size {
+            return Err(Error::Io(format!(
+                "file body length {} differs from expected {size}",
+                bytes.len()
+            )));
+        }
         Ok(Bytes::from_owner(FileWithQuota {
             bytes,
             _quota: guard,
@@ -923,6 +968,10 @@ pub enum Error {
     Hyper(String),
     #[error("The DFS is read only")]
     ReadOnly,
+    /// Full-object response rejected at its headers; a partial caller can
+    /// retry with a Range GET without consuming the full body.
+    #[error("full file response exceeds read limit: {file_size} bytes")]
+    FullFileReadTooLarge { file_size: u64 },
     // Display deliberately uses a unique substring so cop-worker's
     // `is_strict_file_memory_quota_err` matcher in server.rs can detect it
     // after the typed variant gets erased through `Error::Other`.
@@ -1035,20 +1084,35 @@ mod tests {
                 .unwrap();
             let quota = Arc::new(MemoryQuota::new(32));
             let bytes = fs
-                .read_file_with_quota(1, None, Options::default(), &quota, Duration::ZERO)
+                .read_file_with_quota(
+                    1,
+                    None,
+                    Options::default(),
+                    &crate::dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO),
+                )
                 .await
                 .unwrap();
             let slice = bytes.slice(2..5);
             drop(bytes);
             assert_eq!(quota.in_use(), 32);
-            fs.read_file_with_quota(1, Some(32), Options::default(), &quota, Duration::ZERO)
-                .await
-                .unwrap_err();
+            fs.read_file_with_quota(
+                1,
+                Some(32),
+                Options::default(),
+                &crate::dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO),
+            )
+            .await
+            .unwrap_err();
             drop(slice);
             assert_eq!(quota.in_use(), 0);
-            fs.read_file_with_quota(999, Some(32), Options::default(), &quota, Duration::ZERO)
-                .await
-                .unwrap_err();
+            fs.read_file_with_quota(
+                999,
+                Some(32),
+                Options::default(),
+                &crate::dfs::FileMemoryQuota::new(quota.clone(), Duration::ZERO),
+            )
+            .await
+            .unwrap_err();
             assert_eq!(quota.in_use(), 0);
         });
     }
