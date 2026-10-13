@@ -171,6 +171,7 @@ pub struct Budget {
     previous_batch: Option<f64>,
     cut_persist: Option<f64>,
     cut_batch: Option<f64>,
+    cut_grant_rate: Option<f64>,
     awaiting_relief: bool,
     stall_samples: usize,
     stalled: bool,
@@ -228,6 +229,7 @@ impl Budget {
             previous_batch: None,
             cut_persist: None,
             cut_batch: None,
+            cut_grant_rate: None,
             awaiting_relief: false,
             stall_samples: 0,
             stalled: false,
@@ -641,10 +643,13 @@ impl Budget {
                 .cut_persist
                 .zip(persist)
                 .is_some_and(|(before, after)| after >= before * 0.95)
-                && self
-                    .cut_batch
-                    .zip(self.previous_batch)
-                    .is_some_and(|(before, after)| after < before * 0.8)
+                && (self
+                    .cut_grant_rate
+                    .is_some_and(|before| before > 0.0 && self.window_rate <= before * 0.85)
+                    || self
+                        .cut_batch
+                        .zip(self.previous_batch)
+                        .is_some_and(|(before, after)| after < before * 0.8))
                 && !growing
             {
                 self.ineffective = true;
@@ -666,6 +671,7 @@ impl Budget {
             let next = (base * 0.8).min(self.last_good.unwrap_or(f64::INFINITY));
             self.cut_persist = persist;
             self.cut_batch = self.previous_batch;
+            self.cut_grant_rate = Some(self.window_rate);
             self.awaiting_relief = true;
             self.change(next, "io_pressure", sample, now);
             return;

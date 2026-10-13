@@ -966,12 +966,16 @@ impl<T> Controller<T> {
         if !tenant.pending.is_empty() {
             self.ready.insert((tenant.service, request.tenant));
         }
-        self.next_grant_id = self
-            .next_grant_id
-            .checked_add(1)
-            .expect("admission grant sequence exhausted");
-        let grant_id = self.next_grant_id;
-        self.inflight_grants.insert(grant_id);
+        let grant_id = if self.io_budget.is_some() {
+            self.next_grant_id = self
+                .next_grant_id
+                .checked_add(1)
+                .expect("admission grant sequence exhausted");
+            self.inflight_grants.insert(self.next_grant_id);
+            self.next_grant_id
+        } else {
+            0
+        };
         self.inflight_count += 1;
         self.inflight_bytes += request.memory;
         let charged = self.state == State::Regulated && self.io_budget.is_none();
@@ -1011,7 +1015,9 @@ impl<T> Controller<T> {
     /// response.
     pub fn complete(&mut self, reservation: Reservation, started: bool, now: Instant) {
         self.refill(now);
-        self.inflight_grants.remove(&reservation.grant_id);
+        if reservation.grant_id != 0 {
+            self.inflight_grants.remove(&reservation.grant_id);
+        }
         self.inflight_count -= 1;
         self.inflight_bytes -= reservation.memory;
         let tenant = self.tenants.get_mut(&reservation.tenant).unwrap();
