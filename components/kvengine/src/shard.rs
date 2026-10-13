@@ -1019,7 +1019,7 @@ impl Shard {
         store_usage_stats.columnar_size = lv_stats.columnar_size;
         store_usage_stats.fts_size = fts_size;
         store_usage_stats.vector_size = vector_index_size;
-        store_usage_stats.ia.data_size = lv_stats.ia_data_size;
+        store_usage_stats.ia.data_size = lv_stats.ia_data_size + data.get_ia_blob_size();
         store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
         store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
         self.classify_write_cf_obsolete(&mut store_usage_stats.obsolete_file_buckets);
@@ -4234,6 +4234,23 @@ impl ShardDataCore {
 
     pub(crate) fn get_l0_total_size(&self) -> u64 {
         self.get_l0_stats().data_size
+    }
+
+    /// Returns physical bytes of IA blob files in this shard's range, counting
+    /// half of a file crossing its boundary, like SST statistics do.
+    pub(crate) fn get_ia_blob_size(&self) -> u64 {
+        let bound = self.data_bound();
+        self.blob_tbl_map
+            .values()
+            .filter(|table| table.is_storage_class_ia() && bound.overlap_bound(table.data_bound()))
+            .map(|table| {
+                if bound.contains_bound(table.data_bound()) {
+                    table.size()
+                } else {
+                    table.size() / 2
+                }
+            })
+            .sum()
     }
 
     pub(crate) fn get_l0_stats(&self) -> LevelStatsLite {

@@ -1421,6 +1421,9 @@ Why:
 - IA files keep only metadata locally; data blocks are fetched on demand.
 - IA files are built for SST, columnar, vector, blob, and FTS file types.
 - Segment offsets are used to align remote fetches to block boundaries.
+- Row-store IA size reports count SST and blob file bytes in the shard range,
+  using the existing half-file estimate for files crossing a boundary.
+  Logical KV bytes remain accounted through SST properties.
 
 Why:
 

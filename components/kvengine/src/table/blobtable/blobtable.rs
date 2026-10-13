@@ -211,6 +211,16 @@ impl BlobTable {
             encryption_key.decrypt(data_slice, blob_ref.fid, blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
+        if self.footer.compression_type == NO_COMPRESSION
+            && data_slice.len() != blob_ref.original_len as usize
+        {
+            return Err(Error::Other(format!(
+                "blob {} uncompressed length {} mismatches original length {}",
+                self.id(),
+                data_slice.len(),
+                blob_ref.original_len
+            )));
+        }
         if need_decompress
             && self.decompress(
                 meta_slice,
@@ -712,6 +722,61 @@ mod tests {
             assert_eq!(stored, test_data);
         } else {
             assert_ne!(stored, test_data);
+        }
+    }
+
+    #[rstest]
+    #[case::encrypted_lz4(true, LZ4_COMPRESSION)]
+    #[case::encrypted_zstd(true, ZSTD_COMPRESSION)]
+    #[case::plain_lz4(false, LZ4_COMPRESSION)]
+    #[case::plain_zstd(false, ZSTD_COMPRESSION)]
+    fn test_blob_rejects_compressed_record_with_uncompressed_footer(
+        #[case] enable_encryption: bool,
+        #[case] compression_type: u8,
+    ) {
+        let encryption_key = enable_encryption.then(new_test_encryption_key);
+        let mut builder = BlobTableBuilder::new_with_checksum_type(
+            1,
+            compression_type,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
+            encryption_key.clone(),
+            ChecksumType::Crc32,
+        );
+        let value = vec![b'v'; 4096];
+        let blob_ref = builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 0, &value, None)
+            .unwrap();
+        assert!(blob_ref.len < blob_ref.original_len);
+
+        // Changing the compression type leaves the record and index checksums
+        // valid, so opening the table succeeds.
+        let mut data = builder.finish().to_vec();
+        let footer_off = data.len() - BLOB_TABLE_FOOTER_SIZE;
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(&data[footer_off..]);
+        footer.compression_type = NO_COMPRESSION;
+        let mut footer_buf = vec![];
+        footer.marshal(&mut footer_buf);
+        data[footer_off..].copy_from_slice(&footer_buf);
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, data.into()))).unwrap();
+        let entry = table.read_entry(&blob_ref).unwrap();
+
+        // Both normal reads and compaction's stored-record copy must reject
+        // the compressed bytes masquerading as an uncompressed value.
+        for need_decompress in [true, false] {
+            let err = table
+                .decode_entry(
+                    &blob_ref,
+                    &entry,
+                    need_decompress,
+                    &mut vec![],
+                    &mut vec![],
+                    encryption_key.clone(),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("uncompressed length"), "{:?}", err);
         }
     }
 
