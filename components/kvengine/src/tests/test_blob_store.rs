@@ -20,9 +20,12 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    EXTRA_CF, LOCK_CF, STORAGE_CLASS_KEY, Shard, ShardMeta, WRITE_CF, WriteBatch,
+    EXTRA_CF, FileMeta, LOCK_CF, STORAGE_CLASS_KEY, Shard, ShardMeta, ShardRange, WRITE_CF,
+    WriteBatch,
     compaction::CompactionPriority,
+    context::IaCtx,
     dfs::{self, FileType},
+    ia::ia_file::IaFile,
     prepare::{FilePrepareType, PrepareOpts},
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table::{
@@ -851,7 +854,90 @@ fn test_ia_shard_loads_blob_tables_as_ia() {
     let blob_ids = shard.get_all_blob_files();
     assert!(!blob_ids.is_empty());
     assert_eq!(shard.get_local_blob_files(), (vec![], blob_ids));
+    let stats = shard.get_stats();
+    let sst_size: u64 = stats.cfs[WRITE_CF]
+        .levels
+        .iter()
+        .map(|level| level.data_size)
+        .sum();
+    let expected_ia_size = sst_size + stats.total_blob_size;
+    assert!(stats.total_blob_size > 0);
+    assert_eq!(stats.ia.data_size, expected_ia_size);
+    assert_eq!(stats.ia.kv_size, stats.kv_size);
+    shard.refresh_estimated_size_and_entries();
+    assert_eq!(
+        engine.collect_store_usage_stats().ia.data_size,
+        expected_ia_size
+    );
     assert_values_readable_async(&engine, &shard);
+}
+
+#[test]
+fn test_ia_blob_usage_counts_only_overlapping_files() {
+    let (engine, shard) = new_blob_ia_engine(&StorageClass::Ia.into());
+    let (_, blob, data) = build_blob_layout(&engine, 10, 30, false);
+    let (_, local_blob, _) = build_blob_layout(&engine, 40, 60, false);
+    let IaCtx::Enabled(mgr, _) = engine.ia_ctx() else {
+        unreachable!();
+    };
+    let fm = FileMeta::from_blob_table(&blob.to_blob_create());
+    let meta = BlobTable::get_meta_data(&data).unwrap();
+    let ia_file = IaFile::open(
+        blob.id(),
+        &fm,
+        Arc::new(InMemFile::new(blob.id(), meta)),
+        mgr.clone(),
+        true,
+    )
+    .unwrap();
+    let ia_blob = BlobTable::new(Arc::new(ia_file)).unwrap();
+    let size = ia_blob.size();
+    assert!(ia_blob.is_storage_class_ia());
+    assert!(!local_blob.is_storage_class_ia());
+
+    // Model split children sharing the same files. Count full files, half of
+    // crossing files, and no bytes for disjoint or Standard files.
+    for (begin, end, expected) in [
+        (0, 90, size),
+        (10, 30, size),
+        (20, 30, size / 2),
+        (0, 20, size / 2),
+        (0, 10, 0),
+        (30, 40, 0),
+        (40, 60, 0),
+    ] {
+        let range = ShardRange::new(
+            &engine.key_builder.i_to_outer_key(begin),
+            &engine.key_builder.i_to_outer_key(end),
+        );
+        let child = Shard::new(
+            engine.get_engine_id(),
+            &shard.properties.to_pb(1),
+            shard.ver + 1,
+            range,
+            api_version::api_v2::KEYSPACE_PREFIX_LEN,
+            engine.opts.clone(),
+            &engine.master_key,
+            engine.get_encryption_key_manager(),
+        );
+        let mut builder = ShardDataBuilder::new(child.get_data());
+        builder.set_blob_tbls(
+            [ia_blob.clone(), local_blob.clone()]
+                .iter()
+                .map(|table| (table.id(), table.clone()))
+                .collect(),
+        );
+        child.set_data(builder.build());
+        child.refresh_estimated_size_and_entries();
+        assert_eq!(
+            child.store_usage_stats.read().unwrap().ia.data_size,
+            expected
+        );
+        let stats = child.get_stats();
+        assert_eq!(stats.ia.data_size, expected);
+        assert_eq!(stats.ia.kv_size, 0);
+        assert_eq!(child.get_estimated_size(), 0);
+    }
 }
 
 #[test]
@@ -910,6 +996,9 @@ fn test_auto_ia_blob_tables_transit_to_ia() {
         assert!(!blob_table.is_storage_class_ia());
         assert!(blob_table.max_ts() >= now - 1);
     }
+    shard.refresh_estimated_size_and_entries();
+    assert_eq!(shard.get_stats().ia.data_size, 0);
+    assert_eq!(engine.collect_store_usage_stats().ia.data_size, 0);
 
     // Once their values age past `transit_after`, they move to IA with the
     // SSTs.
@@ -921,6 +1010,21 @@ fn test_auto_ia_blob_tables_transit_to_ia() {
         10,
     );
     assert!(transited, "blob tables did not transit to IA");
+    shard.refresh_estimated_size_and_entries();
+    let stats = shard.get_stats();
+    let blob_size: u64 = blob_tables.iter().map(|table| table.size()).sum();
+    let sst_size: u64 = shard.get_data().cfs[WRITE_CF]
+        .levels
+        .iter()
+        .flat_map(|level| level.tables.iter())
+        .filter(|table| table.is_storage_class_ia())
+        .map(|table| table.size())
+        .sum();
+    assert_eq!(stats.ia.data_size, sst_size + blob_size);
+    assert_eq!(
+        engine.collect_store_usage_stats().ia.data_size,
+        stats.ia.data_size
+    );
     assert_values_readable_async(&engine, &shard);
 }
 

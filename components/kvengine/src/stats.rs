@@ -1090,7 +1090,10 @@ impl super::Shard {
         let blob_table_count = data.blob_tbl_map.len();
         // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
-        let mut ia_stats = StorageClassStats::default();
+        let mut ia_stats = StorageClassStats {
+            data_size: data.get_ia_blob_size(),
+            ..Default::default()
+        };
         let pending_ops = self.pending_ops.read().unwrap().clone();
         let shard_bound = self.data_bound();
         for v in data.blob_tbl_map.values() {
