@@ -1090,18 +1090,19 @@ impl super::Shard {
         let blob_table_count = data.blob_tbl_map.len();
         // FIXME: Calculate the total size of blob files.
         let mut blob_table_size = 0;
-        let mut ia_stats = StorageClassStats {
-            data_size: data.get_ia_blob_size(),
-            ..Default::default()
-        };
+        let mut ia_stats = StorageClassStats::default();
         let pending_ops = self.pending_ops.read().unwrap().clone();
         let shard_bound = self.data_bound();
         for v in data.blob_tbl_map.values() {
-            if shard_bound.contains_bound(v.data_bound()) {
-                blob_table_size += v.size();
+            let size = if shard_bound.contains_bound(v.data_bound()) {
+                v.size()
             } else {
-                blob_table_size += v.size() / 2;
                 shared_blob_tables += 1;
+                v.size() / 2
+            };
+            blob_table_size += size;
+            if v.is_storage_class_ia() && shard_bound.overlap_bound(v.data_bound()) {
+                ia_stats.data_size += size;
             }
         }
         total_blob_size += blob_table_size;
