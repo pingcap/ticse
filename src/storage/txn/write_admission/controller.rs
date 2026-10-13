@@ -151,6 +151,73 @@ impl CostModel {
     }
 }
 
+/// A startup-only cost-rate ceiling for one keyspace's foreground grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TenantCeilingPolicy {
+    /// Keyspace whose foreground writes are paced.
+    pub tenant: u32,
+    /// Maximum rate in relative admission cost units per second.
+    pub cost_per_sec: u64,
+    /// Maximum accumulated positive credit while idle.
+    pub burst: Duration,
+}
+
+struct TenantCeiling {
+    policy: TenantCeilingPolicy,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl TenantCeiling {
+    fn new(policy: TenantCeilingPolicy, now: Instant) -> Self {
+        Self {
+            policy,
+            tokens: 0.0,
+            last_refill: now,
+        }
+    }
+
+    fn capacity(&self) -> f64 {
+        self.policy.cost_per_sec as f64 * self.policy.burst.as_secs_f64()
+    }
+
+    fn refill(&mut self, now: Instant) {
+        self.tokens = (self.tokens
+            + now
+                .saturating_duration_since(self.last_refill)
+                .as_secs_f64()
+                * self.policy.cost_per_sec as f64)
+            .min(self.capacity());
+        self.last_refill = now;
+    }
+
+    fn required_tokens(&self, cost: u64) -> Option<f64> {
+        let cost = cost as f64;
+        if cost <= self.capacity() {
+            Some(cost)
+        } else {
+            // The full charge may overdraw this bucket by at most 250 ms of
+            // cost. Wait for enough credit before an oversized command.
+            let required = (cost
+                - self.policy.cost_per_sec as f64 * MAX_LARGE_REQUEST_DEBT.as_secs_f64())
+            .max(0.0);
+            (required <= self.capacity()).then_some(required)
+        }
+    }
+
+    fn can_grant(&self, cost: u64) -> bool {
+        self.required_tokens(cost)
+            .is_some_and(|needed| self.tokens >= needed)
+    }
+
+    fn time_until_grant(&self, cost: u64) -> Option<Duration> {
+        let needed = self.required_tokens(cost)?;
+        Some(Duration::from_secs_f64(
+            ((needed - self.tokens) / self.policy.cost_per_sec as f64).max(0.0),
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Rejection {
     Deadline,
@@ -166,6 +233,7 @@ pub struct Reservation {
     pub cost: u64,
     memory: usize,
     charged: bool,
+    ceiling_charged: bool,
     epoch: u64,
 }
 
@@ -202,6 +270,7 @@ pub struct Controller<T> {
     requests: BTreeMap<u64, Pending<T>>,
     deadlines: BTreeSet<(Instant, u64)>,
     tenants: BTreeMap<u32, Tenant>,
+    ceilings: BTreeMap<u32, TenantCeiling>,
     ready: BTreeSet<(u128, u32)>,
     reserved_head: Option<u64>,
     reserved_since: Option<Instant>,
@@ -241,6 +310,7 @@ impl<T> Controller<T> {
             requests: BTreeMap::new(),
             deadlines: BTreeSet::new(),
             tenants: BTreeMap::new(),
+            ceilings: BTreeMap::new(),
             ready: BTreeSet::new(),
             reserved_head: None,
             reserved_since: None,
@@ -281,11 +351,17 @@ impl<T> Controller<T> {
         // Even a completed large request can leave token debt. Do not forgive
         // it, or reinterpret it in a different cost unit, when switching models.
         self.refill(now);
-        if self.tokens < 0.0 {
+        if self.tokens < 0.0 || self.ceilings.values().any(|ceiling| ceiling.tokens < 0.0) {
             return Err("wait for write-admission token debt to settle before changing costs");
         }
+        let policies: Vec<_> = self
+            .ceilings
+            .values()
+            .map(|ceiling| ceiling.policy)
+            .collect();
         let mut reset = Self::new(self.limits, now);
         reset.cost_model = model;
+        reset.set_tenant_ceilings(&policies, now);
         reset.set_mode(self.mode, now);
         reset.reason = "cost_model_change";
         reset.memory_pressure = self.memory_pressure;
@@ -294,6 +370,28 @@ impl<T> Controller<T> {
         // and budget together; the new unit starts without positive tokens.
         *self = reset;
         Ok(())
+    }
+
+    /// Install startup-only policies before accepting requests. Replacing a
+    /// live policy would reinterpret its token debt, so callers must not do it.
+    pub fn set_tenant_ceilings(&mut self, policies: &[TenantCeilingPolicy], now: Instant) {
+        debug_assert!(self.requests.is_empty() && self.inflight_count == 0);
+        self.ceilings = policies
+            .iter()
+            .map(|policy| (policy.tenant, TenantCeiling::new(*policy, now)))
+            .collect();
+    }
+
+    /// Current configured rate, burst capacity and token balance by keyspace.
+    pub fn tenant_ceiling_status(&self) -> impl Iterator<Item = (u32, f64, f64, f64)> + '_ {
+        self.ceilings.iter().map(|(&id, ceiling)| {
+            (
+                id,
+                ceiling.policy.cost_per_sec as f64,
+                ceiling.capacity(),
+                ceiling.tokens,
+            )
+        })
     }
 
     pub fn set_mode(&mut self, mode: Mode, now: Instant) {
@@ -306,6 +404,9 @@ impl<T> Controller<T> {
         self.bootstrap(now, "mode_change");
         // Keep negative balances and live reservations across every switch.
         self.tokens = self.tokens.min(0.0);
+        for ceiling in self.ceilings.values_mut() {
+            ceiling.tokens = ceiling.tokens.min(0.0);
+        }
         self.observed_cost = 0.0;
         self.observation_start = now;
         self.recent_rate = None;
@@ -471,6 +572,13 @@ impl<T> Controller<T> {
         if !self.fits(request) {
             return false;
         }
+        if self
+            .ceilings
+            .get(&request.tenant)
+            .is_some_and(|ceiling| !ceiling.can_grant(request.cost))
+        {
+            return false;
+        }
         if self.state == State::Regulated {
             let rate = self.rate.unwrap();
             let capacity = rate * BURST.as_secs_f64();
@@ -572,6 +680,12 @@ impl<T> Controller<T> {
         self.inflight_count += 1;
         self.inflight_bytes += request.memory;
         let charged = self.state == State::Regulated;
+        let ceiling_charged = if let Some(ceiling) = self.ceilings.get_mut(&request.tenant) {
+            ceiling.tokens -= request.cost as f64;
+            true
+        } else {
+            false
+        };
         if charged {
             self.tokens -= request.cost as f64;
         }
@@ -586,6 +700,7 @@ impl<T> Controller<T> {
                 cost: request.cost,
                 memory: request.memory,
                 charged,
+                ceiling_charged,
                 epoch: self.budget_epoch,
             },
         ))
@@ -613,6 +728,10 @@ impl<T> Controller<T> {
                 }
                 self.clip_tokens();
             }
+            if reservation.ceiling_charged {
+                let ceiling = self.ceilings.get_mut(&reservation.tenant).unwrap();
+                ceiling.tokens = (ceiling.tokens + reservation.cost as f64).min(ceiling.capacity());
+            }
         } else {
             self.bootstrap_completed = true;
         }
@@ -638,6 +757,9 @@ impl<T> Controller<T> {
             self.clip_tokens();
         }
         self.last_refill = now;
+        for ceiling in self.ceilings.values_mut() {
+            ceiling.refill(now);
+        }
     }
 
     fn bootstrap(&mut self, now: Instant, reason: &'static str) {
@@ -782,6 +904,21 @@ impl<T> Controller<T> {
                 let wait = ((cost - self.tokens) / rate).max(0.001);
                 if wait.is_finite() && wait < SAMPLE_INTERVAL.as_secs_f64() {
                     next = next.min(now + Duration::from_secs_f64(wait));
+                }
+            }
+        }
+        if self.mode == Mode::Auto && !self.closed {
+            for (&tenant_id, ceiling) in &self.ceilings {
+                let Some(tenant) = self.tenants.get(&tenant_id) else {
+                    continue;
+                };
+                let Some(&id) = tenant.pending.first() else {
+                    continue;
+                };
+                if let Some(wait) = ceiling.time_until_grant(self.requests[&id].request.cost) {
+                    if !wait.is_zero() {
+                        next = next.min(now + wait);
+                    }
                 }
             }
         }
@@ -936,6 +1073,90 @@ mod tests {
         );
         c.set_mode(Mode::Auto, now);
         c
+    }
+
+    #[test]
+    fn test_tenant_ceiling_paces_grants_without_blocking_other_tenants() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Open;
+        c.set_tenant_ceilings(
+            &[TenantCeilingPolicy {
+                tenant: 3,
+                cost_per_sec: 1000,
+                burst: Duration::from_millis(100),
+            }],
+            now,
+        );
+        c.enqueue(request(3, 50, now), 1, now).unwrap();
+        assert!(c.poll(now + Duration::from_millis(49)).is_none());
+        let (_, first) = run(&mut c, now + Duration::from_millis(50));
+        c.enqueue(request(3, 50, now), 2, now).unwrap();
+        c.enqueue(request(1, 50, now), 3, now).unwrap();
+        let (victim, permit) = run(&mut c, now + Duration::from_millis(60));
+        assert_eq!(victim, 3);
+        c.complete(permit, true, now + Duration::from_millis(60));
+        assert!(c.poll(now + Duration::from_millis(99)).is_none());
+        assert_eq!(
+            c.next_wakeup(now + Duration::from_millis(99)),
+            now + Duration::from_millis(100)
+        );
+        let (offender, second) = run(&mut c, now + Duration::from_millis(100));
+        assert_eq!(offender, 2);
+        c.complete(first, true, now + Duration::from_millis(100));
+        c.complete(second, true, now + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn test_tenant_ceiling_debt_survives_mode_switch_and_unstarted_refund() {
+        let now = Instant::now();
+        let mut c = controller(now);
+        c.state = State::Open;
+        c.set_tenant_ceilings(
+            &[TenantCeilingPolicy {
+                tenant: 3,
+                cost_per_sec: 1000,
+                burst: Duration::from_millis(10),
+            }],
+            now,
+        );
+        c.enqueue(request(3, 100, now), 1, now).unwrap();
+        let (_, first) = run(&mut c, now);
+        assert_eq!(c.ceilings[&3].tokens, -100.0);
+        c.set_mode(Mode::Off, now + Duration::from_millis(10));
+        c.set_mode(Mode::Auto, now + Duration::from_millis(20));
+        c.complete(first, true, now + Duration::from_millis(20));
+        c.enqueue(request(3, 100, now), 2, now).unwrap();
+        assert!(c.poll(now + Duration::from_millis(99)).is_none());
+        let (_, second) = run(&mut c, now + Duration::from_millis(100));
+        c.complete(second, false, now + Duration::from_millis(100));
+        assert_eq!(c.ceilings[&3].tokens, 0.0);
+        c.enqueue(request(3, 100, now), 3, now).unwrap();
+        let (third, permit) = run(&mut c, now + Duration::from_millis(350));
+        assert_eq!(third, 3);
+        c.complete(permit, true, now + Duration::from_millis(350));
+    }
+
+    #[test]
+    fn test_tenant_ceiling_bounds_actual_oversized_debt() {
+        let now = Instant::now();
+        let policy = TenantCeilingPolicy {
+            tenant: 3,
+            cost_per_sec: 1000,
+            burst: Duration::from_millis(100),
+        };
+        let mut ceiling = TenantCeiling::new(policy, now);
+        assert!(!ceiling.can_grant(300));
+        ceiling.refill(now + Duration::from_millis(50));
+        assert!(ceiling.can_grant(300));
+        ceiling.tokens -= 300.0;
+        assert_eq!(ceiling.tokens, -250.0);
+        assert!(!ceiling.can_grant(300));
+        assert_eq!(
+            ceiling.time_until_grant(300),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(ceiling.time_until_grant(351), None);
     }
 
     fn request(tenant: u32, cost: u64, now: Instant) -> Request {

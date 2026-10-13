@@ -975,8 +975,19 @@ impl MaxTsConfig {
     }
 }
 
+/// An optional startup policy for pacing one keyspace's foreground grants.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct TenantWriteCeilingConfig {
+    pub keyspace_id: u32,
+    /// Relative admission cost per second, not physical WAL bytes per second.
+    pub cost_per_sec: u64,
+    /// Maximum accumulated credit while the keyspace is idle.
+    pub burst: ReadableDuration,
+}
+
 /// Store-local adaptive foreground-write admission. Resource caps derive from
-/// scheduler_pending_write_threshold; no throughput rate is configured here.
+/// scheduler_pending_write_threshold.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -991,6 +1002,10 @@ pub struct WriteAdmissionConfig {
     /// Only for calibration tests: byte-equivalent cost per scheduler command.
     /// Online changes require off/dryrun mode and drained Auto reservations.
     pub request_cost: u64,
+    /// Startup-only experimental per-keyspace grant ceilings. Off/DryRun do
+    /// not enforce them; Auto does, including while its Store budget is open.
+    #[online_config(skip)]
+    pub tenant_ceilings: Vec<TenantWriteCeilingConfig>,
     /// Maximum time retained before acquiring any scheduler latch.
     #[online_config(skip)]
     pub max_wait: ReadableDuration,
@@ -1004,6 +1019,7 @@ impl Default for WriteAdmissionConfig {
             enable_detailed_diagnostics: false,
             key_cost: cost_model.key_cost,
             request_cost: cost_model.request_cost,
+            tenant_ceilings: vec![],
             max_wait: ReadableDuration::secs(3),
         }
     }
@@ -1019,6 +1035,30 @@ impl WriteAdmissionConfig {
         .validate()?;
         if self.max_wait.0.is_zero() || self.max_wait.0 > std::time::Duration::from_secs(60) {
             return Err("storage.write-admission.max-wait must be in (0s, 60s]".into());
+        }
+        if self.tenant_ceilings.len() > 16 {
+            return Err(
+                "storage.write-admission.tenant-ceilings supports at most 16 keyspaces".into(),
+            );
+        }
+        let mut ids = std::collections::HashSet::new();
+        for ceiling in &self.tenant_ceilings {
+            if !ids.insert(ceiling.keyspace_id) {
+                return Err(
+                    "storage.write-admission.tenant-ceilings has duplicate keyspace IDs".into(),
+                );
+            }
+            if ceiling.cost_per_sec == 0 || ceiling.cost_per_sec > (1 << 53) {
+                return Err(
+                    "storage.write-admission.tenant-ceilings cost-per-sec must be in (0, 2^53]"
+                        .into(),
+                );
+            }
+            if ceiling.burst.0.is_zero() || ceiling.burst.0 > std::time::Duration::from_secs(1) {
+                return Err(
+                    "storage.write-admission.tenant-ceilings burst must be in (0s, 1s]".into(),
+                );
+            }
         }
         Ok(())
     }
@@ -1115,6 +1155,32 @@ mod tests {
             toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
             config
         );
+    }
+
+    #[test]
+    fn test_write_admission_tenant_ceiling_validation_and_roundtrip() {
+        let mut config: WriteAdmissionConfig = toml::from_str(
+            "[[tenant-ceilings]]\nkeyspace-id = 3\ncost-per-sec = 1048576\nburst = '20ms'",
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.tenant_ceilings[0].keyspace_id, 3);
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        config
+            .tenant_ceilings
+            .push(config.tenant_ceilings[0].clone());
+        assert!(config.validate().is_err());
+        config.tenant_ceilings.pop();
+        config.tenant_ceilings[0].burst = ReadableDuration::millis(0);
+        assert!(config.validate().is_err());
+        config.tenant_ceilings[0].burst = ReadableDuration::secs(2);
+        assert!(config.validate().is_err());
+        config.tenant_ceilings[0].burst = ReadableDuration::millis(20);
+        config.tenant_ceilings[0].cost_per_sec = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]

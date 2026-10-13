@@ -21,7 +21,7 @@ use self::controller::{
     Action as Decision, Controller, Health, Limits, Pressure, Request, Reservation, Sample,
 };
 pub use self::{
-    controller::{CostModel, Mode, Rejection},
+    controller::{CostModel, Mode, Rejection, TenantCeilingPolicy},
     metrics::outcome,
 };
 
@@ -68,11 +68,13 @@ impl<T> Admission<T> {
         mode: Mode,
         detailed_diagnostics: bool,
         cost_model: CostModel,
+        tenant_ceilings: &[TenantCeilingPolicy],
     ) -> Arc<Self> {
         let mut controller = Controller::new(limits, Instant::now());
         controller
             .set_cost_model(cost_model, Instant::now())
             .unwrap();
+        controller.set_tenant_ceilings(tenant_ceilings, Instant::now());
         controller.set_mode(mode, Instant::now());
         Arc::new(Self {
             controller: Mutex::new(controller),
@@ -436,7 +438,7 @@ mod tests {
 
     #[test]
     fn test_permit_holds_inflight_until_true_completion_and_survives_mode_switch() {
-        let admission = Admission::new(limits(), Mode::Auto, false, CostModel::default());
+        let admission = Admission::new(limits(), Mode::Auto, false, CostModel::default(), &[]);
         let Some(Action::Run(1, Some(mut permit))) = submit(&admission, 1) else {
             panic!("first bootstrap probe must run");
         };
@@ -680,7 +682,7 @@ mod tests {
 
     #[test]
     fn test_grant_retains_exact_work_until_unstarted_cancellation() {
-        let admission = Admission::new(limits(), Mode::Auto, true, CostModel::default());
+        let admission = Admission::new(limits(), Mode::Auto, true, CostModel::default(), &[]);
         let work = Work {
             tenant: 2,
             bytes: 4096,
@@ -709,7 +711,7 @@ mod tests {
     fn test_diagnostics_toggle_preserves_controller_and_request_cohorts() {
         let mut limits = limits();
         limits.inflight_count = 1;
-        let admission = Admission::new(limits, Mode::Auto, false, CostModel::default());
+        let admission = Admission::new(limits, Mode::Auto, false, CostModel::default(), &[]);
         admission.controller.lock().state = controller::State::Open;
         let Some(Action::Run(1, Some(permit))) = submit(&admission, 1) else {
             panic!("bootstrap grant");

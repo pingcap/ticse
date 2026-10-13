@@ -115,7 +115,7 @@ use crate::{
             txn_status_cache::TxnStatusCache,
             write_admission::{
                 self, Action as AdmissionAction, Admission, CostModel, Mode as AdmissionMode,
-                Permit, Rejection, Sampler, Work as AdmissionWork,
+                Permit, Rejection, Sampler, TenantCeilingPolicy, Work as AdmissionWork,
                 controller::{Limits as AdmissionLimits, SAMPLE_INTERVAL},
             },
         },
@@ -790,6 +790,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     key_cost: config.write_admission.key_cost,
                     request_cost: config.write_admission.request_cost,
                 },
+                &config
+                    .write_admission
+                    .tenant_ceilings
+                    .iter()
+                    .map(|policy| TenantCeilingPolicy {
+                        tenant: policy.keyspace_id,
+                        cost_per_sec: policy.cost_per_sec,
+                        burst: policy.burst.0,
+                    })
+                    .collect::<Vec<_>>(),
             ),
             write_admission_max_wait: config.write_admission.max_wait.0,
             running_write_bytes: AtomicUsize::new(0).into(),

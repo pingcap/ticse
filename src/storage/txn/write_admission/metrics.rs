@@ -114,6 +114,11 @@ lazy_static! {
         "Source observations: raw WAL/apply age peaks and batching-adjusted WAL pressure peak (seconds), pending batches, WAL busy ratio, LSM ratio, generation and source age (seconds); unavailable values are NaN",
         &["domain", "kind"]
     ).unwrap();
+    static ref TENANT_CEILING: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_tenant_ceiling",
+        "Startup-only per-keyspace relative cost ceiling: rate in cost/s, burst and tokens in cost units",
+        &["keyspace_id", "kind"]
+    ).unwrap();
     static ref SOURCE_VALUES: HistogramVec = register_histogram_vec!(
         "tikv_storage_write_admission_source_observation",
         "New source epochs only: WAL/apply batch age peak in seconds, LSM occupancy ratio dimensionless",
@@ -181,6 +186,14 @@ lazy_static! {
 
 pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
     let reserved = c.reserved_head_status(now);
+    for (keyspace_id, rate, burst, tokens) in c.tenant_ceiling_status() {
+        let keyspace = keyspace_id.to_string();
+        for (kind, value) in [("rate", rate), ("burst", burst), ("tokens", tokens)] {
+            TENANT_CEILING
+                .with_label_values(&[&keyspace, kind])
+                .set(value);
+        }
+    }
     for (name, mode) in [
         ("off", Mode::Off),
         ("dryrun", Mode::DryRun),

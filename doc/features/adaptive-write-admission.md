@@ -11,6 +11,11 @@ max-wait = "3s" # startup only; must be in (0s, 60s]
 enable-detailed-diagnostics = false # online; only for calibration tests
 key-cost = 588 # online calibration override; requires Off/DryRun and drained accounting
 request-cost = 26773 # same restriction; change mode and drain before changing costs
+
+[[storage.write-admission.tenant-ceilings]] # startup-only experimental policy
+keyspace-id = 3
+cost-per-sec = 41943040 # relative admission cost/s, not physical disk bytes/s
+burst = "20ms" # maximum idle credit; oversized commands can borrow <= 250ms
 ```
 
 The configuration lives beside the scheduler's existing storage controls.
@@ -59,8 +64,16 @@ Each tenant has FIFO order and a virtual-service counter. The eligible tenant
 with least service wins; successful admission adds full C. A monotonic virtual
 floor prevents idle/new tenants from accumulating credit. Active metadata includes
 outstanding permits and disappears when the tenant has neither pending nor
-in-flight work. There are no per-tenant rate buckets, top-K penalties, or weights
-in this version.
+in-flight work. Without a `tenant-ceilings` entry, there is no per-tenant rate
+bucket. An optional entry limits only that keyspace's foreground Auto grants,
+including while the Store budget is Open. Its token bucket refills at the
+configured cost rate and stores at most `rate * burst` credit. Commands larger
+than that may borrow up to 250 ms of debt, one at a time. Another tenant remains
+eligible while a ceiling-blocked head waits. Off/DryRun do not enforce the
+ceiling; mode changes preserve debt and discard positive credit. The setting is
+for controlled experiments, not an estimate of physical IO capacity. It does
+not provide a victim guarantee or limit follower/background work. There are no
+top-K penalties or weights in this version.
 
 The existing scheduler pending-write threshold is divided equally between pending
 and admitted command memory. A tenant may use 30% of the pending half. In-flight
@@ -148,6 +161,10 @@ The Store-wide `resources` gauge also exposes a token-blocked reserved head's
 presence, keyspace ID, cost and age. These observations do not change admission
 policy. The proposed tenant ceiling, guarantee and burst policy is described in
 [`tenant-write-admission-proposal.md`](tenant-write-admission-proposal.md).
+Configured ceiling rate, burst capacity and current tokens are exported as
+`tikv_storage_write_admission_tenant_ceiling{keyspace_id,kind}`. Grant timing
+comes from `tikv_storage_write_admission_work_total{stage="admitted"}` when
+detailed diagnostics are enabled.
 
 ## Validation and evolution
 
