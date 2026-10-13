@@ -26,8 +26,8 @@ use crate::{
     prepare::{FilePrepareType, PrepareOpts},
     shard::{ShardCf, ShardCfBuilder, ShardDataBuilder},
     table::{
-        self, ChecksumType, Error as TableError, Iterator as _, LZ4_COMPRESSION, NO_COMPRESSION,
-        SnapVersion, Value,
+        self, BoundedDataSet, ChecksumType, DataBound, Error as TableError, InnerKey,
+        Iterator as _, LZ4_COMPRESSION, NO_COMPRESSION, SnapVersion, Value,
         blobtable::{
             BlobRef,
             blobtable::BlobTable,
@@ -852,6 +852,36 @@ fn test_ia_shard_loads_blob_tables_as_ia() {
     assert!(!blob_ids.is_empty());
     assert_eq!(shard.get_local_blob_files(), (vec![], blob_ids));
     assert_values_readable_async(&engine, &shard);
+}
+
+#[test]
+fn test_ia_blob_prefetch_skips_nonoverlapping_key_ranges() {
+    let (engine, shard) = new_blob_ia_engine(&StorageClass::Ia.into());
+    separate_and_apply(&engine, &shard, VERSION, FilePrepareType::Ia);
+
+    for blob_table in shard.get_data().blob_tbl_map.values() {
+        assert!(!blob_table.is_sync());
+        // Ending at the first key excludes it; a range past the last key must
+        // not select the final block merely because the index seek reaches EOF.
+        let before = DataBound::new(
+            InnerKey::from_inner_buf(b""),
+            blob_table.smallest_key(),
+            false,
+        );
+        let after = DataBound::new(
+            InnerKey::from_inner_buf(b"\xff"),
+            InnerKey::from_inner_buf(b"\xff\xff"),
+            false,
+        );
+        for bound in [before, after] {
+            assert_eq!(blob_table.get_remote_segments(bound).unwrap(), (vec![], 0));
+        }
+        let (segments, total) = blob_table
+            .get_remote_segments(blob_table.data_bound())
+            .unwrap();
+        assert!(!segments.is_empty());
+        assert_eq!(segments.len(), total);
+    }
 }
 
 #[test]

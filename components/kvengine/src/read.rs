@@ -3020,7 +3020,7 @@ impl SnapAccessCore {
         }
         let mut blob_tables = vec![];
         for blob_table in self.data.blob_tbl_map.values() {
-            if !blob_table.is_sync() {
+            if !blob_table.is_sync() && blob_table.data_bound().overlap_bound(data_bound) {
                 blob_tables.push(blob_table.clone());
             }
         }
@@ -5572,8 +5572,9 @@ mod tests {
             ShardCf, ShardCfBuilder, ShardDataBuilder, get_shard_property, set_shard_property,
         },
         table::{
-            self, ChecksumType, InnerKey, NO_COMPRESSION, OP_PUT, OwnedInnerKey, PessimisticAction,
-            TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
+            self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OP_PUT, OwnedInnerKey,
+            PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
+            TxnFileId,
             blobtable::{BlobRef, blobtable::BlobTable, builder::BlobTableBuilder},
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
@@ -6434,6 +6435,76 @@ mod tests {
         assert!(sst.footer().old_data_len() > 0);
 
         new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+    }
+
+    #[test]
+    fn test_async_blob_prefetch_selects_only_overlapping_tables() {
+        let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
+        let first_id = TEST_ID_ALLOC.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+
+        // Three disjoint async tables and a sync table overlapping the middle.
+        let mut blobs = vec![];
+        for (offset, (begin, end, is_sync)) in [
+            (10, 19, false),
+            (30, 39, false),
+            (50, 59, false),
+            (30, 39, true),
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let id = first_id + offset as u64 + 1;
+            let mut builder = BlobTableBuilder::new(id, NO_COMPRESSION, 0, 0, 1024, None);
+            for i in begin..=end {
+                let key = format!("key{:02}", i);
+                builder
+                    .add_blob(InnerKey::from_inner_buf(key.as_bytes()), 10, b"value", None)
+                    .unwrap();
+            }
+            let data = builder.finish();
+            let file = if is_sync {
+                InMemFile::new(id, data)
+            } else {
+                block_on(InMemFile::new_async(id, data))
+            };
+            blobs.push(BlobTable::new(Arc::new(file)).unwrap());
+        }
+        let snap = new_snap_access_with_sst_and_blobs(sst, blobs);
+
+        // Include the last key, respect exclusive ends, and skip gaps and
+        // ranges outside every blob table.
+        for (start, end, upper_inclusive, offsets) in [
+            ("key00", "key10", false, vec![]),
+            ("key19", "key30", false, vec![1]),
+            ("key20", "key30", false, vec![]),
+            ("key20", "key30", true, vec![2]),
+            ("key39", "key40", false, vec![2]),
+            ("key10", "key60", false, vec![1, 2, 3]),
+            ("key60", "key70", false, vec![]),
+        ] {
+            let bound = DataBound::new(
+                InnerKey::from_inner_buf(start.as_bytes()),
+                InnerKey::from_inner_buf(end.as_bytes()),
+                upper_inclusive,
+            );
+            let (sstables, blob_tables) = snap.get_overlap_async_tables(bound);
+            assert!(sstables.is_empty());
+            let mut ids = blob_tables
+                .iter()
+                .map(|table| table.id())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let expected = offsets
+                .into_iter()
+                .map(|offset| first_id + offset)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ids, expected,
+                "range {}..{} inclusive {}",
+                start, end, upper_inclusive
+            );
+        }
     }
 
     #[test]
