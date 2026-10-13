@@ -378,6 +378,8 @@ pub(crate) struct PersistUnit {
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) send_time: Instant,
+    /// Set immediately before sending the completed units to the IO channel.
+    pub(crate) channel_send_time: Option<Instant>,
     /// Set when the IO worker removes this unit's envelope from the channel.
     pub(crate) receive_time: Option<Instant>,
     /// Set when the IO worker selects this unit for a physical WAL batch.

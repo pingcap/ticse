@@ -1031,7 +1031,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
             );
         }
     }
-    let units = build_persist_units(
+    let mut units = build_persist_units(
         raft_wb,
         readies,
         remove_dependents,
@@ -1041,6 +1041,12 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
         ctx.cfg.io_worker_keyspace_fairness,
         persist_barrier,
     );
+    if !ctx.cfg.io_worker_metrics_keyspaces.is_empty() {
+        let channel_send_time = Instant::now();
+        for unit in &mut units {
+            unit.channel_send_time = Some(channel_send_time);
+        }
+    }
     io_sender
         .send(Some(IoWorkerTask::PersistUnits(units)))
         .unwrap();
@@ -1070,6 +1076,7 @@ fn build_persist_units(
             remove_dependents,
             raft_wb_entry_trackers,
             send_time,
+            channel_send_time: None,
             receive_time: None,
             selected_time: None,
         }];
@@ -1108,6 +1115,7 @@ fn build_persist_units(
             remove_dependents,
             raft_wb_entry_trackers,
             send_time,
+            channel_send_time: None,
             receive_time: None,
             selected_time: None,
         }];
@@ -1141,6 +1149,7 @@ fn build_persist_units(
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![trackers],
             send_time,
+            channel_send_time: None,
             receive_time: None,
             selected_time: None,
         });
@@ -1157,6 +1166,7 @@ fn build_persist_units(
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time,
+            channel_send_time: None,
             receive_time: None,
             selected_time: None,
         });
@@ -1366,6 +1376,7 @@ enum PersistQueue {
 
 #[derive(Clone, Copy)]
 enum IoUnitStage {
+    Prepare,
     Channel,
     Pending,
     Batch,
@@ -1375,6 +1386,7 @@ enum IoUnitStage {
 impl IoUnitStage {
     fn label(self) -> &'static str {
         match self {
+            Self::Prepare => "prepare",
             Self::Channel => "channel",
             Self::Pending => "pending",
             Self::Batch => "batch",
@@ -1384,7 +1396,7 @@ impl IoUnitStage {
 }
 
 struct IoUnitMetrics {
-    stages: [Histogram; 4],
+    stages: [Histogram; 5],
     size: Histogram,
 }
 
@@ -1401,6 +1413,7 @@ impl IoDiagnostics {
             .map(|&id| {
                 let label = id.to_string();
                 let stages = [
+                    IoUnitStage::Prepare,
                     IoUnitStage::Channel,
                     IoUnitStage::Pending,
                     IoUnitStage::Batch,
@@ -1545,11 +1558,19 @@ impl IoWorker {
             let receive_time = io_task
                 .receive_time
                 .expect("IO task must be received before selection");
+            let channel_send_time = io_task
+                .channel_send_time
+                .expect("diagnostic IO task must have a channel send time");
             io_task.selected_time = Some(diagnostic_now);
             self.diagnostics.observe(
                 io_task.keyspace_id,
+                IoUnitStage::Prepare,
+                channel_send_time.saturating_duration_since(io_task.send_time),
+            );
+            self.diagnostics.observe(
+                io_task.keyspace_id,
                 IoUnitStage::Channel,
-                receive_time.saturating_duration_since(io_task.send_time),
+                receive_time.saturating_duration_since(channel_send_time),
             );
             self.diagnostics.observe(
                 io_task.keyspace_id,

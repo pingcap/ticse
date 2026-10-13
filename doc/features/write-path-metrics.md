@@ -98,8 +98,10 @@ Also inspect each histogram's `_count`/sample rate before interpreting latency.
   storage persist call. Shared persist samples must not be summed to estimate
   store IO time or assigned as physical bytes written by a tenant.
 - With `raftstore.io-worker-metrics-keyspaces` set, `rfstore_io_unit_stage_duration_seconds`
-  splits each selected local persistence unit into `channel` (task send to IO
-  channel receive), `pending` (receive to selection, including earlier physical
+  splits each selected local persistence unit into `prepare` (before unit
+  construction to channel send, including per-keyspace splitting), `channel`
+  (channel send to IO worker receive, including blocked send), `pending`
+  (receive to selection, including earlier physical
   batches occupying the IO worker), `batch` (selection to physical
   persist call) and `persist` (the shared physical call). These unit observations
   include leader and follower work; one batch can produce multiple tenant
