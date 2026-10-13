@@ -82,12 +82,16 @@ impl FmSketch {
         if self.hash_set.len() > self.max_size {
             // If the size of the hashset exceeds the maximum size, move the mask to the
             // next level.
-            let mask = (self.mask << 1) | 1;
+            self.mask = (self.mask << 1) | 1;
             // Clean up the hashset by removing the hashed values with trailing zeroes less
             // than the new mask.
-            self.hash_set.retain(|&x| x & mask == 0);
-            self.mask = mask;
+            self.filter();
         }
+    }
+
+    fn filter(&mut self) {
+        let mask = self.mask;
+        self.hash_set.retain(|&x| x & mask == 0);
     }
 
     /// Merges `other` into `self` so the result estimates the distinct count
@@ -102,8 +106,7 @@ impl FmSketch {
         // https://github.com/pingcap/tidb/blob/master/pkg/statistics/fmsketch.go
         if self.mask < other.mask {
             self.mask = other.mask;
-            let mask = self.mask;
-            self.hash_set.retain(|&x| x & mask == 0);
+            self.filter();
         }
         for hash in &other.hash_set {
             self.insert_hash_value(*hash);
