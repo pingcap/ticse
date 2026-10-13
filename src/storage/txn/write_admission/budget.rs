@@ -16,6 +16,8 @@ const WINDOW: Duration = Duration::from_secs(1);
 const FRESHNESS: Duration = Duration::from_millis(500);
 const COOLDOWN: Duration = Duration::from_secs(2);
 const HEALTHY: Duration = Duration::from_secs(5);
+const MIN_QUEUE_GROWTH_BYTES: f64 = 1024.0;
+const QUEUE_GROWTH_MARGIN: f64 = 0.1;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -166,8 +168,16 @@ pub struct Budget {
     window_utilization: f64,
     window_backlog_ratio: f64,
     healthy_rates: VecDeque<(Instant, f64)>,
-    previous_bytes: usize,
-    previous_persist: Option<f64>,
+    queued_bytes_sum: f64,
+    queue_samples: usize,
+    previous_queue_mean: f64,
+    decision_persist: f64,
+    decision_channel: f64,
+    decision_pending: f64,
+    decision_queue_mean: f64,
+    decision_health: Health,
+    decision_safety: Health,
+    decision_generation: u64,
     previous_batch: Option<f64>,
     cut_persist: Option<f64>,
     cut_batch: Option<f64>,
@@ -224,8 +234,16 @@ impl Budget {
             window_utilization: 0.0,
             window_backlog_ratio: 0.0,
             healthy_rates: VecDeque::new(),
-            previous_bytes: 0,
-            previous_persist: None,
+            queued_bytes_sum: 0.0,
+            queue_samples: 0,
+            previous_queue_mean: 0.0,
+            decision_persist: f64::NAN,
+            decision_channel: f64::NAN,
+            decision_pending: f64::NAN,
+            decision_queue_mean: 0.0,
+            decision_health: Health::Unknown,
+            decision_safety: Health::Unknown,
+            decision_generation: 0,
             previous_batch: None,
             cut_persist: None,
             cut_batch: None,
@@ -266,6 +284,9 @@ impl Budget {
         self.rate_time = 0.0;
         self.backlog_time = Duration::ZERO;
         self.backlog_since = None;
+        self.queued_bytes_sum = 0.0;
+        self.queue_samples = 0;
+        self.previous_queue_mean = 0.0;
     }
 
     pub fn refill(&mut self, now: Instant) {
@@ -541,6 +562,8 @@ impl Budget {
             return;
         }
         self.last_generation = sample.generation;
+        self.queued_bytes_sum += sample.queued_bytes as f64;
+        self.queue_samples += 1;
         let live_stall = sample.oldest_age >= self.config.stall
             || sample.active_persist_age >= self.config.stall;
         self.stall_samples = if live_stall {
@@ -584,9 +607,22 @@ impl Budget {
                 Some(max.unwrap_or(0.0).max(v / 1e6))
             });
         let usable = fresh && sample.persist.count > 0 && queue.is_some();
-        let growing = sample.queued_bytes > self.previous_bytes;
-        self.previous_bytes = sample.queued_bytes;
-        self.previous_persist = persist;
+        let queue_mean = self.queued_bytes_sum / self.queue_samples.max(1) as f64;
+        self.queued_bytes_sum = 0.0;
+        self.queue_samples = 0;
+        let growing = queue_mean
+            > self.previous_queue_mean
+                + self
+                    .previous_queue_mean
+                    .mul_add(QUEUE_GROWTH_MARGIN, MIN_QUEUE_GROWTH_BYTES);
+        self.previous_queue_mean = queue_mean;
+        self.decision_queue_mean = queue_mean;
+        self.decision_generation = sample.generation;
+        self.decision_safety = safety;
+        self.decision_persist = persist.unwrap_or(f64::NAN);
+        self.decision_channel = sample.channel.quantile(0.99).map_or(f64::NAN, |v| v / 1e6);
+        self.decision_pending = sample.pending.quantile(0.99).map_or(f64::NAN, |v| v / 1e6);
+        self.decision_health = Health::Unknown;
         self.previous_batch = sample.bytes.quantile(0.99);
         self.healthy_rates
             .retain(|(at, _)| now.saturating_duration_since(*at) <= Duration::from_secs(30));
@@ -617,7 +653,7 @@ impl Budget {
                 .is_some_and(|us| us / 1e6 > self.config.persist_high.as_secs_f64());
         let pressure = !small_service_floor
             && (persist_signal > self.config.persist_high.as_secs_f64()
-                || queue.unwrap() > self.config.queue_high.as_secs_f64());
+                || (queue.unwrap() > self.config.queue_high.as_secs_f64() && growing));
         if small_service_floor {
             self.reason = "service_floor";
         }
@@ -626,6 +662,13 @@ impl Budget {
             && !growing
             && persist.unwrap() < self.config.persist_low.as_secs_f64()
             && queue.unwrap() < self.config.queue_low.as_secs_f64();
+        self.decision_health = if pressure {
+            Health::Pressured
+        } else if healthy {
+            Health::Healthy
+        } else {
+            Health::Hold
+        };
         self.high_windows = if pressure { self.high_windows + 1 } else { 0 };
         if !healthy {
             self.healthy_since = None;
@@ -732,7 +775,7 @@ impl Budget {
     }
 
     /// Current control evidence and settings, using the same internal window.
-    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 17] {
+    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 25] {
         [
             ("elastic_grant_rate_1s", self.window_rate),
             ("elastic_utilization_1s", self.window_utilization),
@@ -762,6 +805,34 @@ impl Budget {
             ("live_stall_seconds", self.config.stall.as_secs_f64()),
             ("stalled", if self.stalled { 1.0 } else { 0.0 }),
             ("feedback_generation", self.last_generation as f64),
+            ("decision_generation", self.decision_generation as f64),
+            ("decision_persist_p99_seconds", self.decision_persist),
+            ("decision_channel_p99_seconds", self.decision_channel),
+            ("decision_pending_p99_seconds", self.decision_pending),
+            ("decision_queued_bytes_mean", self.decision_queue_mean),
+            (
+                "decision_health",
+                match self.decision_health {
+                    Health::Unknown => -1.0,
+                    Health::Healthy => 0.0,
+                    Health::Hold => 0.5,
+                    Health::Pressured => 1.0,
+                },
+            ),
+            (
+                "decision_safety_health",
+                match self.decision_safety {
+                    Health::Unknown => -1.0,
+                    Health::Healthy => 0.0,
+                    Health::Hold => 0.5,
+                    Health::Pressured => 1.0,
+                },
+            ),
+            (
+                "healthy_seconds",
+                self.healthy_since
+                    .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64()),
+            ),
         ]
     }
 
@@ -909,6 +980,32 @@ pub(super) mod tests {
             budget.allocate(f64::INFINITY, at);
         }
         assert_eq!(budget.io_rate, 2100.0);
+    }
+
+    #[test]
+    fn test_high_queue_latency_without_growing_backlog_does_not_cut() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
+        let queue_source = kvengine::write_pressure::RaftIoFeedback::default();
+        let ticket = queue_source.start(1, 100);
+        ticket.receive(Instant::now() + Duration::from_millis(20));
+        queue_source.select(Instant::now(), 100);
+        drop(ticket);
+        let queue = queue_source
+            .sample(Instant::now() + Duration::from_millis(200))
+            .channel;
+        for i in 1..=100 {
+            let at = now + Duration::from_millis(100 * i);
+            let mut feedback = sample(at, i, 100);
+            feedback.channel = queue;
+            feedback.queued_bytes = 4096;
+            budget.update(feedback, Health::Healthy, at);
+        }
+        assert_eq!(budget.io_rate, 2000.0);
+        assert_eq!(budget.changes, 0);
+        assert_eq!(budget.decision_health, Health::Hold);
     }
 
     #[test]
