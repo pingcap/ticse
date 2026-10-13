@@ -469,13 +469,27 @@ pub fn record_io<T>(
             TENANT_BUDGET.with_label_values(&[&id, kind]).set(value);
         }
     }
-    for (tenant, count, cost, inflight, bytes, block) in c.tenant_resources() {
-        let id = tenant.to_string();
+    for tenant in c.tenant_resources() {
+        let id = tenant.tenant.to_string();
         for (kind, value) in [
-            ("pending_count", count as f64),
-            ("pending_cost", cost as f64),
-            ("inflight_count", inflight as f64),
-            ("inflight_bytes", bytes as f64),
+            ("pending_count", tenant.pending_count as f64),
+            ("pending_cost", tenant.pending_cost as f64),
+            ("pending_bytes", tenant.pending_bytes as f64),
+            ("inflight_count", tenant.inflight_count as f64),
+            ("inflight_cost", tenant.inflight_cost as f64),
+            ("inflight_bytes", tenant.inflight_bytes as f64),
+            (
+                "protected_pending_bytes",
+                tenant.protected_pending_bytes as f64,
+            ),
+            (
+                "protected_inflight_bytes",
+                tenant.protected_inflight_bytes as f64,
+            ),
+            (
+                "protected_inflight_count",
+                tenant.protected_inflight_count as f64,
+            ),
         ] {
             TENANT_BUDGET.with_label_values(&[&id, kind]).set(value);
         }
@@ -489,7 +503,7 @@ pub fn record_io<T>(
         ] {
             TENANT_BLOCK
                 .with_label_values(&[&id, reason])
-                .set(if reason == block { 1.0 } else { 0.0 });
+                .set(if reason == tenant.block { 1.0 } else { 0.0 });
         }
     }
 }
@@ -598,6 +612,7 @@ impl Diagnostics {
                     "health" => ?health, "value" => ?value, "pending_batches" => ?pending,
                     "wal_busy_ratio" => ?wal_busy_ratio,
                     "wal_pressure_peak_seconds" => ?wal_pressure_peak,
+                    "store_lsm_ratio" => ?observation.store_lsm_ratio,
                     "generation" => sample.generation, "source_age_seconds" => age.as_secs_f64(),
                     "sampler_elapsed_seconds" => elapsed);
                 self.health[index] = Some(health);

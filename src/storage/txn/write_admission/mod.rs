@@ -316,9 +316,15 @@ impl<T> Admission<T> {
             now,
         );
         if detailed {
-            self.diagnostics
-                .lock()
-                .record(&controller, observation, before, now);
+            self.diagnostics.lock().record(
+                &controller,
+                Observation {
+                    pressure,
+                    ..observation
+                },
+                before,
+                now,
+            );
         }
     }
 

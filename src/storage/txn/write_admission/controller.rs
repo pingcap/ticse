@@ -239,6 +239,7 @@ pub struct Reservation {
     io_charge: Option<Charge>,
     service_cost: u128,
     grant_id: u64,
+    protected: bool,
 }
 
 impl Reservation {
@@ -266,7 +267,26 @@ struct Tenant {
     memory: usize,
     inflight: usize,
     inflight_bytes: usize,
+    inflight_cost: u128,
+    protected_pending_bytes: usize,
+    protected_inflight_bytes: usize,
+    protected_inflight_count: usize,
     service: u128,
+}
+
+/// Bounded policy-tenant accounting, including private-resource occupancy.
+pub struct TenantResources {
+    pub tenant: u32,
+    pub pending_count: usize,
+    pub pending_cost: u128,
+    pub pending_bytes: usize,
+    pub inflight_count: usize,
+    pub inflight_cost: u128,
+    pub inflight_bytes: usize,
+    pub protected_pending_bytes: usize,
+    pub protected_inflight_bytes: usize,
+    pub protected_inflight_count: usize,
+    pub block: &'static str,
 }
 
 pub struct Controller<T> {
@@ -471,7 +491,7 @@ impl<T> Controller<T> {
     }
 
     /// Bounded policy-tenant queue/permit diagnostics, including empty tenants.
-    pub fn tenant_resources(&self) -> Vec<(u32, usize, u64, usize, usize, &'static str)> {
+    pub fn tenant_resources(&self) -> Vec<TenantResources> {
         let Some(budget) = &self.io_budget else {
             return vec![];
         };
@@ -485,7 +505,7 @@ impl<T> Controller<T> {
                 let cost = tenant.map_or(0, |t| {
                     t.pending
                         .iter()
-                        .map(|id| self.requests[id].request.cost)
+                        .map(|id| self.requests[id].request.cost as u128)
                         .sum()
                 });
                 let head = tenant
@@ -504,14 +524,19 @@ impl<T> Controller<T> {
                         "elastic_credit"
                     }
                 });
-                (
-                    policy.tenant,
-                    pending,
-                    cost,
-                    tenant.map_or(0, |t| t.inflight),
-                    tenant.map_or(0, |t| t.inflight_bytes),
-                    reason,
-                )
+                TenantResources {
+                    tenant: policy.tenant,
+                    pending_count: pending,
+                    pending_cost: cost,
+                    pending_bytes: tenant.map_or(0, |t| t.memory),
+                    inflight_count: tenant.map_or(0, |t| t.inflight),
+                    inflight_cost: tenant.map_or(0, |t| t.inflight_cost),
+                    inflight_bytes: tenant.map_or(0, |t| t.inflight_bytes),
+                    protected_pending_bytes: tenant.map_or(0, |t| t.protected_pending_bytes),
+                    protected_inflight_bytes: tenant.map_or(0, |t| t.protected_inflight_bytes),
+                    protected_inflight_count: tenant.map_or(0, |t| t.protected_inflight_count),
+                    block: reason,
+                }
             })
             .collect()
     }
@@ -662,6 +687,7 @@ impl<T> Controller<T> {
             }
         }
         let floor = self.floor;
+        let protected = self.protected_pending(request);
         let tenant = self
             .tenants
             .entry(request.tenant)
@@ -676,6 +702,9 @@ impl<T> Controller<T> {
         }
         tenant.pending.insert(id);
         tenant.memory += request.memory;
+        if protected {
+            tenant.protected_pending_bytes += request.memory;
+        }
         self.pending_bytes += request.memory;
         self.deadlines.insert((request.deadline, id));
         self.requests.insert(id, Pending { request, payload });
@@ -697,10 +726,14 @@ impl<T> Controller<T> {
         let pending = self.requests.remove(&id).unwrap();
         let r = pending.request;
         self.deadlines.remove(&(r.deadline, id));
+        let protected = self.protected_pending(r);
         let tenant = self.tenants.get_mut(&r.tenant).unwrap();
         self.ready.remove(&(tenant.service, r.tenant));
         tenant.pending.remove(&id);
         tenant.memory -= r.memory;
+        if protected {
+            tenant.protected_pending_bytes -= r.memory;
+        }
         self.pending_bytes -= r.memory;
         if !tenant.pending.is_empty() {
             self.ready.insert((tenant.service, r.tenant));
@@ -723,6 +756,26 @@ impl<T> Controller<T> {
         }
     }
 
+    fn protected_pending(&self, request: Request) -> bool {
+        self.io_budget.as_ref().is_some_and(|budget| {
+            budget.config.policies.iter().any(|p| {
+                p.tenant == request.tenant
+                    && request.cost as f64 <= p.guard
+                    && request.memory <= p.pending_bytes
+            })
+        })
+    }
+
+    fn protected_inflight(&self, request: Request) -> bool {
+        self.io_budget.as_ref().is_some_and(|budget| {
+            budget.config.policies.iter().any(|p| {
+                p.tenant == request.tenant
+                    && request.cost as f64 <= p.guard
+                    && request.memory <= p.inflight_bytes
+            })
+        })
+    }
+
     fn pending_reserve(&self, request: Request) -> usize {
         self.io_budget.as_ref().map_or(0, |budget| {
             budget
@@ -736,8 +789,11 @@ impl<T> Controller<T> {
                     {
                         0
                     } else {
-                        p.pending_bytes
-                            .saturating_sub(self.tenants.get(&p.tenant).map_or(0, |t| t.memory))
+                        p.pending_bytes.saturating_sub(
+                            self.tenants
+                                .get(&p.tenant)
+                                .map_or(0, |t| t.protected_pending_bytes),
+                        )
                     }
                 })
                 .sum()
@@ -760,9 +816,13 @@ impl<T> Controller<T> {
                         let tenant = self.tenants.get(&p.tenant);
                         (
                             bytes
-                                + p.inflight_bytes
-                                    .saturating_sub(tenant.map_or(0, |t| t.inflight_bytes)),
-                            slots + p.slots.saturating_sub(tenant.map_or(0, |t| t.inflight)),
+                                + p.inflight_bytes.saturating_sub(
+                                    tenant.map_or(0, |t| t.protected_inflight_bytes),
+                                ),
+                            slots
+                                + p.slots.saturating_sub(
+                                    tenant.map_or(0, |t| t.protected_inflight_count),
+                                ),
                         )
                     }
                 })
@@ -949,6 +1009,7 @@ impl<T> Controller<T> {
             id
         };
         let request = self.requests[&id].request;
+        let protected = self.protected_inflight(request);
         let pending = self.remove(id);
         let tenant = self.tenants.get_mut(&request.tenant).unwrap();
         self.ready.remove(&(tenant.service, request.tenant));
@@ -963,6 +1024,11 @@ impl<T> Controller<T> {
         tenant.service = tenant.service.saturating_add(service_cost);
         tenant.inflight += 1;
         tenant.inflight_bytes += request.memory;
+        tenant.inflight_cost += request.cost as u128;
+        if protected {
+            tenant.protected_inflight_bytes += request.memory;
+            tenant.protected_inflight_count += 1;
+        }
         if !tenant.pending.is_empty() {
             self.ready.insert((tenant.service, request.tenant));
         }
@@ -1006,6 +1072,7 @@ impl<T> Controller<T> {
                 io_charge,
                 service_cost,
                 grant_id,
+                protected,
             },
         ))
     }
@@ -1024,6 +1091,11 @@ impl<T> Controller<T> {
         self.ready.remove(&(tenant.service, reservation.tenant));
         tenant.inflight -= 1;
         tenant.inflight_bytes -= reservation.memory;
+        tenant.inflight_cost -= reservation.cost as u128;
+        if reservation.protected {
+            tenant.protected_inflight_bytes -= reservation.memory;
+            tenant.protected_inflight_count -= 1;
+        }
         if !started {
             tenant.service = tenant
                 .service
@@ -1313,6 +1385,49 @@ mod tests {
         assert_eq!(c.inflight_count, 2);
         c.complete(victim, true, at);
         c.complete(offender, true, at);
+    }
+
+    #[test]
+    fn test_unprotected_work_cannot_mask_a_tenants_unused_pending_reserve() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        let mut config = super::super::budget::tests::config();
+        config.policies[0].maximum = 4000.0;
+        c.set_io_budget(config, now);
+        c.limits.pending_bytes = 4000;
+        c.enqueue(request(1, 100, now), 1, now).unwrap();
+        assert_eq!(c.tenants[&1].protected_pending_bytes, 0);
+        assert_eq!(
+            c.enqueue(request(3, 10, now), 3, now),
+            Err((3, Rejection::Memory))
+        );
+        c.cancel(c.next_id);
+    }
+
+    #[test]
+    fn test_unprotected_work_cannot_mask_a_tenants_unused_inflight_reserve() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        let mut config = super::super::budget::tests::config();
+        config.policies[0].maximum = 4000.0;
+        c.set_io_budget(config, now);
+        c.limits.inflight_count = 2;
+        c.enqueue(request(1, 100, now), 1, now).unwrap();
+        let at = now + Duration::from_millis(100);
+        let (_, large) = run(&mut c, at);
+        assert_eq!(c.tenants[&1].protected_inflight_count, 0);
+        c.enqueue(request(3, 10, now), 3, at).unwrap();
+        let other = c.requests[&c.next_id].request;
+        assert!(!c.fits(other));
+        c.enqueue(request(1, 10, now), 2, at).unwrap();
+        let (id, small) = run(&mut c, at);
+        assert_eq!(id, 2);
+        assert_eq!(c.tenants[&1].protected_inflight_count, 1);
+        c.complete(small, true, at);
+        assert!(!c.fits(other));
+        c.complete(large, true, at);
+        let (_, other) = run(&mut c, at + Duration::from_millis(10));
+        c.complete(other, true, at + Duration::from_millis(10));
     }
 
     #[test]
