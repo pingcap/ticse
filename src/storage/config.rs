@@ -1139,6 +1139,8 @@ impl DynamicWriteCeilingConfig {
                 .ok_or("guarantee guard overflow")?;
             if p.guarantee_cost_per_sec > 0
                 && (p.protected_command_cost == 0
+                    || p.protected_command_cost as f64
+                        > p.guarantee_cost_per_sec as f64 * self.burst.0.as_secs_f64()
                     || p.protected_command_cost > self.max_command_cost
                     || p.reserved_slots == 0
                     || p.reserved_pending_bytes.0 <= 1024
@@ -1188,6 +1190,7 @@ pub struct WriteAdmissionConfig {
     /// Startup-only experimental per-keyspace grant ceilings. Off/DryRun do
     /// not enforce them; Auto does, including while its Store budget is open.
     #[online_config(skip)]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tenant_ceilings: Vec<TenantWriteCeilingConfig>,
 }
 
@@ -1252,6 +1255,48 @@ impl WriteAdmissionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_write_admission_dynamic_policy_roundtrip_and_validation() {
+        let mut config: WriteAdmissionConfig = toml::from_str(
+            r#"
+            mode = "auto"
+            [dynamic-ceiling]
+            enabled = true
+            [[dynamic-ceiling.tenants]]
+            keyspace-id = 1
+            guarantee-cost-per-sec = 20971520
+            maximum-cost-per-sec = 20971520
+            weight = 1
+            protected-command-cost = 65536
+            reserved-pending-bytes = "128KiB"
+            reserved-inflight-bytes = "128KiB"
+            reserved-slots = 1
+        "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(
+            toml::from_str::<WriteAdmissionConfig>(&encoded).unwrap(),
+            config
+        );
+        config.dynamic_ceiling.tenants[0].protected_command_cost = 500_000;
+        assert!(config.validate().is_err());
+        config.dynamic_ceiling.tenants[0].protected_command_cost = 65536;
+        config
+            .dynamic_ceiling
+            .tenants
+            .push(config.dynamic_ceiling.tenants[0].clone());
+        assert!(config.validate().is_err());
+        config.dynamic_ceiling.tenants.pop();
+        config.tenant_ceilings.push(TenantWriteCeilingConfig {
+            keyspace_id: 3,
+            cost_per_sec: 1000,
+            burst: ReadableDuration::millis(20),
+        });
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn test_scheduler_keyspace_fairness_requires_separated_yatp() {

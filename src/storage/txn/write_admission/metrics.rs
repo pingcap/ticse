@@ -342,8 +342,12 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
 pub fn record_io<T>(
     c: &Controller<T>,
     sample: Option<kvengine::write_pressure::RaftIoSample>,
+    store_lsm_ratio: Option<f64>,
     now: Instant,
 ) {
+    SOURCE
+        .with_label_values(&["lsm", "store_ratio"])
+        .set(store_lsm_ratio.unwrap_or(f64::NAN));
     if let Some(sample) = sample {
         let percentile = |hist: kvengine::write_pressure::IoHistogram| {
             hist.quantile(0.99).map_or(f64::NAN, |v| v / 1e6)

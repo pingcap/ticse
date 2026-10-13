@@ -308,8 +308,13 @@ impl<T> Admission<T> {
         if let Some(budget) = &mut controller.io_budget {
             budget.pending_backlog(pending, now);
         }
-        metrics::record(&controller, observation.pressure, now, detailed);
-        metrics::record_io(&controller, observation.io, now);
+        metrics::record(&controller, pressure, now, detailed);
+        metrics::record_io(
+            &controller,
+            observation.io,
+            observation.store_lsm_ratio,
+            now,
+        );
         if detailed {
             self.diagnostics
                 .lock()

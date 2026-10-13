@@ -147,6 +147,7 @@ pub struct Budget {
     pub changes: u64,
     pub shortfall: f64,
     pub relief_ineffective: u64,
+    pub old_grants_drained: bool,
     tenants: BTreeMap<u32, Tenant>,
     elastic: Bucket,
     last_refill: Instant,
@@ -201,6 +202,7 @@ impl Budget {
             changes: 0,
             shortfall: 0.0,
             relief_ineffective: 0,
+            old_grants_drained: true,
             tenants,
             elastic: Bucket::default(),
             last_refill: now,
@@ -606,7 +608,8 @@ impl Budget {
             self.healthy_since = None;
             self.demand_windows = 0;
         }
-        if sample.completed_through < self.action_watermark
+        if !self.old_grants_drained
+            || sample.completed_through < self.action_watermark
             || now.saturating_duration_since(self.action_at) < COOLDOWN
         {
             return;
@@ -627,7 +630,11 @@ impl Budget {
                 self.relief_ineffective += 1;
             }
         }
-        if self.high_windows >= 2 && !self.stalled && !self.ineffective {
+        if self.high_windows >= 2
+            && !self.stalled
+            && !self.ineffective
+            && (self.window_rate > 0.0 || backlog >= 0.8)
+        {
             let mut base = self.io_rate;
             if self.changes == 0 && self.healthy_rates.len() >= 5 {
                 let mut history: Vec<_> = self.healthy_rates.iter().copied().collect();
@@ -662,6 +669,9 @@ impl Budget {
         }
         if now.saturating_duration_since(since) < HEALTHY {
             return;
+        }
+        if self.ineffective {
+            self.ineffective = false;
         }
         if self.stalled {
             self.stalled = false;
@@ -794,6 +804,7 @@ pub(super) mod tests {
         let now = Instant::now();
         let mut budget = Budget::new(config(), now);
         budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
         for i in 1..=20 {
             let at = now + Duration::from_millis(100 * i);
             budget.update(sample(at, i, 2000), Health::Healthy, at);

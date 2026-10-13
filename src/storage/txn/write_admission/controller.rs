@@ -238,6 +238,7 @@ pub struct Reservation {
     epoch: u64,
     io_charge: Option<Charge>,
     service_cost: u128,
+    grant_id: u64,
 }
 
 impl Reservation {
@@ -290,6 +291,9 @@ pub struct Controller<T> {
     reserved_since: Option<Instant>,
     floor: u128,
     next_id: u64,
+    next_grant_id: u64,
+    inflight_grants: BTreeSet<u64>,
+    action_grant_watermark: u64,
     last_refill: Instant,
     last_adjust: Instant,
     last_admitted: Instant,
@@ -331,6 +335,9 @@ impl<T> Controller<T> {
             reserved_since: None,
             floor: 0,
             next_id: 0,
+            next_grant_id: 0,
+            inflight_grants: BTreeSet::new(),
+            action_grant_watermark: 0,
             last_refill: now,
             last_adjust: now,
             last_admitted: now,
@@ -449,7 +456,15 @@ impl<T> Controller<T> {
         }
         let safe = self.safe_rate();
         if let Some(budget) = &mut self.io_budget {
+            let before = budget.changes;
+            budget.old_grants_drained = self
+                .inflight_grants
+                .first()
+                .is_none_or(|id| *id > self.action_grant_watermark);
             budget.update(sample, safety, now);
+            if budget.changes != before {
+                self.action_grant_watermark = self.next_grant_id;
+            }
             budget.allocate(safe, now);
         }
     }
@@ -828,18 +843,6 @@ impl<T> Controller<T> {
         let mut io_charge = None;
         let id = if self.io_budget.is_some() && self.state != State::Bootstrap {
             let budget = self.io_budget.as_ref().unwrap();
-            let oversized = self.ready.iter().find_map(|(_, tenant)| {
-                let id = *self.tenants[tenant].pending.first().unwrap();
-                budget
-                    .oversized(*tenant, self.requests[&id].request.cost)
-                    .then_some(id)
-            });
-            if let Some(id) = oversized {
-                let pending = self.remove(id);
-                self.forget_idle(pending.request.tenant, now);
-                return Some(Action::Reject(pending.payload, Rejection::Cost));
-            }
-            let budget = self.io_budget.as_ref().unwrap();
             let private = budget
                 .config
                 .policies
@@ -855,6 +858,20 @@ impl<T> Controller<T> {
                 })
                 .min()
                 .map(|(_, id)| id);
+            if private.is_none() {
+                let oversized = self.ready.iter().find_map(|(_, tenant)| {
+                    let id = *self.tenants[tenant].pending.first().unwrap();
+                    budget
+                        .oversized(*tenant, self.requests[&id].request.cost)
+                        .then_some(id)
+                });
+                if let Some(id) = oversized {
+                    let pending = self.remove(id);
+                    self.forget_idle(pending.request.tenant, now);
+                    return Some(Action::Reject(pending.payload, Rejection::Cost));
+                }
+            }
+            let budget = self.io_budget.as_ref().unwrap();
             let candidate = private
                 .or_else(|| {
                     self.reserved_head.filter(|id| {
@@ -948,6 +965,12 @@ impl<T> Controller<T> {
         if !tenant.pending.is_empty() {
             self.ready.insert((tenant.service, request.tenant));
         }
+        self.next_grant_id = self
+            .next_grant_id
+            .checked_add(1)
+            .expect("admission grant sequence exhausted");
+        let grant_id = self.next_grant_id;
+        self.inflight_grants.insert(grant_id);
         self.inflight_count += 1;
         self.inflight_bytes += request.memory;
         let charged = self.state == State::Regulated && self.io_budget.is_none();
@@ -977,6 +1000,7 @@ impl<T> Controller<T> {
                 epoch: self.budget_epoch,
                 io_charge,
                 service_cost,
+                grant_id,
             },
         ))
     }
@@ -986,6 +1010,7 @@ impl<T> Controller<T> {
     /// response.
     pub fn complete(&mut self, reservation: Reservation, started: bool, now: Instant) {
         self.refill(now);
+        self.inflight_grants.remove(&reservation.grant_id);
         self.inflight_count -= 1;
         self.inflight_bytes -= reservation.memory;
         let tenant = self.tenants.get_mut(&reservation.tenant).unwrap();
