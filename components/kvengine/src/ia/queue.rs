@@ -43,6 +43,8 @@ pub(crate) struct S3FifoHandle {
 
 impl S3FifoHandle {
     /// `small_cap` can be `0` to disable small queue for test.
+    /// `memory_capacity` bounds eager metadata for an overcommitted memory
+    /// store.
     pub(crate) fn new(
         small_cap: Arc<AtomicI64>,
         main_cap: Arc<AtomicI64>,
@@ -50,6 +52,7 @@ impl S3FifoHandle {
         freq_update_interval: Duration,
         runtime: WorkerPoolHandle,
         segment_data_ctx: SegmentDataContext,
+        memory_capacity: Option<u64>,
     ) -> Self {
         let (task_tx, task_rx) = crossbeam::channel::unbounded();
         let task_tx_clone = task_tx.clone();
@@ -67,6 +70,7 @@ impl S3FifoHandle {
                     task_rx,
                     runtime,
                     segment_data_ctx,
+                    memory_capacity,
                 );
                 fifo.queue_state.main_queue.total_size = queue_size;
                 fifo.run()
@@ -239,12 +243,13 @@ impl S3Fifo {
         task_rx: crossbeam::channel::Receiver<FifoTask>,
         runtime: WorkerPoolHandle,
         segment_data_ctx: SegmentDataContext,
+        memory_capacity: Option<u64>,
     ) -> Self {
         #[cfg(not(any(test, feature = "testexport")))]
         assert!(small_cap.load(Ordering::Relaxed) > 0);
 
         Self {
-            queue_state: QueueState::new(small_cap, main_cap, avg_item_size),
+            queue_state: QueueState::new(small_cap, main_cap, avg_item_size, memory_capacity),
             freq_update_interval,
             task_tx,
             task_rx,
@@ -604,10 +609,10 @@ struct Queue {
 }
 
 impl Queue {
-    fn new(cap: Arc<AtomicI64>, item_size: i64) -> Self {
+    fn new(cap: Arc<AtomicI64>, initial_entries: usize) -> Self {
         Self {
             items: HashMap::new(),
-            queue: VecDeque::with_capacity((cap.load(Ordering::Relaxed) / item_size) as usize),
+            queue: VecDeque::with_capacity(initial_entries),
             cap,
             total_size: Arc::new(AtomicI64::new(0)),
         }
@@ -666,15 +671,34 @@ struct QueueState {
 }
 
 impl QueueState {
-    fn new(small_cap: Arc<AtomicI64>, main_cap: Arc<AtomicI64>, avg_item_size: i64) -> Self {
+    fn new(
+        small_cap: Arc<AtomicI64>,
+        main_cap: Arc<AtomicI64>,
+        avg_item_size: i64,
+        memory_capacity: Option<u64>,
+    ) -> Self {
         assert!(avg_item_size > 0, "avg_item_size must be positive");
-        let main_queue_len = main_cap.load(Ordering::Relaxed) / avg_item_size;
-        let mut ghost_queue = vec![];
-        ghost_queue.resize(main_queue_len as usize, None);
+        let small_entries = (small_cap.load(Ordering::Relaxed) / avg_item_size) as usize;
+        let main_entries = (main_cap.load(Ordering::Relaxed) / avg_item_size) as usize;
+        // Memory-mode targets may greatly exceed the usable payload capacity.
+        // Grow live queues only as entries arrive; bound eagerly initialized
+        // ghost history to 1/64 of the effective cache budget. This keeps normal
+        // segment-sized history while limiting overhead for tiny segments.
+        let (small_initial, main_initial, ghost_entries) = match memory_capacity {
+            Some(capacity) => (
+                0,
+                0,
+                main_entries.min(
+                    (capacity / 64 / std::mem::size_of::<Option<FileSegmentIdent>>() as u64)
+                        as usize,
+                ),
+            ),
+            None => (small_entries, main_entries, main_entries),
+        };
         Self {
-            small_queue: Queue::new(small_cap, avg_item_size),
-            main_queue: Queue::new(main_cap, avg_item_size),
-            ghost_queue,
+            small_queue: Queue::new(small_cap, small_initial),
+            main_queue: Queue::new(main_cap, main_initial),
+            ghost_queue: vec![None; ghost_entries],
         }
     }
 
@@ -848,6 +872,7 @@ mod tests {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx.clone(),
+            None,
         );
         (fifo, segment_data_ctx)
     }
@@ -912,6 +937,7 @@ mod tests {
                     rx,
                     worker_pool.handle(),
                     ctx.clone(),
+                    None,
                 );
                 let ident = FileSegmentIdent::new(42, 0, 2);
                 let permit = Arc::new(tokio::sync::Semaphore::new(2))
@@ -991,6 +1017,7 @@ mod tests {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx.clone(),
+            None,
         );
 
         let small = test_ident(100);
@@ -1147,13 +1174,19 @@ mod tests {
     #[test]
     #[should_panic(expected = "avg_item_size must be positive")]
     fn test_queue_state_rejects_non_positive_avg_item_size() {
-        let _ = QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(1)), 0);
+        let _ = QueueState::new(
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(AtomicI64::new(1)),
+            0,
+            None,
+        );
     }
 
     #[test]
     fn test_queue_state_skips_ghost_tracking_when_main_queue_is_smaller_than_item() {
         let small_cap = Arc::new(AtomicI64::new(1));
-        let mut queue_state = QueueState::new(small_cap.clone(), Arc::new(AtomicI64::new(0)), 1);
+        let mut queue_state =
+            QueueState::new(small_cap.clone(), Arc::new(AtomicI64::new(0)), 1, None);
         let ident = test_ident(0);
 
         assert!(!queue_state.is_in_ghost(ident));
@@ -1207,6 +1240,7 @@ mod benches {
             Duration::ZERO,
             worker_pool.handle(),
             segment_data_ctx,
+            None,
         ));
 
         let mut access_seqs = vec![];
@@ -1238,5 +1272,44 @@ mod benches {
         let mut rng = thread_rng();
         let zipf = zipf::ZipfDistribution::new(range, 1.03).unwrap();
         (0..count).map(|_| zipf.sample(&mut rng) as u64).collect()
+    }
+}
+
+#[cfg(test)]
+mod memory_allocation_tests {
+    use super::*;
+
+    #[test]
+    fn test_memory_fifo_overcommitted_targets_bound_initial_allocation() {
+        let small = Arc::new(AtomicI64::new(1 << 40));
+        let main = Arc::new(AtomicI64::new(1 << 42));
+        let budget = 1 << 20;
+        let mut queues = QueueState::new(small.clone(), main.clone(), 1, Some(budget));
+        assert_eq!(queues.small_queue.queue.capacity(), 0);
+        assert_eq!(queues.main_queue.queue.capacity(), 0);
+        assert!(
+            queues.ghost_queue.capacity() * std::mem::size_of::<Option<FileSegmentIdent>>()
+                <= budget as usize / 64
+        );
+        assert_eq!(queues.small_queue.capacity(), small.load(Ordering::Relaxed));
+        assert_eq!(queues.main_queue.capacity(), main.load(Ordering::Relaxed));
+        let ident = FileSegmentIdent::new(1, 0, 1);
+        queues.insert_small(ident);
+        assert_eq!(queues.small_queue.pop().unwrap().0, ident);
+        queues.insert_ghost(ident);
+        assert!(queues.ghost_queue.contains(&Some(ident)));
+    }
+
+    #[test]
+    fn test_disk_fifo_retains_target_sized_initial_allocation() {
+        let queues = QueueState::new(
+            Arc::new(AtomicI64::new(8)),
+            Arc::new(AtomicI64::new(32)),
+            2,
+            None,
+        );
+        assert!(queues.small_queue.queue.capacity() >= 4);
+        assert!(queues.main_queue.queue.capacity() >= 16);
+        assert_eq!(queues.ghost_queue.len(), 16);
     }
 }

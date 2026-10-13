@@ -467,6 +467,7 @@ impl IaManager {
             opts.freq_update_interval,
             runtime.handle(),
             segment_data_ctx,
+            memory_store_capacity,
         );
 
         let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
@@ -847,6 +848,23 @@ impl IaManagerCore {
         charge_ia_remote_read: bool,
         prefetch: bool,
     ) -> Result<(Bytes, OwnedSemaphorePermit, Option<SegmentReadReservation>)> {
+        // A source buffer and normalized backing must coexist. Reject an
+        // impossible admission before either reservation can evict useful data.
+        if let Some(limiter) = self
+            .opts
+            .memory_limiter
+            .as_ref()
+            .filter(|_| self.opts.bounded_memory_store)
+        {
+            if ident.size() > limiter.capacity() / 2 {
+                return Err(Error::MemoryLimitExceeded(
+                    ident
+                        .size()
+                        .saturating_mul(2)
+                        .saturating_sub(limiter.capacity()),
+                ));
+            }
+        }
         let permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
@@ -1715,6 +1733,72 @@ pub mod tests {
             .unwrap();
         options.memory_limiter = Some(budget);
         IaManager::new(options, fs, None, runtime.handle().clone().into()).unwrap()
+    }
+
+    #[test]
+    fn test_impossible_memory_read_preserves_cache() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let budget = MemoryLimiter::new(6, None);
+        let mut opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 4,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 4,
+                },
+            })
+            .bounded_memory_store()
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .build()
+            .unwrap();
+        opts.memory_limiter = Some(budget.clone());
+        let mgr = IaManager::new(opts, fs.clone(), None, rt.handle().clone().into()).unwrap();
+        rt.block_on(async {
+            let cached = FileSegmentIdent::new(1, 0, 2);
+            fs.create(1, Bytes::from_static(b"xx"), Options::default())
+                .await
+                .unwrap();
+            let mut out = [0; 2];
+            mgr.read_segment(
+                cached,
+                FileType::Sst,
+                None,
+                None,
+                &mut ReadAt::new(&mut out, 0, false),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            mgr.fifo.flush_tasks().await.unwrap();
+            assert_eq!(budget.used(), 2);
+            // Four bytes are legal under small=4, but source + destination
+            // can never fit the six-byte shared pool, even when empty.
+            let mut out = [0; 4];
+            let result = mgr
+                .read_segment(
+                    FileSegmentIdent::new(2, 0, 4),
+                    FileType::Sst,
+                    None,
+                    None,
+                    &mut ReadAt::new(&mut out, 0, false),
+                    None,
+                    true,
+                )
+                .await;
+            assert!(matches!(result, Err(Error::MemoryLimitExceeded(_))));
+            assert_eq!(budget.used(), 2);
+            assert!(
+                mgr.segments.contains(cached),
+                "an impossible read evicted the unrelated cache; budget now {}",
+                budget.used()
+            );
+        });
     }
 
     #[test]

@@ -1540,7 +1540,10 @@ Why:
   admission leaves bounded demand headroom within that shared budget. Demand
   reads reclaim FIFO references once, then bypass full cache admission or fail
   fast if memory remains pinned. Speculative prefetch skips instead of reclaiming.
-  Queue targets are not summed into a startup reservation. Main residence does not imply disk
+  Queue targets are not summed into a startup reservation. Memory FIFO queues
+  grow with entries; eager ghost history is capped at 1/64 of effective cache
+  capacity. Reads that cannot fit both source and backing fail before eviction.
+  Main residence does not imply disk
   backing for mmap/cache validity. These capacities require restart.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
