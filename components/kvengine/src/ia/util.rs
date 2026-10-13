@@ -609,6 +609,7 @@ impl IaManagerOptionsBuilder {
 pub struct IaConfig {
     /// Small-queue capacity. Zero bypasses the small queue; remote reads still
     /// reserve temporary memory before entering the main queue.
+    /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AbsoluteOrPercentSize,
     /// Absolute values cap IA cache bytes. Percentages use the filesystem
     /// total; ready dynamic managers subtract estimated non-IA usage from

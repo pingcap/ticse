@@ -1427,8 +1427,9 @@ Why:
 - IaManager tracks cached segments using an S3-FIFO policy.
 - A non-zero disk cap enables IA. A zero memory cap bypasses the small queue
   through the existing main-queue promotion path; remote reads still use the
-  existing temporary-memory admission budget. Restarting with zero memory cap
-  disables the small queue immediately; online updates follow gradual shrink.
+  existing temporary-memory admission budget. Small-queue enablement is fixed
+  at startup: online memory-cap updates cannot switch between zero and nonzero;
+  changing this state requires a restart.
 - Remote loads use FIFO admission independently of queue capacity. Refilling a
   tracked main entry schedules persistence. Ordinary cache hits only update
   already-tracked entries, even if they arrive before admission or after

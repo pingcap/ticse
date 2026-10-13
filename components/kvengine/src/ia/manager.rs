@@ -246,6 +246,7 @@ pub struct QueueOptions {
 #[derive(Debug)]
 pub struct IaManagerOptions {
     /// Desired memory queue capacity; online updates apply on the next report.
+    /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AtomicCell<i64>,
     /// Raw disk limit, resolved against each fresh filesystem sample.
     pub disk_cap: AtomicCell<AbsoluteOrPercentSize>,
@@ -451,6 +452,7 @@ impl IaManager {
     /// Publish IA cache queue capacity limits for the next data-size report.
     /// Validation uses only configuration values; the next successful disk
     /// sample resolves percentage limits.
+    /// Switching `mem_cap` between zero and nonzero requires a restart.
     pub fn update_cache_capacity(
         &self,
         mem_cap: AbsoluteOrPercentSize,
@@ -1054,6 +1056,7 @@ impl IaManagerCore {
     /// Publish IA cache queue capacity limits for the next data-size report.
     /// Validation uses only configuration values; the next successful disk
     /// sample resolves percentage limits.
+    /// Switching `mem_cap` between zero and nonzero requires a restart.
     pub fn update_cache_capacity(
         &self,
         mem_cap: AbsoluteOrPercentSize,
@@ -1085,6 +1088,11 @@ impl IaManagerCore {
             validate_cache_capacity_shrink_step(step)?;
         }
         if let Some(cap) = small_queue_max_cap {
+            if (cap == 0) != (self.opts.mem_cap.load() == 0) {
+                return Err(Error::IaMgr(
+                    "changing ia.mem-cap between zero and nonzero requires a restart".into(),
+                ));
+            }
             Self::calc_local_segment_memory_cap_for_small_queue(&self.opts, cap)?;
         }
 
@@ -3103,22 +3111,43 @@ pub mod tests {
         mgr.update_cache_capacity_config(None, Some(500_u64.into()), None, Some(ReadableSize(0)))
             .unwrap_err();
         assert_eq!(capacity_options(&mgr), before);
+        let err = mgr
+            .update_cache_capacity_config(
+                Some(0_u64.into()),
+                Some(500_u64.into()),
+                Some(0.5),
+                Some(ReadableSize(800)),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("requires a restart"));
+        assert_eq!(capacity_options(&mgr), before);
         assert_eq!(mgr.cache_queue_capacities(), (100, 1000));
     }
 
     #[test]
-    fn test_disk_only_startup_and_main_refills_release_memory() {
-        for dynamic in [false, true] {
+    fn test_main_refills_release_memory_with_fixed_small_queue_state() {
+        for (dynamic, mem_cap) in [
+            (false, 0_u64),
+            (true, 0),
+            (false, 64 << 20),
+            (true, 64 << 20),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             Manifest {
                 main_queue_cap: GIB as i64,
             }
             .persist_to_path(dir.path())
             .unwrap();
+            let bytes = Bytes::from(vec![7; 1 << 20]);
+            let ident = FileSegmentIdent::new(42, 0, bytes.len() as u64);
+            // Restore a main entry when the small queue is enabled at startup.
+            if mem_cap > 0 {
+                std::fs::write(dir.path().join(ident.local_filename()), &bytes).unwrap();
+            }
             let fs = Arc::new(InMemFs::new());
             let options = IaManagerOptionsBuilder::default()
                 .capacity(IaCapacity::MemoryAndDiskCap(
-                    0_u64.into(),
+                    mem_cap.into(),
                     vec![dir.path().to_path_buf()],
                     GIB.into(),
                 ))
@@ -3129,24 +3158,19 @@ pub mod tests {
                 .unwrap();
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let mgr = IaManager::new(options, fs.clone(), None, runtime.into()).unwrap();
-            assert_eq!(mgr.cache_queue_capacities().0, 0);
+            assert_eq!(mgr.cache_queue_capacities().0, mem_cap as i64);
             let reader = mgr.clone();
             mgr.runtime_handle().block_on(async move {
                 let mgr = reader;
-                let bytes = Bytes::from(vec![7; 1 << 20]);
                 fs.create(42, bytes.clone(), Options::default())
                     .await
                     .unwrap();
-                let ident = FileSegmentIdent::new(42, 0, bytes.len() as u64);
                 let mut buf = vec![0; bytes.len()];
 
-                // Read before any report, then refill the main entry in both queue modes.
-                for mem_cap in [0_u64, 64 << 20, 0] {
-                    if mgr.cache_queue_capacities().0 != mem_cap as i64 {
-                        mgr.update_cache_capacity(mem_cap.into(), GIB.into())
-                            .unwrap();
-                        mgr.notify_total_data_size(GIB, 0, 0).unwrap();
-                        assert_eq!(mgr.cache_queue_capacities().0, mem_cap as i64);
+                // Read before any report, then repeatedly refill the tracked main entry.
+                mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+                for refill in 0..3 {
+                    if mem_cap > 0 || refill > 0 {
                         mgr.main_store.remove(42, &ident.local_filename()).unwrap();
                     }
                     let file = tokio::time::timeout(
@@ -3172,10 +3196,10 @@ pub mod tests {
                     );
                 }
 
-                // Later reports keep the small queue disabled; cached data survives remote
-                // removal.
+                // Later reports preserve the small-queue state; cached data survives
+                // remote removal.
                 mgr.notify_total_data_size(64 * GIB, 0, 0).unwrap();
-                assert_eq!(mgr.cache_queue_capacities().0, 0);
+                assert_eq!(mgr.cache_queue_capacities().0, mem_cap as i64);
                 fs.permanently_remove(42, Options::default()).await.unwrap();
                 buf.fill(0);
                 mgr.get_segment_handle(ident, FileType::Sst, None, true)
@@ -3210,6 +3234,19 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         assert_eq!(mgr.cache_queue_capacities(), (0, 1000));
+        let before = capacity_options(&mgr);
+        let err = mgr
+            .update_cache_capacity_config(
+                Some(64_u64.into()),
+                Some(500_u64.into()),
+                Some(0.5),
+                Some(ReadableSize(800)),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("requires a restart"));
+        assert_eq!(capacity_options(&mgr), before);
+        mgr.update_cache_capacity(0_u64.into(), 1000_u64.into())
+            .unwrap();
         mgr.update_cache_capacity_config(
             None,
             Some(AbsoluteOrPercentSize::Percent(50.0)),
