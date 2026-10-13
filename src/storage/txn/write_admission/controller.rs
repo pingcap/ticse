@@ -196,12 +196,10 @@ impl TenantCeiling {
         if cost <= self.capacity() {
             Some(cost)
         } else {
-            // The full charge may overdraw this bucket by at most 250 ms of
-            // cost. Wait for enough credit before an oversized command.
-            let required = (cost
-                - self.policy.cost_per_sec as f64 * MAX_LARGE_REQUEST_DEBT.as_secs_f64())
-            .max(0.0);
-            (required <= self.capacity()).then_some(required)
+            // Wait for a full bucket before an oversized command; its full
+            // charge may overdraw that bucket by at most 250 ms of cost.
+            let debt = (cost - self.capacity()) / self.policy.cost_per_sec as f64;
+            (debt <= MAX_LARGE_REQUEST_DEBT.as_secs_f64()).then_some(self.capacity())
         }
     }
 
@@ -1121,20 +1119,21 @@ mod tests {
             now,
         );
         c.enqueue(request(3, 100, now), 1, now).unwrap();
-        let (_, first) = run(&mut c, now);
-        assert_eq!(c.ceilings[&3].tokens, -100.0);
-        c.set_mode(Mode::Off, now + Duration::from_millis(10));
-        c.set_mode(Mode::Auto, now + Duration::from_millis(20));
-        c.complete(first, true, now + Duration::from_millis(20));
+        assert!(c.poll(now + Duration::from_millis(9)).is_none());
+        let (_, first) = run(&mut c, now + Duration::from_millis(10));
+        assert_eq!(c.ceilings[&3].tokens, -90.0);
+        c.set_mode(Mode::Off, now + Duration::from_millis(20));
+        c.set_mode(Mode::Auto, now + Duration::from_millis(30));
+        c.complete(first, true, now + Duration::from_millis(30));
         c.enqueue(request(3, 100, now), 2, now).unwrap();
-        assert!(c.poll(now + Duration::from_millis(99)).is_none());
-        let (_, second) = run(&mut c, now + Duration::from_millis(100));
-        c.complete(second, false, now + Duration::from_millis(100));
-        assert_eq!(c.ceilings[&3].tokens, 0.0);
+        assert!(c.poll(now + Duration::from_millis(109)).is_none());
+        let (_, second) = run(&mut c, now + Duration::from_millis(110));
+        c.complete(second, false, now + Duration::from_millis(110));
+        assert_eq!(c.ceilings[&3].tokens, 10.0);
         c.enqueue(request(3, 100, now), 3, now).unwrap();
-        let (third, permit) = run(&mut c, now + Duration::from_millis(350));
+        let (third, permit) = run(&mut c, now + Duration::from_millis(360));
         assert_eq!(third, 3);
-        c.complete(permit, true, now + Duration::from_millis(350));
+        c.complete(permit, true, now + Duration::from_millis(360));
     }
 
     #[test]
@@ -1148,9 +1147,11 @@ mod tests {
         let mut ceiling = TenantCeiling::new(policy, now);
         assert!(!ceiling.can_grant(300));
         ceiling.refill(now + Duration::from_millis(50));
+        assert!(!ceiling.can_grant(300));
+        ceiling.refill(now + Duration::from_millis(100));
         assert!(ceiling.can_grant(300));
         ceiling.tokens -= 300.0;
-        assert_eq!(ceiling.tokens, -250.0);
+        assert_eq!(ceiling.tokens, -200.0);
         assert!(!ceiling.can_grant(300));
         assert_eq!(
             ceiling.time_until_grant(300),
