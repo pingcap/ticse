@@ -1267,7 +1267,12 @@ impl<T> Controller<T> {
             State::Regulated
                 if now.saturating_duration_since(self.last_adjust) >= ADJUST_INTERVAL =>
             {
-                if self.token_bound {
+                let bound = if let Some(budget) = &mut self.io_budget {
+                    budget.take_safety_probe(self.rate.unwrap())
+                } else {
+                    self.token_bound
+                };
+                if bound {
                     self.rate = self
                         .rate
                         .map(|rate| (rate * (1.0 + INCREASE)).min((1u64 << 53) as f64));
@@ -1428,6 +1433,41 @@ mod tests {
         c.complete(large, true, at);
         let (_, other) = run(&mut c, at + Duration::from_millis(10));
         c.complete(other, true, at + Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_regulated_recovery_uses_partitioned_grants_when_pacing_blocks_heads() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        let mut config = super::super::budget::tests::config();
+        config.policies[0].guard = 20.0;
+        c.set_io_budget(config, now);
+        c.state = State::Regulated;
+        c.rate = Some(1500.0);
+        c.allocate_io(now);
+        c.enqueue(request(1, 20, now), 1, now).unwrap();
+        c.enqueue(request(3, 130, now), 3, now).unwrap();
+        for i in 1..=40 {
+            let at = now + Duration::from_millis(100 * i);
+            for _ in 0..2 {
+                let (_, permit) = run(&mut c, at);
+                c.complete(permit, true, at);
+            }
+            c.enqueue(request(1, 20, at), 1, at).unwrap();
+            c.enqueue(request(3, 130, at), 3, at).unwrap();
+            assert!(c.poll(at).is_none());
+            assert!(!c.token_bound);
+            c.update_pressure(pressure(at, i, Health::Healthy), at);
+            c.update_io(
+                super::super::budget::tests::sample(at, i, 100),
+                Health::Healthy,
+                at,
+            );
+            let backlog = c.has_elastic_backlog();
+            c.io_budget.as_mut().unwrap().pending_backlog(backlog, at);
+        }
+        assert!(c.rate.unwrap() >= 1575.0);
+        assert!(c.rate.unwrap() <= 1653.751);
     }
 
     #[test]

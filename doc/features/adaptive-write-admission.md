@@ -258,7 +258,15 @@ live ages. Queue samples exclude only actual announced batching-pause overlap.
 Two disjoint pressured seconds cut elastic by 20%; at least two seconds and
 retirement of pre-action work separate cuts. Three live-stall ticks stop elastic.
 Fresh low latency for five seconds plus three seconds of >=95% elastic grant
-utilization and >=80% eligible backlog permit a 5% probe. Idle, insufficient
+utilization and >=80% eligible backlog permit a 5% probe. Both completed latency
+and current oldest/active-persist age must be below the low thresholds; bounded
+byte-occupancy variation alone does not interrupt recovery. Utilization excludes
+unstarted refunds, while grant/refund counters retain their separate coverage.
+Regulated Store recovery uses the combined guarantee/elastic allocation and
+actual utilization rather than the legacy shared-token marker. It consumes a
+healthy, demand-bound IO window at most once, including when a guarantee
+shortfall leaves no elastic lane. A tenant cap or a smaller IO ceiling does not
+establish that the Store rate is binding. Idle, insufficient
 samples, stale feedback and ineffective relief cannot cause unbounded recovery.
 No P99 is used below 200 physical samples; low-volume pressure uses the completed
 maximum and live age, and cannot establish healthy recovery.

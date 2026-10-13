@@ -519,6 +519,7 @@ impl EngineCore {
             self.cleanup_unapplied_pending_files(&shard, cs.sequence, PendingFileType::ChangeSet)
         }
         if cs.has_flush() {
+            ENGINE_APPLY_CHANGE_SET_COUNTER.flush.inc();
             self.apply_flush(&shard, cs);
         } else if cs.has_compaction()
             || cs.has_destroy_range()

@@ -163,9 +163,17 @@ pub struct Budget {
     backlog_since: Option<Instant>,
     backlog_time: Duration,
     granted_elastic: f64,
+    granted_guarantee: f64,
+    refunded_elastic: f64,
+    refunded_guarantee: f64,
+    guaranteed_rate: f64,
     rate_time: f64,
+    capacity_time: f64,
     window_rate: f64,
     window_utilization: f64,
+    window_total_rate: f64,
+    window_capacity_utilization: f64,
+    safety_probe_generation: u64,
     window_backlog_ratio: f64,
     healthy_rates: VecDeque<(Instant, f64)>,
     queued_bytes_sum: f64,
@@ -175,6 +183,8 @@ pub struct Budget {
     decision_channel: f64,
     decision_pending: f64,
     decision_queue_mean: f64,
+    decision_oldest_age: f64,
+    decision_active_persist_age: f64,
     decision_health: Health,
     decision_safety: Health,
     decision_generation: u64,
@@ -229,9 +239,17 @@ impl Budget {
             backlog_since: None,
             backlog_time: Duration::ZERO,
             granted_elastic: 0.0,
+            granted_guarantee: 0.0,
+            refunded_elastic: 0.0,
+            refunded_guarantee: 0.0,
+            guaranteed_rate: 0.0,
             rate_time: 0.0,
+            capacity_time: 0.0,
             window_rate: 0.0,
             window_utilization: 0.0,
+            window_total_rate: 0.0,
+            window_capacity_utilization: 0.0,
+            safety_probe_generation: 0,
             window_backlog_ratio: 0.0,
             healthy_rates: VecDeque::new(),
             queued_bytes_sum: 0.0,
@@ -241,6 +259,8 @@ impl Budget {
             decision_channel: f64::NAN,
             decision_pending: f64::NAN,
             decision_queue_mean: 0.0,
+            decision_oldest_age: f64::NAN,
+            decision_active_persist_age: f64::NAN,
             decision_health: Health::Unknown,
             decision_safety: Health::Unknown,
             decision_generation: 0,
@@ -281,7 +301,11 @@ impl Budget {
         self.healthy_rates.clear();
         self.last_window = now;
         self.granted_elastic = 0.0;
+        self.granted_guarantee = 0.0;
+        self.refunded_elastic = 0.0;
+        self.refunded_guarantee = 0.0;
         self.rate_time = 0.0;
+        self.capacity_time = 0.0;
         self.backlog_time = Duration::ZERO;
         self.backlog_since = None;
         self.queued_bytes_sum = 0.0;
@@ -294,6 +318,7 @@ impl Budget {
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
         self.rate_time += elapsed * self.effective_rate;
+        self.capacity_time += elapsed * (self.effective_rate + self.guaranteed_rate);
         self.elastic.refill(elapsed);
         self.last_refill = now;
     }
@@ -311,6 +336,7 @@ impl Budget {
         };
         self.shortfall = nominal * (1.0 - scale);
         let guarantee = nominal * scale;
+        self.guaranteed_rate = guarantee;
         let available = self.io_rate.min((safe - guarantee).max(0.0));
         self.effective_rate = if self.stalled { 0.0 } else { available };
         self.elastic
@@ -481,10 +507,13 @@ impl Budget {
         tenant.granted[1] += elastic;
         tenant.guarantee_service = tenant.guarantee_service.saturating_add(guarantee as u128);
         self.granted_elastic += elastic;
+        self.granted_guarantee += guarantee;
         Some(Charge { guarantee, elastic })
     }
 
     pub fn refund(&mut self, id: u32, charge: Charge, current_epoch: bool) {
+        self.refunded_elastic += charge.elastic;
+        self.refunded_guarantee += charge.guarantee;
         let tenant = self.tenants.get_mut(&id).unwrap();
         tenant.refill(self.last_refill);
         tenant.guarantee.refund(charge.guarantee, current_epoch);
@@ -583,7 +612,7 @@ impl Budget {
             .as_secs_f64();
         self.pending_backlog(self.backlog_since.is_some(), now);
         let utilization = if self.rate_time > 0.0 {
-            self.granted_elastic / self.rate_time
+            (self.granted_elastic - self.refunded_elastic).max(0.0) / self.rate_time
         } else {
             0.0
         };
@@ -591,8 +620,22 @@ impl Budget {
         self.window_utilization = utilization;
         self.window_backlog_ratio = backlog;
         self.window_rate = self.granted_elastic / elapsed;
+        self.window_total_rate = (self.granted_elastic + self.granted_guarantee) / elapsed;
+        self.window_capacity_utilization = if self.capacity_time > 0.0 {
+            (self.granted_elastic + self.granted_guarantee
+                - self.refunded_elastic
+                - self.refunded_guarantee)
+                .max(0.0)
+                / self.capacity_time
+        } else {
+            0.0
+        };
         self.granted_elastic = 0.0;
+        self.granted_guarantee = 0.0;
+        self.refunded_elastic = 0.0;
+        self.refunded_guarantee = 0.0;
         self.rate_time = 0.0;
+        self.capacity_time = 0.0;
         self.backlog_time = Duration::ZERO;
         self.last_window = now;
         let fresh = now.saturating_duration_since(sample.observed_at) <= FRESHNESS
@@ -617,6 +660,8 @@ impl Budget {
                     .mul_add(QUEUE_GROWTH_MARGIN, MIN_QUEUE_GROWTH_BYTES);
         self.previous_queue_mean = queue_mean;
         self.decision_queue_mean = queue_mean;
+        self.decision_oldest_age = sample.oldest_age.as_secs_f64();
+        self.decision_active_persist_age = sample.active_persist_age.as_secs_f64();
         self.decision_generation = sample.generation;
         self.decision_safety = safety;
         self.decision_persist = persist.unwrap_or(f64::NAN);
@@ -659,7 +704,11 @@ impl Budget {
         }
         let healthy = sample.persist.count >= 200
             && !live_stall
-            && !growing
+            // Byte occupancy varies with unit sizes even when all waits remain
+            // bounded. Require both completed and live latency to be low;
+            // mean-byte growth alone must not reset recovery in that regime.
+            && sample.oldest_age < self.config.queue_low
+            && sample.active_persist_age < self.config.persist_low
             && persist.unwrap() < self.config.persist_low.as_secs_f64()
             && queue.unwrap() < self.config.queue_low.as_secs_f64();
         self.decision_health = if pressure {
@@ -757,6 +806,27 @@ impl Budget {
         }
     }
 
+    /// Consume a healthy, demand-bound window at most once for Store safety
+    /// recovery. Private guarantee grants count too, including a shortfall
+    /// that leaves no elastic lane. Tenant caps or a smaller IO ceiling cannot
+    /// establish that the Store safety rate is binding.
+    pub fn take_safety_probe(&mut self, safe: f64) -> bool {
+        let ready = safe.is_finite()
+            && safe > 0.0
+            && self.guaranteed_rate + self.effective_rate >= safe * 0.999
+            && self.window_capacity_utilization >= 0.95
+            && self.window_backlog_ratio >= 0.8
+            && self.decision_health == Health::Healthy
+            && self.decision_safety == Health::Healthy
+            && self.old_grants_drained
+            && !self.stalled
+            && self.decision_generation > self.safety_probe_generation;
+        if ready {
+            self.safety_probe_generation = self.decision_generation;
+        }
+        ready
+    }
+
     pub fn tenant_status(&self) -> impl Iterator<Item = TenantStatus> + '_ {
         self.config.policies.iter().map(move |p| {
             let tenant = &self.tenants[&p.tenant];
@@ -775,10 +845,19 @@ impl Budget {
     }
 
     /// Current control evidence and settings, using the same internal window.
-    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 25] {
+    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 30] {
         [
             ("elastic_grant_rate_1s", self.window_rate),
             ("elastic_utilization_1s", self.window_utilization),
+            ("total_grant_rate_1s", self.window_total_rate),
+            (
+                "allocated_capacity_rate",
+                self.guaranteed_rate + self.effective_rate,
+            ),
+            (
+                "allocated_capacity_utilization_1s",
+                self.window_capacity_utilization,
+            ),
             ("elastic_backlog_ratio_1s", self.window_backlog_ratio),
             ("demand_windows", self.demand_windows as f64),
             (
@@ -810,6 +889,11 @@ impl Budget {
             ("decision_channel_p99_seconds", self.decision_channel),
             ("decision_pending_p99_seconds", self.decision_pending),
             ("decision_queued_bytes_mean", self.decision_queue_mean),
+            ("decision_oldest_age_seconds", self.decision_oldest_age),
+            (
+                "decision_active_persist_age_seconds",
+                self.decision_active_persist_age,
+            ),
             (
                 "decision_health",
                 match self.decision_health {
@@ -870,7 +954,7 @@ pub(super) mod tests {
         }
     }
 
-    fn sample(at: Instant, generation: u64, micros: u64) -> RaftIoSample {
+    pub fn sample(at: Instant, generation: u64, micros: u64) -> RaftIoSample {
         let source = kvengine::write_pressure::RaftIoFeedback::default();
         for _ in 0..200 {
             source.finish_persist(Duration::from_micros(micros), 512 * 1024);
@@ -980,6 +1064,88 @@ pub(super) mod tests {
             budget.allocate(f64::INFINITY, at);
         }
         assert_eq!(budget.io_rate, 2100.0);
+    }
+
+    #[test]
+    fn test_safety_recovery_counts_private_grants_and_consumes_each_window_once() {
+        for safe in [1500.0_f64, 100.0, 2500.0] {
+            let now = Instant::now();
+            let mut config = config();
+            config.policies[0].guard = 20.0;
+            let mut budget = Budget::new(config, now);
+            budget.set_active(1, true, safe, now);
+            budget.set_active(3, true, safe, now);
+            budget.pending_backlog(true, now);
+            let guarantee = safe.min(200.0) / 10.0;
+            let elastic = (safe - 200.0).max(0.0).min(2000.0) / 10.0;
+            for i in 1..=20 {
+                let at = now + Duration::from_millis(100 * i);
+                budget.refill(at);
+                budget.charge(1, guarantee as u64, true).unwrap();
+                if elastic > 0.0 {
+                    budget.charge(3, elastic as u64, false).unwrap();
+                }
+                budget.update(sample(at, i, 100), Health::Healthy, at);
+                budget.allocate(safe, at);
+            }
+            assert_eq!(budget.take_safety_probe(safe), safe < 2500.0);
+            assert!(!budget.take_safety_probe(safe));
+        }
+    }
+
+    #[test]
+    fn test_unstarted_refunds_do_not_create_recovery_demand() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
+        for i in 1..=75 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.refill(at);
+            let charge = budget.charge(3, 200, false).unwrap();
+            budget.refund(3, charge, true);
+            budget.update(sample(at, i, 100), Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.io_rate, 2000.0);
+        assert_eq!(budget.window_utilization, 0.0);
+    }
+
+    #[test]
+    fn test_bounded_live_queue_recovers_despite_bytes_variance() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
+        for i in 1..=75 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.refill(at);
+            budget.charge(3, 200, false).unwrap();
+            let mut observed = sample(at, i, 100);
+            observed.queued_bytes = if (i / 10) % 2 == 0 { 16_384 } else { 4096 };
+            observed.oldest_age = Duration::from_micros(100);
+            budget.update(observed, Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.io_rate, 2100.0);
+    }
+
+    #[test]
+    fn test_live_queue_delay_blocks_recovery_before_completed_histograms_catch_up() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(3, true, f64::INFINITY, now);
+        budget.pending_backlog(true, now);
+        for i in 1..=75 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.refill(at);
+            budget.charge(3, 200, false).unwrap();
+            let mut observed = sample(at, i, 100);
+            observed.oldest_age = Duration::from_micros(750);
+            budget.update(observed, Health::Healthy, at);
+            budget.allocate(f64::INFINITY, at);
+        }
+        assert_eq!(budget.io_rate, 2000.0);
     }
 
     #[test]
