@@ -123,6 +123,8 @@ Safety invariants.
 - A peer cannot be destroyed while dependents exist.
 - A split or merge proposal is rejected if metadata is known to be stale.
 - Local reads require the leader lease to be valid.
+- A peer re-syncs max ts from PD when it becomes leader and after commit merge.
+  Async-commit and 1PC prewrites are rejected until the sync finishes.
 
 Progress invariants.
 - Persisted ready numbers must be applied before apply resumes.
