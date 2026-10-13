@@ -476,8 +476,16 @@ impl<T> Controller<T> {
         }
         let safe = self.safe_rate();
         let watermark = self.action_grant_watermark;
+        let safety_command_blocked = self.io_budget.as_ref().is_some_and(|budget| {
+            self.ready.iter().any(|(_, tenant)| {
+                let id = *self.tenants[tenant].pending.first().unwrap();
+                let request = self.requests[&id].request;
+                self.fits(request) && budget.safety_size_bound(request.tenant, request.cost)
+            })
+        });
         if let Some(budget) = &mut self.io_budget {
             let before = budget.changes;
+            budget.safety_command_blocked = safety_command_blocked;
             budget.old_grants_drained = self
                 .inflight_grants
                 .first()
@@ -1433,6 +1441,35 @@ mod tests {
         c.complete(large, true, at);
         let (_, other) = run(&mut c, at + Duration::from_millis(10));
         c.complete(other, true, at + Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_store_size_blocked_head_waits_and_clears_after_recovery() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(210.0);
+        c.allocate_io(now);
+        c.enqueue(request(3, 10, now), 3, now).unwrap();
+        let at = now + Duration::from_millis(100);
+        assert!(c.poll(at).is_none());
+        c.update_io(
+            super::super::budget::tests::sample(at, 1, 100),
+            Health::Healthy,
+            at,
+        );
+        assert!(c.io_budget.as_ref().unwrap().safety_command_blocked);
+        c.rate = Some(500.0);
+        c.allocate_io(at);
+        let at = at + Duration::from_millis(100);
+        c.update_io(
+            super::super::budget::tests::sample(at, 2, 100),
+            Health::Healthy,
+            at,
+        );
+        assert!(!c.io_budget.as_ref().unwrap().safety_command_blocked);
+        let (_, permit) = run(&mut c, at);
+        c.complete(permit, true, at);
     }
 
     #[test]

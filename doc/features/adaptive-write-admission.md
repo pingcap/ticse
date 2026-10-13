@@ -263,7 +263,12 @@ and current oldest/active-persist age must be below the low thresholds; bounded
 byte-occupancy variation alone does not interrupt recovery. Utilization excludes
 unstarted refunds, while grant/refund counters retain their separate coverage.
 Regulated Store recovery uses the combined guarantee/elastic allocation and
-actual utilization rather than the legacy shared-token marker. It consumes a
+actual utilization rather than the legacy shared-token marker. A fully used
+elastic partition also establishes demand when private guarantee is unused.
+Healthy recovery can grow through a guarantee shortfall or a Store partition
+too small for an otherwise policy-sized head; such heads wait instead of
+receiving a permanent size-policy error. `safety_command_blocked` records this
+last condition. Credit and debt remain bounded while waiting. It consumes a
 healthy, demand-bound IO window at most once, including when a guarantee
 shortfall leaves no elastic lane. A tenant cap or a smaller IO ceiling does not
 establish that the Store rate is binding. Idle, insufficient

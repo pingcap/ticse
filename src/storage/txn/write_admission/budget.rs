@@ -150,6 +150,9 @@ pub struct Budget {
     pub shortfall: f64,
     pub relief_ineffective: u64,
     pub old_grants_drained: bool,
+    /// A runnable elastic head fits its policy but not the current Store
+    /// partition.
+    pub safety_command_blocked: bool,
     tenants: BTreeMap<u32, Tenant>,
     elastic: Bucket,
     last_refill: Instant,
@@ -226,6 +229,7 @@ impl Budget {
             shortfall: 0.0,
             relief_ineffective: 0,
             old_grants_drained: true,
+            safety_command_blocked: false,
             tenants,
             elastic: Bucket::default(),
             last_refill: now,
@@ -298,6 +302,7 @@ impl Budget {
         self.high_windows = 0;
         self.healthy_since = None;
         self.demand_windows = 0;
+        self.safety_command_blocked = false;
         self.healthy_rates.clear();
         self.last_window = now;
         self.granted_elastic = 0.0;
@@ -451,8 +456,26 @@ impl Budget {
         }
         let envelope =
             tenant.elastic.capacity + tenant.elastic.rate * self.config.debt.as_secs_f64();
-        (tenant.elastic.rate > 0.0 && cost as f64 > envelope)
-            || (tenant.policy.maximum <= tenant.guarantee.rate && cost as f64 > tenant.policy.guard)
+        (tenant.elastic.rate > 0.0 && cost as f64 > envelope && !self.safety_size_bound(id, cost))
+            || (tenant.policy.maximum <= tenant.policy.guarantee
+                && cost as f64 > tenant.policy.guard)
+    }
+
+    /// Temporary Store safety reductions must not turn a policy-sized command
+    /// into a permanent size error. The command still waits for a finite
+    /// envelope.
+    pub fn safety_size_bound(&self, id: u32, cost: u64) -> bool {
+        let tenant = &self.tenants[&id];
+        let policy_rate = (tenant.policy.maximum - tenant.policy.guarantee)
+            .max(0.0)
+            .min(self.io_rate);
+        let current =
+            tenant.elastic.capacity + tenant.elastic.rate * self.config.debt.as_secs_f64();
+        let policy = policy_rate * (self.config.burst + self.config.debt).as_secs_f64();
+        self.effective_rate < self.io_rate
+            && cost as f64 > tenant.policy.guard
+            && cost as f64 > current
+            && cost as f64 <= policy
     }
 
     pub fn guarantee_candidate(&self, id: u32, cost: u64) -> Option<u128> {
@@ -809,14 +832,18 @@ impl Budget {
     }
 
     /// Consume a healthy, demand-bound window at most once for Store safety
-    /// recovery. Private guarantee grants count too, including a shortfall
-    /// that leaves no elastic lane. Tenant caps or a smaller IO ceiling cannot
-    /// establish that the Store safety rate is binding.
+    /// recovery. Saturated elastic counts without lending unused guarantees.
+    /// Shortfall or a policy-sized head that cannot fit the Store partition
+    /// also proves Store binding; tenant caps and a smaller IO ceiling do
+    /// not.
     pub fn take_safety_probe(&mut self, safe: f64) -> bool {
         let ready = safe.is_finite()
             && safe > 0.0
             && self.guaranteed_rate + self.effective_rate >= safe * 0.999
-            && self.window_capacity_utilization >= 0.95
+            && (self.window_capacity_utilization >= 0.95
+                || (self.effective_rate > 0.0 && self.window_utilization >= 0.95)
+                || self.shortfall > 0.0
+                || self.safety_command_blocked)
             && self.window_backlog_ratio >= 0.8
             && self.decision_health == Health::Healthy
             && self.decision_safety == Health::Healthy
@@ -847,11 +874,15 @@ impl Budget {
     }
 
     /// Current control evidence and settings, using the same internal window.
-    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 30] {
+    pub fn feedback_status(&self, now: Instant) -> [(&'static str, f64); 31] {
         [
             ("elastic_grant_rate_1s", self.window_rate),
             ("elastic_utilization_1s", self.window_utilization),
             ("total_grant_rate_1s", self.window_total_rate),
+            (
+                "safety_command_blocked",
+                f64::from(self.safety_command_blocked),
+            ),
             (
                 "allocated_capacity_rate",
                 self.guaranteed_rate + self.effective_rate,
@@ -1093,6 +1124,68 @@ pub(super) mod tests {
             assert_eq!(budget.take_safety_probe(safe), safe < 2500.0);
             assert!(!budget.take_safety_probe(safe));
         }
+    }
+
+    #[test]
+    fn test_store_recovery_uses_saturated_elastic_with_unused_guarantee() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        let safe = 300.0;
+        budget.set_active(1, true, safe, now);
+        budget.set_active(3, true, safe, now);
+        budget.pending_backlog(true, now);
+        for i in 1..=20 {
+            let at = now + Duration::from_millis(100 * i);
+            budget.refill(at);
+            budget.charge(1, 5, true).unwrap();
+            budget.charge(3, 10, false).unwrap();
+            budget.update(sample(at, i, 100), Health::Healthy, at);
+            budget.allocate(safe, at);
+        }
+        assert!(budget.take_safety_probe(safe));
+    }
+
+    #[test]
+    fn test_store_recovery_keeps_policy_sized_heads_through_small_partitions() {
+        for safe in [100.0, 210.0] {
+            let now = Instant::now();
+            let mut budget = Budget::new(config(), now);
+            budget.set_active(1, true, safe, now);
+            budget.set_active(3, true, safe, now);
+            budget.pending_backlog(true, now);
+            assert!(!budget.oversized(3, 10));
+            assert!(budget.safety_size_bound(3, 10));
+            budget.safety_command_blocked = true;
+            for i in 1..=20 {
+                let at = now + Duration::from_millis(100 * i);
+                budget.refill(at);
+                budget.charge(1, 5, true).unwrap();
+                budget.update(sample(at, i, 100), Health::Healthy, at);
+                budget.allocate(safe, at);
+            }
+            assert!(budget.take_safety_probe(safe));
+            budget.allocate(500.0, now + Duration::from_secs(2));
+            assert!(!budget.safety_size_bound(3, 10));
+        }
+    }
+
+    #[test]
+    fn test_store_pressure_does_not_hide_a_configured_size_violation() {
+        let now = Instant::now();
+        let mut config = config();
+        let mut policy = config.policies[0].clone();
+        policy.tenant = 3;
+        policy.guarantee = 0.0;
+        policy.maximum = 30.0;
+        policy.guard = 0.0;
+        policy.pending_bytes = 0;
+        policy.inflight_bytes = 0;
+        policy.slots = 0;
+        config.policies.push(policy);
+        let mut budget = Budget::new(config, now);
+        budget.set_active(3, true, 210.0, now);
+        assert!(!budget.safety_size_bound(3, 10));
+        assert!(budget.oversized(3, 10));
     }
 
     #[test]
