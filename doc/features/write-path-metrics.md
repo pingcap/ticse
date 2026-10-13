@@ -101,12 +101,13 @@ Also inspect each histogram's `_count`/sample rate before interpreting latency.
   splits each selected local persistence unit into `prepare` (before unit
   construction to channel send, including per-keyspace splitting), `channel`
   (channel send to IO worker receive, including blocked send), `pending`
-  (receive to selection, including earlier physical
-  batches occupying the IO worker), `batch` (selection to physical
-  persist call) and `persist` (the shared physical call). These unit observations
-  include leader and follower work; one batch can produce multiple tenant
-  `persist` samples. `rfstore_io_unit_estimated_bytes` reports the unit's
-  estimated cost, while `rfstore_io_batch_{unit,keyspace}_count` describe the
+  (receive to selection, including earlier physical batches occupying the IO
+  worker), `batch` (selection to physical persist call) and `persist` (the shared
+  physical call). Units from one channel envelope share `prepare` and `channel`
+  timestamps. These observations include leader and follower work; one physical
+  batch can produce multiple tenant `persist` samples.
+  `rfstore_io_unit_estimated_bytes` reports the unit's estimated cost, while
+  `rfstore_io_batch_{unit,keyspace}_count` describe the
   physical batch composition. A keyspace-free ordering barrier has no tenant
   sample, so these histograms do not account for every physical WAL byte.
 - If `raft_to_io` dominates while proposal CPU is stable, inspect the existing
