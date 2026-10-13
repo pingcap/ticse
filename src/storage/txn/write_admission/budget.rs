@@ -334,8 +334,10 @@ impl Budget {
         } else {
             1.0
         };
-        self.shortfall = nominal * (1.0 - scale);
-        let guarantee = nominal * scale;
+        // Partition the Store rate directly. Reconstructing it from scaled
+        // guarantees can leave rounding credit in an otherwise stopped elastic lane.
+        let guarantee = nominal.min(safe);
+        self.shortfall = (nominal - guarantee).max(0.0);
         self.guaranteed_rate = guarantee;
         let available = self.io_rate.min((safe - guarantee).max(0.0));
         self.effective_rate = if self.stalled { 0.0 } else { available };
@@ -1090,6 +1092,23 @@ pub(super) mod tests {
             }
             assert_eq!(budget.take_safety_probe(safe), safe < 2500.0);
             assert!(!budget.take_safety_probe(safe));
+        }
+    }
+
+    #[test]
+    fn test_store_shortfall_has_no_elastic_rounding_credit() {
+        let now = Instant::now();
+        let mut config = config();
+        config.seed = 400.0 * 1_048_576.0;
+        config.maximum = config.seed;
+        config.policies[0].guarantee = 20.0 * 1_048_576.0;
+        config.policies[0].maximum = config.policies[0].guarantee;
+        let mut budget = Budget::new(config, now);
+        for safe in [8_001_274.315_504_993, 7_620_261.252_861_898] {
+            budget.set_active(3, true, safe, now);
+            budget.allocate(safe, now);
+            assert_eq!(budget.effective_rate, 0.0);
+            assert!(!budget.oversized(3, 100));
         }
     }
 
