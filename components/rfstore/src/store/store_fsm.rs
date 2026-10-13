@@ -3481,6 +3481,13 @@ impl<'a> StoreMsgHandler<'a> {
             &mut peer_fsm.peer,
             RegionChangeReason::CommitMerge,
         );
+        // The source leader on another store may have served reads at a ts newer than
+        // this store's max ts, so re-sync max ts before async-commit or 1PC on the
+        // merged range. Do it after `set_region` so the sync status carries the
+        // merged epoch version.
+        peer_fsm
+            .peer
+            .require_updating_max_ts(&self.ctx.global.pd_scheduler);
 
         // After the region commit merged, the region's key range is extended and the
         // region's `safe_ts` should reset to `min(source_safe_ts, target_safe_ts)`
