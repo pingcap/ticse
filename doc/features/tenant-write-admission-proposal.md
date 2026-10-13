@@ -9,7 +9,7 @@ leader/follower 持久化队列的租户公平。本方案不改变 Raft 日志�
 
 当前 PR 已实现实验性静态 ceiling 与诊断；动态 ceiling、独立保证账本
 和资源保留的具体初值、收缩、恢复与 Regulated 规则见
-[`dynamic-tenant-write-admission.md`](dynamic-tenant-write-admission.md)。
+[飞书动态 ceiling 方案](https://pingcap.feishu.cn/wiki/OWsZwPj0TiuNTekxHTfcHwgdnLb)。
 本文件保留策略背景和公共 follower 的总体边界，未实现的 guarantee
 不能被理解为当前已经可兑现的服务份额。
 

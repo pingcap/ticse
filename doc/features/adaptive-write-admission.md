@@ -163,7 +163,7 @@ presence, keyspace ID, cost and age. These observations do not change admission
 policy. The proposed tenant ceiling, guarantee and burst policy is described in
 [`tenant-write-admission-proposal.md`](tenant-write-admission-proposal.md).
 The dynamic IO-feedback algorithm and independent guarantee accounting are
-specified in [`dynamic-tenant-write-admission.md`](dynamic-tenant-write-admission.md);
+specified in the [Lark design document](https://pingcap.feishu.cn/wiki/OWsZwPj0TiuNTekxHTfcHwgdnLb);
 they are proposed extensions, not behavior of the current static ceiling.
 Configured ceiling rate, burst capacity and current tokens are exported as
 `tikv_storage_write_admission_tenant_ceiling{keyspace_id,kind}`. Grant timing
