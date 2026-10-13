@@ -1025,7 +1025,10 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let readies = mem::take(&mut ctx.persist_readies);
     for tracker in raft_wb_entry_trackers.iter().flatten() {
         if let Some(attempt) = &tracker.write_path {
-            attempt.mark(tracker::write_path::WriteEvent::IoEnqueued, Instant::now());
+            attempt.mark(
+                tracker::write_path::WriteEvent::IoEnqueued,
+                StdInstant::now(),
+            );
         }
     }
     let units = build_persist_units(
@@ -1596,12 +1599,7 @@ impl IoWorker {
 
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
-            self.append_fifo_units(
-                units,
-                StdInstant::now(),
-                &mut tasks,
-                &mut total_estimated_size,
-            );
+            self.append_fifo_units(units, Instant::now(), &mut tasks, &mut total_estimated_size);
             let available = self.receiver.len();
             for _ in 0..available {
                 if total_estimated_size >= self.max_batch_size {
