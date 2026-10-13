@@ -1529,6 +1529,15 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
+- Worker memory segment storage uses the same small/main FIFO queues with
+  synchronous main-store publication/removal. A shared backing reservation
+  follows every `Bytes` slice and reader through promotion and eviction.
+  Its capacity includes both queue targets plus one largest legal incoming
+  item, so filling both queues does not prevent insertion-driven eviction.
+  Demand reads can bypass full cache admission using a separate read pool;
+  speculative prefetch reserves cache space first or skips the GET. Admission
+  never waits for pinned reader bytes. Main residence does not imply disk
+  backing for mmap/cache validity. These capacities require restart.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

@@ -186,6 +186,13 @@ IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
   `data_dir` is set, and IA mem/disk caps are non-zero.
 - This avoids IA overhead when the worker is not serving cop requests.
+- `ia-segment-store=memory` selects a bounded code-memory main store at restart;
+  `disk` remains the default. Memory mode requires positive static queue caps
+  and an absolute `ia.disk-cap`. The main target retains its FIFO meaning.
+  Segment backing (including readers after eviction), read/normalization
+  headroom, and meta-file cache are reserved before deriving request admission.
+  Metadata and other worker state still use disk; this mode bypasses segment
+  IO, and does not provide a wholly disk-independent worker.
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch

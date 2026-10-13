@@ -377,7 +377,13 @@ fn start_server_impl(
     // worker analyze/checksum/compaction read fill_cache=false) it stays empty;
     // subtracting its 20% would just waste budget and cut memory utilization.
     let memory_limiter_cap = if ia_enabled {
-        memory_upper_threshold.saturating_sub(cop_block_cache_size)
+        memory_upper_threshold
+            .saturating_sub(cop_block_cache_size)
+            .saturating_sub(
+                config
+                    .ia_memory_reservation()
+                    .expect("validated IA memory budget"),
+            )
     } else {
         memory_upper_threshold
     };
@@ -655,14 +661,7 @@ fn create_ia_ctx(
     if config.is_ia_enabled() {
         let ia_path = PathBuf::from(&config.data_dir).join("ia");
 
-        let segment_path = ia_path.join("segment");
-        fs::create_dir_all(&segment_path)
-            .map_err(|err| format!("create segment path failed: {err:?}"))?;
-        let mut opts = config
-            .ia
-            .to_manager_options(vec![segment_path])
-            .map_err(|err| format!("build IA options failed: {err:?}"))?;
-        opts.dynamic_capacity = false; // Always disable dynamic capacity.
+        let opts = config.ia_manager_options()?;
 
         let ia_mgr = IaManager::new(opts, dfs, None, runtime.clone().into())
             .map_err(|err| format!("create IA manager failed: {err:?}"))?;
@@ -1007,6 +1006,15 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
+/// Restart-only storage backend for the IA main segment queue.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum IaSegmentStore {
+    #[default]
+    Disk,
+    Memory,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1019,6 +1027,8 @@ pub struct Config {
     pub register: bool,
     pub cop_addr: String,
     pub cop_block_cache_size: ReadableSize,
+    /// Selects the main segment backend at startup. Metadata remains on disk.
+    pub ia_segment_store: IaSegmentStore,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
     pub cop_block_size: ReadableSize,
     // Used to determine if the file is expired on the remote dfs cache.
@@ -1141,6 +1151,7 @@ impl Default for Config {
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             cop_block_cache_size: ReadableSize(block_cache_size),
+            ia_segment_store: IaSegmentStore::Disk,
             cop_block_size: ReadableSize::kb(32),
             cop_remote_dfs_cache_ttl: ReadableDuration::minutes(10),
             cop_max_resp_size: ReadableSize::mb(32),
@@ -1243,7 +1254,59 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
+        if self.ia_segment_store == IaSegmentStore::Memory {
+            if !self.is_ia_enabled() || self.ia.dynamic_capacity {
+                return Err(
+                    "memory segment store requires enabled IA and static capacities".into(),
+                );
+            }
+            let reservation = self.ia_memory_reservation()?;
+            let budget = self.memory_upper_threshold.as_memory_size();
+            if budget > SysQuota::memory_limit_in_bytes()
+                || reservation
+                    .checked_add(self.cop_block_cache_size.0)
+                    .is_none_or(|used| used >= budget)
+            {
+                return Err(
+                    "IA memory store leaves no request budget within memory-upper-threshold".into(),
+                );
+            }
+        }
         Ok(())
+    }
+
+    fn ia_manager_options(&self) -> Result<kvengine::ia::manager::IaManagerOptions, String> {
+        let paths = match self.ia_segment_store {
+            IaSegmentStore::Disk => vec![PathBuf::from(&self.data_dir).join("ia/segment")],
+            IaSegmentStore::Memory => vec![],
+        };
+        let mut opts = self
+            .ia
+            .to_manager_options(paths)
+            .map_err(|err| err.to_string())?;
+        opts.dynamic_capacity = false;
+        opts.bounded_memory_store = self.ia_segment_store == IaSegmentStore::Memory;
+        Ok(opts)
+    }
+
+    fn ia_memory_reservation(&self) -> Result<u64, String> {
+        if self.ia_segment_store == IaSegmentStore::Disk {
+            return Ok(0);
+        }
+        let opts = self.ia_manager_options()?;
+        let cache = opts
+            .memory_store_capacity()
+            .map_err(|err| err.to_string())?;
+        let reads = opts
+            .remote_read_memory_capacity()
+            .map_err(|err| err.to_string())?;
+        // In-flight reads and non-cached reader handles share the read pool.
+        // Allow a second read pool for normalization of shared DFS Bytes into
+        // independent segment allocations. Metadata uses the existing cache.
+        cache
+            .checked_add(reads.checked_mul(2).ok_or("IA read budget overflow")?)
+            .and_then(|n| n.checked_add(self.cop_block_cache_size.0 / 4))
+            .ok_or_else(|| "IA memory budget overflow".into())
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {
@@ -1279,6 +1342,93 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[test]
+    fn test_memory_segment_store_config_and_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            addr: "127.0.0.1:19000".into(),
+            data_dir: dir.path().to_str().unwrap().into(),
+            ia_segment_store: IaSegmentStore::Memory,
+            cop_block_cache_size: ReadableSize::mb(4),
+            memory_upper_threshold: ReadableSize::mb(128).into(),
+            ia: IaConfig {
+                mem_cap: ReadableSize::mb(8).into(),
+                disk_cap: ReadableSize::mb(32).into(),
+                dfs_concurrency: 2,
+                dfs_keyspace_concurrency: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        // Cache 48 MiB + reads/normalization 32 MiB + meta cache 1 MiB.
+        assert_eq!(
+            config.ia_memory_reservation().unwrap(),
+            ReadableSize::mb(81).0
+        );
+        let serialized = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(decoded.ia_segment_store, IaSegmentStore::Memory);
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(kvengine::dfs::InMemFs::new());
+        let ctx = create_ia_ctx(&config, fs.clone(), runtime.handle()).unwrap();
+        let IaCtx::Enabled(manager, meta_paths) = ctx else {
+            panic!("IA must be enabled")
+        };
+        assert!(manager.main_store_paths().is_empty());
+        assert!(!dir.path().join("ia/segment").exists());
+        assert_eq!(meta_paths.as_ref(), &vec![dir.path().join("ia/meta")]);
+        drop(manager);
+
+        config.ia_segment_store = IaSegmentStore::Disk;
+        assert_eq!(config.ia_memory_reservation().unwrap(), 0);
+        let ctx = create_ia_ctx(&config, fs, runtime.handle()).unwrap();
+        let IaCtx::Enabled(manager, _) = ctx else {
+            panic!("IA must be enabled")
+        };
+        assert_eq!(manager.main_store_paths(), &[dir.path().join("ia/segment")]);
+        assert!(dir.path().join("ia/segment").is_dir());
+        drop(manager);
+
+        config.ia_segment_store = IaSegmentStore::Memory;
+        config.ia.disk_cap = AbsoluteOrPercentSize::Percent(90.0);
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("absolute")
+        );
+        config.ia.disk_cap = ReadableSize::mb(32).into();
+        config.memory_upper_threshold = ReadableSize::mb(80).into();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("request budget")
+        );
+        config.memory_upper_threshold = ReadableSize::mb(128).into();
+        config.ia.dynamic_capacity = true;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("static")
+        );
+        config.ia.dynamic_capacity = false;
+        config.ia.disk_cap = 0.into();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("enabled IA")
+        );
+    }
 
     #[test]
     fn test_apply_redact_info_log() {

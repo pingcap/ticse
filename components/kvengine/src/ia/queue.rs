@@ -335,7 +335,12 @@ impl S3Fifo {
             self.evict_item(tail, &mut main_store_removals);
         }
         self.spawn_remove_from_main_store_batch(main_store_removals);
-        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
+        if self.segment_data_ctx.bounded_memory_store {
+            crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
+                .set(self.queue_state.main_queue_total_size());
+        } else {
+            ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
+        }
     }
 
     fn evict_item(&self, ident: FileSegmentIdent, main_store_removals: &mut Vec<FileSegmentIdent>) {
@@ -361,6 +366,14 @@ impl S3Fifo {
 
     fn spawn_remove_from_main_store_batch(&self, idents: Vec<FileSegmentIdent>) {
         if idents.is_empty() {
+            return;
+        }
+        if self.segment_data_ctx.bounded_memory_store {
+            for ident in idents {
+                self.segment_data_ctx
+                    .remove_from_main_store(ident)
+                    .expect("memory store removal cannot fail");
+            }
             return;
         }
         let task_counter = self.task_counter.clone();
@@ -390,6 +403,15 @@ impl S3Fifo {
     }
 
     fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
+        if self.segment_data_ctx.bounded_memory_store {
+            // Serialize publication and removal with FIFO. No blocking IO or
+            // pending save payloads are needed for this backend.
+            self.segment_data_ctx
+                .save_to_main_store(ident, bytes)
+                .expect("memory store save cannot fail");
+            self.post_move_item_to_store(ident);
+            return;
+        }
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();

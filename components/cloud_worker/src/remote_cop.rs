@@ -305,11 +305,13 @@ impl Tikv for CopService {
                     }
                 }
                 Err(err) => {
-                    sink.fail(RpcStatus::with_message(
-                        RpcStatusCode::INTERNAL,
-                        err.to_string(),
-                    ))
-                    .await?
+                    let code = if crate::server::is_memory_admission_err(&err) {
+                        RpcStatusCode::RESOURCE_EXHAUSTED
+                    } else {
+                        RpcStatusCode::INTERNAL
+                    };
+                    sink.fail(RpcStatus::with_message(code, err.to_string()))
+                        .await?
                 }
             }
             Ok(())

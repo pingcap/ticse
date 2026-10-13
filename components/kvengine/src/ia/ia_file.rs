@@ -827,7 +827,9 @@ impl IaMmapSource {
     pub fn is_valid(&self) -> bool {
         match self.mgr.segment_cached_position(self.ident) {
             FileSegmentPosition::InMem => self.is_source_in_memory,
-            FileSegmentPosition::InStore => !self.is_source_in_memory,
+            FileSegmentPosition::InStore => {
+                self.is_source_in_memory == self.mgr.main_store_paths().is_empty()
+            }
             FileSegmentPosition::NotExist => false,
         }
     }

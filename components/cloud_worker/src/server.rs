@@ -948,6 +948,13 @@ async fn handle_remote_coprocessor_internal(
                     if on_fair_pool && matches!(err, tikv::coprocessor::Error::DeadlineExceeded) {
                         return Err(ExecutionError::Deadline);
                     }
+                    if is_memory_admission_err(&err) {
+                        outcome.record_failure(RemoteCopFailureType::memory_limiter);
+                        return http_response!(
+                            http::StatusCode::SERVICE_UNAVAILABLE,
+                            err.to_string()
+                        );
+                    }
                     error!("{} prefetch failed, error {:?}", tag, err);
                     let reason = if matches!(err, tikv::coprocessor::Error::DeadlineExceeded) {
                         RemoteCopFailureType::prefetch_timeout
@@ -1017,13 +1024,12 @@ async fn handle_remote_coprocessor_internal(
         drop(mem_limiter_guard);
         tikv_util::cooperative_checkpoint().await;
         if let Err(err) = result {
-            // Strict-file-memory-quota wait timeouts surface as
-            // `Error::Other(String)` after passing through the coprocessor /
+            // Memory admission errors may be stringified by coprocessor /
             // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
             // maps it to RemoteServiceUnavailable and retries with backoff.
             // This is an expected fast-fail path, so log at warn level.
-            if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit";
+            if is_memory_admission_err(&err) {
+                warn!("remote coprocessor memory admission rejected";
                     "tag" => &tag,
                     "err" => ?err,
                 );
@@ -1241,17 +1247,13 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
         .any(|s| s == "gzip" || s.starts_with("gzip;"))
 }
 
-// Detect strict-file-memory-quota wait timeouts. These surface as
-// `Error::Other(String)` after passing through coprocessor / iterator layers,
-// so we match on the Display string. The string is deliberately unique
-// (component-prefixed) to avoid colliding with unrelated "memory" errors
-// elsewhere in the stack. If you change `dfs::Error::MemoryQuotaWaitTimeout`'s
-// Display, update the substring here.
-//
-// TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
-// `coprocessor::Error`.
-fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
-    format!("{}", err).contains("strict file memory quota wait timeout")
+/// Memory admission errors may be stringified by coprocessor iterator layers.
+/// Preserve retryable handling for both full-file and IA segment admission.
+pub fn is_memory_admission_err<E: std::fmt::Display>(err: &E) -> bool {
+    let text = err.to_string();
+    text.contains("strict file memory quota wait timeout")
+        || text.contains("memory limit exceeded for ")
+        || text.contains("MemoryLimitExceeded(")
 }
 
 #[cfg(test)]
@@ -1263,6 +1265,20 @@ mod tests {
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
+
+    #[test]
+    fn test_memory_admission_errors_survive_iterator_stringification() {
+        let table_error = kvengine::table::Error::MemoryLimitExceeded(1024);
+        assert!(is_memory_admission_err(&table_error));
+        let engine_error: kvengine::Error = table_error.into();
+        assert!(is_memory_admission_err(&engine_error));
+        let cop_error = tikv::coprocessor::Error::Other(format!("{engine_error:?}"));
+        assert!(is_memory_admission_err(&cop_error));
+        assert!(is_memory_admission_err(
+            &"strict file memory quota wait timeout"
+        ));
+        assert!(!is_memory_admission_err(&"unrelated IO error"));
+    }
 
     #[test]
     fn test_metrics_exports_cop_worker_sync_reads() {

@@ -3,7 +3,6 @@
 use std::{
     fmt,
     hash::Hash,
-    ops,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -117,6 +116,15 @@ impl FileSegmentData {
         Self::InMem(Arc::new(InMemSegmentData::new(data, memory_permit)))
     }
 
+    /// The Bytes backing already owns the reservation, including after
+    /// promotion.
+    pub(crate) fn accounted_memory(data: Bytes) -> Self {
+        Self::InMem(Arc::new(InMemSegmentData {
+            data,
+            _memory_permit: None,
+        }))
+    }
+
     pub fn memory_size(&self) -> i64 {
         match self {
             Self::InMem(data) => data.memory_size(),
@@ -125,17 +133,70 @@ impl FileSegmentData {
     }
 }
 
-/// In-memory segment bytes plus the semaphore permit that accounts for them.
+/// Tracks download reservations, including completed but unreceived results.
+pub(crate) struct SegmentReadReservation(u64);
+
+impl SegmentReadReservation {
+    pub(crate) fn new(bytes: u64) -> Self {
+        crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
+        Self(bytes)
+    }
+}
+
+impl Drop for SegmentReadReservation {
+    fn drop(&mut self) {
+        crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.sub(self.0 as i64);
+    }
+}
+
+/// Owns a segment payload reservation through every clone, slice and reader.
+/// Queue removal releases only its reference, never a reader's reservation.
+pub(crate) struct SegmentBytesOwner {
+    data: Box<[u8]>,
+    _permit: OwnedSemaphorePermit,
+    gauge: prometheus::IntGauge,
+}
+
+impl SegmentBytesOwner {
+    pub(crate) fn wrap(data: Bytes, permit: OwnedSemaphorePermit, cache: bool) -> Bytes {
+        let gauge = crate::metrics::ENGINE_IA_MEMORY_STORE_BACKING_BYTES
+            .with_label_values(&[if cache { "cache" } else { "transient" }]);
+        gauge.add(data.len() as i64);
+        // Vec::from reuses uniquely owned Bytes storage where possible. Shrink
+        // to an exact segment allocation so a slice cannot pin a larger object.
+        let data = Vec::from(data).into_boxed_slice();
+        Bytes::from_owner(Self {
+            data,
+            _permit: permit,
+            gauge,
+        })
+    }
+}
+
+impl AsRef<[u8]> for SegmentBytesOwner {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for SegmentBytesOwner {
+    fn drop(&mut self) {
+        self.gauge.sub(self.data.len() as i64);
+    }
+}
+
+/// Small-queue bytes. Disk mode keeps its read permit here; bounded memory
+/// mode keeps the reservation in the Bytes backing through promotion.
 pub struct InMemSegmentData {
     data: Bytes,
-    _memory_permit: OwnedSemaphorePermit,
+    _memory_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl InMemSegmentData {
     fn new(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
         Self {
             data,
-            _memory_permit: memory_permit,
+            _memory_permit: Some(memory_permit),
         }
     }
 
@@ -261,51 +322,82 @@ impl LocalSegmentMap {
     }
 }
 
+/// Keeps one mutex per key while either a holder or a waiter still uses it.
 pub(crate) struct GuardMap<K: Eq + Hash, V> {
-    core: DashMap<K, Arc<Mutex<V>>>,
+    core: Arc<DashMap<K, LoadingEntry<V>>>,
 }
 
-impl<K, V> ops::Deref for GuardMap<K, V>
-where
-    K: Eq + Hash,
-{
-    type Target = DashMap<K, Arc<Mutex<V>>>;
+struct LoadingEntry<V> {
+    mutex: Arc<Mutex<V>>,
+    users: usize,
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.core
+/// The mutex guard must drop before the registration, so a new key generation
+/// cannot start while the previous holder still owns the lock.
+pub(crate) struct LoadingGuard<K: Eq + Hash, V> {
+    _guard: OwnedMutexGuard<V>,
+    _registration: LoadingRegistration<K, V>,
+}
+
+struct LoadingRegistration<K: Eq + Hash, V> {
+    core: Arc<DashMap<K, LoadingEntry<V>>>,
+    key: K,
+}
+
+impl<K: Eq + Hash, V> Drop for LoadingRegistration<K, V> {
+    fn drop(&mut self) {
+        // Both registration and removal hold the map entry lock. Waiters count
+        // as users even before they acquire the mutex, including during cancel.
+        if let Some(mut entry) = self.core.get_mut(&self.key) {
+            entry.users -= 1;
+            if entry.users != 0 {
+                return;
+            }
+        }
+        self.core.remove_if(&self.key, |_, entry| entry.users == 0);
     }
 }
 
-impl<K, V> Default for GuardMap<K, V>
-where
-    K: Eq + Hash,
-{
+impl<K: Eq + Hash, V> Default for GuardMap<K, V> {
     fn default() -> Self {
         Self {
-            core: DashMap::default(),
+            core: Arc::new(DashMap::default()),
         }
     }
 }
 
-impl<K, V> GuardMap<K, V>
-where
-    K: Eq + Hash + Clone + fmt::Debug,
-    V: Default,
-{
-    pub(crate) async fn get_locked(&self, key: K) -> OwnedMutexGuard<V> {
-        match self.core.entry(key) {
-            Entry::Occupied(entry) => {
-                let mutex = entry.get().clone();
-                drop(entry);
-                mutex.lock_owned().await
-            }
-            Entry::Vacant(entry) => {
-                let mutex = Arc::new(Mutex::new(Default::default()));
-                let guard = mutex.clone().try_lock_owned().unwrap();
-                entry.insert(mutex);
-                guard
-            }
+impl<K: Eq + Hash + Clone, V: Default> GuardMap<K, V> {
+    pub(crate) async fn get_locked(&self, key: K) -> LoadingGuard<K, V> {
+        let mutex = {
+            let mut entry = self
+                .core
+                .entry(key.clone())
+                .or_insert_with(|| LoadingEntry {
+                    mutex: Arc::new(Mutex::new(V::default())),
+                    users: 0,
+                });
+            entry.users += 1;
+            entry.mutex.clone()
+        };
+        let registration = LoadingRegistration {
+            core: self.core.clone(),
+            key,
+        };
+        let guard = mutex.lock_owned().await;
+        LoadingGuard {
+            _guard: guard,
+            _registration: registration,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.core.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn users(&self, key: &K) -> usize {
+        self.core.get(key).map_or(0, |entry| entry.users)
     }
 }
 
@@ -356,6 +448,88 @@ impl Default for TableMetaInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_loading_lock_keeps_waiters_on_one_mutex_and_cleans_up() {
+        futures::executor::block_on(async {
+            let map = GuardMap::<u64, ()>::default();
+            let holder = map.get_locked(1).await;
+            let mut cancelled = Box::pin(map.get_locked(1));
+            let mut waiter = Box::pin(map.get_locked(1));
+            assert!(futures::poll!(cancelled.as_mut()).is_pending());
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            assert_eq!(map.users(&1), 3);
+            drop(cancelled);
+            assert_eq!(map.users(&1), 2);
+            drop(holder);
+            assert_eq!(map.users(&1), 1);
+
+            // A newcomer must still wait behind the registered waiter.
+            let holder = waiter.await;
+            let mut newcomer = Box::pin(map.get_locked(1));
+            assert!(futures::poll!(newcomer.as_mut()).is_pending());
+            assert_eq!(map.users(&1), 2);
+            drop(holder);
+            let holder = newcomer.await;
+            assert_eq!(map.len(), 1);
+            drop(holder);
+            assert_eq!(map.len(), 0);
+
+            // Cancelling the last waiter also permits complete cleanup.
+            let holder = map.get_locked(1).await;
+            let mut waiter = Box::pin(map.get_locked(1));
+            assert!(futures::poll!(waiter.as_mut()).is_pending());
+            drop(waiter);
+            drop(holder);
+            assert_eq!(map.len(), 0);
+        });
+    }
+
+    #[test]
+    fn test_memory_store_releases_quota_after_last_reader() {
+        use crate::ia::util::{LocalMemoryStore, LocalStore};
+
+        let quota = Arc::new(tokio::sync::Semaphore::new(8));
+        let source = Bytes::from(vec![7; 1024]);
+        let data = SegmentBytesOwner::wrap(
+            source.slice(100..104),
+            quota.clone().try_acquire_many_owned(4).unwrap(),
+            true,
+        );
+        let store = Arc::new(LocalMemoryStore::default());
+        store.save(1, "segment", data.clone()).unwrap();
+        let reader = store.handle(1, "segment").unwrap().unwrap();
+        let slice = store.read(1, "segment", 1, 3).unwrap().unwrap();
+        assert_eq!(&slice[..], &[7, 7]);
+        drop(data);
+
+        // Replacing the map entry cannot release an earlier reader's backing.
+        let replacement = SegmentBytesOwner::wrap(
+            Bytes::from_static(b"next"),
+            quota.clone().try_acquire_many_owned(4).unwrap(),
+            true,
+        );
+        store.save(1, "segment", replacement).unwrap();
+        assert_eq!(quota.available_permits(), 0);
+        let worker_store = store.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0; 4];
+            worker_store
+                .read_at(1, "segment", &mut buf, 0)
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf, b"next");
+            worker_store.remove(1, "segment").unwrap().unwrap();
+        })
+        .join()
+        .unwrap();
+        assert_eq!(quota.available_permits(), 4);
+        assert!(store.read(1, "segment", 0, 4).unwrap().is_none());
+        drop(reader);
+        assert_eq!(quota.available_permits(), 4);
+        drop(slice);
+        assert_eq!(quota.available_permits(), 8);
+    }
 
     #[test]
     fn test_file_segment_ident() {

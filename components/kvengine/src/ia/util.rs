@@ -14,7 +14,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use dashmap::DashMap;
 use online_config::OnlineConfig;
 use quick_cache::sync::{Cache, GuardResult};
@@ -302,9 +302,7 @@ impl LocalStore for LocalMemoryStore {
         end_off: u64,
     ) -> Result<Option<Bytes>> {
         let data = try_some!(self.get_with_check(key, end_off)?);
-        Ok(Some(Bytes::copy_from_slice(
-            data.slice(start_off as usize..end_off as usize).chunk(),
-        )))
+        Ok(Some(data.slice(start_off as usize..end_off as usize)))
     }
 
     fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
@@ -386,6 +384,7 @@ impl IaCapacity {
 #[derive(Default)]
 pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
+    bounded_memory_store: bool,
     segment_size: Option<i64>,
     freq_update_interval: Option<Duration>,
     dfs_concurrency: Option<usize>,
@@ -410,6 +409,12 @@ pub struct IaManagerOptionsBuilder {
 impl IaManagerOptionsBuilder {
     pub fn capacity(mut self, capacity: IaCapacity) -> Self {
         self.capacity = Some(capacity);
+        self
+    }
+
+    /// Account for shared payload backing in both memory queues and readers.
+    pub fn bounded_memory_store(mut self) -> Self {
+        self.bounded_memory_store = true;
         self
     }
 
@@ -567,6 +572,7 @@ impl IaManagerOptionsBuilder {
             }
         };
         let options = IaManagerOptions {
+            bounded_memory_store: self.bounded_memory_store,
             mem_cap: mem_cap.into(),
             disk_cap: disk_cap.into(),
             main_store_paths,

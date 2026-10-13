@@ -196,11 +196,8 @@ impl VectorIndexCache {
         match ia_mgr.segment_cached_position(segment_ident) {
             FileSegmentPosition::InMem => true,
             FileSegmentPosition::InStore => {
-                // If the segment is in store but cached is in mem, we can evict it.
-                if cached.index_data.is_in_mem() {
-                    return false;
-                }
-                true
+                // Only a physical main store makes the old memory copy redundant.
+                !cached.index_data.is_in_mem() || ia_mgr.main_store_paths().is_empty()
             }
             FileSegmentPosition::NotExist => false,
         }
