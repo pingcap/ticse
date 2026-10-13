@@ -1002,13 +1002,13 @@ pub struct WriteAdmissionConfig {
     /// Only for calibration tests: byte-equivalent cost per scheduler command.
     /// Online changes require off/dryrun mode and drained Auto reservations.
     pub request_cost: u64,
+    /// Maximum time retained before acquiring any scheduler latch.
+    #[online_config(skip)]
+    pub max_wait: ReadableDuration,
     /// Startup-only experimental per-keyspace grant ceilings. Off/DryRun do
     /// not enforce them; Auto does, including while its Store budget is open.
     #[online_config(skip)]
     pub tenant_ceilings: Vec<TenantWriteCeilingConfig>,
-    /// Maximum time retained before acquiring any scheduler latch.
-    #[online_config(skip)]
-    pub max_wait: ReadableDuration,
 }
 
 impl Default for WriteAdmissionConfig {
@@ -1019,8 +1019,8 @@ impl Default for WriteAdmissionConfig {
             enable_detailed_diagnostics: false,
             key_cost: cost_model.key_cost,
             request_cost: cost_model.request_cost,
-            tenant_ceilings: vec![],
             max_wait: ReadableDuration::secs(3),
+            tenant_ceilings: vec![],
         }
     }
 }
