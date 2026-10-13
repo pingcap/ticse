@@ -87,6 +87,8 @@ impl S3FifoHandle {
         }
     }
 
+    /// Record access to an existing queue item, or restore a main-store item
+    /// when `insert_main` is true. Ordinary reads never insert new items.
     pub(crate) fn read(&self, ident: FileSegmentIdent, insert_main: bool) -> Result<()> {
         self.task_tx
             .send(FifoTask::Read { ident, insert_main })
@@ -280,9 +282,16 @@ impl S3Fifo {
         ident: FileSegmentIdent,
         insert_main: bool,
         is_admission: bool,
-    ) -> QueueItemPos {
+    ) -> Option<QueueItemPos> {
         debug!("fifo.read"; "ident" => %ident);
-        match self
+        // A cache hit can arrive before admission or after eviction. Only
+        // admission and startup restoration may insert a new queue item.
+        if !is_admission && !insert_main {
+            let (item, pos) = self.queue_state.get_item_ref(ident)?;
+            item.access(self.freq_update_interval);
+            return Some(pos);
+        }
+        let pos = match self
             .queue_state
             .read(ident, insert_main, self.freq_update_interval)
         {
@@ -307,7 +316,8 @@ impl S3Fifo {
                 self.promote_to_main(ident);
                 QueueItemPos::Main
             }
-        }
+        };
+        Some(pos)
     }
 
     fn promote_to_main(&mut self, ident: FileSegmentIdent) {
@@ -827,6 +837,8 @@ mod tests {
         let ident = test_ident(0);
 
         insert_in_mem_segment(&segment_data_ctx, ident);
+        fifo.read(ident, false).unwrap();
+        assert!(runtime.block_on(fifo.get_item(ident)).unwrap().is_none());
         fifo.admit(ident).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
@@ -839,6 +851,44 @@ mod tests {
 
         drop(fifo);
         drop(runtime);
+    }
+
+    #[test]
+    fn test_cache_hit_before_admission_saves_main_segment_once() {
+        let runtime = Runtime::new().unwrap();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        for small_cap in [0, 2] {
+            let ctx = SegmentDataContext::new_for_test();
+            let (tx, rx) = crossbeam::channel::unbounded();
+            let mut fifo = S3Fifo::new(
+                Arc::new(AtomicI64::new(small_cap)),
+                Arc::new(AtomicI64::new(4)),
+                1,
+                Duration::ZERO,
+                tx,
+                rx,
+                worker_pool.handle(),
+                ctx.clone(),
+            );
+            let ident = test_ident(0);
+            if small_cap > 0 {
+                fifo.queue_state.insert_ghost(ident);
+            }
+
+            // A reader hits published data before the remote loader sends Admit.
+            insert_in_mem_segment(&ctx, ident);
+            fifo.read(ident, false, false);
+            assert!(fifo.get_item(ident).is_none());
+            assert_eq!(fifo.pending_tasks(), 0);
+            fifo.read(ident, false, true);
+
+            // Completion events stay queued, keeping the save counter deterministic.
+            assert_eq!(fifo.pending_tasks(), 1, "small cap: {small_cap}");
+            assert_eq!(fifo.get_item(ident).unwrap().pos, QueueItemPos::Main);
+            assert_eq!(fifo.queue_state.main_queue_total_size(), 1);
+            fifo.read(ident, false, false);
+            assert_eq!(fifo.pending_tasks(), 1);
+        }
     }
 
     #[test]
@@ -937,7 +987,8 @@ mod tests {
                 );
 
                 if promote_hot {
-                    for _ in 0..3 {
+                    fifo.read(ident, false, true);
+                    for _ in 0..2 {
                         fifo.read(ident, false, false);
                     }
                 }
@@ -945,7 +996,7 @@ mod tests {
                 if promote_hot {
                     let incoming = test_ident(2);
                     insert_in_mem_segment(&ctx, incoming);
-                    fifo.read(incoming, false, false);
+                    fifo.read(incoming, false, true);
                 } else {
                     fifo.read(ident, true, false);
                 }
@@ -1009,7 +1060,7 @@ mod tests {
 
         let small = test_ident(100);
         insert_in_mem_segment(&segment_data_ctx, small);
-        fifo.read(small, false).unwrap();
+        fifo.admit(small).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
         assert_eq!(fifo.main_queue_size(), None);
         let restored = FileSegmentIdent::new(10, 0, 10);
@@ -1050,11 +1101,11 @@ mod tests {
         insert_in_mem_segment(&segment_data_ctx, cold);
         insert_in_mem_segment(&segment_data_ctx, incoming);
 
+        fifo.admit(hot).unwrap();
         fifo.read(hot, false).unwrap();
         fifo.read(hot, false).unwrap();
-        fifo.read(hot, false).unwrap();
-        fifo.read(cold, false).unwrap();
-        fifo.read(incoming, false).unwrap();
+        fifo.admit(cold).unwrap();
+        fifo.admit(incoming).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
         let hot_item = runtime.block_on(fifo.get_item(hot)).unwrap().unwrap();
@@ -1092,15 +1143,15 @@ mod tests {
         insert_in_mem_segment(&segment_data_ctx, evicted);
         insert_in_mem_segment(&segment_data_ctx, survivor);
 
-        fifo.read(evicted, false).unwrap();
-        fifo.read(survivor, false).unwrap();
+        fifo.admit(evicted).unwrap();
+        fifo.admit(survivor).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
         assert!(runtime.block_on(fifo.get_item(evicted)).unwrap().is_none());
         assert!(segment_data_ctx.get_segment_data(evicted).is_none());
 
         insert_in_mem_segment(&segment_data_ctx, evicted);
-        fifo.read(evicted, false).unwrap();
+        fifo.admit(evicted).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
         let queue_item = runtime.block_on(fifo.get_item(evicted)).unwrap().unwrap();
@@ -1129,12 +1180,12 @@ mod tests {
         insert_in_mem_segment(&segment_data_ctx, cold);
         insert_in_mem_segment(&segment_data_ctx, incoming);
 
-        fifo.read(hot, false).unwrap();
-        fifo.read(cold, false).unwrap();
+        fifo.admit(hot).unwrap();
+        fifo.admit(cold).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
         fifo.read(hot, false).unwrap();
-        fifo.read(incoming, false).unwrap();
+        fifo.admit(incoming).unwrap();
         runtime.block_on(wait_for_fifo_idle(&fifo));
 
         let hot_item = runtime.block_on(fifo.get_item(hot)).unwrap().unwrap();
@@ -1239,7 +1290,7 @@ mod benches {
                             start_off: i,
                             end_off: i + 1,
                         };
-                        black_box(fifo.read(ident, false)).unwrap();
+                        black_box(fifo.admit(ident)).unwrap();
                     }
                 });
                 handles.push(h);

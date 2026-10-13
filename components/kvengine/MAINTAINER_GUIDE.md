@@ -1430,8 +1430,10 @@ Why:
   existing temporary-memory admission budget. Restarting with zero memory cap
   disables the small queue immediately; online updates follow gradual shrink.
 - Remote loads use FIFO admission independently of queue capacity. Refilling a
-  tracked main entry schedules persistence; ordinary cache hits only update
-  frequency, so they cannot duplicate an in-flight write.
+  tracked main entry schedules persistence. Ordinary cache hits only update
+  already-tracked entries, even if they arrive before admission or after
+  eviction; admission and startup restoration own queue insertion. This avoids
+  duplicate saves when a hit races the original admission.
 - `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and

@@ -1892,7 +1892,11 @@ pub mod tests {
             ident,
             FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
         );
-        mgr.core.fifo.read(ident, insert_main).unwrap();
+        if insert_main {
+            mgr.core.fifo.read(ident, true).unwrap();
+        } else {
+            mgr.core.fifo.admit(ident).unwrap();
+        }
     }
 
     fn queue_item_counts(
@@ -2421,7 +2425,7 @@ pub mod tests {
             cached_ident,
             FileSegmentData::in_memory(Bytes::from(vec![3; 200]), cached_permit),
         );
-        mgr.core.fifo.read(cached_ident, false).unwrap();
+        mgr.core.fifo.admit(cached_ident).unwrap();
         let mgr_for_flush = mgr.clone();
         mgr.runtime_handle()
             .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
