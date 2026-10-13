@@ -1025,10 +1025,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let readies = mem::take(&mut ctx.persist_readies);
     for tracker in raft_wb_entry_trackers.iter().flatten() {
         if let Some(attempt) = &tracker.write_path {
-            attempt.mark(
-                tracker::write_path::WriteEvent::IoEnqueued,
-                StdInstant::now(),
-            );
+            attempt.mark(tracker::write_path::WriteEvent::IoEnqueued, Instant::now());
         }
     }
     let units = build_persist_units(
@@ -1541,10 +1538,11 @@ impl IoWorker {
     fn handle_io_task(&self, mut io_task: PersistUnit, tasks: &mut Vec<PersistUnit>) -> usize {
         let now = StdInstant::now();
         if self.diagnostics.enabled() {
+            let diagnostic_now = Instant::now();
             let receive_time = io_task
                 .receive_time
                 .expect("IO task must be received before selection");
-            io_task.selected_time = Some(now);
+            io_task.selected_time = Some(diagnostic_now);
             self.diagnostics.observe(
                 io_task.keyspace_id,
                 IoUnitStage::Channel,
@@ -1553,7 +1551,7 @@ impl IoWorker {
             self.diagnostics.observe(
                 io_task.keyspace_id,
                 IoUnitStage::Pending,
-                now.saturating_duration_since(receive_time),
+                diagnostic_now.saturating_duration_since(receive_time),
             );
         }
         for tracker in io_task.raft_wb_entry_trackers.iter().flatten() {
@@ -1613,7 +1611,7 @@ impl IoWorker {
                     Ok(Some(IoWorkerTask::PersistUnits(units))) => {
                         self.append_fifo_units(
                             units,
-                            StdInstant::now(),
+                            Instant::now(),
                             &mut tasks,
                             &mut total_estimated_size,
                         );
@@ -1639,7 +1637,7 @@ impl IoWorker {
     fn append_fifo_units(
         &mut self,
         units: Vec<PersistUnit>,
-        receive_time: StdInstant,
+        receive_time: Instant,
         tasks: &mut Vec<PersistUnit>,
         total_estimated_size: &mut usize,
     ) {
@@ -1711,7 +1709,7 @@ impl IoWorker {
     fn enqueue(&mut self, task: IoWorkerTask) {
         match task {
             IoWorkerTask::PersistUnits(units) => {
-                let receive_time = self.diagnostics.enabled().then(StdInstant::now);
+                let receive_time = self.diagnostics.enabled().then(Instant::now);
                 for mut unit in units {
                     unit.receive_time = receive_time;
                     self.pending.push(unit);
@@ -1747,11 +1745,6 @@ impl IoWorker {
     }
 
     fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>) {
-        if self.diagnostics.enabled() {
-            IO_BATCH_UNIT_COUNT.observe(tasks.len() as f64);
-            let keyspaces: HashSet<_> = tasks.iter().filter_map(|unit| unit.keyspace_id).collect();
-            IO_BATCH_KEYSPACE_COUNT.observe(keyspaces.len() as f64);
-        }
         let now = StdInstant::now();
         for task in &mut tasks {
             if !task.raft_wb.is_empty() {
@@ -1763,9 +1756,16 @@ impl IoWorker {
         }
 
         let timer = StdInstant::now();
+        let batch_start = self.diagnostics.enabled().then(Instant::now);
         let mut after_write = timer;
         let persisted = !self.wb.is_empty();
         if persisted {
+            if self.diagnostics.enabled() {
+                IO_BATCH_UNIT_COUNT.observe(tasks.len() as f64);
+                let keyspaces: HashSet<_> =
+                    tasks.iter().filter_map(|unit| unit.keyspace_id).collect();
+                IO_BATCH_KEYSPACE_COUNT.observe(keyspaces.len() as f64);
+            }
             let wb = mem::take(&mut self.wb);
             fail_point!(
                 "rfstore_before_save_on_store_1",
@@ -1795,7 +1795,9 @@ impl IoWorker {
                 self.diagnostics.observe(
                     task.keyspace_id,
                     IoUnitStage::Batch,
-                    timer.saturating_duration_since(selected_time),
+                    batch_start
+                        .expect("diagnostic batch start must be recorded")
+                        .saturating_duration_since(selected_time),
                 );
                 if persisted {
                     self.diagnostics.observe(
