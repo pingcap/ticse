@@ -223,10 +223,9 @@ and reject incomplete coverage before publishing a plan. `materialize-range`
 consumes the current lazy `scan_range` stream one batch at a time, validating
 record frames and writing bounded SnapshotKV chunks. It preserves the reader's
 snapshot/resource ownership and releases the scan on output or source errors.
-`new_with_file_memory_limit` supplies a shared strict file-memory quota across
-reader clones and snapshot contexts. The existing constructor preserves its
-allowance; the SnapshotKV exporter defaults to 512 MiB per process and accepts
-`--file-memory-limit-mib` for larger packed shards.
+`PackedReaderConfig` supplies a shared strict file-memory quota across reader
+clones and snapshot contexts. The SnapshotKV exporter defaults to 512 MiB per
+process and accepts `--file-memory-limit-mib` for larger packed shards.
 
 Both commands verify the exact manifest SHA-256, keyspace and timestamp from
 the versioned JSON task spec. Chunks have mandatory headers, footers and

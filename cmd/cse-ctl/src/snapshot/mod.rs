@@ -15,13 +15,14 @@ use codec::{Encoder, for_each_record, invalid};
 use futures::TryStreamExt;
 use kvengine::dfs::new_dfs_from_config;
 use kvenginepb::PackedBackup;
-use native_br::packed_reader::PackedBackupReader;
+use native_br::packed_reader::{PackedBackupReader, PackedReaderConfig};
 use protobuf::Message;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use source::parse_source;
+use tikv_util::config::{AbsoluteOrPercentSize, ReadableSize};
 
-use crate::dumper::load_legacy_master_key;
+use crate::packed_backup_dumper::load_legacy_master_key;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -174,12 +175,17 @@ fn run(args: TaskArgs, planning: bool) -> Result<()> {
         .file_memory_limit_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| invalid("file memory limit exceeds usize"))?;
-    let reader = PackedBackupReader::new_with_file_memory_limit(
+    let reader = PackedBackupReader::new(
         &packed,
         new_dfs_from_config(content),
         master,
         Some(packed.backup_ts),
-        file_memory_limit,
+        PackedReaderConfig {
+            strict_file_memory_quota: AbsoluteOrPercentSize::Abs(ReadableSize(
+                file_memory_limit as u64,
+            )),
+            ..PackedReaderConfig::default()
+        },
     )?;
     let job = field(spec, "job_id")?;
     if planning {
