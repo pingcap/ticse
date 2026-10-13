@@ -453,6 +453,7 @@ mod tests {
             Mode::DryRun,
             false,
             super::super::CostModel::default(),
+            &[],
         );
         let mut sampler = super::super::Sampler::new();
         admission.update_pressure(sampler.sample(None));

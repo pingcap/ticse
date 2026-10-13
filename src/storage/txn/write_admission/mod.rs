@@ -461,7 +461,8 @@ mod tests {
 
     #[test]
     fn test_dryrun_keeps_no_queue_or_tenant_state_and_never_rejects_estimates() {
-        let admission = Admission::<u64>::new(limits(), Mode::DryRun, false, CostModel::default());
+        let admission =
+            Admission::<u64>::new(limits(), Mode::DryRun, false, CostModel::default(), &[]);
         let invalid = Work {
             bytes: usize::MAX,
             ..work()
@@ -488,7 +489,8 @@ mod tests {
 
     #[test]
     fn test_cost_update_reaches_dryrun_and_auto_without_partial_changes() {
-        let admission = Admission::<u64>::new(limits(), Mode::DryRun, false, CostModel::default());
+        let admission =
+            Admission::<u64>::new(limits(), Mode::DryRun, false, CostModel::default(), &[]);
         let custom = CostModel {
             key_cost: 64,
             request_cost: 256,
