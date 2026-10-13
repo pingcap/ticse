@@ -5501,6 +5501,192 @@ pub mod tests {
         TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
     }
 
+    fn build_commit_ts_filter(
+        schema: &Schema,
+        sig: tipb::ScalarFuncSig,
+        value: u64,
+    ) -> FilterOperator {
+        let mut col = tipb::Expr::default();
+        col.set_tp(tipb::ExprType::ColumnRef);
+        col.mut_val().write_i64(0).unwrap();
+        col.mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong)
+            .set_flag(FieldTypeFlag::UNSIGNED);
+
+        let mut literal = tipb::Expr::default();
+        literal.set_tp(tipb::ExprType::Uint64);
+        literal.mut_val().write_u64(value).unwrap();
+        literal
+            .mut_field_type()
+            .as_mut_accessor()
+            .set_tp(FieldTypeTp::LongLong)
+            .set_flag(FieldTypeFlag::UNSIGNED);
+
+        let mut cond = tipb::Expr::default();
+        cond.set_tp(tipb::ExprType::ScalarFunc);
+        cond.set_sig(sig);
+        cond.mut_children().push(col);
+        cond.mut_children().push(literal);
+
+        let mut table_scan = tipb::Executor::default();
+        table_scan
+            .mut_tbl_scan()
+            .mut_columns()
+            .push(schema.version_column.clone());
+        TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
+    }
+
+    #[test]
+    fn test_commit_ts_min_max_prunes_packs() {
+        init_log_for_test();
+        for common_handle in [false, true] {
+            let schema = new_schema(1, common_handle);
+            let mut block = Block::new(&schema);
+            // Keep multiple versions of a handle together, and include mixed,
+            // all-deleted and partial final packs.
+            for (handle, version, deleted) in [
+                (0, 10, false),
+                (0, 5, false),
+                (1, 100, true),
+                (2, 20, false),
+                (3, 200, true),
+                (4, u64::MAX, false),
+                (5, 300, true),
+                (6, 400, true),
+                (7, i64::MAX as u64 + 1, false),
+            ] {
+                if common_handle {
+                    block.handles.push_value(&i_to_common_handle(handle));
+                } else {
+                    block.handles.push_value(&(handle as i64).to_le_bytes());
+                }
+                block.versions.push_version(version, deleted);
+                block.columns[0].push_value(&(handle as i64).to_le_bytes());
+                block.columns[1].push_value(b"value");
+            }
+            let file = build_columnar_file_from_block(45, &schema, &block, 2, 2);
+            let counting_file = CountingFile::new(file);
+            let columnar_file = ColumnarFile::open(
+                Arc::new(counting_file.clone()),
+                None,
+                ColumnarMetaCache::default(),
+            )
+            .unwrap();
+            let table_meta = columnar_file.get_table(schema.table_id);
+            let min_max = table_meta.version_column.min_max.as_ref().unwrap();
+            assert_eq!(min_max.min_max.length(), 10);
+            for (pack, min, max) in [(0, 5, 10), (1, 20, 20), (2, u64::MAX, u64::MAX)] {
+                assert_eq!(
+                    min_max.min_max.get_not_null_value(pack * 2).get_u64_le(),
+                    min
+                );
+                assert_eq!(
+                    min_max
+                        .min_max
+                        .get_not_null_value(pack * 2 + 1)
+                        .get_u64_le(),
+                    max
+                );
+            }
+
+            for (sig, value, selected) in [
+                (
+                    tipb::ScalarFuncSig::LeInt,
+                    10,
+                    vec![true, false, false, false, false],
+                ),
+                (
+                    tipb::ScalarFuncSig::EqInt,
+                    20,
+                    vec![false, true, false, false, false],
+                ),
+                (
+                    tipb::ScalarFuncSig::GtInt,
+                    20,
+                    vec![false, false, true, false, true],
+                ),
+                (
+                    tipb::ScalarFuncSig::GeInt,
+                    u64::MAX,
+                    vec![false, false, true, false, false],
+                ),
+                (tipb::ScalarFuncSig::LtInt, 1, vec![false; 5]),
+            ] {
+                let filter = build_commit_ts_filter(&schema, sig, value);
+                let expected = selected
+                    .iter()
+                    .map(|&keep| {
+                        if keep {
+                            FilterOpResult::Some
+                        } else {
+                            FilterOpResult::None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(filter.rough_check(&table_meta), expected);
+
+                let reader =
+                    ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None)
+                        .unwrap();
+                let mut reader = ColumnarMvccReader::new(Box::new(reader), &schema, u64::MAX);
+                counting_file.clear_reads();
+                block_on(reader.set_unbounded_handle_range()).unwrap();
+                let out = block_on(reader.read_all());
+                let expected_versions = [10, 20, u64::MAX, 0, i64::MAX as u64 + 1]
+                    .iter()
+                    .copied()
+                    .zip(&selected)
+                    .filter_map(|(version, &keep)| keep.then_some(version))
+                    .collect::<Vec<_>>();
+                assert_eq!(out.length(), expected_versions.len());
+                for (row, version) in expected_versions.into_iter().enumerate() {
+                    assert_eq!(out.versions.get_version(row), version);
+                }
+                for (pack, &keep) in selected.iter().enumerate() {
+                    let version_range = column_pack_ranges(&table_meta.version_column)[pack];
+                    assert_eq!(
+                        counting_file
+                            .reads()
+                            .iter()
+                            .any(|&read| read_overlaps(read, &[version_range])),
+                        keep
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_commit_ts_filter_without_min_max_keeps_packs() {
+        init_log_for_test();
+        let schema = new_schema(1, false);
+        let block = build_clean_block(&schema, 0, 6, 100);
+        // Missing version indexes use the same fallback for L0/L1 and legacy L2 files.
+        for level in [0, 1] {
+            let file = build_columnar_file_from_block(46, &schema, &block, 2, level);
+            let columnar_file =
+                ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
+            let table_meta = columnar_file.get_table(schema.table_id);
+            assert!(table_meta.version_column.min_max.is_none());
+            let filter = build_commit_ts_filter(&schema, tipb::ScalarFuncSig::LtInt, 1);
+            assert_eq!(
+                filter.rough_check(&table_meta),
+                vec![
+                    FilterOpResult::Some,
+                    FilterOpResult::Some,
+                    FilterOpResult::Some,
+                ]
+            );
+            let reader =
+                ColumnarTableReader::new(&columnar_file, schema.clone(), Some(filter), None)
+                    .unwrap();
+            let mut reader = ColumnarMvccReader::new(Box::new(reader), &schema, 100);
+            block_on(reader.set_unbounded_handle_range()).unwrap();
+            assert_eq!(block_on(reader.read_all()).length(), 6);
+        }
+    }
+
     #[test]
     fn test_columnar_builder() {
         init_log_for_test();

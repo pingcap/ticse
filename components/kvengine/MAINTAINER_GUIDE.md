@@ -1031,6 +1031,9 @@ Why:
   encrypted pack IVs. Readers fall back to the current physical file ID for
   legacy files that predate this property.
 - Special columns exist for handle and MVCC version.
+- L2 pack min-max indexes include the unsigned MVCC commit timestamp column,
+  excluding deleted rows as for regular columns. Missing indexes in older files
+  conservatively retain packs during predicate filtering.
 - Metadata section maps tables and columns to pack offsets.
 - Table metadata can carry pack-level MVCC flags for delete markers and
   repeated handles. Readers must ignore missing or malformed flags and fall
