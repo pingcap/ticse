@@ -405,6 +405,7 @@ impl RaftBatchSystem {
             ctx.cfg.value().io_worker_keyspace_fairness,
             ctx.cfg.value().io_worker_fairness_min_cost.0 as usize,
             ctx.cfg.value().io_worker_fairness_max_vt_lag.0 as usize,
+            &ctx.cfg.value().io_worker_metrics_keyspaces,
         );
         self.io_sender = Some(io_sender.clone());
         let props = tikv_util::thread_group::current_properties();

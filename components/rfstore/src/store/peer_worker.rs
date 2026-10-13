@@ -19,6 +19,7 @@ use fail::fail_point;
 use kvproto::{errorpb, raft_cmdpb::RaftCmdResponse};
 use memory::MEMTRACE_APPLY_INFLIGHT;
 use pin_project::pin_project;
+use prometheus::Histogram;
 use raft_proto::eraftpb::MessageType;
 use raftstore::store::{
     local_metrics::{RaftMetrics, StoreWriteMetrics, TimeTracker},
@@ -43,8 +44,9 @@ use super::*;
 use crate::{
     RaftRouter,
     store::metrics::{
-        COLD_LEADER_PROBE_PENDING_COUNT, IDLE_PEER_COUNT, IO_FAIR_ACTIVE_KEYSPACES,
-        IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES, IO_FAIR_PENDING_UNITS,
+        COLD_LEADER_PROBE_PENDING_COUNT, IDLE_PEER_COUNT, IO_BATCH_KEYSPACE_COUNT,
+        IO_BATCH_UNIT_COUNT, IO_FAIR_ACTIVE_KEYSPACES, IO_FAIR_BARRIERS, IO_FAIR_CHARGED_BYTES,
+        IO_FAIR_PENDING_UNITS, IO_UNIT_ESTIMATED_SIZE, IO_UNIT_STAGE_DURATION,
         STORE_PROC_MSGS_DURATION_HISTOGRAM, STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM,
         STORE_RECV_MSGS_COUNT_HISTOGRAM, STORE_RECV_MSGS_DURATION_HISTOGRAM,
         STORE_RECV_MSGS_SIZE_HISTOGRAM, STORE_SEND_AUX_TASK_DURATION_HISTOGRAM,
@@ -1068,6 +1070,8 @@ fn build_persist_units(
             remove_dependents,
             raft_wb_entry_trackers,
             send_time,
+            receive_time: None,
+            selected_time: None,
         }];
     }
 
@@ -1104,6 +1108,8 @@ fn build_persist_units(
             remove_dependents,
             raft_wb_entry_trackers,
             send_time,
+            receive_time: None,
+            selected_time: None,
         }];
     }
 
@@ -1135,6 +1141,8 @@ fn build_persist_units(
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![trackers],
             send_time,
+            receive_time: None,
+            selected_time: None,
         });
     }
 
@@ -1149,6 +1157,8 @@ fn build_persist_units(
             remove_dependents: vec![],
             raft_wb_entry_trackers: vec![],
             send_time,
+            receive_time: None,
+            selected_time: None,
         });
     }
     units
@@ -1354,6 +1364,73 @@ enum PersistQueue {
     Fair(VirtualTimeFairQueue<PersistUnit>),
 }
 
+#[derive(Clone, Copy)]
+enum IoUnitStage {
+    Channel,
+    Pending,
+    Batch,
+    Persist,
+}
+
+impl IoUnitStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Channel => "channel",
+            Self::Pending => "pending",
+            Self::Batch => "batch",
+            Self::Persist => "persist",
+        }
+    }
+}
+
+struct IoUnitMetrics {
+    stages: [Histogram; 4],
+    size: Histogram,
+}
+
+/// Only configured keyspaces get per-unit histograms; the default path does
+/// not register labels or take a metrics lock for every persistence unit.
+struct IoDiagnostics {
+    units: HashMap<u32, IoUnitMetrics>,
+}
+
+impl IoDiagnostics {
+    fn new(keyspaces: &[u32]) -> Self {
+        let units = keyspaces
+            .iter()
+            .map(|&id| {
+                let label = id.to_string();
+                let stages = [
+                    IoUnitStage::Channel,
+                    IoUnitStage::Pending,
+                    IoUnitStage::Batch,
+                    IoUnitStage::Persist,
+                ]
+                .map(|stage| IO_UNIT_STAGE_DURATION.with_label_values(&[&label, stage.label()]));
+                let size = IO_UNIT_ESTIMATED_SIZE.with_label_values(&[&label]);
+                (id, IoUnitMetrics { stages, size })
+            })
+            .collect();
+        Self { units }
+    }
+
+    fn observe(&self, keyspace_id: Option<u32>, stage: IoUnitStage, duration: Duration) {
+        if let Some(metrics) = keyspace_id.and_then(|id| self.units.get(&id)) {
+            metrics.stages[stage as usize].observe(duration.as_secs_f64());
+        }
+    }
+
+    fn observe_size(&self, keyspace_id: Option<u32>, size: usize) {
+        if let Some(metrics) = keyspace_id.and_then(|id| self.units.get(&id)) {
+            metrics.size.observe(size as f64);
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        !self.units.is_empty()
+    }
+}
+
 impl PersistQueue {
     fn push(&mut self, unit: PersistUnit) {
         match self {
@@ -1406,6 +1483,7 @@ pub(crate) struct IoWorker {
     min_write_duration: Duration,
     pending: PersistQueue,
     pending_limit: usize,
+    diagnostics: IoDiagnostics,
 
     metrics: StoreWriteMetrics,
 }
@@ -1422,6 +1500,7 @@ impl IoWorker {
         keyspace_fairness: bool,
         fairness_min_cost: usize,
         fairness_max_vt_lag: usize,
+        metrics_keyspaces: &[u32],
     ) -> (Self, Sender<Option<IoWorkerTask>>) {
         let (sender, receiver) = if io_notify_capacity == 0 {
             // Represents that there is no limit for io notification channel.
@@ -1452,14 +1531,31 @@ impl IoWorker {
                 } else {
                     io_notify_capacity
                 },
+                diagnostics: IoDiagnostics::new(metrics_keyspaces),
                 metrics: StoreWriteMetrics::new(waterfall_metrics),
             },
             sender,
         )
     }
 
-    fn handle_io_task(&self, io_task: PersistUnit, tasks: &mut Vec<PersistUnit>) -> usize {
+    fn handle_io_task(&self, mut io_task: PersistUnit, tasks: &mut Vec<PersistUnit>) -> usize {
         let now = StdInstant::now();
+        if self.diagnostics.enabled() {
+            let receive_time = io_task
+                .receive_time
+                .expect("IO task must be received before selection");
+            io_task.selected_time = Some(now);
+            self.diagnostics.observe(
+                io_task.keyspace_id,
+                IoUnitStage::Channel,
+                receive_time.saturating_duration_since(io_task.send_time),
+            );
+            self.diagnostics.observe(
+                io_task.keyspace_id,
+                IoUnitStage::Pending,
+                now.saturating_duration_since(receive_time),
+            );
+        }
         for tracker in io_task.raft_wb_entry_trackers.iter().flatten() {
             if let Some(attempt) = &tracker.write_path {
                 attempt.mark(tracker::write_path::WriteEvent::IoDequeued, now);
@@ -1470,6 +1566,9 @@ impl IoWorker {
             .observe(duration_to_sec(io_task.send_time.saturating_elapsed()));
 
         let size = io_task.raft_wb.estimated_size();
+        if self.diagnostics.enabled() {
+            self.diagnostics.observe_size(io_task.keyspace_id, size);
+        }
         tasks.push(io_task);
         size
     }
@@ -1499,7 +1598,12 @@ impl IoWorker {
 
             let mut tasks = Vec::new();
             let mut total_estimated_size = 0;
-            self.append_fifo_units(units, &mut tasks, &mut total_estimated_size);
+            self.append_fifo_units(
+                units,
+                StdInstant::now(),
+                &mut tasks,
+                &mut total_estimated_size,
+            );
             let available = self.receiver.len();
             for _ in 0..available {
                 if total_estimated_size >= self.max_batch_size {
@@ -1507,7 +1611,12 @@ impl IoWorker {
                 }
                 match self.receiver.recv() {
                     Ok(Some(IoWorkerTask::PersistUnits(units))) => {
-                        self.append_fifo_units(units, &mut tasks, &mut total_estimated_size);
+                        self.append_fifo_units(
+                            units,
+                            StdInstant::now(),
+                            &mut tasks,
+                            &mut total_estimated_size,
+                        );
                     }
                     Ok(Some(IoWorkerTask::UpdateConfig {
                         max_batch_size,
@@ -1530,13 +1639,17 @@ impl IoWorker {
     fn append_fifo_units(
         &mut self,
         units: Vec<PersistUnit>,
+        receive_time: StdInstant,
         tasks: &mut Vec<PersistUnit>,
         total_estimated_size: &mut usize,
     ) {
-        for unit in units {
+        for mut unit in units {
             if *total_estimated_size >= self.max_batch_size && !tasks.is_empty() {
                 self.handle_tasks(mem::take(tasks));
                 *total_estimated_size = 0;
+            }
+            if self.diagnostics.enabled() {
+                unit.receive_time = Some(receive_time);
             }
             *total_estimated_size += self.handle_io_task(unit, tasks);
         }
@@ -1598,7 +1711,9 @@ impl IoWorker {
     fn enqueue(&mut self, task: IoWorkerTask) {
         match task {
             IoWorkerTask::PersistUnits(units) => {
-                for unit in units {
+                let receive_time = self.diagnostics.enabled().then(StdInstant::now);
+                for mut unit in units {
+                    unit.receive_time = receive_time;
                     self.pending.push(unit);
                 }
                 self.refresh_fair_queue_metrics();
@@ -1632,6 +1747,11 @@ impl IoWorker {
     }
 
     fn handle_tasks(&mut self, mut tasks: Vec<PersistUnit>) {
+        if self.diagnostics.enabled() {
+            IO_BATCH_UNIT_COUNT.observe(tasks.len() as f64);
+            let keyspaces: HashSet<_> = tasks.iter().filter_map(|unit| unit.keyspace_id).collect();
+            IO_BATCH_KEYSPACE_COUNT.observe(keyspaces.len() as f64);
+        }
         let now = StdInstant::now();
         for task in &mut tasks {
             if !task.raft_wb.is_empty() {
@@ -1668,6 +1788,23 @@ impl IoWorker {
         // Waterfall metrics: record the timestamp when raft entries are persisted.
         let now = StdInstant::now();
         for mut task in tasks {
+            if self.diagnostics.enabled() {
+                let selected_time = task
+                    .selected_time
+                    .expect("IO task must be selected before persistence");
+                self.diagnostics.observe(
+                    task.keyspace_id,
+                    IoUnitStage::Batch,
+                    timer.saturating_duration_since(selected_time),
+                );
+                if persisted {
+                    self.diagnostics.observe(
+                        task.keyspace_id,
+                        IoUnitStage::Persist,
+                        after_write.saturating_duration_since(timer),
+                    );
+                }
+            }
             for tracker in task.raft_wb_entry_trackers.iter().flatten() {
                 if let Some(attempt) = &tracker.write_path {
                     if !persisted {

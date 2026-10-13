@@ -703,6 +703,11 @@ pub struct Config {
     #[online_config(skip)]
     pub io_worker_keyspace_fairness: bool,
 
+    /// Keyspaces with opt-in Raft IO unit timing on this Store. Keep this
+    /// startup-only to bound histogram cardinality and hot-path overhead.
+    #[online_config(skip)]
+    pub io_worker_metrics_keyspaces: Vec<u32>,
+
     /// Minimum byte cost charged to a keyspace for one persistence unit.
     #[online_config(skip)]
     pub io_worker_fairness_min_cost: ReadableSize,
@@ -917,6 +922,7 @@ impl Default for Config {
             aux_worker_max_util: 60,
             raft_worker_max_batch_size: ReadableSize::mb(1),
             io_worker_keyspace_fairness: false,
+            io_worker_metrics_keyspaces: vec![],
             io_worker_fairness_min_cost: ReadableSize::kb(4),
             io_worker_fairness_max_vt_lag: ReadableSize::mb(1),
             io_worker_min_write_duration: ReadableDuration::millis(1),
@@ -1215,6 +1221,18 @@ impl Config {
                 "io-worker-fairness-min-cost should be greater than 0"
             ));
         }
+        if self.io_worker_metrics_keyspaces.len() > 16
+            || self
+                .io_worker_metrics_keyspaces
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != self.io_worker_metrics_keyspaces.len()
+        {
+            return Err(box_err!(
+                "io-worker-metrics-keyspaces must contain at most 16 distinct keyspaces"
+            ));
+        }
         if self.io_worker_fairness_max_vt_lag < self.io_worker_fairness_min_cost {
             return Err(box_err!(
                 "io-worker-fairness-max-vt-lag should be greater than or equal to \
@@ -1505,6 +1523,29 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("fairness-max-vt-lag"));
+
+        cfg.io_worker_fairness_max_vt_lag = ReadableSize::mb(1);
+        cfg.io_worker_metrics_keyspaces = vec![1, 1];
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("metrics-keyspaces"));
+
+        cfg.io_worker_metrics_keyspaces = (0..17).collect();
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("metrics-keyspaces"));
     }
 
     #[test]

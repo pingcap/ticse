@@ -51,8 +51,8 @@ request decomposition**. Read the following boundaries before comparing stages.
 | `raft_queue` | raft command constructed → peer handler begins handling it | Contains `raft_channel` and `raft_dispatch`; not an additional disjoint stage. |
 | `propose_wall`, `propose_cpu` | synchronous peer command handling → return | Includes validation/serialization/proposal work; excludes later shared Ready processing. |
 | `raft_to_io` | peer command handling begins → IO task prepared for send | Includes proposal/Ready processing, batching and dispatch. It overlaps propose spans and can include replication waits. |
-| `io_queue` | IO task prepared for send → IO worker receives task | Recorded per write even when tenants share one IO task or persist batch. |
-| `io_batch` | IO worker receives task → persist call starts | Batch formation/preparation after dequeue. |
+| `io_queue` | IO task prepared for send → IO worker selects its persistence unit | Includes the shared channel and, when enabled, the keyspace-fair pending queue. Recorded per write even when tenants share one IO task or persist batch. |
+| `io_batch` | IO worker selects the persistence unit → persist call starts | Batch formation/preparation after selection. |
 | `persist` | existing IO persist timer → persist call returns | Shared batch latency experienced by each write; not per-tenant physical IO usage. |
 | `apply_queue` | first scheduling of the write's apply task → first apply handling | Deduplicated across split batches and rescheduling. |
 | `apply_finish` | first apply handling → the write's apply callback | Includes time behind other entries and paused/resumed apply. Not pure apply CPU. |
@@ -97,6 +97,16 @@ Also inspect each histogram's `_count`/sample rate before interpreting latency.
 - Higher `io_queue` with stable `persist` separates IO-worker waiting from the
   storage persist call. Shared persist samples must not be summed to estimate
   store IO time or assigned as physical bytes written by a tenant.
+- With `raftstore.io-worker-metrics-keyspaces` set, `rfstore_io_unit_stage_duration_seconds`
+  splits each selected local persistence unit into `channel` (task send to IO
+  channel receive), `pending` (receive to selection, including earlier physical
+  batches occupying the IO worker), `batch` (selection to physical
+  persist call) and `persist` (the shared physical call). These unit observations
+  include leader and follower work; one batch can produce multiple tenant
+  `persist` samples. `rfstore_io_unit_estimated_bytes` reports the unit's
+  estimated cost, while `rfstore_io_batch_{unit,keyspace}_count` describe the
+  physical batch composition. A keyspace-free ordering barrier has no tenant
+  sample, so these histograms do not account for every physical WAL byte.
 - If `raft_to_io` dominates while proposal CPU is stable, inspect the existing
   Ready/store-wide signals and use profiling or request traces. This observer
   does not apportion shared Ready/apply CPU or prove which exact ks1 request was
