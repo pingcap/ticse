@@ -13,7 +13,7 @@ use crate::{
     compaction::CURRENT_COMPACTOR_VERSION,
     ia::{
         manager::{validate_cache_capacity_ratio, validate_cache_capacity_shrink_step},
-        util::{IaConfig, IaMode},
+        util::IaConfig,
     },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions,
@@ -408,11 +408,6 @@ impl Config {
                 return Err(format!("duplicate keyspace {}", cfg.keyspace).into());
             }
         }
-        // The tikv-server read path depends on the IA cache and it runs no
-        // compaction, so `uncached` has no use here.
-        if self.ia.mode == Some(IaMode::Uncached) {
-            return Err("ia.mode must be `cached` or `disabled`".into());
-        }
         if self.ia.io_rate_limiter_refill_period.0.is_zero() {
             return Err("ia.io-rate-limiter-refill-period must be positive".into());
         }
@@ -466,23 +461,6 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_validate_rejects_uncached_ia_mode_on_tikv_server() {
-        let mut cfg = Config::default();
-        cfg.ia.mode = Some(IaMode::Uncached);
-        let err = cfg.validate().unwrap_err().to_string();
-        assert!(err.contains("must be `cached` or `disabled`"), "{}", err);
-    }
-
-    #[test]
-    fn test_validate_accepts_disabled_ia_mode_with_default_caps() {
-        // The server defaults to non-zero caps; `disabled` alone must be enough.
-        let mut cfg = Config::default();
-        assert!(!cfg.ia.mem_cap.is_zero());
-        cfg.ia.mode = Some(IaMode::Disabled);
-        cfg.validate().unwrap();
-    }
 
     #[test]
     fn test_remote_coprocessor_topn_max_pushdown_rows_default() {

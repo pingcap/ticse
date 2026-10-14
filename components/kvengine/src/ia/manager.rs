@@ -47,8 +47,7 @@ use crate::{
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL, ENGINE_IA_MAIN_QUEUE_CAPACITY,
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
         ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
         ENGINE_IA_SMALL_QUEUE_CAPACITY,
@@ -433,7 +432,7 @@ impl IaManager {
             table_metas: Default::default(),
             small_queue_cap,
             main_queue_cap,
-            fifo: Some(fifo),
+            fifo,
             dfs_concurrency,
             dfs_keyspace_concurrency: Default::default(),
             local_segment_memory_limiter,
@@ -447,56 +446,6 @@ impl IaManager {
         let mgr = Self { core };
         mgr.init(main_queue_max_cap)?;
         Ok(mgr)
-    }
-
-    /// An `IaManager` that fetches segments and caches nothing: no S3-FIFO
-    /// thread, no local store, no GC. Keeps the DFS concurrency permits and
-    /// the segment size.
-    pub fn new_uncached(
-        opts: IaManagerOptions,
-        fs: Arc<dyn dfs::Dfs>,
-        runtime: WorkerPool,
-    ) -> Result<Self> {
-        info!("create uncached IA manager"; "opts" => ?opts);
-        let io_limiter = IaIoRateLimiter::new(
-            opts.remote_read_max_throughput,
-            opts.local_write_max_throughput,
-            opts.io_rate_limiter_refill_period,
-        );
-        let transition_limiter = TransitionLimiter::new(
-            opts.transition_max_throughput,
-            opts.transition_max_regions,
-            opts.transition_wait_timeout,
-        );
-        let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
-
-        let core = Arc::new(IaManagerCore {
-            opts,
-            fs,
-            runtime,
-            // Write path blocked by `read_segment` guard; any write that
-            // bypasses it will find a no-op LocalMemoryStore here.
-            main_store: new_local_store(vec![], 0, io_limiter.clone()),
-            meta_fd_cache: None,
-            loading_segments: Default::default(),
-            segments: Arc::new(LocalSegmentMap::default()),
-            table_metas: Default::default(),
-            small_queue_cap: Arc::new(AtomicI64::new(0)),
-            main_queue_cap: Arc::new(AtomicI64::new(0)),
-            fifo: None,
-            dfs_concurrency,
-            dfs_keyspace_concurrency: Default::default(),
-            // `fetch_segment` takes no memory permit, so neither is ever read.
-            local_segment_memory_limiter: Arc::new(Semaphore::new(0)),
-            local_segment_memory_cap: AtomicI64::new(0),
-            io_limiter,
-            transition_limiter,
-            last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
-            sync_read_counter: Arc::new(()),
-        });
-
-        // No `init()`: there is no manifest to read and no local store to scan.
-        Ok(Self { core })
     }
 
     /// Publish IA cache queue capacity limits for the next data-size report.
@@ -549,9 +498,7 @@ pub struct IaManagerCore {
     // Live S3-FIFO queue capacities after periodic reconciliation.
     small_queue_cap: Arc<AtomicI64>,
     main_queue_cap: Arc<AtomicI64>,
-    // `None` under `IaMode::Uncached`. `S3FifoHandle::new` spawns an OS thread and
-    // its `Drop` stops it, so `None` is the only way not to have that thread.
-    fifo: Option<S3FifoHandle>,
+    fifo: S3FifoHandle,
 
     dfs_concurrency: Arc<Semaphore>,
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
@@ -605,7 +552,7 @@ impl IaManagerCore {
             self.init_segments(segments)?;
         }
 
-        self.fifo_or_err("init")?.finish_restore()?;
+        self.fifo.finish_restore()?;
 
         ENGINE_IA_MAIN_QUEUE_CAPACITY.set(self.main_queue_cap.load(Ordering::Relaxed));
         ENGINE_IA_SMALL_QUEUE_CAPACITY.set(self.small_queue_cap.load(Ordering::Relaxed));
@@ -628,45 +575,14 @@ impl IaManagerCore {
 
     // TODO: take snapshot for queue & restore from it.
     fn init_segments(&self, keys: Vec<String>) -> Result<()> {
-        // Only reached from `init()`, which `new_uncached` does not call.
-        let fifo = self.fifo_or_err("init_segments")?;
         for k in keys {
             if let Some(ident) = FileSegmentIdent::parse_local_filename(&k) {
                 self.segments
                     .set_segment_data(ident, FileSegmentData::InStore);
-                fifo.read(ident, true)?;
+                self.fifo.read(ident, true)?;
             }
         }
         Ok(())
-    }
-
-    /// The S3-FIFO handle, or an error naming the caller when this manager was
-    /// built by `new_uncached`. Every cached-path entry point goes through here
-    /// rather than silently no-opping.
-    fn fifo_or_err(&self, caller: &str) -> Result<&S3FifoHandle> {
-        self.fifo.as_ref().ok_or_else(|| {
-            Error::IaMgr(format!("{caller} is unavailable on an uncached IA manager"))
-        })
-    }
-
-    /// Fetches one segment straight from DFS, bypassing the cache; used by
-    /// compaction, which reads each byte once. No per-keyspace permit, no read
-    /// stats and no remote-read throttle: compaction is not a tenant read, and
-    /// the whole-file compaction read is not throttled either. Bytes go to
-    /// `kv_engine_compaction_prefetch_fetched_bytes_total`.
-    pub(crate) async fn fetch_segment(
-        &self,
-        ident: FileSegmentIdent,
-        ftype: FileType,
-    ) -> Result<Bytes> {
-        let _permit = self.acquire_concurrency_permit(None).await;
-        let opts = dfs::Options::default()
-            .with_type(ftype)
-            .with_start_off(ident.start_off)
-            .with_end_off(ident.end_off);
-        let data = self.fs.read_file(ident.file_id, opts).await?;
-        ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.inc_by(ident.size());
-        Ok(data)
     }
 
     /// Offset in `read_at` are absolute offsets of the file.
@@ -680,8 +596,6 @@ impl IaManagerCore {
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
     ) -> Result<()> {
-        // Under uncached, compaction calls `fetch_segment` instead.
-        self.fifo_or_err("read_segment")?;
         let (start_off, end_off) = (read_at.start_off(), read_at.end_off());
         if start_off > end_off || start_off < ident.start_off || ident.end_off < end_off {
             debug_assert!(
@@ -756,10 +670,9 @@ impl IaManagerCore {
         data: Bytes,
         memory_permit: OwnedSemaphorePermit,
     ) -> Result<()> {
-        let fifo = self.fifo_or_err("admit_remote_segment")?;
         self.segments
             .set_segment_data(ident, FileSegmentData::in_memory(data, memory_permit));
-        if let Err(err) = fifo.read(ident, false) {
+        if let Err(err) = self.fifo.read(ident, false) {
             self.segments.remove(ident);
             return Err(err);
         }
@@ -938,8 +851,7 @@ impl IaManagerCore {
         };
 
         if res.is_some() {
-            self.fifo_or_err("read_segment_from_cache")?
-                .read(ident, false)?;
+            self.fifo.read(ident, false)?;
         }
         Ok(res)
     }
@@ -1124,12 +1036,8 @@ impl IaManagerCore {
         total: u64,
         available: u64,
     ) -> Result<()> {
-        // An uncached manager has no queues to reconcile.
-        let Some(fifo) = self.fifo.as_ref() else {
-            return Ok(());
-        };
         let cache_size = if self.opts.dynamic_capacity {
-            fifo.main_queue_size()
+            self.fifo.main_queue_size()
         } else {
             None
         };
@@ -1280,11 +1188,8 @@ impl IaManagerCore {
 
         if old_main_cap != main_cap || old_small_cap != small_cap {
             if main_cap < old_main_cap || small_cap < old_small_cap {
-                // An uncached manager has no queues to trim.
-                if let Some(fifo) = &self.fifo {
-                    if let Err(err) = fifo.trim_to_capacity() {
-                        error!("schedule queue capacity trim failed"; "err" => ?err);
-                    }
+                if let Err(err) = self.fifo.trim_to_capacity() {
+                    error!("schedule queue capacity trim failed"; "err" => ?err);
                 }
             }
             ENGINE_IA_MAIN_QUEUE_CAPACITY.set(main_cap);
@@ -1433,7 +1338,7 @@ impl IaManager {
     pub async fn flush_tasks(&self, timeout: Duration) -> Result<()> {
         let start_time = Instant::now_coarse();
         while start_time.saturating_elapsed() < timeout {
-            let pending_tasks = self.fifo_or_err("flush_tasks")?.flush_tasks().await?;
+            let pending_tasks = self.fifo.flush_tasks().await?;
             if pending_tasks == 0 {
                 return Ok(());
             }
@@ -1452,10 +1357,8 @@ impl IaManager {
         let local_segments = self.segments.get_all();
         let mut segments = Vec::with_capacity(local_segments.len());
         // TODO: find segments in queue but not in local store.
-        // Safe: an uncached manager has no local store, so it never gets here.
-        let fifo = self.fifo_or_err("get_local_segments").unwrap();
         for (ident, segment) in local_segments {
-            let queue_item = fifo.get_item(ident).await.unwrap();
+            let queue_item = self.fifo.get_item(ident).await.unwrap();
             segments.push((ident, segment, queue_item));
         }
         segments
@@ -1983,12 +1886,7 @@ pub mod tests {
             ident,
             FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
         );
-        mgr.core
-            .fifo
-            .as_ref()
-            .unwrap()
-            .read(ident, insert_main)
-            .unwrap();
+        mgr.core.fifo.read(ident, insert_main).unwrap();
     }
 
     fn queue_item_counts(
@@ -2001,15 +1899,7 @@ pub mod tests {
             let runtime_handle = mgr.runtime_handle();
             let mgr_for_get = mgr.clone();
             let queue_item = runtime_handle
-                .block_on(async move {
-                    mgr_for_get
-                        .core
-                        .fifo
-                        .as_ref()
-                        .unwrap()
-                        .get_item(ident)
-                        .await
-                })
+                .block_on(async move { mgr_for_get.core.fifo.get_item(ident).await })
                 .unwrap();
             let segment_data = mgr.core.segments.get_segment(ident);
             match (queue_item.map(|item| item.pos), segment_data) {
@@ -2525,12 +2415,7 @@ pub mod tests {
             cached_ident,
             FileSegmentData::in_memory(Bytes::from(vec![3; 200]), cached_permit),
         );
-        mgr.core
-            .fifo
-            .as_ref()
-            .unwrap()
-            .read(cached_ident, false)
-            .unwrap();
+        mgr.core.fifo.read(cached_ident, false).unwrap();
         let mgr_for_flush = mgr.clone();
         mgr.runtime_handle()
             .block_on(async move { mgr_for_flush.flush_tasks(Duration::from_secs(5)).await })
@@ -2711,15 +2596,7 @@ pub mod tests {
         let mgr_for_get = mgr.clone();
         assert!(
             mgr.runtime_handle()
-                .block_on(async move {
-                    mgr_for_get
-                        .core
-                        .fifo
-                        .as_ref()
-                        .unwrap()
-                        .get_item(ident)
-                        .await
-                })
+                .block_on(async move { mgr_for_get.core.fifo.get_item(ident).await })
                 .unwrap()
                 .is_none()
         );
@@ -2761,12 +2638,7 @@ pub mod tests {
             .clone()
             .try_acquire_many_owned(10)
             .unwrap();
-        Arc::get_mut(&mut mgr.core)
-            .unwrap()
-            .fifo
-            .as_mut()
-            .unwrap()
-            .stop();
+        Arc::get_mut(&mut mgr.core).unwrap().fifo.stop();
 
         let err = mgr
             .core
@@ -2824,15 +2696,7 @@ pub mod tests {
         let mgr_for_get = mgr.clone();
         assert_eq!(
             mgr.runtime_handle()
-                .block_on(async move {
-                    mgr_for_get
-                        .core
-                        .fifo
-                        .as_ref()
-                        .unwrap()
-                        .get_item(ident)
-                        .await
-                })
+                .block_on(async move { mgr_for_get.core.fifo.get_item(ident).await })
                 .unwrap()
                 .unwrap()
                 .pos,
@@ -3001,7 +2865,7 @@ pub mod tests {
         let mgr = IaManager::new(options, Arc::new(InMemFs::new()), None, runtime.into()).unwrap();
         let sync = mgr.clone();
         mgr.runtime_handle().block_on(async move {
-            sync.fifo.as_ref().unwrap().flush_tasks().await.unwrap();
+            sync.fifo.flush_tasks().await.unwrap();
         });
         (dir, mgr)
     }
@@ -3068,7 +2932,7 @@ pub mod tests {
             let ident = FileSegmentIdent::new(1, 0, 200);
             mgr.segments
                 .set_segment_data(ident, FileSegmentData::InStore);
-            mgr.fifo.as_ref().unwrap().read(ident, true).unwrap();
+            mgr.fifo.read(ident, true).unwrap();
             let sync = mgr.clone();
             mgr.runtime_handle().block_on(async move {
                 sync.flush_tasks(Duration::from_secs(5)).await.unwrap();
@@ -3088,7 +2952,7 @@ pub mod tests {
             let other_ident = FileSegmentIdent::new(2, 0, 200);
             mgr.segments
                 .set_segment_data(other_ident, FileSegmentData::InStore);
-            mgr.fifo.as_ref().unwrap().read(other_ident, true).unwrap();
+            mgr.fifo.read(other_ident, true).unwrap();
             let sync = mgr.clone();
             mgr.runtime_handle().block_on(async move {
                 sync.flush_tasks(Duration::from_secs(5)).await.unwrap();

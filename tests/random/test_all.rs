@@ -15,7 +15,10 @@ use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
     ia::util::IaConfig,
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
+    metrics::{
+        ENGINE_COMPACTION_PREFETCH_BACKWARD_READ_TOTAL, ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL,
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
+    },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
     },
@@ -371,6 +374,14 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Statistics.
     let stats = WorkloadStats::collect();
+    assert_eq!(stats.prefetch_backward_reads, 0, "{:?}", stats);
+    if !use_builtin_dfs && !switches.enable_oss_chaos {
+        assert!(
+            stats.prefetch_ia > 0,
+            "no compaction read through IA: {:?}",
+            stats
+        );
+    }
     let region_number = pd_client.get_regions_number();
     let stdout = std::io::stdout();
     writeln!(
@@ -563,6 +574,11 @@ fn prepare_cluster(
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
                 pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
+                // Read every compaction the cluster sends through IA, so the read order
+                // is checked on real request shapes such as post-split merges.
+                // OSS chaos fails segment GETs, which is fail-stop by design.
+                ia_prefetch_segments: if switches.enable_oss_chaos { 0 } else { 2 },
+                ia_min_input_size: ReadableSize(0),
                 ..Default::default()
             },
         );
@@ -843,6 +859,8 @@ struct WorkloadStats {
     gc_resolved_locks: usize,
     remote_compact_exceed_memory_limit: u64,
     rfengine_dfs_worker_unhealthy: u64,
+    prefetch_ia: u64,
+    prefetch_backward_reads: u64,
 }
 
 impl WorkloadStats {
@@ -867,8 +885,23 @@ impl WorkloadStats {
         let manual_major_compact = MANUAL_MAJOR_COMPACT_COUNTER.load(Ordering::SeqCst);
         let gc_resolved_locks = GC_ADVANCE_SAFE_POINT_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .lower_bound
+                .get()
+                + ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                    .measured
+                    .get();
         let rfengine_dfs_worker_unhealthy = RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.get();
+        let prefetch_ia = ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL.ia.get()
+            + ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL.ia_clamped.get();
+        let prefetch_backward_reads = ["sst", "blob"]
+            .iter()
+            .map(|file_type| {
+                ENGINE_COMPACTION_PREFETCH_BACKWARD_READ_TOTAL
+                    .with_label_values(&[file_type])
+                    .get()
+            })
+            .sum();
 
         Self {
             write_count,
@@ -892,6 +925,8 @@ impl WorkloadStats {
             gc_resolved_locks,
             remote_compact_exceed_memory_limit,
             rfengine_dfs_worker_unhealthy,
+            prefetch_ia,
+            prefetch_backward_reads,
         }
     }
 }

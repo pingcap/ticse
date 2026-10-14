@@ -44,7 +44,7 @@ use crate::{
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
     disk_sync_progress::LocalDiskSyncProgressRegistration,
-    ia::{manager::IaManager, util::IaMode},
+    ia::manager::IaManager,
     limiter::{DfsCacheMemoryRejection, DfsLoadLimiter, StoreLimiter},
     meta::{LegacyIngestLevelSnapshot, ShardMeta},
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
@@ -1875,15 +1875,7 @@ pub fn free_mem(free_rx: mpsc::Receiver<FreeMemMsg>) {
 }
 
 fn create_ia_ctx(opts: Arc<Options>, fs: Arc<dyn dfs::Dfs>, meta_fd_cache: FdCache) -> IaCtx {
-    // `Disabled` and `Uncached` always stay off regardless of caps (the server
-    // defaults are non-zero, so `disabled` must win over them). `Cached` and
-    // `None` both follow the same inference: non-zero caps → build the cache.
-    let build_cache = match opts.ia.mode {
-        Some(IaMode::Disabled) | Some(IaMode::Uncached) => false,
-        Some(IaMode::Cached) | None => !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero(),
-    };
-    info!("IA mode resolved"; "configured" => ?opts.ia.mode, "cache_enabled" => build_cache);
-    if build_cache {
+    if !opts.ia.mem_cap.is_zero() && !opts.ia.disk_cap.is_zero() {
         let segment_paths = opts
             .local_dirs
             .iter()
@@ -1946,23 +1938,7 @@ fn is_critical_low_space(capacity: u64, available: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use tikv_util::config::ReadableSize;
-
     use super::*;
-
-    #[test]
-    fn test_create_ia_ctx_honours_disabled_mode_over_non_zero_caps() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut opts = Options::default();
-        opts.local_dirs = vec![dir.path().to_path_buf()];
-        opts.ia.mode = Some(IaMode::Disabled);
-        opts.ia.mem_cap = ReadableSize::mb(64).into();
-        opts.ia.disk_cap = ReadableSize::mb(64).into();
-        let fs: Arc<dyn dfs::Dfs> = Arc::new(dfs::InMemFs::new());
-        let ctx = create_ia_ctx(Arc::new(opts), fs, FdCache::new(16));
-        assert!(!ctx.is_enabled());
-        assert!(!dir.path().join("ia").exists());
-    }
 
     #[test]
     fn test_parse_file_id_from_path_supports_blob() {

@@ -202,12 +202,10 @@ impl BlobTable {
         self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
     }
 
-    /// Reads one blob entry from either a preloaded (`from_bytes`) or a
-    /// file-backed (`new`) table. `need_decompress` keeps the caller's choice
-    /// of returning the stored bytes as-is. The returned slice borrows one of
-    /// the caller's buffers, so all three keep their allocations across merge
-    /// iterations: `entry_buf` parks the file-backed read, which would
-    /// otherwise be a temporary that cannot be borrowed from.
+    /// Reads one blob entry from a preloaded (`from_bytes`) or file-backed
+    /// (`new`) table. The result borrows one of the caller's buffers so they
+    /// keep their allocations across merge iterations; `entry_buf` parks the
+    /// file-backed read, which would otherwise be an unborrowable temporary.
     pub async fn read_blob_async<'a>(
         &'a self,
         blob_ref: &BlobRef,

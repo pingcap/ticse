@@ -16,7 +16,7 @@ use kvengine::{
     dfs::DFSConfig,
     ia::util::IaConfig,
     metrics::{
-        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
         ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
     },
     table::blobtable::builder::BlobTableBuildOptions,
@@ -1455,7 +1455,12 @@ impl WorkloadStats {
         let unique_ddl = UNIQUE_TABLE_DDL_COUNTER.load(Ordering::SeqCst);
         let async_shards = ASYNC_SHARD_COUNTER.load(Ordering::SeqCst);
         let remote_compact_exceed_memory_limit =
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.get();
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .lower_bound
+                .get()
+                + ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                    .measured
+                    .get();
         let backup_count = NATIVE_BR_BACKUP_SUCCESS.get();
         let alter_tables = (
             ALTER_TABLE_NON_IA_COUNTER.load(Ordering::SeqCst),

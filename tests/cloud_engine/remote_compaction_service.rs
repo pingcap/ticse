@@ -8,7 +8,6 @@ use hyper::{Body, Client, Request};
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionRequest, FileMeta, GLOBAL_SHARD_END_KEY, WRITE_CF,
     dfs::{Dfs, FileType, Options as DfsOptions},
-    ia::util::IaMode,
     l1_plus_compaction_for_test,
     table::{ChecksumType, InnerKey, NO_COMPRESSION, Value, sstable::Builder},
 };
@@ -69,7 +68,7 @@ fn l1_plus_request(
         compactor_version: CURRENT_COMPACTOR_VERSION,
         outer_end: GLOBAL_SHARD_END_KEY.to_vec(),
         file_ids: output_ids.collect(),
-        compaction_tp: l1_plus_compaction_for_test(vec![upper.0], vec![lower.0], 2),
+        compaction_tp: l1_plus_compaction_for_test(vec![upper.0], vec![lower.0], 1),
         input_size,
         ..Default::default()
     };
@@ -121,11 +120,11 @@ fn test_remote_compaction_service_contract() {
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
 
-    // An uncached worker with no IA input-size floor: every eligible input
-    // goes through IA.
+    // IA reads on, with no IA input-size floor: every eligible input
+    // goes through the segment fetcher.
     let mut opts = TikvWorkerOptions::default();
     opts.disable_ia();
-    opts.ia_mode = IaMode::Uncached;
+    opts.ia_prefetch_segments = 2;
     opts.ia_min_input_size = ReadableSize(0);
     cluster.start_tikv_workers(alloc_node_id_vec(1), opts);
     runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
@@ -160,16 +159,26 @@ fn test_remote_compaction_service_contract() {
             input_size,
             9200..9216,
         );
+        let fetched_before =
+            kvengine::metrics::ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get();
         let (status, body) = post_compact(&url, serde_json::to_string(&ia_req).unwrap()).await;
         let ia_cs = assert_ok_change_set(status, &body);
         assert_eq!(
             old_cs.get_compaction().get_table_creates().len(),
             ia_cs.get_compaction().get_table_creates().len()
         );
+        // The worker runs in this process, so its prefetch counter says whether
+        // the request really read through IA. Without this the case passes just as well
+        // with `ia-prefetch-segments` back at its default of 0.
+        assert!(
+            kvengine::metrics::ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get()
+                > fetched_before,
+            "the IA request fetched no segments"
+        );
 
         // An IA request whose metadata lies (meta offset past the end of
         // the file) fails with an error response instead of killing the
-        // service...
+        // service.
         let mut bad_meta = upper_meta.clone();
         bad_meta.table_meta_off = u32::MAX;
         let bad_req = l1_plus_request(

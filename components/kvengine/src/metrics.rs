@@ -139,6 +139,27 @@ make_static_metric! {
     pub struct IaIoThroughputCapVec: IntGauge {
         "type" => IaIoType,
     }
+
+    pub label_enum RemoteCompactMemoryLimitStage {
+        lower_bound,
+        measured,
+    }
+
+    pub struct RemoteCompactMemoryLimitCounterVec: IntCounter {
+        "stage" => RemoteCompactMemoryLimitStage,
+    }
+
+    pub label_enum PrefetchDecision {
+        ia,
+        ia_clamped,
+        below_min_input_size,
+        no_ia_input,
+        no_old_kv_size,
+    }
+
+    pub struct PrefetchDecisionCounterVec: IntCounter {
+        "result" => PrefetchDecision,
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -574,9 +595,11 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER: IntCounter = register_int_counter!(
+    pub static ref ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC: RemoteCompactMemoryLimitCounterVec = register_static_int_counter_vec!(
+        RemoteCompactMemoryLimitCounterVec,
         "kv_engine_remote_compact_exceed_memory_limit_counter",
-        "Total number of remote compaction requests that exceed memory limit",
+        "Total number of remote compaction requests that exceed memory limit, by admission stage",
+        &["stage"]
     ).unwrap();
     pub static ref ENGINE_VECTOR_INDEX_CACHE_HIT: IntCounter = register_int_counter!(
         "kv_engine_vector_index_cache_hit",
@@ -872,8 +895,8 @@ lazy_static! {
 
 // IA compaction inputs, in their own block because the blocks above are at the
 // macro recursion limit. `wait_seconds` records every read that had to block on
-// a late prefetch: many short waits point at a small `prefetch-segments`, long
-// waits at slow S3.
+// a late prefetch: many short waits point at a small `ia-prefetch-segments`,
+// long waits at slow S3.
 lazy_static! {
     pub static ref ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_prefetch_wait_seconds",
@@ -886,6 +909,14 @@ lazy_static! {
         "Segments held or being fetched across all compaction prefetch buffers",
     )
     .unwrap();
+    pub static ref ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL: PrefetchDecisionCounterVec =
+        register_static_int_counter_vec!(
+            PrefetchDecisionCounterVec,
+            "kv_engine_compaction_prefetch_decision_total",
+            "Admitted remote L0, L1Plus and Major compactions, by whether they have IA inputs",
+            &["result"]
+        )
+        .unwrap();
     pub static ref ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES: IntGauge = register_int_gauge!(
         "kv_engine_compaction_prefetch_resident_bytes",
         "Bytes fetched and resident in memory across all compaction prefetch buffers, \

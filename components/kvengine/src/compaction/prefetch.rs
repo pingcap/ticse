@@ -12,16 +12,16 @@ use bytes::Bytes;
 use futures::future::try_join_all;
 use schema::schema::StorageClass;
 use tikv_util::time::Instant;
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{
+    sync::{Mutex, Semaphore},
+    task::JoinHandle,
+};
 
-#[cfg(test)]
-use crate::ia::util::{IaConfig, IaMode};
 use crate::{
-    FileMeta,
+    CompactionRequest, FileMeta,
     dfs::{self, Dfs, FileType},
     ia::{
-        ia_file::{blob_segment_offsets, sst_segment_offsets},
-        manager::IaManager,
+        ia_file::{SegmentOffsets, blob_segment_offsets, sst_segment_offsets},
         types::FileSegmentIdent,
     },
     metrics::*,
@@ -40,6 +40,41 @@ enum Slot {
     Ready(Bytes),
 }
 
+/// Reads compaction input segments straight from DFS. One per worker, shared by
+/// every compaction: it keeps no per-request state, only the DFS handle and the
+/// download permits.
+#[derive(Clone)]
+pub struct SegmentFetcher {
+    dfs: Arc<dyn Dfs>,
+    dfs_concurrency: Arc<Semaphore>,
+}
+
+impl SegmentFetcher {
+    pub fn new(dfs: Arc<dyn Dfs>, dfs_concurrency: usize) -> Self {
+        Self {
+            dfs,
+            dfs_concurrency: Arc::new(Semaphore::new(dfs_concurrency)),
+        }
+    }
+
+    /// Compaction reads each byte once, so the segment is neither looked up in
+    /// nor admitted to the IA cache, and it takes no per-keyspace permit: this
+    /// is not a tenant read. It is not rate-limited by
+    /// `remote-read-max-throughput` either — the permits and the prefetch
+    /// window are the whole bound.
+    async fn fetch_segment(&self, ident: FileSegmentIdent, ftype: FileType) -> Result<Bytes> {
+        // Safe: the semaphore lives as long as the fetcher and is never closed.
+        let _permit = self.dfs_concurrency.acquire().await.unwrap();
+        let opts = dfs::Options::default()
+            .with_type(ftype)
+            .with_start_off(ident.start_off)
+            .with_end_off(ident.end_off);
+        let data = self.dfs.read_file(ident.file_id, opts).await?;
+        ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.inc_by(ident.size());
+        Ok(data)
+    }
+}
+
 /// One ordered segment list, its prefetch window, and its cursor. Holds the
 /// prefetched bytes, not just a position.
 struct PrefetchBuffer {
@@ -55,7 +90,7 @@ struct PrefetchBuffer {
     /// Index into `segments`; `None` until the first read picks the start.
     cursor: Option<usize>,
     ftype: FileType,
-    ia_mgr: IaManager,
+    segment_fetcher: SegmentFetcher,
 }
 
 /// Empties a slot and undoes its share of both gauges. All paths that clear a
@@ -91,7 +126,7 @@ impl PrefetchBuffer {
         file_ranges: HashMap<u64, Range<usize>>,
         prefetch_segments: usize,
         ftype: FileType,
-        ia_mgr: IaManager,
+        segment_fetcher: SegmentFetcher,
     ) -> Self {
         let mut window = Vec::with_capacity(prefetch_segments + 1);
         window.resize_with(prefetch_segments + 1, || Slot::Empty);
@@ -101,7 +136,7 @@ impl PrefetchBuffer {
             window,
             cursor: None,
             ftype,
-            ia_mgr,
+            segment_fetcher,
         }
     }
 
@@ -116,10 +151,14 @@ impl PrefetchBuffer {
         );
         let ident = self.segments[index];
         let ftype = self.ftype;
-        let ia_mgr = self.ia_mgr.clone();
-        self.window[slot] = Slot::InFlight(tokio::spawn(async move {
-            ia_mgr.fetch_segment(ident, ftype).await
-        }));
+        let segment_fetcher = self.segment_fetcher.clone();
+        // On the DFS runtime, like whole-file downloads: the merge keeps the
+        // compaction runtime's threads busy, and the fetch should not queue
+        // behind it.
+        let runtime = self.segment_fetcher.dfs.get_runtime();
+        self.window[slot] = Slot::InFlight(
+            runtime.spawn(async move { segment_fetcher.fetch_segment(ident, ftype).await }),
+        );
         ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
     }
 
@@ -157,9 +196,10 @@ impl PrefetchBuffer {
         let target_index = self.segment_index_of(file_id, off)?;
         match self.cursor {
             None => {
-                // Start from the seek target rather than the head of the level:
-                // a merge that begins mid-level must not download what precedes
-                // it. This is why there is no separate seek hook.
+                // Start from the first read, not the head of the level, so a
+                // merge that begins mid-level skips the tables before it.
+                // `ConcatIterator::seek` rewinds its target table first, so
+                // that read is the table's block 0.
                 self.cursor = Some(target_index);
                 for i in 0..self.window.len() {
                     self.spawn_fetch(target_index + i);
@@ -274,184 +314,397 @@ impl PrefetchBuffer {
     }
 }
 
-/// One per compaction. Hands out buffers to the files it opens; a buffer lives
-/// as long as the `PrefetchedFile`s reading from it.
-pub struct Prefetcher {
-    prefetch_segments: usize,
-    ia_mgr: IaManager,
+/// Every IA input of a compaction, opened once before admission so the
+/// reservation can use their real sizes.
+pub struct IaInputs {
+    files: HashMap<u64, Arc<dyn File>>,
+    /// The most segment bytes all read streams hold at once, summed over the
+    /// streams from `max_consecutive_segments_bytes`.
+    pub max_prefetched_bytes: u64,
+    /// Per level, the most one key's versions can take in the output builder:
+    /// the larger of a file's main-region estimate and its `old_kv_size`, max
+    /// over the level's files, summed over the levels.
+    pub max_sst_block_uncompressed: u64,
+    /// Largest single blob entry per blob table, summed over the tables.
+    pub max_blob_block: u64,
+    /// Main-region entries over every IA input SST, and the on-disk data bytes
+    /// they came from, which together give the inputs' entry density.
+    pub sst_entries: u64,
+    pub sst_data_size: u64,
+    /// Whether any IA input SST holds blob refs, whose full blob length
+    /// `old_kv_size` counts.
+    pub has_sst_with_blob_refs: bool,
 }
 
-impl Prefetcher {
-    pub fn new(ia_mgr: IaManager, prefetch_segments: usize) -> Self {
+impl IaInputs {
+    /// Stands in for the measured inputs before they are open: the IA input
+    /// files already drop out of the reservation's whole-read term while every
+    /// figure below counts as zero, which is what makes the pre-open figure a
+    /// lower bound on the measured one. `None` is the other thing entirely —
+    /// no input is read through IA, so the whole input is resident.
+    pub fn unmeasured() -> Self {
         Self {
+            files: HashMap::new(),
+            max_prefetched_bytes: 0,
+            max_sst_block_uncompressed: 0,
+            max_blob_block: 0,
+            sst_entries: 0,
+            sst_data_size: 0,
+            has_sst_with_blob_refs: false,
+        }
+    }
+
+    /// The opened input for `id`, or `None` when this id is read whole.
+    pub fn file(&self, id: u64) -> Option<&Arc<dyn File>> {
+        self.files.get(&id)
+    }
+}
+
+/// What one `open_*` call produced: its files, and what they add to the
+/// reservation figures.
+struct Opened {
+    files: Vec<Arc<dyn File>>,
+    /// `IaInputs::max_prefetched_bytes` over the buffers it built.
+    max_prefetched_bytes: u64,
+    /// Largest block over its files, in the unit its reservation term is
+    /// denominated in: uncompressed for SSTs, on-disk for blob tables, whose
+    /// entries are compressed on the way into the builder.
+    max_block: u64,
+    /// Main-region entries over its files and the on-disk data bytes they came
+    /// from. Zero for blob tables, which build no key filter.
+    entries: u64,
+    data_size: u64,
+    /// Whether any of its SSTs holds blob refs. False for blob tables.
+    has_blob_refs: bool,
+}
+
+/// Opens every IA input of this compaction and measures what the reservation
+/// needs, in the groups `CompactionRequest::ia_input_metas` gives. `None` when
+/// an input SST predates `old_kv_size`: its old blocks cannot be sized, so the
+/// caller reads every input whole and reserves `input_size * 2`.
+pub async fn open_inputs(
+    fetcher: &SegmentFetcher,
+    segment_size: u64,
+    prefetch_segments: usize,
+    req: &CompactionRequest,
+    opts: dfs::Options,
+) -> Result<Option<IaInputs>> {
+    let ia_metas = req.ia_input_metas();
+    warn_ids_without_input_meta(&ia_metas.ids_without_meta);
+    let mut files: HashMap<u64, Arc<dyn File>> = HashMap::new();
+    let mut max_prefetched_bytes = 0;
+    let mut max_sst_block_uncompressed: u64 = 0;
+    let mut max_blob_block = 0;
+    let mut sst_entries = 0;
+    let mut sst_data_size = 0;
+    let mut has_sst_with_blob_refs = false;
+    for metas in &ia_metas.sst_levels {
+        let opened =
+            match open_sst_level(fetcher, segment_size, prefetch_segments, metas, opts).await? {
+                Some(opened) => opened,
+                None => {
+                    info!("compaction input predates old_kv_size, reading every input whole";
+                        "tag" => req.get_tag());
+                    return Ok(None);
+                }
+            };
+        max_prefetched_bytes += opened.max_prefetched_bytes;
+        // Summed over levels: a level's files do not overlap, so a key is in at
+        // most one of them and one file's figure bounds what that key adds.
+        max_sst_block_uncompressed = max_sst_block_uncompressed.saturating_add(opened.max_block);
+        // The density is over every file: which level a key sat in says nothing
+        // about how dense the output is.
+        sst_entries += opened.entries;
+        sst_data_size += opened.data_size;
+        has_sst_with_blob_refs |= opened.has_blob_refs;
+        files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
+    }
+    if !ia_metas.blob_tables.is_empty() {
+        let opened = open_blob_tables(
+            fetcher,
+            segment_size,
             prefetch_segments,
-            ia_mgr,
-        }
+            &ia_metas.blob_tables,
+            opts,
+        )
+        .await?;
+        max_prefetched_bytes += opened.max_prefetched_bytes;
+        // One largest block per table, summed. A key's other large versions
+        // are bounded by the SST term instead, see `estimated_peak_memory`.
+        max_blob_block = opened.max_block;
+        files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
     }
+    Ok(Some(IaInputs {
+        files,
+        max_prefetched_bytes,
+        max_sst_block_uncompressed,
+        max_blob_block,
+        sst_entries,
+        sst_data_size,
+        has_sst_with_blob_refs,
+    }))
+}
 
-    fn new_buffer(
-        &self,
-        segments: Vec<FileSegmentIdent>,
-        file_ranges: HashMap<u64, Range<usize>>,
-        ftype: FileType,
-    ) -> Arc<Mutex<PrefetchBuffer>> {
+/// Reports ids that arrived with no `FileMeta` at all, which is the only signal
+/// that a request-building site missed its `input_files` entry: the id silently
+/// degrades to a whole-file download. Ids that carry a `FileMeta` but fail
+/// `can_use_ia_for_compaction`, such as a legacy `table_meta_off == 0`, are
+/// expected here and not reported.
+fn warn_ids_without_input_meta(ids_without_meta: &[u64]) {
+    if !ids_without_meta.is_empty() {
+        warn!("compaction level ids have no input file meta, reading them whole";
+            "ids" => ?ids_without_meta);
+    }
+}
+
+/// The most bytes one read stream holds at once. Its `PrefetchBuffer` keeps
+/// the segment being read and the next `prefetch_segments`, a window that
+/// slides forward over consecutive segments, so the heaviest run of
+/// `prefetch_segments + 1` consecutive segments bounds it. A hot key's old
+/// block is one segment as large as the block, and counts once per window:
+/// with 2, segments of 4, 4, 1600, 4, 4, 1600 MiB give 1608 MiB.
+fn max_consecutive_segments_bytes(segments: &[FileSegmentIdent], prefetch_segments: usize) -> u64 {
+    let sizes: Vec<u64> = segments.iter().map(|s| s.size()).collect();
+    // `windows` yields nothing when the stream is shorter than one window, and
+    // then every segment is resident at once.
+    sizes
+        .windows(prefetch_segments + 1)
+        .map(|window| window.iter().sum())
+        .max()
+        .unwrap_or_else(|| sizes.iter().sum())
+}
+
+/// All SSTs of one level share two buffers: new regions in one, old in the
+/// other. `files` is sorted by `FileMeta.smallest` internally. `None` when a
+/// file predates `old_kv_size`, see `open_inputs`.
+async fn open_sst_level(
+    fetcher: &SegmentFetcher,
+    segment_size: u64,
+    prefetch_segments: usize,
+    files: &[(u64, FileMeta)],
+    opts: dfs::Options,
+) -> Result<Option<Opened>> {
+    // Without this a columnar input reaches `sst_layout` and fails with a
+    // footer mismatch, which reads like a corrupt file rather than a
+    // routing bug.
+    if let Some((file_id, file_meta)) = files
+        .iter()
+        .find(|(_, meta)| meta.file_type != FileType::Sst)
+    {
+        return Err(Error::IaMgr(format!(
+            "prefetch: IA compaction supports SST inputs only, but file {file_id} is {:?}",
+            file_meta.file_type
+        )));
+    }
+    let mut files = files.to_vec();
+    files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
+    let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.as_ref()).await?;
+
+    let mut new_region = RegionSegments::default();
+    let mut old_region = RegionSegments::default();
+    let mut tails = Vec::with_capacity(files.len());
+    let mut max_block = 0;
+    let mut entries = 0;
+    let mut data_size = 0;
+    let mut has_blob_refs = false;
+    for ((file_id, file_meta), meta) in files.iter().zip(metas) {
+        let meta_off = file_meta.table_meta_off as u64;
+        let Some(layout) = sst_layout(*file_id, &meta, meta_off, segment_size)? else {
+            return Ok(None);
+        };
+        let new_region_end = layout.new_region_end;
+        max_block = max_block.max(layout.max_block_uncompressed);
+        entries += layout.entries;
+        data_size += layout.data_size;
+        has_blob_refs |= layout.has_blob_refs;
+        let offsets = &layout.segments.offsets;
+        // The two regions are physically disjoint and `footer.data_len()` is
+        // an explicit boundary, so the split is exact.
+        let split = offsets.partition_point(|&off| off <= new_region_end);
+        new_region.push(*file_id, &offsets[..split]);
+        if split < offsets.len() {
+            // Start one back so the shared boundary opens the first old segment.
+            old_region.push(*file_id, &offsets[split - 1..]);
+        }
+        tails.push((*file_id, meta_off, meta, new_region_end));
+    }
+    let (files, max_prefetched_bytes) =
+        sst_level_files(fetcher, prefetch_segments, new_region, old_region, tails);
+    Ok(Some(Opened {
+        files,
+        max_prefetched_bytes,
+        max_block,
+        entries,
+        data_size,
+        has_blob_refs,
+    }))
+}
+
+/// One region's segment list across a level's files, before it becomes a
+/// buffer.
+#[derive(Default)]
+struct RegionSegments {
+    segments: Vec<FileSegmentIdent>,
+    ranges: HashMap<u64, Range<usize>>,
+}
+
+impl RegionSegments {
+    fn push(&mut self, file_id: u64, offsets: &[u64]) {
+        push_segments(file_id, offsets, &mut self.segments, &mut self.ranges);
+    }
+}
+
+/// Builds a level's two shared buffers and one `PrefetchedFile` per input
+/// over them. `tails` holds each file's id, meta offset, meta tail and main
+/// region end. Returns the files and both buffers' largest segments sum.
+fn sst_level_files(
+    fetcher: &SegmentFetcher,
+    prefetch_segments: usize,
+    new_region: RegionSegments,
+    old_region: RegionSegments,
+    tails: Vec<(u64, u64, Bytes, u64)>,
+) -> (Vec<Arc<dyn File>>, u64) {
+    // The shared boundary segment counts in both buffers: each holds its own
+    // copy of it.
+    let max_prefetched_bytes =
+        max_consecutive_segments_bytes(&new_region.segments, prefetch_segments)
+            + max_consecutive_segments_bytes(&old_region.segments, prefetch_segments);
+    let new_buffer = Arc::new(Mutex::new(PrefetchBuffer::new(
+        new_region.segments,
+        new_region.ranges,
+        prefetch_segments,
+        FileType::Sst,
+        fetcher.clone(),
+    )));
+    // Skip the old-region buffer entirely when no input has an old region.
+    let old_buffer = (!old_region.segments.is_empty()).then(|| {
         Arc::new(Mutex::new(PrefetchBuffer::new(
-            segments,
-            file_ranges,
-            self.prefetch_segments,
-            ftype,
-            self.ia_mgr.clone(),
+            old_region.segments,
+            old_region.ranges,
+            prefetch_segments,
+            FileType::Sst,
+            fetcher.clone(),
         )))
-    }
-
-    /// All SSTs of one level share two buffers: new regions in one, old in the
-    /// other. `files` is sorted by `FileMeta.smallest` internally, so callers
-    /// do not have to pre-sort.
-    pub async fn open_sst_level(
-        &self,
-        files: &[(u64, FileMeta)],
-        opts: dfs::Options,
-        dfs: &dyn Dfs,
-    ) -> Result<Vec<Arc<dyn File>>> {
-        // Without this a columnar input reaches `sst_layout` and fails with a
-        // footer mismatch, which reads like a corrupt file rather than a
-        // routing bug.
-        if let Some((file_id, file_meta)) = files
-            .iter()
-            .find(|(_, meta)| meta.file_type != FileType::Sst)
-        {
-            return Err(Error::IaMgr(format!(
-                "prefetch: IA compaction supports SST inputs only, but file {file_id} is {:?}",
-                file_meta.file_type
-            )));
-        }
-        let mut files = files.to_vec();
-        files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
-        let metas = download_metas(&files, FileType::Sst, opts, dfs).await?;
-
-        let segment_size = self.ia_mgr.segment_size() as u64;
-        let mut new_segments = vec![];
-        let mut new_ranges = HashMap::new();
-        let mut old_segments = vec![];
-        let mut old_ranges = HashMap::new();
-        let mut opened = Vec::with_capacity(files.len());
-
-        for ((file_id, file_meta), meta) in files.iter().zip(metas) {
-            let meta_off = file_meta.table_meta_off as u64;
-            let (offsets, new_region_end) = sst_layout(*file_id, &meta, meta_off, segment_size)?;
-            // The two regions are physically disjoint and `footer.data_len()` is
-            // an explicit boundary, so the split is exact.
-            let split = offsets.partition_point(|&off| off <= new_region_end);
-            push_segments(
-                *file_id,
-                &offsets[..split],
-                &mut new_segments,
-                &mut new_ranges,
-            );
-            if split < offsets.len() {
-                // Start one back so the shared boundary opens the first old segment.
-                push_segments(
-                    *file_id,
-                    &offsets[split - 1..],
-                    &mut old_segments,
-                    &mut old_ranges,
-                );
-            }
-            opened.push((*file_id, meta_off, meta, new_region_end));
-        }
-
-        let new_buffer = self.new_buffer(new_segments, new_ranges, FileType::Sst);
-        // Skip the old-region buffer entirely when no input has an old region.
-        let old_buffer = (!old_segments.is_empty())
-            .then(|| self.new_buffer(old_segments, old_ranges, FileType::Sst));
-
-        Ok(opened
-            .into_iter()
-            .map(|(file_id, meta_off, meta, new_region_end)| {
-                let mut buffers = vec![new_buffer.clone()];
-                buffers.extend(old_buffer.clone());
-                Arc::new(PrefetchedFile {
-                    buffers,
-                    new_region_end,
-                    file_id,
-                    size: meta_off + meta.len() as u64,
-                    meta_off,
-                    meta,
-                }) as Arc<dyn File>
-            })
-            .collect())
-    }
-
-    /// One buffer per blob table: a blob table's entries are written in key
-    /// order by the merge loop, so each table is read forward on its own.
-    pub async fn open_blob_tables(
-        &self,
-        files: &[(u64, FileMeta)],
-        opts: dfs::Options,
-        dfs: &dyn Dfs,
-    ) -> Result<Vec<Arc<dyn File>>> {
-        // Guard against non-Blob inputs; otherwise footer parsing fails with a
-        // misleading "footer not match" rather than a routing error.
-        if let Some((file_id, file_meta)) = files
-            .iter()
-            .find(|(_, meta)| meta.file_type != FileType::Blob)
-        {
-            return Err(Error::IaMgr(format!(
-                "prefetch: IA compaction supports Blob inputs only here, but file {file_id} \
-                 is {:?}",
-                file_meta.file_type
-            )));
-        }
-        let metas = download_metas(files, FileType::Blob, opts, dfs).await?;
-        let segment_size = self.ia_mgr.segment_size() as u64;
-        let mut opened = Vec::with_capacity(files.len());
-
-        for ((file_id, file_meta), meta) in files.iter().zip(metas) {
-            let meta_off = file_meta.table_meta_off as u64;
-            let meta_file = InMemFile::new(*file_id, meta.clone());
-            let footer_data = meta_file.read_footer(BlobTable::footer_size())?;
-            let mut footer = BlobFooter::default();
-            footer.unmarshal(&footer_data);
-            if !footer.is_match() {
-                return Err(Error::IaMgr(format!(
-                    "prefetch: blob table {file_id} footer not match"
-                )));
-            }
-            if meta_off != footer.index_offset as u64 {
-                return Err(Error::IaMgr(format!(
-                    "prefetch: blob table {file_id} meta offset {meta_off} does not match \
-                     footer {}",
-                    footer.index_offset
-                )));
-            }
-            let offsets = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
-            let mut segments = vec![];
-            let mut ranges = HashMap::new();
-            push_segments(*file_id, &offsets, &mut segments, &mut ranges);
-            let size = meta_off + meta.len() as u64;
-            opened.push(Arc::new(PrefetchedFile {
-                buffers: vec![self.new_buffer(segments, ranges, FileType::Blob)],
-                // A blob table has one region, so every offset routes to it.
-                new_region_end: u64::MAX,
-                file_id: *file_id,
-                size,
+    });
+    let files = tails
+        .into_iter()
+        .map(|(file_id, meta_off, meta, new_region_end)| {
+            let mut buffers = vec![new_buffer.clone()];
+            buffers.extend(old_buffer.clone());
+            Arc::new(PrefetchedFile {
+                buffers,
+                new_region_end,
+                file_id,
+                size: meta_off + meta.len() as u64,
                 meta_off,
                 meta,
-            }) as Arc<dyn File>);
-        }
-        Ok(opened)
-    }
+            }) as Arc<dyn File>
+        })
+        .collect();
+    (files, max_prefetched_bytes)
 }
 
-/// Parses an SST's meta tail and returns its segment boundaries plus the offset
-/// where the new region ends. The new region's boundaries run up to and
-/// including that offset; the old region's follow.
+/// One buffer per blob table: a blob table's entries are written in key
+/// order by the merge loop, so each table is read forward on its own.
+async fn open_blob_tables(
+    fetcher: &SegmentFetcher,
+    segment_size: u64,
+    prefetch_segments: usize,
+    files: &[(u64, FileMeta)],
+    opts: dfs::Options,
+) -> Result<Opened> {
+    // Guard against non-Blob inputs; otherwise footer parsing fails with a
+    // misleading "footer not match" rather than a routing error.
+    if let Some((file_id, file_meta)) = files
+        .iter()
+        .find(|(_, meta)| meta.file_type != FileType::Blob)
+    {
+        return Err(Error::IaMgr(format!(
+            "prefetch: IA compaction supports Blob inputs only here, but file {file_id} \
+             is {:?}",
+            file_meta.file_type
+        )));
+    }
+    let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.as_ref()).await?;
+    let mut opened = Vec::with_capacity(files.len());
+    let mut max_prefetched_bytes = 0;
+    let mut max_block = 0;
+
+    for ((file_id, file_meta), meta) in files.iter().zip(metas) {
+        let meta_off = file_meta.table_meta_off as u64;
+        let meta_file = InMemFile::new(*file_id, meta.clone());
+        let footer_data = meta_file.read_footer(BlobTable::footer_size())?;
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(&footer_data);
+        if !footer.is_match() {
+            return Err(Error::IaMgr(format!(
+                "prefetch: blob table {file_id} footer not match"
+            )));
+        }
+        if meta_off != footer.index_offset as u64 {
+            return Err(Error::IaMgr(format!(
+                "prefetch: blob table {file_id} meta offset {meta_off} does not match \
+                 footer {}",
+                footer.index_offset
+            )));
+        }
+        let layout = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
+        max_block += layout.max_block_size;
+        let mut segments = vec![];
+        let mut ranges = HashMap::new();
+        push_segments(*file_id, &layout.offsets, &mut segments, &mut ranges);
+        max_prefetched_bytes += max_consecutive_segments_bytes(&segments, prefetch_segments);
+        let size = meta_off + meta.len() as u64;
+        opened.push(Arc::new(PrefetchedFile {
+            buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
+                segments,
+                ranges,
+                prefetch_segments,
+                FileType::Blob,
+                fetcher.clone(),
+            )))],
+            // A blob table has one region, so every offset routes to it.
+            new_region_end: u64::MAX,
+            file_id: *file_id,
+            size,
+            meta_off,
+            meta,
+        }) as Arc<dyn File>);
+    }
+    Ok(Opened {
+        files: opened,
+        max_prefetched_bytes,
+        max_block,
+        entries: 0,
+        data_size: 0,
+        has_blob_refs: false,
+    })
+}
+
+/// One input SST's prefetch layout and what it adds to the reservation.
+struct SstLayout {
+    segments: SegmentOffsets,
+    /// Where the new region ends. Its boundaries run up to and including this
+    /// offset; the old region's follow.
+    new_region_end: u64,
+    /// Its largest block, in the uncompressed bytes the output builder holds.
+    max_block_uncompressed: u64,
+    /// Its main-region entries and the on-disk data bytes they came from.
+    entries: u64,
+    data_size: u64,
+    /// Whether it holds blob refs (`in_use_total_blob_size > 0`).
+    has_blob_refs: bool,
+}
+
+/// Parses an SST's meta tail into its prefetch layout and its reservation
+/// figures; the tail holds both the index and the properties. `None` when the
+/// file predates `old_kv_size`.
 fn sst_layout(
     file_id: u64,
     meta: &Bytes,
     meta_off: u64,
     segment_size: u64,
-) -> Result<(Vec<u64>, u64)> {
+) -> Result<Option<SstLayout>> {
     let meta_file = InMemFile::new(file_id, meta.clone());
     let footer_data = meta_file.read_footer(SsTable::footer_size())?;
     let mut footer = sstable::Footer::default();
@@ -469,8 +722,53 @@ fn sst_layout(
             footer.meta_offset()
         )));
     }
-    let offsets = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
-    Ok((offsets, footer.data_len() as u64))
+    let table_size = meta_off as usize + meta.len();
+    // `properties_len` and the index lengths are unchecked subtractions on the
+    // footer's offsets, so a truncated tail would panic or ask for a huge read.
+    footer.validate_offsets(table_size)?;
+    let props = sstable::read_sizing_properties(&meta_file, meta_off, &footer, table_size)?;
+    let Some(old_kv_size) = props.old_kv_size else {
+        return Ok(None);
+    };
+    let segments = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
+    // A key's versions share the key as the old block's common prefix, so each
+    // costs 16 bytes of framing there while `old_kv_size` counts the whole key.
+    // The region's total bounds its block for keys of 16+ bytes; every TiDB
+    // key is (a row key is 19).
+    let main = uncompressed_block_size(segments.max_block_size, &props, footer.data_len() as u64);
+    Ok(Some(SstLayout {
+        max_block_uncompressed: main.max(old_kv_size),
+        segments,
+        new_region_end: footer.data_len() as u64,
+        entries: props.entries.into(),
+        // Main region on both sides of the density: `entries` counts only the
+        // main region, so including the old region's bytes would dilute it by
+        // the old-region ratio.
+        data_size: footer.data_len() as u64,
+        has_blob_refs: props.in_use_total_blob_size > 0,
+    }))
+}
+
+/// The largest main-region block in the uncompressed bytes the output builder
+/// holds, from the main region's `kv_size` ratio. Floored at the 2x this term
+/// used to guess; a blob-bearing file's `kv_size` counts the blob, not the
+/// 20-byte ref, so it takes the 2x too. The old region is bounded by
+/// `old_kv_size` in `sst_layout`.
+fn uncompressed_block_size(
+    max_block_size: u64,
+    props: &sstable::SizingProperties,
+    data_len: u64,
+) -> u64 {
+    let guessed = max_block_size.saturating_mul(2);
+    match props.kv_size {
+        Some(kv_size) if data_len > 0 && props.in_use_total_blob_size == 0 => {
+            let uncompressed = (u128::from(max_block_size) * u128::from(kv_size))
+                .div_ceil(u128::from(data_len))
+                .min(u128::from(u64::MAX)) as u64;
+            uncompressed.max(guessed)
+        }
+        _ => guessed,
+    }
 }
 
 /// Downloads every file's meta tail concurrently. This is the fixed cost paid
@@ -620,20 +918,12 @@ impl File for PrefetchedFile {
     }
 }
 
+/// A fetcher over `fs` with more permits than any test has segments in flight,
+/// so no test ever waits on one. Zero permits would hang instead of failing,
+/// which is why the count lives here and not at every call site.
 #[cfg(test)]
-pub(crate) fn new_uncached_manager_for_test(
-    fs: Arc<dyn Dfs>,
-    segment_size: i64,
-    runtime: &tokio::runtime::Runtime,
-) -> IaManager {
-    let opts = IaConfig {
-        mode: Some(IaMode::Uncached),
-        segment_size,
-        ..Default::default()
-    }
-    .to_manager_options_uncached()
-    .unwrap();
-    IaManager::new_uncached(opts, fs, runtime.handle().clone().into()).unwrap()
+pub(crate) fn new_segment_fetcher_for_test(fs: Arc<dyn Dfs>) -> SegmentFetcher {
+    SegmentFetcher::new(fs, 8)
 }
 
 /// Serializes tests that assert on the process-global prefetch metrics.
@@ -654,7 +944,6 @@ mod tests {
 
     use cloud_encryption::EncryptionState;
     use futures::FutureExt;
-    use tikv_util::config::ReadableSize;
 
     use super::*;
     use crate::{
@@ -670,12 +959,12 @@ mod tests {
     const SEGMENT_SIZE: i64 = 16;
     const FILE_ID: u64 = 7;
 
-    fn uncached_manager(runtime: &tokio::runtime::Runtime, data: Bytes) -> IaManager {
+    fn fetcher_over(runtime: &tokio::runtime::Runtime, data: Bytes) -> SegmentFetcher {
         let fs = Arc::new(InMemFs::new());
         runtime
             .block_on(fs.create(FILE_ID, data, dfs::Options::default()))
             .unwrap();
-        new_uncached_manager_for_test(fs, SEGMENT_SIZE, runtime)
+        new_segment_fetcher_for_test(fs)
     }
 
     /// Four 16-byte segments over a 64-byte file.
@@ -687,9 +976,15 @@ mod tests {
         (segments, ranges)
     }
 
-    fn buffer_with(prefetch_segments: usize, ia_mgr: IaManager) -> PrefetchBuffer {
+    fn buffer_with(prefetch_segments: usize, segment_fetcher: SegmentFetcher) -> PrefetchBuffer {
         let (segments, ranges) = four_segments();
-        PrefetchBuffer::new(segments, ranges, prefetch_segments, FileType::Sst, ia_mgr)
+        PrefetchBuffer::new(
+            segments,
+            ranges,
+            prefetch_segments,
+            FileType::Sst,
+            segment_fetcher,
+        )
     }
 
     fn test_data() -> Bytes {
@@ -710,9 +1005,9 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             let first = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&first[..], &[0, 1, 2, 3]);
             assert_eq!(buffer.window.len(), 2);
@@ -729,9 +1024,9 @@ mod tests {
     fn test_second_read_inside_one_segment_does_not_refetch() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(0, ia_mgr.clone());
+            let mut buffer = buffer_with(0, fetcher.clone());
             let first_read = buffer.read(FILE_ID, 0, 4).await.unwrap();
             let second_read = buffer.read(FILE_ID, 8, 4).await.unwrap();
             assert_eq!(&first_read[..], &[0, 1, 2, 3]);
@@ -744,9 +1039,9 @@ mod tests {
     fn test_forward_skip_succeeds_and_refills() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID, 0, 1).await.unwrap();
             // Jump two segments ahead in one read: normal when a seek lands past
             // the tables the merge already finished with.
@@ -762,9 +1057,9 @@ mod tests {
     fn test_backward_read_is_an_error() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID, 32, 4).await.unwrap();
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
@@ -779,9 +1074,9 @@ mod tests {
     fn test_read_across_segments_is_an_error() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(2, ia_mgr.clone());
+            let mut buffer = buffer_with(2, fetcher.clone());
             let err = buffer.read(FILE_ID, 8, 40).await.unwrap_err();
             assert!(
                 err.to_string().contains("crosses a segment boundary"),
@@ -795,9 +1090,9 @@ mod tests {
     fn test_consuming_a_finished_fetch_is_not_a_late_prefetch() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
             buffer.spawn_fetch(0);
             // Wait until the fetch has finished but is still unconsumed.
@@ -825,10 +1120,10 @@ mod tests {
     fn test_wasted_bytes_skips_read_and_never_fetched_segments() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
             // Ring of 2: window is {0, 1} after the first read.
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap();
             let before = ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
             // Stepping to the next segment skips nothing: segment 0 was read.
@@ -850,7 +1145,7 @@ mod tests {
 
             // Ring of 1: jump from segment 0 straight to 3. Segments 1 and 2
             // were never fetched, segment 0 was read, so nothing is wasted.
-            let mut buffer = buffer_with(0, ia_mgr.clone());
+            let mut buffer = buffer_with(0, fetcher.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap();
             let before = ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
             buffer.read(FILE_ID, 48, 4).await.unwrap();
@@ -867,11 +1162,10 @@ mod tests {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // No file in the store, so every fetch fails.
-        let ia_mgr =
-            new_uncached_manager_for_test(Arc::new(InMemFs::new()), SEGMENT_SIZE, &runtime);
+        let fetcher = new_segment_fetcher_for_test(Arc::new(InMemFs::new()));
         runtime.block_on(async {
             let before = ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get();
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             drop(buffer);
             assert_eq!(
@@ -886,7 +1180,7 @@ mod tests {
     fn test_out_of_range_reads_error_instead_of_panicking() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
             // `size` is `meta_off + meta.len()`, the same rule `open_sst_level` uses.
             let file = PrefetchedFile {
@@ -906,7 +1200,7 @@ mod tests {
             assert_eq!(file.read_async(85, 5).await.unwrap().len(), 5);
 
             // A buffer rejects files it does not hold and offsets past the end.
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID + 1, 0, 4).await.unwrap_err();
             buffer.read(FILE_ID, 64, 4).await.unwrap_err();
             // A read running past the last segment is an error, not a panic.
@@ -937,7 +1231,7 @@ mod tests {
         runtime
             .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
             .unwrap();
-        let ia_mgr = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let fetcher = new_segment_fetcher_for_test(fs.clone());
 
         runtime.block_on(async {
             let file_meta = FileMeta {
@@ -950,13 +1244,19 @@ mod tests {
                 table_meta_off: res.meta_offset,
                 snap_version: None,
             };
-            let prefetcher = Prefetcher::new(ia_mgr, 2);
-            let file = prefetcher
-                .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
+            let file = open_sst_level(
+                &fetcher,
+                SEGMENT_SIZE as u64,
+                2,
+                &[(sst_id, file_meta)],
+                dfs::Options::default(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .files
+            .pop()
+            .unwrap();
             assert!(!file.is_sync(), "IA inputs must route to async reads");
 
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
@@ -978,9 +1278,9 @@ mod tests {
     fn test_read_refetches_an_empty_slot_on_demand() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             // Cursor parked on segment 0 with nothing spawned.
             buffer.cursor = Some(0);
             let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
@@ -992,9 +1292,9 @@ mod tests {
     fn test_cancelled_fetch_surfaces_as_an_error_not_a_hang() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
             // Plant a fetch that never finishes: a real one can complete before
             // `abort()` lands, which would make this test race.
@@ -1023,7 +1323,7 @@ mod tests {
                 dfs::Options::default(),
             ))
             .unwrap();
-        let ia_mgr = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let fetcher = new_segment_fetcher_for_test(fs.clone());
         runtime.block_on(async {
             let file_meta = FileMeta {
                 cf: 0,
@@ -1032,16 +1332,16 @@ mod tests {
                 table_meta_off: 64,
                 ..Default::default()
             };
-            let prefetcher = Prefetcher::new(ia_mgr.clone(), 1);
-            let err = prefetcher
-                .open_sst_level(
-                    &[(FILE_ID, file_meta.clone())],
-                    dfs::Options::default(),
-                    fs.as_ref(),
-                )
-                .await
-                .err()
-                .unwrap();
+            let err = open_sst_level(
+                &fetcher,
+                SEGMENT_SIZE as u64,
+                1,
+                &[(FILE_ID, file_meta.clone())],
+                dfs::Options::default(),
+            )
+            .await
+            .err()
+            .unwrap();
             assert!(
                 err.to_string().contains("footer not match"),
                 "unexpected error: {}",
@@ -1052,15 +1352,16 @@ mod tests {
                 file_type: FileType::Blob,
                 ..file_meta
             };
-            let err = prefetcher
-                .open_blob_tables(
-                    &[(FILE_ID, blob_meta)],
-                    dfs::Options::default(),
-                    fs.as_ref(),
-                )
-                .await
-                .err()
-                .unwrap();
+            let err = open_blob_tables(
+                &fetcher,
+                SEGMENT_SIZE as u64,
+                1,
+                &[(FILE_ID, blob_meta)],
+                dfs::Options::default(),
+            )
+            .await
+            .err()
+            .unwrap();
             assert!(
                 err.to_string().contains("footer not match"),
                 "unexpected error: {}",
@@ -1073,14 +1374,19 @@ mod tests {
     fn test_prefetched_file_remaining_file_trait_methods() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let prefetcher = Prefetcher::new(ia_mgr.clone(), 1);
             // The data region below `meta_off` routes through a buffer over the
             // whole 64-byte file; the meta tail is served from the copy.
             let (segments, ranges) = four_segments();
             let file = Arc::new(PrefetchedFile {
-                buffers: vec![prefetcher.new_buffer(segments, ranges, FileType::Sst)],
+                buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
+                    segments,
+                    ranges,
+                    1,
+                    FileType::Sst,
+                    fetcher.clone(),
+                )))],
                 new_region_end: u64::MAX,
                 file_id: FILE_ID,
                 size: 84,
@@ -1105,28 +1411,12 @@ mod tests {
     }
 
     #[test]
-    fn test_uncached_manager_rejects_cached_entry_points() {
-        let _serial = metrics_test_lock();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
-        let err = runtime
-            .block_on(ia_mgr.flush_tasks(Duration::from_secs(1)))
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("unavailable on an uncached IA manager"),
-            "unexpected error: {}",
-            err
-        );
-    }
-
-    #[test]
     fn test_drop_aborts_inflight_fetches() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let ia_mgr = uncached_manager(&runtime, test_data());
+        let fetcher = fetcher_over(&runtime, test_data());
         runtime.block_on(async {
-            let mut buffer = buffer_with(1, ia_mgr.clone());
+            let mut buffer = buffer_with(1, fetcher.clone());
             buffer.cursor = Some(0);
             buffer.spawn_fetch(0);
             let Slot::InFlight(handle) = &buffer.window[0] else {
@@ -1174,7 +1464,7 @@ mod tests {
         runtime
             .block_on(fs.create(sst_id, Bytes::from(buf), dfs::Options::default()))
             .unwrap();
-        let ia_mgr = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let fetcher = new_segment_fetcher_for_test(fs.clone());
         runtime.block_on(async {
             let file_meta = FileMeta {
                 cf: WRITE_CF as i8,
@@ -1183,11 +1473,15 @@ mod tests {
                 table_meta_off: res.meta_offset + 1,
                 ..Default::default()
             };
-            let prefetcher = Prefetcher::new(ia_mgr, 2);
-            let err = prefetcher
-                .open_sst_level(&[(sst_id, file_meta)], dfs::Options::default(), fs.as_ref())
-                .await
-                .err();
+            let err = open_sst_level(
+                &fetcher,
+                SEGMENT_SIZE as u64,
+                2,
+                &[(sst_id, file_meta)],
+                dfs::Options::default(),
+            )
+            .await
+            .err();
             assert!(
                 matches!(&err, Some(Error::IaMgr(msg)) if msg.contains("does not match footer")),
                 "unexpected result: {:?}",
@@ -1200,7 +1494,7 @@ mod tests {
     fn test_open_sst_level_rejects_non_sst_input() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
-        let ia_mgr = new_uncached_manager_for_test(fs.clone(), SEGMENT_SIZE, &runtime);
+        let fetcher = new_segment_fetcher_for_test(fs.clone());
         let file_meta = FileMeta {
             cf: WRITE_CF as i8,
             level: 1,
@@ -1209,11 +1503,15 @@ mod tests {
             ..Default::default()
         };
         runtime.block_on(async {
-            let prefetcher = Prefetcher::new(ia_mgr, 2);
-            let err = prefetcher
-                .open_sst_level(&[(51, file_meta)], dfs::Options::default(), fs.as_ref())
-                .await
-                .err();
+            let err = open_sst_level(
+                &fetcher,
+                SEGMENT_SIZE as u64,
+                2,
+                &[(51, file_meta)],
+                dfs::Options::default(),
+            )
+            .await
+            .err();
             assert!(
                 matches!(&err, Some(Error::IaMgr(msg))
                     if msg.contains("SST inputs only") && msg.contains("Columnar")),
@@ -1224,46 +1522,195 @@ mod tests {
     }
 
     #[test]
-    fn test_fetch_segment_ignores_remote_read_throttle() {
+    fn test_fetch_segment_reads_the_range_and_counts_the_bytes() {
         let _serial = metrics_test_lock();
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
 
         const SEGMENT_SIZE: u64 = 64 * 1024;
         let fs = Arc::new(InMemFs::new());
         runtime
             .block_on(fs.create(
                 1,
-                Bytes::from(vec![0u8; SEGMENT_SIZE as usize]),
+                Bytes::from(vec![0u8; 2 * SEGMENT_SIZE as usize]),
                 dfs::Options::default().with_type(FileType::Sst),
             ))
             .unwrap();
 
-        let mgr = new_uncached_manager_for_test(fs, SEGMENT_SIZE as i64, &runtime);
-        // Lower the remote-read cap to 1 KiB/s; the old throttle would have
-        // slept ~64 s on a 64 KiB segment, far beyond the 2 s timeout below.
-        mgr.update_remote_read_rate_limit(ReadableSize::kb(1));
-
-        let ident = FileSegmentIdent::new(1, 0, SEGMENT_SIZE);
+        let fetcher = new_segment_fetcher_for_test(fs);
+        let ident = FileSegmentIdent::new(1, SEGMENT_SIZE, 2 * SEGMENT_SIZE);
         let before = ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get();
 
-        runtime.block_on(async {
-            tokio::time::timeout(
-                Duration::from_secs(2),
-                mgr.fetch_segment(ident, FileType::Sst),
-            )
-            .await
-            .expect("fetch_segment must not be throttled by remote-read limiter")
+        let data = runtime
+            .block_on(fetcher.fetch_segment(ident, FileType::Sst))
             .unwrap();
-        });
 
+        assert_eq!(data.len(), SEGMENT_SIZE as usize);
         assert_eq!(
             ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get(),
             before + SEGMENT_SIZE,
         );
+    }
+
+    /// The reservation is denominated in what the output builder holds, so a
+    /// well-compressing input has to measure far above its on-disk block. A
+    /// measured ratio never lowers the term below the 2x it used to guess, and
+    /// a blob-bearing file's `kv_size` is not a ratio at all.
+    #[test]
+    fn test_uncompressed_block_size_applies_each_files_own_ratio() {
+        let props = |kv_size: Option<u64>, blob: u64| sstable::SizingProperties {
+            kv_size,
+            old_kv_size: None,
+            entries: 0,
+            in_use_total_blob_size: blob,
+        };
+        assert_eq!(
+            uncompressed_block_size(1000, &props(Some(10_000), 0), 1_000),
+            10_000
+        );
+        // Rounded up, never down.
+        assert_eq!(
+            uncompressed_block_size(1000, &props(Some(10_001), 0), 1_000),
+            10_001
+        );
+        assert_eq!(uncompressed_block_size(3, &props(Some(10), 0), 3), 10);
+        // `kv_size` leaves out the per-entry framing, so an incompressible
+        // file measures a ratio just under one; the 2x floor holds.
+        assert_eq!(
+            uncompressed_block_size(1000, &props(Some(990), 0), 1_000),
+            2_000
+        );
+        assert_eq!(uncompressed_block_size(1000, &props(None, 0), 1_000), 2_000);
+        assert_eq!(
+            uncompressed_block_size(1000, &props(Some(10_000), 0), 0),
+            2_000
+        );
+        assert_eq!(
+            uncompressed_block_size(1000, &props(Some(10_000_000), 1), 1_000),
+            2_000
+        );
+    }
+
+    /// A window slides over consecutive segments, so two huge segments far
+    /// apart are never resident together, while adjacent ones are.
+    #[test]
+    fn test_max_consecutive_segments_bytes_follows_the_sliding_window() {
+        const MIB: u64 = 1024 * 1024;
+        let segments_of = |sizes_mib: &[u64]| {
+            let mut off = 0;
+            sizes_mib
+                .iter()
+                .map(|size_mib| {
+                    let ident = FileSegmentIdent::new(1, off, off + size_mib * MIB);
+                    off += size_mib * MIB;
+                    ident
+                })
+                .collect::<Vec<_>>()
+        };
+        let apart = segments_of(&[4, 4, 1600, 4, 4, 1600]);
+        assert_eq!(max_consecutive_segments_bytes(&apart, 2), 1608 * MIB);
+        let adjacent = segments_of(&[4, 1600, 1600, 4]);
+        assert_eq!(max_consecutive_segments_bytes(&adjacent, 2), 3204 * MIB);
+        // Fewer segments than slots: every segment is resident at once.
+        assert_eq!(max_consecutive_segments_bytes(&apart[..2], 2), 8 * MIB);
+        assert_eq!(max_consecutive_segments_bytes(&[], 2), 0);
+    }
+
+    /// Builds an LZ4 SST of TiDB-shaped 19-byte row keys in which row 500 has
+    /// 2000 identical 1 KiB versions. Returns its layout and the bytes that
+    /// row's old versions take in the old block's own encoding. Every other row
+    /// has `other_versions` incompressible versions; row 0 is a blob ref when
+    /// `with_blob_ref` is set.
+    fn layout_with_hot_row(other_versions: u64, with_blob_ref: bool) -> (SstLayout, u64) {
+        use crate::table::{ChecksumType, LZ4_COMPRESSION, blobtable::BlobRef, sstable::Builder};
+
+        const HOT_VERSIONS: u64 = 2000;
+        const VALUE_LEN: usize = 1024;
+        let sst_id = 61;
+        let row_key = |row: usize| format!("t{:08}_r{:08}", 1, row);
+        let hot_key = row_key(500);
+        let mut builder = Builder::new(
+            sst_id,
+            4096,
+            LZ4_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        // xorshift noise: deterministic, and incompressible for LZ4.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise = || -> Vec<u8> {
+            (0..VALUE_LEN)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    seed as u8
+                })
+                .collect()
+        };
+        let mut hot_old_block_bytes = 0;
+        for i in 0..1000 {
+            let key = row_key(i);
+            let is_hot = key == hot_key;
+            let versions = if is_hot { HOT_VERSIONS } else { other_versions };
+            for version in (1..=versions).rev() {
+                let payload = if is_hot {
+                    vec![b'x'; VALUE_LEN]
+                } else {
+                    noise()
+                };
+                // Per old entry: offset 4, key suffix length 2 (the suffix is
+                // empty, all versions share the key as prefix), meta 1,
+                // version 8, user meta length 1, user meta 1, then the value.
+                if is_hot && version < versions {
+                    hot_old_block_bytes += (4 + 2 + 1 + 8 + 1 + 1 + VALUE_LEN) as u64;
+                }
+                let value_buf = Value::encode_buf(0u8, &[0], version, &payload);
+                let mut value = Value::decode(value_buf.as_slice());
+                let blob_ref = (with_blob_ref && i == 0).then(|| {
+                    value.set_blob_ref();
+                    BlobRef::new(7, 0, VALUE_LEN as u32, VALUE_LEN as u32)
+                });
+                builder
+                    .add(InnerKey::from_inner_buf(key.as_bytes()), &value, blob_ref)
+                    .unwrap();
+            }
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        let data = Bytes::from(buf);
+        let meta_off = res.meta_offset as u64;
+        let layout = sst_layout(
+            sst_id,
+            &data.slice(meta_off as usize..),
+            meta_off,
+            SEGMENT_SIZE as u64,
+        )
+        .unwrap()
+        .unwrap();
+        (layout, hot_old_block_bytes)
+    }
+
+    /// The output builder holds a key's old versions uncompressed until the key
+    /// ends, so a hot row's block must be covered however the rest of the file
+    /// compresses: alone, beside other rows' incompressible history, and in a
+    /// file whose blob refs make `kv_size` useless as a ratio.
+    #[rstest::rstest]
+    #[case::only_the_hot_row(1, false)]
+    #[case::mixed_old_region(2, false)]
+    #[case::blob_ref_in_the_file(1, true)]
+    fn test_sst_layout_bounds_a_hot_rows_old_block(
+        #[case] other_versions: u64,
+        #[case] with_blob_ref: bool,
+    ) {
+        let (layout, hot_old_block_bytes) = layout_with_hot_row(other_versions, with_blob_ref);
+        assert!(
+            layout.max_block_uncompressed >= hot_old_block_bytes,
+            "estimate {} is below the hot row's old block {}",
+            layout.max_block_uncompressed,
+            hot_old_block_bytes
+        );
+        assert_eq!(layout.has_blob_refs, with_blob_ref);
     }
 }

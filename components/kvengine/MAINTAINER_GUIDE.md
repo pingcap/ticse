@@ -971,42 +971,29 @@ Why:
 
 ### 16.6 IA Compaction Inputs (`compaction/prefetch.rs`)
 
-A remote compaction can read eligible inputs by IA segment instead of
-loading each file whole. It covers the three merge shapes, L0, L1Plus and
-Major. The in-place rewrites (`destroy_range`, `truncate_ts`,
-`trim_over_bound`) are not merges and always load every input whole. The
-design has one rule everything hangs off:
-`FileMeta::can_use_ia_for_compaction()` is the single predicate shared by
-request accounting (`CompactionRequest::memory_size`) and worker routing
-(`load_table_files_from_dfs`, `load_blob_tables`). If the two ever disagree,
-the memory limiter admits work it cannot hold.
+- A remote L0, L1Plus or Major compaction reads its L1+ SSTs and blob tables
+  by IA segment instead of whole; L0 tables and in-place rewrites load whole.
+- `CompactionRequest::ia_input_metas()` is the one list of IA inputs. The
+  worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
+  the MemoryLimiter reserves and what compaction reads cannot disagree.
+- Each read stream (one level's data blocks, its old-version data blocks, or
+  one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
+  A failed segment read on an SST input panics, as on the online IA read path.
+- An IA compaction reserves `estimated_peak_memory`, sized from the inputs'
+  meta tails; any other compaction reserves `input_size * 2`. A key's
+  old-version block is bounded by the SST property `old_kv_size`, so an input
+  written before it makes the request read whole. With blob refs in the
+  inputs the estimate stops at `input_size * 2`, and above the MemoryLimiter
+  capacity it is clamped so the request runs alone.
+- Every compaction keeps at most `max-inflight-upload-size` of uploads in
+  flight.
 
-How it fits together:
+Why:
 
-- The tikv-server attaches a `FileMeta` per input (`input_files`) at the L0,
-  L1Plus and Major request-building sites; the in-place sites attach nothing.
-  `debug_assert_input_files_cover_inputs` catches a missed site in debug
-  builds, a `warn!` catches it at runtime.
-- The worker opts in with `[ia] mode = "uncached"`, which builds an
-  `IaManager` that fetches segments and caches nothing
-  (`IaManager::new_uncached`, `fetch_segment`). The snapshot read path stays
-  `IaCtx::Disabled`; only compaction sees the manager.
-- `Prefetcher` owns one `PrefetchBuffer` per SST-level region (new/old) and
-  per blob table. A buffer is an `ia-prefetch-segments + 1` slot prefetch
-  window over an ordered segment list; the cursor only moves forward, and a
-  backward read is an error (`kv_engine_compaction_prefetch_backward_read_total`).
-- `PrefetchedFile` serves the data region from the prefetch window and the meta tail
-  from a copy downloaded at open, so footer/index/filter reads stay sync.
-- Mixed inputs are normal: an L0 compaction merges whole-file L0 tables and
-  IA-read L1 tables under one `AsyncMergeIterator`. The sync/async split is
-  handled at the block-load layer (`load_block_by_addr_len_async` routes
-  sync-backed tables to the sync load), so async seek/rewind work on both.
-- Back-out: `[compaction-limiter] ia-prefetch-segments = 0`, or per input via
-  `ia-min-input-size`. Both feed `pick_ia_mgr` in
-  cloud_worker, the one place that decides admission and routing together.
-- `IaManager::fetch_segment` is not rate-limited by `remote-read-max-throughput`;
-  it is bounded instead by the DFS concurrency permit, the prefetch window size,
-  and the worker memory limiter.
+- Memory per compaction follows the prefetch windows and the output instead
+  of the input size.
+- `old_kv_size` counts blob refs at the blob's length, which L0 and L1Plus
+  never read; capping at the pre-IA figure keeps no case below it.
 
 ## 17. Columnar Pipeline And Schema Files
 

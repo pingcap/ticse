@@ -20,12 +20,16 @@ use hyper::{
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
+    compaction::prefetch::{IaInputs, SegmentFetcher, open_inputs},
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
-    ia::{manager::IaManager, util::IaMode},
     local_compact,
-    metrics::ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+    metrics::{
+        ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC, PrefetchDecision,
+        RemoteCompactMemoryLimitStage,
+    },
     table::{
         ChecksumType,
         columnar::ColumnarMetaCache,
@@ -56,7 +60,7 @@ use tikv_util::{
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     metrics::{dump, dump_to},
     time::Instant,
     warn,
@@ -77,7 +81,7 @@ use crate::{
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::WorkerLimiter,
+    worker_limiter::{CompactionLimiterConfig, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
@@ -106,11 +110,11 @@ pub(crate) struct Context {
     pub memory_limiter: MemoryLimiter,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
-    /// Where remote compaction fetches input segments. `None` when IA is off.
-    /// Independent of `ia_ctx`: under `uncached` this is `Some` while `ia_ctx`
-    /// is `Disabled`, which is what keeps checksum and analyze on whole-file
-    /// reads under `strict_file_memory_quota`.
-    pub ia_mgr: Option<IaManager>,
+    /// Where compaction reads input segments. Not an `Option`: the gate is per
+    /// request, in `pick_segment_fetcher`. Independent of `ia_ctx`, which is
+    /// the snapshot read path's cache — checksum and analyze stay on
+    /// whole-file reads under `strict_file_memory_quota` either way.
+    pub segment_fetcher: SegmentFetcher,
     pub read_columnar: bool,
     pub meta_file_cache: Arc<quick_cache::sync::Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub http_client: Arc<HttpClient>,
@@ -320,24 +324,166 @@ async fn handle_compaction_internal(
     resp
 }
 
-/// The one predicate that decides whether a compaction runs as IA compaction.
-/// Both the memory reservation and `CompactionCtx::ia_mgr` come from
-/// this, so admission and routing can never disagree.
-fn pick_ia_mgr(comp_req: &CompactionRequest, ctx: &Context) -> Option<IaManager> {
-    // Require an explicit `uncached` mode so a cop-worker configured for the
-    // read cache doesn't silently spend its DFS concurrency budget on IA
-    // compaction.
-    if ctx.config.effective_ia_mode() != IaMode::Uncached {
-        return None;
+/// Decides whether a compaction reads its inputs through IA. `Err` carries why
+/// not, or `None` when the feature is off or the shape never has IA inputs,
+/// which is not counted. `open_inputs` can still fall back for a file before
+/// `old_kv_size`.
+fn pick_segment_fetcher(
+    comp_req: &CompactionRequest,
+    limiter_config: &CompactionLimiterConfig,
+    segment_fetcher: &SegmentFetcher,
+) -> Result<SegmentFetcher, Option<PrefetchDecision>> {
+    let can_use_ia = matches!(
+        comp_req.compaction_tp,
+        CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
+    );
+    if limiter_config.ia_prefetch_segments == 0 || !can_use_ia {
+        return Err(None);
     }
-    let limiter_config = &ctx.config.compaction_limiter;
-    if limiter_config.ia_prefetch_segments == 0
-        || comp_req.input_files.is_empty()
-        || comp_req.input_size < limiter_config.ia_min_input_size.0
-    {
-        return None;
+    // See `ia_min_input_size` for why small requests read whole.
+    if comp_req.input_size < limiter_config.ia_min_input_size.0 {
+        return Err(Some(PrefetchDecision::below_min_input_size));
     }
-    ctx.ia_mgr.clone()
+    if comp_req.ia_input_metas().is_empty() {
+        return Err(Some(PrefetchDecision::no_ia_input));
+    }
+    Ok(segment_fetcher.clone())
+}
+
+/// One stage of the compaction's memory admission: acquires up to `total`,
+/// given that an earlier stage already holds `held`.
+fn acquire_compaction_memory(
+    memory_limiter: &MemoryLimiter,
+    held: u64,
+    total: u64,
+    stage: RemoteCompactMemoryLimitStage,
+    tag: &str,
+) -> Result<MemoryLimiterGuard, hyper::Response<hyper::Body>> {
+    // The lower bound is the smaller of the IA and the whole-read figure,
+    // so `total` never drops below `held`; saturating guards a regression.
+    let request_size = total.saturating_sub(held);
+    memory_limiter
+        .acquire(request_size)
+        .map_err(|exceeded_size| {
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .get(stage)
+                .inc();
+            warn!("compaction memory limit exceeded";
+              "tag" => tag,
+              "stage" => stage.get_str(),
+              "request_size" => request_size,
+              "exceeded" => exceeded_size,
+              "limiter" => ?memory_limiter);
+            hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(hyper::Body::from("memory limit exceeded"))
+                .unwrap()
+        })
+}
+
+/// What a compaction reserves once it knows whether it has IA inputs. An IA
+/// request keeps its measured figure even above `input_size * 2`, because that
+/// figure sizes what its output builder holds and the 2x does not. Clamped to
+/// the limiter's capacity, so an oversized request runs alone on an idle pod
+/// instead of being refused on every retry. If it then outgrows the pod, the
+/// OOM is the accepted cost: never compacting the range is worse.
+fn compaction_reservation(
+    comp_req: &CompactionRequest,
+    max_inflight_upload_size: u64,
+    ia_inputs: Option<&IaInputs>,
+    limiter_capacity: u64,
+) -> u64 {
+    let size = comp_req.estimated_peak_memory(max_inflight_upload_size, ia_inputs);
+    if ia_inputs.is_some() {
+        size.min(limiter_capacity)
+    } else {
+        size
+    }
+}
+
+/// Reserves the compaction's memory and opens its IA inputs. The lower
+/// bound comes first, so a full pod answers 503 before downloading any meta
+/// tail; the measured figure follows once the inputs are open.
+async fn reserve_memory_and_open_inputs(
+    ctx: &Context,
+    comp_req: &CompactionRequest,
+) -> Result<(Option<IaInputs>, [MemoryLimiterGuard; 2]), hyper::Response<hyper::Body>> {
+    let tag = comp_req.get_tag();
+    let picked = pick_segment_fetcher(
+        comp_req,
+        &ctx.config.compaction_limiter,
+        &ctx.segment_fetcher,
+    );
+    let (segment_fetcher, mut decision) = match picked {
+        Ok(fetcher) => (Some(fetcher), Some(PrefetchDecision::ia)),
+        Err(reason) => (None, reason),
+    };
+    let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
+    let unmeasured = segment_fetcher.is_some().then(IaInputs::unmeasured);
+    let capacity = ctx.memory_limiter.capacity();
+    // Neither outcome reserves less: a fallback takes `input_size * 2`.
+    let lower_bound = compaction_reservation(
+        comp_req,
+        max_inflight_upload_size,
+        unmeasured.as_ref(),
+        capacity,
+    )
+    .min(comp_req.input_size * 2);
+    let lower_bound_guard = acquire_compaction_memory(
+        &ctx.memory_limiter,
+        0,
+        lower_bound,
+        RemoteCompactMemoryLimitStage::lower_bound,
+        &tag,
+    )?;
+
+    // Opened here rather than inside the compaction so the reservation can
+    // measure the real segment and block sizes.
+    let ia_inputs = match segment_fetcher {
+        Some(fetcher) => {
+            let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
+            let prefetch_segments = ctx.config.compaction_limiter.ia_prefetch_segments;
+            let segment_size = ctx.config.ia.segment_size as u64;
+            let inputs = open_inputs(&fetcher, segment_size, prefetch_segments, comp_req, opts)
+                .await
+                .map_err(|e| {
+                    error!("failed to open compaction inputs"; "tag" => &tag, "err" => %e);
+                    hyper::Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(format!("failed to open compaction inputs: {}", e).into())
+                        .unwrap()
+                })?;
+            if inputs.is_none() {
+                decision = Some(PrefetchDecision::no_old_kv_size);
+            }
+            inputs
+        }
+        None => None,
+    };
+    let measured = compaction_reservation(
+        comp_req,
+        max_inflight_upload_size,
+        ia_inputs.as_ref(),
+        capacity,
+    );
+    // An IA figure at exactly the capacity is the clamp's.
+    if ia_inputs.is_some() && measured == capacity {
+        decision = Some(PrefetchDecision::ia_clamped);
+    }
+    let measured_guard = acquire_compaction_memory(
+        &ctx.memory_limiter,
+        lower_bound,
+        measured,
+        RemoteCompactMemoryLimitStage::measured,
+        &tag,
+    )?;
+    // Counted once admitted, so a 503 and its retries count once.
+    if let Some(decision) = decision {
+        ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL
+            .get(decision)
+            .inc();
+    }
+    Ok((ia_inputs, [lower_bound_guard, measured_guard]))
 }
 
 /// Execute a remote compaction request submitted by a tikv node.
@@ -396,34 +542,12 @@ async fn execute_remote_compaction(
             None
         };
 
-    // `None` whenever this worker, this config or this request rules IA out;
-    // every input is then read whole.
-    let ia_mgr = pick_ia_mgr(&comp_req, &ctx);
-    let ia_prefetch_segments = if ia_mgr.is_some() {
-        ctx.config.compaction_limiter.ia_prefetch_segments
-    } else {
-        0
-    };
-
-    // Memory limit: reserves the compaction's peak resident bytes from the
-    // worker-wide `memory_limiter`. If the limit is exceeded, returns HTTP 503.
-    let memory_limiter = ctx.memory_limiter.clone();
-    let request_size =
-        comp_req.memory_size(ia_prefetch_segments, ctx.config.ia.segment_size as u64);
-    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
-        Ok(guard) => guard,
-        Err(exceeded_size) => {
-            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
-            warn!("{} memory limit exceeded", comp_req.get_tag();
-                "request_size" => request_size, "exceeded" => exceeded_size,
-                "limiter" => ?memory_limiter);
-            let body = hyper::Body::from("memory limit exceeded");
-            return Ok(hyper::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(body)
-                .unwrap());
-        }
-    };
+    let (ia_inputs, mem_limiter_guards) =
+        match reserve_memory_and_open_inputs(&ctx, &comp_req).await {
+            Ok(admitted) => admitted,
+            Err(resp) => return Ok(resp),
+        };
+    let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
         match cloud_encryption::current_data_key_from_encryption_meta_bytes(
@@ -472,14 +596,14 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
-        ia_mgr,
-        ia_prefetch_segments,
+        ia_inputs,
+        max_inflight_upload_size,
     };
 
     // The actual compaction runs asynchronously on the thread pool.
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guard = mem_limiter_guard;
+        let _guards = mem_limiter_guards;
         local_compact(&comp_ctx).await
     }));
 
@@ -1048,6 +1172,7 @@ fn is_strict_file_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
 #[cfg(test)]
 mod tests {
     use kvproto::coprocessor::Request;
+    use tikv_util::config::ReadableSize;
     use tipb::{ExecType, Executor, TopN};
 
     use super::*;
@@ -1133,5 +1258,149 @@ mod tests {
         assert!(!set_topn_paging_size(&mut req, 50_000));
         assert_eq!(req.get_paging_size(), 50_000);
         assert_eq!(req.get_data(), &[0xff]);
+    }
+
+    /// An IA request measured above `input_size * 2` keeps its figure: it
+    /// is what the output builder holds for a hot row's old versions. The clamp
+    /// keeps it admissible on an idle pod instead of refused on every retry.
+    #[test]
+    fn test_ia_reservation_keeps_its_measure_up_to_the_limiter_capacity() {
+        let input = ReadableSize::mb(200).0;
+        let upload_cap = ReadableSize::mb(64).0;
+        let req = CompactionRequest {
+            input_size: input,
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            ..Default::default()
+        };
+        let mut inputs = IaInputs::unmeasured();
+        inputs.max_sst_block_uncompressed = ReadableSize::gb(1).0;
+        let measured = req.estimated_peak_memory(upload_cap, Some(&inputs));
+        assert!(measured > input * 2);
+
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, Some(&inputs), u64::MAX),
+            measured
+        );
+        let capacity = ReadableSize::gb(2).0;
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, Some(&inputs), capacity),
+            capacity
+        );
+        assert_eq!(
+            compaction_reservation(&req, upload_cap, None, capacity),
+            input * 2,
+            "a request without IA inputs keeps today's figure"
+        );
+    }
+
+    /// Shapes that never have IA inputs, and pools with the feature off, are
+    /// not counted; the rest name why they read whole.
+    #[test]
+    fn test_pick_segment_fetcher_names_why_a_request_reads_whole() {
+        let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
+        let mut config = CompactionLimiterConfig {
+            ia_prefetch_segments: 2,
+            ia_min_input_size: ReadableSize(0),
+            ..Default::default()
+        };
+        let l1_plus = CompactionRequest {
+            compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
+            ..Default::default()
+        };
+        let reason = |req: &CompactionRequest, config: &CompactionLimiterConfig| {
+            pick_segment_fetcher(req, config, &fetcher).err()
+        };
+        assert_eq!(
+            reason(&l1_plus, &config),
+            Some(Some(PrefetchDecision::no_ia_input))
+        );
+        assert_eq!(reason(&CompactionRequest::default(), &config), Some(None));
+        config.ia_min_input_size = ReadableSize::mb(1);
+        assert_eq!(
+            reason(&l1_plus, &config),
+            Some(Some(PrefetchDecision::below_min_input_size))
+        );
+        config.ia_prefetch_segments = 0;
+        assert_eq!(reason(&l1_plus, &config), Some(None));
+    }
+
+    #[test]
+    fn test_staged_acquire_takes_only_the_difference() {
+        let limiter = MemoryLimiter::new(1024, None);
+        let lower = acquire_compaction_memory(
+            &limiter,
+            0,
+            100,
+            RemoteCompactMemoryLimitStage::lower_bound,
+            "[1:1:1]",
+        )
+        .unwrap();
+        assert_eq!(limiter.used(), 100);
+        let extra = acquire_compaction_memory(
+            &limiter,
+            100,
+            250,
+            RemoteCompactMemoryLimitStage::measured,
+            "[1:1:1]",
+        )
+        .unwrap();
+        assert_eq!(
+            limiter.used(),
+            250,
+            "the lower bound must not be paid twice"
+        );
+        // A measured figure below the lower bound cannot happen; it would ask
+        // for nothing and keep the lower bound held.
+        let same = acquire_compaction_memory(
+            &limiter,
+            250,
+            200,
+            RemoteCompactMemoryLimitStage::measured,
+            "[1:1:1]",
+        )
+        .unwrap();
+        assert_eq!(limiter.used(), 250);
+        drop((lower, extra, same));
+        assert_eq!(
+            limiter.used(),
+            0,
+            "a successful compaction must leave nothing held"
+        );
+    }
+
+    #[test]
+    fn test_staged_acquire_releases_the_lower_bound_on_a_measured_rejection() {
+        let limiter = MemoryLimiter::new(150, None);
+        let lower = acquire_compaction_memory(
+            &limiter,
+            0,
+            100,
+            RemoteCompactMemoryLimitStage::lower_bound,
+            "[1:1:1]",
+        )
+        .unwrap();
+        let rejected = ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+            .measured
+            .get();
+        let resp = acquire_compaction_memory(
+            &limiter,
+            100,
+            250,
+            RemoteCompactMemoryLimitStage::measured,
+            "[1:1:1]",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC
+                .measured
+                .get(),
+            rejected + 1,
+            "the 503 must say which acquire refused the request"
+        );
+        assert_eq!(limiter.used(), 100, "the lower bound is still held");
+        drop(lower);
+        assert_eq!(limiter.used(), 0, "a 503 must leave nothing held");
     }
 }

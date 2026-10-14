@@ -2308,12 +2308,10 @@ impl FileMeta {
         }
     }
 
-    /// Whether compaction may read this file through IA segment reads. The one
-    /// predicate shared by request accounting (`memory_size`) and worker
-    /// routing (`load_table_files_from_dfs`, `load_blob_tables`). A
-    /// `table_meta_off` of 0 means no meta offset: either old metadata that
-    /// `fix_table_meta_offset` has not filled in yet, or a request that
-    /// carried none.
+    /// Whether compaction may read this file through IA segment reads; used
+    /// through `CompactionRequest::ia_input_metas`. A `table_meta_off` of 0 is
+    /// old metadata that `fix_table_meta_offset` has not filled in yet, or a
+    /// request that carried none.
     pub fn can_use_ia_for_compaction(&self) -> bool {
         self.table_meta_off != 0
             && self.can_use_ia()

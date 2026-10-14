@@ -601,35 +601,12 @@ impl IaManagerOptionsBuilder {
     }
 }
 
-/// How an `IaManager` is built at startup. When `IaConfig.mode` is `None`,
-/// each binary infers the effective mode from its own conditions; see
-/// `Config::effective_ia_mode` in `cloud_worker` and `create_ia_ctx` in
-/// `kvengine/engine.rs`.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
-pub enum IaMode {
-    /// S3-FIFO cache, local store, GC.
-    Cached,
-    /// Segment fetch only: concurrency and throttle, nothing retained. Still
-    /// builds a manager; the snapshot read path stays `IaCtx::Disabled`.
-    Uncached,
-    /// No IA at all.
-    Disabled,
-}
-
 /// The config of IA (Infrequent Access) which use memory for small queue and
 /// disk for main queue.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
-    /// Omit to let each binary infer the mode from its own conditions; set to
-    /// override. Rules differ by binary: see `Config::effective_ia_mode` in
-    /// `cloud_worker` and `create_ia_ctx` in `kvengine/engine.rs`.
-    /// Swapping online would mean swapping an `IaCtx` variant with requests in
-    /// flight.
-    #[online_config(skip)]
-    pub mode: Option<IaMode>,
     pub mem_cap: AbsoluteOrPercentSize,
     /// Absolute values cap IA cache bytes. Percentages use the filesystem
     /// total; ready dynamic managers subtract estimated non-IA usage from
@@ -677,7 +654,6 @@ pub struct IaConfig {
 impl Default for IaConfig {
     fn default() -> Self {
         Self {
-            mode: None,
             mem_cap: AbsoluteOrPercentSize::Percent(15.0),
             disk_cap: AbsoluteOrPercentSize::Percent(90.0),
             segment_size: IA_SEGMENT_SIZE_DEF,
@@ -704,25 +680,6 @@ impl Default for IaConfig {
 }
 
 impl IaConfig {
-    /// Fills the options shared by both cached and uncached managers. Some of
-    /// these options (e.g. `freq_update_interval`, `transition_limiter`) are
-    /// dead under uncached — included so a new config field added here reaches
-    /// both paths without a second edit.
-    fn common_options_builder(&self) -> IaManagerOptionsBuilder {
-        IaManagerOptionsBuilder::default()
-            .segment_size(self.segment_size)
-            .freq_update_interval(self.freq_update_interval.0)
-            .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
-            .remote_read_max_throughput(self.remote_read_max_throughput)
-            .local_write_max_throughput(self.local_write_max_throughput)
-            .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
-            .transition_limiter(
-                self.ia_to_standard_transition_max_throughput,
-                self.ia_to_standard_transition_max_regions,
-                self.ia_to_standard_transition_wait_timeout.0,
-            )
-    }
-
     pub fn to_manager_options(&self, data_paths: Vec<PathBuf>) -> Result<IaManagerOptions> {
         let cap = IaCapacity::MemoryAndDiskCap(self.mem_cap, data_paths, self.disk_cap);
         let sync_read_concurrency = if self.disable_sync_read {
@@ -730,8 +687,11 @@ impl IaConfig {
         } else {
             SysQuota::cpu_cores_quota() as usize / 2
         };
-        self.common_options_builder()
+        IaManagerOptionsBuilder::default()
             .capacity(cap)
+            .segment_size(self.segment_size)
+            .freq_update_interval(self.freq_update_interval.0)
+            .dfs_concurrency(self.dfs_concurrency, self.dfs_keyspace_concurrency)
             .fd_cache_capacity(self.fd_cache_capacity)
             .table_meta_mtime_interval(self.table_meta_mtime_interval.0)
             .dynamic_capacity(self.dynamic_capacity)
@@ -742,30 +702,23 @@ impl IaConfig {
                 sync_read_concurrency,
                 self.sync_read_timeout.0,
             )
+            .remote_read_max_throughput(self.remote_read_max_throughput)
+            .local_write_max_throughput(self.local_write_max_throughput)
+            .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
+            .transition_limiter(
+                self.ia_to_standard_transition_max_throughput,
+                self.ia_to_standard_transition_max_regions,
+                self.ia_to_standard_transition_wait_timeout.0,
+            )
             .build()
     }
 
     pub fn disabled() -> Self {
         Self {
-            mode: Some(IaMode::Disabled),
             mem_cap: 0.into(),
             disk_cap: 0.into(),
             ..Default::default()
         }
-    }
-
-    /// Options for a manager that fetches segments and caches nothing. The
-    /// queues carry no capacity because nothing is ever admitted to them.
-    /// The builder default `fd_cache_capacity` is not applied: `new_uncached`
-    /// always sets `meta_fd_cache: None`.
-    pub fn to_manager_options_uncached(&self) -> Result<IaManagerOptions> {
-        self.common_options_builder()
-            .capacity(IaCapacity::Manual {
-                small_queue: QueueOptions::default(),
-                main_queue: QueueOptions::default(),
-            })
-            .dynamic_capacity(false)
-            .build()
     }
 }
 

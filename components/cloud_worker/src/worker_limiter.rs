@@ -10,6 +10,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use kvengine::DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
 use slog_global::warn;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
@@ -85,11 +86,18 @@ pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
     pub wait_timeout: ReadableDuration,
-    /// Segments kept in flight per input beyond the one being read. `0` turns
-    /// IA compaction off and every input goes back to whole-file loading.
+    /// Segments kept in flight per input beyond the one being read. `0` — the
+    /// default — reads every input whole; a pool opts in by setting it.
     pub ia_prefetch_segments: usize,
-    /// Compaction inputs below this size never use IA compaction.
+    /// Requests with less input than this read every input whole. Default
+    /// 128 MiB: below it, IA reads' extra GETs and prefetch waits slow the
+    /// compaction more than it saves, since an IA request also reserves
+    /// ~96 MiB of fixed output terms.
     pub ia_min_input_size: ReadableSize,
+    /// Output bytes one compaction may keep uploading at once. Default 64 MiB,
+    /// the default `max_blob_table_size`. Raising it means re-checking
+    /// `global_concurrency_factor * reservation` against the pod budget.
+    pub max_inflight_upload_size: ReadableSize,
 }
 
 impl Default for CompactionLimiterConfig {
@@ -98,8 +106,9 @@ impl Default for CompactionLimiterConfig {
             global_concurrency_factor: 6.0,
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
-            ia_prefetch_segments: 2,
+            ia_prefetch_segments: 0,
             ia_min_input_size: ReadableSize::mb(128),
+            max_inflight_upload_size: ReadableSize(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE),
         }
     }
 }
@@ -302,12 +311,29 @@ mod tests {
         time::Duration,
     };
 
-    use tikv_util::sys::SysQuota;
+    use tikv_util::{config::ReadableSize, sys::SysQuota};
 
     use crate::worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
         WriteSstLimiterConfig,
     };
+
+    /// tikv-server's local-compact fallback builds its own `CompactionCtx` from
+    /// kvengine's constant and never sees this config, so the two defaults have
+    /// to stay the same figure.
+    #[test]
+    fn test_max_inflight_upload_size_default_matches_kvengine() {
+        assert_eq!(
+            CompactionLimiterConfig::default().max_inflight_upload_size,
+            ReadableSize::mb(64)
+        );
+        assert_eq!(
+            CompactionLimiterConfig::default()
+                .max_inflight_upload_size
+                .0,
+            kvengine::DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE
+        );
+    }
 
     #[test]
     fn test_coprocessor_limiter_validate_default_ok() {

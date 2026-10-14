@@ -1516,6 +1516,64 @@ pub fn parse_file_id(path: &Path) -> Result<u64> {
     Err(table::Error::InvalidFileName)
 }
 
+/// What a compaction's memory reservation reads out of an input SST's
+/// properties, from a meta tail that is already downloaded.
+#[derive(Default)]
+pub struct SizingProperties {
+    /// `key + user_meta + value` summed over the main-region entries, so the
+    /// bytes the builder held before it compressed them. `None` on a file
+    /// written before the property existed.
+    pub kv_size: Option<u64>,
+    /// The same for the old-version entries. `None` on a file written before
+    /// the property existed.
+    pub old_kv_size: Option<u64>,
+    /// Main-region entries, which is what sizes the output's key filter.
+    pub entries: u32,
+    /// Non-zero when values sit in blob tables, which makes `kv_size`
+    /// unusable as a ratio: it counts the blob, the block holds a 20-byte ref.
+    pub in_use_total_blob_size: u64,
+}
+
+/// Reads the sizing properties out of `table_meta_file`, which starts at
+/// `table_meta_off` in the actual file. The caller must have checked that
+/// `table_meta_off` is `footer.meta_offset()`, which is what puts the
+/// properties section inside the tail; `table_size` is the whole file's size.
+pub fn read_sizing_properties(
+    table_meta_file: &dyn File,
+    table_meta_off: u64,
+    footer: &Footer,
+    table_size: usize,
+) -> Result<SizingProperties> {
+    let properties_off = u64::from(footer.properties_offset)
+        .checked_sub(table_meta_off)
+        .ok_or(table::Error::InvalidFileSize)?;
+    let props_data =
+        table_meta_file.read_table_meta(properties_off, footer.properties_len(table_size))?;
+    let prop_slice = props_data.chunk();
+    validate_checksum_with_fix(
+        prop_slice,
+        footer,
+        table_meta_file,
+        &EncryptionState::Disabled,
+    )?;
+    let mut prop_slice = prop_slice.get(4..).ok_or(table::Error::InvalidFileSize)?; // Trim checksum.
+    let mut props = SizingProperties::default();
+    while !prop_slice.is_empty() {
+        let (key, val, remain) = parse_prop_data(prop_slice)?;
+        prop_slice = remain;
+        if key == PROP_KEY_KV_SIZE {
+            props.kv_size = Some(parse_u64_property(val)?);
+        } else if key == PROP_KEY_OLD_KV_SIZE {
+            props.old_kv_size = Some(parse_u64_property(val)?);
+        } else if key == PROP_KEY_ENTRIES {
+            props.entries = parse_u32_property(val)?;
+        } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
+            props.in_use_total_blob_size = parse_u64_property(val)?;
+        }
+    }
+    Ok(props)
+}
+
 fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     let key_len = prop_data
         .get(..2)

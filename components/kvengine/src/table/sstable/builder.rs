@@ -26,6 +26,8 @@ pub const PROP_KEY_ENTRIES: &[u8] = b"entries";
 pub const PROP_KEY_OLD_ENTRIES: &[u8] = b"old_entries";
 pub const PROP_KEY_TOMBS: &[u8] = b"tombs";
 pub const PROP_KEY_KV_SIZE: &[u8] = b"kv_size";
+/// `kv_size` of the old-version entries. Absent on files written before it.
+pub const PROP_KEY_OLD_KV_SIZE: &[u8] = b"old_kv_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
 pub const PROP_KEY_ENCRYPTION_VER: &[u8] = b"encryption_ver";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"l0_ver"; // keep the l0_ver for compatibility.
@@ -165,6 +167,10 @@ pub struct Builder {
     /// The total size of key-value pairs before compression, excluding metadata
     /// and version fields.
     kv_size: u64,
+    /// `kv_size` of the old-version entries. Old versions of one key compress
+    /// far better than the main region, so a compaction sizes an old block
+    /// from this rather than from `kv_size`.
+    old_kv_size: u64,
     /// The total size of values stored in the blob table that are currently in
     /// use.
     total_blob_size: u64,
@@ -181,6 +187,9 @@ pub struct Builder {
     /// library input limits (e.g., LZ4) and to prevent producing malformed
     /// blocks on disk.
     old_block_uncompressed_size_limit: usize,
+    /// Leaves `PROP_KEY_OLD_KV_SIZE` out, as a binary older than it did.
+    #[cfg(test)]
+    skip_old_kv_size: bool,
 }
 
 impl Default for Builder {
@@ -198,12 +207,15 @@ impl Default for Builder {
             old_entries: 0,
             tombs: 0,
             kv_size: 0,
+            old_kv_size: 0,
             total_blob_size: 0,
             encryption_key: None,
             snap_version: SnapVersion::default(),
             is_lock_cf: false,
             max_lock_ts: 0,
             old_block_uncompressed_size_limit: DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            #[cfg(test)]
+            skip_old_kv_size: false,
         }
     }
 }
@@ -251,6 +263,7 @@ impl Builder {
         self.total_blob_size = 0;
         self.old_entries = 0;
         self.kv_size = 0;
+        self.old_kv_size = 0;
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -281,10 +294,15 @@ impl Builder {
                         limit: self.old_block_uncompressed_size_limit,
                     });
                 }
+                self.old_kv_size += (key.len() + val.user_meta_len()) as u64;
                 if let Some(blob_ref) = blob_ref {
                     self.total_blob_size += blob_ref.len as u64;
+                    self.old_kv_size += blob_ref.original_len as u64;
                 } else if val.is_blob_ref() {
                     self.total_blob_size += val.get_blob_ref().len as u64;
+                    self.old_kv_size += val.get_blob_ref().original_len as u64;
+                } else {
+                    self.old_kv_size += val.value_len() as u64;
                 }
                 self.old_entries += 1;
             }
@@ -479,6 +497,13 @@ impl Builder {
         Builder::add_property(buf, PROP_KEY_OLD_ENTRIES, &self.old_entries.to_le_bytes());
         Builder::add_property(buf, PROP_KEY_TOMBS, &self.tombs.to_le_bytes());
         Builder::add_property(buf, PROP_KEY_KV_SIZE, &self.kv_size.to_le_bytes());
+        #[cfg(test)]
+        let write_old_kv_size = !self.skip_old_kv_size;
+        #[cfg(not(test))]
+        let write_old_kv_size = true;
+        if write_old_kv_size {
+            Builder::add_property(buf, PROP_KEY_OLD_KV_SIZE, &self.old_kv_size.to_le_bytes());
+        }
         Builder::add_property(
             buf,
             PROP_KEY_IN_USE_TOTAL_BLOB_SIZE,
@@ -532,6 +557,10 @@ impl Builder {
 impl Builder {
     fn set_old_block_uncompressed_size_limit(&mut self, limit: usize) {
         self.old_block_uncompressed_size_limit = limit;
+    }
+
+    pub fn skip_old_kv_size(&mut self) {
+        self.skip_old_kv_size = true;
     }
 }
 
