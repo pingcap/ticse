@@ -2206,9 +2206,11 @@ impl ShardMeta {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
             {
                 snap.mut_table_creates().push(v.to_table_create(k));
+            } else if v.file_type == FileType::Blob {
+                snap.mut_blob_creates().push(v.to_blob_create(k));
             }
         }
-        if snap.table_creates.is_empty() {
+        if snap.table_creates.is_empty() && snap.blob_creates.is_empty() {
             return None;
         }
         Some(snap)
@@ -2506,6 +2508,7 @@ impl FileMeta {
         blob_create.set_id(id);
         blob_create.set_smallest(self.smallest.to_vec());
         blob_create.set_biggest(self.biggest.to_vec());
+        blob_create.set_meta_offset(self.table_meta_off);
         blob_create
     }
 }
@@ -3343,6 +3346,31 @@ mod tests {
                 idx
             );
         }
+    }
+
+    #[test]
+    fn test_blob_meta_offset_survives_change_set_round_trip() {
+        // IA opens a blob file by reading its table meta at `meta_offset`, so the
+        // offset must survive every metadata round trip (raft snapshot, split,
+        // restart recovery).
+        let mut blob_create = kvenginepb::BlobCreate::new();
+        blob_create.set_id(7);
+        blob_create.set_smallest(b"a".to_vec());
+        blob_create.set_biggest(b"z".to_vec());
+        blob_create.set_meta_offset(4096);
+        let mut meta = ShardMeta::default();
+        meta.add_file(7, FileMeta::from_blob_table(&blob_create));
+
+        let snap_blobs = meta
+            .to_change_set()
+            .get_snapshot()
+            .get_blob_creates()
+            .to_vec();
+
+        assert_eq!(snap_blobs.len(), 1);
+        assert_eq!(snap_blobs[0].get_meta_offset(), 4096);
+        let recovered = FileMeta::from_blob_table(&snap_blobs[0]);
+        assert_eq!(recovered.table_meta_off, 4096);
     }
 
     #[test]

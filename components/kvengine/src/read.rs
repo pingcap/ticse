@@ -612,7 +612,9 @@ impl SnapAccessCore {
         let meta_seq = shard.get_meta_sequence();
         let write_sequence = shard.get_write_sequence();
         let data = shard.get_data();
-        let is_sync = data.is_sync();
+        // Blob values are resolved while iterating WRITE_CF, so async (IA) blob
+        // tables require the async read path too.
+        let is_sync = data.is_sync() && data.blob_tbl_map.values().all(|t| t.is_sync());
         let storage_class_spec = shard.get_storage_class_spec();
         Self {
             tag: shard.tag(),
@@ -705,17 +707,7 @@ impl SnapAccessCore {
         read_ts: Option<u64>,
         fill_cache: bool,
     ) -> Iterator {
-        let blob_prefetcher = if self.data.blob_tbl_map.is_empty()
-            || self.data.blob_tbl_map.values().any(|tbl| !tbl.is_sync())
-        {
-            None
-        } else {
-            Some(BlobPrefetcher::new(
-                self.data.blob_tbl_map.clone(),
-                self.blob_table_prefetch_size,
-                self.encryption_key.clone(),
-            ))
-        };
+        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
@@ -773,12 +765,25 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
-        let blob_prefetcher = Some(BlobPrefetcher::new(
-            self.data.blob_tbl_map.clone(),
+    /// Returns a prefetcher for blob values of an iterator, or `None` if any
+    /// blob table is async: prefetching reads synchronously and would block on
+    /// remote IO.
+    fn new_blob_prefetcher(&self, reversed: bool) -> Option<BlobPrefetcher> {
+        let blob_tbl_map = &self.data.blob_tbl_map;
+        if blob_tbl_map.is_empty() || blob_tbl_map.values().any(|tbl| !tbl.is_sync()) {
+            return None;
+        }
+        Some(BlobPrefetcher::new(
+            blob_tbl_map.clone(),
             self.blob_table_prefetch_size,
             self.encryption_key.clone(),
-        ));
+            reversed,
+        ))
+    }
+
+    #[maybe_async::both]
+    pub async fn new_delta_iterator(&self, reversed: bool, since_ts: u64) -> Iterator {
+        let blob_prefetcher = self.new_blob_prefetcher(reversed);
         let data = self.data.clone();
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
@@ -791,7 +796,7 @@ impl SnapAccessCore {
             key,
             val: table::Value::new(),
             skipped_tombstones: 0,
-            inner: self.new_delta_write_iterator(since_ts),
+            inner: self.new_delta_write_iterator(since_ts).await,
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
             blob_prefetcher,
@@ -3022,7 +3027,7 @@ impl SnapAccessCore {
         }
         let mut blob_tables = vec![];
         for blob_table in self.data.blob_tbl_map.values() {
-            if !blob_table.is_sync() {
+            if !blob_table.is_sync() && blob_table.data_bound().overlap_bound(data_bound) {
                 blob_tables.push(blob_table.clone());
             }
         }
@@ -5574,9 +5579,10 @@ mod tests {
             ShardCf, ShardCfBuilder, ShardDataBuilder, get_shard_property, set_shard_property,
         },
         table::{
-            self, ChecksumType, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction,
-            TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
-            blobtable::BlobRef,
+            self, ChecksumType, DataBound, InnerKey, NO_COMPRESSION, OP_PUT, OwnedInnerKey,
+            PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
+            TxnFileId,
+            blobtable::{BlobRef, blobtable::BlobTable, builder::BlobTableBuilder},
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -6386,6 +6392,10 @@ mod tests {
     }
 
     fn new_snap_access_with_sst(sst: SsTable) -> SnapAccess {
+        new_snap_access_with_sst_and_blobs(sst, vec![])
+    }
+
+    fn new_snap_access_with_sst_and_blobs(sst: SsTable, blobs: Vec<BlobTable>) -> SnapAccess {
         let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         let shard = Shard::new(
             1,
@@ -6408,6 +6418,7 @@ mod tests {
             ShardCf::new(LOCK_CF),
             ShardCf::new(EXTRA_CF),
         ]);
+        builder.set_blob_tbls(blobs.into_iter().map(|t| (t.id(), t)).collect());
         shard.set_data(builder.build());
 
         shard.new_snap_access()
@@ -6433,6 +6444,125 @@ mod tests {
         assert!(sst.footer().old_data_len() > 0);
 
         new_snap_access_with_sst(sst).new_iterator(WRITE_CF, false, false, Some(read_ts), false)
+    }
+
+    #[test]
+    fn test_async_blob_prefetch_selects_only_overlapping_tables() {
+        let sst = build_test_table_with_kvs(&vec![("key00".to_owned(), "value".to_owned())]);
+        let first_id = TEST_ID_ALLOC.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+
+        // Three disjoint async tables and a sync table overlapping the middle.
+        let mut blobs = vec![];
+        for (offset, (begin, end, is_sync)) in [
+            (10, 19, false),
+            (30, 39, false),
+            (50, 59, false),
+            (30, 39, true),
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let id = first_id + offset as u64 + 1;
+            let mut builder = BlobTableBuilder::new(id, NO_COMPRESSION, 0, 0, 1024, None);
+            for i in begin..=end {
+                let key = format!("key{:02}", i);
+                builder
+                    .add_blob(InnerKey::from_inner_buf(key.as_bytes()), 10, b"value", None)
+                    .unwrap();
+            }
+            let data = builder.finish();
+            let file = if is_sync {
+                InMemFile::new(id, data)
+            } else {
+                block_on(InMemFile::new_async(id, data))
+            };
+            blobs.push(BlobTable::new(Arc::new(file)).unwrap());
+        }
+        let snap = new_snap_access_with_sst_and_blobs(sst, blobs);
+
+        // Include the last key, respect exclusive ends, and skip gaps and
+        // ranges outside every blob table.
+        for (start, end, upper_inclusive, offsets) in [
+            ("key00", "key10", false, vec![]),
+            ("key19", "key30", false, vec![1]),
+            ("key20", "key30", false, vec![]),
+            ("key20", "key30", true, vec![2]),
+            ("key39", "key40", false, vec![2]),
+            ("key10", "key60", false, vec![1, 2, 3]),
+            ("key60", "key70", false, vec![]),
+        ] {
+            let bound = DataBound::new(
+                InnerKey::from_inner_buf(start.as_bytes()),
+                InnerKey::from_inner_buf(end.as_bytes()),
+                upper_inclusive,
+            );
+            let (sstables, blob_tables) = snap.get_overlap_async_tables(bound);
+            assert!(sstables.is_empty());
+            let mut ids = blob_tables
+                .iter()
+                .map(|table| table.id())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            let expected = offsets
+                .into_iter()
+                .map(|offset| first_id + offset)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                ids, expected,
+                "range {}..{} inclusive {}",
+                start, end, upper_inclusive
+            );
+        }
+    }
+
+    #[test]
+    fn test_delta_iterator_reads_async_blob_tables_asynchronously() {
+        // IA files are async-only: a sync read blocks the caller on remote IO.
+        // `InMemFile::new_async` asserts that only async reads reach it.
+        let sst_id = TEST_ID_ALLOC.fetch_add(2, std::sync::atomic::Ordering::Relaxed) + 1;
+        let blob_id = sst_id + 1;
+        let mut blob_builder = BlobTableBuilder::new(blob_id, NO_COMPRESSION, 0, 0, 1024, None);
+        let mut sst_builder = new_table_builder_for_test(sst_id);
+        let mut expected = vec![];
+        for i in 0..20 {
+            let key = format!("key{:03}", i).into_bytes();
+            let value = format!("value{:03}", i).repeat(10).into_bytes();
+            let blob_ref = blob_builder
+                .add_blob(InnerKey::from_inner_buf(&key), 10, &value, None)
+                .unwrap();
+            let mut val = table::Value::new_with_meta_version(OP_PUT, 10, 0, b"");
+            val.set_blob_ref();
+            sst_builder
+                .add(InnerKey::from_inner_buf(&key), &val, Some(blob_ref))
+                .unwrap();
+            expected.push((key, value));
+        }
+        let mut sst_buf = vec![];
+        sst_builder.finish(0, &mut sst_buf).unwrap();
+        let sst_file = block_on(InMemFile::new_async(sst_id, sst_buf.into()));
+        let sst = SsTable::new(
+            Arc::new(sst_file),
+            new_test_cache(),
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+        let blob_file = block_on(InMemFile::new_async(blob_id, blob_builder.finish()));
+        let blob_table = BlobTable::new(Arc::new(blob_file)).unwrap();
+        let snap = new_snap_access_with_sst_and_blobs(sst, vec![blob_table]);
+
+        let got = block_on(async {
+            let mut iter = snap.new_delta_iterator_async(false, 0).await;
+            let mut got = vec![];
+            iter.rewind_async().await;
+            while iter.valid() {
+                got.push((iter.key().to_vec(), iter.val().to_vec()));
+                iter.next_async().await;
+            }
+            got
+        });
+
+        assert_eq!(got, expected);
     }
 
     #[test]
