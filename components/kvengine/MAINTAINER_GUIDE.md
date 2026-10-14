@@ -1099,9 +1099,10 @@ Why:
 - DedicatedFile IA sub-file boundaries use raw Tantivy component offsets.
   `TermInfo` ranges are field-local: postings start after each field's 8-byte
   header, while positions start at the field slice itself. Recover physical
-  field ranges from the pinned Tantivy composite footer before selecting term
-  boundaries; fields without positions contribute no position boundaries.
-  The footer decoder and multi-field read-boundary tests in
+  field ranges from Tantivy's `SegmentReader::postings_field_range` and
+  `positions_field_range` before selecting term boundaries; fields without
+  positions contribute no position boundaries.
+  The range conversion and multi-field read-boundary tests in
   [dedicated_file](src/table/fts/dedicated_file/) must be reviewed together when
   changing the Tantivy file format.
 - Brute-force is used where index structures are not yet available.
