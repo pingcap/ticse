@@ -1205,6 +1205,7 @@ impl LockReadThroughIter {
     ) -> mvcc::Result<()> {
         self.stop();
         self.load_commit_ts = load_commit_ts;
+        fail::fail_point!("cloud_store_before_lock_scan");
         if self.iter.set_range(lower_bound, upper_bound).await {
             statistics.lock.seek += 1;
         }
@@ -1545,12 +1546,15 @@ impl CloudStoreScanner {
                 &mut self.met_newer_ts_data,
             )
             .await?;
+        fail::fail_point!("cloud_store_after_lock_scan");
         if self
             .iter
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())
             .await
         {
             self.stats.write.seek += 1;
+        } else {
+            fail::fail_point!("cloud_store_write_cursor_reused");
         }
         // Positioning can discover a newer version before the first next().
         if self.iter.met_newer_ts() {
@@ -1561,6 +1565,7 @@ impl CloudStoreScanner {
 
     #[maybe_async::both]
     async fn write_iter_next(&mut self) {
+        fail::fail_point!("cloud_store_before_write_iter_next");
         self.iter.next().await;
         // Advancing may find newer data even if it leaves the iterator invalid.
         if self.iter.met_newer_ts() {
@@ -3493,6 +3498,109 @@ mod tests {
             assert_eq!(entry.value, b"value");
             assert_eq!(entry.commit_ts, None);
             assert!(TxnScanner::next_entry(&mut scanner).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn test_cloud_store_scanner_cache_limit_resets_and_recovers_from_overflow() {
+        for desc in [false, true] {
+            let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+            let kb = engine.key_builder();
+            let keys = (600..608)
+                .map(|index| kb.i_to_outer_key(index))
+                .collect::<Vec<_>>();
+            write_value(&applier_tx, &keys[0], b"old", 4, 5);
+            write_value(&applier_tx, &keys[6], b"old", 4, 5);
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            for index in [1, 2, 4, 5] {
+                wb.put(
+                    LOCK_CF,
+                    &keys[index],
+                    &lock_bytes(&keys[index], 10),
+                    0,
+                    &[],
+                    0,
+                );
+            }
+            write_data(wb, &applier_tx);
+
+            // Each small range exactly fills the same scanner's cache budget.
+            let mut config = Config::default();
+            config.read_through_lock_cache_size =
+                tikv_util::config::ReadableSize((2 * (keys[1].len() + b"value".len())) as u64);
+            let ranges = if desc {
+                [(4, 7), (0, 3)]
+            } else {
+                [(0, 3), (4, 7)]
+            };
+            let mut scanner = CloudStoreScanner::new(
+                engine.get_shard(1).unwrap().new_snap_access(),
+                desc,
+                false,
+                TsSet::Empty,
+                TsSet::from_u64s(vec![10]),
+                20,
+                Some(Key::from_raw(&keys[ranges[0].0])),
+                Some(Key::from_raw(&keys[ranges[0].1])),
+                false,
+                false,
+                false,
+                StorageRuntimeConfig::new(&config),
+            )
+            .unwrap();
+            for (lower, upper) in ranges {
+                assert!(
+                    TxnScanner::reset_range(
+                        &mut scanner,
+                        desc,
+                        false,
+                        Some(Key::from_raw(&keys[lower])),
+                        Some(Key::from_raw(&keys[upper])),
+                    )
+                    .unwrap()
+                );
+                let mut actual = Vec::new();
+                while let Some(row) = next_reused_range_row(&mut scanner, false) {
+                    actual.push(row);
+                }
+                let mut expected = (lower..upper)
+                    .map(|index| {
+                        let value = if index == 0 || index == 6 {
+                            b"old".as_slice()
+                        } else {
+                            b"value"
+                        };
+                        (keys[index].clone(), value.to_vec())
+                    })
+                    .collect::<Vec<_>>();
+                if desc {
+                    expected.reverse();
+                }
+                assert_eq!(actual, expected, "desc={desc}");
+            }
+
+            // Even with a write row first in scan order, overflow must fail
+            // before returning any row or publishing a partial lock cache.
+            reset_reused_range(&engine, &mut scanner, desc, 600, 607);
+            TxnScanner::take_statistics(&mut scanner);
+            let err = scanner.next().unwrap_err();
+            assert_scan_key_is_locked(err, &keys[if desc { 2 } else { 4 }], 10);
+            assert!(!scanner.is_started);
+            assert!(scanner.lock_scanner.cached_read_through_locks.is_empty());
+            assert!(!scanner.lock_scanner.read_through_iter.valid());
+            let stats = TxnScanner::take_statistics(&mut scanner);
+            assert_eq!(stats.write.flow_stats.read_keys, 0);
+            assert_eq!(stats.lock.readthrough_used, 0);
+
+            // Recovery keeps the original limit and must expose only the new
+            // smaller range, with none of the discarded prefix left behind.
+            reset_reused_range(&engine, &mut scanner, desc, 604, 605);
+            assert_eq!(
+                next_reused_range_row(&mut scanner, false),
+                Some((keys[4].clone(), b"value".to_vec()))
+            );
+            assert_eq!(next_reused_range_row(&mut scanner, false), None);
         }
     }
 
