@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
@@ -102,7 +105,77 @@ pub fn record_work(work: Work, stage: WorkStage) {
     WORK.write().record_new_keyspace(work, stage);
 }
 
-type LaneCounters = [[Counter; 2]; 2];
+type LaneCounters = [[Counter; 3]; 2];
+
+// Gauge families must have the same lifetime cardinality bound as the
+// cumulative grant counters. The overflow series sums current tenants rather
+// than reporting whichever tenant happened to be visited last.
+#[derive(Default)]
+struct TenantMetricIds(BTreeSet<u32>);
+
+impl TenantMetricIds {
+    fn label(&mut self, id: u32) -> String {
+        if self.0.contains(&id) || self.0.len() < MAX_METRIC_KEYSPACES {
+            self.0.insert(id);
+            id.to_string()
+        } else {
+            "overflow".to_owned()
+        }
+    }
+}
+
+fn tenant_metric_label(id: u32) -> String {
+    TENANT_METRIC_IDS.write().label(id)
+}
+
+fn add_tenant_gauge(values: &mut TenantGaugeValues, id: u32, entries: &[(&'static str, f64)]) {
+    let label = tenant_metric_label(id);
+    for &(kind, value) in entries {
+        *values.entry((label.clone(), kind)).or_default() += value;
+    }
+}
+
+type TenantGaugeValues = BTreeMap<(String, &'static str), f64>;
+
+#[derive(Default)]
+struct TenantGaugeSeries {
+    published: BTreeSet<(String, &'static str)>,
+}
+
+impl TenantGaugeSeries {
+    // Retire absent keyspaces and kinds. Keep each overflow kind present at zero
+    // after its first observation, so a departing overflow tenant cannot leave
+    // the previous aggregate behind.
+    fn advance(&mut self, values: &mut TenantGaugeValues) -> Vec<(String, &'static str)> {
+        let kinds: BTreeSet<_> = self
+            .published
+            .iter()
+            .chain(values.keys())
+            .map(|(_, kind)| *kind)
+            .collect();
+        for kind in kinds {
+            values.entry(("overflow".to_owned(), kind)).or_default();
+        }
+        let current: BTreeSet<_> = values.keys().cloned().collect();
+        let retired = self.published.difference(&current).cloned().collect();
+        self.published = current;
+        retired
+    }
+}
+
+fn publish_tenant_gauges(
+    family: &GaugeVec,
+    series: &RwLock<TenantGaugeSeries>,
+    mut values: TenantGaugeValues,
+) {
+    let mut series = series.write();
+    for (label, kind) in series.advance(&mut values) {
+        let _ = family.remove_label_values(&[&label, kind]);
+    }
+    for ((label, kind), value) in values {
+        family.with_label_values(&[&label, kind]).set(value);
+    }
+}
 
 struct GrantCounters {
     keyspaces: BTreeMap<u32, LaneCounters>,
@@ -113,7 +186,8 @@ struct GrantCounters {
 impl GrantCounters {
     fn labels(family: &CounterVec, id: &str) -> LaneCounters {
         ["granted", "refunded_before_start"].map(|stage| {
-            ["guarantee", "elastic"].map(|lane| family.with_label_values(&[id, stage, lane]))
+            ["guarantee", "elastic", "probe"]
+                .map(|lane| family.with_label_values(&[id, stage, lane]))
         })
     }
     fn new() -> Self {
@@ -127,11 +201,16 @@ impl GrantCounters {
 }
 
 pub fn record_lane_cost(id: u32, charge: super::budget::Charge, refund: bool) {
+    // A probe is outside the normal Store bucket and must never be charged to
+    // either normal lane. Ordinary commands may split across guarantee and
+    // elastic, so all three sources are accounted independently.
+    debug_assert!(charge.probe == 0.0 || (charge.guarantee == 0.0 && charge.elastic == 0.0));
     let counters = LANE_COST.read();
     let record = |lane: &LaneCounters| {
         let lane = &lane[usize::from(refund)];
         lane[0].inc_by(charge.guarantee);
         lane[1].inc_by(charge.elastic);
+        lane[2].inc_by(charge.probe);
     };
     if let Some(lane) = counters.keyspaces.get(&id) {
         record(lane);
@@ -151,6 +230,10 @@ pub fn record_lane_cost(id: u32, charge: super::budget::Charge, refund: bool) {
 }
 
 lazy_static! {
+    static ref TENANT_METRIC_IDS: RwLock<TenantMetricIds> = RwLock::new(TenantMetricIds::default());
+    static ref TENANT_CEILING_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
+    static ref TENANT_BUDGET_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
+    static ref TENANT_BLOCK_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
     static ref LANE_COST: RwLock<GrantCounters> = RwLock::new(GrantCounters::new());
     static ref IO_FEEDBACK: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_raft_io_feedback", "Completed trailing-second physical IO feedback; latency seconds, bytes encoded; missing percentiles are NaN", &["kind"]
@@ -159,16 +242,19 @@ lazy_static! {
         "tikv_storage_write_admission_raft_io_size_class", "Physical persist latency seconds and sample count by bounded encoded-byte size class", &["class", "kind"]
     ).unwrap();
     static ref IO_BUDGET: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_io_budget", "Local IO and safety cost rates, token balance, action generation and shortfall; Open safety rate is +Inf", &["kind"]
+        "tikv_storage_write_admission_io_budget", "One finite Store cost rate R, its equal-tenant guarantee and elastic partitions, probe debt, token balances and Raft IO feedback", &["kind"]
     ).unwrap();
     static ref IO_REASON: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_io_reason", "Current local IO controller reason (one-hot)", &["reason"]
+        "tikv_storage_write_admission_io_reason", "Current Raft IO feedback reason (one-hot)", &["reason"]
+    ).unwrap();
+    static ref DYNAMIC_FEEDBACK: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_dynamic_feedback", "Unified Store rate feedback: active cut cause and domain health (unknown=-1, healthy=0, hold=0.5, pressured=1)", &["domain", "kind"]
     ).unwrap();
     static ref TENANT_BUDGET: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_tenant_budget", "Configured/effective tenant guarantee and elastic rates, credit, shortfall and retained resources", &["keyspace_id", "kind"]
+        "tikv_storage_write_admission_tenant_budget", "Equal requested/effective tenant guarantee, elastic rate, credit, shortfall and resources; first 128 keyspaces plus summed overflow", &["keyspace_id", "kind"]
     ).unwrap();
     static ref TENANT_BLOCK: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_tenant_block", "Policy tenant head block reason (one-hot); full waiting duration remains in admission_wait", &["keyspace_id", "reason"]
+        "tikv_storage_write_admission_tenant_block", "Tenant head block reason (one-hot per keyspace, count for overflow); full waiting duration remains in admission_wait", &["keyspace_id", "reason"]
     ).unwrap();
     static ref WORK: RwLock<WorkCounters> = RwLock::new(WorkCounters::new(
         register_int_counter_vec!(
@@ -254,14 +340,15 @@ lazy_static! {
 
 pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
     let reserved = c.reserved_head_status(now);
+    let mut ceiling_values = BTreeMap::new();
     for (keyspace_id, rate, burst, tokens) in c.tenant_ceiling_status() {
-        let keyspace = keyspace_id.to_string();
-        for (kind, value) in [("rate", rate), ("burst", burst), ("tokens", tokens)] {
-            TENANT_CEILING
-                .with_label_values(&[&keyspace, kind])
-                .set(value);
-        }
+        add_tenant_gauge(
+            &mut ceiling_values,
+            keyspace_id,
+            &[("rate", rate), ("burst", burst), ("tokens", tokens)],
+        );
     }
+    publish_tenant_gauges(&TENANT_CEILING, &TENANT_CEILING_SERIES, ceiling_values);
     for (name, mode) in [
         ("off", Mode::Off),
         ("dryrun", Mode::DryRun),
@@ -283,11 +370,16 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
     for reason in [
         "disabled",
         "mode_change",
+        "cost_model_change",
+        "initial_rate",
         "idle",
         "unknown_pressure",
         "wal",
         "apply",
         "lsm",
+        "raft_io",
+        "guarantee_only",
+        "safety_recovery",
         "budget_precision",
         "healthy",
         "healthy_probe",
@@ -411,21 +503,44 @@ pub fn record_io<T>(
         }
     }
     let Some(budget) = &c.io_budget else {
+        publish_tenant_gauges(
+            &TENANT_BUDGET,
+            &TENANT_BUDGET_SERIES,
+            TenantGaugeValues::new(),
+        );
+        publish_tenant_gauges(
+            &TENANT_BLOCK,
+            &TENANT_BLOCK_SERIES,
+            TenantGaugeValues::new(),
+        );
         return;
     };
+    let rate = c.rate.expect("dynamic admission has a finite Store rate");
+    let active = budget.active_count() as f64;
+    let guarantee_pool = budget.guaranteed_rate();
+    let elastic_pool = (rate - guarantee_pool).max(0.0);
     for (kind, value) in [
+        ("store_rate", rate),
+        ("active_keyspaces", active),
         (
-            "safe_rate",
-            if c.state == State::Open {
-                f64::INFINITY
+            "requested_guarantee_pool_rate",
+            active * budget.config.guarantee_rate,
+        ),
+        ("guarantee_pool_rate", guarantee_pool),
+        (
+            "per_keyspace_guarantee_rate",
+            if active > 0.0 {
+                guarantee_pool / active
             } else {
-                c.rate.unwrap_or(f64::NAN)
+                0.0
             },
         ),
-        ("io_elastic_rate", budget.io_rate),
+        ("elastic_pool_rate", elastic_pool),
         ("effective_elastic_rate", budget.effective_rate),
+        ("total_tokens", budget.total_tokens()),
         ("elastic_tokens", budget.store_tokens()),
-        ("last_good_rate", budget.last_good.unwrap_or(f64::NAN)),
+        ("probe_debt", budget.probe_debt()),
+        ("probe_outstanding", f64::from(budget.probe_outstanding())),
         ("changes", budget.changes as f64),
         ("capacity_shortfall", budget.shortfall),
         ("relief_ineffective", budget.relief_ineffective as f64),
@@ -435,64 +550,87 @@ pub fn record_io<T>(
     for reason in [
         "seed",
         "live_stall",
-        "io_pressure",
         "insufficient_samples",
         "stale",
         "ineffective_relief",
         "service_floor",
         "stall_recovery",
-        "healthy_probe",
     ] {
         IO_REASON
             .with_label_values(&[reason])
             .set(if budget.reason == reason { 1.0 } else { 0.0 });
     }
+    let (causes, health) = c.dynamic_feedback_status();
+    for (domain, bit, state) in [
+        ("raft_io", 1, health[0]),
+        ("apply", 2, health[1]),
+        ("lsm", 4, health[2]),
+    ] {
+        DYNAMIC_FEEDBACK
+            .with_label_values(&[domain, "active_cut_cause"])
+            .set(f64::from(causes & bit != 0));
+        DYNAMIC_FEEDBACK
+            .with_label_values(&[domain, "health"])
+            .set(match state {
+                Health::Unknown => -1.0,
+                Health::Healthy => 0.0,
+                Health::Hold => 0.5,
+                Health::Pressured => 1.0,
+            });
+    }
     for (kind, value) in budget.feedback_status(now) {
         IO_BUDGET.with_label_values(&[kind]).set(value);
     }
+    let mut tenant_values = BTreeMap::new();
     for tenant in budget.tenant_status() {
-        let id = tenant.tenant.to_string();
-        for (kind, value) in [
-            ("configured_guarantee", tenant.nominal),
-            ("effective_guarantee", tenant.guaranteed),
-            ("elastic_rate", tenant.elastic),
-            ("ceiling_rate", tenant.guaranteed + tenant.elastic),
-            ("guarantee_tokens", tenant.guarantee_tokens),
-            ("elastic_tokens", tenant.elastic_tokens),
-            ("burst_cost", tenant.burst),
-            ("capacity_shortfall", tenant.nominal - tenant.guaranteed),
-            ("granted_guarantee_cost", tenant.grants[0]),
-            ("granted_elastic_cost", tenant.grants[1]),
-            ("refunded_guarantee_cost", tenant.refunds[0]),
-            ("refunded_elastic_cost", tenant.refunds[1]),
-        ] {
-            TENANT_BUDGET.with_label_values(&[&id, kind]).set(value);
-        }
+        add_tenant_gauge(
+            &mut tenant_values,
+            tenant.tenant,
+            &[
+                ("requested_guarantee_rate", tenant.nominal),
+                ("effective_guarantee_rate", tenant.guaranteed),
+                ("elastic_borrow_rate_limit", tenant.elastic),
+                ("guarantee_tokens", tenant.guarantee_tokens),
+                ("elastic_tokens", tenant.elastic_tokens),
+                ("burst_cost", tenant.burst),
+                (
+                    "guarantee_shortfall",
+                    (tenant.nominal - tenant.guaranteed).max(0.0),
+                ),
+                ("granted_guarantee_cost", tenant.grants[0]),
+                ("granted_elastic_cost", tenant.grants[1]),
+                ("refunded_guarantee_cost", tenant.refunds[0]),
+                ("refunded_elastic_cost", tenant.refunds[1]),
+            ],
+        );
     }
+    let mut block_values = BTreeMap::new();
     for tenant in c.tenant_resources() {
-        let id = tenant.tenant.to_string();
-        for (kind, value) in [
-            ("pending_count", tenant.pending_count as f64),
-            ("pending_cost", tenant.pending_cost as f64),
-            ("pending_bytes", tenant.pending_bytes as f64),
-            ("inflight_count", tenant.inflight_count as f64),
-            ("inflight_cost", tenant.inflight_cost as f64),
-            ("inflight_bytes", tenant.inflight_bytes as f64),
-            (
-                "protected_pending_bytes",
-                tenant.protected_pending_bytes as f64,
-            ),
-            (
-                "protected_inflight_bytes",
-                tenant.protected_inflight_bytes as f64,
-            ),
-            (
-                "protected_inflight_count",
-                tenant.protected_inflight_count as f64,
-            ),
-        ] {
-            TENANT_BUDGET.with_label_values(&[&id, kind]).set(value);
-        }
+        add_tenant_gauge(
+            &mut tenant_values,
+            tenant.tenant,
+            &[
+                ("pending_count", tenant.pending_count as f64),
+                ("pending_cost", tenant.pending_cost as f64),
+                ("pending_bytes", tenant.pending_bytes as f64),
+                ("inflight_count", tenant.inflight_count as f64),
+                ("inflight_cost", tenant.inflight_cost as f64),
+                ("inflight_bytes", tenant.inflight_bytes as f64),
+                (
+                    "protected_pending_bytes",
+                    tenant.protected_pending_bytes as f64,
+                ),
+                (
+                    "protected_inflight_bytes",
+                    tenant.protected_inflight_bytes as f64,
+                ),
+                (
+                    "protected_inflight_count",
+                    tenant.protected_inflight_count as f64,
+                ),
+            ],
+        );
+        let id = tenant_metric_label(tenant.tenant);
         for reason in [
             "none",
             "memory",
@@ -501,11 +639,12 @@ pub fn record_io<T>(
             "tenant_credit",
             "elastic_credit",
         ] {
-            TENANT_BLOCK
-                .with_label_values(&[&id, reason])
-                .set(if reason == tenant.block { 1.0 } else { 0.0 });
+            *block_values.entry((id.clone(), reason)).or_insert(0.0) +=
+                f64::from(reason == tenant.block);
         }
     }
+    publish_tenant_gauges(&TENANT_BUDGET, &TENANT_BUDGET_SERIES, tenant_values);
+    publish_tenant_gauges(&TENANT_BLOCK, &TENANT_BLOCK_SERIES, block_values);
 }
 
 /// A per-scheduler diagnostic cursor. It never changes controller state or
@@ -666,6 +805,42 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn test_tenant_gauge_labels_bound_lifetime_cardinality() {
+        let mut ids = TenantMetricIds::default();
+        for id in 0..MAX_METRIC_KEYSPACES as u32 {
+            assert_eq!(ids.label(id), id.to_string());
+        }
+        assert_eq!(ids.label(MAX_METRIC_KEYSPACES as u32), "overflow");
+        assert_eq!(ids.label(u32::MAX), "overflow");
+        assert_eq!(ids.label(0), "0");
+        assert_eq!(ids.0.len(), MAX_METRIC_KEYSPACES);
+    }
+
+    #[test]
+    fn test_tenant_gauge_series_retires_departed_tenants_and_zeros_overflow() {
+        let mut series = TenantGaugeSeries::default();
+        let mut first = TenantGaugeValues::from([
+            (("1".to_owned(), "pending"), 3.0),
+            (("overflow".to_owned(), "pending"), 5.0),
+        ]);
+        assert!(series.advance(&mut first).is_empty());
+
+        let mut second = TenantGaugeValues::from([(("2".to_owned(), "pending"), 7.0)]);
+        assert_eq!(
+            series.advance(&mut second),
+            vec![("1".to_owned(), "pending")]
+        );
+        assert_eq!(second.get(&("overflow".to_owned(), "pending")), Some(&0.0));
+
+        let mut empty = TenantGaugeValues::new();
+        assert_eq!(
+            series.advance(&mut empty),
+            vec![("2".to_owned(), "pending")]
+        );
+        assert_eq!(empty.get(&("overflow".to_owned(), "pending")), Some(&0.0));
     }
 
     #[test]

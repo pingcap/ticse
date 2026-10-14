@@ -22,7 +22,7 @@ use self::controller::{
     Action as Decision, Controller, Health, Limits, Pressure, Request, Reservation, Sample,
 };
 pub use self::{
-    budget::{Config as IoConfig, Policy as IoPolicy},
+    budget::Config as IoConfig,
     controller::{CostModel, Mode, Rejection, TenantCeilingPolicy},
     metrics::outcome,
 };
@@ -288,26 +288,9 @@ impl<T> Admission<T> {
                 _ => Health::Unknown,
             };
         }
-        controller.update_pressure(pressure, now);
+        controller.update_feedback(pressure, observation.io, now);
         let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
-        let safety =
-            if controller.state == controller::State::Bootstrap || controller.memory_pressure {
-                Health::Unknown
-            } else if [pressure.apply.health, pressure.lsm.health]
-                .iter()
-                .any(|h| *h != Health::Healthy)
-            {
-                Health::Hold
-            } else {
-                Health::Healthy
-            };
-        if let Some(sample) = observation.io {
-            controller.update_io(sample, safety, now);
-        }
-        let pending = controller.has_elastic_backlog();
-        if let Some(budget) = &mut controller.io_budget {
-            budget.pending_backlog(pending, now);
-        }
+        controller.track_budget_backlog(now);
         metrics::record(&controller, pressure, now, detailed);
         metrics::record_io(
             &controller,

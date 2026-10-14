@@ -1,11 +1,10 @@
 # Adaptive foreground write admission (experimental)
 
-CSE can bound foreground writes before scheduler latches, using one adaptive
-Store budget and equal-cost service across active keyspaces. Optional static
-keyspace ceilings pace foreground grants; they do not provide a minimum service
-guarantee or physical disk IO isolation. The default is **off**. An opt-in local dynamic IO ceiling additionally partitions
-private tenant guarantees from elastic credit; it does not coordinate remote
-voting followers.
+CSE can bound foreground writes before scheduler latches. With the experimental
+dynamic ceiling enabled, one finite Store admission rate is divided into equal
+nominal guarantees for active keyspaces and a fair elastic remainder. The rate
+responds to Raft IO, Store LSM, and apply pressure. The default is **off**.
+Admission does not coordinate remote voting followers or isolate physical disk IO.
 
 ```toml
 [storage.write-admission]
@@ -15,7 +14,7 @@ enable-detailed-diagnostics = false # online; only for calibration tests
 key-cost = 588 # online calibration override; requires Off/DryRun and drained accounting
 request-cost = 26773 # same restriction; change mode and drain before changing costs
 
-[[storage.write-admission.tenant-ceilings]] # startup-only experimental policy
+[[storage.write-admission.tenant-ceilings]] # legacy experimental policy; mutually exclusive with dynamic-ceiling
 keyspace-id = 3
 cost-per-sec = 41943040 # relative admission cost/s, not physical disk bytes/s
 burst = "20ms" # maximum idle credit; oversized commands can borrow <= 250ms
@@ -52,31 +51,48 @@ full; independently bounded engine/block caches keep their existing controls.
 
 | State | Behavior |
 | --- | --- |
-| Bootstrap | One outstanding probe, at least 250 ms apart; memory/count limits still apply. Used after cold start, 30 s idle, mode changes, and unknown/stale pressure. |
-| Open | No token-rate limit; keyspace fairness and memory/count caps remain active. Entered after 2 s of healthy evidence and completed bootstrap work, or healthy demand-free regulated operation. |
-| Regulated | A shared cost bucket with 100 ms burst capacity. Initial R comes from actually admitted cost in the recent observation window. Pressure reduces R by 20%; healthy token-bound demand increases R by 5%, at most once per 500 ms. |
+| Bootstrap | A history-free cold start uses a finite initial rate. Later idle periods, mode changes, and unknown samples retain the current rate and debt. A bounded Store-wide probe can gather evidence when its safety checks pass. |
+| Open | No unresolved pressure restriction, but the finite Store rate and tenant partition still apply. Idle time does not increase the rate. |
+| Regulated | One or more confirmed pressure causes have reduced the Store rate. Recovery depends on which causes remain and on fresh, executable demand. |
 
-No positive rate floor and no zero-rate Critical state are used. A large request
-is charged its full cost. It can overdraw a full bucket only with no prior debt
-and at most 250 ms of repayment at the current rate. An ineligible large tenant
-head does not stop other tenants; a selected token-blocked head reserves its turn
-so small arrivals cannot continually bypass it. Requests that cannot fit the
-current budget may time out, rather than accumulate unlimited debt.
+The controller maintains one finite Store rate `R`. IO/WAL, Store LSM, and apply
+keep their own samples and pressure states, then submit candidates to one action
+arbiter. One decision changes `R` at most once, even when several domains report
+pressure together. Normal IO pressure first reduces elastic capacity. It can
+reduce the equal guarantees only after old elastic work has retired and new
+guarantee-only traffic still creates backlog. Confirmed LSM or apply safety
+pressure can reduce the guarantees sooner. An IO stall pauses elastic grants and
+large-command probes; explicit global safety pressure can stop all new grants.
 
-Each tenant has FIFO order and a virtual-service counter. The eligible tenant
-with least service wins; successful admission adds full C. A monotonic virtual
-floor prevents idle/new tenants from accumulating credit. Active metadata includes
-outstanding permits and disappears when the tenant has neither pending nor
-in-flight work. Without a `tenant-ceilings` entry, there is no per-tenant rate
-bucket. An optional entry limits only that keyspace's foreground Auto grants,
-including while the Store budget is Open. Its token bucket refills at the
-configured cost rate and stores at most `rate * burst` credit. Commands larger
-than that may borrow up to 250 ms of debt, one at a time. Another tenant remains
-eligible while a ceiling-blocked head waits. Off/DryRun do not enforce the
-ceiling; mode changes preserve debt and discard positive credit. The setting is
-for controlled experiments, not an estimate of physical IO capacity. It does
-not provide a victim guarantee or limit follower/background work. There are no
-top-K penalties or weights in this version.
+Every active keyspace has the same nominal guarantee `G`. With `N` active
+keyspaces, effective private rate is `g = min(G, R/N)`, aggregate private rate
+is `N*g`, and elastic rate is `E = R - N*g`. A keyspace remains active while it
+has pending or in-flight work and for a short idle grace period. Token-waiting
+keyspaces remain in `N`. Private token and elastic token/debt are separate;
+ordinary elastic work cannot spend another tenant's unused private credit. A
+private-eligible head can bypass an elastic reserved head. Each tenant keeps FIFO
+order and elastic virtual service increases by `cost/weight` after a grant.
+
+Normal positive credit is bounded by each lane's effective rate times
+`burst-credit-window`; an eligible large command may borrow at most its
+corresponding elastic rate times `large-command-debt-limit-window`. The latter
+defines a debt limit, not a repayment deadline. A command above
+`guarantee-eligible-command-cost-threshold` uses elastic or a bounded probe.
+Only a cost above `admission-command-cost-limit` is a permanent admission size
+error. A legal command too large for the current ordinary envelope waits until
+credit/rate changes, qualifies for a Store-wide single probe, or reaches its
+deadline. Probe cost is charged once to a separate debt source, never to private
+tokens. The next probe requires actual completion, repayment, a 250 ms gap,
+fresh safety evidence, and no pending private-eligible demand.
+Before the first probe, the physical Raft IO queue must remain drained across
+fresh sampler ticks for 250 ms. After observed Raft IO pressure or a live stall,
+an idle-only probe waits for five quiet seconds; a fresh healthy completed
+window may permit it sooner. Low-sample or idle evidence can reopen a bounded
+probe or a stalled elastic lane, but never by itself increases `R`.
+
+The older `tenant-ceilings` config remains as experimental compatibility for
+tests without `dynamic-ceiling`; it is mutually exclusive with the new dynamic
+mode. It does not participate in the common guarantee design.
 
 The existing scheduler pending-write threshold is divided equally between pending
 and admitted command memory. A tenant may use 30% of the pending half. In-flight
@@ -99,16 +115,18 @@ reclaimed by their admission deadline or shutdown.
 
 | Domain | Source and initial guardrail |
 | --- | --- |
-| WAL | Batch lifetime from IO-worker enqueue through persistence, less overlap with the most recent intentional batching pause. This pressure peak >= 20 ms AND outstanding work during >= 80% of the sampling window means pressure; see below. |
+| Raft IO/WAL | The recent one-second physical persist, channel/pending wait, batch size, and live queue age are the preferred feedback. The coarse WAL batch lifetime/busy signal is a fallback in the same IO domain, not another independent cut vote. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
-| LSM | Existing 10 s usage collection: maximum of Store memtable usage, per-region memtable usage and L0 bytes relative to their configured soft limits. Ratio >= 1 is pressure. |
+| LSM | The existing roughly 10 s Store memtable usage/soft-limit ratio; a fresh generation with ratio >= 1 is pressure. Region memtable/L0 pressure remains with RegionLimiter in this version. |
 
-Fast observations run every 100 ms and need 300 ms of persistent evidence to
-reduce the budget. Each LSM generation may cause at most one reduction; its age
-and generation are preserved when read. Fast samples expire after 500 ms, LSM
-after 30 s. Missing observers/thresholds are Unknown, never Healthy. Recovery
-requires all domains healthy; CPU utilization alone is not a pressure signal.
-These initial latency/feedback constants also need workload validation.
+Fast observations run every 100 ms. Ordinary Raft IO cuts require two disjoint
+pressured one-second windows, apply needs about 300 ms of sustained evidence,
+and each fresh LSM generation can trigger at most one safety cut. Fast samples
+expire after about 500 ms, LSM after 30 s. Unknown evidence cannot establish
+healthy recovery. A cut waits for its required cooldown and retirement of the
+pre-action grant and Raft work before using new feedback, except when an explicit
+safety action must run immediately. CPU utilization alone is not a pressure
+signal. The initial feedback thresholds still need workload validation.
 
 WAL busy time is the **union** of intervals with at least one unfinished batch,
 not the sum of batch ages, EBS utilization, or CPU utilization. A sampler does
@@ -131,16 +149,22 @@ Raw lifetime and busy time remain unchanged, and Apply receives no pause credit.
 This is bounded batching-delay compensation, not physical IO utilization or a
 promise that every remaining latency source is controllable by admission.
 
-With WAL pressure peak >= 20 ms, busy time <= 50% allows recovery; (50%, 80%) is
-`Hold`, which permits neither further WAL reductions nor healthy recovery. A
-pressure peak below 20 ms is Healthy regardless of activity. All domains must still allow recovery
-for two seconds; token-bound recovery remains gradual and grants no token credit.
-LSM and Apply can independently cut the budget while WAL is in Hold. Zero-length
-or over-500-ms WAL sampling windows are Unknown, not fabricated healthy samples.
-The 80%/50% thresholds are experimental time-occupancy hysteresis, **not calibrated
-device capacity or an instance-specific throughput floor**. Continuous stalls
-remain busy without any completions and can still reduce the rate without a
-positive floor. Resource/deadline caps remain responsible for short bursts.
+The coarse WAL fallback treats a pressure age of at least 20 ms with at least
+80% busy time as pressure; below 50% busy permits recovery, and the middle band
+holds. Zero-length or stale WAL windows are Unknown. Detailed Raft IO feedback
+uses the configured persist and queue pressure/recovery thresholds, live ages,
+sample count, and queue growth. Low sample counts can establish pressure or
+Hold, but cannot prove healthy capacity. Completed latency above a service
+floor without a growing queue must not trigger repeated blind cuts.
+
+IO-origin recovery requires old work retired, fresh low persist/queue/live
+latency for about five seconds, and at least three windows of genuinely
+rate-constrained demand. LSM/apply-only recovery can return toward a previously
+validated healthy work point after fresh relief for about two seconds, retired
+old work, no new IO backlog, and constrained executable demand. It must not
+borrow this faster path past a still-active IO cause. Unused private guarantee
+does not make a saturated elastic lane look idle. The historical work point is
+evidence for recovery, not another budget.
 
 WAL/apply observers are Store-wide and see followers and background work, although
 admission controls only this scheduler's foreground commands. Heavy restore,
@@ -161,17 +185,12 @@ For keyspaces selected by `storage.write-path-metrics-keyspaces`, the write-path
 histogram separately records `admission_wait` for granted Auto commands and
 `admission_reject_wait` for rejected commands, with matching lifecycle events.
 The Store-wide `resources` gauge also exposes a token-blocked reserved head's
-presence, keyspace ID, cost and age. These observations do not change admission
-policy. The proposed tenant ceiling, guarantee and burst policy is described in
-[`tenant-write-admission-proposal.md`](tenant-write-admission-proposal.md).
-The dynamic IO-feedback algorithm and independent guarantee accounting are
-specified in the [Lark design document](https://pingcap.feishu.cn/wiki/OWsZwPj0TiuNTekxHTfcHwgdnLb);
-the implementation now supports the local Store phase described below.
-Remote follower coordination remains a proposed extension.
-Configured ceiling rate, burst capacity and current tokens are exported as
-`tikv_storage_write_admission_tenant_ceiling{keyspace_id,kind}`. Grant timing
-comes from `tikv_storage_write_admission_work_total{stage="admitted"}` when
-detailed diagnostics are enabled.
+presence, keyspace ID, cost and age. The dynamic controller exposes the sole
+finite `R`, its private/elastic partition, active tenant count and capacity
+shortfall, per-domain decisions and action reasons, and separate ordinary/probe
+debt. Actual grant/refund counters by lane must reconcile to total admitted cost;
+completion throughput is an outcome, not a grant substitute. Keyspace metric
+labels remain bounded. The full design is in the [Lark design document](https://pingcap.feishu.cn/wiki/F0eqwF13MiGiL6kl5yNc8fdKnCd).
 
 ## Validation and evolution
 
@@ -191,95 +210,61 @@ cost shares, memory peaks, debt convergence and compounded downstream throttling
 Use these results to calibrate α/β and feedback guardrails. Cost-unit changes must
 not mix old/new live accounting.
 
-For multi-tenant resource control, extend this admission/permit boundary with
-resource attribution and policy (weights, guarantees, ceilings). Physical IO
-isolation additionally needs attribution and arbitration in WAL, flush,
-compaction, ingest/restore and read paths. The foreground admission budget is one
-layer in that direction; it cannot substitute for those physical IO controls.
+Physical IO isolation additionally needs attribution and arbitration in WAL,
+flush, compaction, ingest/restore and read paths. Foreground admission cannot
+substitute for those physical controls.
 
 ## Experimental local dynamic ceiling
 
-Enable this startup-only policy instead of `tenant-ceilings`:
+The startup-only target configuration has one Store rate and one common nominal
+keyspace guarantee. The values below are experiment starting points, not
+production defaults or physical disk bandwidth limits.
 
 ```toml
 [storage.write-admission.dynamic-ceiling]
 enabled = true
-bootstrap-cost-per-sec = 209715200
-maximum-cost-per-sec = 419430400
-burst = "20ms"
-large-command-debt = "20ms"
-max-command-cost = 8388608
-persist-high = "1ms"
-persist-low = "500us"
-queue-high = "1ms"
-queue-low = "500us"
-live-stall = "10ms"
-
-[[storage.write-admission.dynamic-ceiling.tenants]]
-keyspace-id = 1
-guarantee-cost-per-sec = 20971520
-maximum-cost-per-sec = 20971520
-weight = 1
-protected-command-cost = 65536
-reserved-pending-bytes = "128KiB"
-reserved-inflight-bytes = "128KiB"
-reserved-slots = 1
-
-[[storage.write-admission.dynamic-ceiling.tenants]]
-keyspace-id = 3
-guarantee-cost-per-sec = 0
-maximum-cost-per-sec = 419430400
-weight = 1
-protected-command-cost = 0
-reserved-pending-bytes = "0B"
-reserved-inflight-bytes = "0B"
-reserved-slots = 0
+initial-store-admission-cost-per-sec = 209715200
+tenant-guarantee-cost-per-sec = 20971520
+guarantee-eligible-command-cost-threshold = 65536
+burst-credit-window = "20ms"
+large-command-debt-limit-window = "20ms"
+admission-command-cost-limit = 8388608
+raft-io-persist-latency-pressure-threshold = "1ms"
+raft-io-persist-latency-recovery-threshold = "500us"
+raft-io-queue-wait-pressure-threshold = "1ms"
+raft-io-queue-wait-recovery-threshold = "500us"
+raft-io-stall-age-threshold = "10ms"
 ```
 
-These are IDC experiment parameters, not production defaults for every device.
-The IO ceiling remains finite in Open. Regulated safety rate partitions into
-private guarantee refill and remaining elastic refill exactly once. Below the
-sum of nominal guarantees, guarantees scale proportionally and elastic stops.
-Region-only LSM pressure stays with the existing Region limiter; dynamic mode
-uses Store memtable pressure for the Store safety budget.
+`initial-store-admission-cost-per-sec` sets finite `R` only when there is no
+control history. It is not a manual maximum; idle, mode changes and stale
+feedback preserve an existing lower rate and debt. Each active tenant receives
+the same nominal `tenant-guarantee-cost-per-sec`, scaled equally when `R` is too
+small for all active tenants. The command threshold only determines private
+eligibility; it does not reject larger requests. The command limit is the
+permanent Auto cost limit for one post-TxnFile TiKV command, not a SQL statement
+or a physical Raft batch.
 
-Each poll checks private-credit heads before an elastic-only reservation.
-Guarantee guards and pending/inflight memory and slots are never lent. Private
-credit is not charged against the shared elastic bucket or a mixed ceiling.
-Commands beyond a finite cost/burst/debt envelope return an explicit size-policy
-error, requiring upstream splitting or a policy adjustment. Rate/mode changes
-settle old-rate credit, preserve debt and grant no positive token windfall.
-Bootstrap still permits one bounded probe and does not promise a guarantee.
+`burst-credit-window` limits accumulated positive ordinary credit. An elastic
+lane may overdraw by at most its own effective refill rate times
+`large-command-debt-limit-window`; both the tenant and Store elastic ledgers
+must admit the full charge. The window is a debt-size limit, not a time-based
+forgiveness or repayment guarantee. When a legal command does not fit the
+current ordinary envelope, it may wait for credit, use the single bounded Store
+probe under fresh safe conditions, or hit its admission deadline. The probe is
+never charged to private guarantee. Completed work remains charged, and only a
+confirmed cancellation before execution refunds its original source.
 
-Internal feedback counts physical persist once per call, deduplicates channel
-samples per envelope, and records unit pending samples. It retains ten completed
-100ms slices, physical size-class latency, outstanding sequence watermarks and
-live ages. Queue samples exclude only actual announced batching-pause overlap.
-Two disjoint pressured seconds cut elastic by 20%; at least two seconds and
-retirement of pre-action work separate cuts. Three live-stall ticks stop elastic.
-Fresh low latency for five seconds plus three seconds of >=95% elastic grant
-utilization and >=80% eligible backlog permit a 5% probe. Both completed latency
-and current oldest/active-persist age must be below the low thresholds; bounded
-byte-occupancy variation alone does not interrupt recovery. Utilization excludes
-unstarted refunds, while grant/refund counters retain their separate coverage.
-Regulated Store recovery uses the combined guarantee/elastic allocation and
-actual utilization rather than the legacy shared-token marker. A fully used
-elastic partition also establishes demand when private guarantee is unused.
-Healthy recovery can grow through a guarantee shortfall or a Store partition
-too small for an otherwise policy-sized head; such heads wait instead of
-receiving a permanent size-policy error. `safety_command_blocked` records this
-last condition. Credit and debt remain bounded while waiting. It consumes a
-healthy, demand-bound IO window at most once, including when a guarantee
-shortfall leaves no elastic lane. A tenant cap or a smaller IO ceiling does not
-establish that the Store rate is binding. Idle, insufficient
-samples, stale feedback and ineffective relief cannot cause unbounded recovery.
-No P99 is used below 200 physical samples; low-volume pressure uses the completed
-maximum and live age, and cannot establish healthy recovery.
+The Raft IO fields are the pressure and recovery thresholds for completed
+physical persist, channel/pending queue wait, and outstanding work age. The
+controller requires a fresh complete feedback window and the action-specific
+persistence, backlog, watermarks, and cooldown checks; crossing one threshold
+alone does not change `R`. Local feedback does not attribute follower writes to
+a leader's tenant and cannot coordinate voting-follower Stores.
 
-Metrics with `raft_io_feedback`, `raft_io_size_class`, `io_budget`, `io_reason`,
-`tenant_budget`, `tenant_block` and `lane_cost_total` suffixes under the existing
-admission prefix expose the control source, independent ledgers, actual grants
-and unstarted refunds without detailed diagnostics. Keyspace labels are bounded;
-physical IO samples do not attribute replicated work to an admission tenant.
-This local guarantee is an eligible admission share, not an end-to-end latency
-SLO or a guarantee on other voting-follower Stores.
+Protected pending/in-flight bytes and slots come from the existing Store
+resource limits, rather than per-keyspace configuration. The sum of private
+burst, elastic burst/debt, outstanding grants and at most one probe must remain
+bounded. StoreLimiter and RegionLimiter remain downstream protection in this
+experimental version; validate Auto with their pacing effects avoided first,
+then test combined enforcement separately.

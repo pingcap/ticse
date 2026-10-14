@@ -1073,6 +1073,18 @@ Experimental foreground scheduler fairness:
 - See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
 
 Experimental foreground write-admission calibration:
+- With `dynamic-ceiling`, the controller owns one finite Store cost rate `R`.
+  Raft IO, apply, and Store LSM submit evidence to one action arbiter; the
+  same physical WAL work cannot independently reduce two budgets. Equal
+  active-keyspace guarantees consume `min(N * G, R)` and the remaining rate is
+  shared elastically under virtual service. Debt-only idle keyspaces retain
+  accounting but do not occupy the active partition.
+- Ordinary grants consume a Store-wide positive-credit bucket as well as their
+  private or elastic ledger. Only elastic ledgers can borrow within the debt
+  window; a legal command beyond the current envelope uses a single-flight
+  Store probe when health and outstanding-work checks permit. A probe never
+  borrows private credit. Mode changes discard positive credit but preserve
+  executed debt, in-flight ownership, and the current `R`.
 - `storage.write-admission.key-cost` and `request-cost` are online configurable
   **only for calibration tests**, with measured candidate defaults 588 and 26773.
   One scheduler command costs `bytes + key_cost * keys + request_cost`; these
