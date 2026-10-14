@@ -245,7 +245,7 @@ lazy_static! {
         "tikv_storage_write_admission_io_budget", "One finite Store cost rate R, its equal-tenant guarantee and elastic partitions, probe debt, token balances and Raft IO feedback", &["kind"]
     ).unwrap();
     static ref IO_REASON: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_io_reason", "Current Raft IO feedback reason (one-hot)", &["reason"]
+        "tikv_storage_write_admission_io_reason", "Most recent Raft IO diagnostic event (one-hot); use io_budget decision_health for current pressure", &["reason"]
     ).unwrap();
     static ref DYNAMIC_FEEDBACK: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_dynamic_feedback", "Unified Store rate feedback: active cut cause and domain health (unknown=-1, healthy=0, hold=0.5, pressured=1)", &["domain", "kind"]

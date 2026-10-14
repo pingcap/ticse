@@ -1461,8 +1461,15 @@ impl<T> Controller<T> {
             health[1] == Health::Healthy && health[2] == Health::Healthy && !self.memory_pressure;
         let io_healthy = health[0] == Health::Healthy && !io_decision.stalled;
         let has_io_cause = self.dynamic_causes & IO_CAUSE != 0;
+        let exploring = self.dynamic_causes == 0;
+        let probing_io = exploring || self.dynamic_causes == IO_CAUSE;
         let eligible_health = safety_healthy
-            && if self.dynamic_causes != 0 && !has_io_cause && detailed_io {
+            && if probing_io && detailed_io {
+                // Tiny physical queue oscillations can hold strict recovery
+                // forever under periodic batches. The independent probe gate
+                // still requires low IO latency and no material backlog.
+                io_decision.probe_safe
+            } else if self.dynamic_causes != 0 && !has_io_cause && detailed_io {
                 io_decision.safety_recoverable
             } else {
                 io_healthy
@@ -1474,7 +1481,12 @@ impl<T> Controller<T> {
         let since = *self.healthy_since.get_or_insert(now);
         let healthy_for = now.saturating_duration_since(since);
         let budget = self.io_budget.as_ref().unwrap();
-        let binding = io_decision.binding || budget.shortfall > 0.0 || self.has_elastic_backlog();
+        let binding = (if probing_io && detailed_io {
+            io_decision.probe_binding
+        } else {
+            io_decision.binding
+        }) || budget.shortfall > 0.0
+            || self.has_elastic_backlog();
         if self.dynamic_causes == 0 && io_healthy && io_decision.recover && binding && drained {
             self.validated_rate = Some(rate);
             self.validated_active_set_epoch = budget.active_set_epoch();
@@ -1493,9 +1505,12 @@ impl<T> Controller<T> {
             && io_decision.queue_stable
             && io_decision.old_work_retired
             && historical.is_some_and(|point| rate < point);
-        let io_recovery = io_healthy
-            && healthy_for >= Duration::from_secs(5)
-            && (io_decision.recover || (coarse_io && drained));
+        let io_recovery = if probing_io && detailed_io {
+            io_decision.probe_ready
+        } else {
+            io_healthy && (io_decision.recover || (coarse_io && drained))
+        };
+        let io_recovery = healthy_for >= Duration::from_secs(5) && io_recovery;
         if !safety_recovery && !io_recovery {
             return;
         }
@@ -1716,6 +1731,146 @@ mod tests {
             c.update_feedback(pressure(at, generation, Health::Healthy), Some(idle), at);
         }
         now + Duration::from_millis(400)
+    }
+
+    fn feedback_window(
+        c: &mut Controller<u64>,
+        now: Instant,
+        second: u64,
+        persist_micros: u64,
+        queued_bytes: usize,
+        completed_through: u64,
+        utilization: f64,
+    ) {
+        super::super::budget::tests::seed_feedback_demand(
+            c.io_budget.as_mut().unwrap(),
+            utilization,
+            0.4,
+        );
+        for tick in 1..=10 {
+            let generation = (second - 1) * 10 + tick;
+            let at = now + Duration::from_millis((second - 1) * 1_000 + tick * 100);
+            let mut io = super::super::budget::tests::sample(at, generation, persist_micros);
+            io.queued_bytes = queued_bytes;
+            io.completed_through = completed_through;
+            c.update_feedback(pressure(at, generation, Health::Healthy), Some(io), at);
+        }
+    }
+
+    #[test]
+    fn test_periodic_healthy_demand_probes_above_initial_store_rate() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        for second in 1..=6 {
+            let queued = if second % 2 == 0 {
+                32 * 1024
+            } else {
+                16 * 1024
+            };
+            feedback_window(&mut c, now, second, 100, queued, 100, 0.99);
+        }
+        assert_eq!(c.rate, Some(2_100.0));
+        assert_eq!(c.reason, "healthy_probe");
+    }
+
+    #[test]
+    fn test_periodic_queue_oscillation_does_not_relax_lsm_recovery() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.dynamic_causes = LSM_CAUSE;
+        c.state = State::Regulated;
+        c.rate = Some(1_600.0);
+        c.allocate_io(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        for second in 1..=8 {
+            let queued = if second % 2 == 0 {
+                32 * 1024
+            } else {
+                16 * 1024
+            };
+            feedback_window(&mut c, now, second, 100, queued, 100, 0.99);
+        }
+        assert_eq!(c.rate, Some(1_600.0));
+        assert_eq!(c.dynamic_causes, LSM_CAUSE);
+    }
+
+    #[test]
+    fn test_loose_probe_demand_does_not_recover_mixed_io_and_lsm_cut() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.dynamic_causes = IO_CAUSE | LSM_CAUSE;
+        c.state = State::Regulated;
+        c.rate = Some(1_600.0);
+        c.allocate_io(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        for second in 1..=8 {
+            feedback_window(&mut c, now, second, 100, 0, 100, 0.99);
+        }
+        let decision = c
+            .io_budget
+            .as_ref()
+            .unwrap()
+            .last_decision(now + Duration::from_secs(8));
+        assert!(decision.probe_safe);
+        assert!(decision.probe_binding);
+        assert!(!decision.binding);
+        assert_eq!(c.rate, Some(1_600.0));
+        assert_eq!(c.dynamic_causes, IO_CAUSE | LSM_CAUSE);
+    }
+
+    #[test]
+    fn test_raft_io_cuts_twice_then_probes_after_low_latency_and_retirement() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+
+        for second in 1..=2 {
+            feedback_window(&mut c, now, second, 20_000, 0, 100, 0.99);
+        }
+        assert_eq!(c.rate, Some(1_600.0));
+        assert_eq!(c.dynamic_causes, IO_CAUSE);
+        for second in 3..=4 {
+            feedback_window(&mut c, now, second, 3_000, 0, 100, 0.99);
+        }
+        assert_eq!(c.rate, Some(1_280.0));
+
+        for second in 5..=6 {
+            let queued = if second % 2 == 0 {
+                32 * 1024
+            } else {
+                16 * 1024
+            };
+            feedback_window(&mut c, now, second, 100, queued, 99, 0.99);
+            let decision = c
+                .io_budget
+                .as_ref()
+                .unwrap()
+                .last_decision(now + Duration::from_secs(second));
+            assert!(!decision.old_work_retired);
+            assert!(!decision.probe_safe);
+            assert_eq!(c.rate, Some(1_280.0));
+        }
+        for second in 7..=12 {
+            let queued = if second % 2 == 0 {
+                32 * 1024
+            } else {
+                16 * 1024
+            };
+            feedback_window(&mut c, now, second, 100, queued, 100, 0.99);
+            let decision = c
+                .io_budget
+                .as_ref()
+                .unwrap()
+                .last_decision(now + Duration::from_secs(second));
+            assert!(decision.old_work_retired);
+            assert!(decision.probe_safe);
+            if second < 12 {
+                assert_eq!(c.rate, Some(1_280.0));
+            }
+        }
+        assert_eq!(c.rate, Some(1_344.0));
+        assert_eq!(c.reason, "healthy_probe");
     }
 
     #[test]

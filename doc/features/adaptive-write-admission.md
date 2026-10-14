@@ -166,6 +166,18 @@ borrow this faster path past a still-active IO cause. Unused private guarantee
 does not make a saturated elastic lane look idle. The historical work point is
 evidence for recovery, not another budget.
 
+A bounded upward probe, including recovery from an IO-only cut, recognizes
+periodic batches whose elastic grants use at least 95% of their available rate
+while a budget-blocked head exists for at least 25% of each of three windows.
+Fresh physical feedback must have at least 200 persists, persist and queue P99
+and live ages below their 500 us recovery thresholds, retired pre-action work,
+and five seconds without pressure or stall. Queue growth is treated as a small
+oscillation only while its one-second mean stays within 64 KiB and its live
+size within 256 KiB.
+Every rate change resets the evidence clocks. Raw queue growth still votes for
+pressure cuts, while LSM/apply and mixed-cause recovery keep the stricter
+queue-growth and demand checks.
+
 WAL/apply observers are Store-wide and see followers and background work, although
 admission controls only this scheduler's foreground commands. Heavy restore,
 replication, ingest or compaction traffic can therefore keep foreground admission

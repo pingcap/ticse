@@ -20,6 +20,12 @@ const MIN_QUEUE_GROWTH_BYTES: f64 = 1024.0;
 const QUEUE_GROWTH_MARGIN: f64 = 0.1;
 const IDLE_GRACE: Duration = Duration::from_secs(1);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const PROBE_BACKLOG_RATIO: f64 = 0.25;
+// A queue smaller than one ordinary physical batch can fluctuate between
+// snapshots without representing a growing IO backlog. Latency and live age
+// must still satisfy the stricter recovery thresholds before an upward probe.
+const PROBE_QUEUE_MEAN_BYTES: f64 = 64.0 * 1024.0;
+const PROBE_QUEUE_LIVE_BYTES: usize = 256 * 1024;
 
 fn queue_growing(current: f64, previous: f64) -> bool {
     current > previous + previous.mul_add(QUEUE_GROWTH_MARGIN, MIN_QUEUE_GROWTH_BYTES)
@@ -58,6 +64,14 @@ pub struct IoDecision {
     pub old_work_retired: bool,
     pub health: Health,
     pub binding: bool,
+    /// Fresh IO is safe for a bounded probe despite only tiny queue
+    /// oscillation. Cuts and safety-domain recovery keep stricter queue-growth
+    /// checks; IO-only cuts may recover through this probe.
+    pub probe_safe: bool,
+    /// Store credit is limiting offered demand under the probe threshold.
+    pub probe_binding: bool,
+    /// A one-shot upward exploration proposal after sustained safe demand.
+    pub probe_ready: bool,
     pub guarantee_overload: bool,
     pub safety_recoverable: bool,
     /// A fresh completed Raft queued-bytes window did not grow. A newer
@@ -74,6 +88,9 @@ impl Default for IoDecision {
             old_work_retired: false,
             health: Health::Unknown,
             binding: false,
+            probe_safe: false,
+            probe_binding: false,
+            probe_ready: false,
             guarantee_overload: false,
             safety_recoverable: false,
             queue_stable: false,
@@ -197,7 +214,9 @@ pub struct Budget {
     action_watermark: u64,
     high_windows: usize,
     healthy_since: Option<Instant>,
+    probe_healthy_since: Option<Instant>,
     demand_windows: usize,
+    probe_demand_windows: usize,
     backlog_since: Option<Instant>,
     backlog_time: Duration,
     private_backlog_since: Option<Instant>,
@@ -229,6 +248,7 @@ pub struct Budget {
     decision_oldest_age: f64,
     decision_active_persist_age: f64,
     decision_health: Health,
+    decision_persist_samples: u64,
     decision_generation: u64,
     previous_batch: Option<f64>,
     cut_persist: Option<f64>,
@@ -274,7 +294,9 @@ impl Budget {
             action_watermark: 0,
             high_windows: 0,
             healthy_since: None,
+            probe_healthy_since: None,
             demand_windows: 0,
+            probe_demand_windows: 0,
             backlog_since: None,
             backlog_time: Duration::ZERO,
             private_backlog_since: None,
@@ -306,6 +328,7 @@ impl Budget {
             decision_oldest_age: f64::NAN,
             decision_active_persist_age: f64::NAN,
             decision_health: Health::Unknown,
+            decision_persist_samples: 0,
             decision_generation: 0,
             previous_batch: None,
             cut_persist: None,
@@ -351,7 +374,9 @@ impl Budget {
         }
         self.high_windows = 0;
         self.healthy_since = None;
+        self.probe_healthy_since = None;
         self.demand_windows = 0;
+        self.probe_demand_windows = 0;
         self.safety_command_blocked = false;
         self.last_window = now;
         self.granted_elastic = 0.0;
@@ -852,7 +877,9 @@ impl Budget {
         self.floor_evidence_generation = self.last_generation;
         self.high_windows = 0;
         self.healthy_since = None;
+        self.probe_healthy_since = None;
         self.demand_windows = 0;
+        self.probe_demand_windows = 0;
         if self.last_decision.cut {
             self.cut_persist = self
                 .decision_persist
@@ -879,6 +906,7 @@ impl Budget {
         IoDecision {
             cut: false,
             recover: false,
+            probe_ready: false,
             ..self.last_decision
         }
     }
@@ -889,6 +917,14 @@ impl Budget {
         self.refill(now);
         if sample.generation <= self.last_generation {
             return self.last_decision(now);
+        }
+        if self
+            .last_decision_at
+            .is_some_and(|at| now.saturating_duration_since(at) > FRESHNESS)
+        {
+            self.probe_healthy_since = None;
+            self.demand_windows = 0;
+            self.probe_demand_windows = 0;
         }
         self.last_generation = sample.generation;
         self.last_submitted_through = sample.submitted_through;
@@ -948,12 +984,19 @@ impl Budget {
             let mut decision = self.last_decision;
             let live_queue_growth =
                 queue_growing(sample.queued_bytes as f64, self.previous_queue_mean);
+            let probe_queue_safe = sample.queued_bytes <= PROBE_QUEUE_LIVE_BYTES
+                && self.previous_queue_mean <= PROBE_QUEUE_MEAN_BYTES;
+            let probe_live_safe = sample.oldest_age < self.config.queue_recovery
+                && sample.active_persist_age < self.config.persist_recovery;
             decision.cut = false;
             decision.recover = false;
+            decision.probe_ready = false;
             decision.stalled = self.stalled;
             decision.old_work_retired = old_work_retired;
             decision.safety_recoverable &= !live_stall && !live_queue_growth && old_work_retired;
             decision.queue_stable &= fresh && !live_queue_growth;
+            decision.probe_safe &=
+                fresh && old_work_retired && !live_stall && probe_queue_safe && probe_live_safe;
             if live_queue_growth || live_stall {
                 if decision.health == Health::Healthy {
                     decision.health = Health::Hold;
@@ -964,8 +1007,14 @@ impl Budget {
             if !fresh {
                 decision.health = Health::Unknown;
                 decision.binding = false;
+                decision.probe_safe = false;
+                decision.probe_binding = false;
                 decision.safety_recoverable = false;
                 decision.queue_stable = false;
+            }
+            if !decision.probe_safe {
+                self.probe_healthy_since = None;
+                self.probe_demand_windows = 0;
             }
             self.last_decision = decision;
             self.last_decision_at = Some(sample.observed_at);
@@ -1033,6 +1082,7 @@ impl Budget {
         self.decision_oldest_age = sample.oldest_age.as_secs_f64();
         self.decision_active_persist_age = sample.active_persist_age.as_secs_f64();
         self.decision_generation = sample.generation;
+        self.decision_persist_samples = sample.persist.count;
         self.decision_persist = persist.unwrap_or(f64::NAN);
         self.decision_channel = sample.channel.quantile(0.99).map_or(f64::NAN, |v| v / 1e6);
         self.decision_pending = sample.pending.quantile(0.99).map_or(f64::NAN, |v| v / 1e6);
@@ -1040,7 +1090,9 @@ impl Budget {
         if !usable {
             self.decision_health = Health::Unknown;
             self.healthy_since = None;
+            self.probe_healthy_since = None;
             self.demand_windows = 0;
+            self.probe_demand_windows = 0;
             self.high_windows = 0;
             self.reason = if fresh {
                 "insufficient_samples"
@@ -1095,6 +1147,17 @@ impl Budget {
             && sample.active_persist_age < self.config.persist_recovery
             && persist.unwrap() < self.config.persist_recovery.as_secs_f64()
             && queue.unwrap() < self.config.queue_recovery.as_secs_f64();
+        let probe_safe = old_work_retired
+            && sample.persist.count >= 200
+            && !live_stall
+            && !pressure
+            && (!growing
+                || (queue_mean <= PROBE_QUEUE_MEAN_BYTES
+                    && sample.queued_bytes <= PROBE_QUEUE_LIVE_BYTES))
+            && sample.oldest_age < self.config.queue_recovery
+            && sample.active_persist_age < self.config.persist_recovery
+            && persist.unwrap() < self.config.persist_recovery.as_secs_f64()
+            && queue.unwrap() < self.config.queue_recovery.as_secs_f64();
         self.decision_health = if pressure {
             Health::Pressured
         } else if healthy {
@@ -1130,6 +1193,8 @@ impl Budget {
         let binding = (self.effective_rate > 0.0 && utilization >= 0.95 && backlog >= 0.8)
             || (self.effective_rate == 0.0 && private_backlog >= 0.8 && self.shortfall > 0.0)
             || (self.safety_command_blocked && (backlog >= 0.8 || private_backlog >= 0.8));
+        let probe_binding = binding
+            || (self.effective_rate > 0.0 && utilization >= 0.95 && backlog >= PROBE_BACKLOG_RATIO);
         let guarantee_overload = self.floor_action
             && self.effective_rate == 0.0
             && sample.generation > self.floor_evidence_generation
@@ -1163,6 +1228,17 @@ impl Budget {
                 self.reason = "relief_recovered";
             }
         }
+        if probe_safe {
+            self.probe_healthy_since.get_or_insert(now);
+            self.probe_demand_windows = if probe_binding {
+                self.probe_demand_windows + 1
+            } else {
+                0
+            };
+        } else {
+            self.probe_healthy_since = None;
+            self.probe_demand_windows = 0;
+        }
         let recover = healthy
             && old_work_retired
             && cooled
@@ -1172,6 +1248,14 @@ impl Budget {
             && self
                 .healthy_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY);
+        let probe_ready = probe_safe
+            && cooled
+            && !self.stalled
+            && !self.ineffective
+            && self.probe_demand_windows >= 3
+            && self
+                .probe_healthy_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY);
         self.last_decision = IoDecision {
             cut,
             recover,
@@ -1179,6 +1263,9 @@ impl Budget {
             old_work_retired,
             health: self.decision_health,
             binding,
+            probe_safe,
+            probe_binding,
+            probe_ready,
             guarantee_overload,
             safety_recoverable,
             queue_stable: !growing,
@@ -1231,6 +1318,18 @@ impl Budget {
                 f64::from(self.safety_command_blocked),
             ),
             ("demand_windows", self.demand_windows as f64),
+            ("probe_demand_windows", self.probe_demand_windows as f64),
+            ("probe_safe", f64::from(self.last_decision(now).probe_safe)),
+            (
+                "probe_binding",
+                f64::from(self.last_decision(now).probe_binding),
+            ),
+            (
+                "probe_healthy_seconds",
+                self.probe_healthy_since
+                    .filter(|_| self.last_decision(now).probe_safe)
+                    .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64()),
+            ),
             (
                 "cooldown_remaining_seconds",
                 COOLDOWN
@@ -1264,6 +1363,10 @@ impl Budget {
             ("stalled", f64::from(self.stalled)),
             ("feedback_generation", self.last_generation as f64),
             ("decision_generation", self.decision_generation as f64),
+            (
+                "decision_persist_samples",
+                self.decision_persist_samples as f64,
+            ),
             ("decision_persist_p99_seconds", self.decision_persist),
             ("decision_channel_p99_seconds", self.decision_channel),
             ("decision_pending_p99_seconds", self.decision_pending),
@@ -1350,6 +1453,134 @@ pub(super) mod tests {
             budget.update(idle_sample(at, generation, now), at);
         }
         now + Duration::from_millis(400)
+    }
+
+    pub fn seed_feedback_demand(budget: &mut Budget, utilization: f64, backlog: f64) {
+        budget.granted_elastic += budget.effective_rate * utilization;
+        budget.backlog_time += Duration::from_secs_f64(backlog);
+    }
+
+    pub fn periodic_sample(at: Instant, generation: u64, window: u64) -> RaftIoSample {
+        let mut io = sample(at, generation, 100);
+        io.queued_bytes = if window % 2 == 0 {
+            32 * 1024
+        } else {
+            16 * 1024
+        };
+        io
+    }
+
+    fn periodic_window(
+        budget: &mut Budget,
+        now: Instant,
+        second: u64,
+        utilization: f64,
+    ) -> IoDecision {
+        seed_feedback_demand(budget, utilization, 0.4);
+        let mut decision = IoDecision::default();
+        for tick in 1..=10 {
+            let at = now + Duration::from_millis((second - 1) * 1_000 + tick * 100);
+            decision = budget.update(periodic_sample(at, (second - 1) * 10 + tick, second), at);
+        }
+        decision
+    }
+
+    #[test]
+    fn test_periodic_budget_demand_can_probe_without_io_backlog() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        let mut decision = IoDecision::default();
+        for second in 1..=6 {
+            decision = periodic_window(&mut budget, now, second, 0.99);
+            if second < 6 {
+                assert!(!decision.probe_ready);
+            }
+        }
+        assert_eq!(decision.health, Health::Hold);
+        assert!(decision.probe_safe);
+        assert!(decision.probe_binding);
+        assert!(decision.probe_ready);
+        assert!(!decision.binding);
+        assert!(!decision.recover);
+        assert!(!decision.cut);
+        assert!(!decision.safety_recoverable);
+        assert!(!decision.queue_stable);
+        assert!(
+            !budget
+                .last_decision(now + Duration::from_secs(6))
+                .probe_ready
+        );
+    }
+
+    #[test]
+    fn test_probe_requires_sustained_budget_binding() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=8 {
+            let decision = periodic_window(&mut budget, now, second, 0.94);
+            assert!(decision.probe_safe);
+            assert!(!decision.binding);
+            assert!(!decision.probe_binding);
+            assert!(!decision.probe_ready);
+        }
+        assert_eq!(budget.demand_windows, 0);
+        assert_eq!(budget.probe_demand_windows, 0);
+    }
+
+    #[test]
+    fn test_material_raft_queue_growth_resets_probe_health() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=5 {
+            assert!(periodic_window(&mut budget, now, second, 0.99).probe_safe);
+        }
+        let at = now + Duration::from_secs(5) + Duration::from_millis(100);
+        let mut growing = sample(at, 51, 100);
+        growing.queued_bytes = 512 * 1024;
+        let decision = budget.update(growing, at);
+        assert!(!decision.probe_safe);
+        assert!(!decision.probe_ready);
+        assert!(!decision.safety_recoverable);
+        assert_eq!(budget.probe_demand_windows, 0);
+        assert!(budget.probe_healthy_since.is_none());
+    }
+
+    #[test]
+    fn test_sparse_or_stale_raft_feedback_cannot_complete_probe() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=5 {
+            assert!(periodic_window(&mut budget, now, second, 0.99).probe_safe);
+        }
+        seed_feedback_demand(&mut budget, 0.99, 0.4);
+        let mut decision = IoDecision::default();
+        for tick in 1..=10 {
+            let at = now + Duration::from_millis(5_000 + tick * 100);
+            let mut sparse = periodic_sample(at, 50 + tick, 6);
+            sparse.persist.count = 1;
+            decision = budget.update(sparse, at);
+        }
+        assert!(!decision.probe_safe);
+        assert!(!decision.probe_ready);
+        assert_eq!(budget.probe_demand_windows, 0);
+
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=5 {
+            periodic_window(&mut budget, now, second, 0.99);
+        }
+        let at = now + Duration::from_millis(5_600);
+        let mut stale = periodic_sample(at, 51, 6);
+        stale.observed_at = now + Duration::from_secs(5);
+        let decision = budget.update(stale, at);
+        assert!(!decision.probe_safe);
+        assert!(!decision.probe_ready);
+        assert_eq!(budget.probe_demand_windows, 0);
+        assert!(budget.probe_healthy_since.is_none());
     }
 
     #[test]

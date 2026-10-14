@@ -1085,6 +1085,10 @@ Experimental foreground write-admission calibration:
   Store probe when health and outstanding-work checks permit. A probe never
   borrows private credit. Mode changes discard positive credit but preserve
   executed debt, in-flight ownership, and the current `R`.
+- An upward `R` probe with no active cut or an IO-only cut can tolerate bounded
+  small physical queue oscillations after old work retires, but still requires
+  fresh low Raft IO latency and sustained budget-blocked demand. Pressure cuts
+  and LSM/apply or mixed-cause recovery keep the stricter queue-growth check.
 - `storage.write-admission.key-cost` and `request-cost` are online configurable
   **only for calibration tests**, with measured candidate defaults 588 and 26773.
   One scheduler command costs `bytes + key_cost * keys + request_cost`; these
