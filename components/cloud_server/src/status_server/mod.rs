@@ -82,7 +82,7 @@ use tidb_query_datatype::codec::table::encode_row_key_prefix;
 use tikv::{
     config::{ConfigController, LogLevel},
     server::{config::Config as ServerConfig, status_server::profile::start_one_cpu_profile},
-    storage::CloudStore,
+    storage::{CloudStore, config::StorageRuntimeConfig},
 };
 use tikv_util::{
     Either, GLOBAL_SERVER_READINESS,
@@ -1600,7 +1600,7 @@ impl StatusServer {
                     TsSet::default(),
                     true,
                     false,
-                    Default::default(),
+                    StorageRuntimeConfig::default(),
                 );
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.

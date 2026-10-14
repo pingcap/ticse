@@ -667,6 +667,7 @@ fn test_serde_custom_tikv_config() {
         range_scan_max_time_slice_us: 3000,
         batch_get_fairness_checkpoint_keys: 32,
         cloud_store_fair_cpu_checkpoint_entries: 512,
+        read_through_lock_cache_size: ReadableSize::mb(1),
         scheduler_concurrency: 123,
         scheduler_worker_pool_size: 1,
         scheduler_low_priority_worker_pool_size: None,

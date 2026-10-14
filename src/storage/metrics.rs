@@ -399,7 +399,6 @@ make_auto_flush_static_metric! {
         bypass_resolved,
         readthrough,
         readthrough_used,
-        readthrough_reread,
     }
 
     pub label_enum CheckMemLockResult {
@@ -559,7 +558,6 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
             ServerGcKeysDetail::bypass_resolved => GcKeysDetail::bypass_resolved,
             ServerGcKeysDetail::readthrough => GcKeysDetail::readthrough,
             ServerGcKeysDetail::readthrough_used => GcKeysDetail::readthrough_used,
-            ServerGcKeysDetail::readthrough_reread => GcKeysDetail::readthrough_reread,
         }
     }
 }

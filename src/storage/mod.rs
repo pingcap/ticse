@@ -675,6 +675,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let quota_limiter = self.quota_limiter.clone();
+        let runtime_config = self.runtime_config.clone();
 
         self.maybe_report_sync_read_stats();
 
@@ -792,7 +793,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         access_locks,
                         !ctx.get_not_fill_cache(),
                         false,
-                        Default::default(),
+                        runtime_config,
                     );
                     let res = if snap_store.is_snapshot_sync() {
                         if let Some(sample) = quota_sample.as_mut() {
@@ -1005,6 +1006,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let load_based_split_enabled = is_load_based_split_enabled();
+        let runtime_config = self.runtime_config.clone();
 
         // The resource tags of these batched requests are not the same, and it is quite
         // expensive to distinguish them, so we can find random one of them as a
@@ -1142,7 +1144,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                                     access_locks,
                                     fill_cache,
                                     false,
-                                    Default::default(),
+                                    runtime_config.clone(),
                                 );
                                 let mut stat = Statistics::default();
                                 let v = if cloud_store.is_snapshot_sync() {
@@ -1251,9 +1253,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             ctx.get_region_id(),
         )
         .unwrap_or(task_id);
-        // Keep one request on a stable cadence if an online update arrives
-        // while it is running.
-        let read_reschedule_options = self.runtime_config.read_reschedule().snapshot();
+        let runtime_config = self.runtime_config.clone();
         let res = self.read_pool.spawn_handle_with_options(
             async move {
                 let mut quota_sample = quota_limiter
@@ -1319,7 +1319,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             access_locks,
                             !ctx.get_not_fill_cache(),
                             false,
-                            read_reschedule_options,
+                            runtime_config,
                         );
                         let mut stats = Statistics::default();
                         let res = if let Some(sample) = quota_sample.as_mut() {
@@ -1508,9 +1508,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
-        // Keep one request on a stable cadence if an online update arrives
-        // while it is running.
         let read_reschedule_options = self.runtime_config.read_reschedule().snapshot();
+        let runtime_config = self.runtime_config.clone();
 
         let res = self.read_pool.spawn_handle_with_options(
             async move {
@@ -1618,7 +1617,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         access_locks,
                         !ctx.get_not_fill_cache(),
                         false,
-                        read_reschedule_options,
+                        runtime_config,
                     );
                     let mut scanner = if snap_store.is_snapshot_sync() {
                         snap_store.scanner(
@@ -7636,9 +7635,6 @@ mod tests {
     }
 
     #[test]
-    // TODO: remove this ignore after cloud-storage-engine#6439 is fixed and
-    // committed-lock read-through is restored for scans.
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_read_access_locks() {
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
             .build()
