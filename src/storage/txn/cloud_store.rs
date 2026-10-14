@@ -1187,7 +1187,7 @@ impl LockReadThroughIter {
     pub fn value_entry(&self) -> mvcc::Result<&ValueEntry> {
         self.current_value.as_ref().ok_or_else(|| {
             mvcc::ErrorInner::Other(box_err!(
-                "LockReadThroughIter.current_value called when not valid"
+                "LockReadThroughIter.value_entry called when not valid"
             ))
             .into()
         })
@@ -1395,11 +1395,10 @@ impl LockScanner {
                 .saturating_add(raw_key_ref.len())
                 .saturating_add(value_entry_ref.value.len());
             if next_cached_size > self.max_read_through_lock_cache_bytes {
-                let key = Key::from_raw(raw_key_ref);
+                let raw_key = raw_key_ref.to_vec();
                 let lock = iter.current_lock()?;
-                let err = mvcc::Error::from(mvcc::ErrorInner::KeyIsLocked(
-                    lock.into_lock_info(key.to_raw()?),
-                ));
+                let err =
+                    mvcc::Error::from(mvcc::ErrorInner::KeyIsLocked(lock.into_lock_info(raw_key)));
                 iter.stop();
                 return Err(err.into());
             }
@@ -1437,11 +1436,9 @@ impl LockScanner {
     }
 
     /// Consumes and returns the current entry, then advances to the next one.
-    #[maybe_async::both]
-    pub async fn next_read_through_with_take_current(
+    pub fn next_read_through_with_take_current(
         &mut self,
         statistics: &mut Statistics,
-        _met_newer_ts_data: &mut NewerTsCheckState,
     ) -> mvcc::Result<(Vec<u8>, ValueEntry)> {
         let entry = self.cached_read_through_locks.pop_front().ok_or_else(|| {
             mvcc::ErrorInner::Other(box_err!(
@@ -1656,7 +1653,7 @@ impl CloudStoreScanner {
             if self.lock_scanner.valid() {
                 // Merge the current lock and write keys in scan order. A lock
                 // at the same key takes precedence over the write version.
-                match self.try_read_through_from_lock().await? {
+                match self.try_read_through_from_lock()? {
                     Some((_, val)) if val.value.is_empty() && !self.output_delete => {
                         // The matching write, if any, will be skipped at the
                         // start of the next iteration, before comparing keys.
@@ -1701,8 +1698,7 @@ impl CloudStoreScanner {
         }
     }
 
-    #[maybe_async::both]
-    async fn try_read_through_from_lock(&mut self) -> Result<Option<(Vec<u8>, ValueEntry)>> {
+    fn try_read_through_from_lock(&mut self) -> Result<Option<(Vec<u8>, ValueEntry)>> {
         if !self.lock_scanner.valid() {
             return Ok(None);
         }
@@ -1737,8 +1733,7 @@ impl CloudStoreScanner {
 
         Ok(Some(
             self.lock_scanner
-                .next_read_through_with_take_current(&mut self.stats, &mut self.met_newer_ts_data)
-                .await?,
+                .next_read_through_with_take_current(&mut self.stats)?,
         ))
     }
 
@@ -2629,7 +2624,7 @@ mod tests {
             assert_eq!(scanner.key(), b"");
             assert_invalid_lock_read(
                 scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
+                    .next_read_through_with_take_current(&mut stats)
                     .unwrap_err(),
             );
 
@@ -2665,7 +2660,7 @@ mod tests {
                 .unwrap();
             assert_eq!(scanner.key(), delete_key);
             let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
+                .next_read_through_with_take_current(&mut stats)
                 .unwrap();
             assert_eq!(key, delete_key);
             assert!(entry.value.is_empty());
@@ -2681,7 +2676,7 @@ mod tests {
             assert!(scanner.cached_read_through_locks.is_empty());
             assert_invalid_lock_read(
                 scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
+                    .next_read_through_with_take_current(&mut stats)
                     .unwrap_err(),
             );
         }
@@ -2732,7 +2727,7 @@ mod tests {
             assert_eq!(stats.lock.processed_keys, if desc { 2 } else { 3 });
             assert_invalid_lock_read(
                 scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
+                    .next_read_through_with_take_current(&mut stats)
                     .unwrap_err(),
             );
 
@@ -2794,7 +2789,7 @@ mod tests {
         assert_eq!(stats.lock.flow_stats.read_keys, 4);
         assert_eq!(newer, NewerTsCheckState::Met);
         let (key, entry) = scanner
-            .next_read_through_with_take_current(&mut stats, &mut newer)
+            .next_read_through_with_take_current(&mut stats)
             .unwrap();
         assert_eq!(key, keys[3]);
         assert_eq!(entry.value, b"value");
@@ -2862,7 +2857,7 @@ mod tests {
                 .begin_scan(false, single_lower, single_upper, &mut stats, &mut newer)
                 .unwrap();
             let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
+                .next_read_through_with_take_current(&mut stats)
                 .unwrap();
             assert_eq!(key, keys[1]);
             assert_eq!(entry.value, large_value);
@@ -2898,7 +2893,7 @@ mod tests {
             while scanner.valid() {
                 actual.push(
                     scanner
-                        .next_read_through_with_take_current(&mut stats, &mut newer)
+                        .next_read_through_with_take_current(&mut stats)
                         .unwrap(),
                 );
             }
