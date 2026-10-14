@@ -313,6 +313,14 @@ impl S3Fifo {
     }
 
     fn promote_to_main(&mut self, ident: FileSegmentIdent) {
+        if self.insert_main(ident) {
+            self.trim_main_queue();
+        }
+    }
+
+    // Pressure reclamation checks space first and performs only bounded scans;
+    // normal promotion additionally trims main to its configured target.
+    fn insert_main(&mut self, ident: FileSegmentIdent) -> bool {
         debug!("fifo.insert_main"; "ident" => %ident);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertMain);
@@ -323,7 +331,7 @@ impl S3Fifo {
             {
                 // Do not write a segment that the main queue cannot retain.
                 self.segment_data_ctx.remove_segment_data(ident);
-                return;
+                return false;
             }
             Some(FileSegmentData::InMem(data)) => {
                 // Memory mode changes queue membership only; one map owns all
@@ -341,50 +349,94 @@ impl S3Fifo {
                 warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
                 #[cfg(feature = "debug-trace-ia-segments")]
                 trace_segment_action(ident, SegmentAction::SkipMoveNotCached);
-                return;
+                return false;
             }
         }
         self.queue_state.insert_main(ident);
-        self.trim_main_queue();
+        true
     }
 
     fn reclaim_memory(&mut self, target: MemoryReclaim, done: &tokio::sync::oneshot::Sender<()>) {
         assert!(self.segment_data_ctx.bounded_memory_store);
         let mut removals = Vec::new();
         let mut remaining = MEMORY_RECLAIM_MAX_STEPS;
+        let mut small_remaining = (remaining / 2).min(self.queue_state.small_queue.items.len());
         while remaining > 0 {
             if target.satisfied() || done.is_closed() {
                 break;
             }
-            // Leave half the scan budget for small entries if hot main
-            // entries cannot release memory. Main can use any unused steps.
-            let main_budget = remaining / 2;
+            // Make room in the incoming entry's queue before GET. In
+            // particular, a cold insertion must not evict main and then also
+            // trim small on completion. Shared request/RSS pressure filters
+            // small first too, retaining its promotion and ghost semantics.
+            let prefer_small = target
+                .incoming
+                .is_none_or(|ident| !self.queue_state.is_in_ghost(ident));
+            if prefer_small
+                && small_remaining > 0
+                && self.reclaim_small(&mut remaining, &mut removals)
+            {
+                small_remaining -= 1;
+                continue;
+            }
+            // Make room for a hot small entry before promoting it. Bound clock
+            // rotations as well as removals, leaving scan steps for cold small
+            // entries if hot main cannot release memory.
+            let main_budget = remaining - small_remaining.min(remaining / 2);
             let mut main_remaining = main_budget;
             let item = self
                 .queue_state
                 .main_queue
                 .pop_with_zero_freq_bounded(&mut main_remaining);
             remaining -= main_budget - main_remaining;
-            let item = item
-                .or_else(|| {
-                    self.queue_state
-                        .small_queue
-                        .pop_with_zero_freq_bounded(&mut remaining)
-                })
-                .or_else(|| {
-                    self.queue_state
-                        .main_queue
-                        .pop_with_zero_freq_bounded(&mut remaining)
-                });
-            let Some((ident, _)) = item else {
+            if let Some((ident, _)) = item {
+                self.evict_item(ident, &mut removals);
+            } else if self.reclaim_small(&mut remaining, &mut removals) {
+                small_remaining = small_remaining.saturating_sub(1);
+            } else {
                 break;
-            };
-            self.evict_item(ident, &mut removals);
-            // Memory entries have no store copy or asynchronous removal.
+            }
             debug_assert!(removals.is_empty());
         }
         crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
             .set(self.queue_state.main_queue_total_size());
+    }
+
+    // Use the same small-queue filter under quota pressure and queue overflow.
+    // A hot entry stays in small until the bounded main scan makes room,
+    // without blocking cold entries behind it.
+    fn reclaim_small(
+        &mut self,
+        remaining: &mut usize,
+        removals: &mut Vec<FileSegmentIdent>,
+    ) -> bool {
+        if *remaining == 0 {
+            return false;
+        }
+        let Some(&ident) = self.queue_state.small_queue.queue.front() else {
+            return false;
+        };
+        let main = &self.queue_state.main_queue;
+        let main_capacity = main.capacity() as u64;
+        if self.queue_state.small_queue.get(ident).unwrap().freq() > 1
+            && ident.size() <= main_capacity
+            && main.total_size.load(Ordering::Relaxed) as u64 + ident.size() > main_capacity
+        {
+            let small = &mut self.queue_state.small_queue.queue;
+            small.pop_front();
+            small.push_back(ident);
+            *remaining -= 1;
+            return true;
+        }
+        let action = self.queue_state.pop_small().unwrap();
+        *remaining -= 1;
+        match action {
+            SmallQueueAction::PromoteToMain(ident) => {
+                self.insert_main(ident);
+            }
+            SmallQueueAction::Evict(ident) => self.evict_item(ident, removals),
+        }
+        true
     }
 
     fn trim_to_capacity(&mut self) {
@@ -775,8 +827,10 @@ impl QueueState {
         if !self.small_queue.is_oversize() {
             return None;
         }
-        debug!("fifo.evict_small");
+        self.pop_small()
+    }
 
+    fn pop_small(&mut self) -> Option<SmallQueueAction> {
         let (tail, queue_item) = self.small_queue.pop()?;
 
         debug!("fifo.evict_tail (small)";

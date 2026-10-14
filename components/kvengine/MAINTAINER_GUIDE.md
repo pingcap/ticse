@@ -1571,8 +1571,9 @@ Why:
   residency, while [memory admission](src/ia/memory.rs) uses the worker's single
   usage counter. Retention leaves source/copy headroom for one segment, independent
   of IO concurrency. Reads reclaim once before GET; only one prefetch reclaims at
-  a time, while demand may bypass retention. Backing stays charged through
-  reader release; FIFO metadata uses a bounded budget.
+  a time, while demand may bypass retention. Bounded pressure eviction chooses
+  the incoming queue and preserves small-queue promotion and ghost history.
+  Backing stays charged through reader release; FIFO metadata is also bounded.
   A worker-local RSS pressure flag stops new memory-store downloads (prefetch
   skips, demand misses return retryable memory admission errors). Cache hits
   remain readable. Downloads completing under pressure bypass retention;

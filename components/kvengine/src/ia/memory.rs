@@ -4,7 +4,7 @@ use bytes::Bytes;
 use tikv_util::memory::{MemoryLimiter, MemoryLimiterGuard};
 
 use crate::{
-    ia::queue::S3FifoHandle,
+    ia::{queue::S3FifoHandle, types::FileSegmentIdent},
     table::{Error, Result},
 };
 
@@ -55,10 +55,11 @@ impl SegmentMemoryBudget {
     /// others skip under pressure. Demand can also bypass cache retention.
     pub async fn reserve_read(
         &self,
-        bytes: u64,
+        ident: FileSegmentIdent,
         prefetch: bool,
         fifo: &S3FifoHandle,
     ) -> Result<SegmentReadReservation> {
+        let bytes = ident.size();
         self.check_read_size(bytes)?;
         // Only this read's source buffer is excluded from the retention
         // waterline. Every previously admitted cache backing (including pending
@@ -86,6 +87,7 @@ impl SegmentMemoryBudget {
                 fifo.reclaim_memory(MemoryReclaim {
                     limiter: self.shared.clone(),
                     target_used: limit - bytes * 2,
+                    incoming: Some(ident),
                 })
                 .await?;
                 match acquire() {
@@ -112,6 +114,7 @@ impl SegmentMemoryBudget {
         MemoryReclaim {
             target_used: self.shared.used().saturating_sub(bytes),
             limiter: self.shared.clone(),
+            incoming: None,
         }
     }
 }
@@ -121,6 +124,9 @@ impl SegmentMemoryBudget {
 pub struct MemoryReclaim {
     limiter: MemoryLimiter,
     target_used: u64,
+    /// Pending cache insertion; request/RSS reclamation has no incoming
+    /// segment.
+    pub incoming: Option<FileSegmentIdent>,
 }
 
 impl MemoryReclaim {

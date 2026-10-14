@@ -850,9 +850,7 @@ impl IaManagerCore {
         self.check_memory_pressure(ident.size())?;
         let reservation = if let Some(budget) = &self.memory_budget {
             RemoteSegmentReservation::Memory(
-                budget
-                    .reserve_read(ident.size(), prefetch, &self.fifo)
-                    .await?,
+                budget.reserve_read(ident, prefetch, &self.fifo).await?,
             )
         } else {
             RemoteSegmentReservation::Disk(self.acquire_remote_read_memory(ident).await?)
@@ -1779,7 +1777,7 @@ pub mod tests {
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions {
                     paths: vec![],
-                    cap: 3,
+                    cap: 4,
                 },
                 main_queue: QueueOptions {
                     paths: vec![],
@@ -1798,11 +1796,11 @@ pub mod tests {
             // Exceed the bounded scan's entry count without allocating large
             // payloads. Only the first small entry keeps an external reader.
             let mut pinned = None;
-            for id in 1..=1103 {
+            for id in 1..=1104 {
                 fs.create(id, Bytes::from_static(b"x"), Options::default())
                     .await
                     .unwrap();
-                for _ in 0..if id <= 1100 { 3 } else { 1 } {
+                for _ in 0..if id <= 1100 || id == 1102 { 3 } else { 1 } {
                     let handle = mgr
                         .get_segment_handle(
                             FileSegmentIdent::new(id, 0, 1),
@@ -1825,16 +1823,17 @@ pub mod tests {
                     .unwrap();
             }
             mgr.fifo.flush_tasks().await.unwrap();
-            assert_eq!(budget.used(), 1103);
-            let request = budget.acquire(97).unwrap();
-            fs.create(1104, Bytes::from_static(b"x"), Options::default())
+            assert_eq!(budget.used(), 1104);
+            let request = budget.acquire(96).unwrap();
+            fs.create(1105, Bytes::from_static(b"x"), Options::default())
                 .await
                 .unwrap();
-            // Hot main entries must leave scan steps for the cold small queue.
-            // The pinned victim releases no bytes, so reclaim must continue.
+            // Main is full and hot. Small has a pinned cold victim followed by
+            // a hot entry awaiting promotion, then two cold victims. Reclamation
+            // must get past both obstacles without discarding the hot small entry.
             drop(
                 mgr.get_segment_handle(
-                    FileSegmentIdent::new(1104, 0, 1),
+                    FileSegmentIdent::new(1105, 0, 1),
                     FileType::Sst,
                     None,
                     true,
@@ -1843,9 +1842,10 @@ pub mod tests {
                 .unwrap(),
             );
             assert_eq!(budget.used(), 1198);
-            for id in 1101..=1103 {
+            for id in [1101, 1103, 1104] {
                 assert!(!mgr.is_segment_cached(FileSegmentIdent::new(id, 0, 1)));
             }
+            assert!(mgr.is_segment_cached(FileSegmentIdent::new(1102, 0, 1)));
             assert!(mgr.is_segment_cached(FileSegmentIdent::new(1, 0, 1)));
             drop(request);
             pinned.unwrap()
@@ -1857,81 +1857,12 @@ pub mod tests {
     }
 
     #[test]
-    fn test_memory_cache_uses_idle_read_capacity_and_prefetch_reclaims() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fs = Arc::new(InMemFs::new());
-        let budget = MemoryLimiter::new(32, None);
-        let mut opts = IaManagerOptionsBuilder::default()
-            .capacity(IaCapacity::Manual {
-                small_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 4,
-                },
-                main_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 64,
-                },
-            })
-            .bounded_memory_store()
-            .segment_size(1)
-            .dfs_concurrency(512, 512)
-            .freq_update_interval(Duration::ZERO)
-            .build()
-            .unwrap();
-        opts.memory_limiter = Some(budget.clone());
-        let mgr = IaManager::new(opts, fs.clone(), None, runtime.handle().clone().into()).unwrap();
-        runtime.block_on(async {
-            // Populate both queues past the old half-budget ceiling. Repeated
-            // accesses qualify small entries for main when the small queue fills.
-            for id in 1..=30 {
-                fs.create(id, Bytes::from_static(b"x"), Options::default())
-                    .await
-                    .unwrap();
-                for _ in 0..3 {
-                    mgr.get_segment_handle(
-                        FileSegmentIdent::new(id, 0, 1),
-                        FileType::Sst,
-                        None,
-                        true,
-                    )
-                    .await
-                    .unwrap();
-                }
-                mgr.fifo.flush_tasks().await.unwrap();
-            }
-            assert_eq!(budget.used(), 30);
-            assert_eq!(mgr.segments.memory_size(), 30);
-
-            // A prefetch now replaces old cache at the waterline instead of
-            // silently skipping GET. The two download buffers still fit.
-            let ident = FileSegmentIdent::new(31, 0, 1);
-            fs.create(31, Bytes::from_static(b"y"), Options::default())
-                .await
-                .unwrap();
-            // RSS pressure still suppresses speculative reclaim and download;
-            // recovery allows cache replacement without restoring a large reserve.
-            for high in [true, false] {
-                mgr.set_memory_pressure(high);
-                mgr.prefetch_segment(
-                    ident,
-                    FileType::Sst,
-                    1,
-                    Deadline::from_now(Duration::from_secs(5)),
-                    None,
-                    true,
-                )
-                .await
-                .unwrap();
-                assert_eq!(mgr.is_segment_cached(ident), !high);
-                assert_eq!(budget.used(), 30);
-            }
-            mgr.fifo.flush_tasks().await.unwrap();
-            assert!(mgr.is_segment_cached(ident));
-            assert_eq!(budget.used(), 30);
-            assert_eq!(mgr.segments.memory_size(), 30);
+    fn test_memory_cache_borrows_idle_capacity_and_preserves_hot_entries() {
+        const SEGMENT_BYTES: u64 = 4096;
+        async fn read(mgr: &IaManager, id: u64) -> Result<()> {
             let mut out = [0];
             mgr.read_segment(
-                ident,
+                FileSegmentIdent::new(id, 0, SEGMENT_BYTES),
                 FileType::Sst,
                 None,
                 None,
@@ -1939,32 +1870,61 @@ pub mod tests {
                 None,
                 true,
             )
-            .await
-            .unwrap();
-            assert_eq!(out, [b'y']);
+            .await?;
+            assert_eq!(out, [b'x']);
+            Ok(())
+        }
 
-            // Return borrowed cache space when request admission needs more
-            // than the remaining read headroom, using the worker's retry path.
-            let exceeded = budget.acquire(8).err().unwrap();
-            assert_eq!(exceeded, 6);
-            mgr.reclaim_memory(exceeded).await.unwrap();
-            let request = budget.acquire(8).unwrap();
-            assert_eq!(budget.used(), 32);
-            assert_eq!(mgr.segments.memory_size(), 24);
-            drop(request);
-
-            // Race speculative and demand reads against the same nearly full
-            // budget. Every successful read must return the expected data;
-            // pressure may reject admission, but cannot exceed the hard cap.
-            for id in 32..=95 {
-                fs.create(id, Bytes::from_static(b"z"), Options::default())
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        // Cover main-only and small/main overcommit without separate fixtures.
+        for (small, main) in [(4, 26), (4, 64), (64, 64)] {
+            let fs = Arc::new(InMemFs::new());
+            let budget = MemoryLimiter::new(32 * SEGMENT_BYTES, None);
+            let mut opts = IaManagerOptionsBuilder::default()
+                .capacity(IaCapacity::Manual {
+                    small_queue: QueueOptions {
+                        paths: vec![],
+                        cap: small * SEGMENT_BYTES as i64,
+                    },
+                    main_queue: QueueOptions {
+                        paths: vec![],
+                        cap: main * SEGMENT_BYTES as i64,
+                    },
+                })
+                .bounded_memory_store()
+                .segment_size(SEGMENT_BYTES as i64)
+                .dfs_concurrency(512, 512)
+                .freq_update_interval(Duration::ZERO)
+                .build()
+                .unwrap();
+            opts.memory_limiter = Some(budget.clone());
+            let mgr =
+                IaManager::new(opts, fs.clone(), None, runtime.handle().clone().into()).unwrap();
+            runtime.block_on(async {
+                for id in 1..=128 {
+                    fs.create(
+                        id,
+                        Bytes::from(vec![b'x'; SEGMENT_BYTES as usize]),
+                        Options::default(),
+                    )
                     .await
                     .unwrap();
-            }
-            let results = futures::future::join_all((32..=95).map(|id| {
-                let mgr = &mgr;
-                async move {
-                    let ident = FileSegmentIdent::new(id, 0, 1);
+                }
+                // Repeated accesses qualify the hot set for main. Fill the
+                // remaining space with cold entries, past the old half-budget cap.
+                for id in 1..=30 {
+                    for _ in 0..if id <= 26 { 3 } else { 1 } {
+                        read(&mgr, id).await.unwrap();
+                        mgr.fifo.flush_tasks().await.unwrap();
+                    }
+                }
+                assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
+
+                // RSS pressure suppresses replacement; recovery permits one
+                // cold prefetch without sacrificing a main entry as well.
+                let ident = FileSegmentIdent::new(31, 0, SEGMENT_BYTES);
+                for high in [true, false] {
+                    mgr.set_memory_pressure(high);
                     mgr.prefetch_segment(
                         ident,
                         FileType::Sst,
@@ -1975,35 +1935,81 @@ pub mod tests {
                     )
                     .await
                     .unwrap();
-                    let mut out = [0];
-                    let result = mgr
-                        .read_segment(
-                            ident,
+                    mgr.fifo.flush_tasks().await.unwrap();
+                    assert_eq!(mgr.is_segment_cached(ident), !high);
+                    assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
+                }
+
+                // A cold scan must preserve all 26 hot entries even when the
+                // configured small target never fills. Reuse requires no DFS IO.
+                for id in 32..=90 {
+                    read(&mgr, id).await.unwrap();
+                    mgr.fifo.flush_tasks().await.unwrap();
+                }
+                assert_eq!(mgr.fifo.main_queue_size(), Some(26 * SEGMENT_BYTES));
+                assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
+                let remote_before = mgr.remote_read_total_bytes_consumed();
+                for id in 1..=26 {
+                    read(&mgr, id).await.unwrap();
+                    mgr.fifo.flush_tasks().await.unwrap();
+                }
+                assert_eq!(mgr.remote_read_total_bytes_consumed(), remote_before);
+
+                // The last cold victim is in ghost history. Its return enters
+                // main directly, so reclaim must leave small's four entries alone.
+                read(&mgr, 86).await.unwrap();
+                mgr.fifo.flush_tasks().await.unwrap();
+                assert!(matches!(
+                    mgr.fifo
+                        .get_item(FileSegmentIdent::new(86, 0, SEGMENT_BYTES))
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .pos,
+                    QueueItemPos::Main
+                ));
+                assert_eq!(mgr.fifo.main_queue_size(), Some(26 * SEGMENT_BYTES));
+                assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
+
+                // Requests can reclaim more than the remaining read headroom.
+                let exceeded = budget.acquire(8 * SEGMENT_BYTES).err().unwrap();
+                assert_eq!(exceeded, 6 * SEGMENT_BYTES);
+                mgr.reclaim_memory(exceeded).await.unwrap();
+                let request = budget.acquire(8 * SEGMENT_BYTES).unwrap();
+                assert_eq!(budget.used(), budget.capacity());
+                assert_eq!(mgr.segments.memory_size(), 24 * SEGMENT_BYTES as i64);
+                drop(request);
+
+                // Concurrent prefetch/demand reads retain admission and cleanup
+                // guarantees while sharing the reclaimed capacity.
+                let results = futures::future::join_all((91..=128).map(|id| {
+                    let mgr = &mgr;
+                    async move {
+                        mgr.prefetch_segment(
+                            FileSegmentIdent::new(id, 0, SEGMENT_BYTES),
                             FileType::Sst,
-                            None,
-                            None,
-                            &mut ReadAt::new(&mut out, 0, false),
+                            1,
+                            Deadline::from_now(Duration::from_secs(5)),
                             None,
                             true,
                         )
-                        .await;
-                    match result {
-                        Ok(()) => {
-                            assert_eq!(out, [b'z']);
-                            true
+                        .await
+                        .unwrap();
+                        match read(mgr, id).await {
+                            Ok(()) => true,
+                            Err(Error::MemoryLimitExceeded(_)) => false,
+                            Err(err) => panic!("unexpected read error: {:?}", err),
                         }
-                        Err(Error::MemoryLimitExceeded(_)) => false,
-                        Err(err) => panic!("unexpected read error: {:?}", err),
                     }
-                }
-            }))
-            .await;
-            assert!(results.into_iter().any(|ok| ok));
-            assert!(budget.used() <= budget.capacity());
-            assert_eq!(mgr.loading_segments.len(), 0);
-        });
-        drop(mgr);
-        assert_eq!(budget.used(), 0);
+                }))
+                .await;
+                assert!(results.into_iter().any(|ok| ok));
+                assert!(budget.used() <= budget.capacity());
+                assert_eq!(mgr.loading_segments.len(), 0);
+            });
+            drop(mgr);
+            assert_eq!(budget.used(), 0);
+        }
     }
 
     #[test]
