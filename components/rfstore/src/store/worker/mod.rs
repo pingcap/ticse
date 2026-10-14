@@ -6,7 +6,6 @@ mod disk_checker;
 mod gc;
 mod metrics;
 mod pd;
-pub use super::committed_log::worker as raft_log_export;
 mod read;
 pub mod schema;
 mod split_check;
@@ -35,8 +34,4 @@ pub use self::{
         TxnFileLockResolveGuard, TxnFileLockResolveLimiter, TxnFileLockResolvePermit,
         TxnFileLockResolveScheduler,
     },
-};
-pub use super::committed_log::state::load_ready_export_state;
-pub(crate) use super::committed_log::worker::{
-    RaftLogExportRunner, RaftLogExportScheduler, RaftLogExportTask,
 };

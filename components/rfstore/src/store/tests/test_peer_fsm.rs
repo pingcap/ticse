@@ -43,7 +43,7 @@ use txn_types::{Lock, LockType, TimeStamp};
 use super::*;
 use crate::{
     Error, RaftRouter,
-    store::{initial_region, *},
+    store::{initial_region, raft_group_backup::exporting, *},
 };
 
 #[derive(Default)]
@@ -64,12 +64,9 @@ fn test_future_export_state_gossip_preserves_local_state_and_leader_transfer() {
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let (mut fsm, mut ctx, _tmp_dir) = build_test_env(TestConfig::default());
-    let control = committed_log::control::ExportControl::default().transition(true);
+    let control = exporting::Control::default().transition(true);
     let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
-    meta.set_property(
-        committed_log::control::EXPORT_CONTROL_KEY,
-        &control.encode(),
-    );
+    meta.set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
     let mut snapshot = rfenginepb::InitialSnapshot::new();
     snapshot.index = 42;
     snapshot.snapshot_data = crate::store::peer_storage::encode_snap_data(
@@ -86,7 +83,7 @@ fn test_future_export_state_gossip_preserves_local_state_and_leader_transfer() {
     state.set_initial_snapshot(snapshot);
     state.exported_index = 42;
     state.mut_unknown_fields().add_varint(8, 127);
-    let mut data = committed_log::state::RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
+    let mut data = exporting::RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
     data.extend_from_slice(&state.write_to_bytes().unwrap());
 
     fsm.peer.raft_group.raft.leader_id = 2;
@@ -97,7 +94,7 @@ fn test_future_export_state_gossip_preserves_local_state_and_leader_transfer() {
     let fence = fsm.peer.export_fence(None);
     fsm.peer
         .on_raft_log_export_state(&mut ctx, &data, &mut fsm.export);
-    assert!(committed_log::state::current_export_state(&ctx, fsm.peer.peer_id()).is_none());
+    assert!(exporting::current_export_state(&ctx, fsm.peer.peer_id()).is_none());
     assert_eq!(fsm.peer.export_fence(None), fence);
 
     // Leader transfer proceeds independently of export-state gossip.
@@ -107,7 +104,7 @@ fn test_future_export_state_gossip_preserves_local_state_and_leader_transfer() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].get_msg_type(), MessageType::MsgTransferLeader);
     assert_eq!(messages[0].to, 2);
-    assert!(committed_log::state::current_export_state(&ctx, fsm.peer.peer_id()).is_none());
+    assert!(exporting::current_export_state(&ctx, fsm.peer.peer_id()).is_none());
     mark_shutdown();
 }
 
@@ -3326,16 +3323,13 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
 
     for (case_name, expect_skip_ids) in cases {
         let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
-        let control = committed_log::control::ExportControl::default().transition(true);
+        let control = exporting::Control::default().transition(true);
         fsm.peer
             .mut_store()
             .shard_meta
             .as_mut()
             .unwrap()
-            .set_property(
-                committed_log::control::EXPORT_CONTROL_KEY,
-                &control.encode(),
-            );
+            .set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
         let region = fsm.peer.region().clone();
         let store_id = fsm.peer.peer.get_store_id();
         let entry_index = fsm.peer.get_store().snapshot_index() + 1;
@@ -3423,12 +3417,9 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         match ctx.apply_msgs.msgs.pop() {
             Some(ApplyMsg::PendingSplit(pending_split)) => {
                 for properties in pending_split.cs.get_split().get_new_shards() {
-                    let inherited = committed_log::control::ExportControl::decode(
-                        kvengine::get_shard_property(
-                            committed_log::control::EXPORT_CONTROL_KEY,
-                            properties,
-                        )
-                        .as_deref(),
+                    let inherited = exporting::Control::decode(
+                        kvengine::get_shard_property(exporting::EXPORT_CONTROL_KEY, properties)
+                            .as_deref(),
                     );
                     assert_eq!(inherited, control);
                 }

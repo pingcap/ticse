@@ -39,7 +39,7 @@ use tikv_util::{
     yatp_pool::FuturePool,
 };
 
-use super::*;
+use super::{raft_group_backup::exporting, *};
 use crate::{
     RaftRouter, RaftRouterReceiver,
     store::metrics::{
@@ -882,7 +882,7 @@ fn maybe_send_apply(
 
 struct RaftAuxResult {
     peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
-    export_requests: super::committed_log::state::ExportRequests,
+    export_requests: exporting::PublicationRequests,
 }
 
 pub(crate) struct RaftAuxWorker {

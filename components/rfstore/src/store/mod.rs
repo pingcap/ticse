@@ -4,7 +4,6 @@
 pub mod apply;
 pub mod bootstrap;
 pub mod cmd_resp;
-pub mod committed_log;
 pub mod config;
 pub mod config_manager;
 mod disk_probe;
@@ -21,6 +20,7 @@ pub mod peer_fsm;
 pub mod peer_storage;
 pub mod peer_worker;
 pub mod preprocess;
+pub mod raft_group_backup;
 pub mod read;
 pub mod read_queue;
 pub mod recover;
@@ -42,10 +42,6 @@ pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync
 
 pub use apply::*;
 pub use bootstrap::*;
-pub use committed_log::{
-    replay as committed_log_recover, replay::*, requests as backup, requests::*,
-    state as export_state,
-};
 pub use config::*;
 pub use engine::*;
 pub use fail_fast::*;
@@ -54,6 +50,7 @@ pub use peer::*;
 pub use peer_fsm::*;
 pub use peer_storage::*;
 pub(crate) use peer_worker::*;
+pub use raft_group_backup::replay::*;
 pub use read::*;
 pub use read_queue::*;
 pub use recover::*;
@@ -65,8 +62,3 @@ pub use ticker::*;
 pub use transport::*;
 pub use util::*;
 pub use worker::*;
-
-/// Existing export-control API forwarded to the committed-log module.
-pub mod export_control {
-    pub use super::committed_log::{control::*, requests::set_export_enabled};
-}

@@ -803,7 +803,7 @@ fn prepare_cluster(
     KEYSPACE_COUNTER.store(initial_keyspace_count, Ordering::Relaxed);
     if enable_raft_log_export {
         for keyspace_id in &keyspaces {
-            block_on(native_br::committed_log::set_export_enabled(
+            block_on(native_br::raft_group_backup::set_export_enabled(
                 pd_client.as_ref(),
                 *keyspace_id,
                 true,

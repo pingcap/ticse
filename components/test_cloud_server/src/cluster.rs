@@ -46,8 +46,7 @@ use rand::prelude::*;
 use rfstore::{
     RaftStoreRouter,
     store::{
-        Callback, CustomBuilder, StoreMsg, cmd_resp::message_error,
-        committed_log::state::load_ready_export_state,
+        Callback, CustomBuilder, StoreMsg, cmd_resp::message_error, raft_group_backup::exporting,
     },
 };
 use security::{SecurityConfig, SecurityManager};
@@ -804,11 +803,10 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
-                if rfstore::store::committed_log::control::ExportControl::load(&raft, peer_id)
-                    .is_running()
-                {
-                    let export_fence = load_ready_export_state(&raft, peer_id, truncated_idx)
-                        .map_or(truncated_idx, |state| state.exported_index);
+                if exporting::Control::load(&raft, peer_id).is_running() {
+                    let export_fence =
+                        exporting::load_ready_export_state(&raft, peer_id, truncated_idx)
+                            .map_or(truncated_idx, |state| state.exported_index);
                     stats
                         .regions
                         .get_mut(&shard_id)

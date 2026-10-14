@@ -71,9 +71,10 @@ use rfenginepb::{
 use rfstore::{
     RaftRouter, RaftStoreRouter,
     store::{
-        Callback, CasualMessage, CommittedLogBackupRequest, CommittedLogControlRequest,
-        RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg, TERM_KEY,
+        Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
+        TERM_KEY,
         peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
+        raft_group_backup::exporting,
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
     },
@@ -3447,17 +3448,18 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let backup_request: CommittedLogBackupRequest = match serde_json::from_slice(&body) {
-            Ok(backup_request) => backup_request,
-            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
-        };
+        let backup_request: exporting::CommittedLogBackupRequest =
+            match serde_json::from_slice(&body) {
+                Ok(backup_request) => backup_request,
+                Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+            };
         let store_id =
             match Self::validate_backup_cluster_id(&ctx.rfengine, backup_request.cluster_id) {
                 Ok(store_id) => store_id,
                 Err(response) => return Ok(response),
             };
         Ok(
-            match rfstore::store::collect_committed_log_export_states(
+            match exporting::collect_committed_log_export_states(
                 ctx.router.clone(),
                 backup_request.regions,
             )
@@ -3501,14 +3503,14 @@ impl StatusServer {
         enabled: bool,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let request: CommittedLogControlRequest = match serde_json::from_slice(&body) {
+        let request: exporting::CommittedLogControlRequest = match serde_json::from_slice(&body) {
             Ok(request) => request,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };
         if let Err(response) = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id) {
             return Ok(response);
         }
-        let results = rfstore::store::committed_log::requests::set_export_enabled(
+        let results = exporting::set_export_enabled(
             &ctx.rfengine,
             ctx.router.clone(),
             &request.regions,

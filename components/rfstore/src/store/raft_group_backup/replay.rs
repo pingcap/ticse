@@ -25,6 +25,7 @@ use crate::store::{
         NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES,
         NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS,
     },
+    raft_group_backup::exporting,
     recovery_log::{prepare_txn_file_ref, recover_change_set},
     rlog,
 };
@@ -364,7 +365,7 @@ impl CommittedLogReplayApplier {
                 .map_err(committed_log_apply_error)?;
         }
         if let Some(mut change_set) = replayed_change_set {
-            if change_set.property_key == crate::store::committed_log::control::EXPORT_CONTROL_KEY {
+            if change_set.property_key == exporting::EXPORT_CONTROL_KEY {
                 self.meta
                     .set_property(&change_set.property_key, &change_set.property_value);
             }

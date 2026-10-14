@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use native_br::committed_log as archive;
+use native_br::raft_group_backup as archive;
 use pd_client::pd_control::PdControl;
 use tikv_util::HandyRwLock;
 use tokio::task::spawn_blocking;

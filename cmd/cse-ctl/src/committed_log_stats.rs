@@ -4,7 +4,7 @@ use std::{num::NonZeroUsize, path::PathBuf};
 
 use clap::Args;
 use kvengine::dfs::new_dfs_from_config;
-use native_br::committed_log::collect_committed_log_storage_stats;
+use native_br::raft_group_backup::collect_committed_log_storage_stats;
 
 use crate::common::CommonConfig;
 

@@ -17,9 +17,7 @@ use protobuf::Message;
 use rfenginepb::{
     CommittedLogBackupResponse, RegionExport, RegionExportResult_oneof_result as ExportResult,
 };
-use rfstore::store::{
-    CommittedLogBackupRegion, CommittedLogBackupRequest, CommittedLogControlRequest,
-};
+use rfstore::store::raft_group_backup::exporting;
 use slog_global::{info, warn};
 use tikv_util::{http::HeaderExt, time::Instant};
 
@@ -226,12 +224,12 @@ pub async fn set_export_enabled(
 fn control_request(
     context: &RequestContext,
     regions: &[metapb::Region],
-) -> CommittedLogControlRequest {
-    CommittedLogControlRequest {
+) -> exporting::CommittedLogControlRequest {
+    exporting::CommittedLogControlRequest {
         cluster_id: context.cluster_id,
         regions: regions
             .iter()
-            .map(CommittedLogBackupRegion::from_region)
+            .map(exporting::CommittedLogBackupRegion::from_region)
             .collect(),
     }
 }
@@ -239,12 +237,12 @@ fn control_request(
 fn backup_request(
     context: &RequestContext,
     regions: &[metapb::Region],
-) -> CommittedLogBackupRequest {
-    CommittedLogBackupRequest {
+) -> exporting::CommittedLogBackupRequest {
+    exporting::CommittedLogBackupRequest {
         cluster_id: context.cluster_id,
         regions: regions
             .iter()
-            .map(CommittedLogBackupRegion::from_region)
+            .map(exporting::CommittedLogBackupRegion::from_region)
             .collect(),
     }
 }

@@ -78,10 +78,8 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        worker::{
-            DiskCheckRunner, DiskCheckTask, RaftLogExportRunner, RaftLogExportScheduler,
-            RaftLogExportTask, ReadRunner,
-        },
+        raft_group_backup::exporting,
+        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
 };
 
@@ -97,7 +95,7 @@ struct Workers {
     pd_worker: LazyWorker<PdTask>,
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
-    raft_log_export_worker: Option<LazyWorker<RaftLogExportTask>>,
+    raft_log_export_worker: Option<LazyWorker<exporting::worker::Task>>,
     read_worker: tikv_util::worker::Worker,
     split_check_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
@@ -260,7 +258,7 @@ impl RaftBatchSystem {
             let cluster_id = pd_client.get_cluster_id()?;
             let mut worker = LazyWorker::new("raft-log-export-worker");
             let scheduler = worker.scheduler();
-            let runner = RaftLogExportRunner::new(
+            let runner = exporting::worker::Runner::new(
                 engines.raft.clone(),
                 engines.kv.get_dfs(),
                 pd_client.clone(),
@@ -1244,7 +1242,7 @@ pub(crate) struct GlobalContext {
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
-    pub(crate) raft_log_export_scheduler: RaftLogExportScheduler,
+    pub(crate) raft_log_export_scheduler: exporting::worker::Scheduler,
     /// StoreFsm is the sole writer. Peers sample this publication watermark
     /// only when selecting a new initial snapshot and its scan bound.
     pub(crate) raft_log_export_last_segment: Arc<AtomicU64>,
@@ -1581,7 +1579,7 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    pub(crate) export_batch: super::committed_log::state::ExportBatch,
+    pub(crate) export_batch: exporting::Batch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1779,7 +1777,7 @@ pub(crate) struct StoreFsm {
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
     pub(crate) stopped: bool,
-    pub(crate) export_requests: super::committed_log::state::ExportRequests,
+    pub(crate) export_requests: exporting::PublicationRequests,
     export_target_size: usize,
     export_publication: Option<Arc<()>>,
 }
@@ -1819,7 +1817,7 @@ impl StoreFsm {
                 if peer.stopped || !peer.peer.export_control().is_running() {
                     return None;
                 }
-                Some(super::committed_log::worker::ExportRegion {
+                Some(exporting::worker::Target {
                     region_id,
                     peer_id: peer.peer_id(),
                     keyspace_id: peer.peer.get_store().keyspace_id,
@@ -1831,7 +1829,7 @@ impl StoreFsm {
             return;
         }
         let publication = Arc::new(());
-        let task = RaftLogExportTask {
+        let task = exporting::worker::Task {
             regions,
             last_segment_id: ctx
                 .global

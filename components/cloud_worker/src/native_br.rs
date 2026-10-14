@@ -1701,7 +1701,7 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 }
 
 pub mod v1x {
-    mod committed_log;
+    mod raft_group_backup;
 
     use std::{
         collections::HashMap,
@@ -2214,7 +2214,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::RestoreCommittedLog(req) => {
-                    committed_log::run_restore(br_mgr, req).await
+                    raft_group_backup::run_restore(br_mgr, req).await
                 }
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
             }
@@ -3019,7 +3019,7 @@ pub mod v1x {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
                     Method::PUT => {
-                        let res = committed_log::handle_restore_committed_log(ctx)
+                        let res = raft_group_backup::handle_restore_committed_log(ctx)
                             .await
                             .json_with_status(StatusCode::CREATED);
                         (res, "x_restore_committed_log_backup")
@@ -3097,7 +3097,7 @@ pub mod v1x {
             },
             [.., "cluster", "committed_log_backup"] => match method {
                 Method::POST => (
-                    committed_log::handle_create_committed_log_backup(ctx)
+                    raft_group_backup::handle_create_committed_log_backup(ctx)
                         .await
                         .json_with_status(StatusCode::OK),
                     "x_create_committed_log_backup",
@@ -3111,7 +3111,7 @@ pub mod v1x {
                 action @ ("enable" | "disable"),
             ] => match method {
                 Method::POST => (
-                    committed_log::handle_set_committed_log_export(ctx, *action == "enable")
+                    raft_group_backup::handle_set_committed_log_export(ctx, *action == "enable")
                         .await
                         .json_with_status(StatusCode::OK),
                     "x_set_committed_log_export",

@@ -9,8 +9,8 @@ use kvengine::{
     dfs::{Dfs, FileType, Options},
 };
 use rfstore::store::{
-    committed_log::format::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment},
     peer_storage::decode_snap_data,
+    raft_group_backup::format::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment},
 };
 
 use super::{

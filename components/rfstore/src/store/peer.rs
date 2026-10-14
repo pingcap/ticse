@@ -82,12 +82,12 @@ use crate::{
     RaftRouter,
     errors::*,
     store::{
-        committed_log::state::{ExportContext, current_export_state, write_export_state},
         metrics::{
             COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
             ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
+        raft_group_backup::exporting,
     },
 };
 
@@ -1962,7 +1962,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         ready: &Ready,
-        export: &mut ExportContext,
+        export: &mut exporting::PeerContext,
     ) {
         let start = tikv_util::time::Instant::now_coarse();
         // Update leader lease when the Raft state changes.
@@ -2291,7 +2291,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         store_meta: Option<&mut StoreMeta>,
-        export: &mut ExportContext,
+        export: &mut exporting::PeerContext,
     ) {
         if self.pending_remove {
             return;
@@ -2924,11 +2924,7 @@ impl PreprocessRef<'_> {
         }
         let (reload_snap, prepare_type) = {
             let shard_meta = self.mut_shard_meta();
-            if super::committed_log::control::prepare_export_control(
-                &mut cs,
-                shard_meta,
-                entry.index,
-            ) {
+            if exporting::prepare_export_control(&mut cs, shard_meta, entry.index) {
                 ctx.clear_export_state(peer_id, shard_meta);
             }
             let old_sc_spec = shard_meta.get_storage_class_spec();
@@ -3047,16 +3043,12 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region);
 
         // Restoring data preserves the target Region's export control.
-        let control = super::committed_log::control::ExportControl::from_meta(self.shard_meta());
+        let control = exporting::Control::from_meta(self.shard_meta());
         // Set raft term & index.
         let snap = cs.mut_restore_shard();
         snap.set_data_sequence(entry.index);
         let props = snap.mut_properties();
-        set_shard_property(
-            super::committed_log::control::EXPORT_CONTROL_KEY,
-            props,
-            control.encode(),
-        );
+        set_shard_property(exporting::EXPORT_CONTROL_KEY, props, control.encode());
         props.mut_keys().push(TERM_KEY.to_string());
         props.mut_values().push(entry.term.to_le_bytes().to_vec());
 
@@ -3168,13 +3160,9 @@ impl PreprocessRef<'_> {
             shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
-        let control = super::committed_log::control::ExportControl::from_meta(shard_meta);
+        let control = exporting::Control::from_meta(shard_meta);
         for properties in split.mut_new_shards().iter_mut() {
-            set_shard_property(
-                super::committed_log::control::EXPORT_CONTROL_KEY,
-                properties,
-                control.encode(),
-            );
+            set_shard_property(exporting::EXPORT_CONTROL_KEY, properties, control.encode());
         }
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
         let new_metas = shard_meta.apply_split(&split, entry.index, RAFT_INIT_LOG_INDEX);
@@ -3414,20 +3402,17 @@ impl PreprocessRef<'_> {
         let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
-        let control = super::committed_log::control::ExportControl::from_meta(&new_meta).merge(
+        let control = exporting::Control::from_meta(&new_meta).merge(
             (new_meta.id, new_meta.ver),
-            &super::committed_log::control::ExportControl::from_meta(&source_meta),
+            &exporting::Control::from_meta(&source_meta),
             (source_meta.id, source_meta.ver),
             entry.index,
         );
-        if control != super::committed_log::control::ExportControl::from_meta(&new_meta) {
+        if control != exporting::Control::from_meta(&new_meta) {
             ctx.clear_export_state(self.peer_id(), &new_meta);
         }
         new_meta.commit_merge(&source_meta, entry.index);
-        new_meta.set_property(
-            super::committed_log::control::EXPORT_CONTROL_KEY,
-            &control.encode(),
-        );
+        new_meta.set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
@@ -3556,7 +3541,7 @@ impl Peer {
         if self.pending_truncate.is_none() {
             return;
         }
-        let state = current_export_state(ctx, self.peer_id());
+        let state = exporting::current_export_state(ctx, self.peer_id());
         let export_index = self.export_fence(state.as_ref());
         self.truncate_raft_log_to(ctx, applied_index.min(export_index), state.as_ref());
     }
@@ -3587,7 +3572,7 @@ impl Peer {
         }
 
         if let Some(state) = export_state {
-            write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state);
+            exporting::write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state);
         }
         self.mut_store()
             .truncate_raft_log(&mut ctx.raft_wb, idx, term);

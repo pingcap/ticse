@@ -81,7 +81,6 @@ use crate::{
         SignificantMsg, SnapState, SplitCheckScheduleOutcome, SplitCheckTask, SplitSource,
         StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
-        committed_log::state::RAFT_LOG_EXPORT_STATE_PREFIX,
         ingest::convert_sst,
         load_last_peer_state,
         metrics::{
@@ -93,6 +92,7 @@ use crate::{
         notify_req_region_removed,
         peer::{ColdPeerState, Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
+        raft_group_backup::exporting,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
@@ -357,7 +357,7 @@ fn should_send_cold_leader_heartbeat(ctx: &RaftContext, region_id: u64, sweep_id
 
 pub struct PeerFsm {
     pub(crate) peer: Peer,
-    pub(crate) export: super::committed_log::state::ExportContext,
+    pub(crate) export: exporting::PeerContext,
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
     pub(crate) startup_state: Arc<StartupPeerState>,
@@ -1664,7 +1664,10 @@ impl<'a> PeerMsgHandler<'a> {
                 .update_last_leader_committed_idx(committed_index);
         }
 
-        if msg.extra_ctx.starts_with(RAFT_LOG_EXPORT_STATE_PREFIX) {
+        if msg
+            .extra_ctx
+            .starts_with(exporting::RAFT_LOG_EXPORT_STATE_PREFIX)
+        {
             self.fsm
                 .peer
                 .on_raft_log_export_state(self.ctx, &msg.extra_ctx, &mut self.fsm.export);
@@ -3751,7 +3754,7 @@ impl<'a> PeerMsgHandler<'a> {
         to_truncate_idx = cmp::min(to_truncate_idx, applied_idx);
 
         let truncated_idx = self.peer.get_store().truncated_index();
-        let export_state = super::committed_log::state::current_export_state(self.ctx, peer_id);
+        let export_state = exporting::current_export_state(self.ctx, peer_id);
         let export_fence = self.peer.export_fence(export_state.as_ref());
         to_truncate_idx = cmp::min(to_truncate_idx, export_fence);
 
@@ -3817,7 +3820,7 @@ impl<'a> PeerMsgHandler<'a> {
         if to_truncate_idx > truncated_idx {
             let to_truncate_term = self.peer.get_store().term(to_truncate_idx).unwrap();
             if let Some(state) = &export_state {
-                super::committed_log::state::write_export_state(
+                exporting::write_export_state(
                     &mut self.ctx.raft_wb,
                     peer_id,
                     self.fsm.peer.region(),

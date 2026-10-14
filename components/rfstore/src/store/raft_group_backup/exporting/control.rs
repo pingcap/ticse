@@ -10,24 +10,24 @@ pub const EXPORT_CONTROL_KEY: &str = "raft-log-export-control";
 
 /// Raft-backed mode of one Region's export.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct ExportControl {
-    pub current: ExportMode,
+pub struct Control {
+    pub current: Mode,
 }
 
 /// Only Running permits export progress to affect backups or Raft-log GC.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum ExportMode {
+pub enum Mode {
     Running,
     Stopped { error: Option<String> },
 }
 
-impl Default for ExportMode {
+impl Default for Mode {
     fn default() -> Self {
         Self::Stopped { error: None }
     }
 }
 
-impl ExportControl {
+impl Control {
     /// Missing properties belong to Regions whose export has never been
     /// enabled.
     pub fn decode(value: Option<&[u8]>) -> Self {
@@ -43,7 +43,7 @@ impl ExportControl {
 
     /// Whether this Region currently permits export.
     pub fn is_running(&self) -> bool {
-        matches!(self.current, ExportMode::Running)
+        matches!(self.current, Mode::Running)
     }
 
     /// Encodes the control as a shard property.
@@ -66,9 +66,9 @@ impl ExportControl {
         }
         Self {
             current: if enabled {
-                ExportMode::Running
+                Mode::Running
             } else {
-                ExportMode::default()
+                Mode::default()
             },
         }
     }
@@ -90,7 +90,7 @@ impl ExportControl {
             return self.clone();
         }
         Self {
-            current: ExportMode::Stopped {
+            current: Mode::Stopped {
                 error: Some(format!(
                     "export mode mismatch at merge index {index}: target {target:?} {self:?}, source {source_region:?} {source:?}, result ({}, {}) stopped",
                     target.0,
@@ -112,8 +112,8 @@ pub fn prepare_export_control(
     if cs.property_key != EXPORT_CONTROL_KEY || cs.shard_ver != meta.ver {
         return false;
     }
-    let requested = ExportControl::decode(Some(cs.get_property_value()));
-    let current = ExportControl::from_meta(meta);
+    let requested = Control::decode(Some(cs.get_property_value()));
+    let current = Control::from_meta(meta);
     let updated = if meta.seq >= index {
         current.clone()
     } else {
@@ -139,15 +139,15 @@ mod tests {
         meta.ver = 2;
         let mut cs = kvengine::new_change_set(meta.id, meta.ver);
         cs.property_key = EXPORT_CONTROL_KEY.to_owned();
-        let running = ExportControl::default().transition(true);
+        let running = Control::default().transition(true);
         cs.property_value = running.encode();
         assert!(prepare_export_control(&mut cs, &meta, 10));
         cs.sequence = 10;
         meta.apply_change_set(&cs);
-        assert_eq!(ExportControl::from_meta(&meta), running);
+        assert_eq!(Control::from_meta(&meta), running);
         cs.property_value = running.encode();
         assert!(!prepare_export_control(&mut cs, &meta, 11));
-        assert_eq!(ExportControl::decode(Some(&cs.property_value)), running);
+        assert_eq!(Control::decode(Some(&cs.property_value)), running);
         cs.sequence = 11;
         meta.apply_change_set(&cs);
         let stopped = running.transition(false);
@@ -155,37 +155,37 @@ mod tests {
         assert!(prepare_export_control(&mut cs, &meta, 12));
         cs.sequence = 12;
         meta.apply_change_set(&cs);
-        assert_eq!(ExportControl::from_meta(&meta), stopped);
+        assert_eq!(Control::from_meta(&meta), stopped);
         cs.property_value = running.encode();
         assert!(!prepare_export_control(&mut cs, &meta, 10));
         assert_eq!(
-            ExportControl::decode(Some(&cs.property_value)),
-            ExportControl::from_meta(&meta)
+            Control::decode(Some(&cs.property_value)),
+            Control::from_meta(&meta)
         );
     }
 
     #[test]
     fn test_export_control_transitions_are_idempotent() {
-        let stopped = ExportControl::default();
+        let stopped = Control::default();
         assert_eq!(stopped.transition(false), stopped);
         let running = stopped.transition(true);
         assert!(running.is_running());
         assert_eq!(running.transition(true), running);
         let stopped = running.transition(false);
         assert!(!stopped.is_running());
-        assert_eq!(ExportControl::decode(Some(&stopped.encode())), stopped);
+        assert_eq!(Control::decode(Some(&stopped.encode())), stopped);
         assert_eq!(stopped.transition(true), running);
     }
 
     #[test]
     fn test_export_control_merge_stops_mismatched_modes() {
-        let stopped = ExportControl::default();
+        let stopped = Control::default();
         let running = stopped.transition(true);
         assert_eq!(running.merge((1, 2), &running, (3, 4), 20), running);
         assert_eq!(stopped.merge((1, 2), &stopped, (3, 4), 20), stopped);
         for (target, source) in [(&running, &stopped), (&stopped, &running)] {
             let merged = target.merge((1, 2), source, (3, 4), 20);
-            let ExportMode::Stopped { error: Some(error) } = merged.current else {
+            let Mode::Stopped { error: Some(error) } = merged.current else {
                 panic!("missing merge error")
             };
             assert!(error.contains("target (1, 2)"));

@@ -4,7 +4,7 @@ use kvproto::{errorpb, metapb, raft_serverpb::RegionLocalState};
 use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, future::paired_future_callback};
 
-use super::control::{EXPORT_CONTROL_KEY, ExportControl, ExportMode};
+use super::control::{Control, EXPORT_CONTROL_KEY, Mode};
 use crate::{
     Error, RaftRouter, RaftStoreRouter, Result,
     store::{Callback, CasualMessage, StoreMsg, peer_storage::load_last_peer_state},
@@ -139,11 +139,11 @@ pub async fn set_export_enabled(
                 let mut cs = kvengine::new_change_set(requested.region_id, requested.epoch_version);
                 cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
                 cs.set_property_value(
-                    ExportControl {
+                    Control {
                         current: if enabled {
-                            ExportMode::Running
+                            Mode::Running
                         } else {
-                            ExportMode::default()
+                            Mode::default()
                         },
                     }
                     .encode(),

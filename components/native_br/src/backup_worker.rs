@@ -27,10 +27,10 @@ use crate::{
         BackupConfig, BackupType, IncrementalBackupFile, Result, SharedResult,
         update_service_safe_point,
     },
-    committed_log,
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
     pd_meta::{PdMetaProvider, PdMetaWatchCache},
+    raft_group_backup,
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
@@ -514,7 +514,7 @@ impl BackupRunner {
                 self.pd_meta_provider.as_deref(),
             )
             .map(|(path, meta)| CompletedBackup::Normal { path, meta }),
-            InstantBackupType::CommittedLog { keyspace_id } => committed_log::backup(
+            InstantBackupType::CommittedLog { keyspace_id } => raft_group_backup::backup(
                 self.config.dfs.clone(),
                 self.config.timeout.0,
                 keyspace_id,
@@ -552,7 +552,7 @@ impl BackupRunner {
                         info!("committed-log backup succeeded"; "path" => ?path);
                         self.last_committed_log_backup_ts = backup_ts;
                         BackupOutput::CommittedLog(Arc::new(CommittedLogBackupResult {
-                            backup_name: committed_log::backup_name(backup_ts, keyspace_id),
+                            backup_name: raft_group_backup::backup_name(backup_ts, keyspace_id),
                         }))
                     }
                 };

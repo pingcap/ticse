@@ -13,8 +13,8 @@ use kvproto::metapb;
 use raft::eraftpb;
 use rfenginepb::{CommittedLogBackupMeta, InitialSnapshot, RegionExport, RegionExportState};
 use rfstore::store::{
-    CommittedLogReplayTarget, CommittedLogReplayer, committed_log::format::RaftEntrySegmentBlock,
-    peer_storage::decode_snap_data, replay_committed_logs,
+    CommittedLogReplayTarget, CommittedLogReplayer, peer_storage::decode_snap_data,
+    raft_group_backup::format::RaftEntrySegmentBlock, replay_committed_logs,
 };
 use tokio::runtime::Runtime;
 
@@ -339,12 +339,13 @@ mod tests {
         RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
     };
     use rfstore::store::{
-        TERM_KEY, committed_log::format::segment_data_file_blocks, peer_storage::encode_snap_data,
+        TERM_KEY, peer_storage::encode_snap_data,
+        raft_group_backup::format::segment_data_file_blocks,
     };
 
     use super::*;
     use crate::{
-        committed_log::segment_trace::SegmentObjectTrace,
+        raft_group_backup::segment_trace::SegmentObjectTrace,
         region_scan::keyspace_region_range,
         restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
     };

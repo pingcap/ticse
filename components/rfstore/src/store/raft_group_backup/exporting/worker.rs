@@ -15,30 +15,19 @@ use rfenginepb::{
     FileDependency, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
     RaftEntrySegmentRegionBlock,
 };
-use tikv_util::{
-    box_err, error, info,
-    worker::{Runnable, Scheduler},
-};
+use tikv_util::{box_err, error, info, worker::Runnable};
 
-use super::format::{
-    RAFT_ENTRY_SEGMENT_VERSION, append_segment_region_block, encode_segment, record_entry,
-};
-pub use super::{
-    format::{
-        RAFT_ENTRY_SEGMENT_DATA_OBJECT_PREFIX, RAFT_ENTRY_SEGMENT_OBJECT_PREFIX,
-        RaftEntrySegmentBlock, decode_segment, restore_entry, segment_data_file_blocks,
-        segment_data_file_range,
+use super::{
+    super::format::{
+        RAFT_ENTRY_SEGMENT_VERSION, append_segment_region_block, encode_segment, record_entry,
     },
-    state::ExportPrologue,
+    Published, load_export_state,
 };
 use crate::{
     RaftRouter, RaftStoreRouter, Result,
     store::{
-        CasualMessage, StoreMsg,
-        committed_log::state::{Published, load_export_state},
-        metrics::NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
-        peer::get_preprocess_cmd,
-        rlog,
+        CasualMessage, StoreMsg, metrics::NATIVE_BR_RAFT_LOG_EXPORT_SEGMENT_PHYSICAL_BYTES,
+        peer::get_preprocess_cmd, rlog,
     },
 };
 
@@ -46,7 +35,7 @@ const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A durable upper bound for one Region. The exporter reads its starting index
 /// from rfengine's joined export state when publication runs.
-pub(crate) struct ExportRegion {
+pub(crate) struct Target {
     pub region_id: u64,
     pub peer_id: u64,
     pub keyspace_id: u32,
@@ -54,13 +43,13 @@ pub(crate) struct ExportRegion {
 }
 
 /// One Store publication, carrying only identities and durable upper bounds.
-pub(crate) struct RaftLogExportTask {
-    pub regions: Vec<ExportRegion>,
+pub(crate) struct Task {
+    pub regions: Vec<Target>,
     pub last_segment_id: u64,
     pub publication: Weak<()>,
 }
 
-impl Display for RaftLogExportTask {
+impl Display for Task {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(f, "publish {} export regions", self.regions.len())
     }
@@ -142,7 +131,7 @@ fn record_dependencies(entry: &Entry, dependencies: &mut BTreeMap<(u32, u64), u6
     Ok(())
 }
 
-pub(crate) type RaftLogExportScheduler = Scheduler<RaftLogExportTask>;
+pub(crate) type Scheduler = tikv_util::worker::Scheduler<Task>;
 
 /// Encoded publication objects and the progress deltas they establish.
 struct Publication {
@@ -154,11 +143,7 @@ struct Publication {
 impl Publication {
     /// Fetch each Region's remaining durable range and encode its records and
     /// dependencies together. Entry data exists only for this publication.
-    fn encode(
-        resources: &RaftLogExportResources,
-        router: &RaftRouter,
-        mut regions: Vec<ExportRegion>,
-    ) -> Self {
+    fn encode(resources: &Resources, router: &RaftRouter, mut regions: Vec<Target>) -> Self {
         regions.sort_by_key(|region| (region.keyspace_id, region.region_id));
         let mut data_files = BTreeMap::new();
         let mut updates = Vec::new();
@@ -229,7 +214,7 @@ impl Publication {
 
     fn render_segment(
         &self,
-        resources: &RaftLogExportResources,
+        resources: &Resources,
         object_ids: &PublishObjectIds,
     ) -> RaftEntrySegment {
         let mut segment = RaftEntrySegment::new();
@@ -278,7 +263,7 @@ impl Publication {
 
 /// Reselect after concurrent progress made the previous prefix eligible for GC.
 /// Snapshot restore and Peer destruction remain independent of this read.
-fn fetch_entries(raft: &rfengine::RfEngine, region: &ExportRegion) -> Result<Vec<Entry>> {
+fn fetch_entries(raft: &rfengine::RfEngine, region: &Target) -> Result<Vec<Entry>> {
     let mut previous_index = None;
     loop {
         let Some(state) = load_export_state(raft, region.peer_id) else {
@@ -309,7 +294,7 @@ fn fetch_entries(raft: &rfengine::RfEngine, region: &ExportRegion) -> Result<Vec
 }
 
 #[derive(Clone)]
-struct RaftLogExportResources {
+struct Resources {
     raft: rfengine::RfEngine,
     dfs: Arc<dyn Dfs>,
     pd: Arc<dyn PdClient>,
@@ -322,12 +307,12 @@ struct PublishObjectIds {
     data_file_ids: BTreeMap<u32, u64>,
 }
 
-pub(crate) struct RaftLogExportRunner {
-    resources: RaftLogExportResources,
+pub(crate) struct Runner {
+    resources: Resources,
     router: RaftRouter,
 }
 
-impl RaftLogExportRunner {
+impl Runner {
     pub(crate) fn new(
         raft: rfengine::RfEngine,
         dfs: Arc<dyn Dfs>,
@@ -337,7 +322,7 @@ impl RaftLogExportRunner {
         router: RaftRouter,
     ) -> Self {
         Self {
-            resources: RaftLogExportResources {
+            resources: Resources {
                 raft,
                 dfs,
                 pd,
@@ -348,7 +333,7 @@ impl RaftLogExportRunner {
         }
     }
 
-    fn publish(&self, regions: Vec<ExportRegion>, last_segment_id: u64, publication: Weak<()>) {
+    fn publish(&self, regions: Vec<Target>, last_segment_id: u64, publication: Weak<()>) {
         let publication_data = Publication::encode(&self.resources, &self.router, regions);
         let resources = self.resources.clone();
         let router = self.router.clone();
@@ -376,10 +361,10 @@ impl RaftLogExportRunner {
     }
 }
 
-impl Runnable for RaftLogExportRunner {
-    type Task = RaftLogExportTask;
+impl Runnable for Runner {
+    type Task = Task;
 
-    fn run(&mut self, task: RaftLogExportTask) {
+    fn run(&mut self, task: Task) {
         self.publish(task.regions, task.last_segment_id, task.publication);
     }
 
@@ -389,7 +374,7 @@ impl Runnable for RaftLogExportRunner {
 }
 
 async fn publish_objects(
-    resources: &RaftLogExportResources,
+    resources: &Resources,
     publication: &Publication,
     last_published_segment_id: u64,
 ) -> Result<u64> {
@@ -424,7 +409,7 @@ async fn publish_objects(
 }
 
 async fn publish_object(
-    resources: &RaftLogExportResources,
+    resources: &Resources,
     object_id: u64,
     file_type: FileType,
     data: Bytes,

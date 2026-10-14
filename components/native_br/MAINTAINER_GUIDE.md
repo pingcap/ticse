@@ -506,11 +506,13 @@ Important invariants:
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
 
-### Committed-log restore source
+### Raft-group backup and restore
 
-Committed-log PITR loads its initial_snapshots directly into the restore-side
-temporary KVEngine, then reuses the keyspace restore pipeline
-([implementation](src/committed_log/restore.rs)):
+Raft-group backup tracks each Region's snapshot and committed-log position
+independently of source Store layout. Stores batch publication; one keyspace
+manifest combines Region positions into a backup point. Restore loads their
+initial_snapshots into a temporary KVEngine, then reuses the keyspace pipeline
+([implementation](src/raft_group_backup/restore.rs)):
 - Committed-log backup is an explicit backup type. Ordinary backup requests do
   not request committed-log export or return export positions.
 - A committed-log backup scans one exact Region tree from PD, groups Regions by
@@ -550,7 +552,7 @@ temporary KVEngine, then reuses the keyspace restore pipeline
   exported index.
 - Replay consumes a `Stream` of entry batches, without
   DFS access or prefetch configuration. Before replay starts its pool,
-  `src/committed_log/source.rs` lists the selected segment metadata object keys
+  `src/raft_group_backup/source.rs` lists the selected segment metadata object keys
   once. Their count is the expected total for the shared atomic progress counter,
   and the same list drives archive-order downloads; listing reads no metadata
   contents or data files.
@@ -569,7 +571,7 @@ temporary KVEngine, then reuses the keyspace restore pipeline
   pending reads via a futures `RemoteHandle`. Ordered `try_buffered` streams and
   a bounded channel
   implement prefetch within the source; replay planning and pool orchestration
-  remain in `src/committed_log/replay.rs`. Data-file traces retain a shared
+  remain in `src/raft_group_backup/replay.rs`. Data-file traces retain a shared
   segment trace until dispatch releases them. The last reference advances the
   atomic segment progress counter; unfinished traces log an aborted lifecycle
   on drop. Segment and data files share one attempt-scoped span ID;

@@ -92,6 +92,7 @@ use crate::{
             RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR, STORE_APPLY_LOG_HISTOGRAM_STATIC,
             STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
+        raft_group_backup::exporting,
         worker::SchemaTask,
     },
 };
@@ -1267,16 +1268,13 @@ impl Applier {
                     let current_ver = self.region.get_region_epoch().version;
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
-                            if cs.property_key == super::committed_log::control::EXPORT_CONTROL_KEY
-                            {
+                            if cs.property_key == exporting::EXPORT_CONTROL_KEY {
                                 let shard = engine.get_shard(self.region_id()).unwrap();
-                                let current = super::committed_log::control::ExportControl::decode(
+                                let current = exporting::Control::decode(
                                     shard.get_property(&cs.property_key).as_deref(),
                                 );
                                 let requested =
-                                    super::committed_log::control::ExportControl::decode(Some(
-                                        &cs.property_value,
-                                    ));
+                                    exporting::Control::decode(Some(&cs.property_value));
                                 let updated = if shard.get_meta_sequence() >= log_index {
                                     current
                                 } else {
@@ -1952,16 +1950,16 @@ impl Applier {
         let target_shard = ctx
             .engine
             .get_shard_with_ver(self.region_id(), region_ver)?;
-        let control = super::committed_log::control::ExportControl::decode(
+        let control = exporting::Control::decode(
             target_shard
-                .get_property(super::committed_log::control::EXPORT_CONTROL_KEY)
+                .get_property(exporting::EXPORT_CONTROL_KEY)
                 .as_deref(),
         )
         .merge(
             (self.region_id(), region_ver),
-            &super::committed_log::control::ExportControl::decode(
+            &exporting::Control::decode(
                 kvengine::get_shard_property(
-                    super::committed_log::control::EXPORT_CONTROL_KEY,
+                    exporting::EXPORT_CONTROL_KEY,
                     source_tables.get_snapshot().get_properties(),
                 )
                 .as_deref(),
@@ -1978,10 +1976,7 @@ impl Applier {
         ctx.engine
             .get_shard(self.region_id())
             .unwrap()
-            .set_property(
-                super::committed_log::control::EXPORT_CONTROL_KEY,
-                &control.encode(),
-            );
+            .set_property(exporting::EXPORT_CONTROL_KEY, &control.encode());
         let source = request.get_commit_merge().get_source().clone();
         let region = new_merged_region(&source, &self.region);
         RF_PEER_ADMIN_CMD_HISTOGRAM
@@ -4235,9 +4230,6 @@ mod tests {
     #[test]
     fn test_export_control_applies_queued_requests_consistently() {
         use crate::store::{
-            committed_log::control::{
-                EXPORT_CONTROL_KEY, ExportControl, ExportMode, prepare_export_control,
-            },
             peer_storage::{load_engine_meta, write_engine_meta},
             recovery_log::recover_change_set,
         };
@@ -4255,25 +4247,25 @@ mod tests {
             .copied()
             .enumerate()
             .map(|(i, enabled)| {
-                let requested = ExportControl {
+                let requested = exporting::Control {
                     current: if enabled {
-                        ExportMode::Running
+                        exporting::Mode::Running
                     } else {
-                        ExportMode::default()
+                        exporting::Mode::default()
                     },
                 };
                 let mut cs = kvengine::new_change_set(meta.id, meta.ver);
-                cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
+                cs.set_property_key(exporting::EXPORT_CONTROL_KEY.to_owned());
                 cs.set_property_value(requested.encode());
                 (cs, 10 + i as u64)
             })
             .collect::<Vec<_>>();
 
         for (cs, log_index) in &requests {
-            let requested = ExportControl::decode(Some(&cs.property_value));
+            let requested = exporting::Control::decode(Some(&cs.property_value));
             ctx.exec_log_index = *log_index;
             let mut applied = cs.clone();
-            prepare_export_control(&mut applied, &meta, ctx.exec_log_index);
+            exporting::prepare_export_control(&mut applied, &meta, ctx.exec_log_index);
             applied.sequence = ctx.exec_log_index;
             meta.apply_change_set(&applied);
             let mut wb = rfengine::WriteBatch::new();
@@ -4289,9 +4281,10 @@ mod tests {
                 .exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)
                 .unwrap();
             let shard = engines.kv.get_shard(1).unwrap();
-            let kv_control =
-                ExportControl::decode(shard.get_property(EXPORT_CONTROL_KEY).as_deref());
-            assert_eq!(kv_control, ExportControl::load(&engines.raft, 1));
+            let kv_control = exporting::Control::decode(
+                shard.get_property(exporting::EXPORT_CONTROL_KEY).as_deref(),
+            );
+            assert_eq!(kv_control, exporting::Control::load(&engines.raft, 1));
             assert_eq!(kv_control.is_running(), requested.is_running());
         }
 
@@ -4306,8 +4299,8 @@ mod tests {
             let recovered =
                 recover_change_set(&mut ctx, &entry, &meta, None, &custom, None).unwrap();
             assert_eq!(
-                ExportControl::decode(Some(&recovered.property_value)),
-                ExportControl::from_meta(&meta)
+                exporting::Control::decode(Some(&recovered.property_value)),
+                exporting::Control::from_meta(&meta)
             );
         }
     }

@@ -13,7 +13,7 @@ use engine_traits::GetObjectOptions;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
 use rfenginepb::{CommittedLogBackupMeta, RaftEntrySegment, RaftEntrySegmentDataFile};
-use rfstore::store::committed_log::format::{
+use rfstore::store::raft_group_backup::format::{
     RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment, segment_data_file_blocks,
     segment_data_file_range,
 };

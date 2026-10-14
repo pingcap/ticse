@@ -37,7 +37,7 @@ use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 use uuid::Uuid;
 
-use super::{Peer, RaftApplyState};
+use super::{Peer, RaftApplyState, raft_group_backup::exporting};
 use crate::store::{
     ApplyMetrics, ExecResult, Proposal, RegionIdVer, RegionSnapshot, TrimOverBoundParameter,
     util::KeysInfoFormatter,
@@ -766,12 +766,12 @@ pub enum CasualMessage {
         callback: Callback,
     },
     ExportCommittedLogs {
-        requested: super::CommittedLogBackupRegion,
+        requested: exporting::CommittedLogBackupRegion,
         callback: tikv_util::callback::Callback<crate::Result<rfenginepb::RegionExport>>,
     },
     RaftLogExportState {
         peer_id: u64,
-        update: super::committed_log::state::Published,
+        update: exporting::Published,
     },
     RaftLogExportFailed {
         peer_id: u64,

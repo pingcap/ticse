@@ -14,11 +14,11 @@ use protobuf::{Message, ProtobufEnum};
 use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState, RegionExportStateVersion};
 use tikv_util::{callback::Callback, error};
 
+use super::{CommittedLogBackupRegion, Control};
 use crate::{
     Result,
     store::{
-        CommittedLogBackupRegion, Peer, PeerFsm, RaftContext, StoreMeta,
-        committed_log::control::ExportControl,
+        Peer, PeerFsm, RaftContext, StoreMeta,
         metrics::{
             NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
             NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
@@ -34,14 +34,14 @@ pub(crate) const RAFT_LOG_EXPORT_STATE_PREFIX: &[u8] = b"RLES\x01";
 /// An initial snapshot paired with its publication filter lower bound.
 #[derive(Clone)]
 #[non_exhaustive]
-pub struct ExportPrologue {
+pub struct Prologue {
     /// Initial snapshot.
     pub initial_snapshot: InitialSnapshot,
     /// Inclusive segment filter lower bound captured with the initial snapshot.
     pub base_segment_id: u64,
 }
 
-impl ExportPrologue {
+impl Prologue {
     /// Select metadata together with the Store's publication watermark.
     pub fn new(region: &Region, meta: &ShardMeta, base_segment_id: u64) -> Self {
         let mut initial_snapshot = InitialSnapshot::new();
@@ -57,12 +57,12 @@ impl ExportPrologue {
 
 /// Peer-local backup targets and a hint to reconsider its durable metadata.
 #[derive(Default)]
-pub(crate) struct ExportContext {
+pub(crate) struct PeerContext {
     waiters: Vec<(u64, Callback<Result<()>>)>,
     pending_advance: bool,
 }
 
-impl ExportContext {
+impl PeerContext {
     /// Reconsider export after Raft progress or a role change.
     pub fn schedule(&mut self) {
         self.pending_advance = true;
@@ -113,8 +113,7 @@ impl ExportContext {
                 .as_ref()
                 .filter(|state| state.exported_index > meta.data_sequence)
                 .map_or(watermark, |state| state.base_segment_id);
-            let prologue =
-                ExportPrologue::new(peer.get_preprocessed_region(), meta, base_segment_id);
+            let prologue = Prologue::new(peer.get_preprocessed_region(), meta, base_segment_id);
             let mut state = RegionExportState::new();
             state.exported_index = prologue.initial_snapshot.index;
             state.end_segment_id = watermark;
@@ -174,7 +173,7 @@ impl ExportContext {
         self.schedule();
     }
 
-    fn on_progress(&mut self, batch: &mut ExportBatch, state: &RegionExportState) {
+    fn on_progress(&mut self, batch: &mut Batch, state: &RegionExportState) {
         if !state.has_initial_snapshot() {
             return;
         }
@@ -186,12 +185,7 @@ impl ExportContext {
         }
     }
 
-    pub(crate) fn fail_log_export(
-        &mut self,
-        peer: &Peer,
-        batch: &mut ExportBatch,
-        error: impl ToString,
-    ) {
+    pub(crate) fn fail_log_export(&mut self, peer: &Peer, batch: &mut Batch, error: impl ToString) {
         let message = error.to_string();
         for (_, callback) in self.waiters.drain(..) {
             let error = crate::Error::ExportNotReady {
@@ -210,7 +204,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         update: Published,
-        export: &mut ExportContext,
+        export: &mut PeerContext,
     ) {
         if !self.export_control().is_running() {
             return;
@@ -242,7 +236,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         state: &RegionExportState,
-        export: &mut ExportContext,
+        export: &mut PeerContext,
     ) {
         apply_export_state(
             &ctx.global.engines.raft,
@@ -299,7 +293,7 @@ impl Peer {
         &mut self,
         ctx: &mut RaftContext,
         data: &[u8],
-        export: &mut ExportContext,
+        export: &mut PeerContext,
     ) {
         let Some(state) = decode_raft_log_export_state(data) else {
             return;
@@ -348,11 +342,11 @@ impl PeerFsm {
 
 impl Peer {
     /// Export control from this Peer's preprocessed shard metadata.
-    pub fn export_control(&self) -> ExportControl {
+    pub fn export_control(&self) -> Control {
         self.get_store()
             .shard_meta
             .as_ref()
-            .map(ExportControl::from_meta)
+            .map(Control::from_meta)
             .unwrap_or_default()
     }
 
@@ -392,7 +386,7 @@ pub(crate) fn restore_export_state(
     index: u64,
     previous: Option<RegionExportState>,
 ) {
-    let control = ExportControl::from_meta(meta);
+    let control = Control::from_meta(meta);
     if !control.is_running() {
         ctx.raft_wb.set_state(
             peer_id,
@@ -464,13 +458,13 @@ pub struct Published {
 
 /// Store publication hints, carrying no entry data or exported progress.
 #[derive(Default)]
-pub(crate) struct ExportRequests {
+pub(crate) struct PublicationRequests {
     pub regions: HashSet<u64>,
     pub bytes: usize,
     pub flush_requested: bool,
 }
 
-impl ExportRequests {
+impl PublicationRequests {
     pub fn extend(&mut self, other: Self) {
         self.regions.extend(other.regions);
         self.bytes = self.bytes.saturating_add(other.bytes);
@@ -480,12 +474,12 @@ impl ExportRequests {
 
 /// Output accumulated by one raft worker, delivered only after its writes.
 #[derive(Default)]
-pub struct ExportBatch {
-    pub(crate) requests: ExportRequests,
+pub struct Batch {
+    pub(crate) requests: PublicationRequests,
     callbacks: Vec<Callback<()>>,
 }
 
-impl ExportBatch {
+impl Batch {
     fn complete(&mut self, callback: Callback<Result<()>>, result: Result<()>) {
         self.callbacks.push(Box::new(move |()| callback(result)));
     }
@@ -530,7 +524,7 @@ pub fn load_ready_export_state(
     peer_id: u64,
     min_index: u64,
 ) -> Option<RegionExportState> {
-    if !ExportControl::load(raft, peer_id).is_running() {
+    if !Control::load(raft, peer_id).is_running() {
         return None;
     }
     load_export_state(raft, peer_id)

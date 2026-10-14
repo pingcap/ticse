@@ -21,10 +21,10 @@ use native_br::{
     backup::BackupConfig,
     backup_worker,
     backup_worker::BackupWorker,
-    committed_log,
     common::send_request_to_store,
     error::Error,
     limiter::ThroughputLimiter,
+    raft_group_backup,
     restore::{RestoreConfig, get_cluster_backup_meta, get_cluster_backup_meta_async},
     restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
 };
@@ -118,7 +118,7 @@ pub(crate) fn create_periodic_committed_log_backups(
     loop {
         // Concurrent Store shutdown or leader transfer can return transient
         // Raft failures as generic Region errors.
-        match runtime.block_on(committed_log::set_export_enabled(
+        match runtime.block_on(raft_group_backup::set_export_enabled(
             pd_client.as_ref(),
             keyspace_id,
             true,
@@ -156,7 +156,7 @@ pub(crate) fn create_periodic_committed_log_backups(
                 if backups.contains_key(name) {
                     continue;
                 }
-                if let Ok(meta) = committed_log::load_committed_log_backup_meta(dfs, name) {
+                if let Ok(meta) = raft_group_backup::load_committed_log_backup_meta(dfs, name) {
                     // Other workloads publish backups into the same directory.
                     if meta
                         .regions
@@ -322,12 +322,12 @@ pub(crate) fn spawn_committed_log_restore(
             let _target_lock_guard = target_lock_guard.unwrap();
             assert_ne!(target_keyspace_id, keyspace_id);
 
-            let restored = committed_log::restore_keyspace_from_committed_log(
+            let restored = raft_group_backup::restore_keyspace_from_committed_log(
                 keyspace_id,
                 target_keyspace_id,
                 &backup_name,
                 None,
-                committed_log::CommittedLogRestoreContext {
+                raft_group_backup::CommittedLogRestoreContext {
                     dfs: dfs.clone(),
                     config: restore_config.clone(),
                     pd_client: pd_client.clone(),

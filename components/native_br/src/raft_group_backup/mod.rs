@@ -1,7 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Committed-log backup, storage inventory, and restoration.
+//! Backup orchestration and restoration from Raft-group snapshots and committed
+//! logs.
 
 use kvengine::dfs::FileType;
 
