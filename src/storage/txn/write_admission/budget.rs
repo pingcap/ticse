@@ -944,6 +944,9 @@ impl Budget {
             self.stalled = true;
             self.reason = "live_stall";
         }
+        // Neither a closed elastic lane nor suppressed relief is evidence that
+        // raising R is safe. Capture this before either state can clear below.
+        let probe_was_unblocked = !self.stalled && !self.ineffective;
         let fresh = now.saturating_duration_since(sample.observed_at) <= FRESHNESS;
         let old_work_retired =
             self.old_grants_drained && sample.completed_through >= self.action_watermark;
@@ -995,8 +998,14 @@ impl Budget {
             decision.old_work_retired = old_work_retired;
             decision.safety_recoverable &= !live_stall && !live_queue_growth && old_work_retired;
             decision.queue_stable &= fresh && !live_queue_growth;
-            decision.probe_safe &=
-                fresh && old_work_retired && !live_stall && probe_queue_safe && probe_live_safe;
+            decision.probe_safe &= probe_was_unblocked
+                && !self.stalled
+                && !self.ineffective
+                && fresh
+                && old_work_retired
+                && !live_stall
+                && probe_queue_safe
+                && probe_live_safe;
             if live_queue_growth || live_stall {
                 if decision.health == Health::Healthy {
                     decision.health = Health::Hold;
@@ -1147,17 +1156,6 @@ impl Budget {
             && sample.active_persist_age < self.config.persist_recovery
             && persist.unwrap() < self.config.persist_recovery.as_secs_f64()
             && queue.unwrap() < self.config.queue_recovery.as_secs_f64();
-        let probe_safe = old_work_retired
-            && sample.persist.count >= 200
-            && !live_stall
-            && !pressure
-            && (!growing
-                || (queue_mean <= PROBE_QUEUE_MEAN_BYTES
-                    && sample.queued_bytes <= PROBE_QUEUE_LIVE_BYTES))
-            && sample.oldest_age < self.config.queue_recovery
-            && sample.active_persist_age < self.config.persist_recovery
-            && persist.unwrap() < self.config.persist_recovery.as_secs_f64()
-            && queue.unwrap() < self.config.queue_recovery.as_secs_f64();
         self.decision_health = if pressure {
             Health::Pressured
         } else if healthy {
@@ -1228,6 +1226,20 @@ impl Budget {
                 self.reason = "relief_recovered";
             }
         }
+        let probe_safe = probe_was_unblocked
+            && !self.stalled
+            && !self.ineffective
+            && old_work_retired
+            && sample.persist.count >= 200
+            && !live_stall
+            && !pressure
+            && (!growing
+                || (queue_mean <= PROBE_QUEUE_MEAN_BYTES
+                    && sample.queued_bytes <= PROBE_QUEUE_LIVE_BYTES))
+            && sample.oldest_age < self.config.queue_recovery
+            && sample.active_persist_age < self.config.persist_recovery
+            && persist.unwrap() < self.config.persist_recovery.as_secs_f64()
+            && queue.unwrap() < self.config.queue_recovery.as_secs_f64();
         if probe_safe {
             self.probe_healthy_since.get_or_insert(now);
             self.probe_demand_windows = if probe_binding {
@@ -1949,6 +1961,98 @@ pub(super) mod tests {
         );
         budget.allocate(budget.total_rate, start + HEALTHY);
         assert!(budget.effective_rate > 0.0);
+    }
+
+    #[test]
+    fn test_stalled_lane_needs_fresh_probe_health_after_reopening() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.allocate(2_000.0, now);
+        budget.set_active(1, true, now);
+        budget.safety_command_blocked = true;
+        let mut generation = 0;
+
+        for tick in 1..=3 {
+            generation += 1;
+            let at = now + Duration::from_millis(100 * tick);
+            let mut live = sample(at, generation, 100);
+            live.oldest_age = Duration::from_millis(11);
+            live.submitted_through = 101;
+            live.completed_through = 100;
+            budget.update(live, at);
+        }
+        assert!(budget.stalled);
+        budget.allocate(2_000.0, now + Duration::from_millis(300));
+        assert_eq!(budget.effective_rate, 0.0);
+
+        // Quiet physical IO while the lane is closed must not earn probe time,
+        // even when a blocked command makes the Store look budget-bound.
+        for tick in 10..=60 {
+            if tick % 10 == 0 {
+                seed_feedback_demand(&mut budget, 0.99, 0.9);
+            }
+            generation += 1;
+            let at = now + Duration::from_millis(100 * tick);
+            let mut idle = sample(at, generation, 100);
+            idle.submitted_through = 101;
+            idle.completed_through = 101;
+            let decision = budget.update(idle, at);
+            assert!(!decision.probe_safe);
+            assert!(!decision.probe_ready);
+        }
+        assert!(!budget.stalled);
+        assert!(budget.probe_healthy_since.is_none());
+        assert_eq!(budget.probe_demand_windows, 0);
+        budget.allocate(2_000.0, now + Duration::from_secs(6));
+        assert!(budget.effective_rate > 0.0);
+
+        for tick in 61..=120 {
+            if tick % 10 == 0 {
+                seed_feedback_demand(&mut budget, 0.99, 0.4);
+            }
+            generation += 1;
+            let at = now + Duration::from_millis(100 * tick);
+            let mut active = sample(at, generation, 100);
+            active.submitted_through = 101;
+            active.completed_through = 101;
+            let decision = budget.update(active, at);
+            if tick < 120 {
+                assert!(!decision.probe_ready);
+            } else {
+                assert!(decision.probe_safe);
+                assert!(decision.probe_ready);
+            }
+        }
+    }
+
+    #[test]
+    fn test_ineffective_relief_needs_fresh_probe_health_after_reopening() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.allocate(2_000.0, now);
+        budget.set_active(1, true, now);
+        budget.ineffective = true;
+
+        for second in 1..=12 {
+            seed_feedback_demand(&mut budget, 0.99, 0.4);
+            let mut decision = IoDecision::default();
+            for tick in 1..=10 {
+                let generation = (second - 1) * 10 + tick;
+                let at = now + Duration::from_millis((second - 1) * 1_000 + tick * 100);
+                decision = budget.update(sample(at, generation, 100), at);
+            }
+            if second <= 6 {
+                assert!(!decision.probe_safe);
+                assert!(!decision.probe_ready);
+                assert!(budget.probe_healthy_since.is_none());
+            } else if second < 12 {
+                assert!(decision.probe_safe);
+                assert!(!decision.probe_ready);
+            } else {
+                assert!(decision.probe_ready);
+            }
+        }
+        assert!(!budget.ineffective);
     }
 
     #[test]
