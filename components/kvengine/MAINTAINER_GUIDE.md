@@ -1569,9 +1569,10 @@ Why:
   whole reload.
 - Memory segments stay in one map across small/main promotion; FIFO controls
   residency, while [memory admission](src/ia/memory.rs) uses the worker's single
-  usage counter. Its retention waterline leaves demand headroom independently
-  of queue targets. Reads reclaim once before GET, then cache or bypass. Backing
-  stays charged through reader release; FIFO metadata uses a bounded budget.
+  usage counter. Retention leaves source/copy headroom for one segment, independent
+  of IO concurrency. Reads reclaim once before GET; only one prefetch reclaims at
+  a time, while demand may bypass retention. Backing stays charged through
+  reader release; FIFO metadata uses a bounded budget.
   A worker-local RSS pressure flag stops new memory-store downloads (prefetch
   skips, demand misses return retryable memory admission errors). Cache hits
   remain readable. Downloads completing under pressure bypass retention;

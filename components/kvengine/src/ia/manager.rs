@@ -399,11 +399,7 @@ impl IaManager {
             let shared = opts.memory_limiter.clone().ok_or_else(|| {
                 Error::IaMgr("memory store requires a shared memory limiter".into())
             })?;
-            Some(SegmentMemoryBudget::new(
-                shared,
-                opts.segment_size as u64,
-                opts.dfs_concurrency,
-            )?)
+            Some(SegmentMemoryBudget::new(shared, opts.segment_size as u64)?)
         } else {
             None
         };
@@ -1857,6 +1853,156 @@ pub mod tests {
         drop(mgr);
         assert_eq!(budget.used(), 1);
         drop(pinned);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn test_memory_cache_uses_idle_read_capacity_and_prefetch_reclaims() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let budget = MemoryLimiter::new(32, None);
+        let mut opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 4,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 64,
+                },
+            })
+            .bounded_memory_store()
+            .segment_size(1)
+            .dfs_concurrency(512, 512)
+            .freq_update_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        opts.memory_limiter = Some(budget.clone());
+        let mgr = IaManager::new(opts, fs.clone(), None, runtime.handle().clone().into()).unwrap();
+        runtime.block_on(async {
+            // Populate both queues past the old half-budget ceiling. Repeated
+            // accesses qualify small entries for main when the small queue fills.
+            for id in 1..=30 {
+                fs.create(id, Bytes::from_static(b"x"), Options::default())
+                    .await
+                    .unwrap();
+                for _ in 0..3 {
+                    mgr.get_segment_handle(
+                        FileSegmentIdent::new(id, 0, 1),
+                        FileType::Sst,
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                }
+                mgr.fifo.flush_tasks().await.unwrap();
+            }
+            assert_eq!(budget.used(), 30);
+            assert_eq!(mgr.segments.memory_size(), 30);
+
+            // A prefetch now replaces old cache at the waterline instead of
+            // silently skipping GET. The two download buffers still fit.
+            let ident = FileSegmentIdent::new(31, 0, 1);
+            fs.create(31, Bytes::from_static(b"y"), Options::default())
+                .await
+                .unwrap();
+            // RSS pressure still suppresses speculative reclaim and download;
+            // recovery allows cache replacement without restoring a large reserve.
+            for high in [true, false] {
+                mgr.set_memory_pressure(high);
+                mgr.prefetch_segment(
+                    ident,
+                    FileType::Sst,
+                    1,
+                    Deadline::from_now(Duration::from_secs(5)),
+                    None,
+                    true,
+                )
+                .await
+                .unwrap();
+                assert_eq!(mgr.is_segment_cached(ident), !high);
+                assert_eq!(budget.used(), 30);
+            }
+            mgr.fifo.flush_tasks().await.unwrap();
+            assert!(mgr.is_segment_cached(ident));
+            assert_eq!(budget.used(), 30);
+            assert_eq!(mgr.segments.memory_size(), 30);
+            let mut out = [0];
+            mgr.read_segment(
+                ident,
+                FileType::Sst,
+                None,
+                None,
+                &mut ReadAt::new(&mut out, 0, false),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out, [b'y']);
+
+            // Return borrowed cache space when request admission needs more
+            // than the remaining read headroom, using the worker's retry path.
+            let exceeded = budget.acquire(8).err().unwrap();
+            assert_eq!(exceeded, 6);
+            mgr.reclaim_memory(exceeded).await.unwrap();
+            let request = budget.acquire(8).unwrap();
+            assert_eq!(budget.used(), 32);
+            assert_eq!(mgr.segments.memory_size(), 24);
+            drop(request);
+
+            // Race speculative and demand reads against the same nearly full
+            // budget. Every successful read must return the expected data;
+            // pressure may reject admission, but cannot exceed the hard cap.
+            for id in 32..=95 {
+                fs.create(id, Bytes::from_static(b"z"), Options::default())
+                    .await
+                    .unwrap();
+            }
+            let results = futures::future::join_all((32..=95).map(|id| {
+                let mgr = &mgr;
+                async move {
+                    let ident = FileSegmentIdent::new(id, 0, 1);
+                    mgr.prefetch_segment(
+                        ident,
+                        FileType::Sst,
+                        1,
+                        Deadline::from_now(Duration::from_secs(5)),
+                        None,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                    let mut out = [0];
+                    let result = mgr
+                        .read_segment(
+                            ident,
+                            FileType::Sst,
+                            None,
+                            None,
+                            &mut ReadAt::new(&mut out, 0, false),
+                            None,
+                            true,
+                        )
+                        .await;
+                    match result {
+                        Ok(()) => {
+                            assert_eq!(out, [b'z']);
+                            true
+                        }
+                        Err(Error::MemoryLimitExceeded(_)) => false,
+                        Err(err) => panic!("unexpected read error: {:?}", err),
+                    }
+                }
+            }))
+            .await;
+            assert!(results.into_iter().any(|ok| ok));
+            assert!(budget.used() <= budget.capacity());
+            assert_eq!(mgr.loading_segments.len(), 0);
+        });
+        drop(mgr);
         assert_eq!(budget.used(), 0);
     }
 

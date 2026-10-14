@@ -13,22 +13,25 @@ use crate::{
 pub struct SegmentMemoryBudget {
     shared: MemoryLimiter,
     retention_limit: u64,
+    prefetch_reclaim: tokio::sync::Mutex<()>,
 }
 
 impl SegmentMemoryBudget {
-    pub fn new(shared: MemoryLimiter, segment_size: u64, concurrency: usize) -> Result<Self> {
+    pub fn new(shared: MemoryLimiter, segment_size: u64) -> Result<Self> {
         let minimum = segment_size.saturating_mul(2);
         if shared.capacity() < minimum {
             return Err(Error::IaMgr(
                 "memory budget cannot hold one segment and its normalization buffer".into(),
             ));
         }
-        let headroom = minimum
-            .saturating_mul(concurrency as u64)
-            .min(shared.capacity() / 2);
+        // Base demand headroom on one configured segment. Idle IO slots do
+        // not withhold capacity; active downloads reserve both buffers against
+        // the shared counter before GET.
+        let headroom = minimum.min(shared.capacity() / 2);
         Ok(Self {
             retention_limit: shared.capacity() - headroom,
             shared,
+            prefetch_reclaim: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -48,9 +51,8 @@ impl SegmentMemoryBudget {
         Ok(())
     }
 
-    /// Decide retention before GET. Demand reclaims once, then may use full
-    /// headroom without caching; prefetch skips instead of evicting or
-    /// bypassing.
+    /// Reclaim once before GET. Only one prefetch may reclaim at a time;
+    /// others skip under pressure. Demand can also bypass cache retention.
     pub async fn reserve_read(
         &self,
         bytes: u64,
@@ -69,7 +71,18 @@ impl SegmentMemoryBudget {
         let acquire = || self.shared.acquire_with_limit(bytes * 2, limit);
         let (memory, cached) = match acquire() {
             Ok(guard) => (guard, true),
-            Err(_) if !prefetch => {
+            Err(exceeded) => {
+                // Avoid a fanout of speculative eviction passes. The guard is
+                // released on cancellation too; demand never waits for it.
+                let _prefetch_reclaim = if prefetch {
+                    Some(
+                        self.prefetch_reclaim
+                            .try_lock()
+                            .map_err(|_| Error::MemoryLimitExceeded(exceeded))?,
+                    )
+                } else {
+                    None
+                };
                 fifo.reclaim_memory(MemoryReclaim {
                     limiter: self.shared.clone(),
                     target_used: limit - bytes * 2,
@@ -77,15 +90,15 @@ impl SegmentMemoryBudget {
                 .await?;
                 match acquire() {
                     Ok(guard) => (guard, true),
-                    Err(_) => (
+                    Err(_) if !prefetch => (
                         self.shared
                             .acquire(bytes * 2)
                             .map_err(Error::MemoryLimitExceeded)?,
                         false,
                     ),
+                    Err(exceeded) => return Err(Error::MemoryLimitExceeded(exceeded)),
                 }
             }
-            Err(exceeded) => return Err(Error::MemoryLimitExceeded(exceeded)),
         };
         crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
         Ok(SegmentReadReservation {
