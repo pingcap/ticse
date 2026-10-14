@@ -429,8 +429,8 @@ pub async fn open_inputs(
         )
         .await?;
         max_prefetched_bytes += opened.max_prefetched_bytes;
-        // One largest block per table, summed. A key's other large versions
-        // are bounded by the SST term instead, see `estimated_peak_memory`.
+        // One largest block per table, summed: an output blob table passes
+        // `max_blob_table_size` by one value, which can come from any input.
         max_blob_block = opened.max_block;
         files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
     }
