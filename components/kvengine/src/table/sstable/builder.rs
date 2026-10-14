@@ -29,6 +29,10 @@ pub const PROP_KEY_KV_SIZE: &[u8] = b"kv_size";
 /// `kv_size` of the old-version entries. Absent on files written before it.
 pub const PROP_KEY_OLD_KV_SIZE: &[u8] = b"old_kv_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
+/// The bytes of inline values at least `min_blob_size` long, the bytes a
+/// compaction would separate into blob tables. Written only by builders given
+/// the threshold with [`Builder::set_min_blob_size`].
+pub const PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE: &[u8] = b"blob_eligible_inline_size";
 pub const PROP_KEY_ENCRYPTION_VER: &[u8] = b"encryption_ver";
 pub const PROP_KEY_SNAP_VERSION: &[u8] = b"l0_ver"; // keep the l0_ver for compatibility.
 pub const AUX_INDEX_BINARY_FUSE8: u32 = 1;
@@ -174,6 +178,11 @@ pub struct Builder {
     /// The total size of values stored in the blob table that are currently in
     /// use.
     total_blob_size: u64,
+    /// The threshold of `blob_eligible_inline_size`, or `None` to not record
+    /// the property.
+    min_blob_size: Option<u32>,
+    /// The bytes of inline values at least `min_blob_size` long.
+    blob_eligible_inline_size: u64,
     /// Optional encryption key used for encrypting the data blocks.
     encryption_key: Option<EncryptionKey>,
     snap_version: SnapVersion,
@@ -209,6 +218,8 @@ impl Default for Builder {
             kv_size: 0,
             old_kv_size: 0,
             total_blob_size: 0,
+            min_blob_size: None,
+            blob_eligible_inline_size: 0,
             encryption_key: None,
             snap_version: SnapVersion::default(),
             is_lock_cf: false,
@@ -250,6 +261,14 @@ impl Builder {
         self.is_lock_cf = true;
     }
 
+    /// Records the `blob_eligible_inline_size` property: the bytes of inline
+    /// values at least `min_blob_size` long, which lets compactions decide
+    /// whether separating large values is worthwhile. Only WRITE_CF values are
+    /// ever separated, so only WRITE_CF tables need it.
+    pub fn set_min_blob_size(&mut self, min_blob_size: u32) {
+        self.min_blob_size = Some(min_blob_size);
+    }
+
     pub fn reset(&mut self, sst_fid: u64) {
         self.sst_fid = sst_fid;
         self.block_builder.reset_all();
@@ -261,6 +280,7 @@ impl Builder {
         self.max_lock_ts = 0;
         self.tombs = 0;
         self.total_blob_size = 0;
+        self.blob_eligible_inline_size = 0;
         self.old_entries = 0;
         self.kv_size = 0;
         self.old_kv_size = 0;
@@ -282,6 +302,7 @@ impl Builder {
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
         let key = inner_key.deref();
+        let value_blob_ref = blob_ref.or_else(|| val.is_blob_ref().then(|| val.get_blob_ref()));
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.block_builder
@@ -294,16 +315,8 @@ impl Builder {
                         limit: self.old_block_uncompressed_size_limit,
                     });
                 }
-                self.old_kv_size += (key.len() + val.user_meta_len()) as u64;
-                if let Some(blob_ref) = blob_ref {
-                    self.total_blob_size += blob_ref.len as u64;
-                    self.old_kv_size += blob_ref.original_len as u64;
-                } else if val.is_blob_ref() {
-                    self.total_blob_size += val.get_blob_ref().len as u64;
-                    self.old_kv_size += val.get_blob_ref().original_len as u64;
-                } else {
-                    self.old_kv_size += val.value_len() as u64;
-                }
+                self.old_kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
                 self.old_entries += 1;
             }
             Some(Ordering::Greater) => {
@@ -322,16 +335,8 @@ impl Builder {
                     self.old_builder
                         .finish_block(self.sst_fid, self.checksum_type)?;
                 }
-                self.kv_size += (key.len() + val.user_meta_len()) as u64;
-                if let Some(blob_ref) = blob_ref {
-                    self.total_blob_size += blob_ref.len as u64;
-                    self.kv_size += blob_ref.original_len as u64;
-                } else if val.is_blob_ref() {
-                    self.total_blob_size += val.get_blob_ref().len as u64;
-                    self.kv_size += val.get_blob_ref().original_len as u64;
-                } else {
-                    self.kv_size += val.value_len() as u64;
-                }
+                self.kv_size += (key.len() + val.user_meta_len()) as u64
+                    + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
                 self.block_builder.add_entry(key, *val, blob_ref);
                 self.key_hashes.push(farmhash::fingerprint64(key));
                 if self.smallest.is_empty() {
@@ -350,6 +355,16 @@ impl Builder {
                     self.tombs += 1;
                 }
             }
+        }
+        // Blob and eligible-inline totals include every version; `kv_size`
+        // above only counts the latest version of each key.
+        if let Some(blob_ref) = value_blob_ref {
+            self.total_blob_size += blob_ref.len as u64;
+        } else if self
+            .min_blob_size
+            .is_some_and(|min_blob_size| val.value_len() >= min_blob_size as usize)
+        {
+            self.blob_eligible_inline_size += val.value_len() as u64;
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
             // Lock-CF files in generic engine tests may contain arbitrary bytes
@@ -509,6 +524,13 @@ impl Builder {
             PROP_KEY_IN_USE_TOTAL_BLOB_SIZE,
             &self.total_blob_size.to_le_bytes(),
         );
+        if self.min_blob_size.is_some() {
+            Builder::add_property(
+                buf,
+                PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE,
+                &self.blob_eligible_inline_size.to_le_bytes(),
+            );
+        }
         if let Some(encryption_key) = &self.encryption_key {
             Builder::add_property(
                 buf,

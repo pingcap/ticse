@@ -181,7 +181,7 @@
 # use-wall-time = true
 
 ## Max admitted read-pool tasks per keyspace when keyspace fairness is enabled.
-# max-tasks-per-keyspace = 2048
+# max-tasks-per-keyspace = 65536
 
 ## Wall time a read-pool task may poll before it cooperatively reschedules.
 ## A shorter slice lets a keyspace that is behind on virtual time reach the
@@ -415,6 +415,13 @@
 ## Set it to 0 will cause no space is reserved at all. It's generally used for tests.
 # reserve-raft-space = "1GB"
 
+## Ingest and restore reject requests only when available space is below BOTH
+## thresholds. Percentages use the latest reported disk capacity after expansion.
+## Both settings are startup-only; setting either threshold to 0 disables this check.
+## The first setting also accepts an absolute size for compatibility.
+# low-space-threshold = "10%"
+# low-space-threshold-max = "200GiB"
+
 ## The maximum recovery time after rocksdb detects restorable background errors. When the data belonging
 ## to the data range is damaged, it will be reported to PD through heartbeat, and PD will add `remove-peer`
 ## operator to remove this damaged peer. When the damaged peer still exists in the current store, the
@@ -486,6 +493,12 @@
 ## When the number of pending compaction bytes of kvdb reaches the threshold, the flow controller begins to 
 ## reject all write requests with `ServerIsBusy` error. 
 # hard-pending-compaction-bytes-limit = "1024GB"
+
+[storage.io-capacity]
+## Periodically publish provider-reported capacity and local-device mappings for
+## the volumes backing configured DATA and Raft paths. The observer does not
+## update I/O rate limits. This setting requires a restart.
+# enabled = true
 
 [storage.io-rate-limit]
 ## Maximum I/O bytes that this server can write to or read from disk (determined by mode)

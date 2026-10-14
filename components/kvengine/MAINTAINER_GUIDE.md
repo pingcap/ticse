@@ -265,6 +265,16 @@ Why:
 - Makes MVCC consistency independent of read/compaction order;
 - Lets non-managed CF participate in the same LSM structure.
 
+Lock removal order:
+
+- A commit or rollback writes its WRITE_CF or EXTRA_CF record and removes the
+  lock in the same batch. `Engine::write` applies WRITE_CF, then EXTRA_CF, then
+  LOCK_CF to the writable memtable (`MEM_TABLE_APPLY_CF_ORDER`).
+- Invariant: a reader that no longer sees a lock sees the record that resolved
+  it. Snapshots share the writable memtable with apply, so readers must also
+  check a key's lock before positioning or copying its WRITE_CF or EXTRA_CF
+  data (§8.7 capture, §9.4 range reuse).
+
 ### 6.2 Property Updates During Write
 
 Some properties affect behavior and need special handling:
@@ -424,6 +434,12 @@ Why:
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
+- `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
+  scheduler while entering the DFS runtime for each poll. Otherwise preparation
+  runs on DFS tasks. A caller using this mode must drain started preparation
+  before releasing request memory and admission: txn-file loads and IA-meta
+  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
+  caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -477,7 +493,9 @@ Why:
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
-- Reads may prefetch blob data to reduce tail latency.
+- Reads may prefetch blob data to reduce tail latency. Prefetching reads
+  synchronously, so it is used only when every blob table is local; a snapshot
+  with async (IA) blob tables is async and resolves blobs with async reads.
 - Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
   payloads. Coprocessor cache admission only needs to know whether a newer
   version exists and must not add object-store IO or failures for an invisible
@@ -527,6 +545,12 @@ Why:
   separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
   from the same captured `ShardData` and recovery reloads those lock files
   before lock resolution.
+  Capture copies LOCK_CF before WRITE_CF and EXTRA_CF (§6.1 lock removal
+  order); copying LOCK_CF last can drop both the lock and the record of a
+  commit that lands between the copies. It must not skip a memtable by its
+  length counter either: Crossbeam's counter is `Relaxed`, so a capture can
+  see LOCK_CF emptied by a commit yet a stale empty WRITE_CF. Only skiplist
+  traversal orders the copies.
   Restore insertion must preserve tombstones so an old immutable value cannot
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
@@ -591,6 +615,23 @@ Why:
 - Grouping synchronous delta-scan sources keeps the outer merge heap bounded
   by the number of stable levels plus one, instead of the number of memtables,
   L0s, and stable levels combined.
+
+### 9.4 Range Reuse
+
+- `Iterator::set_range` keeps the current cursor for a monotonic range only
+  when the writable memtable has no key of the iterator's CF in the new range.
+  Otherwise it seeks every source.
+
+Why:
+
+- A snapshot shares its writable memtable with the apply thread. A key inserted
+  behind a source cursor, or after the cursor reached EOF, is invisible to a
+  reused cursor.
+- Scanners validate a new range's locks before positioning WRITE_CF. A lock
+  resolved after the previous range positioned the cursor passes validation,
+  while its committed record can be behind the reused cursor. The record is
+  inserted before the lock is removed (§6.1), so the check sees it.
+- Immutable sources never change, so reusing their cursors stays exact.
 
 ## 10. LSM Layout And File Types
 
@@ -685,14 +726,46 @@ Why:
 
 ### 11.2 Blob Table Build
 
-- Blob tables are created during compaction or flush when values exceed size.
-- L0 and L1+ tables reference blob entries for large values.
-- Blob table size contributes to shard estimated size and GC decisions.
+- Blob storage is enabled per keyspace. Flush never builds blob tables; any
+  compaction writing WRITE_CF L1+ files (L0, L1+, major) separates values of at
+  least `min_blob_size` when its inputs hold at least `target_blob_table_size`
+  of them. Every flush and compaction records that size per WRITE_CF SST as
+  `blob_eligible_inline_size`; the compaction request carries `min_blob_size`
+  because remote compactors do not share the engine config. Tables without the
+  property fall back to a KV-size estimate, which nets small values against
+  large ones.
+- A WRITE_CF-only L0 holding that much large data is compacted instead of moved
+  down, because a move-down keeps its values inline.
+- L0 and L1+ compactions pass existing BlobRefs through; only major compaction
+  rewrites blob tables.
+- SST rotation counts the blob bytes an SST references, because split keys and
+  buckets are sampled at SST boundaries. For the same reason, the "too many
+  small L1 tables" rule of L0 compaction judges tables by that logical size.
+- A blob table can rotate between the versions of a key, unlike an SST, so a
+  key with a long history of large values cannot exceed the 4GiB blob format.
+- Compaction writes blob records with its checksum type; the blob footer records
+  it per file.
+- Every SST records `in_use_total_blob_size`, the stored bytes of all blob
+  references including old versions, for shard-level blob GC accounting.
+- Blob tables follow the shard storage class like L1+ WRITE_CF SSTs, including
+  auto IA by their `max_ts` (the newest value version) and reloads on storage
+  class changes. See [Blob Store](../../doc/features/blob_store.md#storage-class).
 
 Why:
 
 - Large values dominate compaction cost when embedded in SSTs;
 - Blob tables reduce write amplification and support tiering policies.
+
+### 11.3 Blob Table GC
+
+- Blob tables are reclaimed only by major compaction, which copies referenced
+  blobs into new tables, or inlines them when blob storage is disabled for the
+  keyspace (`refresh_shard_states` schedules it then).
+- The GC trigger weighs the blob garbage (stored bytes minus referenced bytes)
+  against the SST plus blob bytes the major rewrites, with an absolute garbage
+  floor, and counts only the shard's part of the SSTs and blob tables shared
+  after a split. It ranks below size-triggered compactions. See
+  [Blob Store](../../doc/features/blob_store.md#gc-blob).
 
 ## 12. ChangeSet: Deterministic Metadata Updates
 
@@ -1413,6 +1486,9 @@ Why:
 - IA files keep only metadata locally; data blocks are fetched on demand.
 - IA files are built for SST, columnar, vector, blob, and FTS file types.
 - Segment offsets are used to align remote fetches to block boundaries.
+- Row-store IA size reports count SST and blob file bytes in the shard range,
+  using the existing half-file estimate for files crossing a boundary.
+  Logical KV bytes remain accounted through SST properties.
 
 Why:
 
@@ -1421,7 +1497,8 @@ Why:
 
 ### 23.3 IaAutoFile And Transitions
 
-- IaAutoFile can transition between storage classes based on rules.
+- IaAutoFile can transition between storage classes based on rules. L1+
+  WRITE_CF SSTs and blob tables are auto IA files.
 - Decision uses timestamps and configured transit rules.
 - Transition logic is designed to be safe for concurrent reads.
 
@@ -1537,7 +1614,8 @@ Why:
 ### 23.5 Storage Class Updates
 
 - Storage class changes are applied via a ChangeSet with `STORAGE_CLASS_KEY`.
-- ChangeSet can include reloaded L1+ tables with updated storage class.
+- ChangeSet can include reloaded L1+ WRITE_CF tables and blob tables with
+  updated storage class.
 - If the new spec is unspecified, the property is cleared and only reloads
   are applied.
 
@@ -1671,8 +1749,11 @@ Why:
 
 ### 25.3 Low Space Threshold
 
-- Engine tracks available space and can reject operations
-  when below the threshold.
+- Ingest and restore admission require available space below both the configured
+  threshold (default 10%) and `storage.low-space-threshold-max` (default 200 GiB).
+  Local and follower checks share the same strict comparison; percentage
+  thresholds use the latest reported capacity so
+  online disk expansion does not leave a startup-sized threshold behind.
 - Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
   automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
   uses the engine's latest available-space snapshot.
@@ -1686,6 +1767,11 @@ Why:
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve
   `0 <= miss <= lookup`.
+- Detailed Top SQL I/O metering counts backing data-block, filter, and index
+  loads within resource-tag boundaries. The request-scoped thread-local counter
+  is active only while detailed I/O collection is enabled, includes uncached
+  (`BlockCache::None`) loads, and excludes untagged background I/O. Existing
+  cache lookup/miss metrics keep their Quick-cache-only semantics.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the

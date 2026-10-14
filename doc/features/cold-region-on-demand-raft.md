@@ -192,11 +192,10 @@ reads still recover on demand, and stale-peer validation remains available.
 - Cold peers remain in the main peer map for routing and metadata lookup.
 - Cold peers are absent from the regular tick set and present in one cold
   segment.
-- The regular tick set, cold ticker, and idle worker exist under every policy.
-  `Regular` and `TempRegular` peers may run on the idle worker; `Cold` peers run
-  outside the idle worker and are scheduled by the main worker.
-- If an idle peer becomes `Cold`, the idle worker hands that peer back to the
-  main worker through the normal single-peer wake-up path.
+- The regular tick set and cold ticker exist under every policy. Main and
+  auxiliary workers process peer inboxes in every state; the main worker
+  synchronizes auxiliary work before Store messages.
+- Becoming `Cold` changes tick scheduling without transferring peer ownership.
 - Startup or bulk transitions into `Cold` do not enqueue an immediate tick.
 - Probe tasks and read-index timeouts are deduplicated per Region.
 - Deadline heaps are rebuilt when stale entries become disproportionate to live
@@ -224,7 +223,7 @@ interval rounded up to a whole sweep must remain shorter than
 Online activation must follow this order:
 
 1. Change every Store from `disabled` to `enable-follower`. This does not scan
-   or wake existing peers in bulk. Idle peers observe the policy through their
+   or wake existing peers in bulk. Peers observe the policy through their
    normal ticks, while leaders remain `Regular` and keep followers active.
 2. After every Store is on `enable-follower`, change the policy online to
    `enabled`.
@@ -236,8 +235,7 @@ must leave more than ten minutes between successful policy propagation and
 binary replacement; this is an operational settling period rather than an
 in-process drain barrier. Changing the other cold-region fields online is
 rejected. The same policy values can also be set at startup. The policy
-controls Cold eligibility only; the existing `peer_idle_duration` and
-idle-worker behavior remain available under every policy.
+controls Cold eligibility only. With Cold disabled, peers use normal base ticks.
 
 ## Metrics
 

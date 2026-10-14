@@ -2,6 +2,7 @@
 // Modifications Copyright 2022 PingCAP, Inc.
 
 mod common;
+mod coprocessor_pool;
 mod encryption;
 mod error;
 mod load_data;
@@ -155,6 +156,7 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
         config,
         config_file_path,
         thread_pool.clone(),
+        worker_threads as usize,
         hyper_runtime.clone(),
         pd,
         &running_ctl,
@@ -191,6 +193,7 @@ fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
@@ -201,6 +204,7 @@ fn start_server(
             config,
             config_file_path,
             thread_pool,
+            threads_cnt,
             hyper_runtime,
             pd,
             running_ctl,
@@ -213,11 +217,20 @@ fn start_server_impl(
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 ) -> (ServerFuture, Arc<server::Context>, ServiceHandles) {
+    let coprocessor_pool = config.coprocessor_fairness.enabled.then(|| {
+        coprocessor_pool::CoprocessorPool::new(
+            config.coprocessor_fairness,
+            threads_cnt,
+            config.coprocessor_keyspace_metrics,
+            thread_pool.handle().clone(),
+        )
+    });
     apply_redact_info_log(&config.security);
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
@@ -414,6 +427,7 @@ fn start_server_impl(
         resource_metering::init_recorder(
             config.resource_metering.precision.as_millis(),
             config.resource_metering.enable_network_io_collection,
+            config.resource_metering.enable_detailed_io_collection,
         );
     let (_, data_sink_reg_handle, reporter_worker) =
         resource_metering::init_reporter(config.resource_metering.clone(), collector_reg_handle);
@@ -459,6 +473,7 @@ fn start_server_impl(
         compression_lvl,
         checksum_type,
         thread_pool: thread_pool.handle().clone(),
+        coprocessor_pool: coprocessor_pool.as_ref().map(|pool| pool.handle()),
         dfs: dfs.clone(),
         pd: pd.clone(),
         load_manager: load_manager.clone(),
@@ -555,6 +570,17 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        io_capacity_observer: cloud_server::spawn_io_capacity_observer(
+            ctx.dfs.get_runtime(),
+            ctx.config.io_capacity.enabled,
+            if ctx.config.data_dir.is_empty() {
+                Vec::new()
+            } else {
+                vec![PathBuf::from(&ctx.config.data_dir)]
+            },
+            Vec::new(),
+        ),
+        coprocessor_pool,
         rep_handle,
         resource_metering_workers: vec![recorder_worker, reporter_worker],
     };
@@ -562,6 +588,11 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    if let Some(observer) = svc_handles.io_capacity_observer {
+        observer.abort();
+    }
+    // Drain cop tasks while Tokio IO and resource metering are still available.
+    drop(svc_handles.coprocessor_pool);
     if let Some(rep_scheduler) = &ctx.rep_scheduler {
         rep_scheduler.schedule(CdcMsg::Stop);
         if force {
@@ -660,6 +691,7 @@ pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
     thread_pool: Arc<AsyncSafeRuntime>,
+    threads_cnt: usize,
     hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
 
@@ -702,6 +734,7 @@ impl CloudWorker {
             config,
             config_file_path,
             thread_pool,
+            threads_cnt,
             hyper_runtime,
             pd,
             server_handle: None,
@@ -725,6 +758,7 @@ impl CloudWorker {
             self.config.clone(),
             self.config_file_path.clone(),
             self.thread_pool.clone(),
+            self.threads_cnt,
             self.hyper_runtime.clone(),
             self.pd.clone(),
             &self.running_ctl,
@@ -1054,6 +1088,10 @@ pub struct Config {
     /// raise this.
     pub strict_file_memory_quota_wait_timeout: ReadableDuration,
 
+    /// Collect per-keyspace fair-pool metrics. Startup-only and disabled by
+    /// default because each active worker/keyspace pair adds histogram series.
+    pub coprocessor_keyspace_metrics: bool,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1061,6 +1099,9 @@ pub struct Config {
     pub dfs: DFSConfig,
     pub native_br: NativeBrConfig,
     pub worker_scaler: WorkerScalerConfig,
+    /// Startup-only HTTP coprocessor scheduling. No worker CPU cap is
+    /// supported.
+    pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
@@ -1078,6 +1119,8 @@ pub struct Config {
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
     pub resource_metering: resource_metering::Config,
     pub black_list: BlackListConfigWithReqTypes,
+    /// Observes the disk backing `data_dir`; requires a restart to change.
+    pub io_capacity: tikv::storage::config::IoCapacityConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -1109,6 +1152,8 @@ impl Default for Config {
             worker_scaler: WorkerScalerConfig::default(),
             checksum_type: ChecksumType::Crc32,
             report_wru: None,
+            coprocessor_fairness: Default::default(),
+            coprocessor_keyspace_metrics: false,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
@@ -1132,6 +1177,7 @@ impl Default for Config {
             memory_profile_auto_dump: Default::default(),
             resource_metering: Default::default(),
             black_list: BlackListConfigWithReqTypes::default(),
+            io_capacity: Default::default(),
         }
     }
 }
@@ -1190,6 +1236,11 @@ impl Config {
     }
 
     pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        coprocessor_pool::pool_config(
+            self.coprocessor_fairness,
+            1,
+            self.coprocessor_keyspace_metrics,
+        )?;
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
@@ -1224,6 +1275,8 @@ impl Config {
 }
 
 struct ServiceHandles {
+    io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
+    coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
     rep_handle: Option<thread::JoinHandle<()>>,
     resource_metering_workers: Vec<Box<dyn Stop>>,
 }
@@ -1286,6 +1339,16 @@ mod tests {
 
         let cfg: Config = toml::from_str("cop-topn-max-pushdown-rows = 12345").unwrap();
         assert_eq!(cfg.cop_topn_max_pushdown_rows, 12_345);
+    }
+
+    #[test]
+    fn test_io_capacity_config() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.io_capacity.enabled);
+        let cfg: Config = toml::from_str("[io-capacity]\nenabled = false").unwrap();
+        assert!(!cfg.io_capacity.enabled);
+        let cfg: Config = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert!(!cfg.io_capacity.enabled);
     }
 
     #[test]

@@ -329,6 +329,9 @@ pub struct SsTableCore {
     pub tombs: u32,
     pub kv_size: u64,
     pub in_use_total_blob_size: u64,
+    /// The bytes of inline values at least `min_blob_size` long, or `None` for
+    /// tables whose builder did not record it.
+    pub blob_eligible_inline_size: Option<u64>,
     encryption_state: EncryptionState,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
@@ -388,6 +391,7 @@ impl SsTableCore {
         let mut tombs = 0;
         let mut kv_size = None;
         let mut in_use_total_blob_size = 0u64;
+        let mut blob_eligible_inline_size = None;
         let mut encryption_ver = 0;
         let mut snap_version = SnapVersion::default();
         while !prop_slice.is_empty() {
@@ -411,6 +415,8 @@ impl SsTableCore {
                 kv_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {
                 in_use_total_blob_size = parse_u64_property(val)?;
+            } else if key == PROP_KEY_BLOB_ELIGIBLE_INLINE_SIZE {
+                blob_eligible_inline_size = Some(parse_u64_property(val)?);
             } else if key == PROP_KEY_ENCRYPTION_VER {
                 encryption_ver = parse_u32_property(val)?;
             } else if key == PROP_KEY_SNAP_VERSION {
@@ -433,6 +439,7 @@ impl SsTableCore {
             tombs,
             kv_size: kv_size.unwrap_or(size),
             in_use_total_blob_size,
+            blob_eligible_inline_size,
             encryption_ver,
             encryption_state,
             snap_version,
@@ -1432,11 +1439,9 @@ impl BlockCache {
         match self {
             Self::Quick(_) => {
                 crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
-                tracker::with_tls_tracker(|t| {
-                    t.metrics.kv_engine_cache_miss += 1;
-                });
+                tracker::record_kv_engine_cache_miss();
             }
-            Self::None => {}
+            Self::None => tracker::record_kv_engine_block_read(),
         }
     }
 }
@@ -1574,7 +1579,9 @@ pub fn read_sizing_properties(
     Ok(props)
 }
 
-fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+/// Parses one `(key, value)` property from the front of `prop_data` and returns
+/// it with the remaining bytes. Fails if the lengths overrun `prop_data`.
+pub fn parse_prop_data(prop_data: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
     let key_len = prop_data
         .get(..2)
         .map(LittleEndian::read_u16)
@@ -1818,6 +1825,128 @@ mod tests {
     fn rewrite_test_checksum(data: &mut [u8], start: usize, end: usize, checksum_type: u8) {
         let checksum = ChecksumType::from(checksum_type).checksum(&data[start + 4..end]);
         LittleEndian::write_u32(&mut data[start..start + 4], checksum);
+    }
+
+    #[test]
+    fn test_total_blob_size_counts_new_and_passed_through_versions() {
+        use crate::table::blobtable::BlobRef;
+
+        let mut builder = new_table_builder_for_test(1);
+        // Two versions of key `a` are separated into blob file 7 by this build.
+        for (version, offset) in [(20, 0), (10, 100)] {
+            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+            val.set_blob_ref();
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"a"),
+                    &val,
+                    Some(BlobRef::new(7, offset, 100, 200)),
+                )
+                .unwrap();
+        }
+        // Two versions of key `b` are `BlobRef`s to blob file 3 passed through.
+        for (version, offset) in [(20, 0), (10, 50)] {
+            let mut val = Value::new_with_meta_version(0, version, 0, &[]);
+            val.set_blob_ref();
+            let mut buf = vec![0; val.encoded_size_with_blob_ref()];
+            val.encode_with_blob_ref(&mut buf, BlobRef::new(3, offset, 50, 50));
+            builder
+                .add(InnerKey::from_inner_buf(b"b"), &Value::decode(&buf), None)
+                .unwrap();
+        }
+        // An inline value references no blob file.
+        builder
+            .add(
+                InnerKey::from_inner_buf(b"c"),
+                &Value::new_with_meta_version(0, 20, 0, b"inline"),
+                None,
+            )
+            .unwrap();
+        let mut buf = vec![];
+        builder.finish(0, &mut buf).unwrap();
+
+        // SSTs written by the earlier branch may still contain per-file
+        // accounting. Ignore it while reading the aggregate property.
+        let mut legacy_refs = vec![];
+        for (fid, ref_bytes) in [(3u64, 100u32), (7, 200)] {
+            legacy_refs.extend_from_slice(&fid.to_le_bytes());
+            legacy_refs.extend_from_slice(&2u32.to_le_bytes());
+            legacy_refs.extend_from_slice(&ref_bytes.to_le_bytes());
+        }
+        let footer_off = buf.len() - FOOTER_SIZE;
+        let mut footer = Footer::default();
+        footer.unmarshal(&buf[footer_off..]);
+        let legacy_property = encode_test_property(b"blob_refs", &legacy_refs);
+        buf.splice(footer_off..footer_off, legacy_property);
+        let footer_off = buf.len() - FOOTER_SIZE;
+        rewrite_test_checksum(
+            &mut buf,
+            footer.properties_offset as usize,
+            footer_off,
+            footer.checksum_type,
+        );
+
+        let sst = SsTable::new(
+            Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
+            BlockCache::None,
+            EncryptionState::Disabled,
+        )
+        .unwrap();
+
+        assert_eq!(sst.total_blob_size(), 300);
+        assert_eq!(sst.kv_size, 259);
+        assert_eq!(sst.entries, 3);
+        assert_eq!(sst.old_entries, 2);
+    }
+
+    #[test]
+    fn test_blob_eligible_inline_size_counts_large_inline_values() {
+        use crate::table::blobtable::BlobRef;
+
+        let build = |min_blob_size: Option<u32>| {
+            let mut builder = new_table_builder_for_test(1);
+            if let Some(min_blob_size) = min_blob_size {
+                builder.set_min_blob_size(min_blob_size);
+            }
+            // Both versions of key `a` are inline and at least the threshold.
+            for (version, len) in [(20, 150), (10, 120)] {
+                let val_buf = vec![b'a'; len];
+                let val = Value::new_with_meta_version(0, version, 0, &val_buf);
+                builder
+                    .add(InnerKey::from_inner_buf(b"a"), &val, None)
+                    .unwrap();
+            }
+            // A small inline value stays below the threshold.
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"b"),
+                    &Value::new_with_meta_version(0, 20, 0, &[b'b'; 50]),
+                    None,
+                )
+                .unwrap();
+            // A value in a blob table is already separated.
+            let mut val = Value::new_with_meta_version(0, 20, 0, &[]);
+            val.set_blob_ref();
+            builder
+                .add(
+                    InnerKey::from_inner_buf(b"c"),
+                    &val,
+                    Some(BlobRef::new(7, 0, 300, 300)),
+                )
+                .unwrap();
+            let mut buf = vec![];
+            builder.finish(0, &mut buf).unwrap();
+            SsTable::new(
+                Arc::new(crate::table::file::InMemFile::new(1, buf.into())),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(build(Some(100)).blob_eligible_inline_size, Some(270));
+        // Without the threshold the size is unknown rather than zero.
+        assert_eq!(build(None).blob_eligible_inline_size, None);
     }
 
     #[test]
@@ -2965,5 +3094,45 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_block_read_collection_includes_disabled_cache_loads() {
+        let quick_cache = BlockCache::new(BlockCacheType::Quick, 1024, 16);
+        let key = BlockCacheKey::new(1, 1);
+        tracker::begin_kv_engine_block_read_collection();
+        quick_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        quick_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"unused")))
+            .unwrap();
+        assert_eq!(tracker::finish_kv_engine_block_read_collection(), 1);
+
+        let token = tracker::GLOBAL_TRACKERS.insert(tracker::Tracker::new(Default::default()));
+        let prev_token = tracker::get_tls_tracker_token();
+        tracker::set_tls_tracker_token(token);
+        tikv_util::defer! {{
+            tracker::finish_kv_engine_block_read_collection();
+            tracker::set_tls_tracker_token(prev_token);
+            tracker::GLOBAL_TRACKERS.remove(token);
+        }};
+
+        // Uncached loads count as backing reads without charging cache misses to RU.
+        let disabled_cache = BlockCache::None;
+        tracker::begin_kv_engine_block_read_collection();
+        disabled_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        disabled_cache
+            .try_get_with(key, || Ok(Bytes::from_static(b"block")))
+            .unwrap();
+        assert_eq!(tracker::finish_kv_engine_block_read_collection(), 2);
+        assert_eq!(
+            tracker::GLOBAL_TRACKERS
+                .with_tracker(token, |tracker| tracker.metrics.kv_engine_cache_miss)
+                .unwrap(),
+            0
+        );
     }
 }
