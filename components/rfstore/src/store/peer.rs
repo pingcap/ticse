@@ -88,7 +88,6 @@ use crate::{
             ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
             STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied,
         },
-        worker::RAFT_LOG_EXPORT_STATE_PREFIX,
     },
 };
 
@@ -2371,7 +2370,22 @@ impl Peer {
         self.apply_reads(ctx, &ready);
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
-        self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+        let committed_entries = ready.take_committed_entries();
+        let export_bytes = if !committed_entries.is_empty()
+            && self.is_leader()
+            && self.export_control().is_running()
+        {
+            let region_id_size =
+                protobuf::rt::value_size(1, self.region_id, protobuf::wire_format::WireTypeVarint)
+                    as usize;
+            committed_entries.iter().fold(0usize, |size, entry| {
+                size.saturating_add(region_id_size)
+                    .saturating_add(entry.compute_size() as usize)
+            })
+        } else {
+            0
+        };
+        self.handle_raft_committed_entries(ctx, committed_entries, new_role);
 
         // Waterfall metrics: record the timestamp when raft entries are sent to
         // IoWorker's queue.
@@ -2437,6 +2451,7 @@ impl Peer {
             ready_number: ready.number(),
             peer_id: self.peer_id(),
             commit_index: self.get_store().commit_index(),
+            export_bytes,
             raft_messages: persist_messages,
         });
         self.raft_group.advance_append_async(ready);
@@ -2659,7 +2674,6 @@ pub enum PreprocessScene<'a> {
     Online {
         kv: &'a kvengine::Engine,
         router: &'a RaftRouter,
-        export_batch: &'a mut super::export_state::ExportBatch,
     },
     /// Offline preprocessing for native BR keyspace restore.
     ///
@@ -4292,7 +4306,7 @@ impl Peer {
         self.raft_group.raft.msgs.push(msg);
     }
 
-    fn pre_transfer_leader(&mut self, peer: &metapb::Peer, export_state: Option<Vec<u8>>) -> bool {
+    fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4319,9 +4333,6 @@ impl Peer {
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
-        if let Some(export_state) = export_state {
-            msg.set_context(export_state.into());
-        }
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -4929,12 +4940,7 @@ impl Peer {
     ///
     /// This is different from `ack_transfer_leader_msg()` which responds to
     /// AdminCmdType::TransferLeader (a raft command that goes through the log).
-    pub(crate) fn execute_transfer_leader(
-        &mut self,
-        ctx: &mut RaftContext,
-        msg: &eraftpb::Message,
-        export: &mut ExportContext,
-    ) {
+    pub(crate) fn execute_transfer_leader(&mut self, msg: &eraftpb::Message) {
         let pending_snapshot =
             self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
         if pending_snapshot || msg.get_from() != self.leader_id() {
@@ -4945,13 +4951,6 @@ impl Peer {
                 "from" => msg.get_from(),
                 "pending_snapshot" => pending_snapshot,
             );
-            return;
-        }
-
-        if self.export_control().is_running()
-            && msg.get_context().starts_with(RAFT_LOG_EXPORT_STATE_PREFIX)
-            && !self.on_raft_log_export_state(ctx, msg.get_context(), export)
-        {
             return;
         }
 
@@ -4991,8 +4990,7 @@ impl Peer {
         let transfer_leader = get_transfer_leader_cmd(&req).unwrap();
         let peer = transfer_leader.get_peer();
 
-        let export_state = self.export_transfer_state(ctx);
-        let transferred = self.pre_transfer_leader(peer, export_state);
+        let transferred = self.pre_transfer_leader(peer);
 
         // transfer leader command doesn't need to replicate log and apply, so we
         // return immediately. Note that this command may fail, we can view it just as
@@ -5829,7 +5827,6 @@ impl<'a> PreprocessContext<'a> {
             scene: PreprocessScene::Online {
                 kv: &raft_ctx.global.engines.kv,
                 router: &raft_ctx.global.router,
-                export_batch: &mut raft_ctx.export_batch,
             },
         }
     }

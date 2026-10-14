@@ -115,14 +115,31 @@ pub(crate) fn create_periodic_committed_log_backups(
             }
         }
     };
-    runtime
-        .block_on(committed_log::set_export_enabled(
+    loop {
+        // Concurrent Store shutdown or leader transfer can return transient
+        // Raft failures as generic Region errors.
+        match runtime.block_on(committed_log::set_export_enabled(
             pd_client.as_ref(),
             keyspace_id,
             true,
-            timeout,
-        ))
-        .unwrap();
+            timeout.saturating_sub(start.saturating_elapsed()),
+        )) {
+            Ok(_) => break,
+            Err(Error::RangeRequestFailed(message))
+                if (message.contains("oneshot canceled")
+                    || message.contains("raft: proposal dropped"))
+                    && start.saturating_elapsed() < timeout =>
+            {
+                warn!("retry committed-log export enable after transient Raft failure";
+                    "keyspace_id" => keyspace_id, "error" => message);
+                sleep(COMMITTED_LOG_BACKUP_POLL_INTERVAL);
+            }
+            Err(err) => panic!(
+                "failed to enable committed-log export for keyspace {} within {:?}: {:?}",
+                keyspace_id, timeout, err,
+            ),
+        }
+    }
     let mut backup_worker = backup_worker::BackupWorker::new_with_periodic_backup(
         backup_config,
         pd_client,

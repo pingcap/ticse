@@ -3156,12 +3156,10 @@ fn test_preprocess_restore_shard_respects_scene() {
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
-        let mut export_batch = Default::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
-                export_batch: &mut export_batch,
             },
             "restore" => PreprocessScene::Restore,
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
@@ -3323,12 +3321,10 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
         let mut apply_msgs = ApplyMsgs::default();
         let cfg = Config::default();
         let mut destroying = HashSet::default();
-        let mut export_batch = Default::default();
         let scene = match case_name {
             "online" => PreprocessScene::Online {
                 kv: &kv,
                 router: &router,
-                export_batch: &mut export_batch,
             },
             "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
             "merged_engine_with_router" => PreprocessScene::MergedEngine {

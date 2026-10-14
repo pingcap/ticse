@@ -2,11 +2,16 @@
 
 //! Peer export policy and post-write batch delivery belong to rfstore.
 
+use std::{collections::HashSet, sync::atomic::Ordering};
+
 use api_version::ApiV2;
 use kvengine::ShardMeta;
-use kvproto::raft_serverpb::{ExtraMessage, ExtraMessageType};
+use kvproto::{
+    metapb::Region,
+    raft_serverpb::{ExtraMessage, ExtraMessageType},
+};
 use protobuf::Message;
-use rfenginepb::{FileDependency, RegionExportState};
+use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState};
 use tikv_util::{callback::Callback, error};
 
 use super::{
@@ -16,18 +21,38 @@ use super::{
         NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
         NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
     },
-    peer::{PreprocessContext, PreprocessScene},
-    peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data},
-    worker::{
-        ExportAdvance, RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportScheduler, RaftLogExportTask,
-        raft_log_export::ExportPrologue,
-    },
+    peer::PreprocessContext,
+    peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data, encode_snap_data},
+    store_fsm::GlobalContext,
+    worker::RAFT_LOG_EXPORT_STATE_PREFIX,
 };
 use crate::Result;
 
-/// Per-Peer export scheduling and backup targets. Reads Peer metadata to
-/// prepare work, but neither mutates the Peer nor installs or propagates export
-/// state.
+/// An initial snapshot paired with its publication filter lower bound.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ExportPrologue {
+    /// Initial snapshot.
+    pub initial_snapshot: InitialSnapshot,
+    /// Inclusive segment filter lower bound captured with the initial snapshot.
+    pub base_segment_id: u64,
+}
+
+impl ExportPrologue {
+    /// Select metadata together with the Store's publication watermark.
+    pub fn new(region: &Region, meta: &ShardMeta, base_segment_id: u64) -> Self {
+        let mut initial_snapshot = InitialSnapshot::new();
+        initial_snapshot.index = meta.data_sequence;
+        initial_snapshot.snapshot_data = encode_snap_data(region, &meta.to_change_set()).to_vec();
+        super::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
+        Self {
+            initial_snapshot,
+            base_segment_id,
+        }
+    }
+}
+
+/// Peer-local backup targets and a hint to reconsider its durable metadata.
 #[derive(Default)]
 pub(crate) struct ExportContext {
     waiters: Vec<(u64, Callback<Result<()>>)>,
@@ -40,19 +65,16 @@ impl ExportContext {
         self.pending_advance = true;
     }
 
-    /// Schedule export after Ready processing using only a durable commit
-    /// boundary.
-    fn advance(&mut self, peer: &Peer, ctx: &mut RaftContext) {
-        let pending_advance = std::mem::take(&mut self.pending_advance);
-        if self.waiters.is_empty() && (!pending_advance || !peer.is_leader()) {
+    /// Join a durable prologue locally. Entry reads belong to publication.
+    fn update_prologue(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
+        if !std::mem::take(&mut self.pending_advance) {
             return;
         }
-        let control = peer.export_control();
-        if !control.is_running() {
+        if self.waiters.is_empty() && !peer.is_leader() {
+            return;
+        }
+        if !peer.export_control().is_running() {
             self.fail_log_export(peer, &mut ctx.export_batch, "export is stopped");
-            return;
-        }
-        if !pending_advance {
             return;
         }
         let current = current_export_state(ctx, peer.peer_id());
@@ -62,35 +84,47 @@ impl ExportContext {
         let Some(meta) = peer.get_store().shard_meta.as_ref() else {
             return;
         };
-        let commit_index = peer.durable_commit_index;
-        let cursor = current
-            .as_ref()
-            .and_then(ExportCursor::from_state)
-            .filter(|cursor| cursor.epoch_version == meta.ver);
-        if cursor.is_none()
-            && (!meta.initial_flushed()
-                || meta.seq > commit_index
-                || meta.data_sequence > commit_index)
-        {
+        if !meta.initial_flushed() {
             self.fail_log_export(
                 peer,
                 &mut ctx.export_batch,
-                "export initial_snapshot metadata is not durable and initial-flushed",
+                "export initial_snapshot metadata is not initial-flushed",
             );
             return;
         }
-        if let Some(state) = current.as_ref() {
-            ctx.export_batch
-                .changes
-                .record(peer.region_id, peer.peer_id(), state);
+        if meta.seq > peer.durable_commit_index || meta.data_sequence > peer.durable_commit_index {
+            return;
         }
-        ctx.export_batch.advances.push(ExportAdvance {
-            region_id: peer.region_id,
-            peer_id: peer.peer_id(),
-            cursor,
-            commit_index,
-            flush: !self.waiters.is_empty(),
-        });
+        if current
+            .as_ref()
+            .and_then(|state| state.initial_snapshot.as_ref())
+            .is_none_or(|snapshot| snapshot.index < meta.data_sequence)
+        {
+            let watermark = ctx
+                .global
+                .raft_log_export_last_segment
+                .load(Ordering::Acquire);
+            // Logs beyond this snapshot may already live in older segments.
+            // Advance the scan bound only after the snapshot covers that tail.
+            let base_segment_id = current
+                .as_ref()
+                .filter(|state| state.exported_index > meta.data_sequence)
+                .map_or(watermark, |state| state.base_segment_id);
+            let prologue =
+                ExportPrologue::new(peer.get_preprocessed_region(), meta, base_segment_id);
+            let mut state = RegionExportState::new();
+            state.exported_index = prologue.initial_snapshot.index;
+            state.end_segment_id = watermark;
+            state.base_segment_id = prologue.base_segment_id;
+            state.set_initial_snapshot(prologue.initial_snapshot);
+            if let Some(current) = current {
+                join_export_state(&mut state, current);
+            }
+            peer.install_export_state(ctx, &state, self);
+            peer.broadcast_export_state(ctx, &state);
+        }
+        ctx.export_batch.requests.regions.insert(peer.region_id);
+        ctx.export_batch.requests.flush_requested |= !self.waiters.is_empty();
     }
 
     /// Register a backup target on rfstore. Only the post-write notification
@@ -183,10 +217,6 @@ impl Peer {
         state.exported_index = update.exported_index;
         state.end_segment_id = update.segment_id;
         state.dependency_objects = update.new_file_deps.into();
-        if let Some(prologue) = update.prologue {
-            state.set_initial_snapshot(prologue.initial_snapshot);
-            state.base_segment_id = prologue.base_segment_id;
-        }
         if let Some(current) = current {
             let previous = current.clone();
             join_export_state(&mut state, current);
@@ -224,20 +254,12 @@ impl Peer {
         {
             write_export_state(&mut ctx.raft_wb, self.peer_id(), self.region(), state);
         }
-        ctx.export_batch
-            .changes
-            .record(self.region_id, self.peer_id(), state);
         export.on_progress(&mut ctx.export_batch, state);
         // Export can finish after apply stopped at a GC fence. Retry using the
         // joined state, without waiting for another entry or reading it back.
-        let export_index = if state.has_initial_snapshot() {
-            state.exported_index
-        } else {
-            self.get_store().truncated_index()
-        };
         self.truncate_raft_log_to(
             ctx,
-            self.get_store().applied_index().min(export_index),
+            self.get_store().applied_index().min(state.exported_index),
             Some(state),
         );
     }
@@ -269,27 +291,27 @@ impl Peer {
         }
     }
 
-    /// Join progress received from another replica, including leader transfer.
+    /// Join progress received through publication gossip from another replica.
     pub(crate) fn on_raft_log_export_state(
         &mut self,
         ctx: &mut RaftContext,
         data: &[u8],
         export: &mut ExportContext,
-    ) -> bool {
+    ) {
         let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
             &data[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
         ) else {
-            return false;
+            return;
         };
         if !self.export_control().is_running() {
-            return false;
+            return;
         }
         let mut state = state;
         if let Some(current) = current_export_state(ctx, self.peer_id()) {
             let previous = current.clone();
             join_export_state(&mut state, current);
             if state == previous {
-                return true;
+                return;
             }
         }
         // A publication or gossip message queued before snapshot restore must
@@ -297,10 +319,9 @@ impl Peer {
         if !state.has_initial_snapshot()
             || state.exported_index < self.get_store().truncated_index()
         {
-            return true;
+            return;
         }
         self.install_export_state(ctx, &state, export);
-        true
     }
 }
 
@@ -312,12 +333,10 @@ impl PeerFsm {
     ) {
         self.peer
             .handle_raft_ready(ctx, store_meta, &mut self.export);
-        self.export.advance(&self.peer, ctx);
+        self.export.update_prologue(&mut self.peer, ctx);
     }
 
     pub(crate) fn destroy_export(&mut self, ctx: &mut RaftContext) {
-        ctx.export_batch
-            .clear(self.peer.region_id, self.peer.peer_id());
         self.export.fail_log_export(
             &self.peer,
             &mut ctx.export_batch,
@@ -345,14 +364,6 @@ impl Peer {
             .filter(|state| state.has_initial_snapshot())
             .map_or(truncated_index, |state| state.exported_index)
     }
-
-    pub(crate) fn export_transfer_state(&self, ctx: &RaftContext) -> Option<Vec<u8>> {
-        if !self.export_control().is_running() {
-            return None;
-        }
-        load_export_state(&ctx.global.engines.raft, self.peer_id())
-            .map(|state| encode_raft_log_export_state(&state))
-    }
 }
 
 impl PreprocessContext<'_> {
@@ -366,9 +377,6 @@ impl PreprocessContext<'_> {
             RAFT_LOG_EXPORT_STATE_KEY,
             &[],
         );
-        if let PreprocessScene::Online { export_batch, .. } = &mut self.scene {
-            export_batch.clear(meta.id, peer_id);
-        }
     }
 }
 
@@ -392,14 +400,12 @@ pub(crate) fn restore_export_state(
             RAFT_LOG_EXPORT_STATE_KEY,
             &[],
         );
-        ctx.export_batch.clear(region.id, peer_id);
         return;
     }
     let previous =
         previous.filter(|state| state.has_initial_snapshot() && state.exported_index >= index);
     if let Some(state) = previous {
         write_export_state(&mut ctx.raft_wb, peer_id, region, &state);
-        ctx.export_batch.changes.record(region.id, peer_id, &state);
         return;
     }
     ctx.raft_wb.set_state(
@@ -409,7 +415,6 @@ pub(crate) fn restore_export_state(
         RAFT_LOG_EXPORT_STATE_KEY,
         &[],
     );
-    ctx.export_batch.clear(region.id, peer_id);
 }
 
 fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
@@ -422,78 +427,48 @@ fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
 
 /// The incremental contribution of one completed publication.
 pub struct Published {
-    /// Initial snapshot and its segment filter lower bound, generated together.
-    pub prologue: Option<ExportPrologue>,
     pub segment_id: u64,
     pub exported_index: u64,
     pub new_file_deps: Vec<FileDependency>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ExportCursor {
-    pub epoch_version: u64,
-    pub initial_snapshot_index: u64,
-    pub exported_index: u64,
+/// Store publication hints, carrying no entry data or exported progress.
+#[derive(Default)]
+pub(crate) struct ExportRequests {
+    pub regions: HashSet<u64>,
+    pub bytes: usize,
+    pub flush_requested: bool,
 }
 
-impl ExportCursor {
-    fn from_state(state: &RegionExportState) -> Option<Self> {
-        state.initial_snapshot.as_ref().map(|initial_snapshot| {
-            let (region, _) = decode_snap_data(&initial_snapshot.snapshot_data)
-                .expect("export initial_snapshot contains a Raft snapshot");
-            Self {
-                epoch_version: region.get_region_epoch().version,
-                initial_snapshot_index: initial_snapshot.index,
-                exported_index: state.exported_index,
-            }
-        })
+impl ExportRequests {
+    pub fn extend(&mut self, other: Self) {
+        self.regions.extend(other.regions);
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        self.flush_requested |= other.flush_requested;
     }
 }
 
 /// Output accumulated by one raft worker, delivered only after its writes.
 #[derive(Default)]
 pub struct ExportBatch {
-    advances: Vec<ExportAdvance>,
-    changes: ExportStateChanges,
+    pub(crate) requests: ExportRequests,
+    callbacks: Vec<Callback<()>>,
 }
 
 impl ExportBatch {
     fn complete(&mut self, callback: Callback<Result<()>>, result: Result<()>) {
-        self.changes
-            .callbacks
-            .push(Box::new(move |()| callback(result)));
+        self.callbacks.push(Box::new(move |()| callback(result)));
     }
 
-    pub(crate) fn clear(&mut self, region_id: u64, peer_id: u64) {
-        self.changes.progress.push((region_id, peer_id, None));
-        self.advances.retain(|advance| advance.peer_id != peer_id);
-    }
-
-    pub(crate) fn notify(&mut self, scheduler: &RaftLogExportScheduler) {
-        if !self.changes.progress.is_empty() || !self.changes.callbacks.is_empty() {
-            let changes = std::mem::take(&mut self.changes);
-            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::StatesUpdated(changes)) {
-                error!("failed to notify export state changes"; "err" => ?err);
-            }
+    pub(crate) fn notify(&mut self, global: &GlobalContext) {
+        if !self.callbacks.is_empty() {
+            let callbacks = std::mem::take(&mut self.callbacks);
+            global.engines.kv.get_dfs().get_runtime().spawn(async move {
+                for callback in callbacks {
+                    callback(());
+                }
+            });
         }
-        for advance in self.advances.drain(..) {
-            if let Err(err) = scheduler.schedule_force(RaftLogExportTask::Advance(advance)) {
-                error!("failed to schedule raft log export"; "err" => ?err);
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct ExportStateChanges {
-    pub progress: Vec<(u64, u64, Option<ExportCursor>)>,
-    pub callbacks: Vec<Callback<()>>,
-}
-
-impl ExportStateChanges {
-    fn record(&mut self, region_id: u64, peer_id: u64, state: &RegionExportState) {
-        self.progress
-            .push((region_id, peer_id, ExportCursor::from_state(state)));
     }
 }
 

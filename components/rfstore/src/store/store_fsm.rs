@@ -262,16 +262,13 @@ impl RaftBatchSystem {
             let scheduler = worker.scheduler();
             let runner = RaftLogExportRunner::new(
                 engines.raft.clone(),
-                engines.kv.clone(),
                 engines.kv.get_dfs(),
                 pd_client.clone(),
                 cluster_id,
-                usize::try_from(self.conf.value().raft_log_export_segment_size.0).unwrap(),
                 self.conf.value().raft_log_export_compression_type,
-                scheduler.clone(),
                 self.router.clone(),
             );
-            worker.start_with_timer(runner);
+            worker.start(runner);
             (Some(worker), scheduler)
         };
 
@@ -315,6 +312,11 @@ impl RaftBatchSystem {
             split_check_scheduler,
             read_scheduler,
             raft_log_export_scheduler,
+            // TODO: Initialize a meaningful snapshot scan lower bound before the
+            // Store's first publication, including after restart. This watermark
+            // becomes base_segment_id; an arbitrarily small value such as 1 can
+            // make restore scan the entire segment history.
+            raft_log_export_last_segment: Arc::new(AtomicU64::new(1)),
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -1243,6 +1245,9 @@ pub(crate) struct GlobalContext {
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) raft_log_export_scheduler: RaftLogExportScheduler,
+    /// StoreFsm is the sole writer. Peers sample this publication watermark
+    /// only when selecting a new initial snapshot and its scan bound.
+    pub(crate) raft_log_export_last_segment: Arc<AtomicU64>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1774,6 +1779,9 @@ pub(crate) struct StoreFsm {
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
     pub(crate) stopped: bool,
+    pub(crate) export_requests: super::export_state::ExportRequests,
+    export_target_size: usize,
+    export_publication: Option<Arc<()>>,
 }
 
 impl StoreFsm {
@@ -1786,6 +1794,54 @@ impl StoreFsm {
             tick_millis: cfg.raft_base_tick_interval.as_millis(),
             last_unreachable_report: HashMap::new(),
             stopped: false,
+            export_requests: Default::default(),
+            export_target_size: usize::try_from(cfg.raft_log_export_segment_size.0).unwrap(),
+            export_publication: None,
+        }
+    }
+
+    /// Send durable upper bounds once the Store traffic budget is reached or a
+    /// backup requests a partial publication. Entry reads run on the exporter.
+    pub(crate) fn publish_export(&mut self, ctx: &StoreContext) {
+        if self.export_publication.is_some()
+            || (self.export_requests.bytes < self.export_target_size
+                && !self.export_requests.flush_requested)
+        {
+            return;
+        }
+        let requests = std::mem::take(&mut self.export_requests);
+        let regions = requests
+            .regions
+            .into_iter()
+            .filter_map(|region_id| {
+                let peer = ctx.try_get_peer(region_id)?;
+                let peer = peer.peer_fsm.lock().unwrap();
+                if peer.stopped || !peer.peer.export_control().is_running() {
+                    return None;
+                }
+                Some(super::worker::raft_log_export::ExportRegion {
+                    region_id,
+                    peer_id: peer.peer_id(),
+                    keyspace_id: peer.peer.get_store().keyspace_id,
+                    committed_index: peer.peer.durable_commit_index,
+                })
+            })
+            .collect::<Vec<_>>();
+        if regions.is_empty() {
+            return;
+        }
+        let publication = Arc::new(());
+        let task = RaftLogExportTask {
+            regions,
+            last_segment_id: ctx
+                .global
+                .raft_log_export_last_segment
+                .load(Ordering::Acquire),
+            publication: Arc::downgrade(&publication),
+        };
+        match ctx.global.raft_log_export_scheduler.schedule_force(task) {
+            Ok(()) => self.export_publication = Some(publication),
+            Err(err) => error!("failed to schedule raft log publication"; "err" => ?err),
         }
     }
 }
@@ -1816,6 +1872,13 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
+            StoreMsg::RaftLogExportPublished(segment_id) => {
+                self.ctx
+                    .global
+                    .raft_log_export_last_segment
+                    .store(segment_id, Ordering::Release);
+                self.store.export_publication = None;
+            }
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {

@@ -567,6 +567,7 @@ impl Worker {
         Self::delay_notify(tx.clone(), timeout);
         let _ = self.pool.spawn(async move {
             let mut handle = RunnableWrapper { inner: runner };
+            let mut processed = 0;
             while let Some(msg) = receiver.next().await {
                 match msg {
                     Msg::Task(task) => {
@@ -580,6 +581,15 @@ impl Worker {
                         let timeout = handle.inner.get_interval();
                         Self::delay_notify(tx.clone(), timeout);
                     }
+                }
+                processed += 1;
+                if processed == 64 {
+                    // TODO: Separate this PD starvation fix from the raft-log export PR.
+                    // Random tests send Region heartbeats every 100ms. A continuously
+                    // ready queue can monopolize the PD pool and starve heartbeat
+                    // responses and split continuations sharing the same thread.
+                    processed = 0;
+                    yatp::task::future::yield_to_scheduler().await;
                 }
             }
         });

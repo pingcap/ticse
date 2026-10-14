@@ -232,6 +232,8 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
+    /// Release the Store's publication slot after all objects are durable.
+    RaftLogExportPublished(u64),
     Start {
         store: metapb::Store,
     },
@@ -338,6 +340,8 @@ pub struct PersistReady {
     pub(crate) peer_id: u64,
     pub(crate) ready_number: u64,
     pub(crate) commit_index: u64,
+    /// New committed traffic contributing to the Store publication budget.
+    pub(crate) export_bytes: usize,
     pub(crate) raft_messages: Vec<RaftMessage>,
 }
 

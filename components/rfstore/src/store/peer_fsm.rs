@@ -1470,9 +1470,7 @@ impl<'a> PeerMsgHandler<'a> {
                 }
             }
         } else {
-            self.fsm
-                .peer
-                .execute_transfer_leader(self.ctx, msg, &mut self.fsm.export);
+            self.fsm.peer.execute_transfer_leader(msg);
         }
     }
 
@@ -3559,6 +3557,12 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm.peer.durable_commit_index = ready.commit_index;
             self.fsm.export.schedule();
         }
+        self.ctx.export_batch.requests.bytes = self
+            .ctx
+            .export_batch
+            .requests
+            .bytes
+            .saturating_add(ready.export_bytes);
         self.fsm.peer.on_persist_ready(self.ctx, ready.ready_number);
     }
 

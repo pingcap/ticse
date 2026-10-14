@@ -15,8 +15,7 @@ mod split_validator;
 mod txn_file_lock_resolve;
 
 pub(crate) use self::raft_log_export::{
-    ExportAdvance, RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportRunner, RaftLogExportScheduler,
-    RaftLogExportTask,
+    RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportRunner, RaftLogExportScheduler, RaftLogExportTask,
 };
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},

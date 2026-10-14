@@ -196,6 +196,8 @@ IO worker thread.
 PD worker thread.
 - `PdRunner` handles store and region heartbeats, split scheduling, and stats.
 - It is wired by `RaftBatchSystem::spawn` and receives `PdTask` from store and peers.
+- Its task consumer shares a pool with heartbeat responses and split continuations.
+  Continuous heartbeat traffic must leave those futures a chance to run.
 
 GC worker thread.
 - `GcRunner` periodically removes unused local files.
@@ -501,110 +503,67 @@ Why persistence is split.
 - The `Persisted` callback synchronizes raft state transitions.
 
 Per-Region committed-log export.
-- One store-level worker exports Regions enabled through Raft. Control lives in
-  the `raft-log-export-control` shard property; missing control means Stopped.
-  Control requests carry only the requested mode. A mode change clears progress
-  in the same persisted batch. Repeated requests preserve progress and any stop
-  reason. Metadata replay uses change-set sequence.
-- Rfstore owns the full `RegionExportState`, its join, gossip, and backup request
-  scheduling. The exporter retains only an exported-index cursor scoped by peer,
-  initial_snapshot index and range version, plus the entries
-  and new dependencies belonging to its current work. It generates each prologue
-  (initial snapshot and segment filter lower bound) together, using its last
-  published segment ID; before the first publication the filter starts at 1.
-  It never reloads installed export states. Buffers retain only contiguous Raft
-  entries; state notifications do not move their entry cursors.
-  Each `PeerFsm` owns an `ExportContext` for backup targets and export scheduling;
-  it reads Peer metadata but does not mutate the Peer. Peer installs and propagates
-  selected states without rereading them. Both live in `src/store/export_state.rs`;
-  `RaftContext` collects their post-write output in an `ExportBatch`.
-- Only durable commit boundaries are scheduled for automatic export. After Ready
-  processing, rfstore prepares advances from current metadata and recovered export
-  state, without a separate startup protocol. Leadership changes reconsider the
-  last durable boundary. Advances follow the batch's state notifications.
-  A missing initial_snapshot for the current range must be generated after
-  initial flush and the metadata's commit are durable.
-- The exporter retains fetched Raft `Entry` objects until freezing them into
-  immutable compressed data-file bytes. Each Region is an independently
-  checksummed entries-only block, sorted by Region ID within its keyspace.
-  Publication fixes object IDs once, writes data files, then writes the main
-  segment containing Region IDs, offsets and lengths. Retries reuse immutable
-  bytes and IDs. The index permits one range read covering assigned Regions.
-- Publication sends the optional complete prologue, segment filter upper bound,
-  exported index and new file dependencies to rfstore. Rfstore joins the delta
-  without assigning it a different initial_snapshot. Work containing only an
-  initial_snapshot retains the last published segment ID as its upper bound
-  and needs no segment object. The publisher has no
-  per-Peer installation callback or backup callbacks; its async completion only
-  controls upload cleanup and retries.
-- Rfstore collects cursor updates and small completion callbacks while handling
-  Peers. After all rfengine writes for a raft-worker batch are visible, it sends
-  one `StatesUpdated` message to the exporter. The exporter first updates cursors,
-  then invokes the callbacks. Main and auxiliary workers use the same notification
-  path; callbacks also run when the batch has no actual writes. Snapshot and
-  control changes use this path too, without a separate lifecycle-event protocol.
-- Backup requests are routed to local Peers. Each Peer captures its commit index
-  after the coordinator obtained `backup_ts`, schedules export/partial flush,
-  and retains its backup targets independently of publication batches. The
-  post-write callbacks collect successful states from rfengine and return errors
-  per Region. The backup identity comes from the selected initial_snapshot.
-  A farther installed state is sufficient; a request need not win a particular publication
-  or wait for the Region to become idle. Membership-only changes do not invalidate
-  the requested range version.
-- Ordinary export-state installation uses rfengine's in-memory `apply`, without
-  an independent WAL sync. Raft-log GC saves the export state with truncation,
-  preserving pending updates or removal. Thus a crash may cause repeated export
-  but cannot recover truncation ahead of its export progress. Updating export
-  state also retries truncation waiting on that fence, using the already computed
-  state rather than reading it back.
-- While Running, join selects a complete prologue by its initial snapshot index.
-  Equal-index ties select one complete candidate deterministically.
-  Exported index and segment filter upper bound independently take their maxima.
-  Segment bounds are nonzero inclusive filters, not object-existence markers.
-  File dependencies keep their highest referencing entry index; join unions
-  both sets and removes references at or before the selected initial_snapshot
-  index. The body contains no Region ID, epoch or range: its Raft-group namespace comes
-  from routing and storage. The snapshot payload remains opaque to the join.
-  Snapshot restore retains published state only when it covers the received
-  snapshot; otherwise it clears progress so export creates a complete prologue.
-  A received snapshot never advances exported index.
-- Any local Peer, including a follower, may install and broadcast state.
-  Leadership selects automatic export work, not ownership of export state.
-  Planned leader transfer also joins progress before acknowledging the transfer.
-- Repeated Enable/Disable safety follows from admission and data integrity being
-  independent. Each installed state has a complete prologue and published logs
-  and dependencies through its exported index. Disabling export clears local
-  progress and buffers, but does not modify those immutable recovery objects.
-  Thus a previously completed state remains a valid recovery description through
-  any number of toggles. Stopped Peers reject publications and gossip; Running
-  Peers may join a previously completed state using the ordinary state join.
-  After clearing progress, export can either resume a received complete state
-  or construct a new prologue from durable, initial-flushed metadata.
-  Publication deltas without a prologue require an installed complete state;
-  otherwise they are discarded. Clear notifications precede subsequent advances,
-  so new work cannot skip entries using a cleared cursor or buffer. A fresh
-  prologue requires durable enabling metadata, and its publication exports
-  through that commit boundary. Publications prepared before Disable end before
-  that boundary, so an earlier completion cannot extend the fresh state's replay
-  ceiling. Resumed work uses the received state's complete recovery interval.
-  While Stopped, GC may advance independently; installation still requires the
-  joined state to cover current truncation. Snapshot restore applies the same
-  coverage rule, and range versions continue to select reusable export cursors.
-  See [`export_state.rs`](src/store/export_state.rs) and the exporter's
-  [`prepare_export`](src/store/worker/raft_log_export.rs).
-  Do not bind export progress to Enable/Disable operation tokens or toggle
-  counters: they enforce no additional recovery invariant. Keep admission in the
-  Raft mode and integrity in the prologue, contiguous logs, dependencies and
-  truncation coverage. Any additional rejection rule must identify a concrete
-  violation of those data invariants.
-- The complete dependency set is the union of incremental `dependency_objects`
-  and files referenced by the initial_snapshot. File IDs retain their original
-  cluster identity. External services own object retention and GC; the exporter
-  must not proactively archive dependencies or collect exported objects.
-- `raft_log_export_segment_size` is restart-only and defaults to 200 MiB.
-  Full buffers publish automatically; backup scheduling requests partial flush.
-  Entry fetching and encoding run on the exporter, while PUTs run on the async
-  DFS runtime. Neither blocks the Raft loop.
+- Export must affect the normal Raft protocol only through its log-GC fence.
+  Ready, persistence, apply, replication, elections, snapshots, and leader
+  transfer must not depend on completion of export reads, batching, publication,
+  or state installation. Export-only Store messages bypass the auxiliary-worker
+  barrier.
+- Raft-backed control lives in the `raft-log-export-control` shard property;
+  missing control means Stopped. Mode changes clear progress in the same batch,
+  while repeated requests preserve progress and any stop reason. Metadata replay
+  resolves requests using change-set sequence.
+- Peers retain the durable commit index and backup waiters, with no entry
+  buffer or second export cursor. Raft batch completion hands publication hints
+  to StoreFsm through the existing main/aux result boundary.
+- Store-wide automatic publication uses a 200 MiB durable committed traffic
+  budget (`raft_log_export_segment_size`, restart-only). Backup requests bypass
+  the budget. Snapshot and gossip progress can reduce the actual fetched range;
+  historical tails after enable, restart, or leader change join the next
+  publication rather than contributing to the new-traffic budget.
+- `base_segment_id` must preserve all logs needed after the selected snapshot
+  while bounding historical segment scanning. This requirement applies before
+  the Store's first publication and after restart: an arbitrarily small initial
+  value can force restore to scan the entire segment history. Advancing the
+  bound must preserve any published tail beyond the snapshot.
+- The export worker reads from joined progress to the supplied durable upper
+  bound, collecting entry records and dependencies together. GC can make an
+  old prefix unavailable; the worker reselects from joined progress. Snapshot
+  restore and Peer destruction proceed independently. Cold-fetch memory and
+  locking behavior belong to rfengine and require separate investigation.
+- Data files precede segment metadata. Upload retries reuse encoded bytes and
+  object IDs. Completion releases the Store publication slot independently of
+  Peer installation. No entry data is retained between publications.
+- Rfstore retains the existing `RegionExportState` join, gossip, and backup
+  contract. Publication gossip carries progress independently of leader transfer.
+  A target that missed gossip can re-export under its local GC fence; transfer
+  messages therefore carry no export state. Join selects a complete prologue by
+  initial snapshot index, with deterministic equal-index ties. Exported index and
+  upper segment bound take independent maxima. Dependencies union their highest
+  referencing indexes and prune references covered by the selected snapshot.
+  Bounds are inclusive filters, not object-existence markers; the snapshot payload
+  remains opaque to the join.
+- Leadership selects automatic work, while followers can export for backup
+  requests and install completed progress. A request captures the local commit
+  index after `backup_ts`; a farther installed state satisfies it without winning
+  a particular publication. Its identity comes from the selected snapshot.
+  Membership-only changes preserve range identity. After a raft-worker batch's
+  writes become visible, callbacks run off the Raft loop and collect states from
+  rfengine. This also applies to batches containing no writes.
+- State installation uses rfengine's in-memory `apply`. Log GC persists progress
+  together with truncation, so recovery cannot retain truncation ahead of export
+  progress. Installation retries GC waiting on the fence using the selected
+  state. Snapshot restore retains progress only if it covers the snapshot;
+  receiving a snapshot itself never proves that its logs were exported.
+- Admission and recovery integrity remain independent. Stopped Peers reject
+  publications and gossip; Running Peers can join an earlier complete state.
+  Installation requires a complete prologue and coverage of current truncation.
+  Publication deltas require an installed complete state. Clear allows received
+  complete progress or a fresh durable prologue to supply the next interval.
+  Enable/Disable operation tokens and toggle
+  counters add no recovery invariant and must not gate progress.
+- Dependencies comprise both incremental entry references and the initial
+  snapshot's files, retaining their original cluster identity. External services
+  own object retention and GC; export never archives or collects those objects.
 
 ## Apply pipeline (applier and apply pool)
 Apply is the state machine execution path for committed entries.
@@ -1471,8 +1430,8 @@ Worker pools and batching.
   configuration range. The bound also leaves framing headroom below rfengine's
   `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
-- `raft_log_export_segment_size` controls the target committed-log object size;
-  partial objects are published only by an explicit backup flush.
+- `raft_log_export_segment_size` controls the Store publication traffic budget.
+  Backup requests bypass it; joined snapshots can reduce physical object size.
 - `raft_log_export_compression_type` controls entries-only data-file
   compression, defaults to `lz4`, and also accepts `none` for compatibility.
 
