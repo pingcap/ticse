@@ -11,12 +11,12 @@ use schema::schema::StorageClass;
 use super::{BlobRef, builder::*};
 use crate::{
     error::IoContext,
-    ia::types::FileSegmentIdent,
+    ia::{ia_auto_file::IaAutoFile, types::FileSegmentIdent},
     table::{
         BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, LZ4_COMPRESSION, NO_COMPRESSION,
         Result, ZSTD_COMPRESSION,
         file::File,
-        sstable::{Index, PROP_KEY_ENCRYPTION_VER},
+        sstable::{Index, PROP_KEY_ENCRYPTION_VER, PROP_KEY_MAX_TS, parse_prop_data},
     },
 };
 
@@ -34,15 +34,57 @@ fn verify_blob_checksum(checksum_type: u8, meta_slice: &[u8], data_slice: &[u8])
     }
 }
 
+/// Returns the length of the record (meta + stored value) that `blob_ref`
+/// points to.
+fn blob_entry_len(blob_ref: &BlobRef) -> usize {
+    BLOB_ENTRY_META_SIZE + blob_ref.len as usize
+}
+
+/// The properties section of a blob table.
+#[derive(Default)]
+struct BlobProperties {
+    smallest_key: Bytes,
+    biggest_key: Bytes,
+    encryption_ver: u32,
+    /// Zero for tables built before the property existed.
+    max_ts: u64,
+}
+
+impl BlobProperties {
+    fn parse(mut prop_slice: &[u8]) -> Result<Self> {
+        let mut props = Self::default();
+        while !prop_slice.is_empty() {
+            let (key, val, remain) = parse_prop_data(prop_slice)?;
+            prop_slice = remain;
+            if key == PROP_KEY_SMALLEST {
+                props.smallest_key = Bytes::copy_from_slice(val);
+            } else if key == PROP_KEY_BIGGEST {
+                props.biggest_key = Bytes::copy_from_slice(val);
+            } else if key == PROP_KEY_ENCRYPTION_VER {
+                if val.len() != 4 {
+                    return Err(Error::InvalidFileSize);
+                }
+                props.encryption_ver = LittleEndian::read_u32(val);
+            } else if key == PROP_KEY_MAX_TS {
+                if val.len() != 8 {
+                    return Err(Error::InvalidFileSize);
+                }
+                props.max_ts = LittleEndian::read_u64(val);
+            }
+        }
+        Ok(props)
+    }
+}
+
 #[derive(Clone)]
 pub struct BlobTable {
-    file: Option<Arc<dyn File>>,
-    preloaded_data: Option<Bytes>,
+    file: Arc<dyn File>,
     index: Index,
     footer: BlobFooter,
     smallest_key: Bytes,
     biggest_key: Bytes,
     pub(crate) encryption_ver: u32,
+    max_ts: u64,
 }
 
 impl BlobTable {
@@ -51,89 +93,113 @@ impl BlobTable {
         let size = file.size();
         let footer_data = file.read_footer(Self::footer_size())?;
         footer.unmarshal(&footer_data);
+        footer.validate(size)?;
         let index_data = file.read_table_meta(footer.index_offset as u64, footer.index_len())?;
-        let index = Index::new_for_blob(index_data)?;
+        let index = Self::parse_index(&footer, index_data)?;
         let props_data = file.read_table_meta(
             footer.properties_offset as u64,
             footer.properties_len(size as usize),
         )?;
-        let mut prop_slice = props_data.chunk();
-        let mut smallest_key = Bytes::new();
-        let mut biggest_key = Bytes::new();
-        let mut encryption_ver = 0;
-        while !prop_slice.is_empty() {
-            let (key, val, remain) = parse_prop_data(prop_slice);
-            prop_slice = remain;
-            if key == PROP_KEY_SMALLEST {
-                smallest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST {
-                biggest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = LittleEndian::read_u32(val);
-            }
-        }
+        let props = BlobProperties::parse(props_data.chunk())?;
         Ok(Self {
-            file: Some(file),
-            preloaded_data: None,
+            file,
             index,
             footer,
-            smallest_key,
-            biggest_key,
-            encryption_ver,
+            smallest_key: props.smallest_key,
+            biggest_key: props.biggest_key,
+            encryption_ver: props.encryption_ver,
+            max_ts: props.max_ts,
         })
     }
 
-    pub fn from_bytes(bytes: Bytes) -> Result<Self> {
-        let mut footer = BlobFooter::default();
-        let size = bytes.len();
-        if size < BLOB_TABLE_FOOTER_SIZE {
+    /// Parses the index `index_data` of a table with `footer`, after verifying
+    /// its checksum and that its block offsets increase within the data, so a
+    /// corrupted index is rejected before any offset derived from it is used.
+    pub fn parse_index(footer: &BlobFooter, index_data: Bytes) -> Result<Index> {
+        if index_data.len() < 4 {
             return Err(Error::InvalidFileSize);
         }
-        let footer_data = &bytes[size - BLOB_TABLE_FOOTER_SIZE..size];
-        footer.unmarshal(footer_data);
-
-        let index_data = bytes
-            .slice(footer.index_offset as usize..footer.index_offset as usize + footer.index_len());
+        verify_blob_checksum(footer.checksum_type, &index_data[..4], &index_data[4..])?;
         let index = Index::new_for_blob(index_data)?;
-
-        let mut props_data = &bytes[footer.properties_offset as usize
-            ..footer.properties_offset as usize + footer.properties_len(size)];
-        let mut smallest_key = Bytes::new();
-        let mut biggest_key = Bytes::new();
-        let mut encryption_ver = 0;
-        while !props_data.is_empty() {
-            let (key, val, remain) = parse_prop_data(props_data);
-            props_data = remain;
-            if key == PROP_KEY_SMALLEST {
-                smallest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_BIGGEST {
-                biggest_key = Bytes::copy_from_slice(val);
-            } else if key == PROP_KEY_ENCRYPTION_VER {
-                encryption_ver = LittleEndian::read_u32(val);
+        let mut prev_block_offset = None;
+        for pos in 0..index.num_blocks() {
+            let block_offset = index.get_block_addr_for_blob(pos);
+            if block_offset >= footer.index_offset
+                || prev_block_offset.is_some_and(|prev| block_offset <= prev)
+            {
+                return Err(Error::InvalidFileSize);
             }
+            prev_block_offset = Some(block_offset);
         }
-        Ok(Self {
-            file: None,
-            preloaded_data: Some(bytes),
-            index,
-            footer,
-            smallest_key,
-            biggest_key,
-            encryption_ver,
-        })
+        Ok(index)
     }
 
-    fn decode_blob_entry(
+    /// Returns the table meta of the whole table `data`: the index, properties
+    /// and footer that start at the meta offset.
+    pub fn get_meta_data(data: &Bytes) -> Result<Bytes> {
+        let footer_off = data
+            .len()
+            .checked_sub(Self::footer_size())
+            .ok_or(Error::InvalidFileSize)?;
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(&data[footer_off..]);
+        footer.validate(data.len() as u64)?;
+        Ok(data.slice(footer.index_offset as usize..))
+    }
+
+    /// Reads the `max_ts` property from `table_meta_file`, which holds the
+    /// table from its meta offset to the end, as IA keeps it locally.
+    pub fn read_max_ts_from_table_meta_file(table_meta_file: &dyn File) -> Result<u64> {
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(&table_meta_file.read_footer(Self::footer_size())?);
+        let table_size = footer.index_offset as u64 + table_meta_file.size();
+        footer.validate(table_size)?;
+        // `validate` ensures the properties follow the index.
+        let props_data = table_meta_file.read_table_meta(
+            (footer.properties_offset - footer.index_offset) as u64,
+            footer.properties_len(table_size as usize),
+        )?;
+        Ok(BlobProperties::parse(props_data.chunk())?.max_ts)
+    }
+
+    /// Reads the raw record that `blob_ref` points to. Decode it with
+    /// [`Self::decode_entry`].
+    pub fn read_entry(&self, blob_ref: &BlobRef) -> Result<Bytes> {
+        self.file
+            .read(blob_ref.offset as u64, blob_entry_len(blob_ref))
+    }
+
+    /// Async version of [`Self::read_entry`].
+    async fn read_entry_async(&self, blob_ref: &BlobRef) -> Result<Bytes> {
+        if self.file.is_sync() {
+            self.read_entry(blob_ref)
+        } else {
+            self.file
+                .read_async(blob_ref.offset as u64, blob_entry_len(blob_ref))
+                .await
+        }
+    }
+
+    /// Verifies and decrypts the record `entry` read for `blob_ref`.
+    ///
+    /// Returns the original value when `need_decompress` is true, otherwise the
+    /// value as stored in this table (compressed by `self.compression_tp()`).
+    /// The returned slice borrows `entry` or one of the buffers.
+    pub fn decode_entry<'a>(
         &self,
         blob_ref: &BlobRef,
-        data: Bytes,
-        decryption_buf: &mut Vec<u8>,
+        entry: &'a [u8],
+        need_decompress: bool,
+        decompressed_buf: &'a mut Vec<u8>,
+        decryption_buf: &'a mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
-    ) -> Result<Vec<u8>> {
-        let data_ref = data.as_ref();
-        let meta_slice = &data_ref[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &data_ref[BLOB_ENTRY_META_SIZE..];
-        verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
+    ) -> Result<&'a [u8]> {
+        let meta_slice = &entry[..BLOB_ENTRY_META_SIZE];
+        let mut data_slice = &entry[BLOB_ENTRY_META_SIZE..];
+        if let Err(err) = verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice) {
+            self.remove_corrupted_local_file();
+            return Err(err);
+        }
 
         if let Some(encryption_key) = &encryption_key {
             decryption_buf.clear();
@@ -142,22 +208,69 @@ impl BlobTable {
                 .map_err(|_| {
                     Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
                 })?;
-            encryption_key.decrypt(data_slice, self.id(), blob_ref.offset, decryption_buf);
+            encryption_key.decrypt(data_slice, blob_ref.fid, blob_ref.offset, decryption_buf);
             data_slice = decryption_buf;
         }
-        if self.footer.compression_type != NO_COMPRESSION {
-            let mut decompressed = Vec::with_capacity(blob_ref.original_len as usize);
-            self.decompress(
+        if self.footer.compression_type == NO_COMPRESSION
+            && data_slice.len() != blob_ref.original_len as usize
+        {
+            return Err(Error::Other(format!(
+                "blob {} uncompressed length {} mismatches original length {}",
+                self.id(),
+                data_slice.len(),
+                blob_ref.original_len
+            )));
+        }
+        if need_decompress
+            && self.decompress(
                 meta_slice,
                 data_slice,
                 blob_ref.len,
                 blob_ref.original_len,
-                &mut decompressed,
-            )?;
-            Ok(decompressed)
+                decompressed_buf,
+            )?
+        {
+            Ok(decompressed_buf.as_slice())
         } else {
-            Ok(data_slice.to_vec())
+            Ok(data_slice)
         }
+    }
+
+    /// Removes the local copy of a table that failed checksum validation, like
+    /// SSTs do, so that its next load, e.g. a compaction retry or a restart,
+    /// reads the copy in DFS.
+    fn remove_corrupted_local_file(&self) {
+        let Some(path) = self.file.path() else {
+            return;
+        };
+        warn!("blob {} failed checksum validation, remove local file", self.id(); "path" => ?path);
+        if let Err(err) = std::fs::remove_file(&path) {
+            warn!("blob {} failed to remove corrupted local file", self.id();
+                "path" => ?path, "err" => ?err);
+        }
+    }
+
+    /// Decodes `entry` into an owned original value.
+    fn decode_owned_value(
+        &self,
+        blob_ref: &BlobRef,
+        entry: &[u8],
+        decryption_buf: &mut Vec<u8>,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Result<Vec<u8>> {
+        let mut decompressed = Vec::new();
+        let uncompressed_value = {
+            let value = self.decode_entry(
+                blob_ref,
+                entry,
+                true,
+                &mut decompressed,
+                decryption_buf,
+                encryption_key,
+            )?;
+            (self.footer.compression_type == NO_COMPRESSION).then(|| value.to_vec())
+        };
+        Ok(uncompressed_value.unwrap_or(decompressed))
     }
 
     pub fn get_by_ref(
@@ -166,15 +279,8 @@ impl BlobTable {
         decryption_buf: &mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<u8>> {
-        let data = self
-            .file
-            .as_ref()
-            .unwrap_or_else(|| panic!("file is not set"))
-            .read(
-                blob_ref.offset as u64,
-                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
-            )?;
-        self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
+        let entry = self.read_entry(blob_ref)?;
+        self.decode_owned_value(blob_ref, &entry, decryption_buf, encryption_key)
     }
 
     pub async fn get_by_ref_async(
@@ -183,75 +289,12 @@ impl BlobTable {
         decryption_buf: &mut Vec<u8>,
         encryption_key: Option<EncryptionKey>,
     ) -> Result<Vec<u8>> {
-        let file = self
-            .file
-            .as_ref()
-            .unwrap_or_else(|| panic!("file is not set"));
-        let data = if file.is_sync() {
-            file.read(
-                blob_ref.offset as u64,
-                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
-            )?
-        } else {
-            file.read_async(
-                blob_ref.offset as u64,
-                blob_ref.len as usize + BLOB_ENTRY_META_SIZE,
-            )
-            .await?
-        };
-        self.decode_blob_entry(blob_ref, data, decryption_buf, encryption_key)
+        let entry = self.read_entry_async(blob_ref).await?;
+        self.decode_owned_value(blob_ref, &entry, decryption_buf, encryption_key)
     }
 
-    // If data is compressed and the caller want it to be decpressed, the buf will
-    // be used to store decompressed data, and the returned slice is a reference
-    // to the decompressed data. Otherwise, the returned slice is a reference to
-    // the original data.
-    pub fn get_from_preloaded<'a>(
-        &'a self,
-        blob_ref: &BlobRef,
-        need_decompress: bool,
-        buf: &'a mut Vec<u8>,
-        decryption_buf: &'a mut Vec<u8>,
-        encryption_key: Option<EncryptionKey>,
-    ) -> Result<&'a [u8]> {
-        let data = &self.preloaded_data.as_ref().unwrap()[blob_ref.offset as usize
-            ..blob_ref.offset as usize + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
-        let meta_slice = &data[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &data[BLOB_ENTRY_META_SIZE..];
-        verify_blob_checksum(self.footer.checksum_type, meta_slice, data_slice)?;
-
-        if let Some(encryption_key) = &encryption_key {
-            decryption_buf.clear();
-            let encryption_key = encryption_key
-                .switch_if_header_mismatch(self.encryption_ver)
-                .map_err(|_| {
-                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
-                })?;
-            encryption_key.decrypt(
-                data_slice,
-                // Must use blob_ref.fid instead of self.id(), since self.file is not
-                // initialized by BlobTable::from_bytes() at preload.
-                blob_ref.fid,
-                blob_ref.offset,
-                decryption_buf,
-            );
-            data_slice = decryption_buf;
-        }
-        if need_decompress
-            && self.decompress(
-                meta_slice,
-                data_slice,
-                blob_ref.len,
-                blob_ref.original_len,
-                buf,
-            )?
-        {
-            Ok(buf.as_slice())
-        } else {
-            Ok(data_slice)
-        }
-    }
-
+    /// Decompresses `compressed_data` into `decompressed_buf`. Returns false
+    /// without touching the buffer if the table is not compressed.
     pub fn decompress(
         &self,
         meta_slice: &[u8],
@@ -261,39 +304,67 @@ impl BlobTable {
         decompressed_buf: &mut Vec<u8>,
     ) -> Result<bool> {
         let compressed_len = LittleEndian::read_u32(&meta_slice[BLOB_ENTRY_LENGTH_OFFSET..]);
-        assert_eq!(compressed_len, size);
+        if compressed_len != size {
+            return Err(Error::Other(format!(
+                "blob {} record length {} mismatches blob ref length {}",
+                self.id(),
+                compressed_len,
+                size
+            )));
+        }
         match self.footer.compression_type {
             NO_COMPRESSION => Ok(false), // in place decoding
             LZ4_COMPRESSION => {
                 decompressed_buf.resize(original_len as usize, 0);
-                lz4::block::decompress_to_buffer(
+                let decompressed_len = lz4::block::decompress_to_buffer(
                     compressed_data,
                     Some(original_len as i32),
                     decompressed_buf,
                 )
-                .table_ctx(0, "blob.lz4_decompress")?;
+                .table_ctx(self.id(), "blob.lz4_decompress")?;
+                // `original_len` only bounds the output, so a shorter output
+                // would leave stale bytes of a reused buffer in the value.
+                if decompressed_len != original_len as usize {
+                    return Err(Error::Other(format!(
+                        "blob {} lz4 decompressed {} bytes, expected {}",
+                        self.id(),
+                        decompressed_len,
+                        original_len
+                    )));
+                }
                 Ok(true)
             }
-            ZSTD_COMPRESSION => unsafe {
+            ZSTD_COMPRESSION => {
                 decompressed_buf.resize(original_len as usize, 0);
-                let result = zstd_sys::ZSTD_decompress(
-                    decompressed_buf.as_mut_ptr() as *mut libc::c_void,
-                    original_len as usize,
-                    compressed_data.as_ptr() as *const libc::c_void,
-                    compressed_data.len(),
-                );
-                assert_eq!(zstd_sys::ZSTD_isError(result), 0u32);
+                let result = unsafe {
+                    zstd_sys::ZSTD_decompress(
+                        decompressed_buf.as_mut_ptr() as *mut libc::c_void,
+                        original_len as usize,
+                        compressed_data.as_ptr() as *const libc::c_void,
+                        compressed_data.len(),
+                    )
+                };
+                if unsafe { zstd_sys::ZSTD_isError(result) } != 0 || result != original_len as usize
+                {
+                    return Err(Error::Other(format!(
+                        "blob {} zstd decompression failed, result {}, expected length {}",
+                        self.id(),
+                        result,
+                        original_len
+                    )));
+                }
                 Ok(true)
-            },
-            _ => panic!("unknown compression type {}", self.footer.compression_type),
+            }
+            compression_type => Err(Error::Other(format!(
+                "blob {} has unknown compression type {}",
+                self.id(),
+                compression_type
+            ))),
         }
     }
 
     pub fn id(&self) -> u64 {
-        self.file
-            .as_ref()
-            .unwrap_or_else(|| panic!("file is not set"))
-            .id()
+        self.file.id()
     }
 
     pub fn version(&self) -> u16 {
@@ -309,17 +380,42 @@ impl BlobTable {
     }
 
     pub fn size(&self) -> u64 {
-        self.file
-            .as_ref()
-            .unwrap_or_else(|| panic!("file is not set"))
-            .size()
+        self.file.size()
     }
     pub fn smallest_biggest_key(&self) -> (InnerKey<'_>, InnerKey<'_>) {
         (self.smallest_key(), self.biggest_key())
     }
 
+    /// Returns the stored (compressed) size of all blobs in the table.
     pub fn total_blob_size(&self) -> u32 {
         self.footer.total_blob_size
+    }
+
+    /// Estimates the stored size of the blobs whose keys are in `bound`, at
+    /// index block granularity.
+    pub fn estimated_blob_size_in_bound(&self, bound: DataBound<'_>) -> u64 {
+        let total_blob_size = self.total_blob_size() as u64;
+        if bound.contains_bound(self.data_bound()) {
+            return total_blob_size;
+        }
+        if !bound.overlap_bound(self.data_bound()) {
+            return 0;
+        }
+        let (first_block, exclusive_last_block) = self.index.seek_overlap_blocks(bound);
+        if first_block >= exclusive_last_block {
+            return 0;
+        }
+        let start_off = self.index.get_block_addr_for_blob(first_block) as u64;
+        let end_off = if exclusive_last_block < self.index.num_blocks() {
+            self.index.get_block_addr_for_blob(exclusive_last_block) as u64
+        } else {
+            self.meta_offset() as u64
+        };
+        let data_len = self.meta_offset() as u64;
+        if data_len == 0 {
+            return 0;
+        }
+        total_blob_size * (end_off - start_off) / data_len
     }
 
     pub fn compression_tp(&self) -> u8 {
@@ -352,30 +448,31 @@ impl BlobTable {
     }
 
     pub fn is_sync(&self) -> bool {
-        if let Some(file) = &self.file {
-            file.is_sync()
-        } else {
-            true
-        }
+        self.file.is_sync()
+    }
+
+    /// Returns the maximum version of the values in the table, zero for tables
+    /// built before the property existed.
+    pub fn max_ts(&self) -> u64 {
+        self.max_ts
+    }
+
+    pub fn try_get_auto_ia_file(&self) -> Option<Arc<IaAutoFile>> {
+        self.file.clone().as_any().downcast::<IaAutoFile>().ok()
     }
 
     #[inline]
     pub(crate) fn is_storage_class_ia(&self) -> bool {
-        self.file
-            .as_ref()
-            .is_some_and(|file| file.storage_class() == StorageClass::Ia)
+        self.file.storage_class() == StorageClass::Ia
     }
 
     pub fn get_remote_segments(
         &self,
         data_bound: DataBound<'_>,
     ) -> Result<(Vec<FileSegmentIdent>, usize /* total_segments */)> {
-        if self.is_sync() {
+        if self.is_sync() || !self.data_bound().overlap_bound(data_bound) {
             return Ok((vec![], 0));
         }
-        let Some(file) = &self.file else {
-            return Ok((vec![], 0));
-        };
 
         let (first_block, exclusive_last_block) = self.index.seek_overlap_blocks(data_bound);
         let start_off = self.index.get_block_addr_for_blob(first_block) as u64;
@@ -385,7 +482,7 @@ impl BlobTable {
             self.meta_offset() as u64
         };
 
-        file.get_remote_segments(&[(start_off, end_off)])
+        self.file.get_remote_segments(&[(start_off, end_off)])
     }
 }
 
@@ -395,22 +492,13 @@ impl BoundedDataSet for BlobTable {
     }
 }
 
-fn parse_prop_data(mut prop_data: &[u8]) -> (&[u8], &[u8], &[u8]) {
-    let key_len = LittleEndian::read_u16(prop_data) as usize;
-    prop_data = &prop_data[2..];
-    let key = &prop_data[..key_len];
-    prop_data = &prop_data[key_len..];
-    let val_len = LittleEndian::read_u32(prop_data) as usize;
-    prop_data = &prop_data[4..];
-    let val = &prop_data[..val_len];
-    let remained = &prop_data[val_len..];
-    (key, val, remained)
-}
-
 pub struct BlobPrefetcher {
     tables: Arc<HashMap<u64, BlobTable>>,
     tbl_buffers: HashMap<u64, (u32, Vec<u8>)>,
     prefetch_size: usize,
+    /// Whether blobs are read in descending key order, i.e. descending offsets
+    /// within a blob table.
+    reversed: bool,
     decompressed_buffer: Vec<u8>,
     decryption_buffer: Vec<u8>,
     encryption_key: Option<EncryptionKey>,
@@ -421,11 +509,13 @@ impl BlobPrefetcher {
         tables: Arc<HashMap<u64, BlobTable>>,
         prefetch_size: usize,
         encryption_key: Option<EncryptionKey>,
+        reversed: bool,
     ) -> Self {
         Self {
             tables,
             tbl_buffers: Default::default(),
             prefetch_size,
+            reversed,
             decompressed_buffer: vec![],
             decryption_buffer: vec![],
             encryption_key,
@@ -437,7 +527,7 @@ impl BlobPrefetcher {
             .tables
             .get(&blob_ref.fid)
             .ok_or_else(|| Error::Other(format!("blob table not found, fid: {}", blob_ref.fid)))?;
-        let data_size = blob_ref.len as usize + BLOB_ENTRY_META_SIZE;
+        let data_size = blob_entry_len(blob_ref);
         let (buffer_offset, buffer) = self
             .tbl_buffers
             .entry(blob_ref.fid)
@@ -445,62 +535,46 @@ impl BlobPrefetcher {
         if !(blob_ref.offset >= *buffer_offset
             && blob_ref.offset + data_size as u32 <= *buffer_offset + buffer.len() as u32)
         {
-            let file = blob_table.file.as_ref().unwrap_or_else(|| {
-                panic!(
-                    "blob table file not set, blob table id: {}",
-                    blob_table.id()
-                )
-            });
             // No prefetch for IA files to avoid read excess segment boundary.
             // TODO: Support read up to segment boundary for better prefetching.
-            let prefetch_size = self.prefetch_size * file.is_sync() as usize;
-            let len = cmp::min(
-                cmp::max(prefetch_size, data_size),
-                blob_table.meta_offset() as usize - blob_ref.offset as usize,
-            );
+            let prefetch_size = self.prefetch_size * blob_table.is_sync() as usize;
+            let read_len = cmp::max(prefetch_size, data_size);
+            // Blobs are stored in key order, so a reverse scan reads the blobs
+            // before this one next.
+            let read_off = if self.reversed {
+                (blob_ref.offset as usize + data_size).saturating_sub(read_len)
+            } else {
+                blob_ref.offset as usize
+            };
+            let len = cmp::min(read_len, blob_table.meta_offset() as usize - read_off);
             if len != buffer.len() {
                 buffer.resize(len, 0);
             }
-            file.read_at(buffer, blob_ref.offset as u64)?;
-            *buffer_offset = blob_ref.offset;
+            blob_table.file.read_at(buffer, read_off as u64)?;
+            *buffer_offset = read_off as u32;
         }
         let start_off = (blob_ref.offset - *buffer_offset) as usize;
-        let data = &buffer[start_off..start_off + BLOB_ENTRY_VALUE_OFFSET + blob_ref.len as usize];
-        let meta_slice = &data[..BLOB_ENTRY_META_SIZE];
-        let mut data_slice = &data[BLOB_ENTRY_META_SIZE..];
-        verify_blob_checksum(blob_table.footer.checksum_type, meta_slice, data_slice)?;
-
-        if let Some(encryption_key) = &self.encryption_key {
-            let encryption_key = encryption_key
-                .switch_if_header_mismatch(blob_table.encryption_ver)
-                .map_err(|_| {
-                    Error::EncryptionKeyUnavailable("encryption key is not ready".to_owned())
-                })?;
-            self.decryption_buffer.clear();
-            encryption_key.decrypt(
-                data_slice,
-                blob_table.id(),
-                blob_ref.offset,
-                &mut self.decryption_buffer,
-            );
-            data_slice = &self.decryption_buffer;
-        }
-        if blob_table.decompress(
-            meta_slice,
-            data_slice,
-            blob_ref.len,
-            blob_ref.original_len,
+        let entry = &buffer[start_off..start_off + data_size];
+        blob_table.decode_entry(
+            blob_ref,
+            entry,
+            true,
             &mut self.decompressed_buffer,
-        )? {
-            return Ok(&self.decompressed_buffer);
-        }
-        Ok(data_slice)
+            &mut self.decryption_buffer,
+            self.encryption_key.clone(),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::HashMap,
+        sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        },
+    };
 
     use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
     use rand::{Rng, distributions::Alphanumeric, rngs::ThreadRng};
@@ -514,7 +588,7 @@ mod tests {
             BlobRef,
             builder::{BLOB_ENTRY_META_SIZE, BlobTableBuilder},
         },
-        file::InMemFile,
+        file::{FileMmapGuard, InMemFile, MmapData},
     };
 
     const BLOB_BLOCK_SIZE: u32 = 32 * 1024;
@@ -588,21 +662,20 @@ mod tests {
         )
     }
 
-    /// Test preloaded functionality with different compression and
-    /// encryption settings
+    /// Compaction copies stored blobs as they are when the compression settings
+    /// are unchanged, and decompresses them otherwise.
     #[rstest]
     #[case::enable_encryption_no_compression(true, NO_COMPRESSION)]
     #[case::enable_encryption_compression(true, ZSTD_COMPRESSION)]
     #[case::disable_encryption_no_compression(false, NO_COMPRESSION)]
     #[case::disable_encryption_compression(false, ZSTD_COMPRESSION)]
-    fn test_preloaded(#[case] enable_encryption: bool, #[case] compression_type: u8) {
+    fn test_decode_entry(#[case] enable_encryption: bool, #[case] compression_type: u8) {
         test_util::init_log_for_test();
         let encryption_key = if enable_encryption {
             Some(new_test_encryption_key())
         } else {
             None
         };
-
         let mut builder = BlobTableBuilder::new(
             1,
             compression_type,
@@ -611,55 +684,100 @@ mod tests {
             BLOB_BLOCK_SIZE,
             encryption_key.clone(),
         );
-
-        // Add test data
-        let test_data = b"test_data".to_vec();
-        let encoded = Value::encode_buf(0, &[0], 0, &test_data);
-        let value = Value::decode(encoded.as_slice());
+        let test_data = b"test_data".repeat(100);
         let blob_ref = builder
-            .add(InnerKey::from_inner_buf(b"test_key"), &value)
+            .add_blob(InnerKey::from_inner_buf(b"test_key"), 0, &test_data, None)
             .unwrap();
-
-        // Create a preloaded table from the blob data
-        let table_data = builder.finish();
-        let table = BlobTable::from_bytes(table_data).unwrap();
-
-        // Buffers needed for decompression and decryption
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, builder.finish()))).unwrap();
+        let entry = table.read_entry(&blob_ref).unwrap();
         let mut decompress_buf = vec![];
         let mut decrypt_buf = vec![];
 
-        // Test retrieval using get_from_preloaded
-        let result = table.get_from_preloaded(
-            &blob_ref,
-            true,
-            &mut decompress_buf,
-            &mut decrypt_buf,
+        let original = table
+            .decode_entry(
+                &blob_ref,
+                &entry,
+                true,
+                &mut decompress_buf,
+                &mut decrypt_buf,
+                encryption_key.clone(),
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(original, test_data);
+
+        let stored = table
+            .decode_entry(
+                &blob_ref,
+                &entry,
+                false,
+                &mut decompress_buf,
+                &mut decrypt_buf,
+                encryption_key,
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(stored.len(), blob_ref.len as usize);
+        if compression_type == NO_COMPRESSION {
+            assert_eq!(stored, test_data);
+        } else {
+            assert_ne!(stored, test_data);
+        }
+    }
+
+    #[rstest]
+    #[case::encrypted_lz4(true, LZ4_COMPRESSION)]
+    #[case::encrypted_zstd(true, ZSTD_COMPRESSION)]
+    #[case::plain_lz4(false, LZ4_COMPRESSION)]
+    #[case::plain_zstd(false, ZSTD_COMPRESSION)]
+    fn test_blob_rejects_compressed_record_with_uncompressed_footer(
+        #[case] enable_encryption: bool,
+        #[case] compression_type: u8,
+    ) {
+        let encryption_key = enable_encryption.then(new_test_encryption_key);
+        let mut builder = BlobTableBuilder::new_with_checksum_type(
+            1,
+            compression_type,
+            0,
+            0,
+            BLOB_BLOCK_SIZE,
             encryption_key.clone(),
+            ChecksumType::Crc32,
         );
+        let value = vec![b'v'; 4096];
+        let blob_ref = builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 0, &value, None)
+            .unwrap();
+        assert!(blob_ref.len < blob_ref.original_len);
 
-        // Verify the result
-        assert!(result.is_ok(), "Data retrieval should succeed");
-        let retrieved_value = result.unwrap();
-        assert_eq!(
-            retrieved_value,
-            test_data.as_slice(),
-            "Retrieved data should match original"
-        );
+        // Changing the compression type leaves the record and index checksums
+        // valid, so opening the table succeeds.
+        let mut data = builder.finish().to_vec();
+        let footer_off = data.len() - BLOB_TABLE_FOOTER_SIZE;
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(&data[footer_off..]);
+        footer.compression_type = NO_COMPRESSION;
+        let mut footer_buf = vec![];
+        footer.marshal(&mut footer_buf);
+        data[footer_off..].copy_from_slice(&footer_buf);
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, data.into()))).unwrap();
+        let entry = table.read_entry(&blob_ref).unwrap();
 
-        // Verify that buffer reuse works by using the same buffers again
-        let result2 = table.get_from_preloaded(
-            &blob_ref,
-            true,
-            &mut decompress_buf,
-            &mut decrypt_buf,
-            encryption_key,
-        );
-        assert!(result2.is_ok(), "Second retrieval should succeed");
-        assert_eq!(
-            result2.unwrap(),
-            test_data.as_slice(),
-            "Second retrieval should match original"
-        );
+        // Both normal reads and compaction's stored-record copy must reject
+        // the compressed bytes masquerading as an uncompressed value.
+        for need_decompress in [true, false] {
+            let err = table
+                .decode_entry(
+                    &blob_ref,
+                    &entry,
+                    need_decompress,
+                    &mut vec![],
+                    &mut vec![],
+                    encryption_key.clone(),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("uncompressed length"), "{:?}", err);
+        }
     }
 
     #[rstest]
@@ -696,11 +814,315 @@ mod tests {
         let file = InMemFile::new(1, builder.finish());
         let table = BlobTable::new(Arc::new(file)).unwrap();
         let blob_tables: HashMap<u64, BlobTable> = [(1, table.clone())].into();
-        let mut prefetcher = BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key);
+        let mut prefetcher =
+            BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key, false);
         for i in 0..100 {
             let expected_val = format!("val_{:03}", i);
             let val = prefetcher.get(&offsets[i]).unwrap();
             assert_eq!(val, expected_val.as_bytes());
+        }
+    }
+
+    /// Delegates to an in-memory file and counts the bytes read from it.
+    struct ReadCountingFile {
+        inner: InMemFile,
+        read_bytes: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl File for ReadCountingFile {
+        fn id(&self) -> u64 {
+            self.inner.id()
+        }
+
+        fn size(&self) -> u64 {
+            self.inner.size()
+        }
+
+        fn read(&self, off: u64, length: usize) -> Result<Bytes> {
+            self.read_bytes.fetch_add(length as u64, Ordering::Relaxed);
+            self.inner.read(off, length)
+        }
+
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+            self.read_bytes
+                .fetch_add(buf.len() as u64, Ordering::Relaxed);
+            self.inner.read_at(buf, offset)
+        }
+
+        fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
+            self.inner.read_table_meta(off, length)
+        }
+
+        fn mmap(&self) -> Result<MmapData> {
+            self.inner.mmap()
+        }
+
+        fn mmap2(&self) -> Result<Bytes> {
+            self.inner.mmap2()
+        }
+
+        async fn mmap_range(&self, offset: u64, length: usize) -> Result<(Bytes, FileMmapGuard)> {
+            self.inner.mmap_range(offset, length).await
+        }
+
+        fn storage_class(&self) -> StorageClass {
+            self.inner.storage_class()
+        }
+
+        fn as_any(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+            self
+        }
+    }
+
+    #[test]
+    fn test_prefetcher_bounds_read_bytes_in_both_directions() {
+        const NUM_BLOBS: usize = 200;
+        const PREFETCH_SIZE: usize = 4096;
+        let value = vec![b'v'; 100];
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let blob_refs = (0..NUM_BLOBS)
+            .map(|i| {
+                let key = format!("key_{:03}", i);
+                builder
+                    .add_blob(InnerKey::from_inner_buf(key.as_bytes()), 0, &value, None)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let file = Arc::new(ReadCountingFile {
+            inner: InMemFile::new(1, builder.finish()),
+            read_bytes: AtomicU64::new(0),
+        });
+        let table = BlobTable::new(file.clone()).unwrap();
+        let blob_tables = Arc::new(HashMap::from([(1, table)]));
+
+        // Scan the middle of the table, as a seek followed by a scan does.
+        let scanned_refs = &blob_refs[50..150];
+        let scanned_size = scanned_refs
+            .iter()
+            .map(|r| blob_entry_len(r) as u64)
+            .sum::<u64>();
+        for reversed in [false, true] {
+            file.read_bytes.store(0, Ordering::Relaxed);
+            let mut prefetcher =
+                BlobPrefetcher::new(blob_tables.clone(), PREFETCH_SIZE, None, reversed);
+            let mut ordered_refs = scanned_refs.to_vec();
+            if reversed {
+                ordered_refs.reverse();
+            }
+            for blob_ref in &ordered_refs {
+                assert_eq!(prefetcher.get(blob_ref).unwrap(), value.as_slice());
+            }
+            // Every prefetch window must serve the following blobs in the scan
+            // direction, so at most the last window reads past the scanned blobs.
+            let read_bytes = file.read_bytes.load(Ordering::Relaxed);
+            assert!(
+                read_bytes <= scanned_size + PREFETCH_SIZE as u64,
+                "reversed {}, read {} bytes for {} bytes of blobs",
+                reversed,
+                read_bytes,
+                scanned_size
+            );
+        }
+    }
+
+    #[test]
+    fn test_blob_table_records_max_ts() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        for (key, version) in [("a", 5), ("b", 9), ("c", 7)] {
+            builder
+                .add_blob(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    version,
+                    b"v",
+                    None,
+                )
+                .unwrap();
+        }
+        let val_buf = Value::encode_buf(0, &[], 8, b"v");
+        builder
+            .add(InnerKey::from_inner_buf(b"d"), &Value::decode(&val_buf))
+            .unwrap();
+        let data = builder.finish();
+
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, data.clone()))).unwrap();
+        assert_eq!(table.max_ts(), 9);
+
+        // IA keeps only the table meta locally, and auto IA reads `max_ts` from
+        // it before deciding whether to load the whole table.
+        let meta = BlobTable::get_meta_data(&data).unwrap();
+        assert_eq!(meta.len(), data.len() - table.meta_offset() as usize);
+        let meta_file = InMemFile::new(1, meta);
+        assert_eq!(
+            BlobTable::read_max_ts_from_table_meta_file(&meta_file).unwrap(),
+            9
+        );
+    }
+
+    #[test]
+    fn test_blob_table_total_size_counts_stored_bytes() {
+        // GC compares the table total against the `BlobRef::len` sums recorded in
+        // SSTs, so both must count the stored (compressed) bytes.
+        let compressible = vec![b'a'; 8192];
+        for compression_type in [NO_COMPRESSION, LZ4_COMPRESSION, ZSTD_COMPRESSION] {
+            let mut builder =
+                BlobTableBuilder::new(1, compression_type, 0, 0, BLOB_BLOCK_SIZE, None);
+            let mut stored_size = 0u64;
+            for i in 0..16 {
+                let key = format!("key_{:03}", i);
+                let blob_ref = builder
+                    .add_blob(
+                        InnerKey::from_inner_buf(key.as_bytes()),
+                        0,
+                        &compressible,
+                        None,
+                    )
+                    .unwrap();
+                stored_size += blob_ref.len as u64;
+            }
+            let table = BlobTable::new(Arc::new(InMemFile::new(1, builder.finish()))).unwrap();
+            assert_eq!(
+                table.total_blob_size() as u64,
+                stored_size,
+                "compression type {}",
+                compression_type
+            );
+        }
+    }
+
+    #[test]
+    fn test_corrupted_zstd_blob_returns_error() {
+        let value = vec![b'z'; 4096];
+        let mut builder = BlobTableBuilder::new(1, ZSTD_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let blob_ref = builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 0, &value, None)
+            .unwrap();
+        let mut data = builder.finish().to_vec();
+        // Break the zstd frame magic number of the only blob.
+        data[blob_ref.offset as usize + BLOB_ENTRY_META_SIZE] ^= 0xFF;
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, Bytes::from(data)))).unwrap();
+
+        let err = table.get_by_ref(&blob_ref, &mut vec![], None).unwrap_err();
+
+        assert!(
+            err.to_string().contains("zstd"),
+            "unexpected error {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_lz4_blob_shorter_than_original_len_returns_error() {
+        let value = vec![b'l'; 4096];
+        let mut builder = BlobTableBuilder::new(1, LZ4_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        let mut blob_ref = builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 0, &value, None)
+            .unwrap();
+        let table = BlobTable::new(Arc::new(InMemFile::new(1, builder.finish()))).unwrap();
+        // The record decodes to fewer bytes than the reference expects.
+        blob_ref.original_len += 16;
+
+        let err = table.get_by_ref(&blob_ref, &mut vec![], None).unwrap_err();
+
+        assert!(
+            err.to_string().contains("lz4"),
+            "unexpected error {:?}",
+            err
+        );
+    }
+
+    #[test]
+    fn test_open_rejects_corrupted_footer() {
+        let mut builder = BlobTableBuilder::new(1, NO_COMPRESSION, 0, 0, BLOB_BLOCK_SIZE, None);
+        builder
+            .add_blob(InnerKey::from_inner_buf(b"key"), 0, b"value", None)
+            .unwrap();
+        let data = builder.finish().to_vec();
+        let footer_off = data.len() - BLOB_TABLE_FOOTER_SIZE;
+        let open = |data: Vec<u8>| BlobTable::new(Arc::new(InMemFile::new(1, data.into())));
+
+        let mut bad_magic = data.clone();
+        bad_magic[footer_off + 16] ^= 0xFF;
+        assert!(matches!(open(bad_magic), Err(Error::InvalidMagicNumber)));
+
+        let mut bad_index_offset = data.clone();
+        bad_index_offset[footer_off + 4..footer_off + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            open(bad_index_offset),
+            Err(Error::InvalidFileSize)
+        ));
+
+        let mut bad_properties_offset = data.clone();
+        bad_properties_offset[footer_off + 8..footer_off + 12]
+            .copy_from_slice(&(footer_off as u32 + 1).to_le_bytes());
+        assert!(matches!(
+            open(bad_properties_offset),
+            Err(Error::InvalidFileSize)
+        ));
+
+        // A property whose value length runs past the property block.
+        let mut bad_property = data;
+        let mut footer = BlobFooter::default();
+        footer.unmarshal(&bad_property[footer_off..]);
+        let val_len_off = footer.properties_offset as usize + 2 + PROP_KEY_SMALLEST.len();
+        bad_property[val_len_off..val_len_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(open(bad_property), Err(Error::InvalidFileSize)));
+    }
+
+    #[test]
+    fn test_open_rejects_corrupted_index() {
+        // A block size of one puts each blob in its own index block.
+        let build = |checksum_type| {
+            let mut builder = BlobTableBuilder::new_with_checksum_type(
+                1,
+                NO_COMPRESSION,
+                0,
+                0,
+                1,
+                None,
+                checksum_type,
+            );
+            for key in [b"a", b"z"] {
+                builder
+                    .add_blob(InnerKey::from_inner_buf(key), 0, &[b'v'; 256], None)
+                    .unwrap();
+            }
+            builder.finish()
+        };
+        // Sets the offset of the second block, recomputing the index checksum
+        // when `fix_checksum`.
+        let set_second_block_offset = |data: &Bytes, block_offset: u32, fix_checksum: bool| {
+            let mut footer = BlobFooter::default();
+            footer.unmarshal(&data[data.len() - BLOB_TABLE_FOOTER_SIZE..]);
+            let index_off = footer.index_offset as usize;
+            // Checksum, format and block count, two key offsets, then the
+            // block offsets.
+            let off = index_off + 12 + 2 * 4 + 4;
+            let mut data = data.to_vec();
+            data[off..off + 4].copy_from_slice(&block_offset.to_le_bytes());
+            if fix_checksum {
+                let index_end = footer.properties_offset as usize;
+                let checksum = ChecksumType::from(footer.checksum_type)
+                    .checksum(&data[index_off + 4..index_end]);
+                data[index_off..index_off + 4].copy_from_slice(&checksum.to_le_bytes());
+            }
+            BlobTable::new(Arc::new(InMemFile::new(1, data.into())))
+        };
+
+        let checksummed = build(ChecksumType::Crc32);
+        assert!(matches!(
+            set_second_block_offset(&checksummed, u32::MAX, false),
+            Err(Error::InvalidChecksum(_))
+        ));
+        // Offsets past the data or out of order are rejected even when the
+        // checksum matches or is absent.
+        for data in [build(ChecksumType::None), checksummed] {
+            for block_offset in [u32::MAX, 0] {
+                assert!(matches!(
+                    set_second_block_offset(&data, block_offset, true),
+                    Err(Error::InvalidFileSize)
+                ));
+            }
         }
     }
 
@@ -858,22 +1280,25 @@ mod tests {
             assert!(matches!(result, Err(Error::InvalidChecksum(_))));
         }
 
-        // Test Method 2: Preloaded Access
+        // Test Method 2: Compaction Access
         {
-            let table = BlobTable::from_bytes(Bytes::from(file_data.clone())).unwrap();
+            let file = Arc::new(InMemFile::new(1, Bytes::from(file_data.clone())));
+            let table = BlobTable::new(file).unwrap();
+            let entry = table.read_entry(&blob_ref).unwrap();
             let mut decompress_buf = vec![];
             let mut decrypt_buf = vec![];
 
-            let result = table.get_from_preloaded(
+            let result = table.decode_entry(
                 &blob_ref,
-                compression_type != NO_COMPRESSION,
+                &entry,
+                false,
                 &mut decompress_buf,
                 &mut decrypt_buf,
                 encryption_key.clone(),
             );
             assert!(
                 result.is_err(),
-                "Preloaded access: Should detect corrupted data"
+                "Compaction access: Should detect corrupted data"
             );
             assert!(matches!(result, Err(Error::InvalidChecksum(_))));
         }
@@ -883,7 +1308,8 @@ mod tests {
             let file = Arc::new(InMemFile::new(1, Bytes::from(file_data.clone())));
             let table = BlobTable::new(file).unwrap();
             let blob_tables: HashMap<u64, BlobTable> = [(1, table)].into();
-            let mut prefetcher = BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key);
+            let mut prefetcher =
+                BlobPrefetcher::new(Arc::new(blob_tables), 1000, encryption_key, false);
 
             let result = prefetcher.get(&blob_ref);
             assert!(

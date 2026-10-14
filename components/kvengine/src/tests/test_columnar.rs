@@ -1,6 +1,7 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
+    collections::HashMap,
     iter::FromIterator,
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
@@ -34,7 +35,8 @@ use crate::{
     shard::{ShardCf, ShardDataBuilder},
     table,
     table::{
-        ChecksumType, SnapVersion,
+        ChecksumType, LZ4_COMPRESSION, SnapVersion,
+        blobtable::{blobtable::BlobTable, builder::BlobTableBuilder},
         columnar::{
             Block, ColumnarFile, ColumnarFilterReader, ColumnarLevels, ColumnarMetaCache,
             ColumnarReader, ColumnarRowTableReader, HANDLE_COL_ID, MinMaxIndex, VERSION_COL_ID,
@@ -1408,6 +1410,128 @@ fn new_sst_table_for_columnar(
         cloud_encryption::EncryptionState::Disabled,
     )
     .unwrap()
+}
+
+/// Builds a row SST whose values are stored in a separate blob table, and
+/// persists both files to DFS.
+fn new_blob_sst_table_for_columnar(
+    engine: &TestEngine,
+    table_id: i64,
+    begin: usize,
+    end: usize,
+    version: u64,
+) -> (SsTable, BlobTable) {
+    let sst_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let blob_id = engine.id_allocator.alloc_id(1).unwrap()[0];
+    let block_size = engine.opts.table_builder_options.block_size;
+    let mut sst_builder = table::sstable::builder::Builder::new(
+        sst_id,
+        block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    let mut blob_builder = BlobTableBuilder::new(blob_id, LZ4_COMPRESSION, 0, 0, 1024, None);
+    let ctx = Mutex::new(EvalContext::default());
+    for i in begin..end {
+        let key = engine.key_builder.gen_row_inner_key(table_id, i);
+        let row = engine.key_builder.gen_row_val(&ctx, i);
+        let blob_ref = blob_builder
+            .add_blob(key.as_ref(), version, &row, None)
+            .unwrap();
+        let mut val = table::Value::new_with_meta_version(0, version, 0, &[]);
+        val.set_blob_ref();
+        sst_builder.add(key.as_ref(), &val, Some(blob_ref)).unwrap();
+    }
+    let mut sst_buf = Vec::new();
+    sst_builder.finish(0, &mut sst_buf).unwrap();
+    let sst_data = Bytes::from(sst_buf);
+    let blob_data = blob_builder.finish();
+    let fs = engine.fs.clone();
+    let runtime = fs.get_runtime();
+    runtime
+        .block_on(fs.create(sst_id, sst_data.clone(), dfs::Options::default()))
+        .unwrap();
+    runtime
+        .block_on(fs.create(
+            blob_id,
+            blob_data.clone(),
+            dfs::Options::default().with_type(FileType::Blob),
+        ))
+        .unwrap();
+    let sst = SsTable::new(
+        Arc::new(InMemFile::new(sst_id, sst_data)),
+        BlockCache::None,
+        cloud_encryption::EncryptionState::Disabled,
+    )
+    .unwrap();
+    let blob_table = BlobTable::new(Arc::new(InMemFile::new(blob_id, blob_data))).unwrap();
+    (sst, blob_table)
+}
+
+#[test]
+fn test_columnar_major_compaction_reads_blob_values() {
+    ::test_util::init_log_for_test();
+    let keyspace_id = KEYSPACE_ID;
+    let table_id = 30;
+    let (engine, apply_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
+    let allocate_id = || engine.id_allocator.alloc_id(1).unwrap()[0];
+    engine.opts.set_build_columnar(true);
+    let shard_id = prepare_table_region(&engine, &apply_tx, keyspace_id, table_id);
+    let shard = engine.get_shard(shard_id).unwrap();
+    let schema = new_schema(table_id, false);
+    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    let schema_file_id = allocate_id();
+    let fs = engine.fs.clone();
+    fs.get_runtime()
+        .block_on(fs.create(
+            schema_file_id,
+            Bytes::from(schema_file_data.clone()),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let schema_file = SchemaFile::open(Arc::new(InMemFile::new(
+        schema_file_id,
+        Bytes::from(schema_file_data),
+    )))
+    .unwrap();
+
+    // Install row data whose values all live in a blob table, as if an
+    // earlier compaction had separated them.
+    let (sst, blob_table) = new_blob_sst_table_for_columnar(&engine, table_id, 0, 500, 100);
+    let mut write_cf = ShardCf::new(WRITE_CF);
+    write_cf.set_level(LevelHandler::new(2, vec![sst]));
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([write_cf, ShardCf::new(LOCK_CF), ShardCf::new(EXTRA_CF)]);
+    builder.set_blob_tbls(HashMap::from([(blob_table.id(), blob_table)]));
+    builder.set_schema(schema_file.get_version(), 0, Some(schema_file.clone()));
+    builder.set_persisted_version(SnapVersion::new(0, 1));
+    shard.set_data(builder.build());
+    shard.initial_flushed.store(true, Ordering::SeqCst);
+
+    // Adding the table to columnar converts its existing row data.
+    *shard.compaction_priority.write().unwrap() = Some(CompactionPriority::ColumnarMajor {
+        table_ids_to_add: vec![table_id],
+        table_ids_to_clear: vec![],
+        is_manual: false,
+        schema_version: schema_file.get_version(),
+    });
+    let cs = fs
+        .get_runtime()
+        .block_on(engine.compact(shard.clone()))
+        .unwrap()
+        .unwrap();
+
+    let columnar_creates = cs
+        .get_columnar_compaction()
+        .get_columnar_change()
+        .get_columnar_creates();
+    assert!(
+        !columnar_creates.is_empty(),
+        "no columnar file built from blob values: {:?}",
+        cs
+    );
 }
 
 #[test]
