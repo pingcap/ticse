@@ -18,7 +18,8 @@ use futures::{
 };
 use grpcio::{
     ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
-    RpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink, WriteFlags,
+    RpcContext as GrpcContext, RpcStatus, RpcStatusCode, ServerStreamingSink, UnarySink,
+    WriteFlags,
 };
 use health_controller::HealthController;
 use kvproto::{
@@ -41,7 +42,6 @@ use rfstore::{
 };
 use tikv::{
     coprocessor::Endpoint,
-    forward_duplex, forward_unary,
     server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
@@ -67,7 +67,10 @@ use tracker::{
 };
 use txn_types::{self, Key};
 
-use super::batch::{BatcherBuilder, ReqBatcher};
+use super::{
+    batch::{BatcherBuilder, ReqBatcher},
+    rpc_context::RpcContext,
+};
 use crate::server::{Error, Result as ServerResult};
 
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
@@ -80,6 +83,58 @@ macro_rules! has_data_in_prefix {
             $snap.has_data_in_prefix($prefix)
         } else {
             $snap.has_data_in_prefix_async($prefix).await
+        }
+    }};
+}
+
+macro_rules! forward_unary {
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident) => {{
+        if !$ctx.forward_address().is_empty() {
+            let executor = $ctx.forward_executor();
+            tikv::forward_unary!(
+                $proxy,
+                $func,
+                $ctx,
+                $req,
+                $resp,
+                $ctx.forward_address(),
+                move |client: &TikvClient, task| executor.spawn(client, task),
+                spawn_request
+            );
+        }
+    }};
+}
+
+macro_rules! forward_duplex {
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident) => {{
+        if !$ctx.forward_address().is_empty() {
+            if matches!(&$ctx, RpcContext::Grpc(_)) {
+                // Preserve the original single-task bridge when neither side
+                // of this RPC uses the fair pool.
+                tikv::forward_duplex!(
+                    $proxy,
+                    $func,
+                    $ctx,
+                    $req,
+                    $resp,
+                    $ctx.forward_address(),
+                    |client: &TikvClient, task| client.spawn(task)
+                );
+            } else {
+                let executor = $ctx.forward_executor();
+                let request_executor = $ctx.forward_request_executor();
+                tikv::forward_duplex!(
+                    $proxy,
+                    $func,
+                    $ctx,
+                    $req,
+                    $resp,
+                    $ctx.forward_address(),
+                    move |client: &TikvClient, task| request_executor.spawn(client, task),
+                    move |client: &TikvClient, task| executor.spawn(client, task),
+                    spawn_request
+                );
+            }
         }
     }};
 }
@@ -161,6 +216,100 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
             health_feedback_seq: Arc::new(AtomicU64::new(now_unix)),
         }
     }
+
+    /// Handle decoded BatchCommands messages from either the generated request
+    /// stream or a stream adapted from raw payloads, preserving proxy
+    /// forwarding.
+    pub fn handle_batch_commands<S>(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        stream: S,
+        sink: DuplexSink<BatchCommandsResponse>,
+    ) where
+        S: futures::Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + Unpin + 'static,
+    {
+        self.handle_dispatched_batch_commands(RpcContext::Grpc(ctx), stream, sink);
+    }
+
+    pub(super) fn handle_dispatched_batch_commands<S>(
+        &mut self,
+        ctx: RpcContext<'_>,
+        stream: S,
+        mut sink: DuplexSink<BatchCommandsResponse>,
+    ) where
+        S: futures::Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + Unpin + 'static,
+    {
+        forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
+        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
+
+        let ctx = Arc::new(ctx);
+        let peer = ctx.peer();
+        let storage = self.storage.clone();
+        let copr = self.copr.clone();
+        let pool_size = storage.get_normal_pool_size();
+        let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
+        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
+            self.store_id,
+            self.health_controller.clone(),
+            self.health_feedback_seq.clone(),
+            self.health_feedback_interval,
+        );
+        let request_handler = stream.try_for_each(move |mut req| {
+            let request_ids = req.take_request_ids();
+            let requests: Vec<_> = req.take_requests().into();
+            let queue = storage.get_readpool_queue_per_worker();
+            let mut batcher = batch_builder.build(queue, request_ids.len());
+            GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
+            for (id, req) in request_ids.into_iter().zip(requests) {
+                handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
+                if let Some(batch) = batcher.as_mut() {
+                    batch.maybe_commit(&storage, &tx);
+                }
+            }
+            if let Some(batch) = batcher {
+                batch.commit(&storage, &tx);
+            }
+            future::ok(())
+        });
+        ctx.spawn_request(
+            request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)),
+        );
+
+        let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
+        let response_retriever = BatchReceiver::new(
+            rx,
+            GRPC_MSG_MAX_BATCH_SIZE,
+            MeasuredBatchResponse::default,
+            collect_batch_resp,
+        );
+
+        let mut response_retriever = response_retriever.map(move |mut item| {
+            handle_measures_for_batch_commands(&mut item);
+            let mut r = item.batch_resp;
+            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
+            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
+            health_feedback_attacher.attach_if_needed(&mut r);
+            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
+                r,
+                WriteFlags::default().buffer_hint(false),
+            ))
+        });
+
+        let send_task = async move {
+            sink.send_all(&mut response_retriever).await?;
+            sink.close().await?;
+            Ok(())
+        }
+        .map_err(|e: grpcio::Error| {
+            debug!("kv rpc failed";
+                "request" => "batch_commands",
+                "err" => ?e
+            );
+        })
+        .map(|_| ());
+
+        ctx.spawn(send_task);
+    }
 }
 
 macro_rules! handle_request {
@@ -168,32 +317,34 @@ macro_rules! handle_request {
         handle_request!($fn_name, $future_name, $req_ty, $resp_ty, no_time_detail);
     };
     ($fn_name: ident, $future_name: ident, $req_ty: ident, $resp_ty: ident, $time_detail: tt) => {
-        fn $fn_name(&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
-            forward_unary!(self.proxy, $fn_name, ctx, req, sink);
-            let begin_instant = Instant::now_coarse();
-            // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
-            // That's because there are batch commands, and future_xxx are the common entry for both.
-            let resp = $future_name(&self.storage, req);
-            let task = async move {
-                let resp = resp.await?;
-                let elapsed = begin_instant.saturating_elapsed();
-                set_total_time!(resp, elapsed, $time_detail);
-                sink.success(resp).await?;
-                GRPC_MSG_HISTOGRAM_STATIC
-                    .$fn_name
-                    .observe(elapsed.as_secs_f64());
-                ServerResult::Ok(())
-            }
-            .map_err(|e| {
-                debug!("kv rpc failed";
-                    "request" => stringify!($fn_name),
-                    "err" => ?e
-                );
-                GRPC_MSG_FAIL_COUNTER.$fn_name.inc();
-            })
-            .map(|_|());
+        paste::paste! {
+            pub(super) fn [<handle_ $fn_name>](&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
+                forward_unary!(self.proxy, $fn_name, ctx, req, sink);
+                let begin_instant = Instant::now_coarse();
+                // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
+                // That's because there are batch commands, and future_xxx are the common entry for both.
+                let resp = $future_name(&self.storage, req);
+                let task = async move {
+                    let resp = resp.await?;
+                    let elapsed = begin_instant.saturating_elapsed();
+                    set_total_time!(resp, elapsed, $time_detail);
+                    sink.success(resp).await?;
+                    GRPC_MSG_HISTOGRAM_STATIC
+                        .$fn_name
+                        .observe(elapsed.as_secs_f64());
+                    ServerResult::Ok(())
+                }
+                .map_err(|e| {
+                    debug!("kv rpc failed";
+                        "request" => stringify!($fn_name),
+                        "err" => ?e
+                    );
+                    GRPC_MSG_FAIL_COUNTER.$fn_name.inc();
+                })
+                .map(|_|());
 
-            ctx.spawn(task);
+                ctx.spawn(task);
+            }
         }
     }
 }
@@ -224,7 +375,17 @@ macro_rules! set_total_time {
     };
 }
 
-impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
+macro_rules! unimplemented_requests {
+    ($($name:ident($request:ty, $response:ty);)*) => {
+        paste::paste! {
+        $(pub(super) fn [<handle_ $name>](&mut self, ctx: RpcContext<'_>, _: $request, sink: UnarySink<$response>) {
+            fail_unimplemented!(ctx, sink, stringify!($name));
+        })*
+        }
+    };
+}
+
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F> {
     handle_request!(kv_get, future_get, GetRequest, GetResponse, has_time_detail);
     handle_request!(kv_scan, future_scan, ScanRequest, ScanResponse);
     handle_request!(
@@ -323,7 +484,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         MvccGetByStartTsResponse
     );
 
-    fn kv_import(
+    pub(super) fn handle_kv_import(
         &mut self,
         ctx: RpcContext<'_>,
         _: ImportRequest,
@@ -332,11 +493,21 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(kv_import));
     }
 
-    fn kv_gc(&mut self, ctx: RpcContext<'_>, _: GcRequest, sink: UnarySink<GcResponse>) {
+    pub(super) fn handle_kv_gc(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: GcRequest,
+        sink: UnarySink<GcResponse>,
+    ) {
         fail_unimplemented!(ctx, sink, stringify!(kv_gc));
     }
 
-    fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
+    pub(super) fn handle_coprocessor(
+        &mut self,
+        ctx: RpcContext<'_>,
+        req: Request,
+        sink: UnarySink<Response>,
+    ) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
         let future = future_copr(&self.copr, Some(ctx.peer()), req);
@@ -360,7 +531,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn delegate_coprocessor(
+    pub(super) fn handle_delegate_coprocessor(
         &mut self,
         ctx: RpcContext<'_>,
         req: DelegateRequest,
@@ -388,7 +559,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn unsafe_destroy_range(
+    pub(super) fn handle_unsafe_destroy_range(
         &mut self,
         ctx: RpcContext<'_>,
         mut req: UnsafeDestroyRangeRequest,
@@ -421,6 +592,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         let ch = self.ch.clone();
         let kv = self.storage.get_engine().kv_engine().unwrap();
         let store_id = kv.get_engine_id();
+        let fair_ctx = ctx.fair_context();
         let task = async move {
             let mut resp = UnsafeDestroyRangeResponse::default();
             let regions = future.await?;
@@ -564,10 +736,21 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                     resp.set_error("some region failed to delete range".to_string());
                 }
             }
-            sink.success(resp).await?;
-            GRPC_MSG_HISTOGRAM_STATIC
-                .unsafe_destroy_range
-                .observe(begin_instant.saturating_elapsed().as_secs_f64());
+            let send_task = async move {
+                sink.success(resp).await?;
+                GRPC_MSG_HISTOGRAM_STATIC
+                    .unsafe_destroy_range
+                    .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                ServerResult::Ok(())
+            };
+            if let Some(ctx) = fair_ctx {
+                ctx.spawn(send_task.unwrap_or_else(|e| {
+                    debug!("kv rpc failed"; "request" => "unsafe_destroy_range", "err" => ?e);
+                    GRPC_MSG_FAIL_COUNTER.unsafe_destroy_range.inc();
+                }));
+            } else {
+                send_task.await?;
+            }
             ServerResult::Ok(())
         }
         .map_err(|e| {
@@ -588,132 +771,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         );
     }
 
-    fn coprocessor_stream(
-        &mut self,
-        ctx: RpcContext<'_>,
-        req: Request,
-        mut sink: ServerStreamingSink<Response>,
-    ) {
-        let begin_instant = Instant::now_coarse();
-
-        let mut stream = self
-            .copr
-            .parse_and_handle_stream_request(req, Some(ctx.peer()))
-            .map(|resp| {
-                GrpcResult::<(Response, WriteFlags)>::Ok((
-                    resp,
-                    WriteFlags::default().buffer_hint(true),
-                ))
-            });
-        let future = async move {
-            match sink.send_all(&mut stream).await.map_err(Error::from) {
-                Ok(_) => {
-                    GRPC_MSG_HISTOGRAM_STATIC
-                        .coprocessor_stream
-                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
-                    let _ = sink.close().await;
-                }
-                Err(e) => {
-                    debug!("kv rpc failed";
-                        "request" => "coprocessor_stream",
-                        "err" => ?e
-                    );
-                    GRPC_MSG_FAIL_COUNTER.coprocessor_stream.inc();
-                }
-            }
-        };
-
-        ctx.spawn(future);
-    }
-
-    fn raft(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<RaftMessage>,
-        sink: ClientStreamingSink<Done>,
-    ) {
-        let store_id = self.store_id;
-        let ch = self.ch.clone();
-        ctx.spawn(async move {
-            let res = stream.map_err(Error::from).try_for_each(move |msg| {
-                RAFT_MESSAGE_RECV_COUNTER.inc();
-                let to_store_id = msg.get_to_peer().get_store_id();
-                if to_store_id != store_id {
-                    future::err(Error::from(RaftStoreError::StoreNotMatch {
-                        to_store_id,
-                        my_store_id: store_id,
-                    }))
-                } else {
-                    ch.send_raft_msg(msg);
-                    future::ready(Ok(()))
-                }
-            });
-            let status = match res.await {
-                Err(e) => {
-                    let msg = format!("{:?}", e);
-                    error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
-                    RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
-                }
-                Ok(_) => RpcStatus::new(RpcStatusCode::UNKNOWN),
-            };
-            let _ = sink
-                .fail(status)
-                .map_err(|e| error!("KvService::raft send response fail"; "err" => ?e))
-                .await;
-        });
-    }
-
-    fn batch_raft(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<BatchRaftMessage>,
-        sink: ClientStreamingSink<Done>,
-    ) {
-        info!("batch_raft RPC is called, new gRPC stream established");
-        let store_id = self.store_id;
-        let ch = self.ch.clone();
-        ctx.spawn(async move {
-            let res = stream
-                .map_err(Error::from)
-                .try_for_each(move |mut batch_msg| {
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos() as u64;
-                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
-                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
-
-                    let len = batch_msg.get_msgs().len();
-                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
-                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
-                    for msg in batch_msg.take_msgs().into_iter() {
-                        let to_store_id = msg.get_to_peer().get_store_id();
-                        if to_store_id != store_id {
-                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
-                                to_store_id,
-                                my_store_id: store_id,
-                            }));
-                        }
-                        ch.send_raft_msg(msg);
-                    }
-                    future::ok(())
-                });
-            let status = match res.await {
-                Err(e) => {
-                    let msg = format!("{:?}", e);
-                    error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
-                    RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
-                }
-                Ok(_) => RpcStatus::new(RpcStatusCode::UNKNOWN),
-            };
-            let _ = sink
-                .fail(status)
-                .map_err(|e| error!("KvService::batch_raft send response fail"; "err" => ?e))
-                .await;
-        });
-    }
-
-    fn split_region(
+    pub(super) fn handle_split_region(
         &mut self,
         ctx: RpcContext<'_>,
         mut req: SplitRegionRequest,
@@ -788,7 +846,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn read_index(
+    pub(super) fn handle_read_index(
         &mut self,
         ctx: RpcContext<'_>,
         req: ReadIndexRequest,
@@ -874,92 +932,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn batch_commands(
-        &mut self,
-        ctx: RpcContext<'_>,
-        stream: RequestStream<BatchCommandsRequest>,
-        mut sink: DuplexSink<BatchCommandsResponse>,
-    ) {
-        forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
-        let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
-
-        let ctx = Arc::new(ctx);
-        let peer = ctx.peer();
-        let storage = self.storage.clone();
-        let copr = self.copr.clone();
-        let pool_size = storage.get_normal_pool_size();
-        let batch_builder = BatcherBuilder::new(self.enable_req_batch, pool_size);
-        let mut health_feedback_attacher = HealthFeedbackAttacher::new(
-            self.store_id,
-            self.health_controller.clone(),
-            self.health_feedback_seq.clone(),
-            self.health_feedback_interval,
-        );
-        let request_handler = stream.try_for_each(move |mut req| {
-            let request_ids = req.take_request_ids();
-            let requests: Vec<_> = req.take_requests().into();
-            let queue = storage.get_readpool_queue_per_worker();
-            let mut batcher = batch_builder.build(queue, request_ids.len());
-            GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
-            for (id, req) in request_ids.into_iter().zip(requests) {
-                handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
-                if let Some(batch) = batcher.as_mut() {
-                    batch.maybe_commit(&storage, &tx);
-                }
-            }
-            if let Some(batch) = batcher {
-                batch.commit(&storage, &tx);
-            }
-            future::ok(())
-        });
-        ctx.spawn(request_handler.unwrap_or_else(|e| error!("batch_commands error"; "err" => %e)));
-
-        let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let response_retriever = BatchReceiver::new(
-            rx,
-            GRPC_MSG_MAX_BATCH_SIZE,
-            MeasuredBatchResponse::default,
-            collect_batch_resp,
-        );
-
-        let mut response_retriever = response_retriever.map(move |mut item| {
-            handle_measures_for_batch_commands(&mut item);
-            let mut r = item.batch_resp;
-            GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
-            r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
-            health_feedback_attacher.attach_if_needed(&mut r);
-            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
-                r,
-                WriteFlags::default().buffer_hint(false),
-            ))
-        });
-
-        let send_task = async move {
-            sink.send_all(&mut response_retriever).await?;
-            sink.close().await?;
-            Ok(())
-        }
-        .map_err(|e: grpcio::Error| {
-            debug!("kv rpc failed";
-                "request" => "batch_commands",
-                "err" => ?e
-            );
-        })
-        .map(|_| ());
-
-        ctx.spawn(send_task);
-    }
-
-    fn batch_coprocessor(
-        &mut self,
-        ctx: RpcContext<'_>,
-        _req: BatchRequest,
-        sink: ServerStreamingSink<BatchResponse>,
-    ) {
-        fail_unimplemented!(ctx, sink, stringify!(batch_coprocessor));
-    }
-
-    fn check_leader(
+    pub(super) fn handle_check_leader(
         &mut self,
         ctx: RpcContext<'_>,
         mut request: CheckLeaderRequest,
@@ -1007,7 +980,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn get_store_safe_ts(
+    pub(super) fn handle_get_store_safe_ts(
         &mut self,
         ctx: RpcContext<'_>,
         _request: StoreSafeTsRequest,
@@ -1026,7 +999,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn get_lock_wait_info(
+    pub(super) fn handle_get_lock_wait_info(
         &mut self,
         ctx: RpcContext<'_>,
         request: GetLockWaitInfoRequest,
@@ -1049,7 +1022,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn get_health_feedback(
+    pub(super) fn handle_get_health_feedback(
         &mut self,
         ctx: RpcContext<'_>,
         _request: GetHealthFeedbackRequest,
@@ -1073,11 +1046,16 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         ctx.spawn(task);
     }
 
-    fn raw_get(&mut self, ctx: RpcContext<'_>, _: RawGetRequest, sink: UnarySink<RawGetResponse>) {
+    pub(super) fn handle_raw_get(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: RawGetRequest,
+        sink: UnarySink<RawGetResponse>,
+    ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_get));
     }
 
-    fn raw_batch_get(
+    pub(super) fn handle_raw_batch_get(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchGetRequest,
@@ -1086,11 +1064,16 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_get));
     }
 
-    fn raw_put(&mut self, ctx: RpcContext<'_>, _: RawPutRequest, sink: UnarySink<RawPutResponse>) {
+    pub(super) fn handle_raw_put(
+        &mut self,
+        ctx: RpcContext<'_>,
+        _: RawPutRequest,
+        sink: UnarySink<RawPutResponse>,
+    ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_put));
     }
 
-    fn raw_batch_put(
+    pub(super) fn handle_raw_batch_put(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchPutRequest,
@@ -1099,7 +1082,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_put));
     }
 
-    fn raw_delete(
+    pub(super) fn handle_raw_delete(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawDeleteRequest,
@@ -1108,7 +1091,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_delete));
     }
 
-    fn raw_batch_delete(
+    pub(super) fn handle_raw_batch_delete(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchDeleteRequest,
@@ -1117,7 +1100,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_delete));
     }
 
-    fn raw_scan(
+    pub(super) fn handle_raw_scan(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawScanRequest,
@@ -1126,7 +1109,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_scan));
     }
 
-    fn raw_delete_range(
+    pub(super) fn handle_raw_delete_range(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawDeleteRangeRequest,
@@ -1135,7 +1118,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_delete_range));
     }
 
-    fn raw_batch_scan(
+    pub(super) fn handle_raw_batch_scan(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchScanRequest,
@@ -1144,7 +1127,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_scan));
     }
 
-    fn raw_get_key_ttl(
+    pub(super) fn handle_raw_get_key_ttl(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawGetKeyTtlRequest,
@@ -1153,7 +1136,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_get_key_ttl));
     }
 
-    fn raw_compare_and_swap(
+    pub(super) fn handle_raw_compare_and_swap(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawCasRequest,
@@ -1162,7 +1145,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_compare_and_swap));
     }
 
-    fn raw_checksum(
+    pub(super) fn handle_raw_checksum(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawChecksumRequest,
@@ -1171,7 +1154,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_checksum));
     }
 
-    fn register_lock_observer(
+    pub(super) fn handle_register_lock_observer(
         &mut self,
         ctx: RpcContext<'_>,
         _: RegisterLockObserverRequest,
@@ -1180,7 +1163,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(register_lock_observer));
     }
 
-    fn check_lock_observer(
+    pub(super) fn handle_check_lock_observer(
         &mut self,
         ctx: RpcContext<'_>,
         _: CheckLockObserverRequest,
@@ -1189,7 +1172,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(check_lock_observer));
     }
 
-    fn remove_lock_observer(
+    pub(super) fn handle_remove_lock_observer(
         &mut self,
         ctx: RpcContext<'_>,
         _: RemoveLockObserverRequest,
@@ -1198,7 +1181,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(remove_lock_observer));
     }
 
-    fn physical_scan_lock(
+    pub(super) fn handle_physical_scan_lock(
         &mut self,
         ctx: RpcContext<'_>,
         _: PhysicalScanLockRequest,
@@ -1207,7 +1190,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(physical_scan_lock));
     }
 
-    fn raw_coprocessor(
+    pub(super) fn handle_raw_coprocessor(
         &mut self,
         ctx: RpcContext<'_>,
         _: RawCoprocessorRequest,
@@ -1216,16 +1199,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(raw_coprocessor));
     }
 
-    fn snapshot(
-        &mut self,
-        ctx: RpcContext<'_>,
-        _: RequestStream<SnapshotChunk>,
-        sink: ClientStreamingSink<Done>,
-    ) {
-        fail_unimplemented!(ctx, sink, stringify!(snapshot));
-    }
-
-    fn dispatch_mpp_task(
+    pub(super) fn handle_dispatch_mpp_task(
         &mut self,
         ctx: RpcContext<'_>,
         _: DispatchTaskRequest,
@@ -1234,7 +1208,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(dispatch_mpp_task));
     }
 
-    fn cancel_mpp_task(
+    pub(super) fn handle_cancel_mpp_task(
         &mut self,
         ctx: RpcContext<'_>,
         _: CancelTaskRequest,
@@ -1243,16 +1217,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(cancel_mpp_task));
     }
 
-    fn establish_mpp_connection(
-        &mut self,
-        ctx: RpcContext<'_>,
-        _: EstablishMppConnectionRequest,
-        sink: ServerStreamingSink<MppDataPacket>,
-    ) {
-        fail_unimplemented!(ctx, sink, stringify!(establish_mpp_connection));
-    }
-
-    fn is_alive(
+    pub(super) fn handle_is_alive(
         &mut self,
         ctx: RpcContext<'_>,
         _: IsAliveRequest,
@@ -1261,13 +1226,254 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(is_alive));
     }
 
-    fn compact(
+    pub(super) fn handle_compact(
         &mut self,
         ctx: RpcContext<'_>,
         _: CompactRequest,
         sink: UnarySink<CompactResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(compact));
+    }
+
+    unimplemented_requests! {
+        kv_prepare_flashback_to_version(kvproto::kvrpcpb::PrepareFlashbackToVersionRequest, kvproto::kvrpcpb::PrepareFlashbackToVersionResponse);
+        kv_flashback_to_version(kvproto::kvrpcpb::FlashbackToVersionRequest, kvproto::kvrpcpb::FlashbackToVersionResponse);
+        kv_flush(kvproto::kvrpcpb::FlushRequest, kvproto::kvrpcpb::FlushResponse);
+        kv_buffer_batch_get(kvproto::kvrpcpb::BufferBatchGetRequest, kvproto::kvrpcpb::BufferBatchGetResponse);
+        report_mpp_task_status(kvproto::mpp::ReportTaskStatusRequest, kvproto::mpp::ReportTaskStatusResponse);
+        get_lock_wait_history(kvproto::kvrpcpb::GetLockWaitHistoryRequest, kvproto::kvrpcpb::GetLockWaitHistoryResponse);
+        get_ti_flash_system_table(kvproto::kvrpcpb::TiFlashSystemTableRequest, kvproto::kvrpcpb::TiFlashSystemTableResponse);
+        get_estimate_ti_ci_count(kvproto::coprocessor::TiCiEstimateCountRequest, kvproto::coprocessor::TiCiEstimateCountResponse);
+        try_add_lock(kvproto::disaggregated::TryAddLockRequest, kvproto::disaggregated::TryAddLockResponse);
+        try_mark_delete(kvproto::disaggregated::TryMarkDeleteRequest, kvproto::disaggregated::TryMarkDeleteResponse);
+        establish_disagg_task(kvproto::disaggregated::EstablishDisaggTaskRequest, kvproto::disaggregated::EstablishDisaggTaskResponse);
+        cancel_disagg_task(kvproto::disaggregated::CancelDisaggTaskRequest, kvproto::disaggregated::CancelDisaggTaskResponse);
+        get_disagg_config(kvproto::disaggregated::GetDisaggConfigRequest, kvproto::disaggregated::GetDisaggConfigResponse);
+        broadcast_txn_status(kvproto::kvrpcpb::BroadcastTxnStatusRequest, kvproto::kvrpcpb::BroadcastTxnStatusResponse);
+    }
+}
+
+// gRPC callbacks and the fair dispatcher share the same business methods.
+macro_rules! grpc_handlers {
+    ($($name:ident($request:ty, $sink:ty);)*) => {
+        $(fn $name(&mut self, ctx: GrpcContext<'_>, request: $request, sink: $sink) {
+            paste::paste! { Self::[<handle_ $name>](self, RpcContext::Grpc(ctx), request, sink); }
+        })*
+    };
+}
+
+impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service<T, L, F> {
+    fn coprocessor_stream(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        req: Request,
+        mut sink: ServerStreamingSink<Response>,
+    ) {
+        let begin_instant = Instant::now_coarse();
+
+        let mut stream = self
+            .copr
+            .parse_and_handle_stream_request(req, Some(ctx.peer()))
+            .map(|resp| {
+                GrpcResult::<(Response, WriteFlags)>::Ok((
+                    resp,
+                    WriteFlags::default().buffer_hint(true),
+                ))
+            });
+        let future = async move {
+            match sink.send_all(&mut stream).await.map_err(Error::from) {
+                Ok(_) => {
+                    GRPC_MSG_HISTOGRAM_STATIC
+                        .coprocessor_stream
+                        .observe(begin_instant.saturating_elapsed().as_secs_f64());
+                    let _ = sink.close().await;
+                }
+                Err(e) => {
+                    debug!("kv rpc failed";
+                        "request" => "coprocessor_stream",
+                        "err" => ?e
+                    );
+                    GRPC_MSG_FAIL_COUNTER.coprocessor_stream.inc();
+                }
+            }
+        };
+
+        ctx.spawn(future);
+    }
+
+    fn raft(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        stream: RequestStream<RaftMessage>,
+        sink: ClientStreamingSink<Done>,
+    ) {
+        let store_id = self.store_id;
+        let ch = self.ch.clone();
+        ctx.spawn(async move {
+            let res = stream.map_err(Error::from).try_for_each(move |msg| {
+                RAFT_MESSAGE_RECV_COUNTER.inc();
+                let to_store_id = msg.get_to_peer().get_store_id();
+                if to_store_id != store_id {
+                    future::err(Error::from(RaftStoreError::StoreNotMatch {
+                        to_store_id,
+                        my_store_id: store_id,
+                    }))
+                } else {
+                    ch.send_raft_msg(msg);
+                    future::ready(Ok(()))
+                }
+            });
+            let status = match res.await {
+                Err(e) => {
+                    let msg = format!("{:?}", e);
+                    error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
+                    RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
+                }
+                Ok(_) => RpcStatus::new(RpcStatusCode::UNKNOWN),
+            };
+            let _ = sink
+                .fail(status)
+                .map_err(|e| error!("KvService::raft send response fail"; "err" => ?e))
+                .await;
+        });
+    }
+
+    fn batch_raft(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        stream: RequestStream<BatchRaftMessage>,
+        sink: ClientStreamingSink<Done>,
+    ) {
+        info!("batch_raft RPC is called, new gRPC stream established");
+        let store_id = self.store_id;
+        let ch = self.ch.clone();
+        ctx.spawn(async move {
+            let res = stream
+                .map_err(Error::from)
+                .try_for_each(move |mut batch_msg| {
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as u64;
+                    let elapsed = nanos_to_secs(now.saturating_sub(batch_msg.last_observed_time));
+                    RAFT_MESSAGE_DURATION.receive_delay.observe(elapsed);
+
+                    let len = batch_msg.get_msgs().len();
+                    RAFT_MESSAGE_RECV_COUNTER.inc_by(len as u64);
+                    RAFT_MESSAGE_BATCH_SIZE.observe(len as f64);
+                    for msg in batch_msg.take_msgs().into_iter() {
+                        let to_store_id = msg.get_to_peer().get_store_id();
+                        if to_store_id != store_id {
+                            return future::err(Error::from(RaftStoreError::StoreNotMatch {
+                                to_store_id,
+                                my_store_id: store_id,
+                            }));
+                        }
+                        ch.send_raft_msg(msg);
+                    }
+                    future::ok(())
+                });
+            let status = match res.await {
+                Err(e) => {
+                    let msg = format!("{:?}", e);
+                    error!("dispatch raft msg from gRPC to raftstore fail"; "err" => %msg);
+                    RpcStatus::with_message(RpcStatusCode::UNKNOWN, msg)
+                }
+                Ok(_) => RpcStatus::new(RpcStatusCode::UNKNOWN),
+            };
+            let _ = sink
+                .fail(status)
+                .map_err(|e| error!("KvService::batch_raft send response fail"; "err" => ?e))
+                .await;
+        });
+    }
+
+    fn batch_commands(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        stream: RequestStream<BatchCommandsRequest>,
+        sink: DuplexSink<BatchCommandsResponse>,
+    ) {
+        self.handle_batch_commands(ctx, stream, sink);
+    }
+
+    fn batch_coprocessor(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        _req: BatchRequest,
+        sink: ServerStreamingSink<BatchResponse>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(batch_coprocessor));
+    }
+
+    fn snapshot(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        _: RequestStream<SnapshotChunk>,
+        sink: ClientStreamingSink<Done>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(snapshot));
+    }
+
+    fn establish_mpp_connection(
+        &mut self,
+        ctx: GrpcContext<'_>,
+        _: EstablishMppConnectionRequest,
+        sink: ServerStreamingSink<MppDataPacket>,
+    ) {
+        fail_unimplemented!(ctx, sink, stringify!(establish_mpp_connection));
+    }
+
+    grpc_handlers! {
+        kv_get(GetRequest, UnarySink<GetResponse>);
+        kv_scan(ScanRequest, UnarySink<ScanResponse>);
+        kv_prewrite(PrewriteRequest, UnarySink<PrewriteResponse>);
+        kv_pessimistic_lock(PessimisticLockRequest, UnarySink<PessimisticLockResponse>);
+        kv_pessimistic_rollback(PessimisticRollbackRequest, UnarySink<PessimisticRollbackResponse>);
+        kv_commit(CommitRequest, UnarySink<CommitResponse>);
+        kv_cleanup(CleanupRequest, UnarySink<CleanupResponse>);
+        kv_batch_get(BatchGetRequest, UnarySink<BatchGetResponse>);
+        kv_batch_rollback(BatchRollbackRequest, UnarySink<BatchRollbackResponse>);
+        kv_txn_heart_beat(TxnHeartBeatRequest, UnarySink<TxnHeartBeatResponse>);
+        kv_check_txn_status(CheckTxnStatusRequest, UnarySink<CheckTxnStatusResponse>);
+        kv_check_secondary_locks(CheckSecondaryLocksRequest, UnarySink<CheckSecondaryLocksResponse>);
+        kv_scan_lock(ScanLockRequest, UnarySink<ScanLockResponse>);
+        kv_resolve_lock(ResolveLockRequest, UnarySink<ResolveLockResponse>);
+        kv_delete_range(DeleteRangeRequest, UnarySink<DeleteRangeResponse>);
+        mvcc_get_by_key(MvccGetByKeyRequest, UnarySink<MvccGetByKeyResponse>);
+        mvcc_get_by_start_ts(MvccGetByStartTsRequest, UnarySink<MvccGetByStartTsResponse>);
+        kv_import(ImportRequest, UnarySink<ImportResponse>);
+        kv_gc(GcRequest, UnarySink<GcResponse>);
+        coprocessor(Request, UnarySink<Response>);
+        delegate_coprocessor(DelegateRequest, UnarySink<DelegateResponse>);
+        unsafe_destroy_range(UnsafeDestroyRangeRequest, UnarySink<UnsafeDestroyRangeResponse>);
+        split_region(SplitRegionRequest, UnarySink<SplitRegionResponse>);
+        read_index(ReadIndexRequest, UnarySink<ReadIndexResponse>);
+        check_leader(CheckLeaderRequest, UnarySink<CheckLeaderResponse>);
+        get_store_safe_ts(StoreSafeTsRequest, UnarySink<StoreSafeTsResponse>);
+        get_lock_wait_info(GetLockWaitInfoRequest, UnarySink<GetLockWaitInfoResponse>);
+        get_health_feedback(GetHealthFeedbackRequest, UnarySink<GetHealthFeedbackResponse>);
+        raw_get(RawGetRequest, UnarySink<RawGetResponse>);
+        raw_batch_get(RawBatchGetRequest, UnarySink<RawBatchGetResponse>);
+        raw_put(RawPutRequest, UnarySink<RawPutResponse>);
+        raw_batch_put(RawBatchPutRequest, UnarySink<RawBatchPutResponse>);
+        raw_delete(RawDeleteRequest, UnarySink<RawDeleteResponse>);
+        raw_batch_delete(RawBatchDeleteRequest, UnarySink<RawBatchDeleteResponse>);
+        raw_scan(RawScanRequest, UnarySink<RawScanResponse>);
+        raw_delete_range(RawDeleteRangeRequest, UnarySink<RawDeleteRangeResponse>);
+        raw_batch_scan(RawBatchScanRequest, UnarySink<RawBatchScanResponse>);
+        raw_get_key_ttl(RawGetKeyTtlRequest, UnarySink<RawGetKeyTtlResponse>);
+        raw_compare_and_swap(RawCasRequest, UnarySink<RawCasResponse>);
+        raw_checksum(RawChecksumRequest, UnarySink<RawChecksumResponse>);
+        register_lock_observer(RegisterLockObserverRequest, UnarySink<RegisterLockObserverResponse>);
+        check_lock_observer(CheckLockObserverRequest, UnarySink<CheckLockObserverResponse>);
+        remove_lock_observer(RemoveLockObserverRequest, UnarySink<RemoveLockObserverResponse>);
+        physical_scan_lock(PhysicalScanLockRequest, UnarySink<PhysicalScanLockResponse>);
+        raw_coprocessor(RawCoprocessorRequest, UnarySink<RawCoprocessorResponse>);
+        dispatch_mpp_task(DispatchTaskRequest, UnarySink<DispatchTaskResponse>);
+        cancel_mpp_task(CancelTaskRequest, UnarySink<CancelTaskResponse>);
+        is_alive(IsAliveRequest, UnarySink<IsAliveResponse>);
+        compact(CompactRequest, UnarySink<CompactResponse>);
     }
 }
 

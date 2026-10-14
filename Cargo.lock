@@ -2194,6 +2194,7 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "concurrency_manager",
+ "cpu-time",
  "crossbeam",
  "encryption",
  "encryption_conf_change",

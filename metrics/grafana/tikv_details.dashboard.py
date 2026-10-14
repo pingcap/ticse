@@ -3116,9 +3116,10 @@ def LocalReader() -> RowPanel:
     return layout.row_panel
 
 
-def SchedulerKeyspaceMetrics() -> RowPanel:
-    layout = Layout(title="Scheduler Keyspace Metrics")
-    selectors = ['name="sched-yatp-pool"', 'keyspace_id=~"$keyspace_id"']
+def keyspace_pool_metrics(title: str, pool_name: str, panel_prefix: str) -> Layout:
+    """Build the shared per-keyspace CPU and fairness panels for a YATP pool."""
+    layout = Layout(title=title)
+    selectors = [f'name="{pool_name}"', 'keyspace_id=~"$keyspace_id"']
     labels = ["instance", "keyspace_id"]
     prefix = "tikv_yatp_pool_keyspace_"
 
@@ -3139,12 +3140,12 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
     layout.row(
         [
             histogram(
-                "Scheduler Poll CPU Duration",
+                f"{panel_prefix} Poll CPU Duration",
                 "task_slice_cpu_duration_seconds",
                 "Thread CPU time inside each poll; includes work after an early RPC response.",
             ),
             histogram(
-                "Scheduler Task Active Wall Duration",
+                f"{panel_prefix} Task Active Wall Duration",
                 "task_active_wall_duration_seconds",
                 "Total wall time inside all polls of a completed task, including work after an early RPC response. Excludes queued and suspended time. Cancelled tasks have no completion sample; older TiKV versions do not provide this distribution.",
             ),
@@ -3153,7 +3154,7 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Scheduler CPU and Poll Wall Time Rate",
+                title=f"{panel_prefix} CPU and Poll Wall Time Rate",
                 description="CPU seconds/second measures cores consumed by task polls. Wall seconds/second measures poll occupancy, including preemption; neither includes suspended I/O time.",
                 targets=[
                     target(
@@ -3170,7 +3171,7 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
                 ],
             ),
             histogram(
-                "Scheduler Dispatch Queue Wait",
+                f"{panel_prefix} Dispatch Queue Wait",
                 "task_dispatch_wait_duration_seconds",
                 "Enqueue to worker dispatch, including the first dispatch, wakeups and cooperative requeues. Excludes suspended time and immediate repolls; available with or without fairness. Older TiKV versions fall back to fair-queue enqueue-to-pop wait.",
                 fallback_metric="fair_queue_task_slice_wait_duration_seconds",
@@ -3180,13 +3181,13 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
     layout.row(
         [
             histogram(
-                "Scheduler Fair Queue Length",
+                f"{panel_prefix} Fair Queue Length",
                 "fair_queue_length",
                 "Fairness only: per-keyspace runnable queue length sampled before each push, not an instantaneous gauge.",
                 unit=UNITS.SHORT,
             ),
             histogram(
-                "Scheduler Fair Queue Waited Slices",
+                f"{panel_prefix} Fair Queue Waited Slices",
                 "fair_queue_task_slice_waits",
                 "Fairness only: successful pool-wide pops while this slice was queued, including the same tenant.",
                 unit=UNITS.SHORT,
@@ -3196,23 +3197,53 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
     layout.row(
         [
             histogram(
-                "Scheduler Fair Scheduling Interval",
+                f"{panel_prefix} Fair Scheduling Interval",
                 "fair_queue_task_slice_schedule_interval_seconds",
                 "Fairness only: time since the later of this tenant's previous pop and this slice's enqueue; excludes idle gaps without work.",
             ),
             graph_panel(
-                title="Scheduler Registered Keyspace Groups",
+                title=f"{panel_prefix} Registered Keyspace Groups",
                 description="Registered fair-queue groups, including idle groups awaiting cleanup. Updated by periodic queue maintenance; not a count of currently runnable tenants.",
                 targets=[
                     target(
                         expr=expr_max(
                             prefix + "fair_queue_group_count",
-                            label_selectors=['name="sched-yatp-pool"'],
+                            label_selectors=[f'name="{pool_name}"'],
                             by_labels=["instance"],
                         ),
                         legend_format="{{instance}}",
                         additional_groupby=False,
                     )
+                ],
+            ),
+        ]
+    )
+    return layout
+
+
+def SchedulerKeyspaceMetrics() -> RowPanel:
+    return keyspace_pool_metrics(
+        "Scheduler Keyspace Metrics", "sched-yatp-pool", "Scheduler"
+    ).row_panel
+
+
+def GrpcKeyspaceMetrics() -> RowPanel:
+    layout = keyspace_pool_metrics("gRPC Keyspace Metrics", "grpc-fair", "gRPC")
+    layout.row(
+        [
+            graph_panel(
+                title="gRPC Pending and Running Tasks",
+                description="Pending plus running tasks, including suspended tasks; not an RPC count. The pool is initialized lazily when an RPC first needs fair execution.",
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "tikv_futurepool_pending_task_total",
+                            label_selectors=['name="grpc-fair"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                        additional_groupby=False,
+                    ),
                 ],
             ),
         ]
@@ -10974,6 +11005,7 @@ dashboard = Dashboard(
         Server(),
         # Entrance of Write and Read
         gRPC(),
+        GrpcKeyspaceMetrics(),
         Storage(),
         LocalReader(),
         # CPU and IO

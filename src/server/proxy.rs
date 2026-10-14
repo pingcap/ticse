@@ -179,13 +179,22 @@ impl Clone for Proxy {
 #[macro_export]
 macro_rules! forward_unary {
     ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident) => {{
-        let addr = $crate::server::get_target_address(&$ctx);
+        $crate::forward_unary!($proxy, $func, $ctx, $req, $resp,
+            $crate::server::get_target_address(&$ctx),
+            |client: &kvproto::tikvpb::TikvClient, task| client.spawn(task));
+    }};
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $addr:expr, $spawn:expr) => {{
+        $crate::forward_unary!($proxy, $func, $ctx, $req, $resp, $addr, $spawn, spawn);
+    }};
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $addr:expr, $spawn:expr, $dispatch:ident) => {{
+        let addr = $addr;
         if !addr.is_empty() {
-            $ctx.spawn($proxy.call_on(addr, move |client| {
+            let spawn = $spawn;
+            $ctx.$dispatch($proxy.call_on(addr, move |client| {
                 let f = paste::paste! {
                     client.[<$func _async>](&$req).unwrap()
                 };
-                client.spawn(async move {
+                spawn(client, async move {
                     let res = match f.await {
                         Ok(r) => $resp.success(r).await,
                         Err(grpcio::Error::RpcFailure(r)) => $resp.fail(r).await,
@@ -212,15 +221,59 @@ macro_rules! forward_unary {
 #[macro_export]
 macro_rules! forward_duplex {
     ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident) => {{
-        let addr = $crate::server::get_target_address(&$ctx);
+        $crate::forward_duplex!($proxy, $func, $ctx, $req, $resp,
+            $crate::server::get_target_address(&$ctx),
+            |client: &kvproto::tikvpb::TikvClient, task| client.spawn(task));
+    }};
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $addr:expr, $spawn:expr) => {{
+        let addr = $addr;
         if !addr.is_empty() {
+            let spawn = $spawn;
             $ctx.spawn($proxy.call_on(addr, move |client| {
                 let (mut forward_req, forward_resp) = client.$func().unwrap();
-                client.spawn(async move {
+                spawn(client, async move {
                     let bridge_req = async move {
                         forward_req.enhance_batch(true);
                         forward_req.send_all(&mut $req.map(|i| i.map(|i| (i, WriteFlags::default())))).await?;
                         forward_req.close().await
+                    };
+                    let bridge_resp = async move {
+                        $resp.enhance_batch(true);
+                        $resp.send_all(&mut forward_resp.map(|i| i.map(|i| (i, WriteFlags::default())))).await?;
+                        $resp.close().await
+                    };
+                    let res = futures::future::join(bridge_req, bridge_resp).await;
+                    match res {
+                        (Ok(()), Ok(())) => GRPC_PROXY_MSG_COUNTER.$func.success.inc(),
+                        (req_res, resp_res) => {
+                            debug!("forward kv rpc failed"; "request" => stringify!($func), "req_err" => ?req_res, "resp_err" => ?resp_res);
+                            GRPC_PROXY_MSG_COUNTER.$func.fail.inc();
+                        },
+                    }
+                })
+            }));
+            return;
+        }
+    }};
+    ($proxy:expr, $func:ident, $ctx:ident, $req:ident, $resp:ident, $addr:expr, $request_spawn:expr, $spawn:expr, $dispatch:ident) => {{
+        let addr = $addr;
+        if !addr.is_empty() {
+            let request_spawn = $request_spawn;
+            let spawn = $spawn;
+            $ctx.$dispatch($proxy.call_on(addr, move |client| {
+                let (mut forward_req, forward_resp) = client.$func().unwrap();
+                let (request_done, request_result) = futures::channel::oneshot::channel();
+                request_spawn(client, async move {
+                    let bridge_req = async move {
+                        forward_req.enhance_batch(true);
+                        forward_req.send_all(&mut $req.map(|i| i.map(|i| (i, WriteFlags::default())))).await?;
+                        forward_req.close().await
+                    };
+                    let _ = request_done.send(bridge_req.await);
+                });
+                spawn(client, async move {
+                    let bridge_req = async move {
+                        request_result.await.unwrap_or(Err(grpcio::Error::RemoteStopped))
                     };
                     let bridge_resp = async move {
                         $resp.enhance_batch(true);

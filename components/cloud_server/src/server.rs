@@ -60,7 +60,10 @@ use super::{
     raft_client::{ConnectionBuilder, RaftClient},
     transport::ServerTransport,
 };
-use crate::{RaftKv, service::KvService};
+use crate::{
+    RaftKv,
+    service::{KvService, create_request_decoder_service},
+};
 
 const LOAD_STATISTICS_SLOTS: usize = 4;
 const LOAD_STATISTICS_INTERVAL: Duration = Duration::from_millis(100);
@@ -255,7 +258,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         let builder = {
             let mut sb = ServerBuilder::new(Arc::clone(&env))
                 .channel_args(channel_args)
-                .register_service(create_tikv(kv_service))
+                .register_service(create_tikv(kv_service.clone()))
+                .register_service(create_request_decoder_service(kv_service, cfg.clone()))
                 .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)

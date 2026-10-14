@@ -38,6 +38,7 @@ cloud = { workspace = true }
 cloud_encryption = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
+cpu-time = { workspace = true }
 crossbeam = { workspace = true }
 encryption = { workspace = true }
 encryption_conf_change = { workspace = true }

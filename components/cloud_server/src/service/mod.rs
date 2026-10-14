@@ -4,9 +4,12 @@
 mod batch;
 pub mod diagnostics;
 mod kv;
+mod request_decoder;
+mod rpc_context;
 mod sst_service;
 
 pub use kv::Service as KvService;
+pub use request_decoder::create_request_decoder_service;
 pub use sst_service::ImportSstService;
 
 pub use self::diagnostics::Service as DiagnosticsService;
