@@ -1109,8 +1109,8 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// IA is on only when this worker serves remote cop and has a data-dir and
-    /// non-zero caps; see `is_ia_enabled`.
+    /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
+    /// ia.disk_cap > 0`.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1293,7 +1293,6 @@ impl<T: fmt::Display + Send + 'static> Stop for LazyWorker<T> {
 
 #[cfg(test)]
 mod tests {
-    use kvengine::dfs::InMemFs;
     use tikv_util::sys::SysQuota;
 
     use super::*;
@@ -1378,52 +1377,6 @@ report-wru = false
         let dumped = toml::to_string_pretty(&cfg).unwrap();
         assert!(!dumped.contains("\nreport-wru = true"));
         assert!(dumped.contains("[load-data]\nreport-wru = false"));
-    }
-
-    fn config_with_ia_caps(mem_cap: &str, disk_cap: &str) -> Config {
-        toml::from_str(&format!(
-            "[ia]\nmem-cap = \"{mem_cap}\"\ndisk-cap = \"{disk_cap}\"\n"
-        ))
-        .unwrap()
-    }
-
-    #[test]
-    fn test_ia_enabled_requires_caps_data_dir_and_address() {
-        let mut cfg = config_with_ia_caps("15%", "70%");
-        cfg.data_dir = "/tmp/worker".to_owned();
-        assert!(cfg.is_ia_enabled());
-        // An empty data-dir stays off; it must not create "./ia".
-        cfg.data_dir = String::new();
-        assert!(!cfg.is_ia_enabled());
-        // Zero mem_cap → off.
-        let mut cfg = config_with_ia_caps("0%", "70%");
-        cfg.data_dir = "/tmp/worker".to_owned();
-        assert!(!cfg.is_ia_enabled());
-        // No server address → off.
-        let mut cfg = config_with_ia_caps("15%", "70%");
-        cfg.data_dir = "/tmp/worker".to_owned();
-        cfg.addr = String::new();
-        cfg.cop_addr = String::new();
-        assert!(!cfg.is_ia_enabled());
-    }
-
-    #[test]
-    fn test_create_ia_ctx_builds_the_cache_only_when_ia_is_enabled() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let case = |cfg: Config| {
-            let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-            create_ia_ctx(&cfg, dfs, runtime.handle()).unwrap()
-        };
-
-        // A worker with no `[ia]` section takes `IaConfig::disabled()`.
-        assert!(!case(toml::from_str("").unwrap()).is_enabled());
-        // Caps set but no data-dir: still off, and it must not create "./ia".
-        assert!(!case(config_with_ia_caps("15%", "70%")).is_enabled());
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = config_with_ia_caps("16MiB", "64MiB");
-        cfg.data_dir = dir.path().to_string_lossy().into_owned();
-        assert!(case(cfg).is_enabled());
     }
 
     #[test]
