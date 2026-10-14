@@ -3895,6 +3895,7 @@ pub struct RegionExportState {
     pub exported_index: u64,
     pub dependency_objects: ::protobuf::RepeatedField<FileDependency>,
     pub end_segment_id: u64,
+    pub version: RegionExportStateVersion,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -4013,6 +4014,21 @@ impl RegionExportState {
     pub fn set_end_segment_id(&mut self, v: u64) {
         self.end_segment_id = v;
     }
+
+    // .rfpb.RegionExportStateVersion version = 8;
+
+
+    pub fn get_version(&self) -> RegionExportStateVersion {
+        self.version
+    }
+    pub fn clear_version(&mut self) {
+        self.version = RegionExportStateVersion::Unspecified;
+    }
+
+    // Param is passed by value, moved
+    pub fn set_version(&mut self, v: RegionExportStateVersion) {
+        self.version = v;
+    }
 }
 
 impl ::protobuf::Message for RegionExportState {
@@ -4061,6 +4077,9 @@ impl ::protobuf::Message for RegionExportState {
                     let tmp = is.read_uint64()?;
                     self.end_segment_id = tmp;
                 },
+                8 => {
+                    ::protobuf::rt::read_proto3_enum_with_unknown_fields_into(wire_type, is, &mut self.version, 8, &mut self.unknown_fields)?
+                },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
                 },
@@ -4090,6 +4109,9 @@ impl ::protobuf::Message for RegionExportState {
         if self.end_segment_id != 0 {
             my_size += ::protobuf::rt::value_size(5, self.end_segment_id, ::protobuf::wire_format::WireTypeVarint);
         }
+        if self.version != RegionExportStateVersion::Unspecified {
+            my_size += ::protobuf::rt::enum_size(8, self.version);
+        }
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -4114,6 +4136,9 @@ impl ::protobuf::Message for RegionExportState {
         };
         if self.end_segment_id != 0 {
             os.write_uint64(5, self.end_segment_id)?;
+        }
+        if self.version != RegionExportStateVersion::Unspecified {
+            os.write_enum(8, self.version.value())?;
         }
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
@@ -4182,6 +4207,11 @@ impl ::protobuf::Message for RegionExportState {
                     |m: &RegionExportState| { &m.end_segment_id },
                     |m: &mut RegionExportState| { &mut m.end_segment_id },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeEnum<RegionExportStateVersion>>(
+                    "version",
+                    |m: &RegionExportState| { &m.version },
+                    |m: &mut RegionExportState| { &mut m.version },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<RegionExportState>(
                     "RegionExportState",
                     fields,
@@ -4209,6 +4239,7 @@ impl ::protobuf::Clear for RegionExportState {
         self.exported_index = 0;
         self.dependency_objects.clear();
         self.end_segment_id = 0;
+        self.version = RegionExportStateVersion::Unspecified;
         self.unknown_fields.clear();
     }
 }
@@ -4223,6 +4254,7 @@ impl ::protobuf::PbPrint for RegionExportState {
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", buf);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", buf);
         ::protobuf::PbPrint::fmt(&self.end_segment_id, "end_segment_id", buf);
+        ::protobuf::PbPrint::fmt(&self.version, "version", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -4238,6 +4270,7 @@ impl ::std::fmt::Debug for RegionExportState {
         ::protobuf::PbPrint::fmt(&self.exported_index, "exported_index", &mut s);
         ::protobuf::PbPrint::fmt(&self.dependency_objects, "dependency_objects", &mut s);
         ::protobuf::PbPrint::fmt(&self.end_segment_id, "end_segment_id", &mut s);
+        ::protobuf::PbPrint::fmt(&self.version, "version", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -7135,6 +7168,72 @@ impl ::protobuf::reflect::ProtobufValue for RegionExport {
     }
 }
 
+#[derive(Clone,PartialEq,Eq,Debug,Hash)]
+pub enum RegionExportStateVersion {
+    Unspecified = 0,
+    V1 = 1,
+}
+
+impl ::protobuf::ProtobufEnum for RegionExportStateVersion {
+    fn value(&self) -> i32 {
+        *self as i32
+    }
+
+    fn from_i32(value: i32) -> ::std::option::Option<RegionExportStateVersion> {
+        match value {
+            0 => ::std::option::Option::Some(RegionExportStateVersion::Unspecified),
+            1 => ::std::option::Option::Some(RegionExportStateVersion::V1),
+            _ => ::std::option::Option::None
+        }
+    }
+
+    fn values() -> &'static [Self] {
+        static values: &'static [RegionExportStateVersion] = &[
+            RegionExportStateVersion::Unspecified,
+            RegionExportStateVersion::V1,
+        ];
+        values
+    }
+
+    fn enum_descriptor_static() -> &'static ::protobuf::reflect::EnumDescriptor {
+        static mut descriptor: ::protobuf::lazy::Lazy<::protobuf::reflect::EnumDescriptor> = ::protobuf::lazy::Lazy {
+            lock: ::protobuf::lazy::ONCE_INIT,
+            ptr: 0 as *const ::protobuf::reflect::EnumDescriptor,
+        };
+        unsafe {
+            descriptor.get(|| {
+                ::protobuf::reflect::EnumDescriptor::new("RegionExportStateVersion", file_descriptor_proto())
+            })
+        }
+    }
+}
+
+impl ::std::marker::Copy for RegionExportStateVersion {
+}
+
+impl ::protobuf::PbPrint for RegionExportStateVersion {
+    fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
+        use std::fmt::Write;
+        if *self == RegionExportStateVersion::default() {
+            return;
+        }
+        ::protobuf::push_field_start(name, buf);
+        write!(buf, "{:?}", self).unwrap();
+    }
+}
+
+impl ::std::default::Default for RegionExportStateVersion {
+    fn default() -> Self {
+        RegionExportStateVersion::Unspecified
+    }
+}
+
+impl ::protobuf::reflect::ProtobufValue for RegionExportStateVersion {
+    fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
+        ::protobuf::reflect::ProtobufValueRef::Enum(self.descriptor())
+    }
+}
+
 static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x0fchangeset.proto\x12\x04rfpb\"]\n\tChangeSet\x12\x12\n\x08epoch_id\
     \x18\x01\x20\x01(\rB\0\x12\x19\n\x0fdelayed_epoches\x18\x03\x20\x01(\rB\
@@ -7183,18 +7282,19 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     y\x12\t\n\x03key\x18\x01(\r\x12%\n\x05value\x18\x02(\x0b2\x18.rfpb.KeySp\
     aceBackupMeta:\x028\x01:\0\"K\n\x0eFileDependency\x12\x13\n\tfile_type\
     \x18\x01\x20\x01(\rB\0\x12\x11\n\x07file_id\x18\x02\x20\x01(\x04B\0\x12\
-    \x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xcb\x01\n\x11RegionExportSt\
+    \x0f\n\x05index\x18\x03\x20\x01(\x04B\0:\0\"\xfe\x01\n\x11RegionExportSt\
     ate\x121\n\x10initial_snapshot\x18\x01\x20\x01(\x0b2\x15.rfpb.InitialSna\
     pshotB\0\x12\x19\n\x0fbase_segment_id\x18\x02\x20\x01(\x04B\0\x12\x18\n\
     \x0eexported_index\x18\x03\x20\x01(\x04B\0\x122\n\x12dependency_objects\
     \x18\x04\x20\x03(\x0b2\x14.rfpb.FileDependencyB\0\x12\x18\n\x0eend_segme\
-    nt_id\x18\x05\x20\x01(\x04B\0:\0\"=\n\x0fInitialSnapshot\x12\x0f\n\x05in\
-    dex\x18\x01\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x02\x20\x01(\
-    \x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\x01\
-    \x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\n\
-    \x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01(\
-    \rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04d\
-    ata\x18\x06\x20\x01(\x0cB\0:\0\"\x82\x01\n\x18RaftEntrySegmentDataFile\
+    nt_id\x18\x05\x20\x01(\x04B\0\x121\n\x07version\x18\x08\x20\x01(\x0e2\
+    \x1e.rfpb.RegionExportStateVersionB\0:\0\"=\n\x0fInitialSnapshot\x12\x0f\
+    \n\x05index\x18\x01\x20\x01(\x04B\0\x12\x17\n\rsnapshot_data\x18\x02\x20\
+    \x01(\x0cB\0:\0\"\x8b\x01\n\x0fRaftEntryRecord\x12\x13\n\tregion_id\x18\
+    \x01\x20\x01(\x04B\0\x12\x0f\n\x05index\x18\x02\x20\x01(\x04B\0\x12\x0e\
+    \n\x04term\x18\x03\x20\x01(\x04B\0\x12\x14\n\nentry_type\x18\x04\x20\x01\
+    (\rB\0\x12\x1a\n\x10proposal_context\x18\x05\x20\x01(\rB\0\x12\x0e\n\x04\
+    data\x18\x06\x20\x01(\x0cB\0:\0\"\x82\x01\n\x18RaftEntrySegmentDataFile\
     \x12\x0c\n\x02id\x18\x01\x20\x01(\x04B\0\x12\x1a\n\x10compression_type\
     \x18\x02\x20\x01(\rB\0\x12:\n\rregion_blocks\x18\x03\x20\x03(\x0b2!.rfpb\
     .RaftEntrySegmentRegionBlockB\0:\0\"n\n\x1bRaftEntrySegmentRegionBlock\
@@ -7218,7 +7318,9 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     ort\x12\x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_versio\
     n\x18\x02\x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\
     \x12\x11\n\x07end_key\x18\x04\x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\
-    \x20\x01(\x0b2\x17.rfpb.RegionExportStateB\0:\0B\0b\x06proto3\
+    \x20\x01(\x0b2\x17.rfpb.RegionExportStateB\0:\0*5\n\x18RegionExportState\
+    Version\x12\x0f\n\x0bUnspecified\x10\0\x12\x06\n\x02V1\x10\x01\x1a\0B\0b\
+    \x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

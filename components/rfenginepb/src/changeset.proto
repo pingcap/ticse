@@ -113,6 +113,15 @@ message FileDependency {
     uint64 index = 3;
 }
 
+// Bump only when older gossip readers must explicitly skip the state because
+// they cannot safely interpret it. Adding backward-compatible fields keeps the
+// version. Keep versions in ascending order.
+enum RegionExportStateVersion {
+    // Legacy states without an explicit version.
+    Unspecified = 0;
+    V1 = 1;
+}
+
 // Raft-group-scoped export state. Its storage or message envelope supplies the
 // Region identity.
 message RegionExportState {
@@ -122,6 +131,7 @@ message RegionExportState {
     repeated FileDependency dependency_objects = 4;
     uint64 end_segment_id = 5;
     reserved 6, 7;
+    RegionExportStateVersion version = 8;
 }
 
 // Opaque snapshot selected by its Raft log index.

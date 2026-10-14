@@ -533,6 +533,9 @@ Per-Region committed-log export.
 - Data files precede segment metadata. Upload retries reuse encoded bytes and
   object IDs. Completion releases the Store publication slot independently of
   Peer installation. No entry data is retained between publications.
+- Export-state versions gate gossip compatibility only, preserving local state
+  and its GC fence when a peer sends a future version. Compatible field additions
+  keep the version; a bump requires older gossip readers to skip the state.
 - Rfstore retains the existing `RegionExportState` join, gossip, and backup
   contract. Publication gossip carries progress independently of leader transfer.
   A target that missed gossip can re-export under its local GC fence; transfer

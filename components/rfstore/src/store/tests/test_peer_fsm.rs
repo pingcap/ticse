@@ -59,6 +59,55 @@ fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
     build_test_env_with_region_and_role(cfg, initial_region(1, 1, 1), metapb::PeerRole::Voter)
 }
 
+#[test]
+fn test_future_export_state_gossip_preserves_local_state_and_leader_transfer() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, mut ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let control = export_control::ExportControl::default().transition(true);
+    let meta = fsm.peer.mut_store().shard_meta.as_mut().unwrap();
+    meta.set_property(export_control::EXPORT_CONTROL_KEY, &control.encode());
+    let mut snapshot = rfenginepb::InitialSnapshot::new();
+    snapshot.index = 42;
+    snapshot.snapshot_data = crate::store::peer_storage::encode_snap_data(
+        fsm.peer.region(),
+        &fsm.peer
+            .get_store()
+            .shard_meta
+            .as_ref()
+            .unwrap()
+            .to_change_set(),
+    )
+    .to_vec();
+    let mut state = rfenginepb::RegionExportState::new();
+    state.set_initial_snapshot(snapshot);
+    state.exported_index = 42;
+    state.mut_unknown_fields().add_varint(8, 127);
+    let mut data = worker::RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
+    data.extend_from_slice(&state.write_to_bytes().unwrap());
+
+    fsm.peer.raft_group.raft.leader_id = 2;
+    fsm.peer.raft_group.raft.msgs.clear();
+    let mut msg = raft_proto::eraftpb::Message::new();
+    msg.set_from(2);
+    // Gossip skips unsupported progress before it can affect the local GC fence.
+    let fence = fsm.peer.export_fence(None);
+    fsm.peer
+        .on_raft_log_export_state(&mut ctx, &data, &mut fsm.export);
+    assert!(export_state::current_export_state(&ctx, fsm.peer.peer_id()).is_none());
+    assert_eq!(fsm.peer.export_fence(None), fence);
+
+    // Leader transfer proceeds independently of export-state gossip.
+    fsm.peer.execute_transfer_leader(&msg);
+
+    let messages = &fsm.peer.raft_group.raft.msgs;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].get_msg_type(), MessageType::MsgTransferLeader);
+    assert_eq!(messages[0].to, 2);
+    assert!(export_state::current_export_state(&ctx, fsm.peer.peer_id()).is_none());
+    mark_shutdown();
+}
+
 fn build_cold_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
     build_cold_test_env_with_local_role(cfg, metapb::PeerRole::Voter)
 }

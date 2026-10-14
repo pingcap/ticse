@@ -10,8 +10,8 @@ use kvproto::{
     metapb::Region,
     raft_serverpb::{ExtraMessage, ExtraMessageType},
 };
-use protobuf::Message;
-use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState};
+use protobuf::{Message, ProtobufEnum};
+use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState, RegionExportStateVersion};
 use tikv_util::{callback::Callback, error};
 
 use super::{
@@ -298,9 +298,7 @@ impl Peer {
         data: &[u8],
         export: &mut ExportContext,
     ) {
-        let Ok(state) = protobuf::parse_from_bytes::<RegionExportState>(
-            &data[RAFT_LOG_EXPORT_STATE_PREFIX.len()..],
-        ) else {
+        let Some(state) = decode_raft_log_export_state(data) else {
             return;
         };
         if !self.export_control().is_running() {
@@ -418,11 +416,40 @@ pub(crate) fn restore_export_state(
 }
 
 fn encode_raft_log_export_state(state: &RegionExportState) -> Vec<u8> {
-    let state = state.write_to_bytes().unwrap();
+    let state = encode_export_state(state);
     let mut data = Vec::with_capacity(RAFT_LOG_EXPORT_STATE_PREFIX.len() + state.len());
     data.extend_from_slice(RAFT_LOG_EXPORT_STATE_PREFIX);
     data.extend_from_slice(&state);
     data
+}
+
+/// Decode peer gossip, skipping versions this reader cannot interpret.
+fn decode_raft_log_export_state(data: &[u8]) -> Option<RegionExportState> {
+    let state: RegionExportState =
+        protobuf::parse_from_bytes(&data[RAFT_LOG_EXPORT_STATE_PREFIX.len()..]).ok()?;
+    let latest = RegionExportStateVersion::values().last().unwrap().value() as u64;
+    let supported = state.version.value() as u64 <= latest
+        && state
+            .get_unknown_fields()
+            .get(8)
+            .is_none_or(|values| values.varint.iter().all(|version| *version <= latest));
+    supported.then_some(state)
+}
+
+/// Stamp unversioned states at the shared persistence and send boundary.
+/// Preserve explicit versions, including future enum values in unknown fields.
+fn encode_export_state(state: &RegionExportState) -> Vec<u8> {
+    if state.version != RegionExportStateVersion::Unspecified
+        || state
+            .get_unknown_fields()
+            .get(8)
+            .is_some_and(|values| !values.varint.is_empty())
+    {
+        return state.write_to_bytes().unwrap();
+    }
+    let mut state = state.clone();
+    state.set_version(*RegionExportStateVersion::values().last().unwrap());
+    state.write_to_bytes().unwrap()
 }
 
 /// The incremental contribution of one completed publication.
@@ -566,7 +593,7 @@ pub(crate) fn write_export_state(
         region.id,
         keyspace_id,
         RAFT_LOG_EXPORT_STATE_KEY,
-        &state.write_to_bytes().unwrap(),
+        &encode_export_state(state),
     );
 }
 
@@ -581,4 +608,50 @@ fn apply_export_state(
     let timer = NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS.start_timer();
     raft.apply(&wb);
     timer.observe_duration();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_export_state_gossip_skips_future_versions() {
+        for version in [0, 1, 2, 127, u64::MAX] {
+            let mut state = RegionExportState::new();
+            state.exported_index = 42;
+            state.mut_unknown_fields().add_varint(8, version);
+            let data = encode_raft_log_export_state(&state);
+            assert_eq!(decode_raft_log_export_state(&data).is_some(), version <= 1);
+        }
+    }
+
+    #[test]
+    fn test_export_state_writes_version_to_storage_and_messages() {
+        let mut region = kvproto::metapb::Region::new();
+        region.id = 1;
+        for version in [0, 1, 127] {
+            // Parsing a future enum value stores it in protobuf unknown fields.
+            let mut state: RegionExportState =
+                protobuf::parse_from_bytes(&[0x40, version]).unwrap();
+            state.exported_index = 42;
+            let original = state.write_to_bytes().unwrap();
+
+            let mut wb = rfengine::WriteBatch::new();
+            write_export_state(&mut wb, 2, &region, &state);
+            let persisted = wb.get_state(2, RAFT_LOG_EXPORT_STATE_KEY).unwrap();
+            let message = encode_raft_log_export_state(&state);
+            assert_eq!(persisted, &message[RAFT_LOG_EXPORT_STATE_PREFIX.len()..]);
+
+            if version == 0 {
+                let decoded: RegionExportState = protobuf::parse_from_bytes(persisted).unwrap();
+                assert_eq!(decoded.version, RegionExportStateVersion::V1);
+                assert_eq!(decoded.exported_index, 42);
+            } else {
+                assert_eq!(persisted, original);
+            }
+            // Storage decoding retains future versions; compatibility gates gossip only.
+            assert!(decode_export_state(persisted).is_some());
+            assert_eq!(state.write_to_bytes().unwrap(), original);
+        }
+    }
 }
