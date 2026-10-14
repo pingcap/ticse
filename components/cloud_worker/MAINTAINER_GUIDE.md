@@ -186,17 +186,10 @@ IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
   `data_dir` is set, and IA mem/disk caps are non-zero.
 - This avoids IA overhead when the worker is not serving cop requests.
-- `ia-segment-store=memory` selects a bounded code-memory main store at restart;
-  `disk` remains the default. Memory mode requires positive static queue caps
-  and an absolute `ia.disk-cap`. The main target retains its FIFO meaning.
-  Requests, segment backing (including readers after eviction), and download/
-  normalization buffers share runtime `MemoryLimiter` admission. Only block
-  and metadata caches are reserved upfront. Queue targets may exceed the shared
-  budget; pressure reclaims cache references, skips prefetch, or rejects demand
-  reads with retryable memory errors. Accounting bounds admitted payload and
-  request estimates, not total RSS or untracked decoder/network allocations.
-  Metadata and other worker state still use disk; this mode bypasses segment
-  IO, and does not provide a wholly disk-independent worker.
+- `ia-segment-store=memory` takes effect at restart (`disk` is the default),
+  requiring positive static queue targets and an absolute `ia.disk-cap`.
+  Requests and segments share a budget, not an RSS limit; metadata uses disk.
+  See [IA memory accounting](../kvengine/MAINTAINER_GUIDE.md#23-storage-class-and-infrequent-access-ia-tier).
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch

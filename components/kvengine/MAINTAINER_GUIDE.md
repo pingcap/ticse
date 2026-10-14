@@ -1567,22 +1567,11 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
-- Worker memory segment storage uses the same small/main FIFO queues with
-  synchronous main-store publication/removal. A shared backing reservation
-  follows every `Bytes` slice and reader through promotion and eviction.
-  Its capacity includes both queue targets plus one largest legal incoming
-  item, so filling both queues does not prevent insertion-driven eviction.
-  A worker-supplied memory limiter additionally shares actual payload admission
-  with requests: source and normalization buffers reserve before GET, and the
-  normalized backing keeps its charge until the last reader drops. Cache
-  admission leaves bounded demand headroom within that shared budget. Demand
-  reads reclaim FIFO references once, then bypass full cache admission or fail
-  fast if memory remains pinned. Speculative prefetch skips instead of reclaiming.
-  Queue targets are not summed into a startup reservation. Memory FIFO queues
-  grow with entries; eager ghost history is capped at 1/64 of effective cache
-  capacity. Reads that cannot fit both source and backing fail before eviction.
-  Main residence does not imply disk
-  backing for mmap/cache validity. These capacities require restart.
+- Memory segments share the worker's request budget; backing stays charged until
+  the last reader drops, including after eviction. Reserve source/copy space
+  before GET; pressure reclaims cache or rejects reads, while prefetch skips.
+  FIFO metadata allocation is bounded independently of queue targets. Main-store
+  publication/removal is synchronous; main residence does not imply disk backing.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the
