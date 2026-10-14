@@ -453,11 +453,15 @@ enum WorkerSnapshot {
     Ia,
     IaBlob,
     IaEncrypted,
+    IaMemory,
 }
 
 impl WorkerSnapshot {
     fn uses_ia(self) -> bool {
-        matches!(self, Self::Ia | Self::IaBlob | Self::IaEncrypted)
+        matches!(
+            self,
+            Self::Ia | Self::IaBlob | Self::IaEncrypted | Self::IaMemory
+        )
     }
 }
 
@@ -522,6 +526,9 @@ impl WorkerHttpFixture {
             ia_segment_size: 4096,
             ..Default::default()
         };
+        if storage == WorkerSnapshot::IaMemory {
+            options.ia_segment_store = cloud_worker::IaSegmentStore::Memory;
+        }
         options.coprocessor_fairness.enabled = fairness;
         options.coprocessor_fairness.max_tasks_per_keyspace = 2;
         if !storage.uses_ia() {
@@ -1436,7 +1443,74 @@ fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
 
 #[test]
 fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
-    check_http_worker_cancel_during_ia_read(true, tikv::coprocessor::REQ_TYPE_ANALYZE);
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::with_execution(
+            fairness,
+            WorkerSnapshot::IaMemory,
+            2,
+            1,
+            tikv::coprocessor::REQ_TYPE_ANALYZE,
+        );
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(1000);
+        // Fill the real shared quota only after snapshot preparation. Analyze
+        // reads cold SST blocks during execution, without DAG prefetch.
+        let guard = FailpointGuard::new()
+            .cfg("ia_memory_reserve_full", "off")
+            .cfg_callback("worker_cop_before_execute", || {
+                fail::cfg("ia_memory_reserve_full", "return").unwrap();
+            });
+        let sync_reads = kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
+        let timeouts = remote_cop_failures("process_timeout");
+        let threshold = fixture
+            .cluster
+            .tikv_worker_configs()
+            .values()
+            .next()
+            .unwrap()
+            .memory_upper_threshold
+            .as_memory_size() as f64
+            / 2.0;
+        let request = fixture.send(1);
+        must_wait(
+            || worker_gauge("tikv_worker_memory_limiter_current_used") > threshold,
+            5,
+            || "IA execution did not exhaust the shared quota".to_owned(),
+        );
+        let (status, body) = fixture.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), request)
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
+        assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+        must_wait(
+            || worker_gauge("tikv_worker_memory_limiter_current_used") == 0.0,
+            5,
+            || "timed-out memory waiter retained quota".to_owned(),
+        );
+        drop(guard);
+        fixture.requests[0]
+            .0
+            .mut_context()
+            .set_max_execution_duration_ms(30_000);
+        let response = fixture.finish(fixture.send(1));
+        assert!(
+            response
+                .get_exec_details_v2()
+                .get_scan_detail_v2()
+                .get_ia_remote_read_segment_count()
+                > 0
+        );
+        assert_eq!(
+            kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(),
+            sync_reads
+        );
+    }
 }
 
 #[test]

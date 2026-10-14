@@ -184,6 +184,39 @@ fn test_open_for_sst_with_tiny_meta_matches() {
     let segment_offsets_u64: Vec<u64> = segment_offsets.iter().copied().map(u64::from).collect();
     assert_eq!(ia_file.segment_offsets, segment_offsets_u64);
     assert_eq!(ia_file.segment_offsets, ia_with_tiny.segment_offsets);
+    // Opening must reject an impossible budget before any SST iterator exists,
+    // whether boundaries come from tiny metadata or are rebuilt locally.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut options = IaManagerOptionsBuilder::default()
+        .capacity(crate::ia::util::IaCapacity::MemoryCap(1024_u64.into()))
+        .bounded_memory_store()
+        .segment_size(1)
+        .build()
+        .unwrap();
+    options.memory_limiter = Some(tikv_util::memory::MemoryLimiter::new(2, None));
+    let manager = IaManager::new(
+        options,
+        engine.fs.clone(),
+        None,
+        runtime.handle().clone().into(),
+    )
+    .unwrap();
+    for tiny in [
+        crate::table::tiny_meta::TypedTinyMeta::None,
+        crate::table::tiny_meta::TypedTinyMeta::Sst(sst_tiny_meta),
+    ] {
+        assert!(matches!(
+            IaFile::open_with_tiny_meta(
+                t.id(),
+                &crate::FileMeta::from_table(&kvenginepb::TableCreate::default()),
+                ia_file.table_meta_file().clone(),
+                manager.clone(),
+                &tiny,
+                true
+            ),
+            Err(crate::table::Error::SegmentMemoryCapacityExceeded { .. })
+        ));
+    }
 }
 
 #[test]

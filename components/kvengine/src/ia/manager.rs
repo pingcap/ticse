@@ -795,9 +795,11 @@ impl IaManagerCore {
         self.memory_pressure.load(Ordering::Relaxed)
     }
 
-    fn check_memory_pressure(&self, bytes: u64) -> Result<()> {
-        if self.memory_pressure() {
-            return Err(Error::MemoryLimitExceeded(bytes));
+    /// Reject segments that cannot fit even in an otherwise idle budget.
+    /// IA files validate this during opening, before infallible SST iteration.
+    pub fn check_memory_read_size(&self, bytes: u64) -> Result<()> {
+        if let Some(budget) = &self.memory_budget {
+            budget.check_read_size(bytes)?;
         }
         Ok(())
     }
@@ -820,15 +822,9 @@ impl IaManagerCore {
     ) -> Result<(Bytes, RemoteSegmentReservation)> {
         // A source buffer and normalized backing must coexist. Reject an
         // impossible admission before either reservation can evict useful data.
-        if let Some(budget) = &self.memory_budget {
-            budget.check_read_size(ident.size())?;
-        }
-        self.check_memory_pressure(ident.size())?;
-        let permit = self.acquire_concurrency_permit(keyspace_id).await;
-        if deadline.is_some_and(|d| d.check().is_err()) {
-            return Err(Error::DeadlineExceeded(format!(
-                "acquire concurrency permit timeout: {ident}"
-            )));
+        self.check_memory_read_size(ident.size())?;
+        if prefetch && self.memory_pressure() {
+            return Err(Error::MemoryLimitExceeded(ident.size()));
         }
 
         // Throttle before reserving remote-read memory so rate-limit waits do
@@ -847,23 +843,29 @@ impl IaManagerCore {
 
         // Reserve before IO; memory backing retains the charge through reader
         // release, while disk mode transfers its permit to the InMem segment.
-        self.check_memory_pressure(ident.size())?;
         let reservation = if let Some(budget) = &self.memory_budget {
             RemoteSegmentReservation::Memory(
-                budget.reserve_read(ident, prefetch, &self.fifo).await?,
+                budget
+                    .reserve_read(ident, prefetch, deadline, &self.fifo)
+                    .await?,
             )
         } else {
             RemoteSegmentReservation::Disk(self.acquire_remote_read_memory(ident).await?)
         };
-        // Keep the same deadline semantics as `acquire_concurrency_permit`: the
-        // wait itself is not wrapped in a timeout; callers observe deadline
-        // expiration at the next checkpoint after the permit is acquired.
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "acquire remote read memory timeout: {ident}"
             )));
         }
-        self.check_memory_pressure(ident.size())?;
+        let permit = self.acquire_concurrency_permit(keyspace_id).await;
+        if deadline.is_some_and(|d| d.check().is_err()) {
+            return Err(Error::DeadlineExceeded(format!(
+                "acquire concurrency permit timeout: {ident}"
+            )));
+        }
+        if prefetch && self.memory_pressure() {
+            return Err(Error::MemoryLimitExceeded(ident.size()));
+        }
         let opts = dfs::Options::default()
             .with_type(ftype)
             .with_start_off(ident.start_off)
@@ -1096,6 +1098,30 @@ impl IaManagerCore {
         let handle = read_at.segment_handle.unwrap();
         debug!("get segment handle"; "ident" => ?ident, "ftype" => ?ftype, "handle" => ?handle);
         Ok(handle)
+    }
+
+    /// Prepare a whole-file segment before execution. Snapshot preparation is
+    /// not abortable, so use its existing quota-wait deadline for admission.
+    pub async fn prepare_segment(
+        &self,
+        ident: FileSegmentIdent,
+        ftype: FileType,
+        dfs: &dyn Dfs,
+        charge_ia_remote_read: bool,
+        wait_timeout: Duration,
+    ) -> Result<SegmentHandle> {
+        let mut read = ReadAt::new(&mut [], ident.start_off, true);
+        self.read_segment(
+            ident,
+            ftype,
+            None,
+            Some(Deadline::from_now(wait_timeout)),
+            &mut read,
+            Some(dfs),
+            charge_ia_remote_read,
+        )
+        .await?;
+        Ok(read.segment_handle.unwrap())
     }
 
     pub async fn acquire_concurrency_permit(
@@ -1685,90 +1711,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_impossible_memory_read_preserves_cache() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let fs = Arc::new(InMemFs::new());
-        let budget = MemoryLimiter::new(6, None);
-        let mut opts = IaManagerOptionsBuilder::default()
-            .capacity(IaCapacity::Manual {
-                small_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 4,
-                },
-                main_queue: QueueOptions {
-                    paths: vec![],
-                    cap: 4,
-                },
-            })
-            .bounded_memory_store()
-            .segment_size(1)
-            .dfs_concurrency(1, 1)
-            .build()
-            .unwrap();
-        opts.memory_limiter = Some(budget.clone());
-        let mgr = IaManager::new(opts, fs.clone(), None, rt.handle().clone().into()).unwrap();
-        rt.block_on(async {
-            let cached = FileSegmentIdent::new(1, 0, 2);
-            fs.create(1, Bytes::from_static(b"xx"), Options::default())
-                .await
-                .unwrap();
-            let mut out = [0; 2];
-            mgr.read_segment(
-                cached,
-                FileType::Sst,
-                None,
-                None,
-                &mut ReadAt::new(&mut out, 0, false),
-                None,
-                true,
-            )
-            .await
-            .unwrap();
-            mgr.fifo.flush_tasks().await.unwrap();
-            assert_eq!(budget.used(), 2);
-            // Four bytes are legal under small=4, but source + destination
-            // can never fit the six-byte shared pool, even when empty.
-            let mut out = [0; 4];
-            let result = mgr
-                .read_segment(
-                    FileSegmentIdent::new(2, 0, 4),
-                    FileType::Sst,
-                    None,
-                    None,
-                    &mut ReadAt::new(&mut out, 0, false),
-                    None,
-                    true,
-                )
-                .await;
-            assert!(matches!(
-                result,
-                Err(Error::SegmentMemoryCapacityExceeded {
-                    required: 8,
-                    capacity: 6
-                })
-            ));
-            // Speculative reads remain best effort even for permanent limits.
-            mgr.read_segment(
-                FileSegmentIdent::new(2, 0, 4),
-                FileType::Sst,
-                None,
-                None,
-                &mut ReadAt::new(&mut [], 0, false),
-                None,
-                true,
-            )
-            .await
-            .unwrap();
-            assert_eq!(budget.used(), 2);
-            assert!(
-                mgr.segments.contains(cached),
-                "an impossible read evicted the unrelated cache; budget now {}",
-                budget.used()
-            );
-        });
-    }
-
-    #[test]
     fn test_memory_store_shared_budget_reclaims_and_keeps_pinned_bytes_charged() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
@@ -1982,7 +1924,7 @@ pub mod tests {
 
                 // Concurrent prefetch/demand reads retain admission and cleanup
                 // guarantees while sharing the reclaimed capacity.
-                let results = futures::future::join_all((91..=128).map(|id| {
+                futures::future::join_all((91..=128).map(|id| {
                     let mgr = &mgr;
                     async move {
                         mgr.prefetch_segment(
@@ -1995,80 +1937,19 @@ pub mod tests {
                         )
                         .await
                         .unwrap();
-                        match read(mgr, id).await {
-                            Ok(()) => true,
-                            Err(Error::MemoryLimitExceeded(_)) => false,
-                            Err(err) => panic!("unexpected read error: {:?}", err),
-                        }
+                        tokio::time::timeout(Duration::from_secs(5), read(mgr, id))
+                            .await
+                            .unwrap()
+                            .unwrap();
                     }
                 }))
                 .await;
-                assert!(results.into_iter().any(|ok| ok));
                 assert!(budget.used() <= budget.capacity());
                 assert_eq!(mgr.loading_segments.len(), 0);
             });
             drop(mgr);
             assert_eq!(budget.used(), 0);
         }
-    }
-
-    #[test]
-    fn test_memory_store_reserves_copy_before_get_and_recovers_after_pressure() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fs = Arc::new(InMemFs::new());
-        let budget = MemoryLimiter::new(6, None);
-        let mgr = memory_store_manager_with_budget(&runtime, fs.clone(), budget.clone());
-        runtime.block_on(async {
-            let request = budget.acquire(5).unwrap();
-            let ident = FileSegmentIdent::new(1, 0, 1);
-            // The missing object would fail with an IO error if GET were issued.
-            let mut buf = [0];
-            let result = mgr
-                .read_segment(
-                    ident,
-                    FileType::Sst,
-                    None,
-                    None,
-                    &mut ReadAt::new(&mut buf, 0, false),
-                    None,
-                    true,
-                )
-                .await;
-            assert!(matches!(result, Err(Error::MemoryLimitExceeded(1))));
-            assert_eq!(budget.used(), 5);
-            mgr.read_segment(
-                ident,
-                FileType::Sst,
-                None,
-                None,
-                &mut ReadAt::new(&mut [], 0, false),
-                None,
-                true,
-            )
-            .await
-            .unwrap();
-            assert_eq!(budget.used(), 5);
-            assert!(!mgr.segments.contains(ident));
-            drop(request);
-            fs.create(1, Bytes::from_static(b"x"), Options::default())
-                .await
-                .unwrap();
-            mgr.read_segment(
-                ident,
-                FileType::Sst,
-                None,
-                None,
-                &mut ReadAt::new(&mut buf, 0, false),
-                None,
-                true,
-            )
-            .await
-            .unwrap();
-            assert_eq!(buf, [b'x']);
-            assert_eq!(budget.used(), 1);
-            mgr.reclaim_memory(1).await.unwrap();
-            assert_eq!(budget.used(), 0);
-        });
     }
 
     #[test]
@@ -2166,16 +2047,26 @@ pub mod tests {
                     .unwrap();
                     assert_eq!(mgr.remote_read_total_bytes_consumed(), consumed);
                 }
-                let result = mgr
-                    .get_segment_handle(ident, FileType::Sst, None, true)
-                    .await;
-                if id <= 15 {
-                    pinned.push(result.unwrap());
-                    if id > 14 {
-                        assert!(!mgr.segments.contains(ident));
-                    }
-                } else {
-                    assert!(matches!(result, Err(Error::MemoryLimitExceeded(1))));
+                let mut read = Box::pin(mgr.get_segment_handle(ident, FileType::Sst, None, true));
+                if id == 16 {
+                    tokio::time::timeout(Duration::from_millis(100), &mut read)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(budget.used(), 15);
+                    assert_eq!(
+                        mgr.dfs_concurrency.available_permits(),
+                        mgr.opts.dfs_concurrency
+                    );
+                    drop(pinned.pop());
+                }
+                pinned.push(
+                    tokio::time::timeout(Duration::from_secs(5), read)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+                if id >= 15 {
+                    assert!(!mgr.segments.contains(ident));
                 }
             }
             assert_eq!(budget.used(), 15);
@@ -2265,7 +2156,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_memory_rejections_release_loading_entries() {
+    fn test_cancelled_memory_waits_release_loading_entries() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let mgr = memory_store_manager(&runtime, Arc::new(InMemFs::new()));
         let budget = mgr.opts.memory_limiter.as_ref().unwrap();
@@ -2273,7 +2164,8 @@ pub mod tests {
         runtime.block_on(async {
             for id in 1..=128 {
                 let mut read = ReadAt::new(&mut [], 0, true);
-                assert!(matches!(
+                tikv_util::deadline::timeout_at(
+                    Deadline::from_now(Duration::from_millis(10)),
                     mgr.read_segment(
                         FileSegmentIdent::new(id, 0, 1),
                         FileType::Sst,
@@ -2281,18 +2173,34 @@ pub mod tests {
                         None,
                         &mut read,
                         None,
-                        true
-                    )
-                    .await,
-                    Err(Error::MemoryLimitExceeded(2))
-                ));
+                        true,
+                    ),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(budget.used(), budget.capacity());
+                assert_eq!(
+                    mgr.dfs_concurrency.available_permits(),
+                    mgr.opts.dfs_concurrency
+                );
             }
+            assert!(matches!(
+                mgr.prepare_segment(
+                    FileSegmentIdent::new(129, 0, 1),
+                    FileType::Sst,
+                    mgr.fs.as_ref(),
+                    true,
+                    Duration::from_millis(10),
+                )
+                .await,
+                Err(Error::MemoryLimitExceeded(_))
+            ));
         });
         drop(occupied);
         assert_eq!(
             mgr.loading_segments.len(),
             0,
-            "completed rejected reads must release per-ident bookkeeping"
+            "cancelled reads must release per-ident bookkeeping"
         );
     }
 
@@ -2317,8 +2225,8 @@ pub mod tests {
             mgr.fifo.flush_tasks().await.unwrap();
             mgr.set_memory_pressure(true);
 
-            // Hits remain available, while prefetch skips and demand misses
-            // fail before taking a download reservation.
+            // Hits remain available, prefetch skips, and admitted demand
+            // reads finish without retaining new cache entries.
             drop(
                 mgr.get_segment_handle(cached, FileType::Sst, None, true)
                     .await
@@ -2334,11 +2242,11 @@ pub mod tests {
             )
             .await
             .unwrap();
-            assert!(matches!(
+            drop(
                 mgr.get_segment_handle(missing, FileType::Sst, None, true)
-                    .await,
-                Err(Error::MemoryLimitExceeded(1))
-            ));
+                    .await
+                    .unwrap(),
+            );
             assert!(!mgr.segments.contains(missing));
             assert_eq!(budget.used(), 1);
             assert_eq!(mgr.loading_segments.len(), 0);

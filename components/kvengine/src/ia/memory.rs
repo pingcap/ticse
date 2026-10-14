@@ -1,7 +1,13 @@
 // Copyright 2026 PingCAP, Inc.
 
+use std::time::Duration;
+
 use bytes::Bytes;
-use tikv_util::memory::{MemoryLimiter, MemoryLimiterGuard};
+use tikv_util::{
+    deadline::Deadline,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
+    retry::sleep_async,
+};
 
 use crate::{
     ia::{queue::S3FifoHandle, types::FileSegmentIdent},
@@ -13,7 +19,7 @@ use crate::{
 pub struct SegmentMemoryBudget {
     shared: MemoryLimiter,
     retention_limit: u64,
-    prefetch_reclaim: tokio::sync::Mutex<()>,
+    reclaim: tokio::sync::Mutex<()>,
 }
 
 impl SegmentMemoryBudget {
@@ -31,7 +37,7 @@ impl SegmentMemoryBudget {
         Ok(Self {
             retention_limit: shared.capacity() - headroom,
             shared,
-            prefetch_reclaim: tokio::sync::Mutex::new(()),
+            reclaim: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -51,14 +57,24 @@ impl SegmentMemoryBudget {
         Ok(())
     }
 
-    /// Reclaim once before GET. Only one prefetch may reclaim at a time;
-    /// others skip under pressure. Demand can also bypass cache retention.
+    /// Reclaim before GET; prefetch skips if admission is unavailable. Demand
+    /// waits without holding IO permits and is cancelled with its caller.
     pub async fn reserve_read(
         &self,
         ident: FileSegmentIdent,
         prefetch: bool,
+        deadline: Option<Deadline>,
         fifo: &S3FifoHandle,
     ) -> Result<SegmentReadReservation> {
+        let occupy_budget = || {
+            fail::fail_point!("ia_memory_reserve_full", |_| {
+                self.shared
+                    .acquire(self.shared.capacity().saturating_sub(self.shared.used()))
+                    .ok()
+            });
+            None
+        };
+        let _occupied: Option<MemoryLimiterGuard> = occupy_budget();
         let bytes = ident.size();
         self.check_read_size(bytes)?;
         // Only this read's source buffer is excluded from the retention
@@ -70,37 +86,33 @@ impl SegmentMemoryBudget {
             .capacity()
             .min(self.retention_limit.saturating_add(bytes));
         let acquire = || self.shared.acquire_with_limit(bytes * 2, limit);
-        let (memory, cached) = match acquire() {
-            Ok(guard) => (guard, true),
-            Err(exceeded) => {
-                // Avoid a fanout of speculative eviction passes. The guard is
-                // released on cancellation too; demand never waits for it.
-                let _prefetch_reclaim = if prefetch {
-                    Some(
-                        self.prefetch_reclaim
-                            .try_lock()
-                            .map_err(|_| Error::MemoryLimitExceeded(exceeded))?,
-                    )
-                } else {
-                    None
-                };
+        let (memory, cached) = loop {
+            let exceeded = match acquire() {
+                Ok(guard) => break (guard, true),
+                Err(exceeded) => exceeded,
+            };
+            // Serialize bounded eviction passes, including demand retries.
+            // A cancelled waiter holds no budget or eviction ownership.
+            if let Ok(_reclaim) = self.reclaim.try_lock() {
                 fifo.reclaim_memory(MemoryReclaim {
                     limiter: self.shared.clone(),
                     target_used: limit - bytes * 2,
                     incoming: Some(ident),
                 })
                 .await?;
-                match acquire() {
-                    Ok(guard) => (guard, true),
-                    Err(_) if !prefetch => (
-                        self.shared
-                            .acquire(bytes * 2)
-                            .map_err(Error::MemoryLimitExceeded)?,
-                        false,
-                    ),
-                    Err(exceeded) => return Err(Error::MemoryLimitExceeded(exceeded)),
+                if let Ok(guard) = acquire() {
+                    break (guard, true);
                 }
             }
+            if prefetch || deadline.is_some_and(|d| d.check().is_err()) {
+                return Err(Error::MemoryLimitExceeded(exceeded));
+            }
+            if let Ok(guard) = self.shared.acquire(bytes * 2) {
+                break (guard, false);
+            }
+            // Request guards and pinned readers share this counter. Recheck
+            // after either can release it, even if no cache entry was evictable.
+            sleep_async(Duration::from_millis(50)).await;
         };
         crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
         Ok(SegmentReadReservation {

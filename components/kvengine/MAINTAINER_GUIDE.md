@@ -1567,18 +1567,13 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
-- Memory segments stay in one map across small/main promotion; FIFO controls
-  residency, while [memory admission](src/ia/memory.rs) uses the worker's single
-  usage counter. Retention leaves source/copy headroom for one segment, independent
-  of IO concurrency. Reads reclaim once before GET; only one prefetch reclaims at
-  a time, while demand may bypass retention. Bounded pressure eviction chooses
-  the incoming queue and preserves small-queue promotion and ghost history.
-  Backing stays charged through reader release; FIFO metadata is also bounded.
-  A worker-local RSS pressure flag stops new memory-store downloads (prefetch
-  skips, demand misses return retryable memory admission errors). Cache hits
-  remain readable. Downloads completing under pressure bypass retention;
-  periodic worker reclamation reuses the bounded FIFO scan without waiting
-  for pinned readers. Disk-backed managers ignore this flag.
+- Memory segments share the worker's usage counter through the last reader's
+  release; FIFO eviction alone may not free quota. Retention leaves source/copy
+  headroom for one segment, independent of IO concurrency.
+  Prefetch skips under pressure; admitted demand waits for quota until its
+  caller cancels it. Resource rejection must stay outside infallible SST
+  iterators. RSS pressure rejects new worker requests and bypasses retention
+  for completing downloads. Disk-backed managers ignore the RSS flag.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

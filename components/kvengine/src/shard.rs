@@ -602,11 +602,12 @@ impl Shard {
                     let ident = FileSegmentIdent::new(*id, 0, fm.l0_size as u64);
                     if ia_mgr.is_segment_cached(ident) {
                         let handle = ia_mgr
-                            .get_segment_handle(
+                            .prepare_segment(
                                 ident,
                                 fm.file_type,
-                                Some(ctx.dfs.deref()),
+                                ctx.dfs.deref(),
                                 charge_ia_remote_read,
+                                ctx.strict_file_memory_quota_wait_timeout,
                             )
                             .await?;
                         Some(handle.into_inner())
@@ -901,7 +902,13 @@ impl Shard {
                     // Cache the whole file as a segment.
                     let ident = FileSegmentIdent::new(id, 0, fm.l0_size as u64);
                     let handle = ia_mgr
-                        .get_segment_handle(ident, fm.file_type, Some(fs), charge_ia_remote_read)
+                        .prepare_segment(
+                            ident,
+                            fm.file_type,
+                            fs,
+                            charge_ia_remote_read,
+                            strict_file_memory_quota_wait_timeout,
+                        )
                         .await;
                     handle
                         .map(|handle| handle.into_inner())
