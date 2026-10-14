@@ -38748,7 +38748,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "IA Resident Segment Bytes",
+          "title": "IA Segment Memory Cache",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -38896,7 +38896,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "IA Main Cache",
+          "title": "IA Segment Disk Cache",
           "tooltip": {
             "msResolution": true,
             "shared": true,

@@ -272,6 +272,8 @@ impl SnapAccess {
         let mut admission = memory_limiter.acquire(tables_size as u64);
         if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
             if tables_size as u64 <= memory_limiter.capacity() {
+                // Evict cache entries through FIFO before retrying admission;
+                // backing held by active readers remains charged until released.
                 manager.reclaim_memory(*exceeded).await?;
                 admission = memory_limiter.acquire(tables_size as u64);
             }

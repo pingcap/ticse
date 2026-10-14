@@ -6501,7 +6501,7 @@ def IA() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="IA Resident Segment Bytes",
+                title="IA Segment Memory Cache",
                 description="Resident segment map bytes: small queue and pending disk writes in disk mode; small and main queues in memory mode. The small queue target is not a total memory limit.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
@@ -6520,7 +6520,7 @@ def IA() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="IA Main Cache",
+                title="IA Segment Disk Cache",
                 description="Logical main queue bytes for disk or memory segment storage, compared with the configured target. Memory backing retained by readers after eviction is shown separately under Cloud Worker Service.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
