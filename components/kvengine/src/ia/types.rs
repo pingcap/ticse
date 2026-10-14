@@ -133,83 +133,8 @@ impl FileSegmentData {
     }
 }
 
-/// Tracks download reservations, including completed but unreceived results.
-pub(crate) struct SegmentReadReservation {
-    bytes: u64,
-    _source: tikv_util::memory::MemoryLimiterGuard,
-    backing: Option<tikv_util::memory::MemoryLimiterGuard>,
-}
-
-impl SegmentReadReservation {
-    pub(crate) fn new(
-        bytes: u64,
-        source: tikv_util::memory::MemoryLimiterGuard,
-        backing: tikv_util::memory::MemoryLimiterGuard,
-    ) -> Self {
-        crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
-        Self {
-            bytes,
-            _source: source,
-            backing: Some(backing),
-        }
-    }
-
-    pub(crate) fn take_backing(&mut self) -> tikv_util::memory::MemoryLimiterGuard {
-        self.backing.take().unwrap()
-    }
-}
-
-impl Drop for SegmentReadReservation {
-    fn drop(&mut self) {
-        crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.sub(self.bytes as i64);
-    }
-}
-
-/// Owns a segment payload reservation through every clone, slice and reader.
-/// Queue removal releases only its reference, never a reader's reservation.
-pub(crate) struct SegmentBytesOwner {
-    data: Box<[u8]>,
-    _permit: OwnedSemaphorePermit,
-    _budget: tikv_util::memory::MemoryLimiterGuard,
-    gauge: prometheus::IntGauge,
-}
-
-impl SegmentBytesOwner {
-    pub(crate) fn wrap(
-        data: Bytes,
-        permit: OwnedSemaphorePermit,
-        budget: tikv_util::memory::MemoryLimiterGuard,
-        cache: bool,
-    ) -> Bytes {
-        let gauge = crate::metrics::ENGINE_IA_MEMORY_STORE_BACKING_BYTES
-            .with_label_values(&[if cache { "cache" } else { "transient" }]);
-        gauge.add(data.len() as i64);
-        // Vec::from reuses uniquely owned Bytes storage where possible. Shrink
-        // to an exact segment allocation so a slice cannot pin a larger object.
-        let data = Vec::from(data).into_boxed_slice();
-        Bytes::from_owner(Self {
-            data,
-            _permit: permit,
-            _budget: budget,
-            gauge,
-        })
-    }
-}
-
-impl AsRef<[u8]> for SegmentBytesOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-impl Drop for SegmentBytesOwner {
-    fn drop(&mut self) {
-        self.gauge.sub(self.data.len() as i64);
-    }
-}
-
-/// Small-queue bytes. Disk mode keeps its read permit here; bounded memory
-/// mode keeps the reservation in the Bytes backing through promotion.
+/// Resident segment bytes. Disk mode keeps its read permit until persistence;
+/// memory mode keeps the charge in Bytes backing through reader release.
 pub struct InMemSegmentData {
     data: Bytes,
     _memory_permit: Option<OwnedSemaphorePermit>,
@@ -506,58 +431,6 @@ mod tests {
             drop(holder);
             assert_eq!(map.len(), 0);
         });
-    }
-
-    #[test]
-    fn test_memory_store_releases_quota_after_last_reader() {
-        use crate::ia::util::{LocalMemoryStore, LocalStore};
-
-        let quota = Arc::new(tokio::sync::Semaphore::new(8));
-        let source = Bytes::from(vec![7; 1024]);
-        let data = SegmentBytesOwner::wrap(
-            source.slice(100..104),
-            quota.clone().try_acquire_many_owned(4).unwrap(),
-            tikv_util::memory::MemoryLimiter::new(4, None)
-                .acquire(4)
-                .unwrap(),
-            true,
-        );
-        let store = Arc::new(LocalMemoryStore::default());
-        store.save(1, "segment", data.clone()).unwrap();
-        let reader = store.handle(1, "segment").unwrap().unwrap();
-        let slice = store.read(1, "segment", 1, 3).unwrap().unwrap();
-        assert_eq!(&slice[..], &[7, 7]);
-        drop(data);
-
-        // Replacing the map entry cannot release an earlier reader's backing.
-        let replacement = SegmentBytesOwner::wrap(
-            Bytes::from_static(b"next"),
-            quota.clone().try_acquire_many_owned(4).unwrap(),
-            tikv_util::memory::MemoryLimiter::new(4, None)
-                .acquire(4)
-                .unwrap(),
-            true,
-        );
-        store.save(1, "segment", replacement).unwrap();
-        assert_eq!(quota.available_permits(), 0);
-        let worker_store = store.clone();
-        std::thread::spawn(move || {
-            let mut buf = [0; 4];
-            worker_store
-                .read_at(1, "segment", &mut buf, 0)
-                .unwrap()
-                .unwrap();
-            assert_eq!(&buf, b"next");
-            worker_store.remove(1, "segment").unwrap().unwrap();
-        })
-        .join()
-        .unwrap();
-        assert_eq!(quota.available_permits(), 4);
-        assert!(store.read(1, "segment", 0, 4).unwrap().is_none());
-        drop(reader);
-        assert_eq!(quota.available_permits(), 4);
-        drop(slice);
-        assert_eq!(quota.available_permits(), 8);
     }
 
     #[test]

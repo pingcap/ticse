@@ -1300,7 +1300,7 @@ impl Config {
             return Ok(0);
         }
         let opts = self.ia_manager_options()?;
-        opts.memory_store_capacity()
+        opts.validate_memory_store()
             .map_err(|err| err.to_string())?;
         // Payload and request bytes share runtime admission. Only the independent
         // metadata cache is reserved upfront, in addition to the block cache.

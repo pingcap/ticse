@@ -24,6 +24,7 @@ use crate::ia::debug::*;
 use crate::{
     ia::{
         manager::SegmentDataContext,
+        memory::MemoryReclaim,
         types::{FileSegmentData, FileSegmentIdent},
     },
     metrics::ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE,
@@ -32,6 +33,9 @@ use crate::{
 
 // Limit blocking-task fanout during a large capacity trim.
 const MAIN_STORE_REMOVE_BATCH_SIZE: usize = 1024;
+// Pinned readers may prevent any release. Bound each pressure pass so cache
+// hits and other FIFO work are not starved while admission fails fast.
+const MEMORY_RECLAIM_MAX_STEPS: usize = 1024;
 
 /// A simple wrapper for `S3Fifo`.
 pub(crate) struct S3FifoHandle {
@@ -115,12 +119,11 @@ impl S3FifoHandle {
         Ok(())
     }
 
-    /// Drop entries up to the requested logical byte count (rounded to whole
-    /// segments), even if readers pin backing.
-    pub(crate) async fn reclaim_memory(&self, bytes: u64) -> Result<()> {
+    /// Run one bounded eviction pass against actual charged usage.
+    pub(crate) async fn reclaim_memory(&self, target: MemoryReclaim) -> Result<()> {
         let (done, wait) = tokio::sync::oneshot::channel();
         self.task_tx
-            .send(FifoTask::ReclaimMemory { bytes, done })
+            .send(FifoTask::ReclaimMemory { target, done })
             .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))?;
         wait.await
             .map_err(|e| Error::IaMgr(format!("reclaim memory: {e}")))
@@ -172,7 +175,7 @@ enum FifoTask {
     },
     TrimToCapacity,
     ReclaimMemory {
-        bytes: u64,
+        target: MemoryReclaim,
         done: tokio::sync::oneshot::Sender<()>,
     },
     FinishRestore(Arc<AtomicBool>),
@@ -197,9 +200,9 @@ impl fmt::Debug for FifoTask {
                 .field("insert_main", insert_main)
                 .finish(),
             FifoTask::TrimToCapacity => f.debug_struct("TrimToCapacity").finish(),
-            FifoTask::ReclaimMemory { bytes, .. } => f
+            FifoTask::ReclaimMemory { target, .. } => f
                 .debug_struct("ReclaimMemory")
-                .field("bytes", bytes)
+                .field("target", target)
                 .finish(),
             FifoTask::FinishRestore(_) => f.debug_struct("FinishRestore").finish(),
             FifoTask::SavedToMainStore(ident, _) => f
@@ -268,8 +271,8 @@ impl S3Fifo {
                     debug!("read"; "ident" => %ident, "pos" => ?pos);
                 }
                 FifoTask::TrimToCapacity => self.trim_to_capacity(),
-                FifoTask::ReclaimMemory { bytes, done } => {
-                    self.reclaim_memory(bytes);
+                FifoTask::ReclaimMemory { target, done } => {
+                    self.reclaim_memory(target, &done);
                     let _ = done.send(());
                 }
                 FifoTask::FinishRestore(ready) => ready.store(true, Ordering::Release),
@@ -323,7 +326,11 @@ impl S3Fifo {
                 return;
             }
             Some(FileSegmentData::InMem(data)) => {
-                self.spawn_save_to_main_store(ident, data.bytes().clone());
+                // Memory mode changes queue membership only; one map owns all
+                // resident bytes in both small and main queues.
+                if !self.segment_data_ctx.bounded_memory_store {
+                    self.spawn_save_to_main_store(ident, data.bytes().clone());
+                }
             }
             Some(FileSegmentData::InStore) => {
                 // Restored files still need insertion and trimming to reclaim disk.
@@ -341,22 +348,30 @@ impl S3Fifo {
         self.trim_main_queue();
     }
 
-    fn reclaim_memory(&mut self, mut bytes: u64) {
+    fn reclaim_memory(&mut self, target: MemoryReclaim, done: &tokio::sync::oneshot::Sender<()>) {
         assert!(self.segment_data_ctx.bounded_memory_store);
         let mut removals = Vec::new();
-        while bytes > 0 {
+        let mut remaining = MEMORY_RECLAIM_MAX_STEPS;
+        while remaining > 0 {
+            if target.satisfied() || done.is_closed() {
+                break;
+            }
             let item = self
                 .queue_state
                 .main_queue
-                .pop_with_zero_freq()
-                .or_else(|| self.queue_state.small_queue.pop_with_zero_freq());
+                .pop_with_zero_freq_bounded(&mut remaining)
+                .or_else(|| {
+                    self.queue_state
+                        .small_queue
+                        .pop_with_zero_freq_bounded(&mut remaining)
+                });
             let Some((ident, _)) = item else {
                 break;
             };
-            bytes = bytes.saturating_sub(ident.size());
             self.evict_item(ident, &mut removals);
+            // Memory entries have no store copy or asynchronous removal.
+            debug_assert!(removals.is_empty());
         }
-        self.spawn_remove_from_main_store_batch(removals);
         crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
             .set(self.queue_state.main_queue_total_size());
     }
@@ -416,14 +431,6 @@ impl S3Fifo {
         if idents.is_empty() {
             return;
         }
-        if self.segment_data_ctx.bounded_memory_store {
-            for ident in idents {
-                self.segment_data_ctx
-                    .remove_from_main_store(ident)
-                    .expect("memory store removal cannot fail");
-            }
-            return;
-        }
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         self.runtime.spawn_blocking(move || {
@@ -451,15 +458,6 @@ impl S3Fifo {
     }
 
     fn spawn_save_to_main_store(&self, ident: FileSegmentIdent, bytes: Bytes) {
-        if self.segment_data_ctx.bounded_memory_store {
-            // Serialize publication and removal with FIFO. No blocking IO or
-            // pending save payloads are needed for this backend.
-            self.segment_data_ctx
-                .save_to_main_store(ident, bytes)
-                .expect("memory store save cannot fail");
-            self.post_move_item_to_store(ident);
-            return;
-        }
         let task_counter = self.task_counter.clone();
         let ctx = self.segment_data_ctx.clone();
         let task_tx = self.task_tx.clone();
@@ -640,7 +638,18 @@ impl Queue {
     /// Pop item with `freq == 0`. Other items will decrease freq and push to
     /// queue again.
     fn pop_with_zero_freq(&mut self) -> Option<(FileSegmentIdent, QueueItemMeta)> {
-        while let Some(ident) = self.queue.pop_front() {
+        let mut remaining = usize::MAX;
+        self.pop_with_zero_freq_bounded(&mut remaining)
+    }
+
+    // Count examined entries, including hot entries rotated back into the queue.
+    fn pop_with_zero_freq_bounded(
+        &mut self,
+        remaining: &mut usize,
+    ) -> Option<(FileSegmentIdent, QueueItemMeta)> {
+        while *remaining > 0 {
+            let ident = self.queue.pop_front()?;
+            *remaining -= 1;
             let item = self.items.get(&ident).unwrap();
             if item.freq() > 0 {
                 item.freq_desc();

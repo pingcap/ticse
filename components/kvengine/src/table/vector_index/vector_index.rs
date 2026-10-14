@@ -1618,16 +1618,11 @@ mod tests {
                         }
                     }
                 }
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !matches!(
-                        mgr.segment_cached_position(hot),
-                        FileSegmentPosition::InStore
-                    ) {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
+                mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
+                assert!(matches!(
+                    (memory_store, mgr.segment_cached_position(hot)),
+                    (true, FileSegmentPosition::InMem) | (false, FileSegmentPosition::InStore)
+                ));
                 // Keep the actual segment backing in a minimal index object; no
                 // search is needed to exercise cache ownership and invalidation.
                 let index_data = Arc::new(super::IndexData {

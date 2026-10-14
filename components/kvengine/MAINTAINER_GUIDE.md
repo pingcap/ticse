@@ -1567,11 +1567,11 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
-- Memory segments share the worker's request budget; backing stays charged until
-  the last reader drops, including after eviction. Reserve source/copy space
-  before GET; pressure reclaims cache or rejects reads, while prefetch skips.
-  FIFO metadata allocation is bounded independently of queue targets. Main-store
-  publication/removal is synchronous; main residence does not imply disk backing.
+- Memory segments stay in one map across small/main promotion; FIFO controls
+  residency, while [memory admission](src/ia/memory.rs) uses the worker's single
+  usage counter. Its retention waterline leaves demand headroom independently
+  of queue targets. Reads reclaim once before GET, then cache or bypass. Backing
+  stays charged through reader release; FIFO metadata uses a bounded budget.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the
