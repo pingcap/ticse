@@ -188,7 +188,16 @@ IA enablement (conceptual):
 - This avoids IA overhead when the worker is not serving cop requests.
 - `ia-segment-store=memory` takes effect at restart (`disk` is the default),
   requiring positive static queue targets and an absolute `ia.disk-cap`.
-  Requests and segments share a budget, not an RSS limit; metadata uses disk.
+  Requests and segments share an accounting budget; metadata uses disk.
+  Memory mode also samples process RSS against `memory-upper-threshold`, using
+  a worker-local pressure flag so embedded workers do not overwrite TiKV's
+  global high water. Sampling runs independently of heap dumping. High pressure
+  rejects HTTP Copr before body collection, decode and execution, and drops
+  body/permit waiters on their next pressure check (one-second interval).
+  One observer submits bounded FIFO reclamation, waits up to one second, then
+  sleeps one second before resampling. Reader-held backing remains charged;
+  RSS recovery reopens admission. This is sampled pressure relief, not a hard
+  bound on concurrent allocations or container memory usage.
   See [IA memory accounting](../kvengine/MAINTAINER_GUIDE.md#23-storage-class-and-infrequent-access-ia-tier).
 
 --------------------------------------------------------------------------

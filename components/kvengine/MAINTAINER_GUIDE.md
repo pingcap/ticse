@@ -1572,6 +1572,11 @@ Why:
   usage counter. Its retention waterline leaves demand headroom independently
   of queue targets. Reads reclaim once before GET, then cache or bypass. Backing
   stays charged through reader release; FIFO metadata uses a bounded budget.
+  A worker-local RSS pressure flag stops new memory-store downloads (prefetch
+  skips, demand misses return retryable memory admission errors). Cache hits
+  remain readable. Downloads completing under pressure bypass retention;
+  periodic worker reclamation reuses the bounded FIFO scan without waiting
+  for pinned readers. Disk-backed managers ignore this flag.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

@@ -71,7 +71,7 @@ use tikv_util::{
     memory::MemoryLimiter,
     shutdown_runtimes,
     sys::{
-        SysQuota,
+        SysQuota, get_global_memory_usage, record_global_memory_usage,
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     time::Instant,
@@ -506,6 +506,7 @@ fn start_server_impl(
         strict_file_memory_quota,
         strict_file_memory_quota_wait_timeout,
     });
+    let memory_pressure_observer = spawn_memory_pressure_observer(&ctx);
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
 
@@ -574,6 +575,7 @@ fn start_server_impl(
     }
 
     let svc_handles = ServiceHandles {
+        memory_pressure_observer,
         io_capacity_observer: cloud_server::spawn_io_capacity_observer(
             ctx.dfs.get_runtime(),
             ctx.config.io_capacity.enabled,
@@ -592,6 +594,9 @@ fn start_server_impl(
 }
 
 fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: bool) {
+    if let Some(observer) = svc_handles.memory_pressure_observer {
+        observer.abort();
+    }
     if let Some(observer) = svc_handles.io_capacity_observer {
         observer.abort();
     }
@@ -676,6 +681,41 @@ fn create_ia_ctx(
     } else {
         Ok(IaCtx::disabled(&config.ia))
     }
+}
+
+// Keep RSS sampling independent of heap dump/upload latency. One task owns
+// pressure reclamation, so rejected requests never enqueue FIFO scans.
+fn spawn_memory_pressure_observer(ctx: &server::Context) -> Option<tokio::task::JoinHandle<()>> {
+    if ctx.config.ia_segment_store != IaSegmentStore::Memory {
+        return None;
+    }
+    let IaCtx::Enabled(manager, _) = &ctx.ia_ctx else {
+        return None;
+    };
+    let manager = manager.clone();
+    let high_water = ctx.config.memory_upper_threshold.as_memory_size();
+    let segment_size = ctx.config.ia.segment_size as u64;
+    // Do not register a process-global threshold: embedded workers can share a
+    // process with TiKV instances whose high-water configuration differs.
+    record_global_memory_usage();
+    manager.set_memory_pressure(get_global_memory_usage() >= high_water);
+    Some(ctx.thread_pool.spawn(async move {
+        loop {
+            record_global_memory_usage();
+            let usage = get_global_memory_usage();
+            manager.set_memory_pressure(usage >= high_water);
+            if usage >= high_water {
+                // Leave room for one segment when exactly at the threshold.
+                // FIFO work is bounded and reader-held bytes remain charged.
+                let bytes = usage.saturating_sub(high_water).max(segment_size);
+                let _ = tokio::time::timeout(Duration::from_secs(1), manager.reclaim_memory(bytes))
+                    .await;
+            }
+            // Always wait after reclaiming before sampling again, even if the
+            // runtime was busy. Never catch up with a burst of stale RSS scans.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }))
 }
 
 fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
@@ -1319,6 +1359,7 @@ impl Config {
 }
 
 struct ServiceHandles {
+    memory_pressure_observer: Option<tokio::task::JoinHandle<()>>,
     io_capacity_observer: Option<tokio::task::JoinHandle<()>>,
     coprocessor_pool: Option<coprocessor_pool::CoprocessorPool>,
     rep_handle: Option<thread::JoinHandle<()>>,
