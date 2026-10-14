@@ -472,6 +472,8 @@ async fn reserve_memory_and_open_inputs(
         }
         None => None,
     };
+    // The same estimate with the opened inputs. The guard below takes only the
+    // difference from `lower_bound`, so the two guards together hold `measured`.
     let measured = compaction_reservation(
         comp_req,
         max_inflight_upload_size,
