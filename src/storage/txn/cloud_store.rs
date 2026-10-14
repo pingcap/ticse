@@ -1110,6 +1110,22 @@ impl IterRescheduler {
     }
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanTestEvent {
+    BeforeLockRange,
+    BeforeLockKey,
+    AfterLockCached,
+    AfterLockRange,
+    AfterWriteRange,
+    BeforeWriteNext,
+}
+
+// Instance-local callbacks let unit tests interleave real writes with reads
+// without global failpoints or scheduler-dependent timing.
+#[cfg(test)]
+type ScanTestHook = std::sync::Arc<dyn Fn(ScanTestEvent, &read::Iterator) + Send + Sync>;
+
 /// Iterates over the locks whose values a snapshot read may read through.
 ///
 /// A new iterator is invalid until `begin_scan` positions it. `begin_scan` and
@@ -1130,6 +1146,8 @@ struct LockReadThroughIter {
     load_commit_ts: bool,
     current_value: Option<ValueEntry>,
     rescheduler: IterRescheduler,
+    #[cfg(test)]
+    test_hook: Option<ScanTestHook>,
 }
 
 impl LockReadThroughIter {
@@ -1150,6 +1168,8 @@ impl LockReadThroughIter {
             load_commit_ts: false,
             current_value: None,
             rescheduler,
+            #[cfg(test)]
+            test_hook: None,
         }
     }
 
@@ -1205,6 +1225,10 @@ impl LockReadThroughIter {
     ) -> mvcc::Result<()> {
         self.stop();
         self.load_commit_ts = load_commit_ts;
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(ScanTestEvent::BeforeLockRange, &self.iter);
+        }
         fail::fail_point!("cloud_store_before_lock_scan");
         if self.iter.set_range(lower_bound, upper_bound).await {
             statistics.lock.seek += 1;
@@ -1265,6 +1289,10 @@ impl LockReadThroughIter {
     ) -> mvcc::Result<()> {
         self.current_value = None;
         while self.iter.valid() {
+            #[cfg(test)]
+            if let Some(hook) = &self.test_hook {
+                hook(ScanTestEvent::BeforeLockKey, &self.iter);
+            }
             self.rescheduler.may_yield(self.scanned_entries()).await;
             let action = check_current_lock(
                 &mut self.iter,
@@ -1382,6 +1410,10 @@ impl LockScanner {
                 .await?;
             total_cached_size = next_cached_size;
             cached_read_through_locks.push_back((raw_key, entry));
+            #[cfg(test)]
+            if let Some(hook) = &iter.test_hook {
+                hook(ScanTestEvent::AfterLockCached, &iter.iter);
+            }
         }
 
         self.cached_read_through_locks = cached_read_through_locks;
@@ -1475,6 +1507,8 @@ pub struct CloudStoreScanner {
     met_newer_ts_data: NewerTsCheckState,
     load_commit_ts: bool,
     rescheduler: IterRescheduler,
+    #[cfg(test)]
+    test_hook: Option<ScanTestHook>,
 }
 
 impl CloudStoreScanner {
@@ -1530,6 +1564,8 @@ impl CloudStoreScanner {
             },
             load_commit_ts,
             rescheduler: IterRescheduler::new(fair_cpu_checkpoint_entries),
+            #[cfg(test)]
+            test_hook: None,
         })
     }
 
@@ -1546,6 +1582,13 @@ impl CloudStoreScanner {
                 &mut self.met_newer_ts_data,
             )
             .await?;
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(
+                ScanTestEvent::AfterLockRange,
+                &self.lock_scanner.read_through_iter.iter,
+            );
+        }
         fail::fail_point!("cloud_store_after_lock_scan");
         if self
             .iter
@@ -1556,6 +1599,10 @@ impl CloudStoreScanner {
         } else {
             fail::fail_point!("cloud_store_write_cursor_reused");
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(ScanTestEvent::AfterWriteRange, &self.iter);
+        }
         // Positioning can discover a newer version before the first next().
         if self.iter.met_newer_ts() {
             mark_met_newer_ts_data(&mut self.met_newer_ts_data);
@@ -1565,6 +1612,10 @@ impl CloudStoreScanner {
 
     #[maybe_async::both]
     async fn write_iter_next(&mut self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(ScanTestEvent::BeforeWriteNext, &self.iter);
+        }
         fail::fail_point!("cloud_store_before_write_iter_next");
         self.iter.next().await;
         // Advancing may find newer data even if it leaves the iterator invalid.
@@ -1913,6 +1964,8 @@ mod tests {
         config::{Config, DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE},
         txn::{Scanner as TxnScanner, Store as TxnStore, TxnEntryScanner, nextgen_scanned_bytes},
     };
+
+    mod scan_with_concurrent_resolves;
 
     #[test]
     fn test_nextgen_scanned_bytes_uses_total_versions_size() {
