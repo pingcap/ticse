@@ -6,24 +6,27 @@ use std::{
     cell::RefCell,
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use cpu_time::ThreadTime;
-use futures::{
-    FutureExt, StreamExt,
-    channel::{mpsc, oneshot},
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt, StreamExt, channel::mpsc, future::BoxFuture};
 use grpcio::RpcContext as GrpcContext;
 use kvproto::tikvpb::TikvClient;
 use pin_project::pin_project;
-use tikv_util::yatp_pool::{
-    self, DefaultTicker, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics,
-    KeyspaceQueuePolicy, KeyspaceTaskObserver, TaskMetadata, YatpKeyspaceFairQueue,
-    YatpPoolBuilder, create_keyspace_metrics,
+use tikv::server::Config;
+use tikv_util::{
+    config::{Tracker, VersionTrack},
+    yatp_pool::{
+        self, DefaultTicker, FuturePool, KeyspaceFairnessRecorder, KeyspaceMetrics,
+        KeyspaceQueuePolicy, KeyspaceTaskObserver, TaskMetadata, YatpKeyspaceFairQueue,
+        YatpPoolBuilder, create_keyspace_metrics,
+    },
 };
 use yatp::queue::Extras;
 
@@ -141,7 +144,6 @@ pub(super) struct FairRpcContext {
     response_keyspace_id: u32,
     pool: Arc<FairRpcPool>,
     response_grpc: Option<GrpcExecutor>,
-    response_deferred: Option<DeferredResponse>,
 }
 
 impl FairRpcContext {
@@ -159,7 +161,6 @@ impl FairRpcContext {
             response_keyspace_id: keyspace_id,
             pool,
             response_grpc: (!response_use_fairness_pool).then(|| GrpcExecutor::new(ctx)),
-            response_deferred: None,
         }
     }
 
@@ -167,10 +168,6 @@ impl FairRpcContext {
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        if let Some(response) = &self.response_deferred {
-            response.spawn(self.pool.clone(), future);
-            return;
-        }
         match &self.response_grpc {
             Some(executor) => executor.spawn(future),
             None => self.pool.spawn(self.response_keyspace_id, future),
@@ -201,35 +198,147 @@ impl FairRpcContext {
     }
 }
 
-/// Waits for the first BatchCommands message to identify the response tenant.
-/// An empty or malformed stream falls back to its original gRPC executor.
-#[derive(Clone)]
-pub(super) struct DeferredResponse {
-    keyspace: Shared<BoxFuture<'static, Result<u32, oneshot::Canceled>>>,
+/// Latest decoded BatchCommands tenant shared by request and response tasks.
+/// Zero means no message has been decoded; other values encode the ID plus one
+/// so a decoded keyspace ID of zero remains distinguishable from that state.
+#[derive(Default)]
+pub(super) struct BatchKeyspace(AtomicU64);
+
+impl BatchKeyspace {
+    /// Publish the current message's tenant for subsequent response polls.
+    pub fn set(&self, keyspace_id: u32) {
+        self.0.store(u64::from(keyspace_id) + 1, Ordering::Release);
+    }
+
+    fn get(&self) -> Option<u32> {
+        let encoded = self.0.load(Ordering::Acquire);
+        (encoded != 0).then(|| (encoded - 1) as u32)
+    }
+}
+
+/// Routes an existing BatchCommands stream's tasks at poll boundaries.
+/// The pool is initialized lazily, including when an existing stream enables
+/// fairness after starting with both switches off.
+pub(super) struct BatchRpcContext {
+    config: Arc<VersionTrack<Config>>,
+    pool: Arc<dyn Fn() -> Arc<FairRpcPool> + Send + Sync>,
+    request_keyspace: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+    response_keyspace: Arc<BatchKeyspace>,
     grpc: GrpcExecutor,
 }
 
-impl DeferredResponse {
-    pub fn new(ctx: &GrpcContext<'_>, keyspace: oneshot::Receiver<u32>) -> Self {
+impl BatchRpcContext {
+    /// Retain the stream's CQ for cache misses and online disable transitions.
+    pub fn new(
+        ctx: &GrpcContext<'_>,
+        config: Arc<VersionTrack<Config>>,
+        pool: Arc<dyn Fn() -> Arc<FairRpcPool> + Send + Sync>,
+        request_keyspace: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
+        response_keyspace: Arc<BatchKeyspace>,
+    ) -> Self {
         Self {
-            keyspace: keyspace.boxed().shared(),
+            config,
+            pool,
+            request_keyspace,
+            response_keyspace,
             grpc: GrpcExecutor::new(ctx),
         }
     }
 
-    fn spawn(&self, pool: Arc<FairRpcPool>, future: impl Future<Output = ()> + Send + 'static) {
-        let keyspace = self.keyspace.clone();
-        self.grpc.spawn(async move {
-            match keyspace.await {
-                Ok(keyspace_id) => pool.spawn(keyspace_id, future),
-                Err(_) => future.await,
-            }
-        });
+    fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_task(BatchRpcTaskKind::Response, future.boxed());
+    }
+
+    fn spawn_request(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
+        self.spawn_task(BatchRpcTaskKind::Request, future.boxed());
+    }
+
+    fn keyspace(&self, kind: BatchRpcTaskKind, enabled: bool) -> Option<u32> {
+        if !enabled {
+            return None;
+        }
+        match kind {
+            BatchRpcTaskKind::Request => (self.request_keyspace)(),
+            BatchRpcTaskKind::Response => self.response_keyspace.get(),
+        }
+    }
+
+    fn spawn_task(self: &Arc<Self>, kind: BatchRpcTaskKind, future: BoxFuture<'static, ()>) {
+        let tracker = self
+            .config
+            .clone()
+            .tracker("grpc-serde-batch-task".to_owned());
+        let enabled = kind.enabled(&self.config.value());
+        let keyspace = self.keyspace(kind, enabled);
+        let task = BatchRpcTask {
+            context: self.clone(),
+            future: Some(future),
+            tracker,
+            kind,
+            enabled,
+            keyspace,
+        };
+        match keyspace {
+            Some(id) => (self.pool)().spawn(id, task),
+            None => self.grpc.spawn(task),
+        }
     }
 }
 
-// RpcContext cannot leave its CQ. Its owned response sender relays tasks back
-// to that CQ when request decoding runs on YATP but response fairness is off.
+#[derive(Clone, Copy)]
+enum BatchRpcTaskKind {
+    Request,
+    Response,
+}
+
+impl BatchRpcTaskKind {
+    fn enabled(self, config: &Config) -> bool {
+        match self {
+            Self::Request => config.grpc_request_use_fairness_pool,
+            Self::Response => config.grpc_response_use_fairness_pool,
+        }
+    }
+}
+
+/// Moves the pinned delegate between executors without closing its stream.
+/// Only one wrapper owns the delegate, so migration cannot poll it
+/// concurrently.
+struct BatchRpcTask {
+    context: Arc<BatchRpcContext>,
+    future: Option<BoxFuture<'static, ()>>,
+    tracker: Tracker<Config>,
+    kind: BatchRpcTaskKind,
+    enabled: bool,
+    keyspace: Option<u32>,
+}
+
+impl Future for BatchRpcTask {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if let Some(config) = this.tracker.any_new() {
+            this.enabled = this.kind.enabled(&config);
+        }
+        let keyspace = this.context.keyspace(this.kind, this.enabled);
+        if keyspace != this.keyspace {
+            let future = this
+                .future
+                .take()
+                .expect("BatchCommands task owns its delegate");
+            this.context.spawn_task(this.kind, future);
+            return Poll::Ready(());
+        }
+        this.future
+            .as_mut()
+            .expect("BatchCommands task owns its delegate")
+            .as_mut()
+            .poll(cx)
+    }
+}
+
+// RpcContext cannot leave its CQ. The owned sender relays tasks back to it,
+// including BatchCommands tasks whose fairness switch was disabled online.
 #[derive(Clone)]
 struct GrpcExecutor(mpsc::UnboundedSender<BoxFuture<'static, ()>>);
 
@@ -253,60 +362,41 @@ pub(super) enum RpcContext<'a> {
     Grpc(GrpcContext<'a>),
     GrpcFairResponse(GrpcContext<'a>, FairRpcContext),
     Fair(FairRpcContext),
+    Batch(GrpcContext<'a>, Arc<BatchRpcContext>),
 }
 
 impl RpcContext<'_> {
     /// Response fairness uses the decoded request's tenant rather than the
     /// peer cache used to dispatch decoding.
     pub fn with_response_keyspace(self, keyspace_id: u32, pool: Arc<FairRpcPool>) -> Self {
-        self.configure_response(keyspace_id, pool, None)
-    }
-
-    /// BatchCommands sets its response tenant after decoding the first batch.
-    pub fn with_deferred_response(
-        self,
-        response: DeferredResponse,
-        pool: Arc<FairRpcPool>,
-    ) -> Self {
-        self.configure_response(0, pool, Some(response))
-    }
-
-    fn configure_response(
-        self,
-        keyspace_id: u32,
-        pool: Arc<FairRpcPool>,
-        deferred: Option<DeferredResponse>,
-    ) -> Self {
         match self {
             Self::Grpc(ctx) => {
                 // The owned response executor does not use the peer address.
-                let mut response = FairRpcContext::new(&ctx, "", keyspace_id, pool, true);
-                response.response_deferred = deferred;
+                let response = FairRpcContext::new(&ctx, "", keyspace_id, pool, true);
                 Self::GrpcFairResponse(ctx, response)
             }
             Self::GrpcFairResponse(ctx, mut response) => {
                 response.response_keyspace_id = keyspace_id;
-                response.response_deferred = deferred;
                 Self::GrpcFairResponse(ctx, response)
             }
             Self::Fair(mut ctx) => {
                 ctx.response_keyspace_id = keyspace_id;
-                ctx.response_deferred = deferred;
                 Self::Fair(ctx)
             }
+            Self::Batch(..) => unreachable!("BatchCommands routes its response tenant dynamically"),
         }
     }
 
     pub fn peer(&self) -> String {
         match self {
-            Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) => ctx.peer(),
+            Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) | Self::Batch(ctx, _) => ctx.peer(),
             Self::Fair(ctx) => ctx.peer.clone(),
         }
     }
 
     pub fn forward_address(&self) -> &str {
         match self {
-            Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) => {
+            Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) | Self::Batch(ctx, _) => {
                 tikv::server::get_target_address(ctx)
             }
             Self::Fair(ctx) => &ctx.forward_address,
@@ -321,6 +411,7 @@ impl RpcContext<'_> {
             Self::Grpc(ctx) => ctx.spawn(future),
             Self::GrpcFairResponse(_, ctx) => ctx.spawn(future),
             Self::Fair(ctx) => ctx.spawn(future),
+            Self::Batch(_, ctx) => ctx.spawn(future),
         }
     }
 
@@ -331,16 +422,22 @@ impl RpcContext<'_> {
         match self {
             Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) => ctx.spawn(future),
             Self::Fair(ctx) => ctx.spawn_request(future),
+            Self::Batch(_, ctx) => ctx.spawn_request(future),
         }
     }
 
     pub fn forward_executor(&self) -> ForwardExecutor {
         let ctx = match self {
             Self::Grpc(_) => None,
+            Self::Batch(..) => None,
             Self::GrpcFairResponse(_, ctx) | Self::Fair(ctx) => Some(ctx.clone()),
         };
         ForwardExecutor {
             ctx,
+            batch: match self {
+                Self::Batch(_, ctx) => Some(ctx.clone()),
+                _ => None,
+            },
             request: false,
         }
     }
@@ -348,14 +445,21 @@ impl RpcContext<'_> {
     pub fn forward_request_executor(&self) -> ForwardExecutor {
         let ctx = match self {
             Self::Fair(ctx) => Some(ctx.clone()),
-            Self::Grpc(_) | Self::GrpcFairResponse(..) => None,
+            Self::Grpc(_) | Self::GrpcFairResponse(..) | Self::Batch(..) => None,
         };
-        ForwardExecutor { ctx, request: true }
+        ForwardExecutor {
+            ctx,
+            batch: match self {
+                Self::Batch(_, ctx) => Some(ctx.clone()),
+                _ => None,
+            },
+            request: true,
+        }
     }
 
     pub fn fair_context(&self) -> Option<FairRpcContext> {
         match self {
-            Self::Grpc(_) => None,
+            Self::Grpc(_) | Self::Batch(..) => None,
             Self::GrpcFairResponse(_, ctx) | Self::Fair(ctx) => {
                 ctx.response_grpc.is_none().then(|| ctx.clone())
             }
@@ -366,6 +470,7 @@ impl RpcContext<'_> {
 /// Keeps forwarded response serialization on the selected executor.
 pub(super) struct ForwardExecutor {
     ctx: Option<FairRpcContext>,
+    batch: Option<Arc<BatchRpcContext>>,
     request: bool,
 }
 
@@ -374,6 +479,14 @@ impl ForwardExecutor {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        if let Some(ctx) = &self.batch {
+            if self.request {
+                ctx.spawn_request(future);
+            } else {
+                ctx.spawn(future);
+            }
+            return;
+        }
         match &self.ctx {
             Some(ctx) if self.request => ctx.spawn_request(future),
             Some(ctx) => ctx.spawn(future),

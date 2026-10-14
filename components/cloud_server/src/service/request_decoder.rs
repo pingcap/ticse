@@ -1,11 +1,11 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use api_version::KvFormat;
 use collections::HashMap;
-use futures::{StreamExt, channel::oneshot};
+use futures::StreamExt;
 use grpcio::{
     Marshaller, MessageReader, Method, MethodType, RpcStatus, RpcStatusCode, Service,
     ServiceBuilder,
@@ -19,7 +19,7 @@ use tikv_util::config::VersionTrack;
 use super::{
     KvService,
     kv::batch_commands_request,
-    rpc_context::{DeferredResponse, FairRpcContext, FairRpcPool, RpcContext},
+    rpc_context::{BatchKeyspace, BatchRpcContext, FairRpcContext, FairRpcPool, RpcContext},
 };
 
 /// Shared observations of nonzero keyspace IDs by remote client address.
@@ -176,10 +176,11 @@ fn dispatch<S, H>(
 /// generated ones. Other streaming RPCs retain their generated handlers.
 /// Request fairness alone queries and updates the peer cache; cache hits
 /// dispatch decoding to YATP. Response fairness uses the decoded request ID,
-/// including on decoding-cache misses. BatchCommands identifies its response
-/// keyspace from its first batch. Online settings are snapshotted per RPC.
-/// Decode errors retain their existing handling, and responses retain their
-/// generated protobuf encoding.
+/// including on decoding-cache misses. BatchCommands identifies its tenant
+/// from the first subrequest of each message. Unary settings are snapshotted
+/// per RPC; existing BatchCommands tasks follow online changes at poll
+/// boundaries. Decode errors retain their existing handling, and responses
+/// retain their generated protobuf encoding.
 pub fn create_request_decoder_service<T, L, F>(
     service: KvService<T, L, F>,
     config: Arc<VersionTrack<Config>>,
@@ -516,79 +517,52 @@ where
     );
 
     let method = raw_request_method(MethodType::Duplex, "/tikvpb.Tikv/BatchCommands");
+    // Keep one service clone for lazy pool initialization, including when an
+    // existing stream enables fairness after starting with both switches off.
+    let pool_service = Mutex::new(service.clone());
+    let batch_pool = Arc::new(move || {
+        pool.get_or_init(|| Arc::new(FairRpcPool::new(threads, &*pool_service.lock().unwrap())))
+            .clone()
+    });
     let mut service = service;
-    let mut config_tracker = config.clone().tracker("grpc-serde-batch".to_owned());
-    let mut flags = {
-        let cfg = config.value();
-        (
-            cfg.grpc_request_use_fairness_pool,
-            cfg.grpc_response_use_fairness_pool,
-        )
-    };
     builder = builder.add_duplex_streaming_handler(&method, move |ctx, stream, sink| {
-        if let Some(cfg) = config_tracker.any_new() {
-            flags = (
-                cfg.grpc_request_use_fairness_pool,
-                cfg.grpc_response_use_fairness_pool,
-            );
-        }
-        let (request_use_fairness_pool, response_use_fairness_pool) = flags;
-        let observation = request_use_fairness_pool.then(|| {
-            let peer = ctx.peer();
-            let previous = client_keyspaces.get(&peer);
-            (peer, previous, client_keyspaces.clone())
+        // Retain the address once so this stream can enable request fairness
+        // later. The peer map is accessed only while request fairness is on.
+        let peer = ctx.peer();
+        let keyspace = Arc::new(BatchKeyspace::default());
+        let request_keyspace = {
+            let peer = peer.clone();
+            let client_keyspaces = client_keyspaces.clone();
+            Arc::new(move || client_keyspaces.get(&peer))
+        };
+        let batch_ctx = Arc::new(BatchRpcContext::new(
+            &ctx,
+            config.clone(),
+            batch_pool.clone(),
+            request_keyspace,
+            keyspace.clone(),
+        ));
+        let mut config_tracker = config.clone().tracker("grpc-serde-batch-decode".to_owned());
+        let mut request_use_fairness_pool = config.value().grpc_request_use_fairness_pool;
+        let client_keyspaces = client_keyspaces.clone();
+        let stream = stream.map(move |reader| {
+            if let Some(config) = config_tracker.any_new() {
+                request_use_fairness_pool = config.grpc_request_use_fairness_pool;
+            }
+            let request = reader.and_then(deserialize_request::<BatchCommandsRequest>)?;
+            let id = request
+                .get_requests()
+                .first()
+                .map(batch_request_keyspace_id)
+                .unwrap_or(0);
+            keyspace.set(id);
+            if request_use_fairness_pool {
+                let previous = client_keyspaces.get(&peer);
+                client_keyspaces.observe(&peer, previous, id);
+            }
+            Ok(request)
         });
-        let fair_ctx = observation.as_ref().and_then(|(peer, previous, _)| {
-            previous.map(|keyspace_id| {
-                let pool = pool.get_or_init(|| Arc::new(FairRpcPool::new(threads, &service)));
-                FairRpcContext::new(
-                    &ctx,
-                    peer,
-                    keyspace_id,
-                    pool.clone(),
-                    response_use_fairness_pool,
-                )
-            })
-        });
-        let response = response_use_fairness_pool.then(|| {
-            let (tx, rx) = oneshot::channel();
-            let response = DeferredResponse::new(&ctx, rx);
-            let pool = pool
-                .get_or_init(|| Arc::new(FairRpcPool::new(threads, &service)))
-                .clone();
-            (tx, response, pool)
-        });
-        dispatch(&mut service, ctx, fair_ctx, move |service, ctx| {
-            let (ctx, mut response_keyspace) = match response {
-                Some((tx, response, pool)) => {
-                    (ctx.with_deferred_response(response, pool), Some(tx))
-                }
-                None => (ctx, None),
-            };
-            let stream = stream.enumerate().map(move |(index, reader)| {
-                let request = reader.and_then(deserialize_request::<BatchCommandsRequest>)?;
-                // Inspect only the first batch in each RPC. Response routing
-                // uses this decoded ID independently of the peer cache.
-                if index == 0 && (observation.is_some() || response_keyspace.is_some()) {
-                    let keyspace_id = request
-                        .get_requests()
-                        .iter()
-                        .map(batch_request_keyspace_id)
-                        .find(|&id| id != 0)
-                        .unwrap_or(0);
-                    if let Some((peer, previous, client_keyspaces)) = &observation {
-                        if keyspace_id != 0 && Some(keyspace_id) != *previous {
-                            client_keyspaces.observe(peer, *previous, keyspace_id);
-                        }
-                    }
-                    if let Some(tx) = response_keyspace.take() {
-                        let _ = tx.send(keyspace_id);
-                    }
-                }
-                Ok(request)
-            });
-            service.handle_dispatched_batch_commands(ctx, stream, sink);
-        });
+        service.handle_dispatched_batch_commands(RpcContext::Batch(ctx, batch_ctx), stream, sink);
     });
     builder.build()
 }

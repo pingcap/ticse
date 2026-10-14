@@ -193,8 +193,8 @@ Read pool selection.
 - `storage.enable-get-in-read-pool` controls whether transactional point-get
   storage work executes as one task in the unified read pool. It can be changed
   online. Keyspace fairness takes precedence and always sends that task through
-  the keyspace fair queue; gRPC request decoding and response encoding remain
-  on the gRPC side.
+  the keyspace fair queue. The separate `server.grpc-request-use-fairness-pool`
+  and `server.grpc-response-use-fairness-pool` switches control gRPC work.
 
 Write scheduler selection.
 - `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
@@ -963,6 +963,14 @@ Design rationale.
 ### Batch commands flow
 batch_commands is a duplex stream for heterogeneous requests.
 It accepts a stream of requests and returns a stream of responses.
+
+Request and response tasks follow their gRPC fairness switches independently
+at poll boundaries, including on existing streams. Migration transfers one
+pinned future to the selected executor without closing the stream or polling
+it concurrently. Each message's first subrequest identifies its keyspace,
+which is retained for response routing even while fairness is off. Peer mapping
+is read and updated only with request fairness enabled; a cache miss decodes on
+gRPC and subsequent polls can use the learned mapping without reconnecting.
 
 Key behaviors.
 - Request handlers are spawned on the tokio runtime.

@@ -177,11 +177,13 @@ pub struct Config {
     #[online_config(skip)]
     pub grpc_concurrency: usize,
     /// Decode unary and BatchCommands requests on the fair pool when the peer
-    /// has a cached keyspace ID. Online changes apply to new RPCs.
+    /// has a cached keyspace ID. Online changes apply to new unary RPCs and
+    /// subsequent polls of existing BatchCommands streams.
     pub grpc_request_use_fairness_pool: bool,
     /// Serialize responses on the fair pool using the decoded request's
     /// keyspace ID, independently of request decoding and its peer cache.
-    /// Online changes apply to new RPCs.
+    /// Online changes apply to new unary RPCs and subsequent polls of existing
+    /// BatchCommands streams.
     pub grpc_response_use_fairness_pool: bool,
     #[online_config(skip)]
     pub grpc_concurrent_stream: i32,
