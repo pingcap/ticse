@@ -972,6 +972,16 @@ which is retained for response routing even while fairness is off. Peer mapping
 is read and updated only with request fairness enabled; a cache miss decodes on
 gRPC and subsequent polls can use the learned mapping without reconnecting.
 
+RPC fairness uses independent CPU-accounted workers by default. The restart-only
+`server.grpc-fairness-pool-size` overrides their count; zero inherits
+`grpc-concurrency`. `server.grpc-fairness-use-read-pool` instead shares the
+unified YATP keyspace-fair queue and its workers, without creating an RPC pool.
+Shared RPC tasks retain RPC CPU accounting and skip read-task count and CPU
+admission, so decoding and responses can progress when read admission is full.
+They use normal multilevel scheduling with random task IDs, independent of
+keyspace IDs; BatchCommands keeps each task's ID across executor migration.
+Worker-local services initialize on first RPC use on shared read-pool threads.
+
 Key behaviors.
 - Request handlers are spawned on the tokio runtime.
 - Responses are multiplexed by request id.

@@ -13,7 +13,7 @@ use grpcio::{
 use kvproto::{coprocessor, disaggregated, kvrpcpb, mpp, tikvpb::BatchCommandsRequest};
 use protobuf::{CodedInputStream, Message};
 use rfstore::router::RaftStoreRouter;
-use tikv::{server::Config, storage::lock_manager::LockManager};
+use tikv::{read_pool::ReadPoolHandle, server::Config, storage::lock_manager::LockManager};
 use tikv_util::config::VersionTrack;
 
 use super::{
@@ -184,6 +184,7 @@ fn dispatch<S, H>(
 pub fn create_request_decoder_service<T, L, F>(
     service: KvService<T, L, F>,
     config: Arc<VersionTrack<Config>>,
+    read_pool: ReadPoolHandle,
 ) -> Service
 where
     T: RaftStoreRouter + 'static,
@@ -192,10 +193,32 @@ where
 {
     let mut builder = ServiceBuilder::new();
     let client_keyspaces = Arc::new(ClientKeyspaces::default());
-    let threads = config.value().grpc_concurrency;
+    let (threads, use_read_pool) = {
+        let cfg = config.value();
+        let threads = if cfg.grpc_fairness_pool_size == 0 {
+            cfg.grpc_concurrency
+        } else {
+            cfg.grpc_fairness_pool_size
+        };
+        (threads, cfg.grpc_fairness_use_read_pool)
+    };
+    assert!(!use_read_pool || read_pool.uses_keyspace_fair_queue());
     // An online enable can initialize the shared pool even when both switches
     // were disabled at startup. Keep it alive across later disable/enable cycles.
-    let pool = Arc::new(OnceLock::<Arc<FairRpcPool>>::new());
+    let lazy_pool = OnceLock::<Arc<FairRpcPool>>::new();
+    let pool_service = Mutex::new(service.clone());
+    let pool: Arc<dyn Fn() -> Arc<FairRpcPool> + Send + Sync> = Arc::new(move || {
+        lazy_pool
+            .get_or_init(|| {
+                let service = pool_service.lock().unwrap();
+                Arc::new(if use_read_pool {
+                    FairRpcPool::with_read_pool(read_pool.clone(), &*service)
+                } else {
+                    FairRpcPool::new(threads, &*service)
+                })
+            })
+            .clone()
+    });
     macro_rules! unary {
         ($rpc:ident, $name:literal, $req_ty:ty) => {
             unary!($rpc, $name, $req_ty, req, req.get_context().get_keyspace_id());
@@ -223,8 +246,7 @@ where
                 });
                 let fair_ctx = observation.as_ref().and_then(|(peer, previous, _)| {
                     previous.map(|keyspace_id| {
-                        let pool = pool.get_or_init(|| Arc::new(FairRpcPool::new(threads, &service)));
-                        FairRpcContext::new(&ctx, peer, keyspace_id, pool.clone(), response_use_fairness_pool)
+                        FairRpcContext::new(&ctx, peer, keyspace_id, pool(), response_use_fairness_pool)
                     })
                 });
                 let response_pool = response_use_fairness_pool.then(|| pool.clone());
@@ -238,8 +260,7 @@ where
                                 }
                             }
                             let ctx = if let Some(pool) = response_pool {
-                                let pool = pool.get_or_init(|| Arc::new(FairRpcPool::new(threads, service)));
-                                ctx.with_response_keyspace(keyspace_id, pool.clone())
+                                ctx.with_response_keyspace(keyspace_id, pool())
                             } else {
                                 ctx
                             };
@@ -517,13 +538,7 @@ where
     );
 
     let method = raw_request_method(MethodType::Duplex, "/tikvpb.Tikv/BatchCommands");
-    // Keep one service clone for lazy pool initialization, including when an
-    // existing stream enables fairness after starting with both switches off.
-    let pool_service = Mutex::new(service.clone());
-    let batch_pool = Arc::new(move || {
-        pool.get_or_init(|| Arc::new(FairRpcPool::new(threads, &*pool_service.lock().unwrap())))
-            .clone()
-    });
+    let batch_pool = pool;
     let mut service = service;
     builder = builder.add_duplex_streaming_handler(&method, move |ctx, stream, sink| {
         // Retain the address once so this stream can enable request fairness

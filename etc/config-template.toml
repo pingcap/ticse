@@ -263,13 +263,23 @@
 ## Size of the thread pool for the gRPC server.
 # grpc-concurrency = 5
 
+## Worker count for the independent RPC fairness pool. 0 inherits grpc-concurrency.
+## Ignored when grpc-fairness-use-read-pool is enabled. Requires restart.
+# grpc-fairness-pool-size = 0
+
+## Share the unified YATP keyspace-fair read pool instead of creating RPC workers.
+## Requires readpool.unified.keyspace-fairness.enabled=true and use-tokio=false.
+## Requires restart. RPC tasks retain their own CPU accounting and skip read admission limits.
+# grpc-fairness-use-read-pool = false
+
 ## Decode unary and BatchCommands requests on the keyspace fairness pool.
-## Requires a cached peer keyspace ID; online changes apply to new RPCs.
+## Requires a cached peer keyspace ID. Online changes apply to new unary RPCs
+## and subsequent polls of existing BatchCommands streams.
 # grpc-request-use-fairness-pool = false
 
 ## Serialize responses on the keyspace fairness pool, independently of decoding.
-## Uses the decoded keyspace ID (the first batch for BatchCommands), not the peer cache.
-## Online changes apply to new RPCs.
+## Uses the decoded keyspace ID (first subrequest of each BatchCommands message).
+## Online changes apply to new unary RPCs and subsequent BatchCommands polls.
 # grpc-response-use-fairness-pool = false
 
 ## The number of max concurrent streams/requests on a client connection.

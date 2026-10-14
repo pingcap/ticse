@@ -176,6 +176,15 @@ pub struct Config {
     pub grpc_min_message_size_to_compress: usize,
     #[online_config(skip)]
     pub grpc_concurrency: usize,
+    /// Worker count for the independent RPC fairness pool. Zero inherits
+    /// grpc-concurrency. Ignored when the unified read pool is reused.
+    #[online_config(skip)]
+    pub grpc_fairness_pool_size: usize,
+    /// Reuse the unified YATP keyspace-fair read pool for RPC work instead of
+    /// creating independent workers. Requires read-pool keyspace fairness.
+    /// This executor selection requires a restart.
+    #[online_config(skip)]
+    pub grpc_fairness_use_read_pool: bool,
     /// Decode unary and BatchCommands requests on the fair pool when the peer
     /// has a cached keyspace ID. Online changes apply to new unary RPCs and
     /// subsequent polls of existing BatchCommands streams.
@@ -324,6 +333,8 @@ impl Default for Config {
             grpc_gzip_compression_level: DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL,
             grpc_min_message_size_to_compress: DEFAULT_GRPC_MIN_MESSAGE_SIZE_TO_COMPRESS,
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
+            grpc_fairness_pool_size: 0,
+            grpc_fairness_use_read_pool: false,
             grpc_request_use_fairness_pool: false,
             grpc_response_use_fairness_pool: false,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,

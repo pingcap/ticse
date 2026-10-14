@@ -19,7 +19,8 @@ use futures::{FutureExt, StreamExt, channel::mpsc, future::BoxFuture};
 use grpcio::RpcContext as GrpcContext;
 use kvproto::tikvpb::TikvClient;
 use pin_project::pin_project;
-use tikv::server::Config;
+use rand::{RngCore, thread_rng};
+use tikv::{read_pool::ReadPoolHandle, server::Config};
 use tikv_util::{
     config::{Tracker, VersionTrack},
     yatp_pool::{
@@ -28,19 +29,41 @@ use tikv_util::{
         YatpPoolBuilder, create_keyspace_metrics,
     },
 };
-use yatp::queue::Extras;
+use tracker::TrackedFuture;
+use yatp::{Remote, queue::Extras, task::future::TaskCell};
 
 thread_local! {
-    // Each dedicated gRPC fairness worker owns one service, shared by all RPC
+    // Each worker handling fair RPCs owns one service, shared by all RPC
     // methods on that worker. Type erasure accommodates KvService's generics.
     static WORKER_SERVICE: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }
 
-/// An independent CPU-fair queue for RPC decoding and response tasks.
+/// RPC CPU accounting on either independent workers or the read pool's queue.
 pub(super) struct FairRpcPool {
-    pool: FuturePool,
+    executor: FairRpcExecutor,
     queue: Arc<YatpKeyspaceFairQueue>,
     metrics: Arc<KeyspaceMetrics>,
+    initialize_worker_service: Arc<dyn Fn() + Send + Sync>,
+}
+
+enum FairRpcExecutor {
+    Independent(FuturePool),
+    ReadPool(Remote<TaskCell>),
+}
+
+fn worker_service_initializer<S: Clone + Send + 'static>(
+    service: &S,
+) -> Arc<dyn Fn() + Send + Sync> {
+    // Only first use on a worker clones the service; dispatch reuses its TLS.
+    let service = Mutex::new(service.clone());
+    Arc::new(move || {
+        WORKER_SERVICE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(Box::new(service.lock().unwrap().clone()));
+            }
+        });
+    })
 }
 
 impl FairRpcPool {
@@ -48,15 +71,12 @@ impl FairRpcPool {
     pub fn new<S: Clone + Send + 'static>(threads: usize, service: &S) -> Self {
         let threads = threads.max(1);
         let metrics = create_keyspace_metrics("grpc-fair");
-        // Only worker initialization uses this lock; request dispatch uses TLS.
-        let service = Mutex::new(service.clone());
+        let initialize_worker_service = worker_service_initializer(service);
+        let on_start = initialize_worker_service.clone();
         let (pool, queue) = YatpPoolBuilder::new(DefaultTicker)
             .name_prefix("grpc-fair")
             .thread_count(threads, threads, threads)
-            .after_start(move || {
-                let service = service.lock().unwrap().clone();
-                WORKER_SERVICE.with(|slot| *slot.borrow_mut() = Some(Box::new(service)));
-            })
+            .after_start(move || on_start())
             .before_stop(|| {
                 WORKER_SERVICE.with(|slot| {
                     slot.borrow_mut().take();
@@ -66,13 +86,50 @@ impl FairRpcPool {
             .keyspace_metrics(Some(metrics.clone()))
             .build_keyspace_fair_pool(None);
         Self {
-            pool: FuturePool::from_pool(pool, "grpc-fair", threads, usize::MAX),
+            executor: FairRpcExecutor::Independent(FuturePool::from_pool(
+                pool,
+                "grpc-fair",
+                threads,
+                usize::MAX,
+            )),
             queue,
             metrics,
+            initialize_worker_service,
+        }
+    }
+
+    /// Share existing workers and virtual time without read-task admission.
+    /// RPC decoding and response tasks must still progress when read admission
+    /// is exhausted. They retain RPC CPU accounting and their normal multilevel
+    /// scheduling, rather than receiving a fixed high-priority queue level.
+    pub fn with_read_pool<S: Clone + Send + 'static>(
+        read_pool: ReadPoolHandle,
+        service: &S,
+    ) -> Self {
+        let ReadPoolHandle::Yatp {
+            remote,
+            keyspace_fair_queue: Some(queue),
+            ..
+        } = read_pool
+        else {
+            panic!("RPC fairness requires a unified YATP keyspace-fair read pool");
+        };
+        Self {
+            executor: FairRpcExecutor::ReadPool(remote),
+            queue,
+            metrics: create_keyspace_metrics("grpc-fair"),
+            initialize_worker_service: worker_service_initializer(service),
         }
     }
 
     pub fn spawn<F>(&self, keyspace_id: u32, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.spawn_with_task_id(keyspace_id, thread_rng().next_u64(), future);
+    }
+
+    fn spawn_with_task_id<F>(&self, keyspace_id: u32, task_id: u64, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -86,7 +143,9 @@ impl FairRpcPool {
             0,
             Duration::ZERO,
         );
-        let mut extras = Extras::new_multilevel(0, None);
+        // IDs group accumulated task time in the read pool's multilevel queue.
+        // Distinct futures must not all share 0 or the keyspace ID.
+        let mut extras = Extras::new_multilevel(task_id, None);
         yatp_pool::set_task_meta(
             &mut extras,
             &TaskMetadata {
@@ -94,17 +153,22 @@ impl FairRpcPool {
                 fair_cpu_admission: None,
             },
         );
-        // This experimental pool has no task-count admission limit.
-        self.pool
-            .spawn_with_extras(
-                FairRpcFuture {
-                    future,
-                    recorder,
-                    metrics,
-                },
-                extras,
-            )
-            .unwrap();
+        let future = FairRpcFuture {
+            future,
+            recorder,
+            metrics,
+        };
+        match &self.executor {
+            FairRpcExecutor::Independent(pool) => {
+                pool.spawn_with_extras(future, extras).unwrap();
+            }
+            FairRpcExecutor::ReadPool(remote) => {
+                remote.spawn(TaskCell::new(
+                    tikv_util::init_task_local(TrackedFuture::new(future)),
+                    extras,
+                ));
+            }
+        }
     }
 }
 
@@ -186,6 +250,7 @@ impl FairRpcContext {
     pub fn dispatch<S: 'static>(self, handler: impl FnOnce(&mut S, Self) + Send + 'static) {
         let pool = self.pool.clone();
         pool.spawn(self.keyspace_id, async move {
+            (self.pool.initialize_worker_service)();
             WORKER_SERVICE.with(|slot| {
                 let mut service = slot.borrow_mut();
                 let service = service
@@ -246,11 +311,19 @@ impl BatchRpcContext {
     }
 
     fn spawn(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
-        self.spawn_task(BatchRpcTaskKind::Response, future.boxed());
+        self.spawn_task(
+            BatchRpcTaskKind::Response,
+            future.boxed(),
+            thread_rng().next_u64(),
+        );
     }
 
     fn spawn_request(self: &Arc<Self>, future: impl Future<Output = ()> + Send + 'static) {
-        self.spawn_task(BatchRpcTaskKind::Request, future.boxed());
+        self.spawn_task(
+            BatchRpcTaskKind::Request,
+            future.boxed(),
+            thread_rng().next_u64(),
+        );
     }
 
     fn keyspace(&self, kind: BatchRpcTaskKind, enabled: bool) -> Option<u32> {
@@ -263,7 +336,12 @@ impl BatchRpcContext {
         }
     }
 
-    fn spawn_task(self: &Arc<Self>, kind: BatchRpcTaskKind, future: BoxFuture<'static, ()>) {
+    fn spawn_task(
+        self: &Arc<Self>,
+        kind: BatchRpcTaskKind,
+        future: BoxFuture<'static, ()>,
+        task_id: u64,
+    ) {
         let tracker = self
             .config
             .clone()
@@ -277,9 +355,10 @@ impl BatchRpcContext {
             kind,
             enabled,
             keyspace,
+            task_id,
         };
         match keyspace {
-            Some(id) => (self.pool)().spawn(id, task),
+            Some(id) => (self.pool)().spawn_with_task_id(id, task_id, task),
             None => self.grpc.spawn(task),
         }
     }
@@ -310,6 +389,8 @@ struct BatchRpcTask {
     kind: BatchRpcTaskKind,
     enabled: bool,
     keyspace: Option<u32>,
+    // Preserve multilevel elapsed-time identity across online executor moves.
+    task_id: u64,
 }
 
 impl Future for BatchRpcTask {
@@ -326,7 +407,7 @@ impl Future for BatchRpcTask {
                 .future
                 .take()
                 .expect("BatchCommands task owns its delegate");
-            this.context.spawn_task(this.kind, future);
+            this.context.spawn_task(this.kind, future, this.task_id);
             return Poll::Ready(());
         }
         this.future

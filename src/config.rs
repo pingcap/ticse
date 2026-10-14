@@ -2800,6 +2800,14 @@ impl TikvConfig {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        if self.server.grpc_fairness_use_read_pool
+            && (self.readpool.unified.use_tokio || !self.readpool.unified.keyspace_fairness.enabled)
+        {
+            return Err(
+                "server.grpc-fairness-use-read-pool requires unified YATP read-pool keyspace fairness"
+                    .into(),
+            );
+        }
         if self.readpool.unified.keyspace_fairness.enabled
             && !self.storage.use_separated_scheduler_pool
         {

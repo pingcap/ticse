@@ -259,7 +259,11 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             let mut sb = ServerBuilder::new(Arc::clone(&env))
                 .channel_args(channel_args)
                 .register_service(create_tikv(kv_service.clone()))
-                .register_service(create_request_decoder_service(kv_service, cfg.clone()))
+                .register_service(create_request_decoder_service(
+                    kv_service,
+                    cfg.clone(),
+                    read_pool.handle(),
+                ))
                 .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());
             Either::Left(sb)
