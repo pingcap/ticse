@@ -619,6 +619,9 @@ impl IaManagerCore {
         ENGINE_IA_MAIN_QUEUE_CAPACITY.set(self.main_queue_cap.load(Ordering::Relaxed));
         ENGINE_IA_SMALL_QUEUE_CAPACITY.set(self.small_queue_cap.load(Ordering::Relaxed));
         ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY.set(self.local_segment_memory_cap());
+        if self.memory_budget.is_some() {
+            crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES.set(0);
+        }
 
         Ok(())
     }
@@ -1749,40 +1752,86 @@ pub mod tests {
     fn test_memory_store_shared_budget_reclaims_and_keeps_pinned_bytes_charged() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
-        let budget = MemoryLimiter::new(6, None);
-        let mgr = memory_store_manager_with_budget(&runtime, fs.clone(), budget.clone());
-        runtime.block_on(async {
-            for id in 1..=3 {
+        let budget = MemoryLimiter::new(1200, None);
+        let mut opts = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 3,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1100,
+                },
+            })
+            .bounded_memory_store()
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .freq_update_interval(Duration::ZERO)
+            .build()
+            .unwrap();
+        opts.memory_limiter = Some(budget.clone());
+        let mgr = IaManager::new(opts, fs.clone(), None, runtime.handle().clone().into()).unwrap();
+        let pinned = runtime.block_on(async {
+            // Exceed the bounded scan's entry count without allocating large
+            // payloads. Only the first small entry keeps an external reader.
+            let mut pinned = None;
+            for id in 1..=1103 {
                 fs.create(id, Bytes::from_static(b"x"), Options::default())
                     .await
                     .unwrap();
+                for _ in 0..if id <= 1100 { 3 } else { 1 } {
+                    let handle = mgr
+                        .get_segment_handle(
+                            FileSegmentIdent::new(id, 0, 1),
+                            FileType::Sst,
+                            None,
+                            true,
+                        )
+                        .await
+                        .unwrap();
+                    if id == 1101 {
+                        pinned = Some(handle);
+                    }
+                }
+                mgr.fifo.flush_tasks().await.unwrap();
             }
-            let pinned = mgr
-                .get_segment_handle(FileSegmentIdent::new(1, 0, 1), FileType::Sst, None, true)
+            // Promotion resets frequency; touch main entries after promotion.
+            for id in 1..=1100 {
+                mgr.get_segment_handle(FileSegmentIdent::new(id, 0, 1), FileType::Sst, None, true)
+                    .await
+                    .unwrap();
+            }
+            mgr.fifo.flush_tasks().await.unwrap();
+            assert_eq!(budget.used(), 1103);
+            let request = budget.acquire(97).unwrap();
+            fs.create(1104, Bytes::from_static(b"x"), Options::default())
                 .await
                 .unwrap();
+            // Hot main entries must leave scan steps for the cold small queue.
+            // The pinned victim releases no bytes, so reclaim must continue.
             drop(
-                mgr.get_segment_handle(FileSegmentIdent::new(2, 0, 1), FileType::Sst, None, true)
-                    .await
-                    .unwrap(),
+                mgr.get_segment_handle(
+                    FileSegmentIdent::new(1104, 0, 1),
+                    FileType::Sst,
+                    None,
+                    true,
+                )
+                .await
+                .unwrap(),
             );
-            mgr.fifo.flush_tasks().await.unwrap();
-            let request = budget.acquire(3).unwrap();
-            // The oldest victim is still pinned. Reclaim must continue to the
-            // next victim instead of reporting one logical byte as freed.
-            drop(
-                mgr.get_segment_handle(FileSegmentIdent::new(3, 0, 1), FileType::Sst, None, true)
-                    .await
-                    .unwrap(),
-            );
-            assert!(!mgr.segments.contains(FileSegmentIdent::new(2, 0, 1)));
-            mgr.reclaim_memory(100).await.unwrap();
-            assert_eq!(budget.used(), 4);
+            assert_eq!(budget.used(), 1198);
+            for id in 1101..=1103 {
+                assert!(!mgr.is_segment_cached(FileSegmentIdent::new(id, 0, 1)));
+            }
+            assert!(mgr.is_segment_cached(FileSegmentIdent::new(1, 0, 1)));
             drop(request);
-            assert_eq!(budget.used(), 1);
-            drop(pinned);
-            assert_eq!(budget.used(), 0);
+            pinned.unwrap()
         });
+        drop(mgr);
+        assert_eq!(budget.used(), 1);
+        drop(pinned);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

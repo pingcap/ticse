@@ -6520,12 +6520,15 @@ def IA() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="IA Segment Disk Cache",
+                title="IA Main Cache",
+                description="Logical main queue bytes for disk or memory segment storage, compared with the configured target. Memory backing retained by readers after eviction is shown separately under Cloud Worker Service.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
-                        expr=expr_max(
-                            "kv_engine_ia_manager_segments_disk_size",
+                        expr=expr_operator(
+                            expr_max("kv_engine_ia_memory_store_main_bytes"),
+                            "or",
+                            expr_max("kv_engine_ia_manager_segments_disk_size"),
                         ),
                         legend_format="used-{{instance}}",
                     ),
@@ -6533,7 +6536,7 @@ def IA() -> RowPanel:
                         expr=expr_max(
                             "kv_engine_ia_main_queue_capacity",
                         ),
-                        legend_format="cap-{{instance}}",
+                        legend_format="target-{{instance}}",
                     ),
                 ],
             ),
@@ -7733,21 +7736,6 @@ def CloudWorkerService(
                             skip_default_instance=True,
                         ),
                         legend_format="read-reserved-{{instance}}",
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="IA Memory Main Queue",
-                description="Logical main FIFO residency in memory mode. Evicted backing can remain charged while readers hold it; queue bytes are not total live backing.",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                targets=[
-                    target(
-                        expr=expr_max(
-                            "kv_engine_ia_memory_store_main_bytes",
-                            label_selectors=['instance=~"$worker_instance"'],
-                            skip_default_instance=True,
-                        ),
-                        legend_format="used-{{instance}}",
                     ),
                 ],
             ),

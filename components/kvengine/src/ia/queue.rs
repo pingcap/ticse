@@ -356,13 +356,24 @@ impl S3Fifo {
             if target.satisfied() || done.is_closed() {
                 break;
             }
+            // Leave half the scan budget for small entries if hot main
+            // entries cannot release memory. Main can use any unused steps.
+            let main_budget = remaining / 2;
+            let mut main_remaining = main_budget;
             let item = self
                 .queue_state
                 .main_queue
-                .pop_with_zero_freq_bounded(&mut remaining)
+                .pop_with_zero_freq_bounded(&mut main_remaining);
+            remaining -= main_budget - main_remaining;
+            let item = item
                 .or_else(|| {
                     self.queue_state
                         .small_queue
+                        .pop_with_zero_freq_bounded(&mut remaining)
+                })
+                .or_else(|| {
+                    self.queue_state
+                        .main_queue
                         .pop_with_zero_freq_bounded(&mut remaining)
                 });
             let Some((ident, _)) = item else {
