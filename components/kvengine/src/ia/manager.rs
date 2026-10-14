@@ -723,7 +723,9 @@ impl IaManagerCore {
                 )
                 .await;
             let (data, memory_permit, mut reservation) = match remote {
-                Err(Error::MemoryLimitExceeded(_)) if prefetch => {
+                Err(
+                    Error::MemoryLimitExceeded(_) | Error::SegmentMemoryCapacityExceeded { .. },
+                ) if prefetch => {
                     crate::metrics::ENGINE_IA_MEMORY_STORE_ADMISSION_TOTAL
                         .with_label_values(&["prefetch_skipped"])
                         .inc();
@@ -857,12 +859,10 @@ impl IaManagerCore {
             .filter(|_| self.opts.bounded_memory_store)
         {
             if ident.size() > limiter.capacity() / 2 {
-                return Err(Error::MemoryLimitExceeded(
-                    ident
-                        .size()
-                        .saturating_mul(2)
-                        .saturating_sub(limiter.capacity()),
-                ));
+                return Err(Error::SegmentMemoryCapacityExceeded {
+                    required: ident.size().saturating_mul(2),
+                    capacity: limiter.capacity(),
+                });
             }
         }
         let permit = self.acquire_concurrency_permit(keyspace_id).await;
@@ -1791,7 +1791,25 @@ pub mod tests {
                     true,
                 )
                 .await;
-            assert!(matches!(result, Err(Error::MemoryLimitExceeded(_))));
+            assert!(matches!(
+                result,
+                Err(Error::SegmentMemoryCapacityExceeded {
+                    required: 8,
+                    capacity: 6
+                })
+            ));
+            // Speculative reads remain best effort even for permanent limits.
+            mgr.read_segment(
+                FileSegmentIdent::new(2, 0, 4),
+                FileType::Sst,
+                None,
+                None,
+                &mut ReadAt::new(&mut [], 0, false),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
             assert_eq!(budget.used(), 2);
             assert!(
                 mgr.segments.contains(cached),

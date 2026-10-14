@@ -1290,6 +1290,26 @@ mod tests {
     }
 
     #[test]
+    fn test_memory_capacity_error_remains_non_retryable_after_stringification() {
+        let table_error = kvengine::table::Error::SegmentMemoryCapacityExceeded {
+            required: 8,
+            capacity: 6,
+        };
+        assert!(!is_memory_admission_err(&table_error));
+        let engine_error: kvengine::Error = table_error.into();
+        assert!(!matches!(
+            engine_error,
+            kvengine::Error::MemoryLimitExceeded(_)
+        ));
+        assert!(!is_memory_admission_err(&engine_error));
+        for text in [format!("{engine_error}"), format!("{engine_error:?}")] {
+            let error = tikv::coprocessor::Error::Other(text);
+            // Both HTTP and gRPC use this predicate for transient admission.
+            assert!(!is_memory_admission_err(&error));
+        }
+    }
+
+    #[test]
     fn test_metrics_exports_cop_worker_sync_reads() {
         use kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER;
 
