@@ -3508,7 +3508,7 @@ impl StatusServer {
         if let Err(response) = Self::validate_backup_cluster_id(&ctx.rfengine, request.cluster_id) {
             return Ok(response);
         }
-        let results = rfstore::store::export_control::set_export_enabled(
+        let results = rfstore::store::committed_log::requests::set_export_enabled(
             &ctx.rfengine,
             ctx.router.clone(),
             &request.regions,

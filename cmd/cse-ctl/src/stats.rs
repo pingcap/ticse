@@ -23,7 +23,7 @@ use native_br::{
     error::{Error, Result},
 };
 use pd_client::{RpcClient, util::get_all_stores_except_tiflash};
-use rfstore::store::worker::raft_log_export::{
+use rfstore::store::committed_log::format::{
     RAFT_ENTRY_SEGMENT_DATA_OBJECT_PREFIX, RAFT_ENTRY_SEGMENT_OBJECT_PREFIX,
 };
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};

@@ -2,16 +2,13 @@
 // Modifications Copyright 2023 PingCAP, Inc.
 
 pub mod apply;
-pub mod backup;
 pub mod bootstrap;
 pub mod cmd_resp;
-pub mod committed_log_recover;
+pub mod committed_log;
 pub mod config;
 pub mod config_manager;
 mod disk_probe;
 pub mod engine;
-pub mod export_control;
-pub mod export_state;
 mod fail_fast;
 pub mod ingest;
 pub mod io_limiter;
@@ -44,9 +41,11 @@ mod tests;
 pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub use apply::*;
-pub use backup::*;
 pub use bootstrap::*;
-pub use committed_log_recover::*;
+pub use committed_log::{
+    replay as committed_log_recover, replay::*, requests as backup, requests::*,
+    state as export_state,
+};
 pub use config::*;
 pub use engine::*;
 pub use fail_fast::*;
@@ -66,3 +65,8 @@ pub use ticker::*;
 pub use transport::*;
 pub use util::*;
 pub use worker::*;
+
+/// Existing export-control API forwarded to the committed-log module.
+pub mod export_control {
+    pub use super::committed_log::{control::*, requests::set_export_enabled};
+}

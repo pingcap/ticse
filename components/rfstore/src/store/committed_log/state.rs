@@ -14,19 +14,22 @@ use protobuf::{Message, ProtobufEnum};
 use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState, RegionExportStateVersion};
 use tikv_util::{callback::Callback, error};
 
-use super::{
-    CommittedLogBackupRegion, Peer, PeerFsm, RaftContext, StoreMeta,
-    export_control::ExportControl,
-    metrics::{
-        NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
-        NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
+use crate::{
+    Result,
+    store::{
+        CommittedLogBackupRegion, Peer, PeerFsm, RaftContext, StoreMeta,
+        committed_log::control::ExportControl,
+        metrics::{
+            NATIVE_BR_RAFT_LOG_EXPORT_RAFT_MESSAGE_COUNTER,
+            NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
+        },
+        peer::PreprocessContext,
+        peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data, encode_snap_data},
+        store_fsm::GlobalContext,
     },
-    peer::PreprocessContext,
-    peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data, encode_snap_data},
-    store_fsm::GlobalContext,
-    worker::RAFT_LOG_EXPORT_STATE_PREFIX,
 };
-use crate::Result;
+
+pub(crate) const RAFT_LOG_EXPORT_STATE_PREFIX: &[u8] = b"RLES\x01";
 
 /// An initial snapshot paired with its publication filter lower bound.
 #[derive(Clone)]
@@ -44,7 +47,7 @@ impl ExportPrologue {
         let mut initial_snapshot = InitialSnapshot::new();
         initial_snapshot.index = meta.data_sequence;
         initial_snapshot.snapshot_data = encode_snap_data(region, &meta.to_change_set()).to_vec();
-        super::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
+        crate::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
         Self {
             initial_snapshot,
             base_segment_id,

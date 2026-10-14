@@ -15,7 +15,7 @@ use pd_client::PdClient;
 
 use crate::{
     error::{Error, Result},
-    restore_keyspace::scan_keyspace_regions,
+    region_scan::{keyspace_region_range, scan_keyspace_regions},
 };
 
 mod context;
@@ -84,7 +84,7 @@ pub async fn request_keyspace<O: RangeOperation>(
     timeout: Duration,
     operation: &O,
 ) -> Result<Vec<(Region, O::Output)>> {
-    let (start, end) = crate::committed_log::keyspace_region_range(keyspace_id);
+    let (start, end) = keyspace_region_range(keyspace_id);
     tokio::time::timeout(timeout, async {
         let security_mgr = pd.get_security_mgr();
         let context = RequestContext {
@@ -221,7 +221,7 @@ mod tests {
     }
 
     fn test_pd() -> TestPd {
-        let (start, end) = crate::committed_log::keyspace_region_range(1);
+        let (start, end) = keyspace_region_range(1);
         let middle = Key::from_raw(b"x\0\0\x01m").into_encoded();
         let mut pd = TestPd::default();
         for (id, start, end) in [(1, start, middle.clone()), (2, middle, end)] {

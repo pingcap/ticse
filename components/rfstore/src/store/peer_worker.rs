@@ -882,7 +882,7 @@ fn maybe_send_apply(
 
 struct RaftAuxResult {
     peer_tick_schedule_updates: Vec<PeerTickScheduleUpdate>,
-    export_requests: super::export_state::ExportRequests,
+    export_requests: super::committed_log::state::ExportRequests,
 }
 
 pub(crate) struct RaftAuxWorker {

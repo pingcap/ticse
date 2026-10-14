@@ -45,12 +45,12 @@ use crate::{
     common::{RawRegion, TableFile, send_request_to_store},
     error::{Error, Result},
     limiter::ThroughputLimiter,
+    region_scan::scan_keyspace_regions,
     restore::RestoreConfig,
     restore_keyspace::{
         OnlineSnapshotPlacementPlan, OnlineSnapshotShard, ReportRestoreStepTrait, RestoreDeadline,
         RestoreScheduleGuard, RestoreScheduleGuardState, RestoreStep, RestoredKeyspace,
         RetainFileFilter, check_schedule_guards, restore_captured_online_snapshots,
-        scan_keyspace_regions,
     },
 };
 
@@ -1158,8 +1158,6 @@ pub fn restore_keyspace_from_online_snapshot_with_cfg(
 
 #[cfg(test)]
 mod tests {
-    use test_pd_client::TestPdClient;
-
     use super::*;
 
     #[test]
@@ -1374,56 +1372,6 @@ mod tests {
         let current = vec![source_region_with_version(1, 8, b"a", b"z")];
 
         assert!(has_same_source_region_layout(&previous, &current));
-    }
-
-    #[tokio::test]
-    async fn test_scan_keyspace_regions_paginates_pd_requests() {
-        let keyspace_id = 42;
-        let region_count = crate::restore_keyspace::SCAN_REGION_BATCH_SIZE + 1;
-        let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-        let mut boundaries = Vec::with_capacity(region_count + 1);
-        boundaries.push(Key::from_raw(&start).into_encoded());
-        for index in 1..region_count {
-            let mut key = start.clone();
-            key.extend_from_slice(&(index as u16).to_be_bytes());
-            boundaries.push(Key::from_raw(&key).into_encoded());
-        }
-        boundaries.push(Key::from_raw(&end).into_encoded());
-
-        let pd_client = TestPdClient::new(1, false);
-        pd_client.set_bootstrap(true);
-        for index in 0..region_count {
-            let mut leader = Peer::default();
-            leader.set_id(index as u64 + 1);
-            leader.set_store_id(1);
-            let mut region = Region::default();
-            region.set_id(index as u64 + 1);
-            region.set_start_key(boundaries[index].clone());
-            region.set_end_key(boundaries[index + 1].clone());
-            region.mut_peers().push(leader.clone());
-            pd_client.add_region(&region);
-            pd_client
-                .region_heartbeat(
-                    1,
-                    region,
-                    leader,
-                    pd_client::RegionStat::default(),
-                    None,
-                    None,
-                )
-                .await
-                .unwrap();
-        }
-
-        let regions = scan_keyspace_regions(&pd_client, keyspace_id)
-            .await
-            .unwrap();
-        assert_eq!(regions.len(), region_count);
-        assert_eq!(regions.first().unwrap().0.get_start_key(), boundaries[0]);
-        assert_eq!(
-            regions.last().unwrap().0.get_end_key(),
-            boundaries[region_count]
-        );
     }
 
     #[test]

@@ -38,7 +38,7 @@ use crate::{
     store::{
         Engines, PeerTag, RaftApplyState, RaftContext, RaftState, RaftTruncatedState, RegionIdVer,
         SLOW_LOG_DURATION, TERM_KEY,
-        export_state::{current_export_state, restore_export_state},
+        committed_log::state::{current_export_state, restore_export_state},
         worker::ReadTask,
     },
 };

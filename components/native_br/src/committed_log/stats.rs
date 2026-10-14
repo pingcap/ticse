@@ -9,13 +9,13 @@ use kvengine::{
     dfs::{Dfs, FileType, Options},
 };
 use rfstore::store::{
+    committed_log::format::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment},
     peer_storage::decode_snap_data,
-    worker::raft_log_export::{RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, decode_segment},
 };
 
 use super::{
     COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
-    decode_committed_log_backup_meta, segment_id_from_object_key,
+    manifest::decode_committed_log_backup_meta, segment_id_from_object_key,
 };
 use crate::error::Result;
 

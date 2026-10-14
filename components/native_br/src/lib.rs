@@ -20,6 +20,7 @@ pub mod packed_reader;
 pub mod packing;
 pub mod pd_meta;
 pub mod range_request;
+mod region_scan;
 pub mod restore;
 pub mod restore_keyspace;
 mod tiflash;

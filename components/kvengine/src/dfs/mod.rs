@@ -336,23 +336,6 @@ pub trait Dfs: Any + Sync + Send {
     }
 }
 
-/// Copies an object within the storage account without routing its contents
-/// through this process. The destination is published without deletion tags.
-pub async fn copy_object_within_storage(
-    dfs: &dyn Dfs,
-    source_key: &str,
-    target_key: &str,
-) -> Result<()> {
-    let storage_name = dfs.get_storage_name();
-    let source = if storage_name.is_empty() {
-        source_key.to_owned()
-    } else {
-        format!("{}/{}", storage_name, source_key.trim_start_matches('/'))
-    };
-    dfs.raw_copy_object(&source, target_key, Some(&Tagging::default()), None)
-        .await
-}
-
 /// `Bytes` paired with the strict-file-memory-quota guard that reserved them.
 /// The guard's `Drop` releases the quota on the last `Bytes::clone` drop.
 pub struct FileWithQuota {

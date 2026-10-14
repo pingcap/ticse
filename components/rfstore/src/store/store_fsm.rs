@@ -1581,7 +1581,7 @@ pub(crate) struct RaftContext {
     pub(crate) persist_readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
-    pub(crate) export_batch: super::export_state::ExportBatch,
+    pub(crate) export_batch: super::committed_log::state::ExportBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub(crate) current_time: Option<Timespec>,
     pub(crate) raft_metrics: RaftMetrics,
@@ -1779,7 +1779,7 @@ pub(crate) struct StoreFsm {
     pub(crate) tick_millis: u64,
     last_unreachable_report: HashMap<u64, Instant>,
     pub(crate) stopped: bool,
-    pub(crate) export_requests: super::export_state::ExportRequests,
+    pub(crate) export_requests: super::committed_log::state::ExportRequests,
     export_target_size: usize,
     export_publication: Option<Arc<()>>,
 }
@@ -1819,7 +1819,7 @@ impl StoreFsm {
                 if peer.stopped || !peer.peer.export_control().is_running() {
                     return None;
                 }
-                Some(super::worker::raft_log_export::ExportRegion {
+                Some(super::committed_log::worker::ExportRegion {
                     region_id,
                     peer_id: peer.peer_id(),
                     keyspace_id: peer.peer.get_store().keyspace_id,

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use rfenginepb::RaftEntrySegmentDataFile;
-use rfstore::store::worker::raft_log_export::RaftEntrySegmentBlock;
+use rfstore::store::committed_log::format::RaftEntrySegmentBlock;
 use slog_global::info;
 use tikv_util::time::Instant;
 

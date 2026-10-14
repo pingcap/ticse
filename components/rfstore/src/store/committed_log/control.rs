@@ -3,62 +3,7 @@
 //! Raft-backed export control, stored as an ordinary shard property.
 
 use kvengine::ShardMeta;
-use kvproto::errorpb;
 use serde::{Deserialize, Serialize};
-
-use super::{Callback, CommittedLogBackupRegion, StoreMsg, backup::matching_peer};
-use crate::{RaftRouter, RaftStoreRouter};
-
-/// Proposes control changes in parallel and waits for each local Raft apply.
-/// Success acknowledges the command, independent of later state changes.
-pub async fn set_export_enabled(
-    raft: &rfengine::RfEngine,
-    router: RaftRouter,
-    regions: &[CommittedLogBackupRegion],
-    enabled: bool,
-) -> Vec<(u64, Result<(), errorpb::Error>)> {
-    let region_peers = raft.get_region_peer_map();
-    futures::future::join_all(regions.iter().map(|requested| {
-        let region_peers = &region_peers;
-        let router = router.clone();
-        async move {
-            let result = async move {
-                let (_, state) = matching_peer(raft, region_peers, requested)?;
-                let mut cs = kvengine::new_change_set(requested.region_id, requested.epoch_version);
-                cs.set_property_key(EXPORT_CONTROL_KEY.to_owned());
-                cs.set_property_value(
-                    ExportControl {
-                        current: if enabled {
-                            ExportMode::Running
-                        } else {
-                            ExportMode::default()
-                        },
-                    }
-                    .encode(),
-                );
-                let (callback, future) = tikv_util::future::paired_future_callback();
-                router.send_store_msg(StoreMsg::ProposeEngineChangeSet {
-                    region_id: requested.region_id,
-                    cs,
-                    expected_region_epoch: Some(state.get_region().get_region_epoch().clone()),
-                    callback: Callback::write(Box::new(move |response| {
-                        callback(response.response)
-                    })),
-                });
-                let mut response = future.await.map_err(|err| {
-                    errorpb::Error::from(crate::Error::Other(tikv_util::box_err!(err)))
-                })?;
-                if response.get_header().has_error() {
-                    return Err(response.mut_header().take_error());
-                }
-                Ok(())
-            }
-            .await;
-            (requested.region_id, result)
-        }
-    }))
-    .await
-}
 
 /// Shard property carried by Raft metadata, snapshots, and topology changes.
 pub const EXPORT_CONTROL_KEY: &str = "raft-log-export-control";
@@ -108,7 +53,7 @@ impl ExportControl {
 
     /// Loads control from Raft metadata, including preprocessed metadata diffs.
     pub fn load(raft: &rfengine::RfEngine, peer_id: u64) -> Self {
-        super::peer_storage::load_engine_meta(raft, raft.get_engine_id(), peer_id)
+        crate::store::peer_storage::load_engine_meta(raft, raft.get_engine_id(), peer_id)
             .as_ref()
             .map(Self::from_meta)
             .unwrap_or_default()

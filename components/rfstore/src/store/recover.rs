@@ -23,18 +23,18 @@ use kvproto::{
 use protobuf::Message;
 use raft_proto::eraftpb;
 use raftstore::store::metrics::BLACKLIST_REGION_GAUGE;
-use rfengine::{TRUNCATE_ALL_INDEX, WriteBatch, load_store_ident, region_state_key};
+use rfengine::{
+    TRUNCATE_ALL_INDEX, WriteBatch, load_store_ident, raft_state_key, region_state_key,
+};
 use slog_global::info;
 use tikv_util::{debug, warn};
 use trace_event::types::TraceContext;
 
-use super::recovery_log::{
-    fetch_entries, load_region_meta, prepare_txn_file_ref, recover_change_set,
-};
+use super::recovery_log::{prepare_txn_file_ref, recover_change_set};
 use crate::store::{
-    Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RegionIdVer,
-    TERM_KEY, is_change_set_affect_mem_table, is_property_change_set, load_raft_engine_meta,
-    load_region_state, rlog,
+    Applier, ApplyContext, ApplyLogError, CustomRaftLog, PeerTag, RaftApplyState, RaftState,
+    RegionIdVer, TERM_KEY, is_change_set_affect_mem_table, is_property_change_set,
+    load_raft_engine_meta, load_raft_truncated_state, load_region_state, rlog,
 };
 
 #[derive(Clone)]
@@ -597,4 +597,70 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+fn load_region_meta(
+    rf_engine: &rfengine::RfEngine,
+    store_id: u64,
+    peer_id: u64,
+    shard_id: u64,
+    shard_ver: u64,
+) -> (metapb::Region, u64) {
+    let tag = PeerTag::new(store_id, RegionIdVer::new(shard_id, shard_ver));
+    let get_state_keys = || {
+        let mut state_keys = vec![];
+        rf_engine.iterate_peer_states(peer_id, false, |key, _| {
+            state_keys.push(key.clone());
+            true
+        });
+        state_keys
+    };
+
+    let mut region_state = rf_engine
+        .load_region_state(peer_id, shard_ver)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} failed to get region state, state key {:?}, state keys {:?}",
+                tag,
+                region_state_key(shard_ver),
+                get_state_keys()
+            );
+        });
+    let region = region_state.take_region();
+
+    let raft_state_key = raft_state_key(shard_ver);
+    let raft_state_val = rf_engine
+        .get_state(peer_id, &raft_state_key)
+        .unwrap_or_else(|| {
+            panic!(
+                "{} failed to get raft state, state keys {:?}",
+                tag,
+                get_state_keys()
+            );
+        });
+    let mut raft_state = RaftState::default();
+    raft_state.unmarshal(raft_state_val.as_ref());
+    (region, raft_state.last_preprocessed_index)
+}
+
+fn fetch_entries(
+    rf_engine: &rfengine::RfEngine,
+    tag: &impl std::fmt::Display,
+    peer_id: u64,
+    low_idx: u64,
+    high_idx: u64,
+    max_size: Option<usize>,
+    entries: &mut Vec<eraftpb::Entry>,
+) -> kvengine::Result<()> {
+    rf_engine
+        .fetch_raft_entries_to(peer_id, low_idx, high_idx, max_size, entries, None)
+        .map(|_| ())
+        .map_err(|err| {
+            let stats = rf_engine.get_peer_stats(peer_id);
+            let truncated_state = load_raft_truncated_state(rf_engine, peer_id);
+            kvengine::Error::ErrOpen(format!(
+                "{} entries unavailable err: {:?}, stats {:?}, truncated_state: {:?}, low: {}, high {}",
+                tag, err, stats, truncated_state, low_idx, high_idx
+            ))
+        })
 }

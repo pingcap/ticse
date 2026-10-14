@@ -47,7 +47,7 @@ use rfstore::{
     RaftStoreRouter,
     store::{
         Callback, CustomBuilder, StoreMsg, cmd_resp::message_error,
-        export_state::load_ready_export_state,
+        committed_log::state::load_ready_export_state,
     },
 };
 use security::{SecurityConfig, SecurityManager};
@@ -804,7 +804,8 @@ impl ServerCluster {
                     continue;
                 };
                 let truncated_idx = raft.get_truncated_index(peer_id).unwrap_or_default();
-                if rfstore::store::export_control::ExportControl::load(&raft, peer_id).is_running()
+                if rfstore::store::committed_log::control::ExportControl::load(&raft, peer_id)
+                    .is_running()
                 {
                     let export_fence = load_ready_export_state(&raft, peer_id, truncated_idx)
                         .map_or(truncated_idx, |state| state.exported_index);

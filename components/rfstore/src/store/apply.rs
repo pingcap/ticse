@@ -1267,14 +1267,16 @@ impl Applier {
                     let current_ver = self.region.get_region_epoch().version;
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
-                            if cs.property_key == super::export_control::EXPORT_CONTROL_KEY {
+                            if cs.property_key == super::committed_log::control::EXPORT_CONTROL_KEY
+                            {
                                 let shard = engine.get_shard(self.region_id()).unwrap();
-                                let current = super::export_control::ExportControl::decode(
+                                let current = super::committed_log::control::ExportControl::decode(
                                     shard.get_property(&cs.property_key).as_deref(),
                                 );
-                                let requested = super::export_control::ExportControl::decode(Some(
-                                    &cs.property_value,
-                                ));
+                                let requested =
+                                    super::committed_log::control::ExportControl::decode(Some(
+                                        &cs.property_value,
+                                    ));
                                 let updated = if shard.get_meta_sequence() >= log_index {
                                     current
                                 } else {
@@ -1950,16 +1952,16 @@ impl Applier {
         let target_shard = ctx
             .engine
             .get_shard_with_ver(self.region_id(), region_ver)?;
-        let control = super::export_control::ExportControl::decode(
+        let control = super::committed_log::control::ExportControl::decode(
             target_shard
-                .get_property(super::export_control::EXPORT_CONTROL_KEY)
+                .get_property(super::committed_log::control::EXPORT_CONTROL_KEY)
                 .as_deref(),
         )
         .merge(
             (self.region_id(), region_ver),
-            &super::export_control::ExportControl::decode(
+            &super::committed_log::control::ExportControl::decode(
                 kvengine::get_shard_property(
-                    super::export_control::EXPORT_CONTROL_KEY,
+                    super::committed_log::control::EXPORT_CONTROL_KEY,
                     source_tables.get_snapshot().get_properties(),
                 )
                 .as_deref(),
@@ -1976,7 +1978,10 @@ impl Applier {
         ctx.engine
             .get_shard(self.region_id())
             .unwrap()
-            .set_property(super::export_control::EXPORT_CONTROL_KEY, &control.encode());
+            .set_property(
+                super::committed_log::control::EXPORT_CONTROL_KEY,
+                &control.encode(),
+            );
         let source = request.get_commit_merge().get_source().clone();
         let region = new_merged_region(&source, &self.region);
         RF_PEER_ADMIN_CMD_HISTOGRAM
@@ -4230,7 +4235,7 @@ mod tests {
     #[test]
     fn test_export_control_applies_queued_requests_consistently() {
         use crate::store::{
-            export_control::{
+            committed_log::control::{
                 EXPORT_CONTROL_KEY, ExportControl, ExportMode, prepare_export_control,
             },
             peer_storage::{load_engine_meta, write_engine_meta},

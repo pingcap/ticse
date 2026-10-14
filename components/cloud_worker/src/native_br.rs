@@ -1701,6 +1701,8 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 }
 
 pub mod v1x {
+    mod committed_log;
+
     use std::{
         collections::HashMap,
         fmt::{Debug, Display},
@@ -1721,7 +1723,6 @@ pub mod v1x {
     use native_br::{
         archive::get_latest_archive_date,
         backup::{IncrementalBackupFile, backup_file_full_path},
-        committed_log,
         common::{
             INCREMENTAL_BACKUP_FOLDER_FORMAT, get_all_incremental_backups, send_request_to_store,
         },
@@ -2213,7 +2214,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::RestoreCommittedLog(req) => {
-                    Self::run_restore_committed_log(br_mgr, req).await
+                    committed_log::run_restore(br_mgr, req).await
                 }
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
             }
@@ -2354,79 +2355,6 @@ pub mod v1x {
                 };
 
                 Result::Ok(user_view)
-            };
-
-            br_cx.finish_task(req.id, exec.await);
-        }
-
-        async fn run_restore_committed_log(
-            br: Arc<NativeBrManager>,
-            req: CreateRestoreCommittedLogRequest,
-        ) {
-            let cfg = br.config.rl().clone();
-            let br_cx = &br.context;
-            let dfs = br.overridden_storage(None);
-            let pd_cli = br_cx.pd_client.clone();
-
-            let exec = async {
-                let reporter = Arc::new(ApiV1xReporter {
-                    cx: br_cx.clone(),
-                    id: req.id,
-                });
-                let restore_cfg = cfg.to_restore_config();
-                let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
-                let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
-                let target_keyspace_id = target_keyspace.id;
-                let source_keyspace_id = req.source_keyspace_id;
-                let target_cluster_id = req.cluster_id;
-                let target_keyspace_name = req.keyspace.clone();
-                let limiter = br_cx.make_throughput_limiter(
-                    &cfg.native_br.restore_rate_limit,
-                    req.max_throughput,
-                    req.id,
-                );
-
-                Self::instant_backup_before_restore(
-                    br_cx,
-                    cfg.native_br.instant_backup_timeout.0,
-                    reporter.as_ref(),
-                )
-                .await?;
-
-                let working_path = br_cx.working_path(req.id);
-                let br_cx = br_cx.clone();
-                let dfs = Arc::clone(&*dfs);
-                let backup_name = req.backup_name.clone();
-                let restored = spawn_blocking(move || {
-                    committed_log::restore_keyspace_from_committed_log(
-                        source_keyspace_id,
-                        target_keyspace_id,
-                        &backup_name,
-                        Some(working_path),
-                        committed_log::CommittedLogRestoreContext {
-                            dfs,
-                            config: restore_cfg,
-                            pd_client: pd_cli,
-                            pd_control: Some(pd_control),
-                            master_key: Some(br_cx.master_key.clone()),
-                            limiter,
-                        },
-                        &br_cx.runtime,
-                        reporter,
-                    )
-                })
-                .await
-                .unwrap()?;
-
-                Result::Ok(RestoredCommittedLogView {
-                    source_keyspace_id: restored.keyspace_id,
-                    target_cluster_id,
-                    target_keyspace_id: restored.target_keyspace_id,
-                    target_keyspace_name,
-                    point_in_time: ts_to_datetime(restored.ts),
-                    restore_bytes: restored.restore_bytes,
-                    tolerated_err: restored.tolerated_err,
-                })
             };
 
             br_cx.finish_task(req.id, exec.await);
@@ -3091,7 +3019,7 @@ pub mod v1x {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
                     Method::PUT => {
-                        let res = handle_restore_committed_log(ctx)
+                        let res = committed_log::handle_restore_committed_log(ctx)
                             .await
                             .json_with_status(StatusCode::CREATED);
                         (res, "x_restore_committed_log_backup")
@@ -3169,7 +3097,7 @@ pub mod v1x {
             },
             [.., "cluster", "committed_log_backup"] => match method {
                 Method::POST => (
-                    handle_create_committed_log_backup(ctx)
+                    committed_log::handle_create_committed_log_backup(ctx)
                         .await
                         .json_with_status(StatusCode::OK),
                     "x_create_committed_log_backup",
@@ -3183,7 +3111,7 @@ pub mod v1x {
                 action @ ("enable" | "disable"),
             ] => match method {
                 Method::POST => (
-                    handle_set_committed_log_export(ctx, *action == "enable")
+                    committed_log::handle_set_committed_log_export(ctx, *action == "enable")
                         .await
                         .json_with_status(StatusCode::OK),
                     "x_set_committed_log_export",
@@ -3290,22 +3218,6 @@ pub mod v1x {
         }
 
         let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
-        Ok(task)
-    }
-
-    async fn handle_restore_committed_log(ctx: HttpRequestContext) -> HttpResult<Task> {
-        let req: CreateRestoreCommittedLogRequest = ctx.query_params()?;
-        if req.cluster_id != ctx.br.get_cluster_id()? {
-            Err(Error::CheckError(format!(
-                "our cluster is {} but you want to restore {}",
-                ctx.br.get_cluster_id()?,
-                req.cluster_id
-            )))?
-        }
-
-        let task = ctx
-            .br
-            .spawn_task(TaskRequest::RestoreCommittedLog(req.clone()))?;
         Ok(task)
     }
 
@@ -3634,37 +3546,6 @@ pub mod v1x {
     struct CreateCommittedLogBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         keyspace_id: u32,
-    }
-
-    async fn handle_create_committed_log_backup(
-        cx: HttpRequestContext,
-    ) -> HttpResult<CreateCommittedLogBackupResponse> {
-        let req: CreateCommittedLogBackupRequest = cx.query_params()?;
-        let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
-        let backup = cx
-            .br
-            .context
-            .backup_worker
-            .instant_committed_log_backup_with_retry(req.keyspace_id, timeout)
-            .await?;
-        Ok(CreateCommittedLogBackupResponse {
-            backup_name: backup.backup_name.clone(),
-        })
-    }
-
-    async fn handle_set_committed_log_export(
-        cx: HttpRequestContext,
-        enabled: bool,
-    ) -> HttpResult<Vec<u64>> {
-        let req: CreateCommittedLogBackupRequest = cx.query_params()?;
-        let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
-        Ok(native_br::committed_log::set_export_enabled(
-            cx.br.context.pd_client.as_ref(),
-            req.keyspace_id,
-            enabled,
-            timeout,
-        )
-        .await?)
     }
 
     async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {

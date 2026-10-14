@@ -509,7 +509,8 @@ Important invariants:
 ### Committed-log restore source
 
 Committed-log PITR loads its initial_snapshots directly into the restore-side
-temporary KVEngine, then reuses the keyspace restore pipeline:
+temporary KVEngine, then reuses the keyspace restore pipeline
+([implementation](src/committed_log/restore.rs)):
 - Committed-log backup is an explicit backup type. Ordinary backup requests do
   not request committed-log export or return export positions.
 - A committed-log backup scans one exact Region tree from PD, groups Regions by

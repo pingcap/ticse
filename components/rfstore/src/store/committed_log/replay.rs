@@ -17,7 +17,7 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 
-use super::{
+use crate::store::{
     Applier, ApplyContext, ApplyLogError, RaftApplyState, TERM_KEY, is_change_set_affect_mem_table,
     is_property_change_set,
     metrics::{
@@ -364,7 +364,7 @@ impl CommittedLogReplayApplier {
                 .map_err(committed_log_apply_error)?;
         }
         if let Some(mut change_set) = replayed_change_set {
-            if change_set.property_key == super::export_control::EXPORT_CONTROL_KEY {
+            if change_set.property_key == crate::store::committed_log::control::EXPORT_CONTROL_KEY {
                 self.meta
                     .set_property(&change_set.property_key, &change_set.property_value);
             }

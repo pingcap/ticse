@@ -6,7 +6,7 @@ mod disk_checker;
 mod gc;
 mod metrics;
 mod pd;
-pub mod raft_log_export;
+pub use super::committed_log::worker as raft_log_export;
 mod read;
 pub mod schema;
 mod split_check;
@@ -14,9 +14,6 @@ mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;
 
-pub(crate) use self::raft_log_export::{
-    RAFT_LOG_EXPORT_STATE_PREFIX, RaftLogExportRunner, RaftLogExportScheduler, RaftLogExportTask,
-};
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
@@ -39,4 +36,7 @@ pub use self::{
         TxnFileLockResolveScheduler,
     },
 };
-pub use super::export_state::load_ready_export_state;
+pub use super::committed_log::state::load_ready_export_state;
+pub(crate) use super::committed_log::worker::{
+    RaftLogExportRunner, RaftLogExportScheduler, RaftLogExportTask,
+};

@@ -82,7 +82,7 @@ use crate::{
     RaftRouter,
     errors::*,
     store::{
-        export_state::{ExportContext, current_export_state, write_export_state},
+        committed_log::state::{ExportContext, current_export_state, write_export_state},
         metrics::{
             COLD_REGION_COUNT, COLD_REGION_STATE_TRANSITION_COUNTER_VEC,
             ENCRYPTION_APPLY_PAUSED_PEERS, RAFT_ENTRY_CRYPT_DURATION,
@@ -2924,7 +2924,11 @@ impl PreprocessRef<'_> {
         }
         let (reload_snap, prepare_type) = {
             let shard_meta = self.mut_shard_meta();
-            if super::export_control::prepare_export_control(&mut cs, shard_meta, entry.index) {
+            if super::committed_log::control::prepare_export_control(
+                &mut cs,
+                shard_meta,
+                entry.index,
+            ) {
                 ctx.clear_export_state(peer_id, shard_meta);
             }
             let old_sc_spec = shard_meta.get_storage_class_spec();
@@ -3043,13 +3047,13 @@ impl PreprocessRef<'_> {
         *self.preprocessed_region = Some(new_region);
 
         // Restoring data preserves the target Region's export control.
-        let control = super::export_control::ExportControl::from_meta(self.shard_meta());
+        let control = super::committed_log::control::ExportControl::from_meta(self.shard_meta());
         // Set raft term & index.
         let snap = cs.mut_restore_shard();
         snap.set_data_sequence(entry.index);
         let props = snap.mut_properties();
         set_shard_property(
-            super::export_control::EXPORT_CONTROL_KEY,
+            super::committed_log::control::EXPORT_CONTROL_KEY,
             props,
             control.encode(),
         );
@@ -3164,10 +3168,10 @@ impl PreprocessRef<'_> {
             shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
-        let control = super::export_control::ExportControl::from_meta(shard_meta);
+        let control = super::committed_log::control::ExportControl::from_meta(shard_meta);
         for properties in split.mut_new_shards().iter_mut() {
             set_shard_property(
-                super::export_control::EXPORT_CONTROL_KEY,
+                super::committed_log::control::EXPORT_CONTROL_KEY,
                 properties,
                 control.encode(),
             );
@@ -3410,17 +3414,20 @@ impl PreprocessRef<'_> {
         let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
-        let control = super::export_control::ExportControl::from_meta(&new_meta).merge(
+        let control = super::committed_log::control::ExportControl::from_meta(&new_meta).merge(
             (new_meta.id, new_meta.ver),
-            &super::export_control::ExportControl::from_meta(&source_meta),
+            &super::committed_log::control::ExportControl::from_meta(&source_meta),
             (source_meta.id, source_meta.ver),
             entry.index,
         );
-        if control != super::export_control::ExportControl::from_meta(&new_meta) {
+        if control != super::committed_log::control::ExportControl::from_meta(&new_meta) {
             ctx.clear_export_state(self.peer_id(), &new_meta);
         }
         new_meta.commit_merge(&source_meta, entry.index);
-        new_meta.set_property(super::export_control::EXPORT_CONTROL_KEY, &control.encode());
+        new_meta.set_property(
+            super::committed_log::control::EXPORT_CONTROL_KEY,
+            &control.encode(),
+        );
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);

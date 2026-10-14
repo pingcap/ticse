@@ -13,13 +13,14 @@ use kvproto::metapb;
 use raft::eraftpb;
 use rfenginepb::{CommittedLogBackupMeta, InitialSnapshot, RegionExport, RegionExportState};
 use rfstore::store::{
-    CommittedLogReplayTarget, CommittedLogReplayer, peer_storage::decode_snap_data,
-    replay_committed_logs, worker::raft_log_export::RaftEntrySegmentBlock,
+    CommittedLogReplayTarget, CommittedLogReplayer, committed_log::format::RaftEntrySegmentBlock,
+    peer_storage::decode_snap_data, replay_committed_logs,
 };
 use tokio::runtime::Runtime;
 
 use super::{
-    COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error, region_export_matches_region,
+    COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
+    manifest::region_export_matches_region,
     segment_trace::{ReplayBatch, SegmentObjectTrace},
 };
 use crate::{error::Result, restore_keyspace::CommittedLogInitialSnapshotShard};
@@ -338,12 +339,13 @@ mod tests {
         RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
     };
     use rfstore::store::{
-        TERM_KEY, peer_storage::encode_snap_data, worker::raft_log_export::segment_data_file_blocks,
+        TERM_KEY, committed_log::format::segment_data_file_blocks, peer_storage::encode_snap_data,
     };
 
     use super::*;
     use crate::{
-        committed_log::{keyspace_region_range, segment_trace::SegmentObjectTrace},
+        committed_log::segment_trace::SegmentObjectTrace,
+        region_scan::keyspace_region_range,
         restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
     };
 
