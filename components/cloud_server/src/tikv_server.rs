@@ -26,7 +26,6 @@ use std::{
 };
 
 use api_version::{KvFormat, dispatch_api_version};
-use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
 use engine_rocks::from_rocks_compression_type;
@@ -39,7 +38,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext, KvEngineConfig,
+    KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
@@ -48,8 +47,7 @@ use kvengine::{
 use kvproto::{
     brpb::create_backup, cdcpb::create_change_data, deadlock::create_deadlock,
     diagnosticspb_grpc::create_diagnostics, import_sstpb_grpc::create_import_sst,
-    kvrpcpb::ApiVersion, raft_serverpb::StoreIdent,
-    resource_usage_agent::create_resource_metering_pub_sub,
+    raft_serverpb::StoreIdent, resource_usage_agent::create_resource_metering_pub_sub,
 };
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadConfigManager, OverloadProtector, OverloadProtectorWorker};
@@ -149,6 +147,12 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+fn config_for_logging(config: &TikvConfig) -> TikvConfig {
+    let mut log_config = config.clone();
+    log_config.dfs = config.dfs.redacted_for_logging();
+    log_config
+}
 
 /// Startup-fixed compatibility runtime for admission mechanisms that predate
 /// read-pool keyspace fairness.
@@ -283,8 +287,6 @@ pub struct TikvServer {
     resource_controller: ResourceController,
     legacy_admission: LegacyAdmissionRuntime,
     dfs: Arc<dyn Dfs>,
-    causal_ts_provider: Option<Arc<CausalTsProviderImpl>>, // used for cdc
-
     #[cfg(feature = "testexport")]
     pub test_export: TestExport,
 }
@@ -505,23 +507,6 @@ impl TikvServer {
             config.storage.check_backup_ts,
         );
 
-        let mut causal_ts_provider = None;
-        // Currently, casual ts is only used in cdc.
-        if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
-            let causal_ts_cfg = causal_ts::Config::default();
-            let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
-                pd_client.clone(),
-                causal_ts_cfg.renew_interval.0,
-                causal_ts_cfg.alloc_ahead_buffer.0,
-                causal_ts_cfg.renew_batch_min_size,
-                causal_ts_cfg.renew_batch_max_size,
-            ));
-            if let Err(e) = tso {
-                fatal!("Causal timestamp provider initialize failed: {:?}", e);
-            }
-            causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
-            info!("Causal timestamp provider startup.");
-        }
         let mut resource_controller = Self::init_resource_controller(&config);
         let legacy_admission = LegacyAdmissionRuntime::new(&config);
 
@@ -600,7 +585,6 @@ impl TikvServer {
             resource_controller,
             legacy_admission,
             dfs,
-            causal_ts_provider,
 
             #[cfg(feature = "testexport")]
             test_export: TestExport::default(),
@@ -701,9 +685,10 @@ impl TikvServer {
         // Init memory related settings.
         config.memory.init();
 
+        let log_config = config_for_logging(&config);
         info!(
             "using config";
-            "config" => serde_json::to_string(&config).unwrap(),
+            "config" => serde_json::to_string(&log_config).unwrap(),
         );
         if config.panic_when_unexpected_key_or_data {
             info!("panic-when-unexpected-key-or-data is on");
@@ -1215,11 +1200,9 @@ impl TikvServer {
         } else {
             Box::new(server.transport())
         };
-        let transport_idle = Box::new(server.transport_idle());
         node.start(
             self.raw_engines.clone(),
             transport,
-            transport_idle,
             pd_worker,
             txn_file_lock_resolve_scheduler,
             store_meta.clone(),
@@ -1249,7 +1232,6 @@ impl TikvServer {
                 server.env(),
                 self.security_mgr.clone(),
                 cdc_memory_quota.clone(),
-                self.causal_ts_provider.clone(),
                 self.config.raft_store.local_file_gc_timeout.0,
             );
             #[cfg(feature = "testexport")]
@@ -1550,10 +1532,6 @@ impl TikvServer {
     pub fn get_concurrency_manager(&self) -> &ConcurrencyManager {
         &self.concurrency_manager
     }
-
-    pub fn get_causal_ts_provider(&self) -> Option<&Arc<CausalTsProviderImpl>> {
-        self.causal_ts_provider.as_ref()
-    }
 }
 
 impl TikvServer {
@@ -1696,11 +1674,8 @@ impl TikvServer {
         kv_opts.vector_index_build_options = conf.kvengine.vector_index_build_options;
         kv_opts.fts_build_options = conf.kvengine.fts_build_options;
 
-        kv_opts.low_space_threshold = conf
-            .storage
-            .low_space_threshold
-            .as_disks_size(&kv_opts.local_dirs)
-            .ctx("get_disks_stats")?;
+        kv_opts.low_space_threshold = conf.storage.low_space_threshold;
+        kv_opts.low_space_threshold_max = conf.storage.low_space_threshold_max;
         kv_opts.file_ttl = conf.kvengine.file_ttl;
 
         let opts = Arc::new(kv_opts);
@@ -2329,6 +2304,34 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_startup_config_json_redacts_dfs_credentials() {
+        let mut config = TikvConfig::default();
+        config.dfs.s3_key_id = "server-s3-id-6503".to_string();
+        config.dfs.s3_secret_key = "server-s3-secret-6503".to_string();
+        config.dfs.s3_bucket = "server-bucket".to_string();
+        config.dfs.azure.connection_string = "server-azure-connection-6503".to_string();
+        config.dfs.azure.account_key = "server-azure-key-6503".to_string();
+
+        let log_json = serde_json::to_string(&config_for_logging(&config)).unwrap();
+        let original_json = serde_json::to_string(&config).unwrap();
+        for credential in [
+            &config.dfs.s3_key_id,
+            &config.dfs.s3_secret_key,
+            &config.dfs.azure.connection_string,
+            &config.dfs.azure.account_key,
+        ] {
+            assert!(!log_json.contains(credential));
+            assert!(original_json.contains(credential));
+        }
+        let logged: serde_json::Value = serde_json::from_str(&log_json).unwrap();
+        assert_eq!(logged["dfs"]["s3-key-id"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-secret-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["connection-string"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["azure"]["account-key"], "[REDACTED]");
+        assert_eq!(logged["dfs"]["s3-bucket"], "server-bucket");
+    }
 
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {

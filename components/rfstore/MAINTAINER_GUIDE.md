@@ -174,7 +174,6 @@ Each worker is single purpose and communicates through channels.
 Raft worker threads.
 - One main Raft worker (`RaftWorker`) runs the main loop.
 - Optional auxiliary Raft workers (`RaftAuxWorker`) offload inbox processing.
-- One idle Raft worker (`RaftIdleWorker`) handles idle peers with slow ticks.
 - Aux workers are enabled dynamically based on `main_worker_max_util` and `aux_worker_max_util`.
 - Aux workers only take work when the main worker is saturated and `raft_wb` is empty.
 - The main worker syncs with aux workers each loop to avoid races.
@@ -215,13 +214,13 @@ Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
 - Apply is CPU heavy and is parallelized across multiple threads.
 - IO batching improves throughput and reduces sync overhead.
-- Idle peers should not wake busy threads for heartbeats.
+- Cold peers avoid regular Raft ticks and use segmented low-frequency scheduling.
 
-Idle and cold peer criteria.
-- The idle worker remains available under every cold-region policy for
-  `Regular` and `TempRegular` peers. `Cold` peers stay in the main raft worker;
-  an idle peer that becomes `Cold` returns through the normal single-peer
-  wake-up path.
+Peer ownership and cold criteria.
+- All peers remain in the main worker's Store peer map. Main and auxiliary
+  workers process inboxes for every state; auxiliary work is synchronized
+  before Store messages. State transitions change tick scheduling without
+  transferring inbox ownership to another long-lived worker.
 - `cold_region.policy` controls role eligibility only: `disabled` permits no
   peer, `enable-follower` permits followers, and `enabled` permits both leaders
   and followers.
@@ -268,7 +267,6 @@ Tick segmentation.
   region-id-hashed offset across their own intervals; interval changes
   recompute the offset without postponing an existing earlier deadline, while
   subsequent runs retain the regular cadence.
-- Idle peers use a slower tick interval to reduce overhead.
 - Large stores can enable deterministic startup batching based on a stable hash
   of `region_id`, then `mod startup_batch_count` (derived as
   `ceil(local_peer_count / startup_peer_per_batch)`).
@@ -308,7 +306,7 @@ Backpressure points.
 
 Fairness tradeoffs.
 - Larger batches increase throughput but can increase tail latency.
-- Idle peers are moved to the idle worker to avoid starving active peers.
+- Cold peers are excluded from regular tick batches.
 
 ## Message channels and queues
 rfstore uses typed channels to keep responsibilities clear.
@@ -331,7 +329,6 @@ Peer messages (`PeerMsg`).
 - Peer ticks and lifecycle events.
 - Apply results and post apply signals.
 - Change set preparation results and snapshot events.
-- Idle and wake up control for the idle worker.
 
 Apply messages (`ApplyMsg`).
 - Apply committed raft entries (`Apply`).
@@ -442,6 +439,18 @@ Bucket statistics.
 - Bucket metadata and stats are tracked per peer.
 - They are updated on apply and reported to PD by the leader.
 
+Per-peer memory.
+- A store can host tens of thousands of small keyspaces, one peer each, so
+  per-peer fixed cost and retained capacity dominate process memory.
+- Per-peer buffers and queues must not keep their high-water capacity: reused
+  encryption/decryption buffers are dropped after large entries, rarely used
+  change-set maps are freed once empty, and raft-rs inflight buffers are freed
+  on the maintenance tick.
+- Rarely set large fields are boxed to keep `PeerFsm` within its allocation
+  size class.
+- `tests/cloud_engine/small_keyspace_memory.rs` measures per-peer cost and
+  retained capacity after a write burst.
+
 ## Raft ready pipeline
 `Peer::handle_raft_ready` is the core raft loop entry point.
 It is called from the raft worker after processing peer inbox messages.
@@ -463,11 +472,6 @@ Why snapshots are gated.
 - Applying a snapshot clears metadata and truncates logs.
 - If dependents exist, they might still need the parent log for recovery.
 - The guard avoids destroying data needed by child peers.
-
-Idle worker behavior.
-- Idle peers bypass persist ready batching to avoid wakeups.
-- In idle mode, persist messages are sent directly by the raft worker.
-- This keeps idle peers idle while still making progress on heartbeats.
 
 ## Persistence pipeline (rfengine and IO worker)
 Persistence is split between the raft loop and the IO worker.
@@ -546,6 +550,25 @@ Callback management.
 - `PendingCmdQueue` keeps callbacks ordered by index and term.
 - Conf change callbacks are separated from normal callbacks.
 - Stale callbacks are notified when terms advance or roles change.
+- CDC apply-response fence: each committed-entry pass snapshots the CDC
+  observing bit once at pass entry. When the snapshot is active, matched
+  applied callbacks are retained in applied-entry order, the accumulated
+  observer batches are flushed once at the common tail of the pass, the
+  retained callbacks are invoked immediately after the flush returns, and
+  `finish_for` runs after all callback invocations. This preserves
+  `MultiBatch enqueue -> applied response -> commit ts allocation` so CDC
+  resolved-ts cannot advance past a lock it has not seen. When the
+  snapshot is inactive, matched callbacks are invoked immediately inside
+  the entry handler. The tradeoff is deliberate: every matched callback
+  variant in an active pass, not only prewrite-class successes, waits for
+  the terminal flush, while inactive-pass callbacks, stale callbacks, and
+  callbacks outside the committed-entry loop keep their immediate paths.
+  The snapshot must not be replaced by per-entry checks: individual
+  observe-handle changes and whole-applier registration replacements are
+  serialized with apply messages and cannot occur mid-pass, but the
+  installed handle's shared atomic observing bit can stop concurrently,
+  and a single snapshot prevents mixed callback policy and matched
+  callback reordering within one pass.
 
 ## Preprocess pipeline (metadata and ordering)
 Preprocess is a rfstore specific step performed on the raft thread.
@@ -946,6 +969,7 @@ Maintenance is handled via ticks to avoid polling overhead.
 Peer maintenance tick (`PEER_TICK_MAINTENANCE`).
 - Sends `ApplyMsg::Maintenance` to the applier.
 - Shrinks the lock cache to control memory usage.
+- Frees idle raft-rs inflight buffers.
 - Triggers memtable switching when size thresholds are met.
 - Calls `check_gc_compaction` to request compaction if safe.
 - `check_gc_compaction` uses kvengine `is_critical_low_space()` to skip
@@ -1164,6 +1188,9 @@ Why this matters.
 ## Configuration knobs with rationale
 rfstore exposes many configuration fields via `Config`.
 This section focuses on fields with non obvious impact.
+Unknown configuration fields are ignored at normal startup. Strict
+`--config-check` and `cse-ctl materialize-config` reject unknown fields, so
+removed settings must be deleted from their input files.
 
 Raft timing and elections.
 - `raft_base_tick_interval` sets the base tick for all timers.
@@ -1188,15 +1215,15 @@ Worker pools and batching.
 - `raft_worker_max_batch_size` caps batch size for inbox processing.
 - `raft_entry_max_size` defaults to 16 MiB and accepts values up to 128 MiB.
   Values above 16 MiB require the Crossbeam kvengine memtable. Raft workers
-  account for normal and custom proposals, including idle-peer inboxes, and do
-  not receive another message after the current batch exceeds its target.
-  `RaftCommand` caches its protobuf size when constructed because the same
-  message can be accounted by idle and main worker batching before proposal.
+  account for normal and custom proposals and do not receive another message
+  after the current batch exceeds its target. `RaftCommand` caches its protobuf
+  size when constructed for batch accounting.
 - Startup and online validation require `max(raft_entry_max_size,
   raft_max_size_per_msg) + 3 * raft_worker_max_batch_size <= 240 MiB`. The
-  three target-sized allowances cover idle-worker wake-up aggregation, main
-  Raft-worker aggregation, and IO-worker aggregation, leaving framing headroom
-  below rfengine's `WAL_BATCH_SIZE_LIMIT`.
+  main/aux and IO aggregation each have one batch-sized allowance. The former
+  idle-worker allowance remains extra headroom to preserve the accepted
+  configuration range. The bound also leaves framing headroom below rfengine's
+  `WAL_BATCH_SIZE_LIMIT`.
 - `io_worker_min_write_duration` reduces write amplification in IO worker.
 
 Metadata persistence.
@@ -1218,15 +1245,16 @@ Split and merge behavior.
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
 
-Peer idling and cold regions.
+Cold regions.
 - `cold_region.policy` is `disabled`, `enable-follower`, or `enabled`.
   Online activation must proceed on every Store as
   `disabled -> enable-follower -> enabled`; direct enable is rejected.
   `enabled -> enable-follower` is allowed as preparation for a binary rollback,
   but `enable-follower -> disabled` is rejected. Wait more than ten minutes
-  after the downgrade propagates before replacing binaries. The tick structures
-  and idle worker remain available under all policies; policy changes do not
+  after the downgrade propagates before replacing binaries. Regular and cold
+  tick structures remain available under all policies; policy changes do not
   scan or wake peers in bulk.
+- With Cold disabled, peers keep normal base-interval ticks.
 - Other `cold_region` fields require restart. The defaults are a 24-hour
   `max_ts_threshold`, 10-minute `store_down_grace_period`, and five-minute
   nominal `region_heartbeat_interval`, and 30-minute nominal
@@ -1269,7 +1297,6 @@ Key rfstore specific metrics.
 - `tikv_server_is_busy_total{type}` counts busy responses constructed for clients through
   the shared `tikv_util` response-construction metric.
 - `rfstore_propose_switch_mem_table_counter` tracks memtable switch proposals.
-- `rfstore_idle_peers_count` tracks idle peers.
 - `rfstore_cold_regions_count` tracks local peers currently in the `Cold` state.
 - `rfstore_cold_region_state_transitions_total` counts cold-region state
   transitions by destination `state` (`regular`, `temp_regular`, or `cold`).
@@ -1300,7 +1327,6 @@ Slow log signals.
 - Raft worker logs slow batch loops with top slow peers.
 
 How to use these metrics.
-- A high idle peer count with low throughput can be normal.
 - Repeated slow raft ready logs often indicate expensive preprocessing or IO backpressure.
 - Spikes in lock cache metrics can hint at transaction or lock cleanup issues.
 

@@ -3,9 +3,7 @@
 use std::{
     fs, ops,
     path::{Path, PathBuf},
-    process::{
-        Child, Command, {self},
-    },
+    process::Command,
     sync::Arc,
     time::Duration,
 };
@@ -29,7 +27,9 @@ use tikv_util::{
     box_err,
     config::ReadableDuration,
     info,
-    sys::process::{ChildSupervisorHandle, ProcessSpawnSpec, StopReason, spawn_supervisor},
+    sys::process::{
+        ChildSupervisorHandle, ProcessFailureKind, ProcessSpawnSpec, StopReason, spawn_supervisor,
+    },
     time::Instant,
     warn,
 };
@@ -44,6 +44,9 @@ use crate::{
 pub const PD_CLIENT_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
+
+/// Owner label attached to supervised pd-server/tidb-server child processes.
+const TIDB_CLUSTER_OWNER: &str = "tidb cluster";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
@@ -63,8 +66,8 @@ pub struct PdServers {
 
     security_mgr: Arc<SecurityManager>,
 
-    servers: DashMap<u16 /* idx */, process::Child>,
-    tso_svcs: DashMap<u16 /* idx */, process::Child>,
+    servers: DashMap<u16 /* idx */, ChildSupervisorHandle>,
+    tso_svcs: DashMap<u16 /* idx */, ChildSupervisorHandle>,
 }
 
 impl PdServers {
@@ -129,50 +132,62 @@ impl PdServers {
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
-        let mut cmd = Command::new(&self.bin_path);
+        let process_name = format!("pd-{idx}");
+        let mut args = vec![];
         if matches!(self.mode, PdServerMode::MicroServices { .. }) {
-            cmd.arg("services").arg("api");
+            args.push("services".to_string());
+            args.push("api".to_string());
         }
-        cmd.arg(format!("--name=pd-{}", idx))
-            .arg(format!("--data-dir={}", data_dir.display()))
-            .arg(format!("--log-file={}", log_file.display()))
-            .arg(format!(
-                "--client-urls=http://127.0.0.1:{}",
-                self.client_port(idx)
-            ))
-            .arg(format!(
-                "--peer-urls=http://127.0.0.1:{}",
-                self.peer_port(idx)
-            ))
-            .arg(format!("--initial-cluster={}", initial_cluster))
-            .arg(format!("--config={}", config_file.display()));
-        info!("start pd-server"; "cmd" => ?cmd);
-        let child = cmd.spawn().unwrap();
-        let old = self.servers.insert(idx, child);
+        args.extend([
+            format!("--name=pd-{}", idx),
+            format!("--data-dir={}", data_dir.display()),
+            format!("--log-file={}", log_file.display()),
+            format!("--client-urls=http://127.0.0.1:{}", self.client_port(idx)),
+            format!("--peer-urls=http://127.0.0.1:{}", self.peer_port(idx)),
+            format!("--initial-cluster={}", initial_cluster),
+            format!("--config={}", config_file.display()),
+        ]);
+        let spec = ProcessSpawnSpec::new(
+            TIDB_CLUSTER_OWNER,
+            process_name.clone(),
+            process_name,
+            self.bin_path.to_string_lossy().into_owned(),
+            args,
+            log_file,
+        );
+        let handle =
+            spawn_supervisor(spec).unwrap_or_else(|e| panic!("start pd-{} failed: {}", idx, e));
+        let old = self.servers.insert(idx, handle);
         assert!(old.is_none(), "pd-{} already started (but dead ?)", idx);
     }
 
     fn start_single_tso_service(&self, idx: u16) {
         let log_file = self.data_path.join(format!("pd-tso-{idx}.log"));
-        let mut cmd = Command::new(&self.bin_path);
-        cmd.arg("services")
-            .arg("tso")
-            .arg(format!(
-                "--backend-endpoints={}",
-                self.endpoints_with_scheme().join(",")
-            ))
-            .arg(format!(
-                "--listen-addr=http://127.0.0.1:{}",
-                self.tso_svc_port(idx)
-            ))
-            .arg(format!(
-                "--advertise-listen-addr=http://127.0.0.1:{}",
-                self.tso_svc_port(idx)
-            ))
-            .arg(format!("--log-file={}", log_file.display()));
-        info!("start pd-server tso"; "cmd" => ?cmd);
-        let child = cmd.spawn().unwrap();
-        let old = self.tso_svcs.insert(idx, child);
+        let process_name = format!("pd-tso-{idx}");
+        let spec = ProcessSpawnSpec::new(
+            TIDB_CLUSTER_OWNER,
+            process_name.clone(),
+            process_name,
+            self.bin_path.to_string_lossy().into_owned(),
+            vec![
+                "services".to_string(),
+                "tso".to_string(),
+                format!(
+                    "--backend-endpoints={}",
+                    self.endpoints_with_scheme().join(",")
+                ),
+                format!("--listen-addr=http://127.0.0.1:{}", self.tso_svc_port(idx)),
+                format!(
+                    "--advertise-listen-addr=http://127.0.0.1:{}",
+                    self.tso_svc_port(idx)
+                ),
+                format!("--log-file={}", log_file.display()),
+            ],
+            log_file,
+        );
+        let handle =
+            spawn_supervisor(spec).unwrap_or_else(|e| panic!("start pd-tso-{} failed: {}", idx, e));
+        let old = self.tso_svcs.insert(idx, handle);
         assert!(old.is_none(), "pd-tso-{} already started (but dead ?)", idx);
     }
 
@@ -283,14 +298,14 @@ impl PdServers {
     }
 
     // TODO: Randomly force stop.
-    pub fn stop(&self, idx: u16, children: &DashMap<u16, process::Child>) {
-        let (_, mut child) = children.remove(&idx).unwrap();
-        // Ref: https://github.com/tidbcloud/pd-cse/blob/release-8.1-keyspace/pkg/mcs/tso/server/server.go#L498
-        send_signal_to_child(&child, Signal::SIGTERM).unwrap();
-        let exit_status = child.wait().unwrap();
-        if !exit_status.success() {
-            warn!("pd-{} exit with error", idx; "exit_status" => ?exit_status);
-        }
+    pub fn stop(&self, idx: u16, children: &DashMap<u16, ChildSupervisorHandle>) {
+        let (_, handle) = children.remove(&idx).unwrap();
+        // pd-server and the TSO service both exit 0 on SIGTERM
+        // (release-8.5-keyspace), so any stop error is a real failure.
+        let process_name = handle.process_name().to_owned();
+        handle
+            .stop_and_join(StopReason::Destroy)
+            .unwrap_or_else(|e| panic!("stop {} failed: {}", process_name, e));
     }
 
     pub async fn restart_tso_svc(&self, idx: u16, stop_dur: Duration, healthy_timeout: Duration) {
@@ -356,7 +371,7 @@ pub struct TidbServers {
 
     security_mgr: Arc<SecurityManager>,
 
-    children: DashMap<u16 /* idx */, process::Child>,
+    children: DashMap<u16 /* idx */, ChildSupervisorHandle>,
 
     next_gen: bool,
 }
@@ -467,26 +482,42 @@ impl TidbServers {
         let toml = toml::to_string(&config).unwrap();
         fs::write(&config_file, toml).unwrap();
 
-        let mut cmd = Command::new(&self.bin_path);
-        cmd.arg(format!("-L={}", log_level))
-            .arg("--store=tikv")
-            .arg("--host=127.0.0.1")
-            .arg("--status-host=127.0.0.1")
-            .arg(format!("--path={}", pd_endpoints))
-            .arg(format!("-P={}", self.port(idx)))
-            .arg(format!("--status={}", self.status_port(idx)))
-            .arg(format!("--log-file={}", log_file.display()))
-            .arg(format!("--log-slow-query={}", slow_log_file.display()))
-            .arg(format!("--config={}", config_file.display()));
+        let process_name = format!("tidb-{idx}");
+        let mut spec = ProcessSpawnSpec::new(
+            TIDB_CLUSTER_OWNER,
+            process_name.clone(),
+            process_name,
+            self.bin_path.to_string_lossy().into_owned(),
+            vec![
+                format!("-L={}", log_level),
+                "--store=tikv".to_string(),
+                "--host=127.0.0.1".to_string(),
+                "--status-host=127.0.0.1".to_string(),
+                format!("--path={}", pd_endpoints),
+                format!("-P={}", self.port(idx)),
+                format!("--status={}", self.status_port(idx)),
+                format!("--log-file={}", log_file.display()),
+                format!("--log-slow-query={}", slow_log_file.display()),
+                format!("--config={}", config_file.display()),
+            ],
+            log_file,
+        );
         if !options.gc_interval.is_empty() {
-            cmd.env("HACK_GC_RUN_INTERVAL", &options.gc_interval);
+            spec.add_env("HACK_GC_RUN_INTERVAL", &options.gc_interval);
         }
         if !options.gc_lifetime.is_empty() {
-            cmd.env("HACK_GC_LIFE_TIME", &options.gc_lifetime);
+            spec.add_env("HACK_GC_LIFE_TIME", &options.gc_lifetime);
         }
-        info!("start tidb-server"; "cmd" => ?cmd);
-        let child = cmd.spawn().unwrap();
-        let old = self.children.insert(idx, child);
+        // tidb-server drains client connections on SIGTERM
+        // (gracefulCloseConnectionsTimeout in cmd/tidb-server/main.go); if the
+        // drain does not finish in time the supervisor escalates to SIGKILL.
+        // `stop` tolerates that forced kill, so stop-path failures are
+        // returned to the caller instead of panicking the watcher thread.
+        spec.config_mut().stop_timeout = Duration::from_secs(10);
+        spec.config_mut().panic_on_stop_failure = false;
+        let handle =
+            spawn_supervisor(spec).unwrap_or_else(|e| panic!("start tidb-{} failed: {}", idx, e));
+        let old = self.children.insert(idx, handle);
         assert!(old.is_none(), "tidb-{} already started", idx);
     }
 
@@ -526,11 +557,18 @@ impl TidbServers {
     }
 
     pub fn stop(&self, idx: u16) {
-        let (_, mut child) = self.children.remove(&idx).unwrap();
-        // TODO: gracefully kill by SIGINT
-        child.kill().unwrap_or_else(|err| {
-            panic!("tidb-{} has exited unexpectedly: {}", idx, err);
-        })
+        let (_, handle) = self.children.remove(&idx).unwrap();
+        if let Err(err) = handle.stop_and_join(StopReason::Destroy) {
+            // tidb-server exits 0 on SIGTERM, so a non-zero stop exit is a
+            // real failure. StopTimeout only means the graceful drain did not
+            // finish in time and the supervisor already forced SIGKILL, which
+            // is all teardown needs.
+            if matches!(err.failure_kind(), ProcessFailureKind::StopTimeout { .. }) {
+                warn!("stop tidb-{} failed", idx; "error" => %err);
+            } else {
+                panic!("stop tidb-{} failed: {}", idx, err);
+            }
+        }
     }
 
     pub fn stop_all(&self) {
@@ -1123,7 +1161,7 @@ pub(crate) fn check_binary(name: &str, bin_path: &Path) {
     );
 }
 
-pub(crate) fn send_signal_to_child(child: &Child, signal: Signal) -> nix::Result<()> {
+pub(crate) fn send_signal_to_child(child: &std::process::Child, signal: Signal) -> nix::Result<()> {
     use nix::{libc::pid_t, sys::signal::kill, unistd::Pid};
 
     let pid = Pid::from_raw(child.id() as pid_t);

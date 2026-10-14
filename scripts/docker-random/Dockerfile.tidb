@@ -1,63 +1,80 @@
 ARG TIDB_VERSION=v8.5.3
 ARG PD_VERSION=v8.5.0
-ARG TIFLASH_VERSION=v8.5.0
-ARG TICDC_VERSION=v8.5
-ARG REP_COMPONENT_VERSION=v8.5.3
+ARG TIFLASH_VERSION=release-nextgen-202603
+ARG REP_COMPONENT_VERSION=v8.5.7
+ARG REP_CDC_VERSION=v8.5.7
 ARG NEXTGEN_VERSION=release-nextgen-202603
+ARG TICDC_NEXTGEN_VERSION=release-nextgen-202603
 
-FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} as tidb
-FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} as pd
-FROM hub.pingcap.net/keyspace/tiflash:${TIFLASH_VERSION} as tiflash
+# https://github.com/PingCAP-QE/artifacts/blob/main/dockerfiles/products/tikv/nextgen.Dockerfile
+# Based on Rocky Linux 9
+ARG BASE_IMG=ghcr.io/pingcap-qe/bases/tikv-base:v1.12.3
 
-FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} as tidb-next-gen
-FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} as pd-next-gen
+# CSE images.
+FROM hub.pingcap.net/keyspace/tidb:${TIDB_VERSION} AS tidb
+FROM hub.pingcap.net/keyspace/pd:${PD_VERSION} AS pd
 
-FROM hub.pingcap.net/kvaas/go-tpc:small-size as go-tpc
-FROM hub.pingcap.net/kvaas/ticdc:${TICDC_VERSION} as ticdc
-FROM hub.pingcap.net/tikv/pd/image:${REP_COMPONENT_VERSION} as rep-pd
+# Nextgen images.
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tidb/images/tidb-server:${NEXTGEN_VERSION} AS tidb-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/tikv/pd/image:${NEXTGEN_VERSION} AS pd-nextgen
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/tiflash/image:${TIFLASH_VERSION} AS tiflash
+FROM hub-zot.pingcap.net/mirrors/tidbx/pingcap/ticdc/image:${TICDC_NEXTGEN_VERSION} AS ticdc-nextgen
 
+# Upstream (non nextgen) images for replication.
+FROM hub-zot.pingcap.net/mirrors/hub/tikv/pd/image:${REP_COMPONENT_VERSION} AS rep-pd
+FROM hub-zot.pingcap.net/mirrors/hub/pingcap/ticdc/image:${REP_CDC_VERSION} AS rep-cdc
+
+# Tools.
+FROM hub.pingcap.net/kvaas/go-tpc:small-size AS go-tpc
 # Hacked tidb-tools image to workaround https://github.com/tidbcloud/cloud-storage-engine/issues/3628
 # Source code: https://github.com/pingcap/tidb-tools/pull/884
 # Original image: hub.pingcap.net/pingcap/tidb-tools/image:${REP_COMPONENT_VERSION} as tidb-tools
-FROM hub.pingcap.net/kvaas/tidb-tools:latest as tidb-tools
-
+FROM hub.pingcap.net/kvaas/tidb-tools:latest AS tidb-tools
 # To sync the external images:
 #   1. brew install skopeo (macOS)
 #   2. skopeo copy --all docker://minio/minio:latest docker://hub.pingcap.net/kvaas/minio:latest
 #   3. skopeo copy --all docker://minio/mc:latest docker://hub.pingcap.net/kvaas/mc:latest
 #   4. skopeo copy --all docker://amazonlinux:2023.5.20241001.1 docker://hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
-FROM hub.pingcap.net/kvaas/minio:latest as minio
-FROM hub.pingcap.net/kvaas/mc:latest as mc
+FROM hub.pingcap.net/kvaas/minio:latest AS minio
+FROM hub.pingcap.net/kvaas/mc:latest AS mc
 
-FROM hub.pingcap.net/kvaas/amazonlinux:2023.5.20241001.1
-RUN dnf update -y && dnf install -y \
+FROM $BASE_IMG AS common
+RUN sed -e 's|^mirrorlist=|#mirrorlist=|g' \
+        -e 's|^#baseurl=http://dl.rockylinux.org/$contentdir|baseurl=https://mirrors.aliyun.com/rockylinux|g' \
+        -i.bak \
+        /etc/yum.repos.d/rocky*.repo && \
+    dnf clean all && dnf makecache && \
+    dnf update -y && dnf install -y \
     procps-ng \
-    binutils \
-    jemalloc-devel \
-    graphviz \
-    ghostscript
+    binutils
 
 COPY --from=tidb /tidb-server /tidb-server
 COPY --from=pd /pd-server /pd-server
-COPY --from=tiflash /tiflash /tiflash
-
-COPY --from=tidb-next-gen /tidb-server /tidb-server-next-gen
-COPY --from=pd-next-gen /pd-server /pd-server-next-gen
-
-COPY --from=go-tpc /go-tpc /go-tpc
-COPY --from=ticdc /cdc /cdc
-COPY --from=rep-pd /pd-server /rep-pd-server
-COPY --from=minio /usr/bin/minio /usr/bin/minio
-COPY --from=mc /usr/bin/mc /usr/bin/mc
-COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
-
 ENV TIDB_BIN=/tidb-server
 ENV PD_BIN=/pd-server
+
+COPY --from=tidb-nextgen /tidb-server /tidb-server-nextgen
+COPY --from=pd-nextgen /pd-server /pd-server-nextgen
+ENV TIDB_NEXTGEN_BIN=/tidb-server-nextgen
+ENV PD_NEXTGEN_BIN=/pd-server-nextgen
+
+COPY --from=go-tpc /go-tpc /go-tpc
+ENV TPC_BIN=/go-tpc
+
+FROM common AS with-tidb
+COPY --from=tiflash /tiflash /tiflash
+COPY --from=minio /usr/bin/minio /usr/bin/minio
+COPY --from=mc /usr/bin/mc /usr/bin/mc
 ENV TIFLASH_BIN=/tiflash/tiflash
 
-ENV TIDB_NEXT_GEN_BIN=/tidb-server-next-gen
-ENV PD_NEXT_GEN_BIN=/pd-server-next-gen
-
-ENV TPC_BIN=/go-tpc
-ENV CDC_BIN=/cdc
+FROM common AS replication
+COPY --from=rep-cdc /cdc /rep-cdc
+COPY --from=rep-pd /pd-server /rep-pd-server
+COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
 ENV REP_PD_BIN=/rep-pd-server
+ENV REP_CDC_BIN=/rep-cdc
+
+FROM common AS cdc
+COPY --from=ticdc-nextgen /cdc /cdc-nextgen
+COPY --from=tidb-tools /sync_diff_inspector /usr/bin/sync_diff_inspector
+ENV CDC_NEXTGEN_BIN=/cdc-nextgen

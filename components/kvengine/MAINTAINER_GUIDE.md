@@ -265,6 +265,16 @@ Why:
 - Makes MVCC consistency independent of read/compaction order;
 - Lets non-managed CF participate in the same LSM structure.
 
+Lock removal order:
+
+- A commit or rollback writes its WRITE_CF or EXTRA_CF record and removes the
+  lock in the same batch. `Engine::write` applies WRITE_CF, then EXTRA_CF, then
+  LOCK_CF to the writable memtable (`MEM_TABLE_APPLY_CF_ORDER`).
+- Invariant: a reader that no longer sees a lock sees the record that resolved
+  it. Snapshots share the writable memtable with apply, so readers must also
+  check a key's lock before positioning or copying its WRITE_CF or EXTRA_CF
+  data (§8.7 capture, §9.4 range reuse).
+
 ### 6.2 Property Updates During Write
 
 Some properties affect behavior and need special handling:
@@ -517,6 +527,12 @@ Why:
   separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
   from the same captured `ShardData` and recovery reloads those lock files
   before lock resolution.
+  Capture copies LOCK_CF before WRITE_CF and EXTRA_CF (§6.1 lock removal
+  order); copying LOCK_CF last can drop both the lock and the record of a
+  commit that lands between the copies. It must not skip a memtable by its
+  length counter either: Crossbeam's counter is `Relaxed`, so a capture can
+  see LOCK_CF emptied by a commit yet a stale empty WRITE_CF. Only skiplist
+  traversal orders the copies.
   Restore insertion must preserve tombstones so an old immutable value cannot
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
@@ -581,6 +597,23 @@ Why:
 - Grouping synchronous delta-scan sources keeps the outer merge heap bounded
   by the number of stable levels plus one, instead of the number of memtables,
   L0s, and stable levels combined.
+
+### 9.4 Range Reuse
+
+- `Iterator::set_range` keeps the current cursor for a monotonic range only
+  when the writable memtable has no key of the iterator's CF in the new range.
+  Otherwise it seeks every source.
+
+Why:
+
+- A snapshot shares its writable memtable with the apply thread. A key inserted
+  behind a source cursor, or after the cursor reached EOF, is invisible to a
+  reused cursor.
+- Scanners validate a new range's locks before positioning WRITE_CF. A lock
+  resolved after the previous range positioned the cursor passes validation,
+  while its committed record can be behind the reused cursor. The record is
+  inserted before the lock is removed (§6.1), so the check sees it.
+- Immutable sources never change, so reusing their cursors stays exact.
 
 ## 10. LSM Layout And File Types
 
@@ -1237,7 +1270,11 @@ Cleanup rules that matter to correctness:
 
 - rfstore issues a split ChangeSet after Raft commit.
 - kvengine creates new shards for each split range.
-- New shards share parent files until initial flush completes.
+- Split children discard inherited data in metadata and live state only when
+  `is_one_or_multi_whole_keyspace_range` accepts the child range: both bounds
+  are exact transaction-keyspace prefixes with `start_id < end_id`, including
+  keyspace zero. A manual split can thus clear historical residue in one or
+  more whole keyspaces. Partial keys and unbounded ranges retain normal inheritance.
 - Split metadata must stay in exactly one encryption format per request.
   The code intentionally avoids mixing legacy-key and CMEK-metadata split
   payloads instead of building a combined compatibility bundle.
@@ -1355,10 +1392,23 @@ Why:
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
 - Stores a local "meta file" for quick access to table metadata.
+- IA futures polled directly by TiKV read or scheduler pools must remain
+  executor-neutral because those pools can use either Tokio or Yatp. Use the
+  global async timer helpers for sleeps and deadlines instead of ambient Tokio
+  timers.
+- Tokio-specific IA and DFS work must cross an explicit runtime boundary.
+  `IaManagerCore::spawn` runs child tasks on the IA-owned runtime; it does not
+  move the surrounding future off its caller's executor. Work awaited outside
+  the spawned task must therefore stay executor-neutral.
+- Paths that accept a caller-provided DFS may poll it directly. Their caller
+  must already run them on the DFS or IA-owned runtime.
 
 Why:
 
 - Segment-level caching enables consistent performance without keeping full files locally.
+- Explicit runtime ownership avoids hidden ambient-runtime requirements while
+  keeping caller-side work and existing child-task lifecycle semantics on their
+  intended executors.
 
 ### 23.5 Storage Class Updates
 
@@ -1469,8 +1519,11 @@ Why:
 
 ### 25.3 Low Space Threshold
 
-- Engine tracks available space and can reject operations
-  when below the threshold.
+- Ingest and restore admission require available space below both the configured
+  threshold (default 10%) and `storage.low-space-threshold-max` (default 200 GiB).
+  Local and follower checks share the same strict comparison; percentage
+  thresholds use the latest reported capacity so
+  online disk expansion does not leave a startup-sized threshold behind.
 - Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
   automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
   uses the engine's latest available-space snapshot.
@@ -1514,6 +1567,11 @@ Why:
 - Compaction trigger and result counters track scheduler behavior.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the
+  common `is_err_retryable` predicate, using only bounded `error_class` labels.
+  It does not count multipart `NoSuchUpload` errors: multipart operations reject
+  those deterministic service errors through their stricter retry predicate,
+  while the common predicate classifies all service errors as retryable.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

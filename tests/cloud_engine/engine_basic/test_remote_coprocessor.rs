@@ -50,6 +50,7 @@ use tikv_util::{
     deadline::Deadline,
     info,
     memory::MemoryLimiter,
+    yatp_pool::{DefaultTicker, YatpPoolBuilder},
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
 use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
@@ -210,6 +211,69 @@ fn test_checksum(#[case] enable_ia: bool) {
         Err(e) => panic!("Checksum failed: {:?}!", e),
     }
     dag_test.check_ia();
+}
+
+#[test]
+fn test_ia_prefetch_on_yatp() {
+    let product = ProductTable::new();
+    let mut dag_test = DagTest::new(&product);
+    dag_test.setup_ia(true);
+    dag_test.insert_rows(1000);
+    dag_test.perform_major_compaction();
+
+    let range = dag_test.get_key_range(10, 20);
+    let snap_access = dag_test.get_snap_access(dag_test.get_ts().into_inner(), vec![range.clone()]);
+    let mut builder = YatpPoolBuilder::new(DefaultTicker);
+    let pool = builder
+        .name_prefix("ia-prefetch-yatp")
+        .max_tasks(16)
+        .build_future_pool();
+
+    let snap_ctx = dag_test.snap_ctx.clone();
+    let first_snap_access = snap_access.clone();
+    let first_range = range.clone();
+    let first = pool
+        .spawn_handle(async move {
+            tokio::runtime::Handle::try_current().unwrap_err();
+            tikv::coprocessor::prefetch_ia_remote_segments(
+                "prefetch-on-yatp",
+                &snap_ctx,
+                &first_snap_access,
+                &[first_range],
+                Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+        })
+        .unwrap();
+    let first_cache_hit = tikv_util::future::block_on_timeout(first, Duration::from_secs(15))
+        .expect("first IA prefetch on Yatp timed out")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first_cache_hit < 1.0);
+
+    let snap_ctx = dag_test.snap_ctx.clone();
+    let second = pool
+        .spawn_handle(async move {
+            tokio::runtime::Handle::try_current().unwrap_err();
+            tikv::coprocessor::prefetch_ia_remote_segments(
+                "prefetch-on-yatp",
+                &snap_ctx,
+                &snap_access,
+                &[range],
+                Deadline::from_now(Duration::from_secs(10)),
+            )
+            .await
+        })
+        .unwrap();
+    let second_cache_hit = tikv_util::future::block_on_timeout(second, Duration::from_secs(15))
+        .expect("second IA prefetch on Yatp timed out")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_cache_hit, 1.0);
+
+    pool.shutdown();
 }
 
 #[rstest]

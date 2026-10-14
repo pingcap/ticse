@@ -268,7 +268,6 @@ fn test_serde_custom_tikv_config() {
         unreachable_backoff: ReadableDuration::secs(111),
         check_peers_availability_interval: ReadableDuration::secs(30),
         ia_kv_size_discount: 0.5,
-        idle_worker_tick_slow: true,
         enable_kv_engine_meta_diff: false,
         kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
@@ -733,6 +732,7 @@ fn test_serde_custom_tikv_config() {
         },
         background_error_recovery_window: ReadableDuration::hours(1),
         low_space_threshold: AbsoluteOrPercentSize::Percent(10.),
+        low_space_threshold_max: ReadableSize::gb(400),
         txn_status_cache_capacity: 1000,
         max_ts: MaxTsConfig {
             max_drift: ReadableDuration::secs(333),

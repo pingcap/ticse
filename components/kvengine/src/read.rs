@@ -699,6 +699,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts,
@@ -744,6 +745,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -776,6 +778,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf,
             all_versions,
             reversed,
             read_ts: self.get_read_ts(cf, read_ts),
@@ -805,6 +808,7 @@ impl SnapAccessCore {
         let mut key = BytesMut::new();
         key.extend_from_slice(data.keyspace_prefix());
         Iterator {
+            cf: WRITE_CF,
             all_versions: true,
             reversed,
             read_ts: self.get_read_ts(WRITE_CF, None),
@@ -1678,6 +1682,12 @@ impl SnapAccessCore {
 
     /// Serializes a coherent full-shard, full-CF memtable snapshot for online
     /// branch capture. All versions and tombstones are preserved.
+    ///
+    /// The writable memtable keeps changing while it is copied, so LOCK_CF is
+    /// copied first. `Engine::write` removes a lock only after inserting the
+    /// WRITE_CF or EXTRA_CF record that resolved it, so a lock that is gone by
+    /// the time LOCK_CF is copied has its record copied later. Copying LOCK_CF
+    /// last could miss both the record and the lock of a concurrent commit.
     pub fn build_full_mem_data(&self) -> Vec<u8> {
         let data_bounds = [DataBound::new(
             self.get_inner_start(),
@@ -1689,7 +1699,9 @@ impl SnapAccessCore {
         mem_data.put_u32_le(ONLINE_SNAPSHOT_MEM_DATA_FORMAT_VERSION);
         mem_data.put_u32_le(NUM_CFS as u32);
         let mut write_txn_file_refs = TxnFileRefs::default();
-        for cf in 0..NUM_CFS {
+        // Each CF section carries its CF id, so the copy order does not change the
+        // format.
+        for cf in [LOCK_CF, WRITE_CF, EXTRA_CF] {
             let (skls, txn_file_refs) = self.get_mem_tables_group_by_type(cf, &data_bounds);
             mem_data.put_u32_le(cf as u32);
             self.build_raw_skl_data(cf, skls, &mut mem_data);
@@ -1698,6 +1710,7 @@ impl SnapAccessCore {
             } else {
                 debug_assert!(txn_file_refs.get_txn_file_refs().is_empty());
             }
+            fail::fail_point!("online_snapshot_after_copy_mem_table_cf");
         }
         self.build_txn_file_data(write_txn_file_refs, &mut mem_data);
         mem_data
@@ -1774,6 +1787,7 @@ impl SnapAccessCore {
         // If start_ts is u64::MAX, it means all versions are needed.
         let all_versions = start_ts == u64::MAX;
         let mut mem_iterator = Iterator {
+            cf: WRITE_CF,
             all_versions,
             reversed: false,
             read_ts: start_ts,
@@ -1855,10 +1869,12 @@ impl SnapAccessCore {
                 txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
             }
 
-            let skl = skl_ext.get_skl();
-            if !skl.is_empty() {
-                skls.push(skl);
-            }
+            // Keep empty skiplists too. Skipping them by `is_empty` would read the
+            // Crossbeam length counter, which is `Relaxed`: a capture could see the
+            // writable LOCK_CF emptied by a commit yet a stale empty WRITE_CF, and
+            // drop both the lock and its record. Iterating the skiplist uses
+            // ordered loads, and an empty one costs almost nothing.
+            skls.push(skl_ext.get_skl());
         }
         (skls, txn_file_refs)
     }
@@ -3007,6 +3023,7 @@ impl ExtraCfPrefixBound {
 }
 
 pub struct Iterator {
+    cf: usize,
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
@@ -3286,10 +3303,14 @@ impl Iterator {
             InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
         );
         let mut seeked = false;
-        // reset monotonic range can be optimized to avoid seek.
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
-            // If inner is not valid, the iterator has reached the end, there is no more
-            // data to return, we can avoid the seek.
+        // reset monotonic range can be optimized to avoid seek, unless the writable
+        // memtable has data in the new range. See `can_reuse_cursor_for_range`.
+        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound)
+            && self.can_reuse_cursor_for_range(inner_lower_bound, inner_upper_bound)
+        {
+            // If inner is not valid, the iterator has reached the end. As the writable
+            // memtable has no data in the new range either, there is no more data to
+            // return, we can avoid the seek.
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
@@ -3330,6 +3351,37 @@ impl Iterator {
         self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
         self.parse_item().await;
         seeked
+    }
+
+    /// Returns whether a monotonic `set_range` can keep the current cursor
+    /// instead of seeking.
+    ///
+    /// The snapshot shares its writable memtable with the apply thread, so it
+    /// is the only source that can change after the cursor was positioned. A
+    /// key inserted behind a source cursor, or after the cursor reached EOF, is
+    /// invisible to the reused cursor but visible to a fresh seek.
+    ///
+    /// For example, a scanner validates the locks of a new range before
+    /// positioning WRITE_CF. If a lock in that range is resolved after the
+    /// previous range positioned the cursor, the validation no longer sees the
+    /// lock, while the reused cursor may miss its committed record and return a
+    /// stale version. `Engine::write` inserts WRITE_CF before removing the
+    /// lock, so the committed record is visible to this check, which runs
+    /// after the validation.
+    ///
+    /// If the writable memtable has no key in the new range at this point, the
+    /// reused cursor cannot miss any key that a fresh seek would find.
+    fn can_reuse_cursor_for_range(
+        &self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+    ) -> bool {
+        // Transaction files of the writable memtable are immutable, so only its
+        // skiplist needs to be checked.
+        let skl = self.data.get_writable_mem_table().get_cf(self.cf).get_skl();
+        let mut iter = skl.new_iterator(false);
+        iter.seek(inner_lower_bound);
+        !(iter.valid() && iter.key() < inner_upper_bound)
     }
 
     fn is_reset_monotonic_range(

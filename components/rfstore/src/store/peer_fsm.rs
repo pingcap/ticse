@@ -61,7 +61,7 @@ use uuid::Uuid;
 
 use super::{
     RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
-    SchemaTask, StartupPeerState, WorkerType,
+    SchemaTask, StartupPeerState,
 };
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
@@ -717,15 +717,6 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
                 }
-                PeerMsg::WakeUp(_) => {
-                    unreachable!("wakeup idle peer should be handled in raft worker");
-                }
-                PeerMsg::Idle(_) => {
-                    unreachable!("idle peer should be handled in raft idle worker");
-                }
-                PeerMsg::StoreMsgForWakeUp(store_msg) => {
-                    self.ctx.global.router.send_store(store_msg);
-                }
             }
         }
     }
@@ -839,6 +830,7 @@ impl<'a> PeerMsgHandler<'a> {
         }
         self.gc_obsolete_state_versions();
         if self.fsm.peer.is_leader() {
+            self.maybe_clear_empty_keyspace_columnar();
             self.fsm.peer.check_peers();
             self.update_max_lag_metrics();
             self.fsm.peer.heartbeat_pd(self.ctx, true);
@@ -1189,14 +1181,6 @@ impl<'a> PeerMsgHandler<'a> {
             peer.advance_election_elapsed_without_raft_tick();
         } else {
             peer.raft_group.tick();
-            if self.ctx.cfg.idle_worker_tick_slow
-                && self.ctx.worker_type == WorkerType::Idle
-                && !peer.is_leader()
-            {
-                // We increase the tick interval by 2 for Idle worker but want the election
-                // timeout to be the same. So we tick the follower raft group again.
-                peer.raft_group.tick();
-            }
         }
         peer.mut_store().flush_cache_metrics();
         if peer.need_campaign {
@@ -1475,13 +1459,6 @@ impl<'a> PeerMsgHandler<'a> {
             "message" => %msg_debug,
         );
         let msg_type = msg.get_message().get_msg_type();
-        if !matches!(
-            msg_type,
-            MessageType::MsgHeartbeat | MessageType::MsgHeartbeatResponse
-        ) {
-            self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
-        }
-
         if !self.validate_raft_msg(&msg) {
             return Ok(());
         }
@@ -1971,12 +1948,19 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_outer_end_key(target_meta.range.outer_end.as_ref()),
                 true,
             );
-            if !has_consistent_tracked_fts_indexes(
-                &source_fts_indexes,
-                &target_fts_indexes,
-                source_data_bound,
-                target_data_bound,
-            ) {
+            let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
+                source_snap.get_outer_start(),
+                target_meta.range.outer_start.as_ref(),
+            );
+            if !clear_source
+                && !clear_target
+                && !has_consistent_tracked_fts_indexes(
+                    &source_fts_indexes,
+                    &target_fts_indexes,
+                    source_data_bound,
+                    target_data_bound,
+                )
+            {
                 return Err(box_err!("source and target have inconsistent FTS indexes"));
             }
         }
@@ -2138,7 +2122,6 @@ impl<'a> PeerMsgHandler<'a> {
             self.fsm
                 .set_cold_state(self.ctx, ColdPeerState::Regular, "proposal");
         }
-        self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
 
         // Waterfall metrics: record when this raft command finishes waiting and is
         // ready to be proposed.
@@ -2507,6 +2490,9 @@ impl<'a> PeerMsgHandler<'a> {
             .msgs
             .push(ApplyMsg::Maintenance { region_id });
         self.check_gc_compaction();
+        // A leader allocates an inflight buffer of `max_inflight_msgs` entries
+        // for every follower and raft-rs never frees it by itself.
+        self.fsm.peer.raft_group.raft.maybe_free_inflight_buffers();
     }
 
     fn on_prepare_split_region(
@@ -2900,7 +2886,20 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        if !shard_meta.schema.has_value() {
+        if !shard_meta.schema.is_valid()
+            && restore_version.is_none_or(|version| version == shard_meta.schema.restore_ver())
+            && shard_meta.columnar_table_ids.is_empty()
+            && shard_meta.unconverted_l0s.is_empty()
+            && shard_meta.columnar_l2_snap_version.is_zero()
+            && shard_meta.vector_indexes.is_empty()
+            && shard_meta.fts_indexes.is_empty()
+            && shard_meta.fts_index_metas.is_empty()
+            && shard_meta.fts_l0_snap_version.is_zero()
+            && shard_meta.fts_pending_l0_ids.is_empty()
+            && shard_meta.fts_l0_files.is_empty()
+            && shard_meta.fts_l1_files.is_empty()
+            && shard_meta.fts_l2_files.is_empty()
+        {
             return;
         }
         let mut change_set = kvengine::new_change_set(shard_meta.id, shard_meta.ver);
@@ -3126,8 +3125,33 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
+        self.maybe_clear_empty_keyspace_columnar();
         self.fsm.peer.clear_region_meta_heartbeat_pending();
         self.fsm.peer.heartbeat_pd(self.ctx, true);
+    }
+
+    fn maybe_clear_empty_keyspace_columnar(&mut self) {
+        // Include unpersisted proposals: a locally empty shard may have queued writes.
+        if self.peer.pending_merge_state.is_some()
+            || self.peer.get_store().is_applying_snapshot()
+            || self.peer.get_store().applied_index()
+                != self.peer.raft_group.raft.raft_log.last_index()
+        {
+            return;
+        }
+        let Some(meta) = self.peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
+        let ver = meta.ver;
+        let Ok(shard) = self.ctx.global.engines.kv.get_shard_with_ver(meta.id, ver) else {
+            return;
+        };
+        // Every live TiDB keyspace contains system-table rows. If this range spans
+        // whole keyspaces but has no row data, its remaining analytical metadata
+        // is stale and can be cleared.
+        if shard.get_initial_flushed() && shard.is_empty_whole_keyspace_range() {
+            self.on_clear_columnar(None);
+        }
     }
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {

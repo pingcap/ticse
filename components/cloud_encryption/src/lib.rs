@@ -2254,6 +2254,63 @@ mod tests {
         ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.set(0);
     }
 
+    /// Regression test for the panic that tokio < 1.29.1 raises on this shape
+    /// (tokio-rs/tokio#5239, fixed by tokio-rs/tokio#5837 in 1.29.1).
+    ///
+    /// `KeyspaceEncryptionEntry::decrypt_master_key` runs the KMS runtime's
+    /// `block_on` inside `block_in_place`, and the future it drives reaches
+    /// `cloud::aws::util::new_credentials_provider`, which nests a second
+    /// `block_in_place`. On tokio < 1.29.1 the inner call hands the outer
+    /// worker core back too early, and the outer `Reset::drop` panics with
+    /// `assertion failed: cx_core.is_none()` at `multi_thread/worker.rs:265`.
+    ///
+    /// Reproduced here without KMS configuration, using two runtimes:
+    ///
+    /// ```text
+    /// runtime A task -> block_in_place -> runtime B block_on -> block_in_place
+    /// ```
+    #[test]
+    fn nested_block_in_place_with_block_on_between_completes() {
+        let caller = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // `Arc` so that the inner runtime is not dropped on a runtime worker
+        // thread (tokio forbids dropping a runtime in a non-blocking context).
+        let inner_rt = std::sync::Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap(),
+        );
+        let inner_rt_task = std::sync::Arc::clone(&inner_rt);
+
+        let task = caller.spawn(async move {
+            tokio::task::block_in_place(|| {
+                inner_rt_task.block_on(async {
+                    tokio::task::block_in_place(|| {});
+                });
+            });
+        });
+
+        // Wait on the task itself, as tokio's own regression test for this shape
+        // does. Watching a channel and `is_finished()` separately would race: the
+        // task can report success and finish between the two checks, which would
+        // fail the test for a task that completed successfully.
+        let joined = caller.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .expect("the nested block_in_place task did not complete within 5s")
+        });
+
+        caller.shutdown_timeout(std::time::Duration::from_secs(5));
+        drop(inner_rt);
+        joined.expect("the nested block_in_place task panicked");
+    }
+
     #[test]
     fn test_kms_vendor_parse() {
         let cases = [
