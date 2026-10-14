@@ -9,7 +9,7 @@ use std::{
     },
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bytes::Bytes;
 use tantivy::Directory;
 use tikv_util::codec::number::NumberEncoder;
@@ -742,6 +742,89 @@ fn test_footer_metadata_offset_out_of_bounds_should_error() -> Result<()> {
 
 #[test]
 fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<()> {
+    let num_docs = 1000;
+    let doc_body = term_alignment_test_body();
+    let mut writer = clara_fts::TantivyIndexWriter::new_in_memory("STANDARD_V1")?;
+    for _ in 0..num_docs {
+        writer.add_document(&doc_body)?;
+    }
+    assert_term_aligned_reads(&writer.finalize_as_dir()?, num_docs)
+}
+
+#[test]
+fn test_term_aligned_sub_offsets_support_multiple_fields_and_empty_positions() -> Result<()> {
+    use tantivy::{IndexBuilder, TantivyDocument, directory::RamDirectory, schema};
+
+    enum FieldData {
+        Text,
+        Exact,
+        EmptyText,
+    }
+    use FieldData::{EmptyText, Exact, Text};
+
+    // Include gaps in field IDs and fields with postings but no positions.
+    let cases = [
+        ("two text fields", vec![Text, Text]),
+        ("exact and text fields", vec![Exact, Exact, Text, Text]),
+        ("empty middle field", vec![Text, EmptyText, Text]),
+        (
+            "empty first and last fields",
+            vec![EmptyText, Text, EmptyText],
+        ),
+        ("only exact fields", vec![Exact, Exact]),
+        ("only empty fields", vec![EmptyText, EmptyText]),
+    ];
+    for (name, config) in cases {
+        let mut schema = schema::Schema::builder();
+        let fields: Vec<_> = config
+            .iter()
+            .enumerate()
+            .map(|(i, data)| {
+                schema.add_text_field(
+                    &i.to_string(),
+                    if matches!(data, Exact) {
+                        schema::STRING
+                    } else {
+                        schema::TEXT
+                    },
+                )
+            })
+            .collect();
+        let dir = clara_fts::TrackedDirectory::wrap(RamDirectory::create());
+        let mut writer = IndexBuilder::new()
+            .schema(schema.build())
+            .single_segment_index_writer::<TantivyDocument>(dir.clone(), 15_000_000)?;
+        let body = term_alignment_test_body();
+        let num_docs = 3;
+        for pk in 0..num_docs {
+            let mut doc = TantivyDocument::new();
+            for (i, data) in config.iter().enumerate() {
+                let text = match data {
+                    Exact => format!("key{i}_{pk}"),
+                    Text => body.clone(),
+                    EmptyText => continue,
+                };
+                doc.add_text(fields[i], text);
+            }
+            writer.add_document(doc)?;
+        }
+        writer.finalize()?;
+        assert_term_aligned_reads(&dir, num_docs).with_context(|| name)?;
+    }
+    Ok(())
+}
+
+fn term_alignment_test_body() -> String {
+    (0..256)
+        .flat_map(|t| std::iter::repeat_n(format!("t{t}"), 5))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn assert_term_aligned_reads(
+    tantivy_dir: &clara_fts::TrackedDirectory<tantivy::directory::RamDirectory>,
+    num_docs: usize,
+) -> Result<()> {
     use std::{io, ops::Range, path::Path, sync::Arc};
 
     use tantivy::directory::{
@@ -897,30 +980,6 @@ fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<(
         buf.slice(start..end)
     }
 
-    let num_docs = 10_00usize;
-    let vocab_size = 256usize;
-    let repeats_per_term = 5usize;
-
-    let doc_body = {
-        let mut s = String::new();
-        for t in 0..vocab_size {
-            for _ in 0..repeats_per_term {
-                if !s.is_empty() {
-                    s.push(' ');
-                }
-                s.push('t');
-                s.push_str(&t.to_string());
-            }
-        }
-        s
-    };
-
-    let mut index_writer = clara_fts::TantivyIndexWriter::new_in_memory("STANDARD_V1")?;
-    for _ in 0..num_docs {
-        index_writer.add_document(&doc_body)?;
-    }
-    let tantivy_dir = index_writer.finalize_as_dir()?;
-
     let mut buffer = Vec::new();
     let mut options = builder::DedicatedFileBuilderOptions::default();
     // Use a very small sub size to force checking all possible sub offsets during
@@ -937,7 +996,7 @@ fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<(
     for pk in 0..num_docs {
         builder.add_pk(pk as i64, 100, false)?;
     }
-    let _summary = builder.finish(&tantivy_dir)?;
+    let _summary = builder.finish(tantivy_dir)?;
 
     let dedicated_file = DedicatedFile::from_buffer(&buffer)?;
     let dedicated_file = dedicated_file.as_int().unwrap();
@@ -949,13 +1008,13 @@ fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<(
     let idx_sub_offsets = props.get_idx_sub_offsets().to_vec();
     let pos_sub_offsets = props.get_pos_sub_offsets().to_vec();
     assert!(
-        idx_sub_offsets.len() > 2,
-        "idx_sub_offsets too small; expected multiple subs (offsets={:?})",
+        idx_sub_offsets.len() >= 2,
+        "idx_sub_offsets too small (offsets={:?})",
         idx_sub_offsets
     );
     assert!(
-        pos_sub_offsets.len() > 2,
-        "pos_sub_offsets too small; expected multiple subs (offsets={:?})",
+        pos_sub_offsets.len() >= 2,
+        "pos_sub_offsets too small (offsets={:?})",
         pos_sub_offsets
     );
 
@@ -990,22 +1049,37 @@ fn test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub() -> Result<(
     let index = tantivy::Index::open(verifying_dir)?;
     let reader = index.reader()?;
     let searcher = reader.searcher();
-    let field_body = index.schema().get_field("body")?;
-    let inv = searcher.segment_readers()[0].inverted_index(field_body)?;
-
-    let mut terms = Vec::new();
-    let mut stream = inv.terms().stream()?;
-    while stream.advance() {
-        terms.push(stream.key().to_vec());
+    let mut num_terms = 0;
+    let mut num_position_terms = 0;
+    for (field, _) in index.schema().fields() {
+        let inv = searcher.segment_readers()[0].inverted_index(field)?;
+        let mut stream = inv.terms().stream()?;
+        while stream.advance() {
+            num_terms += 1;
+            if stream.value().positions_range.start != stream.value().positions_range.end {
+                num_position_terms += 1;
+            }
+            let term = tantivy::Term::from_field_bytes(field, stream.key());
+            let postings = inv
+                .read_postings(
+                    &term,
+                    tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+                )?
+                .expect("term must have postings");
+            assert!(postings.doc_freq() > 0);
+            let query = tantivy::query::TermQuery::new(
+                term,
+                tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
+            );
+            let count = searcher.search(&query, &tantivy::collector::Count)?;
+            assert!(count > 0);
+        }
     }
-
-    for term_bytes in terms {
-        let term = tantivy::Term::from_field_bytes(field_body, &term_bytes);
-        let query = tantivy::query::TermQuery::new(
-            term,
-            tantivy::schema::IndexRecordOption::WithFreqsAndPositions,
-        );
-        searcher.search(&query, &tantivy::collector::TopDocs::with_limit(1))?;
+    if num_terms > 1 {
+        assert!(props.get_idx_sub_offsets().len() > 2);
+    }
+    if num_position_terms > 1 {
+        assert!(props.get_pos_sub_offsets().len() > 2);
     }
 
     Ok(())

@@ -1,12 +1,19 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, convert::TryFrom, io::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::TryFrom,
+    io::Write,
+    ops::Range,
+};
 
 use anyhow::{Result, anyhow, bail};
+use byteorder::{LittleEndian, ReadBytesExt};
 use bytes::{BufMut, Bytes};
 use hexhex::hex;
 use kvenginepb::fts as ftspb;
 use protobuf::Message;
+use tantivy::{HasLen, SegmentComponent, directory::FileSlice, schema::Field};
 use tidb_query_datatype::codec::table::{append_common_handle_row_key, append_row_key};
 use xorf::BinaryFuse8;
 
@@ -623,18 +630,8 @@ fn compute_term_aligned_sub_offsets(
     dir: &super::BytesDirRO,
     sub_size: usize,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    #[derive(Clone, Copy)]
-    struct TermRange {
-        start: usize,
-        end: usize,
-    }
-
-    // NOTE: Tantivy `.idx` (postings) starts with an 8-byte u64 header
-    // `total_num_tokens`. `term_info.postings_range` is relative to the
-    // postings body (see tantivy `InvertedIndexReader::new`), so we need to add
-    // the header length back to get offsets in the raw `.idx` file.
-    // The file format has been covered in e2e test, in case of future changes:
-    // test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub
+    // Every field's postings slice has its own 8-byte token-count header.
+    // Term ranges are relative to that field, not the complete composite file.
     const TANTIVY_IDX_HEADER_LEN: usize = 8;
 
     let idx_len = dir.idx.len();
@@ -651,22 +648,43 @@ fn compute_term_aligned_sub_offsets(
             segment_readers.len()
         );
     }
+    let segment = index
+        .searchable_segments()?
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("missing Tantivy segment"))?;
+    let idx_fields =
+        tantivy_composite_field_ranges(&segment.open_read(SegmentComponent::Postings)?)?;
+    let pos_fields = if pos_len > 0 {
+        tantivy_composite_field_ranges(&segment.open_read(SegmentComponent::Positions)?)?
+    } else {
+        HashMap::new()
+    };
     let mut idx_term_ranges = Vec::new();
     let mut pos_term_ranges = Vec::new();
     for (field, _) in index.schema().fields() {
         let inv = segment_readers[0].inverted_index(field)?;
+        let idx_field = idx_fields.get(&field);
+        let pos_field = pos_fields.get(&field);
         let mut stream = inv.terms().stream()?;
         while stream.advance() {
             let term_info = stream.value();
-            idx_term_ranges.push(TermRange {
-                start: TANTIVY_IDX_HEADER_LEN + term_info.postings_range.start,
-                end: TANTIVY_IDX_HEADER_LEN + term_info.postings_range.end,
-            });
-            if pos_len > 0 {
-                pos_term_ranges.push(TermRange {
-                    start: term_info.positions_range.start,
-                    end: term_info.positions_range.end,
-                });
+            let idx_field = idx_field.ok_or_else(|| anyhow!("missing postings field {field:?}"))?;
+            idx_term_ranges.push(absolute_term_range(
+                idx_field,
+                &term_info.postings_range,
+                TANTIVY_IDX_HEADER_LEN,
+            )?);
+            // Exact fields have postings but no positions. Empty ranges do not
+            // participate in overlap checks or produce useful split boundaries.
+            if term_info.positions_range.start != term_info.positions_range.end {
+                let pos_field =
+                    pos_field.ok_or_else(|| anyhow!("missing positions field {field:?}"))?;
+                pos_term_ranges.push(absolute_term_range(
+                    pos_field,
+                    &term_info.positions_range,
+                    0,
+                )?);
             }
         }
     }
@@ -747,6 +765,90 @@ fn compute_term_aligned_sub_offsets(
     Ok((idx_offsets, pos_offsets))
 }
 
+/// Reads field ranges from the pinned Tantivy composite-file footer. The slice
+/// returned by Segment::open_read already excludes the managed-file footer.
+/// Each entry stores a delta offset, a little-endian field ID and a VInt index;
+/// postings and positions both use index zero. Physical offsets, rather than
+/// field IDs or field sizes, determine the coordinate system for term ranges.
+fn tantivy_composite_field_ranges(file: &FileSlice) -> Result<HashMap<Field, Range<usize>>> {
+    let footer_len_offset = file
+        .len()
+        .checked_sub(4)
+        .ok_or_else(|| anyhow!("truncated Tantivy composite footer"))?;
+    let footer_len_bytes = file.slice_from(footer_len_offset).read_bytes()?;
+    let footer_len = footer_len_bytes.as_slice().read_u32::<LittleEndian>()? as usize;
+    let footer_start = footer_len_offset
+        .checked_sub(footer_len)
+        .ok_or_else(|| anyhow!("Tantivy composite footer exceeds file length"))?;
+    let footer = file.slice(footer_start..footer_len_offset).read_bytes()?;
+    let mut data = footer.as_slice();
+    let count = usize::try_from(read_tantivy_vint(&mut data)?)?;
+    // One entry needs at least two VInts and a four-byte field ID. Bound the
+    // allocation before accepting a count from the file.
+    if count > data.len() / 6 {
+        bail!("truncated Tantivy composite field entries");
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut offset = 0usize;
+    for _ in 0..count {
+        offset = offset
+            .checked_add(usize::try_from(read_tantivy_vint(&mut data)?)?)
+            .ok_or_else(|| anyhow!("Tantivy composite field offset overflow"))?;
+        if offset > footer_start {
+            bail!("Tantivy composite field overlaps footer");
+        }
+        let field = Field::from_field_id(data.read_u32::<LittleEndian>()?);
+        if read_tantivy_vint(&mut data)? != 0 {
+            bail!("unexpected Tantivy postings/positions field index");
+        }
+        entries.push((field, offset));
+    }
+    if !data.is_empty() || entries.first().is_some_and(|(_, start)| *start != 0) {
+        bail!("invalid Tantivy composite field footer");
+    }
+    let mut ranges = HashMap::with_capacity(count);
+    for (i, &(field, start)) in entries.iter().enumerate() {
+        let end = entries.get(i + 1).map_or(footer_start, |(_, start)| *start);
+        if ranges.insert(field, start..end).is_some() {
+            bail!("duplicate Tantivy composite field {field:?}");
+        }
+    }
+    Ok(ranges)
+}
+
+/// Tantivy VInts use a set high bit to terminate, unlike protobuf varints.
+fn read_tantivy_vint(data: &mut &[u8]) -> Result<u64> {
+    let mut value = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = data.read_u8()?;
+        let payload = u64::from(byte & 0x7f);
+        if shift == 63 && payload > 1 {
+            bail!("Tantivy VInt overflow");
+        }
+        value |= payload << shift;
+        if byte & 0x80 != 0 {
+            return Ok(value);
+        }
+    }
+    bail!("unterminated Tantivy VInt")
+}
+
+fn absolute_term_range(
+    field: &Range<usize>,
+    term: &Range<usize>,
+    header_len: usize,
+) -> Result<Range<usize>> {
+    let body_start = field
+        .start
+        .checked_add(header_len)
+        .filter(|start| *start <= field.end)
+        .ok_or_else(|| anyhow!("Tantivy field is smaller than its header"))?;
+    if term.start > term.end || term.end > field.end - body_start {
+        bail!("Tantivy term range {term:?} exceeds field {field:?}");
+    }
+    Ok(body_start + term.start..body_start + term.end)
+}
+
 fn validate_sub_offsets(offsets: &[u64], file_len: u64) -> Result<()> {
     if offsets.len() < 2 {
         bail!(
@@ -781,6 +883,43 @@ mod tests {
 
     use super::*;
     use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
+
+    #[test]
+    fn test_composite_field_ranges_reject_truncated_and_invalid_footers() {
+        let invalid: &[&[u8]] = &[
+            &[],
+            &[0, 0, 0],
+            &[0xff, 0xff, 0xff, 0xff],
+            // Unterminated field-count VInt.
+            &[0, 1, 0, 0, 0],
+            // One field claimed, but no field entry.
+            &[0x81, 1, 0, 0, 0],
+            // A field start beyond the empty component body.
+            &[0x81, 0x81, 0, 0, 0, 0, 0x80, 7, 0, 0, 0],
+            // Two empty slices for the same field ID.
+            &[
+                0x82, 0x80, 0, 0, 0, 0, 0x80, 0x80, 0, 0, 0, 0, 0x80, 13, 0, 0, 0,
+            ],
+        ];
+        for bytes in invalid {
+            tantivy_composite_field_ranges(&FileSlice::from(bytes.to_vec()))
+                .expect_err("invalid composite footer must be rejected");
+        }
+    }
+
+    #[test]
+    fn test_term_ranges_cannot_cross_field_bounds() {
+        for (field, term, header) in [
+            (10..20, 0..3, 8),
+            (10..20, Range { start: 4, end: 2 }, 0),
+            (10..14, 0..1, 8),
+            (usize::MAX - 3..usize::MAX, 0..1, 8),
+        ] {
+            absolute_term_range(&field, &term, header)
+                .expect_err("term must fit inside its field body");
+        }
+        assert_eq!(absolute_term_range(&(10..20), &(0..2), 8).unwrap(), 18..20);
+    }
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
