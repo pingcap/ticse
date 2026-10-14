@@ -54,7 +54,7 @@ use crate::{
         },
         *,
     },
-    storage::{Snapshot, Statistics, config::ReadRescheduleOptions, txn::CloudStore},
+    storage::{Snapshot, Statistics, config::StorageRuntimeConfig, txn::CloudStore},
 };
 
 const ANALYZE_VERSION_V1: i32 = 1;
@@ -86,7 +86,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         remote_req: RemoteRequest,
-        read_reschedule_options: ReadRescheduleOptions,
+        storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
         Self::new_with_quota(
             req,
@@ -97,7 +97,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             None,
             remote_ctx,
             remote_req,
-            read_reschedule_options,
+            storage_runtime_config,
         )
     }
 
@@ -110,7 +110,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         quota_limiter: Option<Arc<QuotaLimiter>>,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
-        read_reschedule_options: ReadRescheduleOptions,
+        storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
         let remote_ctx = remote_ctx
             .filter(|ctx| ctx.active_worker_addr().is_some())
@@ -135,6 +135,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 remote_req.key = format!("analyze:{}:{}", key, start_ts);
                 remote_req.req_body = Bytes::from(req_body);
             });
+        let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
             snap,
             start_ts,
@@ -142,7 +143,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             req_ctx.access_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
             false,
-            read_reschedule_options,
+            storage_runtime_config,
         );
         let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
         Ok(Self {
