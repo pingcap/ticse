@@ -1416,6 +1416,7 @@ impl EngineCore {
 
     pub fn refresh_shard_states(&self, shard: &Shard) {
         shard.refresh_states();
+        self.schedule_blob_inline_compaction(shard);
         self.try_trigger_compact(shard);
     }
 

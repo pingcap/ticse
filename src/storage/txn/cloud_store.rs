@@ -716,7 +716,7 @@ impl CloudDeltaScanner {
         let stats = Statistics::default();
         let lock_iter = snap.new_iterator(LOCK_CF, false, false, None, false);
         let iter = if filter_by_ts {
-            snap.new_delta_iterator(false, start_ts)
+            snap.new_delta_iterator(false, start_ts).await
         } else {
             snap.new_iterator(WRITE_CF, false, true, None, false)
         };
