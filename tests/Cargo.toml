@@ -184,6 +184,7 @@ tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tidb_query_executors = { workspace = true }
 tidb_query_expr = { workspace = true }
+tidb_table_mutation = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }

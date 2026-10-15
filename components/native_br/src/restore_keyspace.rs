@@ -231,6 +231,7 @@ pub enum RestoreStep {
     RestoreSnapshotsToServers,
     RestoreSnapshotsFinished,
     RetainSstFiles,
+    RewriteMysqlUsers,
     Finalize,
 }
 
