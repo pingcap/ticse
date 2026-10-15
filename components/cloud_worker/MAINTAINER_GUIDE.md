@@ -184,7 +184,8 @@ Dynamic reloading:
 
 IA enablement (conceptual):
 - IA is enabled only when remote cop is enabled,
-  `data_dir` is set, and IA mem/disk caps are non-zero.
+  `data_dir` is set, and the IA disk cap is non-zero. A zero memory cap
+  bypasses the small queue while retaining the disk cache.
 - This avoids IA overhead when the worker is not serving cop requests.
 
 --------------------------------------------------------------------------

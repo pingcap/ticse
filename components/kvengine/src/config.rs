@@ -276,7 +276,8 @@ pub struct Config {
     #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
-    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    /// Enable IA by setting `ia.disk_cap > 0`. Set `ia.mem_cap` to 0 to disable
+    /// the small queue while keeping the disk cache enabled.
     #[online_config(submodule)]
     pub ia: IaConfig,
 

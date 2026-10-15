@@ -77,11 +77,11 @@ impl KvEngineConfigManager {
         if mem_cap_changed {
             let mem_cap = new_config.ia.mem_cap.as_memory_size();
             let min_mem_cap = small_queue_capacity_floor(new_config.ia.segment_size);
-            if min_mem_cap <= 0 || mem_cap < min_mem_cap as u64 {
+            if mem_cap != 0 && (min_mem_cap <= 0 || mem_cap < min_mem_cap as u64) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     format!(
-                        "kvengine.ia.mem-cap must be at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
+                        "kvengine.ia.mem-cap must be zero or at least {SMALL_QUEUE_MIN_SEGMENT_COUNT} * kvengine.ia.segment-size for online updates, mem-cap: {mem_cap}, minimum: {min_mem_cap}"
                     ),
                 )
                 .into());
@@ -407,6 +407,32 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{err:?}").contains("capacity: 64"));
+    }
+
+    #[test]
+    fn test_dispatch_rejects_small_queue_state_changes_without_side_effects() {
+        for (mem_cap, updated_mem_cap) in [(0_u64, 64_u64), (64, 0)] {
+            let mut cfg = KvEngineConfig::default();
+            cfg.ia.segment_size = 1;
+            cfg.ia.mem_cap = mem_cap.into();
+            cfg.ia.disk_cap = 100_u64.into();
+            let (track, mut manager, ia_mgr) =
+                new_enabled_manager(cfg.clone(), mem_cap as i64, 100);
+
+            let mut updated = cfg.clone();
+            updated.ia.mem_cap = updated_mem_cap.into();
+            updated.ia.disk_cap = 200_u64.into();
+            updated.ia.cache_cap_to_total_data_size_ratio = 0.5;
+            updated.ia.cache_capacity_shrink_step = ReadableSize(1);
+            let err = manager.dispatch(cfg.diff(&updated)).unwrap_err();
+            assert!(err.to_string().contains("requires a restart"));
+            assert_eq!(*track.value(), cfg);
+            assert_eq!(ia_mgr.cache_queue_capacities(), (mem_cap as i64, 100));
+
+            // A later report must not apply any part of the rejected update.
+            ia_mgr.notify_total_data_size(10_000, 0, 0).unwrap();
+            assert_eq!(ia_mgr.cache_queue_capacities(), (mem_cap as i64, 100));
+        }
     }
 
     #[test]

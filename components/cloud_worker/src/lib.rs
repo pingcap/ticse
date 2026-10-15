@@ -1106,8 +1106,8 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA by setting `!data_dir.is_empty() && ia.mem_cap > 0 &&
-    /// ia.disk_cap > 0`.
+    /// Enable IA for remote cop with a nonempty `data_dir` and `ia.disk_cap >
+    /// 0`. Set `ia.mem_cap` to 0 to disable only the small queue.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1251,9 +1251,7 @@ impl Config {
     }
 
     pub fn is_ia_enabled(&self) -> bool {
-        self.is_remote_cop_enabled()
-            && !self.data_dir.is_empty()
-            && (!self.ia.mem_cap.is_zero() && !self.ia.disk_cap.is_zero())
+        self.is_remote_cop_enabled() && !self.data_dir.is_empty() && !self.ia.disk_cap.is_zero()
     }
 }
 
@@ -1279,6 +1277,27 @@ mod tests {
     use tikv_util::sys::SysQuota;
 
     use super::*;
+
+    #[test]
+    fn test_ia_enabled_with_zero_mem_capacity() {
+        let mut cfg = Config::default();
+        cfg.addr = "127.0.0.1:1234".to_string();
+        cfg.data_dir = "/tmp/worker-ia-test".to_string();
+        cfg.ia.mem_cap = 0_u64.into();
+        cfg.ia.disk_cap = (1_u64 << 20).into();
+        assert!(cfg.is_ia_enabled());
+
+        cfg.data_dir.clear();
+        assert!(!cfg.is_ia_enabled());
+        cfg.data_dir = "/tmp/worker-ia-test".to_string();
+        cfg.addr.clear();
+        cfg.cop_addr.clear();
+        assert!(!cfg.is_ia_enabled());
+        cfg.cop_addr = "127.0.0.1:1234".to_string();
+        assert!(cfg.is_ia_enabled());
+        cfg.ia.disk_cap = 0_u64.into();
+        assert!(!cfg.is_ia_enabled());
+    }
 
     #[test]
     fn test_apply_redact_info_log() {
