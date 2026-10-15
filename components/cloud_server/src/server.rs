@@ -36,8 +36,11 @@ use tikv::{
     coprocessor::Endpoint,
     read_pool::ReadPool,
     server::{
-        Config, Proxy, config::GrpcCompressionType, load_statistics::*,
-        metrics::SERVER_INFO_GAUGE_VEC, resolve::StoreAddrResolver,
+        Config, Proxy,
+        config::{GrpcCompressionType, TxnProtocolAdmissionConfig},
+        load_statistics::*,
+        metrics::SERVER_INFO_GAUGE_VEC,
+        resolve::StoreAddrResolver,
     },
     storage::{
         Error as StorageError, Storage, kv::Error as EngineError, lock_manager::LockManager,
@@ -161,6 +164,7 @@ pub struct Server<T: RaftStoreRouter + 'static, S: StoreAddrResolver + 'static> 
     debug_thread_pool: Arc<Runtime>,
     scheduler_runtime: Option<ScalableTokioRuntime>,
     health_controller: HealthController,
+    txn_protocol_admission: TxnProtocolAdmissionConfig,
     timer: Handle,
 }
 
@@ -204,6 +208,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             Some(cfg.value().health_feedback_interval.0)
         };
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.value().enable_txn_protocol_admission);
         let kv_service = KvService::new(
             store_id,
             storage,
@@ -215,6 +221,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             check_leader_scheduler,
             health_controller.clone(),
             health_feedback_interval,
+            txn_protocol_admission.clone(),
         );
 
         let addr = SocketAddr::from_str(&cfg.value().addr)?;
@@ -285,6 +292,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             debug_thread_pool,
             scheduler_runtime,
             health_controller,
+            txn_protocol_admission,
             timer: GLOBAL_TIMER_HANDLE.clone(),
         };
 
@@ -305,6 +313,10 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
 
     pub fn get_grpc_mem_quota(&self) -> &ResourceQuota {
         &self.grpc_mem_quota
+    }
+
+    pub fn txn_protocol_admission_config(&self) -> TxnProtocolAdmissionConfig {
+        self.txn_protocol_admission.clone()
     }
 
     /// Register a gRPC service.
