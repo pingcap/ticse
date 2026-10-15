@@ -646,27 +646,29 @@ fn compute_term_aligned_sub_offsets(
     let mut pos_term_ranges = Vec::new();
     for (field, _) in index.schema().fields() {
         let inv = segment_reader.inverted_index(field)?;
-        let idx_field = segment_reader.postings_field_range(field);
-        let pos_field = segment_reader.positions_field_range(field);
+        // Empty fields may have no entries in the composite files.
+        if inv.terms().num_terms() == 0 {
+            continue;
+        }
+        let idx_field = segment_reader
+            .postings_field_range(field)
+            .ok_or_else(|| anyhow!("missing postings field {field:?}"))?;
+        let pos_field = segment_reader
+            .positions_field_range(field)
+            .ok_or_else(|| anyhow!("missing positions field {field:?}"))?;
         let mut stream = inv.terms().stream()?;
         while stream.advance() {
             let term_info = stream.value();
-            let idx_field = idx_field
-                .as_ref()
-                .ok_or_else(|| anyhow!("missing postings field {field:?}"))?;
             idx_term_ranges.push(absolute_term_range(
-                idx_field,
+                &idx_field,
                 &term_info.postings_range,
                 TANTIVY_IDX_HEADER_LEN,
             )?);
             // Exact fields have postings but no positions. Empty ranges do not
             // participate in overlap checks or produce useful split boundaries.
             if term_info.positions_range.start != term_info.positions_range.end {
-                let pos_field = pos_field
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("missing positions field {field:?}"))?;
                 pos_term_ranges.push(absolute_term_range(
-                    pos_field,
+                    &pos_field,
                     &term_info.positions_range,
                     0,
                 )?);
