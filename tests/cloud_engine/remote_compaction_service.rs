@@ -160,7 +160,7 @@ fn test_remote_compaction_service_contract() {
             9200..9216,
         );
         let fetched_before =
-            kvengine::metrics::ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get();
+            kvengine::metrics::ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get();
         let (status, body) = post_compact(&url, serde_json::to_string(&ia_req).unwrap()).await;
         let ia_cs = assert_ok_change_set(status, &body);
         assert_eq!(
@@ -171,7 +171,7 @@ fn test_remote_compaction_service_contract() {
         // the request really read through IA. Without this the case passes just as well
         // with `read-ahead-segments` back at its default of 0.
         assert!(
-            kvengine::metrics::ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get()
+            kvengine::metrics::ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get()
                 > fetched_before,
             "the IA request fetched no segments"
         );

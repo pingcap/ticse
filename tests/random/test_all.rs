@@ -16,8 +16,9 @@ use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
     ia::util::IaConfig,
     metrics::{
-        ENGINE_COMPACTION_PREFETCH_BACKWARD_READ_TOTAL, ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL,
-        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
+        ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL,
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL, ENGINE_IA_SYNC_READ_COUNTER,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC,
     },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
@@ -374,11 +375,11 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Statistics.
     let stats = WorkloadStats::collect();
-    assert_eq!(stats.prefetch_backward_reads, 0, "{:?}", stats);
+    assert_eq!(stats.streaming_backward_reads, 0, "{:?}", stats);
     if !use_builtin_dfs && !switches.enable_oss_chaos {
         assert!(
-            stats.prefetch_ia > 0,
-            "no compaction read through IA: {:?}",
+            stats.streamed_compactions > 0,
+            "no compaction streamed its inputs: {:?}",
             stats
         );
     }
@@ -859,8 +860,8 @@ struct WorkloadStats {
     gc_resolved_locks: usize,
     remote_compact_exceed_memory_limit: u64,
     rfengine_dfs_worker_unhealthy: u64,
-    prefetch_ia: u64,
-    prefetch_backward_reads: u64,
+    streamed_compactions: u64,
+    streaming_backward_reads: u64,
 }
 
 impl WorkloadStats {
@@ -892,12 +893,14 @@ impl WorkloadStats {
                     .measured
                     .get();
         let rfengine_dfs_worker_unhealthy = RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER.get();
-        let prefetch_ia = ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL.ia.get()
-            + ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL.ia_clamped.get();
-        let prefetch_backward_reads = ["sst", "blob"]
+        let streamed_compactions = ENGINE_COMPACTION_STREAMING_DECISION_TOTAL.streamed.get()
+            + ENGINE_COMPACTION_STREAMING_DECISION_TOTAL
+                .streamed_clamped
+                .get();
+        let streaming_backward_reads = ["sst", "blob"]
             .iter()
             .map(|file_type| {
-                ENGINE_COMPACTION_PREFETCH_BACKWARD_READ_TOTAL
+                ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
                     .with_label_values(&[file_type])
                     .get()
             })
@@ -925,8 +928,8 @@ impl WorkloadStats {
             gc_resolved_locks,
             remote_compact_exceed_memory_limit,
             rfengine_dfs_worker_unhealthy,
-            prefetch_ia,
-            prefetch_backward_reads,
+            streamed_compactions,
+            streaming_backward_reads,
         }
     }
 }

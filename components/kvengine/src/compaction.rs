@@ -9583,7 +9583,7 @@ mod tests {
     use crate::{
         compaction::prefetch::{metrics_test_lock, new_segment_fetcher_for_test, open_inputs},
         dfs::InMemFs,
-        metrics::ENGINE_COMPACTION_PREFETCH_META_SECONDS,
+        metrics::ENGINE_COMPACTION_STREAMING_META_SECONDS,
         table::{
             LZ4_COMPRESSION, NO_COMPRESSION, Value,
             fts::{
@@ -9979,7 +9979,7 @@ mod tests {
     /// fails `can_use_ia` routes silently to `InMemFile`, and the entries would
     /// of course match.
     async fn open_inputs_for_test(fs: &Arc<dyn dfs::Dfs>, req: &CompactionRequest) -> IaInputs {
-        let meta_downloads_before = ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count();
+        let meta_downloads_before = ENGINE_COMPACTION_STREAMING_META_SECONDS.get_sample_count();
         let inputs = open_inputs(
             &new_segment_fetcher_for_test(fs.clone()),
             TEST_SEGMENT_SIZE,
@@ -9991,7 +9991,7 @@ mod tests {
         .unwrap()
         .expect("every input was just built with old_kv_size");
         assert!(
-            ENGINE_COMPACTION_PREFETCH_META_SECONDS.get_sample_count() > meta_downloads_before,
+            ENGINE_COMPACTION_STREAMING_META_SECONDS.get_sample_count() > meta_downloads_before,
             "the IA arm never downloaded a meta tail, so no IA read happened"
         );
         inputs

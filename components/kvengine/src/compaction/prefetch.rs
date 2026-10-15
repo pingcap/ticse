@@ -70,7 +70,7 @@ impl SegmentFetcher {
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
         let data = self.dfs.read_file(ident.file_id, opts).await?;
-        ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.inc_by(ident.size());
+        ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.inc_by(ident.size());
         Ok(data)
     }
 }
@@ -99,11 +99,11 @@ fn clear_slot(slot: &mut Slot) {
     match std::mem::replace(slot, Slot::Empty) {
         Slot::InFlight(handle) => {
             handle.abort();
-            ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
+            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
         }
         Slot::Ready(data) => {
-            ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.dec();
-            ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES.sub(data.len() as i64);
+            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
+            ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.sub(data.len() as i64);
         }
         Slot::Empty => {}
     }
@@ -159,7 +159,7 @@ impl PrefetchBuffer {
         self.window[slot] = Slot::InFlight(
             runtime.spawn(async move { segment_fetcher.fetch_segment(ident, ftype).await }),
         );
-        ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
+        ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
     }
 
     /// Releases the segment at `index` without reading it.
@@ -206,7 +206,7 @@ impl PrefetchBuffer {
                 }
             }
             Some(cursor_index) if target_index < cursor_index => {
-                ENGINE_COMPACTION_PREFETCH_BACKWARD_READ_TOTAL
+                ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
                     .with_label_values(&[self.ftype.suffix()])
                     .inc();
                 return Err(Error::IaMgr(format!(
@@ -246,7 +246,7 @@ impl PrefetchBuffer {
         let released_end = target_index.min(window_end);
         for passed_index in cursor_index..released_end {
             if passed_index > cursor_index {
-                ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL
+                ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL
                     .inc_by(self.segments[passed_index].size());
             }
             self.release_segment(passed_index);
@@ -305,10 +305,10 @@ impl PrefetchBuffer {
             }
         };
         if must_wait {
-            ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS
+            ENGINE_COMPACTION_STREAMING_WAIT_SECONDS
                 .observe(wait_start.saturating_elapsed().as_secs_f64());
         }
-        ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES.add(data.len() as i64);
+        ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(data.len() as i64);
         self.window[slot] = Slot::Ready(data.clone());
         Ok(data)
     }
@@ -790,7 +790,7 @@ async fn download_metas(
         dfs.read_file(*file_id, opts)
     });
     let result = try_join_all(reads).await;
-    ENGINE_COMPACTION_PREFETCH_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
+    ENGINE_COMPACTION_STREAMING_META_SECONDS.observe(start.saturating_elapsed().as_secs_f64());
     Ok(result?)
 }
 
@@ -1108,11 +1108,11 @@ mod tests {
                 }
                 tokio::task::yield_now().await;
             }
-            let before = ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS.get_sample_count();
+            let before = ENGINE_COMPACTION_STREAMING_WAIT_SECONDS.get_sample_count();
             let data = buffer.read(FILE_ID, 0, 4).await.unwrap();
             assert_eq!(&data[..], &[0, 1, 2, 3]);
             assert_eq!(
-                ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS.get_sample_count(),
+                ENGINE_COMPACTION_STREAMING_WAIT_SECONDS.get_sample_count(),
                 before,
                 "consuming a finished fetch is not a late prefetch"
             );
@@ -1128,20 +1128,20 @@ mod tests {
             // Ring of 2: window is {0, 1} after the first read.
             let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap();
-            let before = ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
+            let before = ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get();
             // Stepping to the next segment skips nothing: segment 0 was read.
             buffer.read(FILE_ID, 16, 4).await.unwrap();
             assert_eq!(
-                ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get(),
+                ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get(),
                 before,
                 "a fully-read segment is not waste"
             );
             // Jump from segment 1 over segment 2 (in the window) to segment 3:
             // only segment 2 was fetched and then skipped.
-            let before = ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
+            let before = ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get();
             buffer.read(FILE_ID, 48, 4).await.unwrap();
             assert_eq!(
-                ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get() - before,
+                ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get() - before,
                 SEGMENT_SIZE as u64,
                 "only the fetched-but-unread segment counts"
             );
@@ -1150,10 +1150,10 @@ mod tests {
             // were never fetched, segment 0 was read, so nothing is wasted.
             let mut buffer = buffer_with(0, fetcher.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap();
-            let before = ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get();
+            let before = ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get();
             buffer.read(FILE_ID, 48, 4).await.unwrap();
             assert_eq!(
-                ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL.get(),
+                ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get(),
                 before,
                 "segments that were never fetched are not waste"
             );
@@ -1167,12 +1167,12 @@ mod tests {
         // No file in the store, so every fetch fails.
         let fetcher = new_segment_fetcher_for_test(Arc::new(InMemFs::new()));
         runtime.block_on(async {
-            let before = ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get();
+            let before = ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.get();
             let mut buffer = buffer_with(1, fetcher.clone());
             buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             drop(buffer);
             assert_eq!(
-                ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.get(),
+                ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.get(),
                 before,
                 "a failed fetch must not leak the in-flight gauge"
             );
@@ -1303,7 +1303,7 @@ mod tests {
             // `abort()` lands, which would make this test race.
             let handle = tokio::spawn(std::future::pending::<Result<Bytes>>());
             handle.abort();
-            ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS.inc();
+            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
             buffer.window[0] = Slot::InFlight(handle);
             let err = buffer.read(FILE_ID, 0, 4).await.unwrap_err();
             assert!(
@@ -1542,7 +1542,7 @@ mod tests {
 
         let fetcher = new_segment_fetcher_for_test(fs);
         let ident = FileSegmentIdent::new(1, SEGMENT_SIZE, 2 * SEGMENT_SIZE);
-        let before = ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get();
+        let before = ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get();
 
         let data = runtime
             .block_on(fetcher.fetch_segment(ident, FileType::Sst))
@@ -1550,7 +1550,7 @@ mod tests {
 
         assert_eq!(data.len(), SEGMENT_SIZE as usize);
         assert_eq!(
-            ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get(),
+            ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get(),
             before + SEGMENT_SIZE,
         );
     }

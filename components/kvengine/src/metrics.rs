@@ -149,16 +149,16 @@ make_static_metric! {
         "stage" => RemoteCompactMemoryLimitStage,
     }
 
-    pub label_enum PrefetchDecision {
-        ia,
-        ia_clamped,
+    pub label_enum StreamingDecision {
+        streamed,
+        streamed_clamped,
         below_min_input_size,
-        no_ia_input,
+        no_streamable_input,
         no_old_kv_size,
     }
 
-    pub struct PrefetchDecisionCounterVec: IntCounter {
-        "result" => PrefetchDecision,
+    pub struct StreamingDecisionCounterVec: IntCounter {
+        "result" => StreamingDecision,
     }
 }
 
@@ -903,54 +903,54 @@ lazy_static! {
 // a late prefetch: many short waits point at a small `read-ahead-segments`,
 // long waits at slow S3.
 lazy_static! {
-    pub static ref ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS: Histogram = register_histogram!(
-        "kv_engine_compaction_prefetch_wait_seconds",
+    pub static ref ENGINE_COMPACTION_STREAMING_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_wait_seconds",
         "Time a compaction read blocked because its segment's prefetch was late",
         exponential_buckets(0.0005, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(
-        "kv_engine_compaction_prefetch_inflight_segments",
+    pub static ref ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_inflight_segments",
         "Segments held or being fetched across all compaction prefetch buffers",
     )
     .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL: PrefetchDecisionCounterVec =
+    pub static ref ENGINE_COMPACTION_STREAMING_DECISION_TOTAL: StreamingDecisionCounterVec =
         register_static_int_counter_vec!(
-            PrefetchDecisionCounterVec,
-            "kv_engine_compaction_prefetch_decision_total",
+            StreamingDecisionCounterVec,
+            "kv_engine_compaction_streaming_decision_total",
             "Admitted remote L0, L1Plus and Major compactions, by whether they have IA inputs",
             &["result"]
         )
         .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_RESIDENT_BYTES: IntGauge = register_int_gauge!(
-        "kv_engine_compaction_prefetch_resident_bytes",
+    pub static ref ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES: IntGauge = register_int_gauge!(
+        "kv_engine_compaction_streaming_resident_bytes",
         "Bytes fetched and resident in memory across all compaction prefetch buffers, \
          excluding in-flight downloads",
     )
     .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_WASTED_BYTES_TOTAL: IntCounter =
+    pub static ref ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL: IntCounter =
         register_int_counter!(
-            "kv_engine_compaction_prefetch_wasted_bytes_total",
+            "kv_engine_compaction_streaming_wasted_bytes_total",
             "Bytes fetched for compaction and then skipped past without being read",
         )
         .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_BACKWARD_READ_TOTAL: IntCounterVec =
+    pub static ref ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
         register_int_counter_vec!(
-            "kv_engine_compaction_prefetch_backward_read_total",
+            "kv_engine_compaction_streaming_backward_read_total",
             "Compaction reads that went backwards over an IA input. Should stay at zero; \
              non-zero means the monotonic-read invariant is broken.",
             &["file_type"]
         )
         .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_META_SECONDS: Histogram = register_histogram!(
-        "kv_engine_compaction_prefetch_meta_seconds",
+    pub static ref ENGINE_COMPACTION_STREAMING_META_SECONDS: Histogram = register_histogram!(
+        "kv_engine_compaction_streaming_meta_seconds",
         "Time to download every input file's meta tail before an IA compaction starts",
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL: IntCounter =
+    pub static ref ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL: IntCounter =
         register_int_counter!(
-            "kv_engine_compaction_prefetch_fetched_bytes_total",
+            "kv_engine_compaction_streaming_fetched_bytes_total",
             "Bytes fetched from DFS by IA compaction segment reads",
         )
         .unwrap();

@@ -34,9 +34,9 @@ use kvengine::{
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
     local_compact,
     metrics::{
-        ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL,
-        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC, PrefetchDecision,
-        RemoteCompactMemoryLimitStage,
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL,
+        ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER_VEC, RemoteCompactMemoryLimitStage,
+        StreamingDecision,
     },
     table::{
         ChecksumType,
@@ -344,7 +344,7 @@ fn pick_segment_fetcher(
     comp_req: &CompactionRequest,
     streaming_config: &CompactionStreamingConfig,
     segment_fetcher: &SegmentFetcher,
-) -> Result<SegmentFetcher, Option<PrefetchDecision>> {
+) -> Result<SegmentFetcher, Option<StreamingDecision>> {
     let can_use_ia = matches!(
         comp_req.compaction_tp,
         CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
@@ -354,10 +354,10 @@ fn pick_segment_fetcher(
     }
     // See `min_input_size` for why small requests read whole.
     if comp_req.input_size < streaming_config.min_input_size.0 {
-        return Err(Some(PrefetchDecision::below_min_input_size));
+        return Err(Some(StreamingDecision::below_min_input_size));
     }
     if comp_req.ia_input_metas().is_empty() {
-        return Err(Some(PrefetchDecision::no_ia_input));
+        return Err(Some(StreamingDecision::no_streamable_input));
     }
     Ok(segment_fetcher.clone())
 }
@@ -427,7 +427,7 @@ async fn reserve_memory_and_open_inputs(
         &ctx.segment_fetcher,
     );
     let (segment_fetcher, mut decision) = match picked {
-        Ok(fetcher) => (Some(fetcher), Some(PrefetchDecision::ia)),
+        Ok(fetcher) => (Some(fetcher), Some(StreamingDecision::streamed)),
         Err(reason) => (None, reason),
     };
     let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
@@ -466,7 +466,7 @@ async fn reserve_memory_and_open_inputs(
                         .unwrap()
                 })?;
             if inputs.is_none() {
-                decision = Some(PrefetchDecision::no_old_kv_size);
+                decision = Some(StreamingDecision::no_old_kv_size);
             }
             inputs
         }
@@ -482,7 +482,7 @@ async fn reserve_memory_and_open_inputs(
     );
     // An IA figure at exactly the capacity is the clamp's.
     if ia_inputs.is_some() && measured == capacity {
-        decision = Some(PrefetchDecision::ia_clamped);
+        decision = Some(StreamingDecision::streamed_clamped);
     }
     let measured_guard = acquire_compaction_memory(
         &ctx.memory_limiter,
@@ -493,7 +493,7 @@ async fn reserve_memory_and_open_inputs(
     )?;
     // Counted once admitted, so a 503 and its retries count once.
     if let Some(decision) = decision {
-        ENGINE_COMPACTION_PREFETCH_DECISION_TOTAL
+        ENGINE_COMPACTION_STREAMING_DECISION_TOTAL
             .get(decision)
             .inc();
     }
@@ -1649,13 +1649,13 @@ mod tests {
         };
         assert_eq!(
             reason(&l1_plus, &config),
-            Some(Some(PrefetchDecision::no_ia_input))
+            Some(Some(StreamingDecision::no_streamable_input))
         );
         assert_eq!(reason(&CompactionRequest::default(), &config), Some(None));
         config.min_input_size = ReadableSize::mb(1);
         assert_eq!(
             reason(&l1_plus, &config),
-            Some(Some(PrefetchDecision::below_min_input_size))
+            Some(Some(StreamingDecision::below_min_input_size))
         );
         config.read_ahead_segments = 0;
         assert_eq!(reason(&l1_plus, &config), Some(None));
