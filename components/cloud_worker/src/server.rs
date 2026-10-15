@@ -390,16 +390,7 @@ async fn execute_remote_compaction(
     // for both reading and writing. If the limit is exceeded, returns HTTP 503.
     let memory_limiter = ctx.memory_limiter.clone();
     let request_size = comp_req.input_size * 2;
-    let mut admission = memory_limiter.acquire(request_size);
-    if let (Err(exceeded), IaCtx::Enabled(manager, _)) = (&admission, &ctx.ia_ctx) {
-        if request_size <= memory_limiter.capacity() {
-            if let Err(err) = manager.reclaim_memory(*exceeded).await {
-                warn!("cache reclamation failed"; "err" => ?err);
-            }
-            admission = memory_limiter.acquire(request_size);
-        }
-    }
-    let mem_limiter_guard = match admission {
+    let mem_limiter_guard = match memory_limiter.acquire(request_size) {
         Ok(guard) => guard,
         Err(exceeded_size) => {
             ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER.inc();
@@ -512,7 +503,7 @@ async fn execute_remote_compaction(
 // Drop buffered bodies and queued requests once the next pressure sample is
 // published, even if their IO or permit wait never wakes. Recheck on completion
 // before allowing the next allocation-heavy stage.
-async fn wait_below_memory_high_water<T>(
+async fn reject_on_memory_pressure<T>(
     future: impl Future<Output = T>,
     is_high: impl Fn() -> bool,
 ) -> Result<T, ()> {
@@ -540,16 +531,19 @@ async fn handle_coprocessor(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
-    let body =
-        match wait_below_memory_high_water(hyper::body::to_bytes(body), || ctx.memory_pressure())
-            .await
-        {
-            Ok(body) => body?,
-            Err(()) => {
-                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
-                return Ok(memory_pressure_response());
-            }
-        };
+    // Reject before buffering the body; the worker-side check runs only after
+    // reception. Also release buffered data if pressure rises while receiving.
+    let body = match reject_on_memory_pressure(hyper::body::to_bytes(body), || {
+        ctx.memory_pressure()
+    })
+    .await
+    {
+        Ok(body) => body?,
+        Err(()) => {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+            return Ok(memory_pressure_response());
+        }
+    };
     let cancellation = CancellationToken::new();
     let cancel_on_disconnect = cancellation.clone();
     defer! {{
@@ -696,6 +690,8 @@ async fn handle_remote_coprocessor(
     req_body: Bytes,
     cancellation: CancellationToken,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
+    // Pressure may rise while this task queues on the worker runtime after body
+    // reception. Recheck before protobuf decoding allocates request objects.
     if ctx.memory_pressure() {
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
         return Ok(memory_pressure_response());
@@ -739,7 +735,7 @@ async fn handle_remote_coprocessor(
     } else {
         timeout
     };
-    let res = wait_below_memory_high_water(
+    let res = reject_on_memory_pressure(
         tokio::time::timeout(
             permit_timeout,
             ctx.coprocessor_limiter.acquire_permit(keyspace_id),
@@ -924,7 +920,8 @@ async fn handle_remote_coprocessor_internal(
     tracker: Option<RemoteCopTracker>,
     control: Option<ExecutionControl>,
 ) -> Result<hyper::Response<hyper::Body>, ExecutionError> {
-    if ctx.memory_pressure() {
+    // Fair-pool tasks may queue after the permit wait's pressure check.
+    if control.is_some() && ctx.memory_pressure() {
         outcome.record_failure(RemoteCopFailureType::memory_limiter);
         return Ok(memory_pressure_response());
     }
@@ -1340,14 +1337,14 @@ mod tests {
         let high = AtomicBool::new(true);
         runtime.block_on(async {
             // Reject before polling body IO or permit acquisition.
-            super::wait_below_memory_high_water(async { panic!("polled under pressure") }, || {
+            super::reject_on_memory_pressure(async { panic!("polled under pressure") }, || {
                 high.load(Ordering::Relaxed)
             })
             .await
             .unwrap_err();
             high.store(false, Ordering::Relaxed);
             let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-            let mut waiting = Box::pin(super::wait_below_memory_high_water(receiver, || {
+            let mut waiting = Box::pin(super::reject_on_memory_pressure(receiver, || {
                 high.load(Ordering::Relaxed)
             }));
             assert!(futures::poll!(waiting.as_mut()).is_pending());
@@ -1360,7 +1357,7 @@ mod tests {
 
             // Recheck when a wait completes, before starting the next stage.
             high.store(false, Ordering::Relaxed);
-            super::wait_below_memory_high_water(
+            super::reject_on_memory_pressure(
                 async {
                     high.store(true, Ordering::Relaxed);
                 },
@@ -1370,7 +1367,7 @@ mod tests {
             .unwrap_err();
             high.store(false, Ordering::Relaxed);
             assert_eq!(
-                super::wait_below_memory_high_water(async { 42 }, || high.load(Ordering::Relaxed))
+                super::reject_on_memory_pressure(async { 42 }, || high.load(Ordering::Relaxed))
                     .await,
                 Ok(42)
             );
