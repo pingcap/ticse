@@ -648,6 +648,29 @@ fn decode_remote_compaction_error(
     }
 }
 
+/// Decodes `input_files` one entry at a time. An entry this binary cannot
+/// decode, such as one with a `FileType` added later, only steers reads, so it
+/// drops out and its file reads whole instead of failing the whole request.
+fn deserialize_input_files<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<u64, FileMeta>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries: HashMap<u64, serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    let mut input_files = HashMap::with_capacity(entries.len());
+    for (id, value) in entries {
+        match serde_json::from_value(value) {
+            Ok(file_meta) => {
+                input_files.insert(id, file_meta);
+            }
+            Err(err) => warn!("cannot decode input file meta, reading the file whole";
+                "id" => id, "err" => %err),
+        }
+    }
+    Ok(input_files)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -680,6 +703,7 @@ pub struct CompactionRequest {
     /// Per-input-file metadata the worker uses to route each id between a
     /// streamed `PrefetchedFile` and a whole-file `InMemFile`. Empty from a
     /// server that does not send it, which degrades to whole-file reads.
+    #[serde(deserialize_with = "deserialize_input_files")]
     pub input_files: HashMap<u64, FileMeta>,
     /// The threshold of the `blob_eligible_inline_size` property recorded in
     /// output WRITE_CF SSTs. `None` from older requesters leaves the property
@@ -11518,6 +11542,28 @@ mod tests {
         assert_eq!(meta.get_cf(), WRITE_CF as i32);
         assert_eq!(meta.get_level(), 2);
         assert_eq!(meta.table_meta_off, 64);
+    }
+
+    /// A later TiKV may send a `FileMeta` this binary cannot decode, such as a
+    /// new `FileType`. Only that entry drops out, so its file reads whole and
+    /// the request still runs.
+    #[test]
+    fn test_compaction_request_drops_an_input_file_it_cannot_decode() {
+        let mut req = CompactionRequest::default();
+        let meta = FileMeta {
+            cf: WRITE_CF as i8,
+            level: 2,
+            table_meta_off: 64,
+            ..Default::default()
+        };
+        req.input_files.insert(7, meta.clone());
+        req.input_files.insert(8, meta);
+        let mut json = serde_json::to_value(&req).unwrap();
+        json["input-files"]["8"]["file-type"] = serde_json::json!("FileTypeFromTheFuture");
+
+        let decoded: CompactionRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.input_files.len(), 1);
+        assert_eq!(decoded.input_files.get(&7).unwrap().table_meta_off, 64);
     }
 
     #[test]
