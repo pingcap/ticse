@@ -898,10 +898,10 @@ lazy_static! {
     .unwrap();
 }
 
-// IA compaction inputs, in their own block because the blocks above are at the
-// macro recursion limit. `wait_seconds` records every read that had to block on
-// a late prefetch: many short waits point at a small `read-ahead-segments`,
-// long waits at slow S3.
+// streamed compaction inputs, in their own block because the blocks above are
+// at the macro recursion limit. `wait_seconds` records every read that had to
+// block on a late prefetch: many short waits point at a small
+// `read-ahead-segments`, long waits at slow S3.
 lazy_static! {
     pub static ref ENGINE_COMPACTION_STREAMING_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_streaming_wait_seconds",
@@ -918,7 +918,7 @@ lazy_static! {
         register_static_int_counter_vec!(
             StreamingDecisionCounterVec,
             "kv_engine_compaction_streaming_decision_total",
-            "Admitted remote L0, L1Plus and Major compactions, by whether they have IA inputs",
+            "Admitted remote L0, L1Plus and Major compactions, by whether they have streamed inputs",
             &["result"]
         )
         .unwrap();
@@ -937,21 +937,21 @@ lazy_static! {
     pub static ref ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL: IntCounterVec =
         register_int_counter_vec!(
             "kv_engine_compaction_streaming_backward_read_total",
-            "Compaction reads that went backwards over an IA input. Should stay at zero; \
+            "Compaction reads that went backwards over a streamed input. Should stay at zero; \
              non-zero means the monotonic-read invariant is broken.",
             &["file_type"]
         )
         .unwrap();
     pub static ref ENGINE_COMPACTION_STREAMING_META_SECONDS: Histogram = register_histogram!(
         "kv_engine_compaction_streaming_meta_seconds",
-        "Time to download every input file's meta tail before an IA compaction starts",
+        "Time to download every input file's meta tail before a streaming compaction starts",
         exponential_buckets(0.001, 2.0, 20).unwrap()
     )
     .unwrap();
     pub static ref ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL: IntCounter =
         register_int_counter!(
             "kv_engine_compaction_streaming_fetched_bytes_total",
-            "Bytes fetched from DFS by IA compaction segment reads",
+            "Bytes fetched from DFS by streamed compaction inputs",
         )
         .unwrap();
 }

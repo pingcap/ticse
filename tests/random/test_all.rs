@@ -575,7 +575,7 @@ fn prepare_cluster(
                 kv_target_file_size: KV_TARGET_FILE_SIZE,
                 cop_block_cache_size: COP_BLOCK_CACHE_SIZE,
                 pd_control_endpoints: Some(vec![pd_control_server.endpoint().to_string()]),
-                // Read every compaction the cluster sends through IA, so the read order
+                // Read every compaction the cluster sends by segment, so the read order
                 // is checked on real request shapes such as post-split merges.
                 // OSS chaos fails segment GETs, which is fail-stop by design.
                 streaming_read_ahead_segments: if switches.enable_oss_chaos { 0 } else { 2 },

@@ -169,7 +169,7 @@ impl BlobTable {
             .read(blob_ref.offset as u64, blob_entry_len(blob_ref))
     }
 
-    /// Async version of [`Self::read_entry`]. Compaction reads IA inputs
+    /// Async version of [`Self::read_entry`]. Compaction reads streamed inputs
     /// through it, which are not sync-readable.
     pub async fn read_entry_async(&self, blob_ref: &BlobRef) -> Result<Bytes> {
         if self.file.is_sync() {

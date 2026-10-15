@@ -19,14 +19,14 @@ use test_cloud_server::{
 use tikv::config::TikvConfig;
 use tikv_util::config::ReadableSize;
 
-/// Builds one WRITE_CF SST on the DFS and returns its IA metadata.
+/// Builds one WRITE_CF SST on the DFS and returns its input metadata.
 async fn build_sst(
     dfs: &Arc<dyn Dfs>,
     file_id: u64,
     level: u8,
     key_base: usize,
 ) -> (FileMeta, u64) {
-    // 2000 keys in 4 KiB blocks make an SST larger than one 32 KiB test IA segment.
+    // 2000 keys in 4 KiB blocks make an SST larger than one 32 KiB test segment.
     let mut builder = Builder::new(file_id, 4096, NO_COMPRESSION, 0, ChecksumType::Crc32c, None);
     for i in 0..2000 {
         let key = format!("{:08}", i * 2 + key_base);
@@ -120,7 +120,7 @@ fn test_remote_compaction_service_contract() {
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
 
-    // IA reads on, with no IA input-size floor: every eligible input
+    // Streaming on, with no input-size floor: every eligible input
     // goes through the segment fetcher.
     let mut opts = TikvWorkerOptions::default();
     opts.disable_ia();
@@ -151,9 +151,9 @@ fn test_remote_compaction_service_contract() {
         let (status, body) = post_compact(&url, old_json.to_string()).await;
         let old_cs = assert_ok_change_set(status, &body);
 
-        // The same inputs sent with IA metadata succeed too, and
+        // The same inputs sent with input metadata succeed too, and
         // produce the same shape of result.
-        let ia_req = l1_plus_request(
+        let streamed_req = l1_plus_request(
             (9001, &upper_meta),
             (9002, &lower_meta),
             input_size,
@@ -161,22 +161,23 @@ fn test_remote_compaction_service_contract() {
         );
         let fetched_before =
             kvengine::metrics::ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get();
-        let (status, body) = post_compact(&url, serde_json::to_string(&ia_req).unwrap()).await;
-        let ia_cs = assert_ok_change_set(status, &body);
+        let (status, body) =
+            post_compact(&url, serde_json::to_string(&streamed_req).unwrap()).await;
+        let streamed_cs = assert_ok_change_set(status, &body);
         assert_eq!(
             old_cs.get_compaction().get_table_creates().len(),
-            ia_cs.get_compaction().get_table_creates().len()
+            streamed_cs.get_compaction().get_table_creates().len()
         );
         // The worker runs in this process, so its prefetch counter says whether
-        // the request really read through IA. Without this the case passes just as well
+        // the request really read by segment. Without this the case passes just as well
         // with `read-ahead-segments` back at its default of 0.
         assert!(
             kvengine::metrics::ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get()
                 > fetched_before,
-            "the IA request fetched no segments"
+            "the streaming request fetched no segments"
         );
 
-        // An IA request whose metadata lies (meta offset past the end of
+        // A streaming request whose metadata lies (meta offset past the end of
         // the file) fails with an error response instead of killing the
         // service.
         let mut bad_meta = upper_meta.clone();

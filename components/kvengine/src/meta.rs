@@ -2344,11 +2344,11 @@ impl FileMeta {
         }
     }
 
-    /// Whether compaction may read this file through IA segment reads; used
-    /// through `CompactionRequest::ia_input_metas`. A `table_meta_off` of 0 is
-    /// old metadata that `fix_table_meta_offset` has not filled in yet, or a
-    /// request that carried none.
-    pub fn can_use_ia_for_compaction(&self) -> bool {
+    /// Whether compaction may read this file by segment; used
+    /// through `CompactionRequest::streamed_input_metas`. A `table_meta_off` of
+    /// 0 is old metadata that `fix_table_meta_offset` has not filled in
+    /// yet, or a request that carried none.
+    pub fn can_stream_for_compaction(&self) -> bool {
         self.table_meta_off != 0
             && self.can_use_ia()
             // Columnar / VectorIndex / FTS pass `can_use_ia` but compaction
@@ -4589,7 +4589,7 @@ mod tests {
     // Pinned here rather than derived from `can_use_ia`, which admits file types
     // compaction has no loader for.
     #[test]
-    fn test_can_use_ia_for_compaction_admits_only_l1_plus_write_ssts_and_blobs() {
+    fn test_can_stream_for_compaction_admits_only_l1_plus_write_ssts_and_blobs() {
         let meta = |cf: usize, level: u8, file_type: FileType| FileMeta {
             cf: cf as i8,
             level,
@@ -4598,13 +4598,13 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(meta(WRITE_CF, 1, FileType::Sst).can_use_ia_for_compaction());
-        assert!(meta(WRITE_CF, 3, FileType::Sst).can_use_ia_for_compaction());
-        assert!(!meta(WRITE_CF, 0, FileType::Sst).can_use_ia_for_compaction());
-        assert!(!meta(LOCK_CF, 1, FileType::Sst).can_use_ia_for_compaction());
-        assert!(!meta(EXTRA_CF, 1, FileType::Sst).can_use_ia_for_compaction());
+        assert!(meta(WRITE_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(meta(WRITE_CF, 3, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(WRITE_CF, 0, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(LOCK_CF, 1, FileType::Sst).can_stream_for_compaction());
+        assert!(!meta(EXTRA_CF, 1, FileType::Sst).can_stream_for_compaction());
 
-        assert!(meta(WRITE_CF, 1, FileType::Blob).can_use_ia_for_compaction());
+        assert!(meta(WRITE_CF, 1, FileType::Blob).can_stream_for_compaction());
 
         // Types `can_use_ia` admits for the IA cache but compaction reads
         // whole.
@@ -4620,14 +4620,14 @@ mod tests {
                 "{:?} should still pass can_use_ia",
                 file_type
             );
-            assert!(!fm.can_use_ia_for_compaction(), "{:?}", file_type);
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
         }
 
         // Legacy metadata with no meta offset is never eligible.
         for file_type in [FileType::Sst, FileType::Blob] {
             let mut fm = meta(WRITE_CF, 1, file_type);
             fm.table_meta_off = 0;
-            assert!(!fm.can_use_ia_for_compaction(), "{:?}", file_type);
+            assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
         }
     }
 

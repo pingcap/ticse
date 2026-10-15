@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
-//! IA compaction inputs. A merge reads each input byte once in key order, so
-//! [`PrefetchedFile`] serves the data region from a small prefetch window of
+//! Streamed compaction inputs. A merge reads each input byte once in key order,
+//! so [`PrefetchedFile`] serves the data region from a small prefetch window of
 //! segments fetched ahead of the cursor, and the meta tail from a copy
 //! downloaded at open. One SST level shares one [`PrefetchBuffer`] per region;
 //! each blob table gets its own.
@@ -124,12 +124,12 @@ impl PrefetchBuffer {
     fn new(
         segments: Vec<FileSegmentIdent>,
         file_ranges: HashMap<u64, Range<usize>>,
-        prefetch_segments: usize,
+        read_ahead_segments: usize,
         ftype: FileType,
         segment_fetcher: SegmentFetcher,
     ) -> Self {
-        let mut window = Vec::with_capacity(prefetch_segments + 1);
-        window.resize_with(prefetch_segments + 1, || Slot::Empty);
+        let mut window = Vec::with_capacity(read_ahead_segments + 1);
+        window.resize_with(read_ahead_segments + 1, || Slot::Empty);
         Self {
             segments,
             file_ranges,
@@ -314,9 +314,9 @@ impl PrefetchBuffer {
     }
 }
 
-/// Every IA input of a compaction, opened once before admission so the
+/// Every streamed input of a compaction, opened once before admission so the
 /// reservation can use their real sizes.
-pub struct IaInputs {
+pub struct StreamedInputs {
     files: HashMap<u64, Arc<dyn File>>,
     /// The most segment bytes all read streams hold at once, summed over the
     /// streams from `max_consecutive_segments_bytes`.
@@ -327,21 +327,22 @@ pub struct IaInputs {
     pub max_sst_block_uncompressed: u64,
     /// Largest single blob entry per blob table, summed over the tables.
     pub max_blob_block: u64,
-    /// Main-region entries over every IA input SST, and the on-disk data bytes
-    /// they came from, which together give the inputs' entry density.
+    /// Main-region entries over every streamed input SST, and the on-disk data
+    /// bytes they came from, which together give the inputs' entry density.
     pub sst_entries: u64,
     pub sst_data_size: u64,
-    /// Whether any IA input SST holds blob refs, whose full blob length
+    /// Whether any streamed input SST holds blob refs, whose full blob length
     /// `old_kv_size` counts.
     pub has_sst_with_blob_refs: bool,
 }
 
-impl IaInputs {
-    /// Stands in for the measured inputs before they are open: the IA input
-    /// files already drop out of the reservation's whole-read term while every
-    /// figure below counts as zero, which is what makes the pre-open figure a
-    /// lower bound on the measured one. `None` is the other thing entirely —
-    /// no input is read through IA, so the whole input is resident.
+impl StreamedInputs {
+    /// Stands in for the measured inputs before they are open: the streamed
+    /// input files already drop out of the reservation's whole-read term
+    /// while every figure below counts as zero, which is what makes the
+    /// pre-open figure a lower bound on the measured one. `None` is the
+    /// other thing entirely — no input is read by segment, so the whole
+    /// input is resident.
     pub fn unmeasured() -> Self {
         Self {
             files: HashMap::new(),
@@ -364,7 +365,7 @@ impl IaInputs {
 /// reservation figures.
 struct Opened {
     files: Vec<Arc<dyn File>>,
-    /// `IaInputs::max_prefetched_bytes` over the buffers it built.
+    /// `StreamedInputs::max_prefetched_bytes` over the buffers it built.
     max_prefetched_bytes: u64,
     /// Largest block over its files, in the unit its reservation term is
     /// denominated in: uncompressed for SSTs, on-disk for blob tables, whose
@@ -378,19 +379,20 @@ struct Opened {
     has_blob_refs: bool,
 }
 
-/// Opens every IA input of this compaction and measures what the reservation
-/// needs, in the groups `CompactionRequest::ia_input_metas` gives. `None` when
-/// an input SST predates `old_kv_size`: its old blocks cannot be sized, so the
-/// caller reads every input whole and reserves `input_size * 2`.
+/// Opens every streamed input of this compaction and measures what the
+/// reservation needs, in the groups `CompactionRequest::streamed_input_metas`
+/// gives. `None` when an input SST predates `old_kv_size`: its old blocks
+/// cannot be sized, so the caller reads every input whole and reserves
+/// `input_size * 2`.
 pub async fn open_inputs(
     fetcher: &SegmentFetcher,
     segment_size: u64,
-    prefetch_segments: usize,
+    read_ahead_segments: usize,
     req: &CompactionRequest,
     opts: dfs::Options,
-) -> Result<Option<IaInputs>> {
-    let ia_metas = req.ia_input_metas();
-    warn_ids_without_input_meta(&ia_metas.ids_without_meta);
+) -> Result<Option<StreamedInputs>> {
+    let streamed_metas = req.streamed_input_metas();
+    warn_ids_without_input_meta(&streamed_metas.ids_without_meta);
     let mut files: HashMap<u64, Arc<dyn File>> = HashMap::new();
     let mut max_prefetched_bytes = 0;
     let mut max_sst_block_uncompressed: u64 = 0;
@@ -398,9 +400,9 @@ pub async fn open_inputs(
     let mut sst_entries = 0;
     let mut sst_data_size = 0;
     let mut has_sst_with_blob_refs = false;
-    for metas in &ia_metas.sst_levels {
+    for metas in &streamed_metas.sst_levels {
         let opened =
-            match open_sst_level(fetcher, segment_size, prefetch_segments, metas, opts).await? {
+            match open_sst_level(fetcher, segment_size, read_ahead_segments, metas, opts).await? {
                 Some(opened) => opened,
                 None => {
                     info!("compaction input predates old_kv_size, reading every input whole";
@@ -419,12 +421,12 @@ pub async fn open_inputs(
         has_sst_with_blob_refs |= opened.has_blob_refs;
         files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
     }
-    if !ia_metas.blob_tables.is_empty() {
+    if !streamed_metas.blob_tables.is_empty() {
         let opened = open_blob_tables(
             fetcher,
             segment_size,
-            prefetch_segments,
-            &ia_metas.blob_tables,
+            read_ahead_segments,
+            &streamed_metas.blob_tables,
             opts,
         )
         .await?;
@@ -434,7 +436,7 @@ pub async fn open_inputs(
         max_blob_block = opened.max_block;
         files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
     }
-    Ok(Some(IaInputs {
+    Ok(Some(StreamedInputs {
         files,
         max_prefetched_bytes,
         max_sst_block_uncompressed,
@@ -448,7 +450,7 @@ pub async fn open_inputs(
 /// Reports ids that arrived with no `FileMeta` at all, which is the only signal
 /// that a request-building site missed its `input_files` entry: the id silently
 /// degrades to a whole-file download. Ids that carry a `FileMeta` but fail
-/// `can_use_ia_for_compaction`, such as a legacy `table_meta_off == 0`, are
+/// `can_stream_for_compaction`, such as a legacy `table_meta_off == 0`, are
 /// expected here and not reported.
 fn warn_ids_without_input_meta(ids_without_meta: &[u64]) {
     if !ids_without_meta.is_empty() {
@@ -458,17 +460,20 @@ fn warn_ids_without_input_meta(ids_without_meta: &[u64]) {
 }
 
 /// The most bytes one read stream holds at once. Its `PrefetchBuffer` keeps
-/// the segment being read and the next `prefetch_segments`, a window that
+/// the segment being read and the next `read_ahead_segments`, a window that
 /// slides forward over consecutive segments, so the heaviest run of
-/// `prefetch_segments + 1` consecutive segments bounds it. A hot key's old
+/// `read_ahead_segments + 1` consecutive segments bounds it. A hot key's old
 /// block is one segment as large as the block, and counts once per window:
 /// with 2, segments of 4, 4, 1600, 4, 4, 1600 MiB give 1608 MiB.
-fn max_consecutive_segments_bytes(segments: &[FileSegmentIdent], prefetch_segments: usize) -> u64 {
+fn max_consecutive_segments_bytes(
+    segments: &[FileSegmentIdent],
+    read_ahead_segments: usize,
+) -> u64 {
     let sizes: Vec<u64> = segments.iter().map(|s| s.size()).collect();
     // `windows` yields nothing when the stream is shorter than one window, and
     // then every segment is resident at once.
     sizes
-        .windows(prefetch_segments + 1)
+        .windows(read_ahead_segments + 1)
         .map(|window| window.iter().sum())
         .max()
         .unwrap_or_else(|| sizes.iter().sum())
@@ -480,7 +485,7 @@ fn max_consecutive_segments_bytes(segments: &[FileSegmentIdent], prefetch_segmen
 async fn open_sst_level(
     fetcher: &SegmentFetcher,
     segment_size: u64,
-    prefetch_segments: usize,
+    read_ahead_segments: usize,
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
 ) -> Result<Option<Opened>> {
@@ -492,7 +497,7 @@ async fn open_sst_level(
         .find(|(_, meta)| meta.file_type != FileType::Sst)
     {
         return Err(Error::IaMgr(format!(
-            "prefetch: IA compaction supports SST inputs only, but file {file_id} is {:?}",
+            "prefetch: streaming supports SST inputs only, but file {file_id} is {:?}",
             file_meta.file_type
         )));
     }
@@ -529,7 +534,7 @@ async fn open_sst_level(
         tails.push((*file_id, meta_off, meta, new_region_end));
     }
     let (files, max_prefetched_bytes) =
-        sst_level_files(fetcher, prefetch_segments, new_region, old_region, tails);
+        sst_level_files(fetcher, read_ahead_segments, new_region, old_region, tails);
     Ok(Some(Opened {
         files,
         max_prefetched_bytes,
@@ -559,7 +564,7 @@ impl RegionSegments {
 /// region end. Returns the files and both buffers' largest segments sum.
 fn sst_level_files(
     fetcher: &SegmentFetcher,
-    prefetch_segments: usize,
+    read_ahead_segments: usize,
     new_region: RegionSegments,
     old_region: RegionSegments,
     tails: Vec<(u64, u64, Bytes, u64)>,
@@ -567,12 +572,12 @@ fn sst_level_files(
     // The shared boundary segment counts in both buffers: each holds its own
     // copy of it.
     let max_prefetched_bytes =
-        max_consecutive_segments_bytes(&new_region.segments, prefetch_segments)
-            + max_consecutive_segments_bytes(&old_region.segments, prefetch_segments);
+        max_consecutive_segments_bytes(&new_region.segments, read_ahead_segments)
+            + max_consecutive_segments_bytes(&old_region.segments, read_ahead_segments);
     let new_buffer = Arc::new(Mutex::new(PrefetchBuffer::new(
         new_region.segments,
         new_region.ranges,
-        prefetch_segments,
+        read_ahead_segments,
         FileType::Sst,
         fetcher.clone(),
     )));
@@ -581,7 +586,7 @@ fn sst_level_files(
         Arc::new(Mutex::new(PrefetchBuffer::new(
             old_region.segments,
             old_region.ranges,
-            prefetch_segments,
+            read_ahead_segments,
             FileType::Sst,
             fetcher.clone(),
         )))
@@ -609,7 +614,7 @@ fn sst_level_files(
 async fn open_blob_tables(
     fetcher: &SegmentFetcher,
     segment_size: u64,
-    prefetch_segments: usize,
+    read_ahead_segments: usize,
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
 ) -> Result<Opened> {
@@ -620,7 +625,7 @@ async fn open_blob_tables(
         .find(|(_, meta)| meta.file_type != FileType::Blob)
     {
         return Err(Error::IaMgr(format!(
-            "prefetch: IA compaction supports Blob inputs only here, but file {file_id} \
+            "prefetch: streaming supports Blob inputs only here, but file {file_id} \
              is {:?}",
             file_meta.file_type
         )));
@@ -656,13 +661,13 @@ async fn open_blob_tables(
         let mut segments = vec![];
         let mut ranges = HashMap::new();
         push_segments(*file_id, &layout.offsets, &mut segments, &mut ranges);
-        max_prefetched_bytes += max_consecutive_segments_bytes(&segments, prefetch_segments);
+        max_prefetched_bytes += max_consecutive_segments_bytes(&segments, read_ahead_segments);
         let size = meta_off + meta.len() as u64;
         opened.push(Arc::new(PrefetchedFile {
             buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
                 segments,
                 ranges,
-                prefetch_segments,
+                read_ahead_segments,
                 FileType::Blob,
                 fetcher.clone(),
             )))],
@@ -815,7 +820,7 @@ fn push_segments(
     ranges.insert(file_id, start..segments.len());
 }
 
-/// One IA compaction input. The data region comes from the prefetch
+/// One streamed compaction input. The data region comes from the prefetch
 /// window; the meta tail was downloaded when the file was opened, which is what
 /// lets the synchronous footer, index and filter reads work unchanged.
 pub struct PrefetchedFile {
@@ -856,19 +861,19 @@ impl File for PrefetchedFile {
         false
     }
 
-    /// Reaching a sync read means an iterator took the sync path over an IA
-    /// input. That is a bug, not a slow path, so do not block on the runtime
-    /// here.
+    /// Reaching a sync read means an iterator took the sync path over a
+    /// streamed input. That is a bug, not a slow path, so do not block on
+    /// the runtime here.
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
         Err(Error::IaMgr(format!(
-            "prefetch: sync read on IA input {}: offset {off}, length {length}",
+            "prefetch: sync read on streamed input {}: offset {off}, length {length}",
             self.file_id
         )))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         Err(Error::IaMgr(format!(
-            "prefetch: sync read_at on IA input {}: offset {offset}, length {}",
+            "prefetch: sync read_at on streamed input {}: offset {offset}, length {}",
             self.file_id,
             buf.len()
         )))
@@ -901,15 +906,15 @@ impl File for PrefetchedFile {
     }
 
     fn mmap(&self) -> Result<MmapData> {
-        unimplemented!("IA compaction inputs are never mmapped")
+        unimplemented!("streamed compaction inputs are never mmapped")
     }
 
     fn mmap2(&self) -> Result<Bytes> {
-        unimplemented!("IA compaction inputs are never mmapped")
+        unimplemented!("streamed compaction inputs are never mmapped")
     }
 
     async fn mmap_range(&self, _offset: u64, _length: usize) -> Result<(Bytes, FileMmapGuard)> {
-        unimplemented!("IA compaction inputs are never mmapped")
+        unimplemented!("streamed compaction inputs are never mmapped")
     }
 
     fn storage_class(&self) -> StorageClass {
@@ -931,7 +936,7 @@ pub(crate) fn new_segment_fetcher_for_test(fs: Arc<dyn Dfs>) -> SegmentFetcher {
 
 /// Serializes tests that assert on the process-global prefetch metrics.
 /// Every test that reads or bumps those counters must hold it, in this module
-/// and in the IA-compaction tests, or delta assertions race.
+/// and in the streaming compaction tests, or delta assertions race.
 #[cfg(test)]
 pub(crate) fn metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -979,12 +984,12 @@ mod tests {
         (segments, ranges)
     }
 
-    fn buffer_with(prefetch_segments: usize, segment_fetcher: SegmentFetcher) -> PrefetchBuffer {
+    fn buffer_with(read_ahead_segments: usize, segment_fetcher: SegmentFetcher) -> PrefetchBuffer {
         let (segments, ranges) = four_segments();
         PrefetchBuffer::new(
             segments,
             ranges,
-            prefetch_segments,
+            read_ahead_segments,
             FileType::Sst,
             segment_fetcher,
         )
@@ -1212,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn test_ia_sstable_iterates_fully_via_async_path() {
+    fn test_streamed_sstable_iterates_fully_via_async_path() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fs = Arc::new(InMemFs::new());
@@ -1260,7 +1265,7 @@ mod tests {
             .files
             .pop()
             .unwrap();
-            assert!(!file.is_sync(), "IA inputs must route to async reads");
+            assert!(!file.is_sync(), "streamed inputs must route to async reads");
 
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
             let mut iter = table.new_iterator(false, false);

@@ -28,7 +28,7 @@ use hyper::{
 use kvengine::{
     CURRENT_COMPACTOR_VERSION, CompactionCtx, CompactionRequest, CompactionType,
     INCOMPATIBLE_COMPACTOR_ERROR_CODE, IdAllocator, SCHEMA_OUT_OF_DATE_ERROR_CODE, SnapAccess,
-    compaction::prefetch::{IaInputs, SegmentFetcher, open_inputs},
+    compaction::prefetch::{SegmentFetcher, StreamedInputs, open_inputs},
     context::{IaCtx, MetaFileCacheWeighter, PrepareType, SnapCtx},
     dfs,
     dfs::{DFS_REMOTE_CACHE_ADDR_HEADER, Dfs},
@@ -336,27 +336,27 @@ async fn handle_compaction_internal(
     resp
 }
 
-/// Decides whether a compaction reads its inputs through IA. `Err` carries why
-/// not, or `None` when the feature is off or the shape never has IA inputs,
-/// which is not counted. `open_inputs` can still fall back for a file before
-/// `old_kv_size`.
+/// Decides whether a compaction reads its inputs by segment. `Err` carries why
+/// not, or `None` when the feature is off or the shape never has streamed
+/// inputs, which is not counted. `open_inputs` can still fall back for a file
+/// before `old_kv_size`.
 fn pick_segment_fetcher(
     comp_req: &CompactionRequest,
     streaming_config: &CompactionStreamingConfig,
     segment_fetcher: &SegmentFetcher,
 ) -> Result<SegmentFetcher, Option<StreamingDecision>> {
-    let can_use_ia = matches!(
+    let can_stream = matches!(
         comp_req.compaction_tp,
         CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
     );
-    if streaming_config.read_ahead_segments == 0 || !can_use_ia {
+    if streaming_config.read_ahead_segments == 0 || !can_stream {
         return Err(None);
     }
     // See `min_input_size` for why small requests read whole.
     if comp_req.input_size < streaming_config.min_input_size.0 {
         return Err(Some(StreamingDecision::below_min_input_size));
     }
-    if comp_req.ia_input_metas().is_empty() {
+    if comp_req.streamed_input_metas().is_empty() {
         return Err(Some(StreamingDecision::no_streamable_input));
     }
     Ok(segment_fetcher.clone())
@@ -371,7 +371,7 @@ fn acquire_compaction_memory(
     stage: RemoteCompactMemoryLimitStage,
     tag: &str,
 ) -> Result<MemoryLimiterGuard, hyper::Response<hyper::Body>> {
-    // The lower bound is the smaller of the IA and the whole-read figure,
+    // The lower bound is the smaller of the streaming and the whole-read figure,
     // so `total` never drops below `held`; saturating guards a regression.
     let request_size = total.saturating_sub(held);
     memory_limiter
@@ -393,33 +393,33 @@ fn acquire_compaction_memory(
         })
 }
 
-/// What a compaction reserves once it knows whether it has IA inputs. An IA
-/// request keeps its measured figure even above `input_size * 2`, because that
-/// figure sizes what its output builder holds and the 2x does not. Clamped to
-/// the limiter's capacity, so an oversized request runs alone on an idle pod
-/// instead of being refused on every retry. If it then outgrows the pod, the
-/// OOM is the accepted cost: never compacting the range is worse.
+/// What a compaction reserves once it knows whether it has streamed inputs. A
+/// streaming request keeps its measured figure even above `input_size * 2`,
+/// because that figure sizes what its output builder holds and the 2x does not.
+/// Clamped to the limiter's capacity, so an oversized request runs alone on an
+/// idle pod instead of being refused on every retry. If it then outgrows the
+/// pod, the OOM is the accepted cost: never compacting the range is worse.
 fn compaction_reservation(
     comp_req: &CompactionRequest,
     max_inflight_upload_size: u64,
-    ia_inputs: Option<&IaInputs>,
+    streamed_inputs: Option<&StreamedInputs>,
     limiter_capacity: u64,
 ) -> u64 {
-    let size = comp_req.estimated_peak_memory(max_inflight_upload_size, ia_inputs);
-    if ia_inputs.is_some() {
+    let size = comp_req.estimated_peak_memory(max_inflight_upload_size, streamed_inputs);
+    if streamed_inputs.is_some() {
         size.min(limiter_capacity)
     } else {
         size
     }
 }
 
-/// Reserves the compaction's memory and opens its IA inputs. The lower
+/// Reserves the compaction's memory and opens its streamed inputs. The lower
 /// bound comes first, so a full pod answers 503 before downloading any meta
 /// tail; the measured figure follows once the inputs are open.
 async fn reserve_memory_and_open_inputs(
     ctx: &Context,
     comp_req: &CompactionRequest,
-) -> Result<(Option<IaInputs>, [MemoryLimiterGuard; 2]), hyper::Response<hyper::Body>> {
+) -> Result<(Option<StreamedInputs>, [MemoryLimiterGuard; 2]), hyper::Response<hyper::Body>> {
     let tag = comp_req.get_tag();
     let picked = pick_segment_fetcher(
         comp_req,
@@ -431,7 +431,7 @@ async fn reserve_memory_and_open_inputs(
         Err(reason) => (None, reason),
     };
     let max_inflight_upload_size = ctx.config.compaction_limiter.max_inflight_upload_size.0;
-    let unmeasured = segment_fetcher.is_some().then(IaInputs::unmeasured);
+    let unmeasured = segment_fetcher.is_some().then(StreamedInputs::unmeasured);
     let capacity = ctx.memory_limiter.capacity();
     // Neither outcome reserves less: a fallback takes `input_size * 2`.
     let lower_bound = compaction_reservation(
@@ -451,12 +451,12 @@ async fn reserve_memory_and_open_inputs(
 
     // Opened here rather than inside the compaction so the reservation can
     // measure the real segment and block sizes.
-    let ia_inputs = match segment_fetcher {
+    let streamed_inputs = match segment_fetcher {
         Some(fetcher) => {
             let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
-            let prefetch_segments = ctx.config.compaction_streaming.read_ahead_segments;
+            let read_ahead_segments = ctx.config.compaction_streaming.read_ahead_segments;
             let segment_size = ctx.config.ia.segment_size as u64;
-            let inputs = open_inputs(&fetcher, segment_size, prefetch_segments, comp_req, opts)
+            let inputs = open_inputs(&fetcher, segment_size, read_ahead_segments, comp_req, opts)
                 .await
                 .map_err(|e| {
                     error!("failed to open compaction inputs"; "tag" => &tag, "err" => %e);
@@ -477,11 +477,11 @@ async fn reserve_memory_and_open_inputs(
     let measured = compaction_reservation(
         comp_req,
         max_inflight_upload_size,
-        ia_inputs.as_ref(),
+        streamed_inputs.as_ref(),
         capacity,
     );
-    // An IA figure at exactly the capacity is the clamp's.
-    if ia_inputs.is_some() && measured == capacity {
+    // A streaming figure at exactly the capacity is the clamp's.
+    if streamed_inputs.is_some() && measured == capacity {
         decision = Some(StreamingDecision::streamed_clamped);
     }
     let measured_guard = acquire_compaction_memory(
@@ -497,7 +497,7 @@ async fn reserve_memory_and_open_inputs(
             .get(decision)
             .inc();
     }
-    Ok((ia_inputs, [lower_bound_guard, measured_guard]))
+    Ok((streamed_inputs, [lower_bound_guard, measured_guard]))
 }
 
 /// Execute a remote compaction request submitted by a tikv node.
@@ -556,7 +556,7 @@ async fn execute_remote_compaction(
             None
         };
 
-    let (ia_inputs, mem_limiter_guards) =
+    let (streamed_inputs, mem_limiter_guards) =
         match reserve_memory_and_open_inputs(&ctx, &comp_req).await {
             Ok(admitted) => admitted,
             Err(resp) => return Ok(resp),
@@ -610,7 +610,7 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
-        ia_inputs,
+        streamed_inputs,
         max_inflight_upload_size,
     };
 
@@ -1598,11 +1598,11 @@ mod tests {
         assert_eq!(req.get_data(), &[0xff]);
     }
 
-    /// An IA request measured above `input_size * 2` keeps its figure: it
+    /// A streaming request measured above `input_size * 2` keeps its figure: it
     /// is what the output builder holds for a hot row's old versions. The clamp
     /// keeps it admissible on an idle pod instead of refused on every retry.
     #[test]
-    fn test_ia_reservation_keeps_its_measure_up_to_the_limiter_capacity() {
+    fn test_streamed_reservation_keeps_its_measure_up_to_the_limiter_capacity() {
         let input = ReadableSize::mb(200).0;
         let upload_cap = ReadableSize::mb(64).0;
         let req = CompactionRequest {
@@ -1610,7 +1610,7 @@ mod tests {
             compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
             ..Default::default()
         };
-        let mut inputs = IaInputs::unmeasured();
+        let mut inputs = StreamedInputs::unmeasured();
         inputs.max_sst_block_uncompressed = ReadableSize::gb(1).0;
         let measured = req.estimated_peak_memory(upload_cap, Some(&inputs));
         assert!(measured > input * 2);
@@ -1627,12 +1627,12 @@ mod tests {
         assert_eq!(
             compaction_reservation(&req, upload_cap, None, capacity),
             input * 2,
-            "a request without IA inputs keeps today's figure"
+            "a request without streamed inputs keeps today's figure"
         );
     }
 
-    /// Shapes that never have IA inputs, and pools with the feature off, are
-    /// not counted; the rest name why they read whole.
+    /// Shapes that never have streamed inputs, and pools with the feature off,
+    /// are not counted; the rest name why they read whole.
     #[test]
     fn test_pick_segment_fetcher_names_why_a_request_reads_whole() {
         let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);

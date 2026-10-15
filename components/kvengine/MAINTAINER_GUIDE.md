@@ -1042,17 +1042,19 @@ Why:
 - `trim_over_bound` removes data outside shard range.
 - Both are implemented as specialized compactions to keep metadata consistent.
 
-### 16.6 IA Compaction Inputs (`compaction/prefetch.rs`)
+### 16.6 Compaction Input Streaming (`compaction/prefetch.rs`)
 
-- A remote L0, L1Plus or Major compaction reads its L1+ SSTs and blob tables
-  by IA segment instead of whole; L0 tables and in-place rewrites load whole.
-- `CompactionRequest::ia_input_metas()` is the one list of IA inputs. The
+- With `[compaction-streaming] read-ahead-segments` above 0, a remote L0,
+  L1Plus or Major compaction reads its L1+ SSTs and blob tables by segment,
+  using IA's segment layout but no IA cache, instead of downloading them
+  whole; L0 tables and in-place rewrites load whole.
+- `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
   worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
   the MemoryLimiter reserves and what compaction reads cannot disagree.
 - Each read stream (one level's data blocks, its old-version data blocks, or
   one blob table) has one `PrefetchBuffer` whose cursor only moves forward.
   A failed segment read on an SST input panics, as on the online IA read path.
-- An IA compaction reserves `estimated_peak_memory`, sized from the inputs'
+- A streaming compaction reserves `estimated_peak_memory`, sized from the inputs'
   meta tails; any other compaction reserves `input_size * 2`. A key's
   old-version block is bounded by the SST property `old_kv_size`, so an input
   written before it makes the request read whole. With blob refs in the
@@ -1063,10 +1065,10 @@ Why:
 
 Why:
 
-- Memory per compaction follows the prefetch windows and the output instead
+- Memory per compaction follows the read-ahead windows and the output instead
   of the input size.
 - `old_kv_size` counts blob refs at the blob's length, which L0 and L1Plus
-  never read; capping at the pre-IA figure keeps no case below it.
+  never read; capping at the pre-streaming figure keeps no case below it.
 
 ## 17. Columnar Pipeline And Schema Files
 

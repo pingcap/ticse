@@ -667,7 +667,7 @@ impl SsTableCore {
         fill_cache: bool,
     ) -> Result<Bytes> {
         // A sync-backed table must never reach `File::read_async`. Routing it
-        // here lets one async iterator walk mixed inputs — an IA-read L1
+        // here lets one async iterator walk mixed inputs — a streamed L1
         // beside a whole-file L0 — which async seek and rewind need.
         if self.file.is_sync() {
             return self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache);

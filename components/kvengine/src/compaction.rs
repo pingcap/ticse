@@ -61,7 +61,7 @@ use crate::{
         RemoteCompaction, RemoteCompactorIsBusy, TableError,
     },
     Iterator, LOCK_CF, WRITE_CF,
-    compaction::prefetch::IaInputs,
+    compaction::prefetch::StreamedInputs,
     dfs,
     dfs::FileType,
     metrics::{
@@ -501,8 +501,8 @@ impl CompactionClient {
             local_dirs: self.local_dirs.clone(),
             for_restore: self.for_restore,
             columnar_meta_cache: self.columnar_meta_cache.clone(),
-            // The server-side local-compact fallback never reads its inputs through IA.
-            ia_inputs: None,
+            // The server-side local-compact fallback never reads its inputs by segment.
+            streamed_inputs: None,
             // Uploads happen on this path too, and it is the most
             // OOM-sensitive one, so a 0 that serialized them would be worse
             // here than anywhere else.
@@ -677,9 +677,9 @@ pub struct CompactionRequest {
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
 
-    /// Per-input-file metadata the worker uses to route each id between an IA
-    /// `PrefetchedFile` and a whole-file `InMemFile`. Empty from a server that
-    /// does not send it, which degrades to whole-file reads.
+    /// Per-input-file metadata the worker uses to route each id between a
+    /// streamed `PrefetchedFile` and a whole-file `InMemFile`. Empty from a
+    /// server that does not send it, which degrades to whole-file reads.
     pub input_files: HashMap<u64, FileMeta>,
     /// The threshold of the `blob_eligible_inline_size` property recorded in
     /// output WRITE_CF SSTs. `None` from older requesters leaves the property
@@ -742,7 +742,7 @@ impl CompactionRequest {
         ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default()
     }
 
-    /// Every input id the compactor may read through IA must carry a
+    /// Every input id the compactor may read by segment must carry a
     /// `FileMeta` with the table's real level. A request-building site that
     /// gets either wrong costs no error of its own — the file is silently read
     /// whole — so this runs under every debug build that compacts.
@@ -800,11 +800,11 @@ impl CompactionRequest {
         );
     }
 
-    /// The inputs this compaction can read through IA, in the groups the merge
+    /// The inputs this compaction can read by segment, in the groups the merge
     /// reads them in. L0 tables are absent: they overlap in key range, so
     /// the merge does not read them in one forward pass. A repeated id is
     /// listed once.
-    pub fn ia_input_metas(&self) -> IaInputMetas {
+    pub fn streamed_input_metas(&self) -> StreamedInputMetas {
         let mut sst_level_ids: Vec<&[u64]> = vec![];
         let mut blob_table_ids: &[u64] = &[];
         match &self.compaction_tp {
@@ -825,7 +825,7 @@ impl CompactionRequest {
         }
         let mut seen_ids = HashSet::new();
         let mut ids_without_meta = vec![];
-        let mut ia_metas = |ids: &[u64]| -> Vec<(u64, FileMeta)> {
+        let mut streamed_metas = |ids: &[u64]| -> Vec<(u64, FileMeta)> {
             ids.iter()
                 .filter(|id| seen_ids.insert(**id))
                 .filter_map(|id| match self.input_files.get(id) {
@@ -835,16 +835,16 @@ impl CompactionRequest {
                         None
                     }
                 })
-                .filter(|(_, file_meta)| file_meta.can_use_ia_for_compaction())
+                .filter(|(_, file_meta)| file_meta.can_stream_for_compaction())
                 .collect()
         };
         let sst_levels = sst_level_ids
             .into_iter()
-            .map(&mut ia_metas)
+            .map(&mut streamed_metas)
             .filter(|files| !files.is_empty())
             .collect();
-        let blob_tables = ia_metas(blob_table_ids);
-        IaInputMetas {
+        let blob_tables = streamed_metas(blob_table_ids);
+        StreamedInputMetas {
             sst_levels,
             blob_tables,
             ids_without_meta,
@@ -853,18 +853,19 @@ impl CompactionRequest {
 
     /// The most memory this compaction holds at once; the worker reserves it
     /// from its memory limiter before running. `None` means every input is
-    /// downloaded whole, which estimates `input_size * 2`. Before the IA inputs
-    /// are opened, `IaInputs::unmeasured()` gives a lower bound. The worker
-    /// caps an IA request's estimate at the limiter capacity.
+    /// downloaded whole, which estimates `input_size * 2`. Before the streamed
+    /// inputs are opened, `StreamedInputs::unmeasured()` gives a lower
+    /// bound. The worker caps a streaming request's estimate at the limiter
+    /// capacity.
     pub fn estimated_peak_memory(
         &self,
         max_inflight_upload_size: u64,
-        ia_inputs: Option<&IaInputs>,
+        streamed_inputs: Option<&StreamedInputs>,
     ) -> u64 {
-        let Some(inputs) = ia_inputs else {
+        let Some(inputs) = streamed_inputs else {
             return self.input_size * 2;
         };
-        // Only these shapes have IA inputs, see `ia_input_metas`.
+        // Only these shapes have streamed inputs, see `streamed_input_metas`.
         let (sst_config, bt_config) = match &self.compaction_tp {
             CompactionType::L0(c) => (&c.sst_config, c.bt_config.as_ref()),
             CompactionType::L1Plus(c) => (&c.sst_config, c.bt_config.as_ref()),
@@ -884,12 +885,14 @@ impl CompactionRequest {
         let largest_output_blob_table =
             bt_config.map_or(0, |c| c.max_blob_table_size as u64 + inputs.max_blob_block);
 
-        // Inputs not read through IA are downloaded whole: once as the file,
+        // Inputs not read by segment are downloaded whole: once as the file,
         // once more in the output builder.
-        let non_ia_read_inputs = 2 * self.input_size.saturating_sub(self.ia_input_metas().size());
-        // The most segment bytes all IA read streams hold at once, computed in
+        let whole_read_inputs = 2 * self
+            .input_size
+            .saturating_sub(self.streamed_input_metas().size());
+        // The most segment bytes all read streams hold at once, computed in
         // `open_inputs` by `max_consecutive_segments_bytes`: each stream's
-        // heaviest `prefetch_segments + 1` consecutive segments, summed over
+        // heaviest `read_ahead_segments + 1` consecutive segments, summed over
         // the streams.
         let prefetch_windows = inputs.max_prefetched_bytes;
         // The output SST is in memory twice: the builder's entries, and the
@@ -916,7 +919,7 @@ impl CompactionRequest {
         let running_uploads =
             max_inflight_upload_size.max(largest_output_sst.max(largest_output_blob_table));
 
-        let estimate = non_ia_read_inputs
+        let estimate = whole_read_inputs
             + prefetch_windows
             + output_sst_copies
             + output_sst_filter
@@ -934,8 +937,8 @@ impl CompactionRequest {
     }
 }
 
-/// What `CompactionRequest::ia_input_metas` returns.
-pub struct IaInputMetas {
+/// What `CompactionRequest::streamed_input_metas` returns.
+pub struct StreamedInputMetas {
     /// One group per SST level. A level's files share one pair of prefetch
     /// buffers, so merging two groups would turn a forward read backward.
     pub sst_levels: Vec<Vec<(u64, FileMeta)>>,
@@ -944,7 +947,7 @@ pub struct IaInputMetas {
     pub ids_without_meta: Vec<u64>,
 }
 
-impl IaInputMetas {
+impl StreamedInputMetas {
     pub fn is_empty(&self) -> bool {
         self.sst_levels.is_empty() && self.blob_tables.is_empty()
     }
@@ -4765,19 +4768,19 @@ impl BoundedDataSet for KeyRange {
     }
 }
 
-/// `ia_inputs` is `Some` only when `tbl_ids` form ONE SST level in key order,
-/// the group `open_inputs` opened them as. Ids it did not open, and every id
-/// when it is `None`, are read whole into an `InMemFile`.
+/// `streamed_inputs` is `Some` only when `tbl_ids` form ONE SST level in key
+/// order, the group `open_inputs` opened them as. Ids it did not open, and
+/// every id when it is `None`, are read whole into an `InMemFile`.
 async fn load_table_files(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
     local_dirs: &[PathBuf],
     for_restore: bool,
-    ia_inputs: Option<&IaInputs>,
+    streamed_inputs: Option<&StreamedInputs>,
 ) -> Result<Vec<Arc<dyn File>>> {
     if local_dirs.is_empty() {
-        return load_table_files_from_dfs(tbl_ids, fs, opts, ia_inputs).await;
+        return load_table_files_from_dfs(tbl_ids, fs, opts, streamed_inputs).await;
     }
 
     let (mut files_loaded, files_failed) =
@@ -4836,11 +4839,11 @@ async fn load_table_files_from_dfs(
     tbl_ids: &[u64],
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
-    ia_inputs: Option<&IaInputs>,
+    streamed_inputs: Option<&StreamedInputs>,
 ) -> Result<Vec<Arc<dyn File>>> {
-    // Route per id: `open_inputs` already decided which ids are IA inputs, so an id
-    // it holds is served from there and the rest are downloaded whole.
-    let ia_file = |id: u64| ia_inputs.and_then(|inputs| inputs.file(id));
+    // Route per id: `open_inputs` already decided which ids are streamed inputs, so
+    // an id it holds is served from there and the rest are downloaded whole.
+    let ia_file = |id: u64| streamed_inputs.and_then(|inputs| inputs.file(id));
     let whole_file_ids: Vec<u64> = tbl_ids
         .iter()
         .copied()
@@ -4940,17 +4943,18 @@ async fn load_blob_tables(
     ctx: &CompactionCtx,
     blob_table_ids: &[u64],
     opts: dfs::Options,
-    ia_inputs: Option<&IaInputs>,
+    streamed_inputs: Option<&StreamedInputs>,
 ) -> Result<HashMap<u64, BlobTable>> {
     let opts = opts.with_type(FileType::Blob);
-    // IA inputs come back from `ia_inputs`; the rest are loaded as before.
+    // streamed inputs come back from `streamed_inputs`; the rest are loaded as
+    // before.
     let files = load_table_files(
         blob_table_ids,
         ctx.dfs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
-        ia_inputs,
+        streamed_inputs,
     )
     .await?;
     let mut blob_tables = HashMap::with_capacity(files.len());
@@ -5043,10 +5047,10 @@ pub struct CompactionCtx {
     pub for_restore: bool,
     pub columnar_meta_cache: ColumnarMetaCache,
 
-    /// The IA inputs, opened by `open_inputs` before admission. `None`
+    /// The streamed inputs, opened by `open_inputs` before admission. `None`
     /// reads every input whole into an `InMemFile`; the worker decides it, so
     /// kvengine carries no threshold of its own.
-    pub ia_inputs: Option<IaInputs>,
+    pub streamed_inputs: Option<StreamedInputs>,
     /// Output bytes one compaction may keep in flight. `compact_for_cf` has no
     /// route to the limiter config, so the cap rides here.
     pub max_inflight_upload_size: u64,
@@ -5107,7 +5111,7 @@ impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
 /// to filter out data matching the operation spec (destroy range, truncate
 /// timestamp, or trim over-bound). Each file is opened, filtered entry by
 /// entry, and written back at the same level — no cross-file merging. Inputs
-/// are read whole, never through IA.
+/// are read whole, never by segment.
 async fn inplace_compact(
     ctx: &CompactionCtx,
     inplace: &InPlaceCompactionCtx,
@@ -7112,7 +7116,7 @@ async fn l0_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    let ia_inputs = ctx.ia_inputs.as_ref();
+    let streamed_inputs = ctx.streamed_inputs.as_ref();
     // L0 tables overlap in key range, so the merge does not read them in one
     // forward pass and a prefetch window would thrash. Read them whole.
     let l0_files = load_table_files(
@@ -7156,7 +7160,7 @@ async fn l0_compact(
             opts,
             ctx.local_dirs.as_ref(),
             ctx.for_restore,
-            ia_inputs,
+            streamed_inputs,
         )
         .await?;
         let mut l1_tbls = files_to_tables(l1_files, ctx.encryption_key.clone());
@@ -7218,14 +7222,14 @@ async fn l1_plus_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    let ia_inputs = ctx.ia_inputs.as_ref();
+    let streamed_inputs = ctx.streamed_inputs.as_ref();
     let upper_files = load_table_files(
         &l1_plus_compaction.upper_level,
         fs.clone(),
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
-        ia_inputs,
+        streamed_inputs,
     )
     .await?;
     let mut upper_tables = files_to_tables(upper_files, ctx.encryption_key.clone());
@@ -7236,7 +7240,7 @@ async fn l1_plus_compact(
         opts,
         ctx.local_dirs.as_ref(),
         ctx.for_restore,
-        ia_inputs,
+        streamed_inputs,
     )
     .await?;
     let mut lower_tables = files_to_tables(lower_files, ctx.encryption_key.clone());
@@ -7294,7 +7298,7 @@ async fn major_compact(
     let req = &ctx.req;
     let fs = &ctx.dfs;
     let opts = dfs::Options::default().with_shard(req.shard_id, req.shard_ver);
-    let ia_inputs = ctx.ia_inputs.as_ref();
+    let streamed_inputs = ctx.streamed_inputs.as_ref();
     let mut ret = pb::MajorCompaction::new();
     // Always load existing blob tables so we can dereference blob refs during
     // compaction. When `bt_config` is None (blob disabled), `compact_for_cf`
@@ -7302,7 +7306,8 @@ async fn major_compact(
     // tables.
     ret.mut_old_blob_tables()
         .extend_from_slice(&major_compaction.blob_tables);
-    let blob_tables = load_blob_tables(ctx, &major_compaction.blob_tables, opts, ia_inputs).await?;
+    let blob_tables =
+        load_blob_tables(ctx, &major_compaction.blob_tables, opts, streamed_inputs).await?;
     // Whole-file for the same reason as in `l0_compact`.
     let l0_files = load_table_files(
         &major_compaction.l0_tables,
@@ -7356,7 +7361,7 @@ async fn major_compact(
                     opts,
                     ctx.local_dirs.as_ref(),
                     ctx.for_restore,
-                    ia_inputs,
+                    streamed_inputs,
                 )
                 .await?;
                 let mut tables = files_to_tables(files, ctx.encryption_key.clone());
@@ -9868,7 +9873,7 @@ mod tests {
 
     /// Builds one WRITE_CF SST on `fs` and attaches it to `req`. Keys are
     /// `(first_row + i) * 2 + key_base` for i in 0..2000, several blocks
-    /// worth, so an IA read crosses segment boundaries. `versions > 1`
+    /// worth, so a segment read crosses segment boundaries. `versions > 1`
     /// adds older versions per key, which populates the old region.
     async fn build_sst_input(
         req: &mut CompactionRequest,
@@ -9973,12 +9978,15 @@ mod tests {
     /// Small enough that the fixtures span several segments per file.
     const TEST_SEGMENT_SIZE: u64 = 4096;
 
-    /// Opens `req`'s IA inputs the way the worker does, and asserts the
+    /// Opens `req`'s streamed inputs the way the worker does, and asserts the
     /// open really downloaded meta tails. Without that the equivalence tests
     /// below could pass because both arms read whole files: a `FileMeta` that
     /// fails `can_use_ia` routes silently to `InMemFile`, and the entries would
     /// of course match.
-    async fn open_inputs_for_test(fs: &Arc<dyn dfs::Dfs>, req: &CompactionRequest) -> IaInputs {
+    async fn open_inputs_for_test(
+        fs: &Arc<dyn dfs::Dfs>,
+        req: &CompactionRequest,
+    ) -> StreamedInputs {
         let meta_downloads_before = ENGINE_COMPACTION_STREAMING_META_SECONDS.get_sample_count();
         let inputs = open_inputs(
             &new_segment_fetcher_for_test(fs.clone()),
@@ -9992,7 +10000,7 @@ mod tests {
         .expect("every input was just built with old_kv_size");
         assert!(
             ENGINE_COMPACTION_STREAMING_META_SECONDS.get_sample_count() > meta_downloads_before,
-            "the IA arm never downloaded a meta tail, so no IA read happened"
+            "the streamed arm never downloaded a meta tail, so no segment read happened"
         );
         inputs
     }
@@ -10000,7 +10008,7 @@ mod tests {
     fn compaction_ctx(
         req: CompactionRequest,
         fs: Arc<dyn dfs::Dfs>,
-        ia_inputs: Option<IaInputs>,
+        streamed_inputs: Option<StreamedInputs>,
     ) -> CompactionCtx {
         CompactionCtx {
             req: Arc::new(req),
@@ -10013,14 +10021,14 @@ mod tests {
             local_dirs: vec![],
             for_restore: false,
             columnar_meta_cache: ColumnarMetaCache::new(0),
-            ia_inputs,
+            streamed_inputs,
             max_inflight_upload_size: DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
         }
     }
 
-    /// One IA-eligible lower-level input, so the per-level walk in
+    /// One streamable lower-level input, so the per-level walk in
     /// `estimated_peak_memory` has a level to find. A `Default` payload has no
-    /// levels at all and could never use IA, which would make the
+    /// levels at all and could never be streamed, which would make the
     /// comparison vacuous.
     fn l1_plus_request(input_size: u64, with_meta: bool) -> CompactionRequest {
         let mut req = CompactionRequest {
@@ -10059,11 +10067,12 @@ mod tests {
         BlobTableBuildOptions::default().max_blob_table_size as u64
     }
 
-    /// A request without IA inputs reads every input whole, as before IA,
-    /// so it reserves what it always did. That 2x is also the slack that
-    /// absorbs an old-version block far larger than its compressed input.
+    /// A request without streamed inputs reads every input whole, as before
+    /// streaming, so it reserves what it always did. That 2x is also the
+    /// slack that absorbs an old-version block far larger than its
+    /// compressed input.
     #[test]
-    fn test_estimated_peak_memory_without_ia_inputs_reserves_double_input() {
+    fn test_estimated_peak_memory_without_streamed_inputs_reserves_double_input() {
         let cap = DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
         for input in [1, ReadableSize::mb(8).0, ReadableSize::gb(1).0] {
             assert_eq!(
@@ -10076,14 +10085,14 @@ mod tests {
     /// `old_kv_size` counts an old blob ref at the blob's full length, which
     /// only a compaction that reads the blobs back holds. With blob refs in
     /// the inputs the estimate stops at `input_size * 2`, what every
-    /// compaction reserved before IA, so no case reserves less than it did
-    /// then. Without blob refs a large old-version block keeps its figure
-    /// (#5205).
+    /// compaction reserved before streaming, so no case reserves less than it
+    /// did then. Without blob refs a large old-version block keeps its
+    /// figure (#5205).
     #[test]
     fn test_estimated_peak_memory_with_blob_refs_stops_at_double_input() {
         const MIB: u64 = 1024 * 1024;
         let cap = DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
-        // Every request reads its one input, id 1, through IA, so only the
+        // Every request reads its one input, id 1, by segment, so only the
         // measured terms can push it past 2x input.
         let request = |compaction_tp, input_size: u64| {
             let mut req = l1_plus_request(input_size, true);
@@ -10109,7 +10118,7 @@ mod tests {
         let l1_plus = || l1_plus_request(1, true).compaction_tp;
         let blob_output = || Some(BlobTableBuildOptions::default());
         let measured = |old_block_mib: u64, has_sst_with_blob_refs| {
-            let mut inputs = IaInputs::unmeasured();
+            let mut inputs = StreamedInputs::unmeasured();
             inputs.max_sst_block_uncompressed = old_block_mib * MIB;
             inputs.has_sst_with_blob_refs = has_sst_with_blob_refs;
             inputs
@@ -10142,7 +10151,7 @@ mod tests {
                 true,
                 true,
             ),
-            // Blob output turned off: the blobs come back inline, as before IA.
+            // Blob output turned off: the blobs come back inline, as before streaming.
             (
                 "major_blob_output_off",
                 request(major(None), 1800 * MIB),
@@ -10151,7 +10160,7 @@ mod tests {
                 true,
             ),
             // Blob refs and a key with many small inline versions in one
-            // input: the same as before IA.
+            // input: the same as before streaming.
             (
                 "blob_refs_beside_a_large_inline_block",
                 request(l1_plus(), 300 * MIB),
@@ -10189,13 +10198,13 @@ mod tests {
         assert!(req.estimated_peak_memory(cap, Some(&measured(0, true))) < req.input_size * 2);
     }
 
-    /// Only the levels a compaction reads through IA leave the whole-read term,
-    /// and an id with no `FileMeta` or an IA-ineligible one stays in it.
+    /// Only the levels a compaction reads by segment leave the whole-read term,
+    /// and an id with no `FileMeta` or an unstreamable one stays in it.
     /// Inputs read whole count twice: resident, and once more in the output
     /// builder, which holds a key's versions from every input until the key
     /// ends.
     #[test]
-    fn test_estimated_peak_memory_charges_non_ia_read_inputs_twice() {
+    fn test_estimated_peak_memory_charges_whole_read_inputs_twice() {
         let cap = DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
         let input = ReadableSize::mb(256).0;
         let s = sst_output_floor();
@@ -10206,7 +10215,7 @@ mod tests {
             ..Default::default()
         };
 
-        // L0: the L1 side is read through IA, the L0 tables are read whole.
+        // L0: the L1 side is read by segment, the L0 tables are read whole.
         let l1_size = ReadableSize::mb(32).0;
         let mut req = CompactionRequest {
             input_size: input,
@@ -10220,14 +10229,14 @@ mod tests {
         req.input_files.insert(2, sst_meta(1, l1_size));
         let expected_l0 = 2 * (input - l1_size) + 2 * s + cap.max(s);
         assert_eq!(
-            req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured())),
+            req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured())),
             expected_l0
         );
         if let CompactionType::L0(c) = &mut req.compaction_tp {
             c.multi_cf_l1_tables[0].push(9);
             c.multi_cf_l1_tables[1].push(10);
         }
-        // LOCK_CF never uses IA.
+        // LOCK_CF is never streamed.
         req.input_files.insert(
             10,
             FileMeta {
@@ -10238,13 +10247,13 @@ mod tests {
             },
         );
         assert_eq!(
-            req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured())),
+            req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured())),
             expected_l0,
-            "an id with no meta and an IA-ineligible one must subtract nothing"
+            "an id with no meta and an unstreamable one must subtract nothing"
         );
 
-        // Major: the ln levels and the blob tables are IA inputs, the L0 tables are
-        // not.
+        // Major: the ln levels and the blob tables are streamed inputs, the L0 tables
+        // are not.
         let mut req = CompactionRequest {
             input_size: input,
             compaction_tp: CompactionType::Major(MajorCompaction {
@@ -10269,7 +10278,7 @@ mod tests {
         );
         let b = blob_output_floor();
         assert_eq!(
-            req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured())),
+            req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured())),
             2 * (input - ReadableSize::mb(24).0) + 2 * s + b + cap.max(s.max(b))
         );
     }
@@ -10287,7 +10296,7 @@ mod tests {
                 compaction_tp,
                 ..Default::default()
             };
-            // An input that would otherwise be an IA input changes nothing here.
+            // An input that would otherwise be a streamed input changes nothing here.
             req.input_files.insert(
                 5,
                 FileMeta {
@@ -10298,7 +10307,7 @@ mod tests {
                 },
             );
             assert_eq!(
-                req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured())),
+                req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured())),
                 input * 2,
                 "{:?}",
                 req.compaction_tp
@@ -10307,7 +10316,7 @@ mod tests {
     }
 
     /// Every `CompactionType` that carries no `sst_config`. A new variant lands
-    /// here or in the three IA shapes, and the monotonicity test is what
+    /// here or in the three streaming shapes, and the monotonicity test is what
     /// notices.
     fn shapes_without_sst_config() -> Vec<CompactionType> {
         vec![
@@ -10324,22 +10333,22 @@ mod tests {
         ]
     }
 
-    /// An IA request has a constant floor: even a one-byte input reserves
+    /// A streaming request has a constant floor: even a one-byte input reserves
     /// 96 MiB of output terms. A pod whose limiter cap sits below that floor
-    /// 503s every IA compaction forever, because `MemoryLimiter` refuses a
-    /// request larger than its cap outright.
+    /// 503s every streaming compaction forever, because `MemoryLimiter` refuses
+    /// a request larger than its cap outright.
     #[test]
     fn test_estimated_peak_memory_floor_fits_the_smallest_pod_budget() {
         use tikv_util::memory::MemoryLimiter;
 
         let floor = l1_plus_request(1, true).estimated_peak_memory(
             DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
-            Some(&IaInputs::unmeasured()),
+            Some(&StreamedInputs::unmeasured()),
         );
         assert_eq!(
             floor,
             2 * sst_output_floor() + DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE,
-            "the one input byte is read through IA, so only the output terms are left"
+            "the one input byte is read by segment, so only the output terms are left"
         );
         assert_eq!(floor, ReadableSize::mb(96).0);
         // Well under the smallest worker pod we run.
@@ -10385,7 +10394,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            async fn open(fs: &Arc<dyn dfs::Dfs>, req: &CompactionRequest) -> Option<IaInputs> {
+            async fn open(
+                fs: &Arc<dyn dfs::Dfs>,
+                req: &CompactionRequest,
+            ) -> Option<StreamedInputs> {
                 let fetcher = new_segment_fetcher_for_test(fs.clone());
                 open_inputs(&fetcher, TEST_SEGMENT_SIZE, 2, req, dfs::Options::default())
                     .await
@@ -10394,7 +10406,7 @@ mod tests {
             let mut req = l1_plus_request_over(&fs, 1, 2, &SstInputFormat::default()).await;
             assert!(
                 open(&fs, &req).await.is_some(),
-                "inputs that carry old_kv_size are read through IA"
+                "inputs that carry old_kv_size are read by segment"
             );
 
             // Rewrite the lower input the way a binary older than the property did.
@@ -10436,10 +10448,10 @@ mod tests {
     #[case::old_region(1, 2, NO_COMPRESSION, false)]
     // Production L1+ files are compressed, and their old regions span files.
     #[case::lz4_multi_file_old_region(2, 2, LZ4_COMPRESSION, false)]
-    // Encrypted blocks are decrypted by their file offset, which an IA read
+    // Encrypted blocks are decrypted by their file offset, which a segment read
     // must hand back unchanged.
     #[case::encrypted_lz4_old_region(2, 2, LZ4_COMPRESSION, true)]
-    fn test_ia_l1_plus_compaction_matches_non_ia(
+    fn test_streamed_l1_plus_compaction_matches_whole_read(
         #[case] files_per_level: usize,
         #[case] versions: u64,
         #[case] compression: u8,
@@ -10453,8 +10465,8 @@ mod tests {
             .unwrap();
         // Owned by the test fn, not the async block: `InMemFs` owns a runtime
         // and dropping one inside `block_on` panics.
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let whole_read_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let streamed_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
             let encryption_key = encrypted.then(|| {
                 EncryptionKey::new(
@@ -10467,54 +10479,69 @@ mod tests {
                 compression,
                 encryption_key: encryption_key.clone(),
             };
-            let non_ia_req =
-                l1_plus_request_over(&non_ia_fs, files_per_level, versions, &format).await;
-            let ia_req = l1_plus_request_over(&ia_fs, files_per_level, versions, &format).await;
+            let whole_read_req =
+                l1_plus_request_over(&whole_read_fs, files_per_level, versions, &format).await;
+            let streamed_req =
+                l1_plus_request_over(&streamed_fs, files_per_level, versions, &format).await;
 
-            let mut non_ia_ctx = compaction_ctx(non_ia_req, non_ia_fs.clone(), None);
-            non_ia_ctx.encryption_key = encryption_key.clone();
-            let non_ia_cs = local_compact(&non_ia_ctx).await.unwrap();
-            let ia_inputs = open_inputs_for_test(&ia_fs, &ia_req).await;
-            let mut ia_ctx = compaction_ctx(ia_req, ia_fs.clone(), Some(ia_inputs));
-            ia_ctx.encryption_key = encryption_key.clone();
-            let ia_cs = local_compact(&ia_ctx).await.unwrap();
+            let mut whole_read_ctx = compaction_ctx(whole_read_req, whole_read_fs.clone(), None);
+            whole_read_ctx.encryption_key = encryption_key.clone();
+            let whole_read_cs = local_compact(&whole_read_ctx).await.unwrap();
+            let streamed_inputs = open_inputs_for_test(&streamed_fs, &streamed_req).await;
+            let mut streamed_ctx =
+                compaction_ctx(streamed_req, streamed_fs.clone(), Some(streamed_inputs));
+            streamed_ctx.encryption_key = encryption_key.clone();
+            let streamed_cs = local_compact(&streamed_ctx).await.unwrap();
             let encryption = || {
                 encryption_key
                     .clone()
                     .map_or(EncryptionState::Disabled, EncryptionState::Ready)
             };
 
-            let non_ia_creates = non_ia_cs.get_compaction().get_table_creates();
-            let ia_creates = ia_cs.get_compaction().get_table_creates();
-            assert!(!non_ia_creates.is_empty(), "compaction produced no output");
+            let whole_read_creates = whole_read_cs.get_compaction().get_table_creates();
+            let streamed_creates = streamed_cs.get_compaction().get_table_creates();
+            assert!(
+                !whole_read_creates.is_empty(),
+                "compaction produced no output"
+            );
             assert_eq!(
-                non_ia_creates.len(),
-                ia_creates.len(),
+                whole_read_creates.len(),
+                streamed_creates.len(),
                 "different number of output ssts"
             );
 
             let mut total_entries = 0;
-            for (non_ia_create, ia_create) in non_ia_creates.iter().zip(ia_creates) {
-                assert_eq!(non_ia_create.get_id(), ia_create.get_id());
-                assert_eq!(non_ia_create.get_level(), ia_create.get_level());
-                assert_eq!(non_ia_create.get_smallest(), ia_create.get_smallest());
-                assert_eq!(non_ia_create.get_biggest(), ia_create.get_biggest());
-                let non_ia_entries =
-                    dump_encrypted_sst(&non_ia_fs, non_ia_create.get_id(), encryption()).await;
-                let ia_entries = dump_encrypted_sst(&ia_fs, ia_create.get_id(), encryption()).await;
+            for (whole_read_create, streamed_create) in
+                whole_read_creates.iter().zip(streamed_creates)
+            {
+                assert_eq!(whole_read_create.get_id(), streamed_create.get_id());
+                assert_eq!(whole_read_create.get_level(), streamed_create.get_level());
                 assert_eq!(
-                    non_ia_entries.len(),
-                    ia_entries.len(),
+                    whole_read_create.get_smallest(),
+                    streamed_create.get_smallest()
+                );
+                assert_eq!(
+                    whole_read_create.get_biggest(),
+                    streamed_create.get_biggest()
+                );
+                let whole_read_entries =
+                    dump_encrypted_sst(&whole_read_fs, whole_read_create.get_id(), encryption())
+                        .await;
+                let streamed_entries =
+                    dump_encrypted_sst(&streamed_fs, streamed_create.get_id(), encryption()).await;
+                assert_eq!(
+                    whole_read_entries.len(),
+                    streamed_entries.len(),
                     "sst {} entry count differs",
-                    non_ia_create.get_id()
+                    whole_read_create.get_id()
                 );
                 assert_eq!(
-                    non_ia_entries,
-                    ia_entries,
+                    whole_read_entries,
+                    streamed_entries,
                     "sst {} differs",
-                    non_ia_create.get_id()
+                    whole_read_create.get_id()
                 );
-                total_entries += non_ia_entries.len();
+                total_entries += whole_read_entries.len();
             }
             // Guard against the comparison passing because both sides read
             // nothing at all.
@@ -10527,86 +10554,106 @@ mod tests {
     }
 
     #[test]
-    fn test_ia_l0_compaction_with_mixed_inputs_matches_non_ia() {
+    fn test_streamed_l0_compaction_with_mixed_inputs_matches_whole_read() {
         let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let whole_read_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let streamed_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let non_ia_req = l0_request_over(&non_ia_fs).await;
-            let ia_req = l0_request_over(&ia_fs).await;
+            let whole_read_req = l0_request_over(&whole_read_fs).await;
+            let streamed_req = l0_request_over(&streamed_fs).await;
 
-            let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None))
-                .await
-                .unwrap();
-            let ia_inputs = open_inputs_for_test(&ia_fs, &ia_req).await;
-            let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(ia_inputs)))
-                .await
-                .unwrap();
+            let whole_read_cs =
+                local_compact(&compaction_ctx(whole_read_req, whole_read_fs.clone(), None))
+                    .await
+                    .unwrap();
+            let streamed_inputs = open_inputs_for_test(&streamed_fs, &streamed_req).await;
+            let streamed_cs = local_compact(&compaction_ctx(
+                streamed_req,
+                streamed_fs.clone(),
+                Some(streamed_inputs),
+            ))
+            .await
+            .unwrap();
 
-            let non_ia_creates = non_ia_cs.get_compaction().get_table_creates();
-            let ia_creates = ia_cs.get_compaction().get_table_creates();
-            assert!(!non_ia_creates.is_empty(), "compaction produced no output");
-            assert_eq!(non_ia_creates.len(), ia_creates.len());
-            for (non_ia_create, ia_create) in non_ia_creates.iter().zip(ia_creates) {
-                assert_eq!(non_ia_create.get_id(), ia_create.get_id());
+            let whole_read_creates = whole_read_cs.get_compaction().get_table_creates();
+            let streamed_creates = streamed_cs.get_compaction().get_table_creates();
+            assert!(
+                !whole_read_creates.is_empty(),
+                "compaction produced no output"
+            );
+            assert_eq!(whole_read_creates.len(), streamed_creates.len());
+            for (whole_read_create, streamed_create) in
+                whole_read_creates.iter().zip(streamed_creates)
+            {
+                assert_eq!(whole_read_create.get_id(), streamed_create.get_id());
                 assert_eq!(
-                    dump_sst(&non_ia_fs, non_ia_create.get_id()).await,
-                    dump_sst(&ia_fs, ia_create.get_id()).await,
+                    dump_sst(&whole_read_fs, whole_read_create.get_id()).await,
+                    dump_sst(&streamed_fs, streamed_create.get_id()).await,
                     "sst {} differs",
-                    non_ia_create.get_id()
+                    whole_read_create.get_id()
                 );
             }
         });
     }
 
     #[test]
-    fn test_ia_major_compaction_with_blob_tables_matches_non_ia() {
+    fn test_streamed_major_compaction_with_blob_tables_matches_whole_read() {
         let _serial = metrics_test_lock();
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
             .build()
             .unwrap();
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let whole_read_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let streamed_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let non_ia_req = major_request_with_blobs(&non_ia_fs, NO_COMPRESSION).await;
-            let ia_req = major_request_with_blobs(&ia_fs, NO_COMPRESSION).await;
+            let whole_read_req = major_request_with_blobs(&whole_read_fs, NO_COMPRESSION).await;
+            let streamed_req = major_request_with_blobs(&streamed_fs, NO_COMPRESSION).await;
 
-            let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None))
-                .await
-                .unwrap();
-            let ia_inputs = open_inputs_for_test(&ia_fs, &ia_req).await;
-            let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(ia_inputs)))
-                .await
-                .unwrap();
+            let whole_read_cs =
+                local_compact(&compaction_ctx(whole_read_req, whole_read_fs.clone(), None))
+                    .await
+                    .unwrap();
+            let streamed_inputs = open_inputs_for_test(&streamed_fs, &streamed_req).await;
+            let streamed_cs = local_compact(&compaction_ctx(
+                streamed_req,
+                streamed_fs.clone(),
+                Some(streamed_inputs),
+            ))
+            .await
+            .unwrap();
 
-            let non_ia_creates = non_ia_cs
+            let whole_read_creates = whole_read_cs
                 .get_major_compaction()
                 .get_sstable_change()
                 .get_table_creates();
-            let ia_creates = ia_cs
+            let streamed_creates = streamed_cs
                 .get_major_compaction()
                 .get_sstable_change()
                 .get_table_creates();
-            assert!(!non_ia_creates.is_empty(), "compaction produced no output");
-            assert_eq!(non_ia_creates.len(), ia_creates.len());
+            assert!(
+                !whole_read_creates.is_empty(),
+                "compaction produced no output"
+            );
+            assert_eq!(whole_read_creates.len(), streamed_creates.len());
             let mut total_entries = 0;
-            for (non_ia_create, ia_create) in non_ia_creates.iter().zip(ia_creates) {
-                assert_eq!(non_ia_create.get_id(), ia_create.get_id());
-                let non_ia_entries = dump_sst(&non_ia_fs, non_ia_create.get_id()).await;
+            for (whole_read_create, streamed_create) in
+                whole_read_creates.iter().zip(streamed_creates)
+            {
+                assert_eq!(whole_read_create.get_id(), streamed_create.get_id());
+                let whole_read_entries = dump_sst(&whole_read_fs, whole_read_create.get_id()).await;
                 assert_eq!(
-                    non_ia_entries,
-                    dump_sst(&ia_fs, ia_create.get_id()).await,
+                    whole_read_entries,
+                    dump_sst(&streamed_fs, streamed_create.get_id()).await,
                     "sst {} differs",
-                    non_ia_create.get_id()
+                    whole_read_create.get_id()
                 );
-                total_entries += non_ia_entries.len();
+                total_entries += whole_read_entries.len();
             }
             assert_eq!(
                 total_entries, 1500,
@@ -10634,12 +10681,13 @@ mod tests {
             let whole_ids: Vec<u64> = whole.iter().map(|f| f.id()).collect();
             assert_eq!(whole_ids, vec![11, 12, 11]);
 
-            let ia_inputs = open_inputs_for_test(&fs, &req).await;
-            let ia = load_table_files_from_dfs(&[11, 12, 11], fs.clone(), opts, Some(&ia_inputs))
-                .await
-                .unwrap();
-            let ia_ids: Vec<u64> = ia.iter().map(|f| f.id()).collect();
-            assert_eq!(ia_ids, vec![11, 12, 11]);
+            let streamed_inputs = open_inputs_for_test(&fs, &req).await;
+            let ia =
+                load_table_files_from_dfs(&[11, 12, 11], fs.clone(), opts, Some(&streamed_inputs))
+                    .await
+                    .unwrap();
+            let streamed_ids: Vec<u64> = ia.iter().map(|f| f.id()).collect();
+            assert_eq!(streamed_ids, vec![11, 12, 11]);
         });
     }
 
@@ -10663,12 +10711,12 @@ mod tests {
             };
             l1_plus.upper_level = vec![11, 11];
 
-            let ia_inputs = open_inputs_for_test(&fs, &req).await;
+            let streamed_inputs = open_inputs_for_test(&fs, &req).await;
             let files = load_table_files_from_dfs(
                 &[11, 11],
                 fs.clone(),
                 dfs::Options::default(),
-                Some(&ia_inputs),
+                Some(&streamed_inputs),
             )
             .await
             .unwrap();
@@ -10786,7 +10834,7 @@ mod tests {
         input_files: &HashMap<u64, FileMeta>,
         upper_level: Vec<u64>,
         lower_level: Vec<u64>,
-    ) -> IaInputs {
+    ) -> StreamedInputs {
         let mut req = empty_compaction_request();
         req.input_files = input_files.clone();
         req.compaction_tp = CompactionType::L1Plus(L1PlusCompaction {
@@ -10848,7 +10896,7 @@ mod tests {
         fs: &Arc<dyn dfs::Dfs>,
         input_files: &HashMap<u64, FileMeta>,
         blob_tables: Vec<u64>,
-    ) -> IaInputs {
+    ) -> StreamedInputs {
         let mut req = empty_compaction_request();
         req.input_files = input_files.clone();
         req.compaction_tp = CompactionType::Major(MajorCompaction {
@@ -11012,7 +11060,7 @@ mod tests {
             // in-flight term, which the cap still wins.
             let req = l1_plus_request(ReadableSize::mb(256).0, true);
             let block_only = |block| {
-                let mut inputs = IaInputs::unmeasured();
+                let mut inputs = StreamedInputs::unmeasured();
                 inputs.max_sst_block_uncompressed = block;
                 inputs
             };
@@ -11055,14 +11103,14 @@ mod tests {
             );
 
             let req = l1_plus_request(ReadableSize::mb(256).0, true);
-            let density_only = |inputs: &IaInputs| {
-                let mut only = IaInputs::unmeasured();
+            let density_only = |inputs: &StreamedInputs| {
+                let mut only = StreamedInputs::unmeasured();
                 only.sst_entries = inputs.sst_entries;
                 only.sst_data_size = inputs.sst_data_size;
                 only
             };
             let cap = DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
-            let without = req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured()));
+            let without = req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured()));
             let dense = req.estimated_peak_memory(cap, Some(&density_only(&many))) - without;
             let sparse = req.estimated_peak_memory(cap, Some(&density_only(&few))) - without;
             assert!(
@@ -11084,20 +11132,28 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let non_ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
-        let ia_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let whole_read_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        let streamed_fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let non_ia_req = major_request_with_blobs(&non_ia_fs, LZ4_COMPRESSION).await;
-            let ia_req = major_request_with_blobs(&ia_fs, LZ4_COMPRESSION).await;
-            let non_ia_cs = local_compact(&compaction_ctx(non_ia_req, non_ia_fs.clone(), None))
-                .await
-                .unwrap();
-            let ia_inputs = open_inputs_for_test(&ia_fs, &ia_req).await;
-            let ia_cs = local_compact(&compaction_ctx(ia_req, ia_fs.clone(), Some(ia_inputs)))
-                .await
-                .unwrap();
+            let whole_read_req = major_request_with_blobs(&whole_read_fs, LZ4_COMPRESSION).await;
+            let streamed_req = major_request_with_blobs(&streamed_fs, LZ4_COMPRESSION).await;
+            let whole_read_cs =
+                local_compact(&compaction_ctx(whole_read_req, whole_read_fs.clone(), None))
+                    .await
+                    .unwrap();
+            let streamed_inputs = open_inputs_for_test(&streamed_fs, &streamed_req).await;
+            let streamed_cs = local_compact(&compaction_ctx(
+                streamed_req,
+                streamed_fs.clone(),
+                Some(streamed_inputs),
+            ))
+            .await
+            .unwrap();
 
-            for (fs, cs) in [(&non_ia_fs, &non_ia_cs), (&ia_fs, &ia_cs)] {
+            for (fs, cs) in [
+                (&whole_read_fs, &whole_read_cs),
+                (&streamed_fs, &streamed_cs),
+            ] {
                 let creates = cs
                     .get_major_compaction()
                     .get_sstable_change()
@@ -11119,9 +11175,9 @@ mod tests {
         });
     }
 
-    /// One IA-eligible L1 SST whose values live in one IA-eligible blob table.
+    /// One streamable L1 SST whose values live in one streamable blob table.
     /// `bt_config: None` makes the compaction inline every blob back into the
-    /// output SSTs, so each entry exercises the IA blob read.
+    /// output SSTs, so each entry exercises the streamed blob read.
     async fn major_request_with_blobs(
         fs: &Arc<dyn dfs::Dfs>,
         compression: u8,
@@ -11142,7 +11198,7 @@ mod tests {
         for i in 0..1500 {
             let key = format!("{:08}", i);
             // Every 100th blob spans more than one 4 KiB segment, so the
-            // IA read has to stitch across segments.
+            // segment read has to stitch across segments.
             let blob = vec![(i % 251) as u8; if i % 100 == 0 { 6000 } else { 120 }];
             let blob_ref = bt_builder
                 .add_blob(InnerKey::from_inner_buf(key.as_bytes()), 0, &blob, None)
@@ -11214,7 +11270,7 @@ mod tests {
         req
     }
 
-    /// One L0 table (whole-file) overlapping two IA-eligible L1 WRITE_CF
+    /// One L0 table (whole-file) overlapping two streamable L1 WRITE_CF
     /// tables.
     async fn l0_request_over(fs: &Arc<dyn dfs::Dfs>) -> CompactionRequest {
         let mut req = empty_compaction_request();
@@ -11293,7 +11349,7 @@ mod tests {
                 "the fixture must measure an entry density"
             );
 
-            let ia_input_size: u64 = req
+            let streamed_input_size: u64 = req
                 .input_files
                 .values()
                 .map(|meta| meta.size_hint_for_download().unwrap())
@@ -11305,7 +11361,12 @@ mod tests {
             let f = 41 * (sst_output_floor() * inputs.sst_entries).div_ceil(inputs.sst_data_size);
             let windows = inputs.max_prefetched_bytes;
             let terms = |cap: u64| {
-                2 * (req.input_size - ia_input_size) + windows + 2 * s + f + b + cap.max(s.max(b))
+                2 * (req.input_size - streamed_input_size)
+                    + windows
+                    + 2 * s
+                    + f
+                    + b
+                    + cap.max(s.max(b))
             };
 
             let cap = DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
@@ -11343,7 +11404,7 @@ mod tests {
         let fs_l0: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         let fs_major: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
         rt.block_on(async {
-            let mut measured = IaInputs::unmeasured();
+            let mut measured = StreamedInputs::unmeasured();
             for (fs, req) in [
                 (
                     &fs_l1,
@@ -11362,7 +11423,7 @@ mod tests {
                     req.compaction_tp
                 );
                 assert!(
-                    req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured()))
+                    req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured()))
                         .min(req.input_size * 2)
                         <= req.estimated_peak_memory(cap, Some(&measured)),
                     "{:?}",
@@ -11378,7 +11439,7 @@ mod tests {
                     ..Default::default()
                 };
                 assert!(
-                    req.estimated_peak_memory(cap, Some(&IaInputs::unmeasured()))
+                    req.estimated_peak_memory(cap, Some(&StreamedInputs::unmeasured()))
                         <= req.estimated_peak_memory(cap, Some(&measured)),
                     "{:?}",
                     req.compaction_tp
@@ -11449,7 +11510,7 @@ mod tests {
         CompactionRequest::default().debug_assert_input_files_match_inputs();
     }
 
-    /// The level is what `can_use_ia_for_compaction` tests, so a wrong one
+    /// The level is what `can_stream_for_compaction` tests, so a wrong one
     /// silently reads an eligible input whole.
     #[cfg(debug_assertions)]
     #[test]
