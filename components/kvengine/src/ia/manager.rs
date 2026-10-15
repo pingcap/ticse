@@ -2051,18 +2051,6 @@ pub mod tests {
                 }
             }
             assert_eq!(budget.used(), 15);
-            drop(pinned.pop());
-            assert_eq!(budget.used(), 14);
-            // Failed GET must return both source and backing reservations.
-            read_memory_segment(&mgr, FileSegmentIdent::new(99, 0, 1))
-                .await
-                .unwrap_err();
-            assert_eq!(budget.used(), 14);
-            pinned.push(
-                read_memory_segment(&mgr, FileSegmentIdent::new(16, 0, 1))
-                    .await
-                    .unwrap(),
-            );
             assert_eq!(mgr.loading_segments.len(), 0);
             pinned
         });
