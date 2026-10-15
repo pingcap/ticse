@@ -4843,11 +4843,11 @@ async fn load_table_files_from_dfs(
 ) -> Result<Vec<Arc<dyn File>>> {
     // Route per id: `open_inputs` already decided which ids are streamed inputs, so
     // an id it holds is served from there and the rest are downloaded whole.
-    let ia_file = |id: u64| streamed_inputs.and_then(|inputs| inputs.file(id));
+    let streamed_file = |id: u64| streamed_inputs.and_then(|inputs| inputs.file(id));
     let whole_file_ids: Vec<u64> = tbl_ids
         .iter()
         .copied()
-        .filter(|id| ia_file(*id).is_none())
+        .filter(|id| streamed_file(*id).is_none())
         .collect();
 
     let mut tasks = Vec::with_capacity(whole_file_ids.len());
@@ -4878,7 +4878,7 @@ async fn load_table_files_from_dfs(
     tbl_ids
         .iter()
         .map(|id| {
-            ia_file(*id)
+            streamed_file(*id)
                 .or_else(|| downloaded.get(id))
                 .cloned()
                 .ok_or_else(|| box_err!("compaction input {} was not loaded", id))
@@ -10682,11 +10682,11 @@ mod tests {
             assert_eq!(whole_ids, vec![11, 12, 11]);
 
             let streamed_inputs = open_inputs_for_test(&fs, &req).await;
-            let ia =
+            let streamed =
                 load_table_files_from_dfs(&[11, 12, 11], fs.clone(), opts, Some(&streamed_inputs))
                     .await
                     .unwrap();
-            let streamed_ids: Vec<u64> = ia.iter().map(|f| f.id()).collect();
+            let streamed_ids: Vec<u64> = streamed.iter().map(|f| f.id()).collect();
             assert_eq!(streamed_ids, vec![11, 12, 11]);
         });
     }

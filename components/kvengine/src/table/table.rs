@@ -682,6 +682,8 @@ pub enum Error {
     EncryptionKeyUnavailable(String),
     #[error("IA manager error: {0}")]
     IaMgr(String),
+    #[error("compaction input streaming error: {0}")]
+    CompactionStreaming(String),
     #[error("Deadline is exceeded: {0}")]
     DeadlineExceeded(String),
     #[error("Corrupted meta pack: {0}")]

@@ -172,18 +172,18 @@ impl PrefetchBuffer {
     /// file is not in this buffer or the offset is past its data region.
     fn segment_index_of(&self, file_id: u64, off: u64) -> Result<usize> {
         let range = self.file_ranges.get(&file_id).cloned().ok_or_else(|| {
-            Error::IaMgr(format!("prefetch: file {file_id} is not in this buffer"))
+            Error::CompactionStreaming(format!("file {file_id} is not in this buffer"))
         })?;
         let slice = &self.segments[range.clone()];
         let pos = search(slice.len(), |i| off < slice[i].end_off);
         if pos == slice.len() {
-            return Err(Error::IaMgr(format!(
-                "prefetch: file {file_id} offset {off} is past its last segment"
+            return Err(Error::CompactionStreaming(format!(
+                "file {file_id} offset {off} is past its last segment"
             )));
         }
         if off < slice[pos].start_off {
-            return Err(Error::IaMgr(format!(
-                "prefetch: file {file_id} offset {off} is before its first segment"
+            return Err(Error::CompactionStreaming(format!(
+                "file {file_id} offset {off} is before its first segment"
             )));
         }
         Ok(range.start + pos)
@@ -209,8 +209,8 @@ impl PrefetchBuffer {
                 ENGINE_COMPACTION_STREAMING_BACKWARD_READ_TOTAL
                     .with_label_values(&[self.ftype.suffix()])
                     .inc();
-                return Err(Error::IaMgr(format!(
-                    "prefetch: backward read on file {file_id}: offset {off} is in segment {:?} \
+                return Err(Error::CompactionStreaming(format!(
+                    "backward read on file {file_id}: offset {off} is in segment {:?} \
                      but the cursor is at {:?}",
                     self.segments[target_index], self.segments[cursor_index]
                 )));
@@ -224,8 +224,8 @@ impl PrefetchBuffer {
         // block or one blob entry, so a read never crosses one. A crossing read
         // means that invariant broke; fail instead of stitching over it.
         if begin + len > segment_data.len() {
-            return Err(Error::IaMgr(format!(
-                "prefetch: file {file_id} read of {len} bytes at {off} crosses a segment boundary"
+            return Err(Error::CompactionStreaming(format!(
+                "file {file_id} read of {len} bytes at {off} crosses a segment boundary"
             )));
         }
         Ok(segment_data.slice(begin..begin + len))
@@ -293,14 +293,14 @@ impl PrefetchBuffer {
             Ok(Ok(data)) => data,
             Ok(Err(err)) => {
                 clear_slot(&mut self.window[slot]);
-                return Err(Error::IaMgr(format!(
-                    "prefetch: fetch of {ident:?} failed: {err}"
+                return Err(Error::CompactionStreaming(format!(
+                    "fetch of {ident:?} failed: {err}"
                 )));
             }
             Err(err) => {
                 clear_slot(&mut self.window[slot]);
-                return Err(Error::IaMgr(format!(
-                    "prefetch: fetch of {ident:?} was cancelled: {err}"
+                return Err(Error::CompactionStreaming(format!(
+                    "fetch of {ident:?} was cancelled: {err}"
                 )));
             }
         };
@@ -496,8 +496,8 @@ async fn open_sst_level(
         .iter()
         .find(|(_, meta)| meta.file_type != FileType::Sst)
     {
-        return Err(Error::IaMgr(format!(
-            "prefetch: streaming supports SST inputs only, but file {file_id} is {:?}",
+        return Err(Error::CompactionStreaming(format!(
+            "streaming supports SST inputs only, but file {file_id} is {:?}",
             file_meta.file_type
         )));
     }
@@ -624,8 +624,8 @@ async fn open_blob_tables(
         .iter()
         .find(|(_, meta)| meta.file_type != FileType::Blob)
     {
-        return Err(Error::IaMgr(format!(
-            "prefetch: streaming supports Blob inputs only here, but file {file_id} \
+        return Err(Error::CompactionStreaming(format!(
+            "streaming supports Blob inputs only here, but file {file_id} \
              is {:?}",
             file_meta.file_type
         )));
@@ -642,13 +642,13 @@ async fn open_blob_tables(
         let mut footer = BlobFooter::default();
         footer.unmarshal(&footer_data);
         if !footer.is_match() {
-            return Err(Error::IaMgr(format!(
-                "prefetch: blob table {file_id} footer not match"
+            return Err(Error::CompactionStreaming(format!(
+                "blob table {file_id} footer not match"
             )));
         }
         if meta_off != footer.index_offset as u64 {
-            return Err(Error::IaMgr(format!(
-                "prefetch: blob table {file_id} meta offset {meta_off} does not match \
+            return Err(Error::CompactionStreaming(format!(
+                "blob table {file_id} meta offset {meta_off} does not match \
                  footer {}",
                 footer.index_offset
             )));
@@ -718,15 +718,15 @@ fn sst_layout(
     let mut footer = sstable::Footer::default();
     footer.unmarshal(&footer_data);
     if !footer.is_match() {
-        return Err(Error::IaMgr(format!(
-            "prefetch: sst {file_id} footer not match"
+        return Err(Error::CompactionStreaming(format!(
+            "sst {file_id} footer not match"
         )));
     }
     // The meta offset comes from the request, and every offset below is read
     // relative to it; a wrong one would underflow instead of failing cleanly.
     if meta_off != footer.meta_offset() as u64 {
-        return Err(Error::IaMgr(format!(
-            "prefetch: sst {file_id} meta offset {meta_off} does not match footer {}",
+        return Err(Error::CompactionStreaming(format!(
+            "sst {file_id} meta offset {meta_off} does not match footer {}",
             footer.meta_offset()
         )));
     }
@@ -865,15 +865,15 @@ impl File for PrefetchedFile {
     /// streamed input. That is a bug, not a slow path, so do not block on
     /// the runtime here.
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
-        Err(Error::IaMgr(format!(
-            "prefetch: sync read on streamed input {}: offset {off}, length {length}",
+        Err(Error::CompactionStreaming(format!(
+            "sync read on streamed input {}: offset {off}, length {length}",
             self.file_id
         )))
     }
 
     fn read_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        Err(Error::IaMgr(format!(
-            "prefetch: sync read_at on streamed input {}: offset {offset}, length {}",
+        Err(Error::CompactionStreaming(format!(
+            "sync read_at on streamed input {}: offset {offset}, length {}",
             self.file_id,
             buf.len()
         )))
@@ -881,8 +881,8 @@ impl File for PrefetchedFile {
 
     fn read_table_meta(&self, off: u64, length: usize) -> Result<Bytes> {
         if off < self.meta_off || off + length as u64 > self.size {
-            return Err(Error::IaMgr(format!(
-                "prefetch: file {} read table meta out of range: offset {off}, length {length}",
+            return Err(Error::CompactionStreaming(format!(
+                "file {} read table meta out of range: offset {off}, length {length}",
                 self.file_id
             )));
         }
@@ -1491,7 +1491,7 @@ mod tests {
             .await
             .err();
             assert!(
-                matches!(&err, Some(Error::IaMgr(msg)) if msg.contains("does not match footer")),
+                matches!(&err, Some(Error::CompactionStreaming(msg)) if msg.contains("does not match footer")),
                 "unexpected result: {:?}",
                 err
             );
@@ -1521,7 +1521,7 @@ mod tests {
             .await
             .err();
             assert!(
-                matches!(&err, Some(Error::IaMgr(msg))
+                matches!(&err, Some(Error::CompactionStreaming(msg))
                     if msg.contains("SST inputs only") && msg.contains("Columnar")),
                 "unexpected result: {:?}",
                 err
