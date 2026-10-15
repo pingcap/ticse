@@ -308,7 +308,7 @@ mod tests {
         assert_eq!(buffer.position(), 18);
         assert_eq!(buffer.bytes(), &base[18..40]);
 
-        assert_eq!(buffer.read_bytes(0).unwrap(), &[]);
+        assert!(buffer.read_bytes(0).unwrap().is_empty());
         assert_eq!(buffer.position(), 18);
         assert_eq!(buffer.bytes(), &base[18..40]);
 
@@ -340,7 +340,7 @@ mod tests {
         // Reset to invalid position
         buffer.set_position(100);
         assert_eq!(buffer.bytes(), &base[40..40]);
-        assert_eq!(buffer.read_bytes(0).unwrap(), &[]);
+        assert!(buffer.read_bytes(0).unwrap().is_empty());
 
         // Read more bytes than available
         buffer.set_position(39);
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(buffer, &base[18..40]);
         assert_eq!(buffer.bytes(), &base[18..40]);
 
-        assert_eq!(buffer.read_bytes(0).unwrap(), &[]);
+        assert!(buffer.read_bytes(0).unwrap().is_empty());
         assert_eq!(buffer, &base[18..40]);
         assert_eq!(buffer.bytes(), &base[18..40]);
 
@@ -382,10 +382,10 @@ mod tests {
         buffer.read_bytes(20).unwrap_err();
 
         buffer.advance(19);
-        assert_eq!(buffer, &[]);
-        assert_eq!(buffer.bytes(), &[]);
+        assert!(buffer.is_empty());
+        assert!(buffer.bytes().is_empty());
 
-        assert_eq!(buffer.read_bytes(0).unwrap(), &[]);
+        assert!(buffer.read_bytes(0).unwrap().is_empty());
         buffer.read_bytes(1).unwrap_err();
     }
 

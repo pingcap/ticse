@@ -149,6 +149,12 @@ pub const INVALID_TRACKER_TOKEN: TrackerToken = TrackerToken(u64::MAX);
 pub struct TrackerToken(u64);
 
 impl TrackerToken {
+    /// Process-local identity, including the reuse sequence, for correlating
+    /// diagnostic events across scheduler and RPC threads.
+    pub fn diagnostic_id(self) -> u64 {
+        self.0
+    }
+
     fn new(shard_id: u32, seq: u32, key: usize) -> TrackerToken {
         debug_assert!(shard_id < SLAB_SHARD_COUNT as u32);
         debug_assert!(seq <= SEQ_BITS_MASK);

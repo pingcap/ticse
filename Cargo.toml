@@ -233,9 +233,10 @@ tantivy = { git = "https://github.com/pingcap/tantivy.git", branch = "cse-0.22.1
 
 # TODO: switch back to a crates.io release after https://github.com/tikv/grpc-rs/pull/679
 # (`EnvBuilder::non_listening` and `ServerBuilder::route_methods`) is released.
-# Keep grpcio and grpcio-sys on the same revision, since both link the gRPC C core.
-grpcio = { git = "https://github.com/hujiatao0/grpc-rs", rev = "b78542032f7f7eabd42bc4457ebc3d51efe2e266" }
-grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs", rev = "b78542032f7f7eabd42bc4457ebc3d51efe2e266" }
+# Temporary diagnostic build: the source bundle contains the instrumented
+# grpc-rs checkout beside this repository, including its patched C-core.
+grpcio = { path = "../grpc-rs" }
+grpcio-sys = { path = "../grpc-rs/grpc-sys" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 procinfo = { git = "https://github.com/tikv/procinfo-rs", rev = "6599eb9dca74229b2c1fcc44118bef7eff127128" }

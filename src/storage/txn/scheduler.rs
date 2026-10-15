@@ -783,6 +783,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            value: get_tls_tracker_token().diagnostic_id(),
+            value2: cmd.ts().into_inner(),
+            ..grpcio::diagnostics::Event::new("scheduler_received")
+        });
         txn_debug!(
             trace_event::types::Category::ReqResp,
             "Scheduler::run_cmd";
@@ -1119,6 +1124,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            value: task.tracker.diagnostic_id(),
+            value2: task.cid,
+            ..grpcio::diagnostics::Event::new("scheduler_enqueued")
+        });
         set_tls_tracker_token(task.tracker);
         set_tls_trace_ctx(task.trace_ctx.clone());
         txn_debug!(
@@ -1133,6 +1143,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
             async move {
+                grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                    value: task.tracker.diagnostic_id(),
+                    value2: task.cid,
+                    ..grpcio::diagnostics::Event::new("scheduler_started")
+                });
                 fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
                     return;
@@ -1159,6 +1174,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     .await
                 {
                     Ok(snapshot) => {
+                        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                            value: task.tracker.diagnostic_id(),
+                            value2: task.cid,
+                            ..grpcio::diagnostics::Event::new("scheduler_snapshot_ready")
+                        });
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
                         let term = snapshot.ext().get_term();
                         let extra_op = snapshot.ext().get_txn_extra_op();

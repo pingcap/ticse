@@ -650,6 +650,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         key: Key,
         start_ts: TimeStamp,
     ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
+        let diagnostic = grpcio::diagnostics::Request::current();
         self.runtime_config.lock_hints().filter(&mut ctx);
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::get entry";
@@ -705,6 +706,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             },
         }
         let request_task = move |mut execution: GetExecution<E>| async move {
+            diagnostic.record("get_started", 0, 0);
             let mut quota_sample = quota_limiter
                 .as_ref()
                 .map(|limiter| limiter.new_sample(true));
@@ -752,6 +754,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             let (snapshot, bypass_locks, access_locks, command_duration) = match snapshot_result {
                 Ok(result) => result,
                 Err(err) => {
+                    diagnostic.record("storage_ready", 0, 0);
                     if defer_read_query {
                         tls_collect_query(
                             ctx.get_region_id(),
@@ -767,6 +770,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 }
             };
             let is_sync = snapshot.is_sync();
+            diagnostic.record("get_snapshot_ready", u64::from(is_sync), 0);
             let stage_snap_recv_ts = Instant::now();
             let value_task = move |nested_stage_scheduled_ts: Option<Instant>| async move {
                 // Borrow the request key so an async Get does not retain a second
@@ -884,6 +888,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     "term" => ctx.get_term(),
                     "result" => ?result.as_ref().map(|v| v.as_ref().map(|val| log_wrappers::Value::value(val)))
                 );
+                diagnostic.record("storage_ready", 0, 0);
                 Ok((
                     result?,
                     KvGetStatistics {

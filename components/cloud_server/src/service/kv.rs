@@ -173,6 +173,9 @@ macro_rules! handle_request {
             let begin_instant = Instant::now_coarse();
             // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
             // That's because there are batch commands, and future_xxx are the common entry for both.
+            let diagnostic = grpcio::diagnostics::Request { call: ctx.diagnostic_id(), request: 0 };
+            let _diagnostic_scope = diagnostic.enter();
+            diagnostic.record("kv_unary_dispatch", 0, 0);
             let resp = $future_name(&self.storage, req);
             let task = async move {
                 let resp = resp.await?;
@@ -881,6 +884,21 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         mut sink: DuplexSink<BatchCommandsResponse>,
     ) {
         forward_duplex!(self.proxy, batch_commands, ctx, stream, sink);
+        let diagnostic_call = ctx.diagnostic_id();
+        if grpcio::diagnostics::enabled() {
+            let stream_id = ctx
+                .request_headers()
+                .iter()
+                .find(|(key, _)| *key == "x-cq-trace-stream")
+                .and_then(|(_, value)| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            grpcio::diagnostics::Request {
+                call: diagnostic_call,
+                request: 0,
+            }
+            .record("stream_bind", stream_id, 0);
+        }
         let (tx, rx) = unbounded(WakePolicy::TillReach(GRPC_MSG_NOTIFY_SIZE));
 
         let ctx = Arc::new(ctx);
@@ -902,6 +920,12 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
             let mut batcher = batch_builder.build(queue, request_ids.len());
             GRPC_REQ_BATCH_COMMANDS_SIZE.observe(requests.len() as f64);
             for (id, req) in request_ids.into_iter().zip(requests) {
+                let diagnostic = grpcio::diagnostics::Request {
+                    call: diagnostic_call,
+                    request: id,
+                };
+                let _diagnostic_scope = diagnostic.enter();
+                diagnostic.record("kv_batch_dispatch", 0, 0);
                 handle_batch_commands_request(&mut batcher, &storage, &copr, &peer, id, req, &tx);
                 if let Some(batch) = batcher.as_mut() {
                     batch.maybe_commit(&storage, &tx);
@@ -923,6 +947,15 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         );
 
         let mut response_retriever = response_retriever.map(move |mut item| {
+            if grpcio::diagnostics::enabled() {
+                for id in item.batch_resp.get_request_ids() {
+                    grpcio::diagnostics::Request {
+                        call: diagnostic_call,
+                        request: *id,
+                    }
+                    .record("response_dequeue", 0, 0);
+                }
+            }
             handle_measures_for_batch_commands(&mut item);
             let mut r = item.batch_resp;
             GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
@@ -1301,8 +1334,13 @@ fn response_batch_commands_request<F, T>(
     MemoryTraceGuard<batch_commands_response::Response>: From<T>,
     F: Future<Output = Result<T, ()>> + Send + 'static,
 {
+    let diagnostic = grpcio::diagnostics::Request {
+        request: id,
+        ..grpcio::diagnostics::Request::current()
+    };
     let task = async move {
         if let Ok(resp) = resp.await {
+            diagnostic.record("response_enqueue", 0, 0);
             let measure = GrpcRequestDuration::new(begin, label, String::default());
             let task = MeasuredSingleResponse::new(id, resp, measure);
             if let Err(e) = tx.send_with(task, WakePolicy::Immediately) {
@@ -1891,6 +1929,13 @@ fn future_get<L: LockManager, F: KvFormat>(
         tracker.metrics.grpc_req_size = req.compute_size() as u64;
     });
     let start = Instant::now();
+    let diagnostic = grpcio::diagnostics::Request::current();
+    diagnostic.record("tracker_bind", tracker.diagnostic_id(), 0);
+    diagnostic.record(
+        "storage_submit",
+        req.get_version(),
+        req.get_context().get_region_id(),
+    );
     let v = storage.get(
         req.take_context(),
         Key::from_raw(req.get_key()),
@@ -1899,6 +1944,7 @@ fn future_get<L: LockManager, F: KvFormat>(
 
     async move {
         let v = v.await;
+        diagnostic.record("storage_result_consumed", 0, 0);
         let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
         if let Some(err) = extract_region_error(&v) {
@@ -2261,16 +2307,29 @@ macro_rules! txn_command_future {
                 tracker.metrics.grpc_req_size = $req.compute_size() as u64;
             });
             let (cb, f) = paired_future_callback();
-            let res = storage.sched_txn_command($req.into(), cb);
+            let diagnostic = grpcio::diagnostics::Request::current();
+            diagnostic.record("tracker_bind", $tracker.diagnostic_id(), 0);
+            diagnostic.record("storage_submit", 0, 0);
+            let callback = Box::new(move |result| {
+                // Record before waking the RPC future, so response scheduling
+                // is not attributed to storage execution.
+                diagnostic.record("storage_ready", 0, 0);
+                cb(result);
+            });
+            let res = storage.sched_txn_command($req.into(), callback);
 
             Box::pin(async move {
                 defer!{{
                     GLOBAL_TRACKERS.remove($tracker);
                 }};
                 let $v = match res {
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        diagnostic.record("storage_submit_error", 0, 0);
+                        Err(e)
+                    },
                     Ok(_) => f.await?,
                 };
+                diagnostic.record("storage_result_consumed", 0, 0);
                 let mut $resp = $resp_ty::default();
                 if let Some(err) = extract_region_error(&$v) {
                     $resp.set_region_error(err);
