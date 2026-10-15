@@ -1081,6 +1081,10 @@ impl ServerCluster {
             }
 
             tikv_worker_conf.compaction_streaming.min_input_size = opts.streaming_min_input_size;
+            // The IA test segment size, so small test inputs still span many
+            // segments.
+            tikv_worker_conf.compaction_streaming.segment_size =
+                ReadableSize(opts.ia_segment_size as u64);
             tikv_worker_conf.compaction_streaming.read_ahead_segments =
                 opts.streaming_read_ahead_segments;
 

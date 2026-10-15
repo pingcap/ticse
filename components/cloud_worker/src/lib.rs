@@ -407,7 +407,8 @@ fn start_server_impl(
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
-    let segment_fetcher = SegmentFetcher::new(dfs.clone(), config.ia.dfs_concurrency);
+    let segment_fetcher =
+        SegmentFetcher::new(dfs.clone(), config.compaction_streaming.dfs_concurrency);
 
     run_local_gc(&config, &ia_ctx, running_ctl.handle());
 
@@ -1025,6 +1026,13 @@ pub struct CompactionStreamingConfig {
     /// compaction more than streaming saves, since a streaming request also
     /// reserves ~96 MiB of fixed output terms.
     pub min_input_size: ReadableSize,
+    /// Bytes per segment, cut at block starts. Default 4 MiB, the size the
+    /// staging runs measured. Kept apart from `[ia] segment-size`, because
+    /// writing any `[ia]` key can turn the IA read cache on.
+    pub segment_size: ReadableSize,
+    /// Segment downloads in flight across all compactions on this worker.
+    /// Default 512, the same as `[ia] dfs-concurrency`.
+    pub dfs_concurrency: usize,
 }
 
 impl Default for CompactionStreamingConfig {
@@ -1032,6 +1040,8 @@ impl Default for CompactionStreamingConfig {
         Self {
             read_ahead_segments: 0,
             min_input_size: ReadableSize::mb(128),
+            segment_size: ReadableSize::mb(4),
+            dfs_concurrency: 512,
         }
     }
 }
@@ -1042,6 +1052,25 @@ impl CompactionStreamingConfig {
         // measurable gain; the cap stops an unreasonably large window.
         if self.read_ahead_segments > 16 {
             return Err("compaction-streaming.read-ahead-segments must be at most 16".into());
+        }
+        if self.read_ahead_segments == 0 {
+            return Ok(());
+        }
+        // Zero permits means `acquire().await` never returns, so every streaming
+        // compaction would hang on its first segment.
+        if self.dfs_concurrency == 0 {
+            return Err(
+                "compaction-streaming.dfs-concurrency must be positive when \
+                        read-ahead-segments is set"
+                    .into(),
+            );
+        }
+        // A zero size cuts zero-length segments, which only a `debug_assert`
+        // would catch.
+        if self.segment_size.0 == 0 {
+            return Err("compaction-streaming.segment-size must be positive when \
+                        read-ahead-segments is set"
+                .into());
         }
         Ok(())
     }
@@ -1286,20 +1315,6 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        // Zero permits means `acquire().await` never returns, so every streaming
-        // compaction would hang on its first segment.
-        if self.compaction_streaming.read_ahead_segments > 0 && self.ia.dfs_concurrency == 0 {
-            return Err("ia.dfs-concurrency must be positive when \
-                        compaction-streaming.read-ahead-segments is set"
-                .into());
-        }
-        // A non-positive size cuts zero-length segments, which only a
-        // `debug_assert` would catch.
-        if self.compaction_streaming.read_ahead_segments > 0 && self.ia.segment_size <= 0 {
-            return Err("ia.segment-size must be positive when \
-                        compaction-streaming.read-ahead-segments is set"
-                .into());
-        }
         Ok(())
     }
 
@@ -1451,13 +1466,13 @@ report-wru = false
         let mut cfg: Config =
             toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
         cfg.validate().unwrap();
-        cfg.ia.dfs_concurrency = 0;
+        cfg.compaction_streaming.dfs_concurrency = 0;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
         // Streaming off: nothing acquires a permit, so zero is harmless.
         let mut cfg = Config::default();
-        cfg.ia.dfs_concurrency = 0;
+        cfg.compaction_streaming.dfs_concurrency = 0;
         cfg.validate().unwrap();
     }
 
@@ -1466,8 +1481,29 @@ report-wru = false
         let mut cfg: Config =
             toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
         cfg.validate().unwrap();
-        cfg.ia.segment_size = 0;
+        cfg.compaction_streaming.segment_size = ReadableSize(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("segment-size"), "unexpected error: {}", err);
+    }
+
+    /// Streaming is configured in its own section: writing any `[ia]` key fills
+    /// in the IA cache caps and can turn the IA read cache on.
+    #[test]
+    fn test_streaming_segment_size_and_dfs_concurrency_are_in_their_own_section() {
+        let mut cfg: Config =
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
+        // 4 MiB is the segment size the staging runs measured.
+        assert_eq!(cfg.compaction_streaming.segment_size, ReadableSize::mb(4));
+        assert_eq!(cfg.compaction_streaming.dfs_concurrency, 512);
+        assert_eq!(cfg.ia, IaConfig::disabled());
+        cfg.validate().unwrap();
+
+        let mut cfg: Config = toml::from_str(
+            "[compaction-streaming]\nread-ahead-segments = 2\nsegment-size = \"8MiB\"\ndfs-concurrency = 64\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.compaction_streaming.segment_size, ReadableSize::mb(8));
+        assert_eq!(cfg.compaction_streaming.dfs_concurrency, 64);
+        cfg.validate().unwrap();
     }
 }

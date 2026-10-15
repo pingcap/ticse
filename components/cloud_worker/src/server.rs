@@ -455,7 +455,7 @@ async fn reserve_memory_and_open_inputs(
         Some(fetcher) => {
             let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
             let read_ahead_segments = ctx.config.compaction_streaming.read_ahead_segments;
-            let segment_size = ctx.config.ia.segment_size as u64;
+            let segment_size = ctx.config.compaction_streaming.segment_size.0;
             let inputs = open_inputs(&fetcher, segment_size, read_ahead_segments, comp_req, opts)
                 .await
                 .map_err(|e| {
@@ -1639,6 +1639,7 @@ mod tests {
         let mut config = CompactionStreamingConfig {
             read_ahead_segments: 2,
             min_input_size: ReadableSize(0),
+            ..Default::default()
         };
         let l1_plus = CompactionRequest {
             compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
