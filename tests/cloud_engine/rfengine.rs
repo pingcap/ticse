@@ -84,7 +84,7 @@ fn test_rfengine_dfs_worker() {
         .unwrap();
     let snapshot_epoch = snapshots
         .iter()
-        .filter_map(|o| parse_delayed_to_epoch_from_snapshot_key(Some(&o.key)))
+        .filter_map(|o| parse_delayed_to_epoch_from_snapshot_key(&o.key))
         .max()
         .unwrap();
     assert!(raft.is_dfs_worker_healthy());
