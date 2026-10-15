@@ -23,38 +23,26 @@ pub struct SegmentMemoryBudget {
 }
 
 impl SegmentMemoryBudget {
-    pub fn new(shared: MemoryLimiter, segment_size: u64) -> Result<Self> {
-        let minimum = segment_size.saturating_mul(2);
-        if shared.capacity() < minimum {
-            return Err(Error::IaMgr(
-                "memory budget cannot hold one segment and its normalization buffer".into(),
-            ));
-        }
+    /// The manager validates that shared capacity covers twice its small queue,
+    /// whose capacity also bounds each admitted read and the configured
+    /// segment.
+    pub fn new(shared: MemoryLimiter, segment_size: u64) -> Self {
+        let minimum = segment_size * 2;
         // Base demand headroom on one configured segment. Idle IO slots do
         // not withhold capacity; active downloads reserve both buffers against
         // the shared counter before GET.
         let headroom = minimum.min(shared.capacity() / 2);
-        Ok(Self {
+        Self {
             retention_limit: shared.capacity() - headroom,
             shared,
             reclaim: tokio::sync::Mutex::new(()),
-        })
+        }
     }
 
     /// Also bounds FIFO metadata when configured queue targets are
     /// overcommitted.
     pub fn retention_limit(&self) -> u64 {
         self.retention_limit
-    }
-
-    pub fn check_read_size(&self, bytes: u64) -> Result<()> {
-        if bytes > self.shared.capacity() / 2 {
-            return Err(Error::SegmentMemoryCapacityExceeded {
-                required: bytes.saturating_mul(2),
-                capacity: self.shared.capacity(),
-            });
-        }
-        Ok(())
     }
 
     /// Reclaim before GET; prefetch skips if admission is unavailable. When
@@ -78,7 +66,6 @@ impl SegmentMemoryBudget {
         };
         let _occupied: Option<MemoryLimiterGuard> = occupy_budget();
         let bytes = ident.size();
-        self.check_read_size(bytes)?;
         // Only this read's source buffer is excluded from the retention
         // waterline. Every previously admitted cache backing (including pending
         // downloads and pinned readers) is still counted, so caching cannot

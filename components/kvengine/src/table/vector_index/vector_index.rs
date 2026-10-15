@@ -1640,29 +1640,10 @@ mod tests {
                 assert!(cache.get(1).is_some());
                 if memory_store {
                     assert!(Arc::ptr_eq(&cache.get(1).unwrap(), &index_data));
-                    for id in 4..=24 {
-                        fs.create(id, Bytes::from_static(b"x"), Options::default())
-                            .await
-                            .unwrap();
-                        for _ in 0..3 {
-                            mgr.get_segment_handle(
-                                FileSegmentIdent::new(id, 0, 1),
-                                FileType::Sst,
-                                None,
-                                true,
-                                true,
-                            )
-                            .await
-                            .unwrap();
-                        }
-                    }
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        while mgr.is_segment_cached(hot) {
-                            tokio::task::yield_now().await;
-                        }
-                    })
-                    .await
-                    .unwrap();
+                    // FIFO lifecycle is covered by IA tests; evict the three
+                    // resident segments here to exercise vector-cache invalidation.
+                    mgr.reclaim_memory(3).await.unwrap();
+                    assert!(!mgr.is_segment_cached(hot));
                     // First access can return the old value while evicting it.
                     let _ = cache.get(1);
                     assert!(cache.get(1).is_none());

@@ -1305,16 +1305,17 @@ impl Config {
             }
             let reservation = self.ia_memory_reservation()?;
             let budget = self.memory_upper_threshold.as_memory_size();
-            if budget > SysQuota::memory_limit_in_bytes()
-                || reservation
-                    .checked_add(self.cop_block_cache_size.0)
-                    .is_none_or(|used| {
-                        budget.saturating_sub(used)
-                            < (self.ia.segment_size as u64).saturating_mul(2)
-                    })
+            if budget > SysQuota::memory_limit_in_bytes() {
+                return Err("memory-upper-threshold exceeds the process memory limit".into());
+            }
+            if reservation
+                .checked_add(self.cop_block_cache_size.0)
+                .is_none_or(|used| {
+                    budget.saturating_sub(used) / 2 < self.ia.mem_cap.as_memory_size()
+                })
             {
                 return Err(
-                    "IA memory store leaves no request budget within memory-upper-threshold".into(),
+                    "IA shared memory budget after cache reservations must be at least twice ia.mem-cap".into(),
                 );
             }
         }
@@ -1440,9 +1441,7 @@ mod tests {
                 .contains("absolute")
         );
         config.ia.disk_cap = ReadableSize::gb(4).into();
-        config.ia.mem_cap = ReadableSize(24 * ReadableSize::gb(1).0 / 10).into();
-        // Queue targets may exceed the actual shared budget, including the
-        // previously rejected 2.4 GiB + 4 GiB configuration.
+        // The main queue target may exceed the actual shared budget.
         config.validate().unwrap();
         let ctx = create_ia_ctx(
             &config,
@@ -1453,14 +1452,18 @@ mod tests {
         .unwrap();
         drop(ctx);
         config.ia.disk_cap = ReadableSize::mb(32).into();
-        config.memory_upper_threshold = ReadableSize::mb(6).into();
+        // Reserve 4 MiB for blocks and 1 MiB for metadata. The remaining
+        // budget must hold two reads as large as the 8 MiB small queue.
+        config.memory_upper_threshold = ReadableSize(ReadableSize::mb(21).0 - 1).into();
         assert!(
             config
                 .validate()
                 .unwrap_err()
                 .to_string()
-                .contains("request budget")
+                .contains("twice ia.mem-cap")
         );
+        config.memory_upper_threshold = ReadableSize::mb(21).into();
+        config.validate().unwrap();
         config.memory_upper_threshold = ReadableSize::mb(128).into();
         config.ia.dynamic_capacity = true;
         assert!(

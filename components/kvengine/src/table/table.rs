@@ -671,10 +671,6 @@ pub enum Error {
     EncryptionKeyUnavailable(String),
     #[error("memory limit exceeded for {0} bytes")]
     MemoryLimitExceeded(u64),
-    /// The source and normalized backing cannot fit even in an empty pool.
-    /// Retrying against the same configured budget cannot make progress.
-    #[error("segment admission requires {required} bytes, exceeding total budget {capacity}")]
-    SegmentMemoryCapacityExceeded { required: u64, capacity: u64 },
     #[error("IA manager error: {0}")]
     IaMgr(String),
     #[error("Deadline is exceeded: {0}")]

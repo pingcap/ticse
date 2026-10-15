@@ -111,7 +111,7 @@ impl IaFile {
         tiny_meta: &TypedTinyMeta,
         from_ia_region: bool,
     ) -> Result<Self> {
-        let file = match fm.file_type {
+        match fm.file_type {
             FileType::Sst => {
                 Self::open_for_sst(id, table_meta_file, mgr, tiny_meta.as_sst(), from_ia_region)
             }
@@ -130,20 +130,7 @@ impl IaFile {
                 "{id} open: file type not supported: {:?}",
                 fm.file_type
             ))),
-        }?;
-        // Oversized blocks cannot make progress by waiting. Fail preparation
-        // before an infallible iterator can start reading this file.
-        let largest_read = if file.ftype == FileType::VectorIndex {
-            file.table_meta_off // Vector mmap loads the complete data section.
-        } else {
-            file.segment_offsets
-                .windows(2)
-                .map(|offsets| offsets[1] - offsets[0])
-                .max()
-                .unwrap_or(0)
-        };
-        file.mgr.check_memory_read_size(largest_read)?;
-        Ok(file)
+        }
     }
 
     pub(crate) fn open_for_sst(

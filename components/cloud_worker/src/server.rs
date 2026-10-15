@@ -1293,10 +1293,7 @@ mod tests {
         for (table_error, retryable) in [
             (kvengine::table::Error::MemoryLimitExceeded(1024), true),
             (
-                kvengine::table::Error::SegmentMemoryCapacityExceeded {
-                    required: 8,
-                    capacity: 6,
-                },
+                kvengine::table::Error::IaMgr("cache item exceeds live memory capacity".into()),
                 false,
             ),
         ] {

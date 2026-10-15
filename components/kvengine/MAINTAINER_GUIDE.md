@@ -1588,8 +1588,10 @@ Why:
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
 - Memory segments share the worker's usage counter through the last reader's
-  release; FIFO eviction alone may not free quota. Retention leaves source/copy
-  headroom for one segment, independent of IO concurrency.
+  release; FIFO eviction alone may not free quota. Startup requires shared
+  capacity >= twice the static small-queue cap, so any admitted read can fit
+  its source and normalized copy. Retention leaves headroom for one configured
+  segment, independent of IO concurrency.
   Prefetch skips under pressure; admitted demand waits for quota until its
   caller cancels it. Resource rejection must stay outside infallible SST
   iterators. RSS pressure rejects new worker requests and bypasses retention
