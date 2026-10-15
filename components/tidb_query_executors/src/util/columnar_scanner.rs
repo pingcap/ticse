@@ -111,7 +111,11 @@ impl ColumnarScanner {
         range
     }
 
-    pub async fn scan(&mut self, scan_rows: usize) -> (LazyBatchColumnVec, Result<bool>) {
+    pub async fn scan(
+        &mut self,
+        scan_rows: usize,
+        eval_ctx: &mut EvalContext,
+    ) -> (LazyBatchColumnVec, Result<bool>) {
         if let Some((start_handle, end_handle)) = self.handle_range.take() {
             if self.reader.get_schema().is_common_handle() {
                 self.reader
@@ -135,7 +139,6 @@ impl ColumnarScanner {
             .unwrap();
         if read_size > 0 {
             let schema = self.reader.get_schema();
-            let mut eval_ctx = EvalContext::default();
             let col_buf = self.block.get_handle_buf();
             let end = col_buf.get_value(read_size - 1);
             self.working_end_handle = end.map(|v| v.to_vec());
@@ -193,8 +196,7 @@ impl ColumnarScanner {
                         for row_idx in 0..read_size {
                             cv.push(column_buf.get_value(row_idx).map(|mut v| {
                                 let u64_val = v.get_u64_le();
-                                Time::from_packed_u64(&mut eval_ctx, u64_val, time_type, fsp)
-                                    .unwrap()
+                                Time::from_packed_u64(eval_ctx, u64_val, time_type, fsp).unwrap()
                             }));
                         }
                     }
