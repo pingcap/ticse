@@ -25,6 +25,11 @@ concurrency:
 env:
   TIKV_IMAGE_REPOSITORY: hub.pingcap.net/sunxiaoguang/serverless/tikv
   TIKV_IMAGE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
+  # GCP staging pulls from Artifact Registry, which Harbor does not mirror.
+  # The AR push stays off until GCP_AR_SA_KEY is set, so repos without the
+  # secret keep the Harbor-only behaviour.
+  GCP_AR_REPOSITORY: us-east4-docker.pkg.dev/gcp-starter-dev-6362/tidbcloud/serverless/tikv
+  GCP_AR_SA_KEY: ${{ secrets.GCP_AR_SA_KEY }}
 
 jobs:
   # Decide whether to run scheduled CD based on the existence of artifact.
@@ -79,6 +84,25 @@ jobs:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
+      - name: Login to GCP Artifact Registry
+        if: ${{ env.GCP_AR_SA_KEY != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: us-east4-docker.pkg.dev
+          username: _json_key
+          password: ${{ secrets.GCP_AR_SA_KEY }}
+      - name: Resolve image tags
+        id: image_tags
+        run: |
+          set -euo pipefail
+          {
+            echo "list<<TAGS_EOF"
+            echo "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
+            if [ -n "${GCP_AR_SA_KEY}" ]; then
+              echo "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
+            fi
+            echo "TAGS_EOF"
+          } >> "${GITHUB_OUTPUT}"
       - name: Build Image Harbor
         uses: docker/build-push-action@v6
         with:
@@ -91,8 +115,7 @@ jobs:
             GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
             GIT_BRANCH=${{ github.ref }}
             GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          tags: |
-            ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-arm64
+          tags: ${{ steps.image_tags.outputs.list }}
   build-amd64:
     name: Build AMD64 Image
     runs-on: [amd64, cd]
@@ -110,6 +133,25 @@ jobs:
           registry: hub.pingcap.net
           username: ${{ secrets.HARBOR_USER }}
           password: ${{ secrets.HARBOR_TOKEN }}
+      - name: Login to GCP Artifact Registry
+        if: ${{ env.GCP_AR_SA_KEY != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: us-east4-docker.pkg.dev
+          username: _json_key
+          password: ${{ secrets.GCP_AR_SA_KEY }}
+      - name: Resolve image tags
+        id: image_tags
+        run: |
+          set -euo pipefail
+          {
+            echo "list<<TAGS_EOF"
+            echo "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64"
+            if [ -n "${GCP_AR_SA_KEY}" ]; then
+              echo "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64"
+            fi
+            echo "TAGS_EOF"
+          } >> "${GITHUB_OUTPUT}"
       - name: Build Image Harbor
         uses: docker/build-push-action@v6
         with:
@@ -122,8 +164,7 @@ jobs:
             GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
             GIT_BRANCH=${{ github.ref }}
             GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          tags: |
-            ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-amd64
+          tags: ${{ steps.image_tags.outputs.list }}
   multi-arch:
     name: Create Multi-Architecture Image
     runs-on: [amd64, cd]
@@ -145,6 +186,22 @@ jobs:
       - name: push-manifest-harbor
         run: |
           docker manifest push "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}"
+      - name: Login to GCP Artifact Registry
+        if: ${{ env.GCP_AR_SA_KEY != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: us-east4-docker.pkg.dev
+          username: _json_key
+          password: ${{ secrets.GCP_AR_SA_KEY }}
+      - name: create-and-push-manifest-gcp-ar
+        if: ${{ env.GCP_AR_SA_KEY != '' }}
+        run: |
+          set -euo pipefail
+          docker manifest rm "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}" || true
+          docker manifest create "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}" \
+          --amend "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64" \
+          --amend "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
+          docker manifest push "${GCP_AR_REPOSITORY}:${TIKV_IMAGE_VERSION}"
       - name: Login to Harbor (keyspace)
         if: ${{ inputs.update_daily_run_image || github.ref == 'refs/heads/cloud-engine' || startsWith(github.ref, 'refs/tags/') }}
         uses: docker/login-action@v3
