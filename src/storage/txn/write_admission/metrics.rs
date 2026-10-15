@@ -2,15 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
 use prometheus::{
-    Counter, CounterVec, GaugeVec, HistogramVec, IntCounter, IntCounterVec, exponential_buckets,
-    register_counter_vec, register_gauge_vec, register_histogram_vec, register_int_counter,
-    register_int_counter_vec,
+    Counter, CounterVec, GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec,
+    exponential_buckets, register_counter_vec, register_gauge_vec, register_histogram,
+    register_histogram_vec, register_int_counter, register_int_counter_vec,
 };
 
 use super::{
@@ -103,6 +103,56 @@ pub fn record_work(work: Work, stage: WorkStage) {
     }
     drop(counters);
     WORK.write().record_new_keyspace(work, stage);
+}
+
+struct DispatchCounters {
+    family: IntCounterVec,
+    keyspaces: BTreeMap<u32, [IntCounter; 2]>,
+    overflow: [IntCounter; 2],
+}
+
+impl DispatchCounters {
+    fn new(family: IntCounterVec) -> Self {
+        Self {
+            overflow: Self::counters(&family, "overflow"),
+            family,
+            keyspaces: BTreeMap::new(),
+        }
+    }
+
+    fn counters(family: &IntCounterVec, tenant: &str) -> [IntCounter; 2] {
+        ["queued", "immediate"].map(|source| family.with_label_values(&[tenant, source]))
+    }
+
+    fn record_new_keyspace(&mut self, id: u32, immediate: bool) {
+        if !self.keyspaces.contains_key(&id) && self.keyspaces.len() < MAX_METRIC_KEYSPACES {
+            self.keyspaces
+                .insert(id, Self::counters(&self.family, &id.to_string()));
+        }
+        self.keyspaces.get(&id).unwrap_or(&self.overflow)[usize::from(immediate)].inc();
+    }
+}
+
+/// Count each measured Auto grant once. A grant is immediate only when its own
+/// submission selected it; another submitter selecting an older head is queued.
+pub fn record_dispatch(id: u32, immediate: bool) {
+    let counters = DISPATCH.read();
+    if let Some(tenant) = counters.keyspaces.get(&id) {
+        tenant[usize::from(immediate)].inc();
+        return;
+    }
+    if counters.keyspaces.len() >= MAX_METRIC_KEYSPACES {
+        counters.overflow[usize::from(immediate)].inc();
+        return;
+    }
+    drop(counters);
+    DISPATCH.write().record_new_keyspace(id, immediate);
+}
+
+/// Timer rounding and executor delay after the chosen background-loop deadline.
+/// This excludes the controller's requested wait, including its 1 ms minimum.
+pub fn record_timer_wakeup(lateness: Duration) {
+    TIMER_WAKEUP_LATENESS.observe(lateness.as_secs_f64());
 }
 
 type LaneCounters = [[Counter; 3]; 2];
@@ -263,6 +313,18 @@ lazy_static! {
             &["keyspace", "path", "stage", "quantity"]
         ).unwrap()
     ));
+    static ref DISPATCH: RwLock<DispatchCounters> = RwLock::new(DispatchCounters::new(
+        register_int_counter_vec!(
+            "tikv_storage_write_admission_dispatch_total",
+            "Measured Auto grants selected within their own submit (immediate) or later (queued); first 128 keyspaces plus overflow",
+            &["keyspace_id", "source"]
+        ).unwrap()
+    ));
+    static ref TIMER_WAKEUP_LATENESS: Histogram = register_histogram!(
+        "tikv_storage_write_admission_timer_wakeup_lateness_seconds",
+        "Background timer resumption after its chosen deadline, only with detailed diagnostics and pending work; excludes the requested wait",
+        vec![0.0, 0.00001, 0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.1]
+    ).unwrap();
     static ref SOURCE: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_source",
         "Source observations: raw WAL/apply age peaks and batching-adjusted WAL pressure peak (seconds), pending batches, WAL busy ratio, LSM ratio, generation and source age (seconds); unavailable values are NaN",
@@ -991,6 +1053,32 @@ mod tests {
         assert_eq!(
             counters.family.collect()[0].get_metric().len(),
             (MAX_METRIC_KEYSPACES + 1) * 24
+        );
+    }
+
+    #[test]
+    fn test_dispatch_counters_separate_sources_with_bounded_keyspace_churn() {
+        let family = IntCounterVec::new(
+            Opts::new("test_dispatch", "test"),
+            &["keyspace_id", "source"],
+        )
+        .unwrap();
+        let mut counters = DispatchCounters::new(family);
+        for tenant in 0..1000 {
+            counters.record_new_keyspace(tenant, true);
+            counters.record_new_keyspace(tenant, false);
+        }
+        assert_eq!(counters.keyspaces.len(), MAX_METRIC_KEYSPACES);
+        for tenant in counters.keyspaces.values() {
+            assert_eq!(tenant[0].get(), 1);
+            assert_eq!(tenant[1].get(), 1);
+        }
+        for counter in &counters.overflow {
+            assert_eq!(counter.get(), 1000 - MAX_METRIC_KEYSPACES as u64);
+        }
+        assert_eq!(
+            counters.family.collect()[0].get_metric().len(),
+            (MAX_METRIC_KEYSPACES + 1) * 2
         );
     }
 }

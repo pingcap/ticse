@@ -10,7 +10,7 @@ mod metrics;
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -24,7 +24,7 @@ use self::controller::{
 pub use self::{
     budget::Config as IoConfig,
     controller::{CostModel, Mode, Rejection, TenantCeilingPolicy},
-    metrics::outcome,
+    metrics::{outcome, record_timer_wakeup},
 };
 
 pub enum Action<T> {
@@ -53,6 +53,9 @@ struct Measured<T> {
     // Snapshot at submission: switching diagnostics must not split a request's
     // offered/admitted/canceled counters across different measurement cohorts.
     diagnostic_work: Option<Work>,
+    // Identify the submitting call without assuming that its poll selects the
+    // request it just enqueued. Unmeasured requests do not consume an ID.
+    submission: u64,
 }
 
 /// Shared state of one scheduler. Pending payloads must not own this scheduler.
@@ -60,6 +63,7 @@ pub struct Admission<T> {
     controller: Mutex<Controller<Measured<T>>>,
     diagnostics: Mutex<metrics::Diagnostics>,
     detailed_diagnostics: AtomicBool,
+    next_submission: AtomicU64,
     mode: AtomicU8,
     pub notify: Notify,
 }
@@ -104,6 +108,7 @@ impl<T> Admission<T> {
             controller: Mutex::new(controller),
             diagnostics: Mutex::new(metrics::Diagnostics::default()),
             detailed_diagnostics: AtomicBool::new(detailed_diagnostics),
+            next_submission: AtomicU64::new(0),
             mode: AtomicU8::new(mode as u8),
             notify: Notify::new(),
         })
@@ -229,9 +234,14 @@ impl<T> Admission<T> {
                 let measured = Measured {
                     payload,
                     diagnostic_work,
+                    submission: diagnostic_work
+                        .map_or(0, |_| self.next_submission.fetch_add(1, Ordering::Relaxed)),
                 };
+                let submission = diagnostic_work.map(|_| measured.submission);
                 match controller.enqueue(request, measured, now) {
-                    Ok(()) => controller.poll(now).map(|decision| self.wrap(decision)),
+                    Ok(()) => controller
+                        .poll(now)
+                        .map(|decision| self.wrap(decision, submission)),
                     Err((measured, reason)) => Some(Action::Reject(measured.payload, reason)),
                 }
             }
@@ -241,7 +251,11 @@ impl<T> Admission<T> {
         action
     }
 
-    fn wrap(self: &Arc<Self>, decision: Decision<Measured<T>>) -> Action<T> {
+    fn wrap(
+        self: &Arc<Self>,
+        decision: Decision<Measured<T>>,
+        submission: Option<u64>,
+    ) -> Action<T> {
         match decision {
             Decision::Run(measured, reservation) => {
                 metrics::ADMITTED_COST.inc_by(reservation.cost);
@@ -250,6 +264,7 @@ impl<T> Admission<T> {
                 }
                 if let Some(work) = measured.diagnostic_work {
                     metrics::record_work(work, metrics::WorkStage::Admitted);
+                    metrics::record_dispatch(work.tenant, submission == Some(measured.submission));
                 }
                 Action::Run(
                     measured.payload,
@@ -272,7 +287,7 @@ impl<T> Admission<T> {
                 tikv_util::sys::memory_usage_over_throttling_level().is_some();
             controller.poll(Instant::now())
         };
-        decision.map(|decision| self.wrap(decision))
+        decision.map(|decision| self.wrap(decision, None))
     }
 
     pub fn update_pressure(&self, observation: Observation) {
@@ -311,8 +326,13 @@ impl<T> Admission<T> {
         }
     }
 
-    pub fn next_wakeup(&self) -> Instant {
-        self.controller.lock().next_wakeup(Instant::now())
+    /// Return the controller deadline and whether this wait has a measured
+    /// backlog. Idle sample timers must not dilute queue wakeup diagnostics.
+    pub fn next_wakeup(&self) -> (Instant, bool) {
+        let controller = self.controller.lock();
+        let measured_backlog =
+            controller.pending_count() > 0 && self.detailed_diagnostics.load(Ordering::Relaxed);
+        (controller.next_wakeup(Instant::now()), measured_backlog)
     }
 
     pub fn close(&self) {

@@ -156,6 +156,13 @@ struct Tenant {
 }
 
 impl Tenant {
+    fn in_guarantee_partition(&self, now: Instant) -> bool {
+        self.active
+            || self
+                .idle_since
+                .is_some_and(|at| now.saturating_duration_since(at) < IDLE_GRACE)
+    }
+
     fn refill(&mut self, now: Instant) {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
@@ -234,6 +241,8 @@ pub struct Budget {
     guaranteed_rate: f64,
     active_count: usize,
     active_set_epoch: u64,
+    idle_guarantee_expired_cost: f64,
+    idle_guarantee_clipped_cost: f64,
     rate_time: f64,
     capacity_time: f64,
     window_rate: f64,
@@ -316,6 +325,8 @@ impl Budget {
             guaranteed_rate: 0.0,
             active_count: 0,
             active_set_epoch: 0,
+            idle_guarantee_expired_cost: 0.0,
+            idle_guarantee_clipped_cost: 0.0,
             rate_time: 0.0,
             capacity_time: 0.0,
             window_rate: 0.0,
@@ -461,23 +472,21 @@ impl Budget {
         self.refill(now);
         debug_assert!(rate.is_finite() && rate >= 0.0);
         self.total_rate = rate;
+        for tenant in self.tenants.values_mut() {
+            if !tenant.in_guarantee_partition(now) {
+                self.idle_guarantee_expired_cost += tenant.guarantee.tokens.max(0.0);
+                tenant.guarantee.tokens = tenant.guarantee.tokens.min(0.0);
+            }
+        }
         self.tenants.retain(|_, tenant| {
-            tenant.active
+            tenant.in_guarantee_partition(now)
                 || tenant.guarantee.tokens < 0.0
                 || tenant.elastic.tokens < 0.0
-                || tenant
-                    .idle_since
-                    .is_some_and(|at| now.saturating_duration_since(at) < IDLE_GRACE)
         });
         self.active_count = self
             .tenants
             .values()
-            .filter(|tenant| {
-                tenant.active
-                    || tenant
-                        .idle_since
-                        .is_some_and(|at| now.saturating_duration_since(at) < IDLE_GRACE)
-            })
+            .filter(|tenant| tenant.in_guarantee_partition(now))
             .count();
         let nominal = self.config.guarantee_rate * self.active_count as f64;
         self.guaranteed_rate = nominal.min(rate);
@@ -500,10 +509,8 @@ impl Budget {
         self.elastic
             .set_rate(self.effective_rate, self.config.burst, 0.0);
         for tenant in self.tenants.values_mut() {
-            let counted = tenant.active
-                || tenant
-                    .idle_since
-                    .is_some_and(|at| now.saturating_duration_since(at) < IDLE_GRACE);
+            let counted = tenant.in_guarantee_partition(now);
+            let previous_credit = tenant.guarantee.tokens.max(0.0);
             tenant.guarantee.set_rate(
                 if counted { private_rate } else { 0.0 },
                 self.config.burst,
@@ -513,8 +520,9 @@ impl Budget {
                     0.0
                 },
             );
-            if !tenant.active && tenant.guarantee.tokens > 0.0 {
-                tenant.guarantee.tokens = 0.0;
+            if !tenant.active {
+                self.idle_guarantee_clipped_cost +=
+                    (previous_credit - tenant.guarantee.tokens.max(0.0)).max(0.0);
             }
         }
         for tenant in self.tenants.values_mut() {
@@ -542,6 +550,14 @@ impl Budget {
 
     pub fn set_active(&mut self, id: u32, active: bool, now: Instant) {
         self.refill(now);
+        // Reactivation can precede the next feedback tick. Expired private
+        // credit must not be revived merely by setting active first.
+        if let Some(tenant) = self.tenants.get_mut(&id) {
+            if !tenant.in_guarantee_partition(now) {
+                self.idle_guarantee_expired_cost += tenant.guarantee.tokens.max(0.0);
+                tenant.guarantee.tokens = tenant.guarantee.tokens.min(0.0);
+            }
+        }
         let tenant = self.tenants.entry(id).or_insert_with(|| Tenant {
             active: false,
             idle_since: None,
@@ -696,7 +712,10 @@ impl Budget {
         let positive_private: f64 = self
             .tenants
             .values()
-            .filter(|tenant| tenant.active)
+            // Idle grace already reserves this tenant's share of R. Preserve
+            // its earned credit in both views of that same budget, so elastic
+            // work cannot spend it before the tenant's next small command.
+            .filter(|tenant| tenant.in_guarantee_partition(self.last_refill))
             .map(|tenant| tenant.guarantee.tokens.max(0.0))
             .sum();
         positive_private
@@ -1334,6 +1353,22 @@ impl Budget {
             ("elastic_rate", self.effective_rate),
             ("active_keyspaces", self.active_count as f64),
             ("active_set_epoch", self.active_set_epoch as f64),
+            (
+                "idle_guarantee_tokens",
+                self.tenants
+                    .values()
+                    .filter(|tenant| !tenant.active && tenant.in_guarantee_partition(now))
+                    .map(|tenant| tenant.balance(&tenant.guarantee, now).max(0.0))
+                    .sum(),
+            ),
+            (
+                "idle_guarantee_expired_cost",
+                self.idle_guarantee_expired_cost,
+            ),
+            (
+                "idle_guarantee_clipped_cost",
+                self.idle_guarantee_clipped_cost,
+            ),
             ("capacity_shortfall", self.shortfall),
             ("elastic_grant_rate_1s", self.window_rate),
             ("elastic_utilization_1s", self.window_utilization),
@@ -1655,6 +1690,99 @@ pub(super) mod tests {
         assert_eq!(budget.active_count(), 1);
         assert_eq!(budget.guaranteed_rate(), 150.0);
         assert_eq!(budget.shortfall, 50.0);
+    }
+
+    #[test]
+    fn test_short_idle_preserves_earned_private_credit_without_refilling_elastic() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        let at = now + Duration::from_millis(100);
+        budget.refill(at);
+        budget.charge(1, 10, true).unwrap();
+        let private = budget.tenants[&1].guarantee.tokens;
+        let total = budget.total_tokens();
+
+        // Empty request queues must not turn every command into a cold start.
+        // Reactivation preserves earned credit; it never mints a new burst.
+        for _ in 0..1_000 {
+            budget.set_active(1, false, at);
+            assert_eq!(budget.tenants[&1].guarantee.tokens, private);
+            assert_eq!(budget.tenants[&1].elastic.tokens, 0.0);
+            budget.set_active(1, true, at);
+        }
+        assert_eq!(budget.total_tokens(), total);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, private);
+        assert!(budget.guarantee_candidate(1, 10).is_some());
+        assert_eq!(budget.wait(1, 10), Some(Duration::ZERO));
+        let charge = budget.charge(1, 10, true).unwrap();
+        assert_eq!(charge.guarantee, 10.0);
+        assert_eq!(charge.elastic, 0.0);
+        assert_eq!(budget.total_tokens(), total - 10.0);
+    }
+
+    #[test]
+    fn test_idle_private_credit_is_reserved_from_elastic_until_grace_expires() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.set_active(2, true, now);
+        let at = now + Duration::from_millis(100);
+        budget.refill(at);
+        let reserved = budget.protected_credit();
+        budget.set_active(1, false, at);
+        assert_eq!(budget.protected_credit(), reserved);
+        assert!(!budget.total_can_grant(budget.total_tokens() - reserved + 1.0, false));
+
+        budget.set_active(1, true, at + Duration::from_millis(1));
+        assert!(budget.charge(1, 10, true).is_some());
+        budget.set_active(1, false, at + Duration::from_millis(1));
+        let expired = at + Duration::from_millis(1) + IDLE_GRACE;
+        budget.allocate(budget.total_rate, expired);
+        assert!(!budget.tenants.contains_key(&1));
+        assert_eq!(budget.active_count(), 1);
+        assert_eq!(budget.idle_guarantee_expired_cost, 20.0);
+    }
+
+    #[test]
+    fn test_reactivation_after_grace_cannot_revive_private_credit_before_feedback() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        let at = now + Duration::from_millis(100);
+        budget.refill(at);
+        budget.set_active(1, false, at);
+        // No feedback allocation occurs between expiry and reactivation.
+        let expired = at + IDLE_GRACE;
+        budget.set_active(1, true, expired);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
+        assert_eq!(budget.tenants[&1].elastic.tokens, 0.0);
+        assert!(budget.guarantee_candidate(1, 10).is_none());
+        assert!(budget.charge(1, 10, false).is_none());
+        assert_eq!(budget.idle_guarantee_expired_cost, 20.0);
+    }
+
+    #[test]
+    fn test_regulated_budget_clips_idle_private_credit_without_clearing_debt() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        let at = now + Duration::from_millis(100);
+        budget.refill(at);
+        budget.set_active(1, false, at);
+        budget.allocate(50.0, at);
+        assert_eq!(budget.tenants[&1].guarantee.capacity, 10.0);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, 10.0);
+        assert_eq!(budget.idle_guarantee_clipped_cost, 10.0);
+
+        budget.tenants.get_mut(&1).unwrap().elastic.tokens = -5.0;
+        budget.set_active(1, true, at);
+        assert_eq!(budget.tenants[&1].elastic.tokens, -5.0);
+        budget.set_active(1, false, at);
+        budget.allocate(0.0, at);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, 0.0);
+        assert_eq!(budget.tenants[&1].elastic.tokens, -5.0);
+        assert_eq!(budget.idle_guarantee_clipped_cost, 20.0);
     }
 
     #[test]

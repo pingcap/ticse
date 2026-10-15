@@ -2844,10 +2844,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     tokio::task::yield_now().await;
                     continue;
                 }
-                let wakeup = admission.next_wakeup().min(next_sample);
+                let (wakeup, measured_backlog) = admission.next_wakeup();
+                let wakeup = wakeup.min(next_sample);
                 tokio::select! {
                     _ = admission.notify.notified() => {},
-                    _ = tokio::time::sleep_until(wakeup.into()) => {},
+                    _ = tokio::time::sleep_until(wakeup.into()) => {
+                        if measured_backlog {
+                            write_admission::record_timer_wakeup(wakeup.elapsed());
+                        }
+                    },
                 }
             }
         });

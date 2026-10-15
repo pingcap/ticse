@@ -1907,6 +1907,87 @@ mod tests {
     }
 
     #[test]
+    fn test_idle_victim_keeps_private_credit_in_regulated_budget() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1_600.0);
+        c.allocate_io(now);
+        c.enqueue(request(1, 10, now), 1, now).unwrap();
+        c.enqueue(request(3, 130, now), 3, now).unwrap();
+        let at = now + Duration::from_millis(200);
+        let (_, victim) = run(&mut c, at);
+        let (_, offender) = run(&mut c, at);
+        assert!(c.io_budget.as_ref().unwrap().store_tokens() < 0.0);
+        c.complete(victim, true, at);
+        assert!(!c.tenants.contains_key(&1));
+
+        // The offender's elastic debt and reserved head cannot spend the
+        // victim's private credit while its request queue is briefly empty.
+        c.enqueue(request(3, 100, now), 4, at).unwrap();
+        assert!(c.poll(at).is_none());
+        assert!(c.reserved_head.is_some());
+        let total = c.io_budget.as_ref().unwrap().total_tokens();
+        c.enqueue(request(1, 10, now), 2, at).unwrap();
+        let (id, next_victim) = run(&mut c, at);
+        assert_eq!(id, 2);
+        assert_eq!(next_victim.io_charge().unwrap().guarantee, 10.0);
+        assert_eq!(c.io_budget.as_ref().unwrap().total_tokens(), total - 10.0);
+        assert!(!next_victim.charged);
+        c.complete(next_victim, true, at);
+        assert_eq!(c.io_budget.as_ref().unwrap().total_tokens(), total - 10.0);
+        c.complete(offender, true, at);
+    }
+
+    #[test]
+    fn test_idle_credit_mode_switch_keeps_debt_and_refunds_old_permit_once() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.state = State::Regulated;
+        c.rate = Some(1_600.0);
+        c.allocate_io(now);
+        c.enqueue(request(1, 10, now), 1, now).unwrap();
+        c.enqueue(request(3, 130, now), 3, now).unwrap();
+        let at = now + Duration::from_millis(200);
+        let (_, victim) = run(&mut c, at);
+        let (_, offender) = run(&mut c, at);
+        c.complete(victim, true, at);
+        c.enqueue(request(1, 10, now), 2, at).unwrap();
+        let (_, canceled) = run(&mut c, at);
+        c.enqueue(request(3, 100, now), 4, at).unwrap();
+        assert!(c.poll(at).is_none());
+        let debt = c.io_budget.as_ref().unwrap().store_tokens();
+        assert!(debt < 0.0);
+
+        c.set_mode(Mode::Off, at);
+        assert!(matches!(
+            c.poll(at),
+            Some(Action::Reject(4, Rejection::ModeChange))
+        ));
+        c.set_mode(Mode::Auto, at);
+        assert_eq!(c.rate, Some(1_600.0));
+        assert_eq!(c.io_budget.as_ref().unwrap().store_tokens(), debt);
+        assert_eq!(c.io_budget.as_ref().unwrap().total_tokens(), 0.0);
+
+        // A permit from the previous epoch can cancel its own charge, but
+        // cannot seed positive credit in the newly enforcing epoch.
+        c.complete(canceled, false, at);
+        c.complete(offender, true, at);
+        assert_eq!(c.inflight_count, 0);
+        assert_eq!(c.pending_count(), 0);
+        assert_eq!(c.io_budget.as_ref().unwrap().total_tokens(), 0.0);
+        assert_eq!(c.io_budget.as_ref().unwrap().store_tokens(), debt);
+        assert!(c.io_budget.as_ref().unwrap().has_debt());
+        let canceled_tenant = c
+            .io_budget
+            .as_ref()
+            .unwrap()
+            .tenant_status()
+            .find(|tenant| tenant.tenant == 1);
+        assert!(canceled_tenant.is_none());
+    }
+
+    #[test]
     fn test_legal_five_mib_command_uses_bounded_probe_and_preserves_debt() {
         let now = Instant::now();
         let mut c = dynamic_controller(now);

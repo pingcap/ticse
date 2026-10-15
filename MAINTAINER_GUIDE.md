@@ -1078,7 +1078,11 @@ Experimental foreground write-admission calibration:
   same physical WAL work cannot independently reduce two budgets. Equal
   active-keyspace guarantees consume `min(N * G, R)` and the remaining rate is
   shared elastically under virtual service. Debt-only idle keyspaces retain
-  accounting but do not occupy the active partition.
+  accounting but do not occupy the active partition. A briefly idle keyspace
+  retains earned private credit during the partition's idle grace, protected
+  from elastic spending in the Store bucket too. Reactivation never seeds
+  credit; grace expiry and reduced capacity discard excess positive credit.
+  Idle elastic credit is not retained, and negative balances survive idle.
 - Ordinary grants consume a Store-wide positive-credit bucket as well as their
   private or elastic ledger. Only elastic ledgers can borrow within the debt
   window; a legal command beyond the current envelope uses a single-flight
