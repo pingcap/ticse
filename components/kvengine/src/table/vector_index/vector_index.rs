@@ -1610,6 +1610,7 @@ mod tests {
                                 FileType::Sst,
                                 None,
                                 true,
+                                true,
                             )
                             .await
                             .unwrap();
@@ -1648,6 +1649,7 @@ mod tests {
                                 FileSegmentIdent::new(id, 0, 1),
                                 FileType::Sst,
                                 None,
+                                true,
                                 true,
                             )
                             .await

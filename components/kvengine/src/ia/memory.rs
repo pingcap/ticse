@@ -57,14 +57,16 @@ impl SegmentMemoryBudget {
         Ok(())
     }
 
-    /// Reclaim before GET; prefetch skips if admission is unavailable. Demand
-    /// waits without holding IO permits and is cancelled with its caller.
+    /// Reclaim before GET; prefetch skips if admission is unavailable. When
+    /// enabled, demand waits without holding IO permits until its caller
+    /// cancels.
     pub async fn reserve_read(
         &self,
         ident: FileSegmentIdent,
         prefetch: bool,
         deadline: Option<Deadline>,
         fifo: &S3FifoHandle,
+        wait_for_memory: bool,
     ) -> Result<SegmentReadReservation> {
         let occupy_budget = || {
             fail::fail_point!("ia_memory_reserve_full", |_| {
@@ -107,8 +109,12 @@ impl SegmentMemoryBudget {
             if prefetch || deadline.is_some_and(|d| d.check().is_err()) {
                 return Err(Error::MemoryLimitExceeded(exceeded));
             }
-            if let Ok(guard) = self.shared.acquire(bytes * 2) {
-                break (guard, false);
+            match self.shared.acquire(bytes * 2) {
+                Ok(guard) => break (guard, false),
+                Err(exceeded) if !wait_for_memory => {
+                    return Err(Error::MemoryLimitExceeded(exceeded));
+                }
+                Err(_) => {}
             }
             // Request guards and pinned readers share this counter. Recheck
             // after either can release it, even if no cache entry was evictable.

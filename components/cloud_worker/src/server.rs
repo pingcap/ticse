@@ -500,25 +500,6 @@ async fn execute_remote_compaction(
     }
 }
 
-// Drop buffered bodies and queued requests once the next pressure sample is
-// published, even if their IO or permit wait never wakes. Recheck on completion
-// before allowing the next allocation-heavy stage.
-async fn reject_on_memory_pressure<T>(
-    future: impl Future<Output = T>,
-    is_high: impl Fn() -> bool,
-) -> Result<T, ()> {
-    tokio::pin!(future);
-    loop {
-        if is_high() {
-            return Err(());
-        }
-        tokio::select! {
-            result = &mut future => return if is_high() { Err(()) } else { Ok(result) },
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-        }
-    }
-}
-
 fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     crate::common::make_response(
         StatusCode::SERVICE_UNAVAILABLE,
@@ -531,19 +512,12 @@ async fn handle_coprocessor(
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
-    // Reject before buffering the body; the worker-side check runs only after
-    // reception. Also release buffered data if pressure rises while receiving.
-    let body = match reject_on_memory_pressure(hyper::body::to_bytes(body), || {
-        ctx.memory_pressure()
-    })
-    .await
-    {
-        Ok(body) => body?,
-        Err(()) => {
-            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
-            return Ok(memory_pressure_response());
-        }
-    };
+    // Reject new requests before allocating their buffered body.
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(memory_pressure_response());
+    }
+    let body = hyper::body::to_bytes(body).await?;
     let cancellation = CancellationToken::new();
     let cancel_on_disconnect = cancellation.clone();
     defer! {{
@@ -690,12 +664,6 @@ async fn handle_remote_coprocessor(
     req_body: Bytes,
     cancellation: CancellationToken,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    // Pressure may rise while this task queues on the worker runtime after body
-    // reception. Recheck before protobuf decoding allocates request objects.
-    if ctx.memory_pressure() {
-        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
-        return Ok(memory_pressure_response());
-    }
     let accept_pb = parts.headers.is_accept_protobuf();
     let decode_res = decode_remote_cop_request(req_body.chunk());
     if let Err(err) = decode_res {
@@ -735,21 +703,11 @@ async fn handle_remote_coprocessor(
     } else {
         timeout
     };
-    let res = reject_on_memory_pressure(
-        tokio::time::timeout(
-            permit_timeout,
-            ctx.coprocessor_limiter.acquire_permit(keyspace_id),
-        ),
-        || ctx.memory_pressure(),
+    let res = tokio::time::timeout(
+        permit_timeout,
+        ctx.coprocessor_limiter.acquire_permit(keyspace_id),
     )
     .await;
-    let res = match res {
-        Ok(res) => res,
-        Err(()) => {
-            outcome.record_failure(RemoteCopFailureType::memory_limiter);
-            return Ok(memory_pressure_response());
-        }
-    };
     match res {
         Ok(Some(permit)) => {
             let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
@@ -920,8 +878,9 @@ async fn handle_remote_coprocessor_internal(
     tracker: Option<RemoteCopTracker>,
     control: Option<ExecutionControl>,
 ) -> Result<hyper::Response<hyper::Body>, ExecutionError> {
-    // Fair-pool tasks may queue after the permit wait's pressure check.
-    if control.is_some() && ctx.memory_pressure() {
+    // Queued requests retain their body. Recheck before snapshot construction
+    // allocates decoded snapshot data and memtables, with or without a fair pool.
+    if ctx.memory_pressure() {
         outcome.record_failure(RemoteCopFailureType::memory_limiter);
         return Ok(memory_pressure_response());
     }
@@ -1312,7 +1271,7 @@ fn client_accept_gzip(req: &Request<Body>) -> bool {
 
 /// Memory admission errors may be stringified by coprocessor iterator layers.
 /// Preserve retryable handling for both full-file and IA segment admission.
-pub fn is_memory_admission_err<E: std::fmt::Display>(err: &E) -> bool {
+fn is_memory_admission_err<E: std::fmt::Display>(err: &E) -> bool {
     let text = err.to_string();
     text.contains("strict file memory quota wait timeout")
         || text.contains("memory limit exceeded for ")
@@ -1330,82 +1289,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_memory_pressure_rejects_and_drops_waiters_then_recovers() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let high = AtomicBool::new(true);
-        runtime.block_on(async {
-            // Reject before polling body IO or permit acquisition.
-            super::reject_on_memory_pressure(async { panic!("polled under pressure") }, || {
-                high.load(Ordering::Relaxed)
-            })
-            .await
-            .unwrap_err();
-            high.store(false, Ordering::Relaxed);
-            let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
-            let mut waiting = Box::pin(super::reject_on_memory_pressure(receiver, || {
-                high.load(Ordering::Relaxed)
-            }));
-            assert!(futures::poll!(waiting.as_mut()).is_pending());
-            high.store(true, Ordering::Relaxed);
-            tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
-                .await
-                .unwrap()
-                .unwrap_err();
-            assert!(sender.is_closed());
-
-            // Recheck when a wait completes, before starting the next stage.
-            high.store(false, Ordering::Relaxed);
-            super::reject_on_memory_pressure(
-                async {
-                    high.store(true, Ordering::Relaxed);
+    fn test_memory_admission_classifies_wrapped_errors() {
+        for (table_error, retryable) in [
+            (kvengine::table::Error::MemoryLimitExceeded(1024), true),
+            (
+                kvengine::table::Error::SegmentMemoryCapacityExceeded {
+                    required: 8,
+                    capacity: 6,
                 },
-                || high.load(Ordering::Relaxed),
-            )
-            .await
-            .unwrap_err();
-            high.store(false, Ordering::Relaxed);
+                false,
+            ),
+        ] {
+            assert_eq!(is_memory_admission_err(&table_error), retryable);
+            let engine_error: kvengine::Error = table_error.into();
             assert_eq!(
-                super::reject_on_memory_pressure(async { 42 }, || high.load(Ordering::Relaxed))
-                    .await,
-                Ok(42)
+                matches!(engine_error, kvengine::Error::MemoryLimitExceeded(_)),
+                retryable
             );
-        });
-    }
-
-    #[test]
-    fn test_memory_admission_errors_survive_iterator_stringification() {
-        let table_error = kvengine::table::Error::MemoryLimitExceeded(1024);
-        assert!(is_memory_admission_err(&table_error));
-        let engine_error: kvengine::Error = table_error.into();
-        assert!(is_memory_admission_err(&engine_error));
-        let cop_error = tikv::coprocessor::Error::Other(format!("{engine_error:?}"));
-        assert!(is_memory_admission_err(&cop_error));
+            assert_eq!(is_memory_admission_err(&engine_error), retryable);
+            for text in [format!("{engine_error}"), format!("{engine_error:?}")] {
+                let error = tikv::coprocessor::Error::Other(text);
+                assert_eq!(is_memory_admission_err(&error), retryable);
+            }
+        }
         assert!(is_memory_admission_err(
             &"strict file memory quota wait timeout"
         ));
         assert!(!is_memory_admission_err(&"unrelated IO error"));
-    }
-
-    #[test]
-    fn test_memory_capacity_error_remains_non_retryable_after_stringification() {
-        let table_error = kvengine::table::Error::SegmentMemoryCapacityExceeded {
-            required: 8,
-            capacity: 6,
-        };
-        assert!(!is_memory_admission_err(&table_error));
-        let engine_error: kvengine::Error = table_error.into();
-        assert!(!matches!(
-            engine_error,
-            kvengine::Error::MemoryLimitExceeded(_)
-        ));
-        assert!(!is_memory_admission_err(&engine_error));
-        for text in [format!("{engine_error}"), format!("{engine_error:?}")] {
-            let error = tikv::coprocessor::Error::Other(text);
-            // Both HTTP and gRPC use this predicate for transient admission.
-            assert!(!is_memory_admission_err(&error));
-        }
     }
 
     #[test]

@@ -520,7 +520,7 @@ impl IaFile {
 
     async fn get_segment_handle(&self, ident: FileSegmentIdent) -> Result<SegmentHandle> {
         self.mgr
-            .get_segment_handle(ident, self.ftype, None, self.from_ia_region)
+            .get_segment_handle(ident, self.ftype, None, self.from_ia_region, true)
             .await
     }
 

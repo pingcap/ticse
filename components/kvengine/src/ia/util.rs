@@ -302,7 +302,9 @@ impl LocalStore for LocalMemoryStore {
         end_off: u64,
     ) -> Result<Option<Bytes>> {
         let data = try_some!(self.get_with_check(key, end_off)?);
-        Ok(Some(data.slice(start_off as usize..end_off as usize)))
+        Ok(Some(Bytes::copy_from_slice(
+            &data[start_off as usize..end_off as usize],
+        )))
     }
 
     fn remove(&self, _file_id: u64, key: &str) -> Result<Option<()>> {
