@@ -1017,8 +1017,9 @@ extern crate serde_derive;
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
 pub struct CompactionStreamingConfig {
-    /// Segments read ahead per input stream beyond the one being read. `0` —
-    /// the default — downloads every input whole; a pool opts in by setting it.
+    /// Segments read ahead per input stream beyond the one being read. Default
+    /// 2, the depth the staging saturation runs validated; `0` turns streaming
+    /// off and downloads every input whole.
     pub read_ahead_segments: usize,
     /// Requests with less input than this download every input whole. Default
     /// 128 MiB: below it, the extra GETs and read-ahead waits slow the
@@ -1030,7 +1031,7 @@ pub struct CompactionStreamingConfig {
 impl Default for CompactionStreamingConfig {
     fn default() -> Self {
         Self {
-            read_ahead_segments: 0,
+            read_ahead_segments: 2,
             min_input_size: ReadableSize::mb(128),
         }
     }
@@ -1436,15 +1437,16 @@ report-wru = false
 
     #[test]
     fn test_validate_rejects_zero_dfs_concurrency_with_streaming_on() {
-        let mut cfg: Config =
-            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
+        // Streaming is on by default.
+        let mut cfg = Config::default();
         cfg.validate().unwrap();
         cfg.ia.dfs_concurrency = 0;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
         // Streaming off: nothing acquires a permit, so zero is harmless.
-        let mut cfg = Config::default();
+        let mut cfg: Config =
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 0\n").unwrap();
         cfg.ia.dfs_concurrency = 0;
         cfg.validate().unwrap();
     }

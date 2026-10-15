@@ -1044,10 +1044,10 @@ Why:
 
 ### 16.6 Compaction Input Streaming (`compaction/prefetch.rs`)
 
-- With `[compaction-streaming] read-ahead-segments` above 0, a remote L0,
-  L1Plus or Major compaction reads its L1+ SSTs and blob tables by segment,
-  using IA's segment layout but no IA cache, instead of downloading them
-  whole; L0 tables and in-place rewrites load whole.
+- With `[compaction-streaming] read-ahead-segments` above 0 (default 2), a
+  remote L0, L1Plus or Major compaction reads its L1+ SSTs and blob tables by
+  segment, using IA's segment layout but no IA cache, instead of downloading
+  them whole; L0 tables and in-place rewrites load whole.
 - `CompactionRequest::streamed_input_metas()` is the one list of streamed inputs. The
   worker gate, `open_inputs` and `estimated_peak_memory` all use it, so what
   the MemoryLimiter reserves and what compaction reads cannot disagree.

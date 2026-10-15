@@ -170,7 +170,7 @@ fn test_remote_compaction_service_contract() {
         );
         // The worker runs in this process, so its prefetch counter says whether
         // the request really read by segment. Without this the case passes just as well
-        // with `read-ahead-segments` back at its default of 0.
+        // with `read-ahead-segments` set to 0.
         assert!(
             kvengine::metrics::ENGINE_COMPACTION_STREAMING_FETCHED_BYTES_TOTAL.get()
                 > fetched_before,
