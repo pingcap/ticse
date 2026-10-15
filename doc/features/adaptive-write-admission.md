@@ -119,8 +119,9 @@ reclaimed by their admission deadline or shutdown.
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
 | LSM | The existing roughly 10 s Store memtable usage/soft-limit ratio; a fresh generation with ratio >= 1 is pressure. Region memtable/L0 pressure remains with RegionLimiter in this version. |
 
-Fast observations run every 100 ms. Ordinary Raft IO cuts require two disjoint
-pressured one-second windows, apply needs about 300 ms of sustained evidence,
+Fast observations run every 100 ms. Ordinary Raft IO cuts require three consecutive
+disjoint pressured one-second windows; missing or unpressured windows reset the
+confirmation. Apply needs about 300 ms of sustained evidence,
 and each fresh LSM generation can trigger at most one safety cut. Fast samples
 expire after about 500 ms, LSM after 30 s. Unknown evidence cannot establish
 healthy recovery. A cut waits for its required cooldown and retirement of the
@@ -153,7 +154,13 @@ The coarse WAL fallback treats a pressure age of at least 20 ms with at least
 80% busy time as pressure; below 50% busy permits recovery, and the middle band
 holds. Zero-length or stale WAL windows are Unknown. Detailed Raft IO feedback
 uses the configured persist and queue pressure/recovery thresholds, live ages,
-sample count, and queue growth. Low sample counts can establish pressure or
+sample count, and queue growth. Histogram P99s are bucket upper bounds for
+diagnostics and recovery; pressure uses the bucket lower bound so rounding
+cannot confirm a threshold crossing. A quantile whose bucket spans the threshold
+is Hold. Sparse persist windows keep their observed-max pressure guard. The
+consecutive confirmation and its pressure signals are exposed alongside the
+upper-bound metrics. Live stalls retain the fast elastic/probe gate, without
+waiting for three complete windows. Low sample counts can establish pressure or
 Hold, but cannot prove healthy capacity. Completed latency above a service
 floor without a growing queue must not trigger repeated blind cuts.
 

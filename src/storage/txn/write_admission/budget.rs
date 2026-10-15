@@ -13,6 +13,9 @@ use kvengine::write_pressure::RaftIoSample;
 use super::controller::Health;
 
 const WINDOW: Duration = Duration::from_secs(1);
+// A short background-IO burst can straddle two decision windows. Require a
+// third confirmed window for a rate cut; live stalls retain their fast gate.
+const PRESSURE_WINDOWS: usize = 3;
 const FRESHNESS: Duration = Duration::from_millis(500);
 const COOLDOWN: Duration = Duration::from_secs(2);
 const HEALTHY: Duration = Duration::from_secs(5);
@@ -244,6 +247,8 @@ pub struct Budget {
     decision_persist: f64,
     decision_channel: f64,
     decision_pending: f64,
+    decision_persist_pressure_signal: f64,
+    decision_queue_pressure_signal: f64,
     decision_queue_mean: f64,
     decision_oldest_age: f64,
     decision_active_persist_age: f64,
@@ -324,6 +329,8 @@ impl Budget {
             decision_persist: f64::NAN,
             decision_channel: f64::NAN,
             decision_pending: f64::NAN,
+            decision_persist_pressure_signal: f64::NAN,
+            decision_queue_pressure_signal: f64::NAN,
             decision_queue_mean: 0.0,
             decision_oldest_age: f64::NAN,
             decision_active_persist_age: f64::NAN,
@@ -1033,6 +1040,10 @@ impl Budget {
         let elapsed = now
             .saturating_duration_since(self.last_window)
             .as_secs_f64();
+        if elapsed > (WINDOW + FRESHNESS).as_secs_f64() {
+            // Missing decision windows cannot join two separate IO bursts.
+            self.high_windows = 0;
+        }
         self.pending_backlog(
             self.backlog_since.is_some(),
             self.private_backlog_since.is_some(),
@@ -1097,6 +1108,8 @@ impl Budget {
         self.decision_pending = sample.pending.quantile(0.99).map_or(f64::NAN, |v| v / 1e6);
         self.previous_batch = sample.bytes.quantile(0.99);
         if !usable {
+            self.decision_persist_pressure_signal = f64::NAN;
+            self.decision_queue_pressure_signal = f64::NAN;
             self.decision_health = Health::Unknown;
             self.healthy_since = None;
             self.probe_healthy_since = None;
@@ -1120,10 +1133,19 @@ impl Budget {
         }
 
         let persist_signal = if sample.persist.count >= 200 {
-            persist.unwrap()
+            sample.persist.quantile_lower_bound(0.99).unwrap() / 1e6
         } else {
             sample.persist.max / 1e6
         };
+        let queue_signal = sample
+            .channel
+            .quantile_lower_bound(0.99)
+            .into_iter()
+            .chain(sample.pending.quantile_lower_bound(0.99))
+            .fold(0.0_f64, f64::max)
+            / 1e6;
+        self.decision_persist_pressure_signal = persist_signal;
+        self.decision_queue_pressure_signal = queue_signal;
         let small_service_floor = !growing
             && queue.unwrap() < self.config.queue_pressure.as_secs_f64()
             && self
@@ -1131,11 +1153,11 @@ impl Budget {
                 .is_some_and(|bytes| bytes <= 64.0 * 1024.0)
             && sample.size_classes[0].count >= 200
             && sample.size_classes[0]
-                .quantile(0.99)
+                .quantile_lower_bound(0.99)
                 .is_some_and(|us| us / 1e6 > self.config.persist_pressure.as_secs_f64());
         let pressure = !small_service_floor
             && (persist_signal > self.config.persist_pressure.as_secs_f64()
-                || (queue.unwrap() > self.config.queue_pressure.as_secs_f64() && growing));
+                || (queue_signal > self.config.queue_pressure.as_secs_f64() && growing));
         if pressure {
             self.last_pressure_at = Some(now);
         }
@@ -1198,10 +1220,10 @@ impl Budget {
             && sample.generation > self.floor_evidence_generation
             && old_work_retired
             && cooled
-            && self.high_windows >= 2
+            && self.high_windows >= PRESSURE_WINDOWS
             && private_backlog >= 0.8
             && self.window_total_rate > 0.0;
-        let cut = self.high_windows >= 2
+        let cut = self.high_windows >= PRESSURE_WINDOWS
             && old_work_retired
             && cooled
             && !self.stalled
@@ -1382,6 +1404,16 @@ impl Budget {
             ("decision_persist_p99_seconds", self.decision_persist),
             ("decision_channel_p99_seconds", self.decision_channel),
             ("decision_pending_p99_seconds", self.decision_pending),
+            (
+                "decision_persist_pressure_signal_seconds",
+                self.decision_persist_pressure_signal,
+            ),
+            (
+                "decision_queue_pressure_signal_seconds",
+                self.decision_queue_pressure_signal,
+            ),
+            ("pressure_windows", self.high_windows as f64),
+            ("pressure_windows_required", PRESSURE_WINDOWS as f64),
             ("decision_queued_bytes_mean", self.decision_queue_mean),
             ("decision_oldest_age_seconds", self.decision_oldest_age),
             (
@@ -1813,14 +1845,84 @@ pub(super) mod tests {
         budget.set_active(1, true, now);
         budget.pending_backlog(true, false, now);
         let mut last = IoDecision::default();
-        for i in 1..=20 {
+        for i in 1..=30 {
             let at = now + Duration::from_millis(100 * i);
             last = budget.update(sample(at, i, 2_000), at);
+            if i < 30 {
+                assert!(!last.cut);
+            }
         }
         assert!(last.cut);
         assert_eq!(last.health, Health::Pressured);
         assert_eq!(budget.total_rate, 2_000.0);
-        assert!(!budget.last_decision(now + Duration::from_secs(2)).cut);
+        assert!(!budget.last_decision(now + Duration::from_secs(3)).cut);
+    }
+
+    #[test]
+    fn test_two_window_raft_spike_does_not_cut_or_join_later_pressure() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.pending_backlog(true, false, now);
+        // A burst spanning two windows must clear without changing R. New
+        // sustained pressure starts its own confirmation sequence.
+        for second in 1..=6 {
+            let at = now + WINDOW * second;
+            let micros = if second == 3 { 100 } else { 2_000 };
+            let decision = budget.update(sample(at, second.into(), micros), at);
+            assert_eq!(decision.cut, second == 6);
+            if second == 3 {
+                assert_eq!(budget.high_windows, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_rounded_p99_is_hold_and_confirmed_pressure_cuts_in_three_windows() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.pending_backlog(true, false, now);
+        for second in 1..=6 {
+            let at = now + WINDOW * second;
+            let micros = if second <= 3 { 950 } else { 1_100 };
+            let mut io = sample(at, second.into(), micros);
+            if second <= 3 {
+                let source = kvengine::write_pressure::RaftIoFeedback::default();
+                for _ in 0..200 {
+                    source.finish_persist(Duration::from_micros(950), 512 * 1024);
+                }
+                source.finish_persist(Duration::from_micros(2_000), 512 * 1024);
+                io.persist = source
+                    .sample(Instant::now() + Duration::from_millis(101))
+                    .persist;
+            }
+            let decision = budget.update(io, at);
+            assert_eq!(decision.cut, second == 6);
+            if second <= 3 {
+                assert_eq!(decision.health, Health::Hold);
+                assert_eq!(budget.high_windows, 0);
+                assert!(budget.decision_persist > 0.001);
+                assert!(budget.decision_persist_pressure_signal < 0.001);
+                assert!(!decision.probe_safe);
+            }
+        }
+    }
+
+    #[test]
+    fn test_missing_raft_window_resets_pressure_confirmation() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        budget.pending_backlog(true, false, now);
+        for second in [1_u32, 2, 4, 5, 6] {
+            let at = now + WINDOW * second;
+            let decision = budget.update(sample(at, second.into(), 2_000), at);
+            assert_eq!(decision.cut, second == 6);
+            if second == 4 {
+                assert_eq!(budget.high_windows, 1);
+            }
+        }
     }
 
     #[test]
@@ -1858,7 +1960,7 @@ pub(super) mod tests {
         assert_eq!(budget.effective_rate, 0.0);
         budget.pending_backlog(false, true, now);
         let mut last = IoDecision::default();
-        for i in 1..=20 {
+        for i in 1..=30 {
             let at = now + Duration::from_millis(100 * i);
             budget.refill(at);
             if budget.guarantee_candidate(1, 5).is_some() {

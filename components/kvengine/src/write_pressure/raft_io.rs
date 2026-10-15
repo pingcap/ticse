@@ -70,6 +70,29 @@ impl IoHistogram {
         }
         Some(self.max)
     }
+
+    /// Returns the lower boundary of the quantile's bucket. A pressure decision
+    /// must use this bound: the upper bound can exceed a threshold even when
+    /// every observation in that bucket is below it. The first bucket has a
+    /// zero lower bound; the last bucket remains conservative after overflow.
+    pub fn quantile_lower_bound(&self, fraction: f64) -> Option<f64> {
+        if self.count == 0 {
+            return None;
+        }
+        let rank = (self.count as f64 * fraction).ceil().max(1.0) as u64;
+        let mut count = 0;
+        for (index, &n) in self.bins.iter().enumerate() {
+            count += n;
+            if count >= rank {
+                return Some(if index == 0 {
+                    0.0
+                } else {
+                    1.25_f64.powi(index as i32 - 1)
+                });
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -309,6 +332,29 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_quantile_bounds_do_not_turn_bucket_rounding_into_pressure() {
+        let mut histogram = IoHistogram::default();
+        assert!(histogram.quantile_lower_bound(0.99).is_none());
+        for _ in 0..200 {
+            histogram.observe(950.0);
+        }
+        // A larger outlier makes the upper bound exceed 1 ms although the
+        // actual P99 is 950 us. Pressure is unconfirmed; recovery stays strict.
+        histogram.observe(2_000.0);
+        assert!(histogram.quantile(0.99).unwrap() > 1_000.0);
+        assert!(histogram.quantile_lower_bound(0.99).unwrap() < 1_000.0);
+
+        let mut histogram = IoHistogram::default();
+        for _ in 0..200 {
+            histogram.observe(1_100.0);
+        }
+        // Capping the upper bound at the observed maximum must not change the
+        // bucket's lower bound, which confirms pressure at this threshold.
+        assert_eq!(histogram.quantile(0.99), Some(1_100.0));
+        assert!(histogram.quantile_lower_bound(0.99).unwrap() > 1_000.0);
+    }
 
     #[test]
     fn test_physical_windows_expire_and_do_not_refresh_source_time() {

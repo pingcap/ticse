@@ -1557,6 +1557,9 @@ Why:
   per envelope, and producer-owned outstanding watermarks. Read-only snapshots
   never refresh producer timestamps. Dynamic admission uses the independent
   Store memtable ratio; Region pressure retains its existing limiter scope.
+  Latency quantiles expose conservative bucket bounds: use the lower bound to
+  confirm pressure and the upper bound to confirm healthy recovery. Diagnostic
+  upper bounds alone must not turn histogram rounding into confirmed pressure.
 - TxnFile admission memory uses retained metadata/index sizes, independently
   of command cost and file bytes; it must not load data or refresh cache TTLs.
 - See [adaptive write admission](../../doc/features/adaptive-write-admission.md)

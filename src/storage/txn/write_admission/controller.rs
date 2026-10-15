@@ -1824,18 +1824,29 @@ mod tests {
         let now = Instant::now();
         let mut c = dynamic_controller(now);
         c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        c.io_budget.as_mut().unwrap().set_active(3, true, now);
 
-        for second in 1..=2 {
+        for second in 1..=3 {
             feedback_window(&mut c, now, second, 20_000, 0, 100, 0.99);
+            if second < 3 {
+                assert_eq!(c.rate, Some(2_000.0));
+            }
         }
         assert_eq!(c.rate, Some(1_600.0));
         assert_eq!(c.dynamic_causes, IO_CAUSE);
-        for second in 3..=4 {
+        for second in 4..=6 {
             feedback_window(&mut c, now, second, 3_000, 0, 100, 0.99);
         }
         assert_eq!(c.rate, Some(1_280.0));
+        assert!(
+            c.io_budget
+                .as_ref()
+                .unwrap()
+                .tenant_status()
+                .all(|tenant| tenant.guaranteed == 200.0)
+        );
 
-        for second in 5..=6 {
+        for second in 7..=8 {
             let queued = if second % 2 == 0 {
                 32 * 1024
             } else {
@@ -1851,7 +1862,7 @@ mod tests {
             assert!(!decision.probe_safe);
             assert_eq!(c.rate, Some(1_280.0));
         }
-        for second in 7..=12 {
+        for second in 9..=14 {
             let queued = if second % 2 == 0 {
                 32 * 1024
             } else {
@@ -1865,7 +1876,7 @@ mod tests {
                 .last_decision(now + Duration::from_secs(second));
             assert!(decision.old_work_retired);
             assert!(decision.probe_safe);
-            if second < 12 {
+            if second < 14 {
                 assert_eq!(c.rate, Some(1_280.0));
             }
         }
