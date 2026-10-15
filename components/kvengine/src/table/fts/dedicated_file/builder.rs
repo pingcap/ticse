@@ -623,8 +623,7 @@ fn compute_term_aligned_sub_offsets(
     dir: &super::BytesDirRO,
     sub_size: usize,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    // Every field's postings slice has its own 8-byte token-count header.
-    // Term ranges are relative to that field, not the complete composite file.
+    // Each field's postings body follows an 8-byte token-count header.
     const TANTIVY_IDX_HEADER_LEN: usize = 8;
 
     let idx_len = dir.idx.len();
@@ -650,12 +649,18 @@ fn compute_term_aligned_sub_offsets(
         if inv.terms().num_terms() == 0 {
             continue;
         }
+        // Field ranges use offsets in the complete `.idx` / `.pos` component.
+        // Each covers this field's data for all terms, including the `.idx` header.
         let idx_field = segment_reader
             .postings_field_range(field)
             .ok_or_else(|| anyhow!("missing postings field {field:?}"))?;
         let pos_field = segment_reader
             .positions_field_range(field)
             .ok_or_else(|| anyhow!("missing positions field {field:?}"))?;
+        // TermInfo::postings_range is relative to the body after the `.idx` header.
+        // Add idx_field.start + 8 to both endpoints to get component offsets.
+        // TermInfo::positions_range is relative to pos_field.start: `.pos` fields
+        // have no header, so add only pos_field.start to its endpoints.
         let mut stream = inv.terms().stream()?;
         while stream.advance() {
             let term_info = stream.value();
@@ -757,11 +762,10 @@ fn absolute_term_range(
     term: &Range<usize>,
     header_len: usize,
 ) -> Result<Range<usize>> {
-    let body_start = field
-        .start
-        .checked_add(header_len)
-        .filter(|start| *start <= field.end)
-        .ok_or_else(|| anyhow!("Tantivy field is smaller than its header"))?;
+    if field.start > field.end || field.end - field.start < header_len {
+        bail!("Tantivy field is smaller than its header");
+    }
+    let body_start = field.start + header_len;
     if term.start > term.end || term.end > field.end - body_start {
         bail!("Tantivy term range {term:?} exceeds field {field:?}");
     }
