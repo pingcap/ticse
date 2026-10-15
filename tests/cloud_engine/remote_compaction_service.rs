@@ -124,8 +124,8 @@ fn test_remote_compaction_service_contract() {
     // goes through the segment fetcher.
     let mut opts = TikvWorkerOptions::default();
     opts.disable_ia();
-    opts.ia_prefetch_segments = 2;
-    opts.ia_min_input_size = ReadableSize(0);
+    opts.streaming_read_ahead_segments = 2;
+    opts.streaming_min_input_size = ReadableSize(0);
     cluster.start_tikv_workers(alloc_node_id_vec(1), opts);
     runtime.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
     let url = format!("http://{}/compact", cluster.tikv_worker_endpoints()[0]);
@@ -169,7 +169,7 @@ fn test_remote_compaction_service_contract() {
         );
         // The worker runs in this process, so its prefetch counter says whether
         // the request really read through IA. Without this the case passes just as well
-        // with `ia-prefetch-segments` back at its default of 0.
+        // with `read-ahead-segments` back at its default of 0.
         assert!(
             kvengine::metrics::ENGINE_COMPACTION_PREFETCH_FETCHED_BYTES_TOTAL.get()
                 > fetched_before,

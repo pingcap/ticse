@@ -900,7 +900,7 @@ lazy_static! {
 
 // IA compaction inputs, in their own block because the blocks above are at the
 // macro recursion limit. `wait_seconds` records every read that had to block on
-// a late prefetch: many short waits point at a small `ia-prefetch-segments`,
+// a late prefetch: many short waits point at a small `read-ahead-segments`,
 // long waits at slow S3.
 lazy_static! {
     pub static ref ENGINE_COMPACTION_PREFETCH_WAIT_SECONDS: Histogram = register_histogram!(

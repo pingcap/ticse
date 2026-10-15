@@ -1010,6 +1010,43 @@ async fn register_compactor_to_store(
 #[macro_use]
 extern crate serde_derive;
 
+/// `[compaction-streaming]`: remote compactions read their inputs by segment
+/// instead of downloading them whole.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+#[serde(deny_unknown_fields)]
+pub struct CompactionStreamingConfig {
+    /// Segments read ahead per input stream beyond the one being read. `0` —
+    /// the default — downloads every input whole; a pool opts in by setting it.
+    pub read_ahead_segments: usize,
+    /// Requests with less input than this download every input whole. Default
+    /// 128 MiB: below it, the extra GETs and read-ahead waits slow the
+    /// compaction more than streaming saves, since a streaming request also
+    /// reserves ~96 MiB of fixed output terms.
+    pub min_input_size: ReadableSize,
+}
+
+impl Default for CompactionStreamingConfig {
+    fn default() -> Self {
+        Self {
+            read_ahead_segments: 0,
+            min_input_size: ReadableSize::mb(128),
+        }
+    }
+}
+
+impl CompactionStreamingConfig {
+    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        // Past a few segments, reading further ahead adds memory with no
+        // measurable gain; the cap stops an unreasonably large window.
+        if self.read_ahead_segments > 16 {
+            return Err("compaction-streaming.read-ahead-segments must be at most 16".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1104,6 +1141,7 @@ pub struct Config {
     pub coprocessor_fairness: tikv::config::FairnessConfig,
     pub coprocessor_limiter: CoprocessorLimiterConfig,
     pub compaction_limiter: CompactionLimiterConfig,
+    pub compaction_streaming: CompactionStreamingConfig,
     pub write_sst_limiter: WriteSstLimiterConfig,
     pub load_data: LoadDataWorkerConfig,
     pub schema_manager: SchemaManagerConfig,
@@ -1156,6 +1194,7 @@ impl Default for Config {
             coprocessor_keyspace_metrics: false,
             coprocessor_limiter: CoprocessorLimiterConfig::default(),
             compaction_limiter: CompactionLimiterConfig::default(),
+            compaction_streaming: CompactionStreamingConfig::default(),
             write_sst_limiter: WriteSstLimiterConfig::default(),
             load_data: LoadDataWorkerConfig::default(),
             schema_manager: SchemaManagerConfig::default(),
@@ -1243,21 +1282,22 @@ impl Config {
         )?;
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
+        self.compaction_streaming.validate()?;
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
-        // Zero permits means `acquire().await` never returns, so every compaction
-        // with IA inputs would hang on its first segment.
-        if self.compaction_limiter.ia_prefetch_segments > 0 && self.ia.dfs_concurrency == 0 {
+        // Zero permits means `acquire().await` never returns, so every streaming
+        // compaction would hang on its first segment.
+        if self.compaction_streaming.read_ahead_segments > 0 && self.ia.dfs_concurrency == 0 {
             return Err("ia.dfs-concurrency must be positive when \
-                        compaction-limiter.ia-prefetch-segments is set"
+                        compaction-streaming.read-ahead-segments is set"
                 .into());
         }
         // A non-positive size cuts zero-length segments, which only a
         // `debug_assert` would catch.
-        if self.compaction_limiter.ia_prefetch_segments > 0 && self.ia.segment_size <= 0 {
+        if self.compaction_streaming.read_ahead_segments > 0 && self.ia.segment_size <= 0 {
             return Err("ia.segment-size must be positive when \
-                        compaction-limiter.ia-prefetch-segments is set"
+                        compaction-streaming.read-ahead-segments is set"
                 .into());
         }
         Ok(())
@@ -1380,51 +1420,51 @@ report-wru = false
     }
 
     #[test]
-    fn test_ia_prefetch_segments_defaults_to_zero() {
+    fn test_read_ahead_segments_defaults_to_zero() {
         // The feature ships off; each pool turns it on.
         let mut cfg: Config = toml::from_str("").unwrap();
-        assert_eq!(cfg.compaction_limiter.ia_prefetch_segments, 0);
+        assert_eq!(cfg.compaction_streaming.read_ahead_segments, 0);
         cfg.validate().unwrap();
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 2\n").unwrap();
-        assert_eq!(cfg.compaction_limiter.ia_prefetch_segments, 2);
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
+        assert_eq!(cfg.compaction_streaming.read_ahead_segments, 2);
         cfg.validate().unwrap();
     }
 
     #[test]
-    fn test_validate_bounds_ia_prefetch_segments() {
+    fn test_validate_bounds_read_ahead_segments() {
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 16\n").unwrap();
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 16\n").unwrap();
         cfg.validate().unwrap();
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 17\n").unwrap();
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 17\n").unwrap();
         let err = cfg.validate().unwrap_err().to_string();
         assert!(
-            err.contains("ia-prefetch-segments"),
+            err.contains("read-ahead-segments"),
             "unexpected error: {}",
             err
         );
     }
 
     #[test]
-    fn test_validate_rejects_zero_dfs_concurrency_with_prefetch_on() {
+    fn test_validate_rejects_zero_dfs_concurrency_with_streaming_on() {
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 2\n").unwrap();
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
         cfg.validate().unwrap();
         cfg.ia.dfs_concurrency = 0;
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dfs-concurrency"), "unexpected error: {}", err);
 
-        // Prefetch off: nothing acquires a permit, so zero is harmless.
+        // Streaming off: nothing acquires a permit, so zero is harmless.
         let mut cfg = Config::default();
         cfg.ia.dfs_concurrency = 0;
         cfg.validate().unwrap();
     }
 
     #[test]
-    fn test_validate_rejects_non_positive_segment_size_with_prefetch_on() {
+    fn test_validate_rejects_non_positive_segment_size_with_streaming_on() {
         let mut cfg: Config =
-            toml::from_str("[compaction-limiter]\nia-prefetch-segments = 2\n").unwrap();
+            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
         cfg.validate().unwrap();
         cfg.ia.segment_size = 0;
         let err = cfg.validate().unwrap_err().to_string();

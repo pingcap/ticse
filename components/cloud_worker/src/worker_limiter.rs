@@ -86,14 +86,6 @@ pub struct CompactionLimiterConfig {
     pub global_concurrency_factor: f64,
     pub max_queue_size: usize,
     pub wait_timeout: ReadableDuration,
-    /// Segments kept in flight per input beyond the one being read. `0` — the
-    /// default — reads every input whole; a pool opts in by setting it.
-    pub ia_prefetch_segments: usize,
-    /// Requests with less input than this read every input whole. Default
-    /// 128 MiB: below it, IA reads' extra GETs and prefetch waits slow the
-    /// compaction more than it saves, since an IA request also reserves
-    /// ~96 MiB of fixed output terms.
-    pub ia_min_input_size: ReadableSize,
     /// Output bytes one compaction may keep uploading at once. Default 64 MiB,
     /// the default `max_blob_table_size`. Raising it means re-checking
     /// `global_concurrency_factor * reservation` against the pod budget.
@@ -106,8 +98,6 @@ impl Default for CompactionLimiterConfig {
             global_concurrency_factor: 6.0,
             max_queue_size: 32,
             wait_timeout: ReadableDuration::secs(5),
-            ia_prefetch_segments: 0,
-            ia_min_input_size: ReadableSize::mb(128),
             max_inflight_upload_size: ReadableSize(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE),
         }
     }
@@ -123,11 +113,6 @@ impl CompactionLimiterConfig {
         }
         if self.max_queue_size == 0 {
             return Err("max queue size must be greater than 0".into());
-        }
-        // Past a few segments, deeper prefetching adds memory with no measurable
-        // gain; the cap stops an unreasonably large prefetch window.
-        if self.ia_prefetch_segments > 16 {
-            return Err("ia-prefetch-segments must be at most 16".into());
         }
         Ok(())
     }

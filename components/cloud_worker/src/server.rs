@@ -82,7 +82,7 @@ use tracker::{
 };
 
 use crate::{
-    Config,
+    CompactionStreamingConfig, Config,
     coprocessor_pool::{CoprocessorPoolHandle, ExecutionControl, ExecutionError},
     encryption::KeyspaceEncryptionInfoCache,
     load_data::{self, LoadDataManager},
@@ -91,7 +91,7 @@ use crate::{
     remote_cop::{record_remote_cop_outcome, record_remote_cop_scan_stats},
     txn_chunk,
     txn_chunk::TxnChunkHandler,
-    worker_limiter::{CompactionLimiterConfig, Permit, WorkerLimiter},
+    worker_limiter::{Permit, WorkerLimiter},
     write_sst,
     write_sst::WriteSstManager,
 };
@@ -342,18 +342,18 @@ async fn handle_compaction_internal(
 /// `old_kv_size`.
 fn pick_segment_fetcher(
     comp_req: &CompactionRequest,
-    limiter_config: &CompactionLimiterConfig,
+    streaming_config: &CompactionStreamingConfig,
     segment_fetcher: &SegmentFetcher,
 ) -> Result<SegmentFetcher, Option<PrefetchDecision>> {
     let can_use_ia = matches!(
         comp_req.compaction_tp,
         CompactionType::L0(_) | CompactionType::L1Plus(_) | CompactionType::Major(_)
     );
-    if limiter_config.ia_prefetch_segments == 0 || !can_use_ia {
+    if streaming_config.read_ahead_segments == 0 || !can_use_ia {
         return Err(None);
     }
-    // See `ia_min_input_size` for why small requests read whole.
-    if comp_req.input_size < limiter_config.ia_min_input_size.0 {
+    // See `min_input_size` for why small requests read whole.
+    if comp_req.input_size < streaming_config.min_input_size.0 {
         return Err(Some(PrefetchDecision::below_min_input_size));
     }
     if comp_req.ia_input_metas().is_empty() {
@@ -423,7 +423,7 @@ async fn reserve_memory_and_open_inputs(
     let tag = comp_req.get_tag();
     let picked = pick_segment_fetcher(
         comp_req,
-        &ctx.config.compaction_limiter,
+        &ctx.config.compaction_streaming,
         &ctx.segment_fetcher,
     );
     let (segment_fetcher, mut decision) = match picked {
@@ -454,7 +454,7 @@ async fn reserve_memory_and_open_inputs(
     let ia_inputs = match segment_fetcher {
         Some(fetcher) => {
             let opts = dfs::Options::default().with_shard(comp_req.shard_id, comp_req.shard_ver);
-            let prefetch_segments = ctx.config.compaction_limiter.ia_prefetch_segments;
+            let prefetch_segments = ctx.config.compaction_streaming.read_ahead_segments;
             let segment_size = ctx.config.ia.segment_size as u64;
             let inputs = open_inputs(&fetcher, segment_size, prefetch_segments, comp_req, opts)
                 .await
@@ -1636,16 +1636,15 @@ mod tests {
     #[test]
     fn test_pick_segment_fetcher_names_why_a_request_reads_whole() {
         let fetcher = SegmentFetcher::new(Arc::new(kvengine::dfs::InMemFs::new()), 1);
-        let mut config = CompactionLimiterConfig {
-            ia_prefetch_segments: 2,
-            ia_min_input_size: ReadableSize(0),
-            ..Default::default()
+        let mut config = CompactionStreamingConfig {
+            read_ahead_segments: 2,
+            min_input_size: ReadableSize(0),
         };
         let l1_plus = CompactionRequest {
             compaction_tp: kvengine::l1_plus_compaction_for_test(vec![1], vec![2], 1),
             ..Default::default()
         };
-        let reason = |req: &CompactionRequest, config: &CompactionLimiterConfig| {
+        let reason = |req: &CompactionRequest, config: &CompactionStreamingConfig| {
             pick_segment_fetcher(req, config, &fetcher).err()
         };
         assert_eq!(
@@ -1653,12 +1652,12 @@ mod tests {
             Some(Some(PrefetchDecision::no_ia_input))
         );
         assert_eq!(reason(&CompactionRequest::default(), &config), Some(None));
-        config.ia_min_input_size = ReadableSize::mb(1);
+        config.min_input_size = ReadableSize::mb(1);
         assert_eq!(
             reason(&l1_plus, &config),
             Some(Some(PrefetchDecision::below_min_input_size))
         );
-        config.ia_prefetch_segments = 0;
+        config.read_ahead_segments = 0;
         assert_eq!(reason(&l1_plus, &config), Some(None));
     }
 

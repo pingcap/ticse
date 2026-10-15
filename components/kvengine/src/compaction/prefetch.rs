@@ -83,7 +83,7 @@ struct PrefetchBuffer {
     /// Where each file's segments sit in `segments`, so a read can binary
     /// search within its own file. File ids are not ordered across the list.
     file_ranges: HashMap<u64, Range<usize>>,
-    /// Fixed `ia_prefetch_segments + 1` slots. Segment `i` lives in slot
+    /// Fixed `read-ahead-segments + 1` slots. Segment `i` lives in slot
     /// `i % window.len()`, so the resident segment count stays constant
     /// regardless of file size.
     window: Vec<Slot>,

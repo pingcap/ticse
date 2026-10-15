@@ -1080,8 +1080,9 @@ impl ServerCluster {
                     .keyspace_concurrency_factor = keyspace;
             }
 
-            tikv_worker_conf.compaction_limiter.ia_min_input_size = opts.ia_min_input_size;
-            tikv_worker_conf.compaction_limiter.ia_prefetch_segments = opts.ia_prefetch_segments;
+            tikv_worker_conf.compaction_streaming.min_input_size = opts.streaming_min_input_size;
+            tikv_worker_conf.compaction_streaming.read_ahead_segments =
+                opts.streaming_read_ahead_segments;
 
             // Temporary config to fix https://github.com/tidbcloud/cloud-storage-engine/issues/3525.
             // The value is not used as replication worker is disabled.
@@ -1797,11 +1798,11 @@ pub struct TikvWorkerOptions {
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
     pub ia_disk_cap: u64,
-    /// Non-zero turns on IA compaction reads, as `[compaction-limiter]
-    /// ia-prefetch-segments` does in production.
-    pub ia_prefetch_segments: usize,
-    /// Inputs below this never use IA; lower it so tiny test inputs do.
-    pub ia_min_input_size: ReadableSize,
+    /// Non-zero turns on compaction input streaming, as `[compaction-streaming]
+    /// read-ahead-segments` does in production.
+    pub streaming_read_ahead_segments: usize,
+    /// Inputs below this are never streamed; lower it so tiny test inputs are.
+    pub streaming_min_input_size: ReadableSize,
 
     pub backup_interval: Duration,
     pub backup_delay: Duration,
@@ -1829,8 +1830,8 @@ impl Default for TikvWorkerOptions {
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,
             ia_disk_cap: IA_DISK_CAP_DEF,
-            ia_prefetch_segments: 0,
-            ia_min_input_size: ReadableSize::mb(128),
+            streaming_read_ahead_segments: 0,
+            streaming_min_input_size: ReadableSize::mb(128),
             backup_interval: Duration::ZERO,
             backup_delay: Duration::ZERO,
             backup_skip_keyspace_meta: true,
