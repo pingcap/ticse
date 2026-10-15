@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, convert::TryFrom, io::Write};
+use std::{collections::HashSet, convert::TryFrom, io::Write, ops::Range};
 
 use anyhow::{Result, anyhow, bail};
 use bytes::{BufMut, Bytes};
@@ -623,18 +623,7 @@ fn compute_term_aligned_sub_offsets(
     dir: &super::BytesDirRO,
     sub_size: usize,
 ) -> Result<(Vec<u64>, Vec<u64>)> {
-    #[derive(Clone, Copy)]
-    struct TermRange {
-        start: usize,
-        end: usize,
-    }
-
-    // NOTE: Tantivy `.idx` (postings) starts with an 8-byte u64 header
-    // `total_num_tokens`. `term_info.postings_range` is relative to the
-    // postings body (see tantivy `InvertedIndexReader::new`), so we need to add
-    // the header length back to get offsets in the raw `.idx` file.
-    // The file format has been covered in e2e test, in case of future changes:
-    // test_term_aligned_sub_offsets_keep_idx_pos_reads_within_one_sub
+    // Each field's postings body follows an 8-byte token-count header.
     const TANTIVY_IDX_HEADER_LEN: usize = 8;
 
     let idx_len = dir.idx.len();
@@ -651,22 +640,43 @@ fn compute_term_aligned_sub_offsets(
             segment_readers.len()
         );
     }
+    let segment_reader = &segment_readers[0];
     let mut idx_term_ranges = Vec::new();
     let mut pos_term_ranges = Vec::new();
     for (field, _) in index.schema().fields() {
-        let inv = segment_readers[0].inverted_index(field)?;
+        let inv = segment_reader.inverted_index(field)?;
+        // Empty fields may have no entries in the composite files.
+        if inv.terms().num_terms() == 0 {
+            continue;
+        }
+        // Field ranges use offsets in the complete `.idx` / `.pos` component.
+        // Each covers this field's data for all terms, including the `.idx` header.
+        let idx_field = segment_reader
+            .postings_field_range(field)
+            .ok_or_else(|| anyhow!("missing postings field {field:?}"))?;
+        let pos_field = segment_reader
+            .positions_field_range(field)
+            .ok_or_else(|| anyhow!("missing positions field {field:?}"))?;
+        // TermInfo::postings_range is relative to the body after the `.idx` header.
+        // Add idx_field.start + 8 to both endpoints to get component offsets.
+        // TermInfo::positions_range is relative to pos_field.start: `.pos` fields
+        // have no header, so add only pos_field.start to its endpoints.
         let mut stream = inv.terms().stream()?;
         while stream.advance() {
             let term_info = stream.value();
-            idx_term_ranges.push(TermRange {
-                start: TANTIVY_IDX_HEADER_LEN + term_info.postings_range.start,
-                end: TANTIVY_IDX_HEADER_LEN + term_info.postings_range.end,
-            });
-            if pos_len > 0 {
-                pos_term_ranges.push(TermRange {
-                    start: term_info.positions_range.start,
-                    end: term_info.positions_range.end,
-                });
+            idx_term_ranges.push(absolute_term_range(
+                &idx_field,
+                &term_info.postings_range,
+                TANTIVY_IDX_HEADER_LEN,
+            )?);
+            // Exact fields have postings but no positions. Empty ranges do not
+            // participate in overlap checks or produce useful split boundaries.
+            if term_info.positions_range.start != term_info.positions_range.end {
+                pos_term_ranges.push(absolute_term_range(
+                    &pos_field,
+                    &term_info.positions_range,
+                    0,
+                )?);
             }
         }
     }
@@ -747,6 +757,21 @@ fn compute_term_aligned_sub_offsets(
     Ok((idx_offsets, pos_offsets))
 }
 
+fn absolute_term_range(
+    field: &Range<usize>,
+    term: &Range<usize>,
+    header_len: usize,
+) -> Result<Range<usize>> {
+    if field.start > field.end || field.end - field.start < header_len {
+        bail!("Tantivy field is smaller than its header");
+    }
+    let body_start = field.start + header_len;
+    if term.start > term.end || term.end > field.end - body_start {
+        bail!("Tantivy term range {term:?} exceeds field {field:?}");
+    }
+    Ok(body_start + term.start..body_start + term.end)
+}
+
 fn validate_sub_offsets(offsets: &[u64], file_len: u64) -> Result<()> {
     if offsets.len() < 2 {
         bail!(
@@ -781,6 +806,20 @@ mod tests {
 
     use super::*;
     use crate::table::fts::dedicated_file::test::dummy_tantivy_dir;
+
+    #[test]
+    fn test_term_ranges_cannot_cross_field_bounds() {
+        for (field, term, header) in [
+            (10..20, 0..3, 8),
+            (10..20, Range { start: 4, end: 2 }, 0),
+            (10..14, 0..1, 8),
+            (usize::MAX - 3..usize::MAX, 0..1, 8),
+        ] {
+            absolute_term_range(&field, &term, header)
+                .expect_err("term must fit inside its field body");
+        }
+        assert_eq!(absolute_term_range(&(10..20), &(0..2), 8).unwrap(), 18..20);
+    }
 
     /// Create a test DedicatedFileBuilder for IntPk
     fn create_int_builder() -> DedicatedFileBuilder<Vec<u8>, IntPk> {
