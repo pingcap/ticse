@@ -621,12 +621,7 @@ mod tests {
 
     fn replay_fixture(
         exported_index: u64,
-    ) -> (
-        test_engine::TestEngine,
-        CommittedLogReplayer,
-        Arc<Shard>,
-        ReplayContextGuard,
-    ) {
+    ) -> (test_engine::TestEngine, CommittedLogReplayer, Arc<Shard>) {
         let (test_engine, _) = test_engine::new_test_engine();
         let engine = test_engine.engine.clone();
         let shard = engine.get_shard(1).unwrap();
@@ -644,8 +639,7 @@ mod tests {
         meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
         let target = CommittedLogReplayTarget::new(region, shard.clone(), meta, exported_index);
         let replayer = CommittedLogReplayer::new(engine.clone(), target).unwrap();
-        init_replay_context(engine);
-        (test_engine, replayer, shard, ReplayContextGuard)
+        (test_engine, replayer, shard)
     }
 
     fn custom_entry(
@@ -669,22 +663,39 @@ mod tests {
         use kvengine::test_engine::{SnapshotTestData, new_test_lock};
         use rlog::CustomRaftLogType::{Commit, OnePc, Prewrite};
 
+        let committed = new_test_lock(b"committed", 20, b"committed value");
+        let pending = new_test_lock(b"pending", 40, b"pending value");
+        let history = [
+            custom_entry(1, OnePc, |log| {
+                log.append_one_pc(b"k", b"old value", false, false, 1, 11)
+            }),
+            custom_entry(2, Prewrite, |log| {
+                log.append_lock(b"committed", &committed.to_bytes())
+            }),
+            custom_entry(3, Commit, |log| log.append_commit(b"committed", 30)),
+            custom_entry(4, OnePc, |log| {
+                log.append_one_pc(b"k", b"new value", false, false, 4, 14)
+            }),
+            custom_entry(5, Prewrite, |log| {
+                log.append_lock(b"pending", &pending.to_bytes())
+            }),
+            empty_entry(6, 4),
+        ];
+        let mut expected = SnapshotTestData::default();
+        expected.put(b"k", 11, b"old value");
+        expected.put(b"k", 14, b"new value");
+        expected.put(b"committed", 30, b"committed value");
+        expected.lock(b"pending", &pending.to_bytes());
+
         for flush_bytes in [1, u64::MAX] {
-            let (engine, mut replayer, shard, _ctx) = replay_fixture(6);
+            let (engine, mut replayer, shard) = replay_fixture(6);
+            init_replay_context(engine.engine.clone());
+            let ctx = ReplayContextGuard;
             replayer.flush_bytes = flush_bytes;
             let old_memtable = Arc::downgrade(&shard.get_writable_mem_table().core);
-            let mut expected = SnapshotTestData::default();
-            expected.put(b"k", 11, b"old value");
-            expected.put(b"k", 14, b"new value");
-            expected.put(b"committed", 30, b"committed value");
-            replayer
-                .replay_entry(&custom_entry(1, OnePc, |log| {
-                    log.append_one_pc(b"k", b"old value", false, false, 1, 11);
-                }))
-                .unwrap();
+            replayer.replay_entry(&history[0]).unwrap();
 
-            // Retaining the old memtable here would accumulate flushed data for
-            // the entire replay, even when final data reads remain correct.
+            // Pinned flushed data would accumulate throughout a long replay.
             if flush_bytes == 1 {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 while old_memtable.strong_count() != 0 && std::time::Instant::now() < deadline {
@@ -692,36 +703,14 @@ mod tests {
                 }
                 assert_eq!(old_memtable.strong_count(), 0);
             }
-
-            let lock = new_test_lock(b"committed", 20, b"committed value");
-            replayer
-                .replay_entry(&custom_entry(2, Prewrite, |log| {
-                    log.append_lock(b"committed", &lock.to_bytes());
-                }))
-                .unwrap();
-            replayer
-                .replay_entry(&custom_entry(3, Commit, |log| {
-                    log.append_commit(b"committed", 30);
-                }))
-                .unwrap();
-            replayer
-                .replay_entry(&custom_entry(4, OnePc, |log| {
-                    log.append_one_pc(b"k", b"new value", false, false, 4, 14);
-                }))
-                .unwrap();
-            let pending = new_test_lock(b"pending", 40, b"pending value");
-            expected.lock(b"pending", &pending.to_bytes());
-            replayer
-                .replay_entry(&custom_entry(5, Prewrite, |log| {
-                    log.append_lock(b"pending", &pending.to_bytes());
-                }))
-                .unwrap();
-            replayer.replay_entry(&empty_entry(6, 4)).unwrap();
+            for entry in &history[1..] {
+                replayer.replay_entry(entry).unwrap();
+            }
             let snapshot = replayer.finish().unwrap().to_change_set();
             let dfs = engine.get_dfs().clone();
             let master_key = engine.get_master_key();
             drop(shard);
-            drop(_ctx);
+            drop(ctx);
             drop(engine);
             expected.verify_snapshots(dfs, master_key, &[snapshot]);
         }

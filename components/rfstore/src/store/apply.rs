@@ -4227,82 +4227,106 @@ mod tests {
     use super::*;
     use crate::store::tests::new_test_engines;
 
+    fn change_set_request(cs: &kvenginepb::ChangeSet) -> kvproto::raft_cmdpb::CustomRequest {
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_change_set(cs);
+        builder.build()
+    }
+
+    fn apply_control_request(
+        applier: &mut Applier,
+        ctx: &mut ApplyContext,
+        raft: &rfengine::RfEngine,
+        meta: &mut kvengine::ShardMeta,
+        cs: &kvenginepb::ChangeSet,
+        index: u64,
+    ) -> (bool, exporting::Control, exporting::Control) {
+        let mut applied = cs.clone();
+        let clears_progress = exporting::prepare_export_control(&mut applied, meta, index);
+        applied.sequence = index;
+        meta.apply_change_set(&applied);
+        let mut wb = rfengine::WriteBatch::new();
+        crate::store::peer_storage::write_engine_meta(&mut wb, 1, meta);
+        raft.write(wb).unwrap();
+        ctx.exec_log_index = index;
+        let req = change_set_request(cs);
+        let log = rlog::CustomRaftLog::new_from_data(req.get_data());
+        applier
+            .exec_custom_log(ctx, TraceContext::default(), &log, None)
+            .unwrap();
+        let shard = ctx.engine.get_shard(1).unwrap();
+        let kv = exporting::Control::decode(
+            shard.get_property(exporting::EXPORT_CONTROL_KEY).as_deref(),
+        );
+        (clears_progress, exporting::Control::load(raft, 1), kv)
+    }
+
     #[test]
-    fn test_export_control_applies_queued_requests_consistently() {
-        use crate::store::{
-            peer_storage::{load_engine_meta, write_engine_meta},
-            recovery_log::recover_change_set,
-        };
+    fn test_export_control_apply_and_replay_preserve_latest_stop() {
+        use crate::store::{peer_storage::load_engine_meta, recovery_log::recover_change_set};
 
         let (engines, _tmp_dir) = new_test_engines();
         let mut meta = load_engine_meta(&engines.raft, 1, 1).unwrap();
         let mut applier = Applier::new_for_test();
         applier.region.mut_region_epoch().set_version(meta.ver);
         let mut ctx = ApplyContext::new(engines.kv.clone(), None, None, None);
-        ctx.exec_log_term = 1;
-
-        // Prepare every request before any apply, including Stop followed by Start.
-        let requests = [true, true, false, false, true]
+        ctx.exec_log_term = 7;
+        let running = exporting::Control {
+            current: exporting::Mode::Running,
+        };
+        let stopped = exporting::Control {
+            current: exporting::Mode::Stopped { error: None },
+        };
+        let history = [
+            (true, &running, true),
+            (true, &running, false),
+            (false, &stopped, true),
+            (false, &stopped, false),
+            (true, &running, true),
+            (false, &stopped, true),
+        ];
+        // Queue the original requests before applying any of them.
+        let requests = history
             .iter()
-            .copied()
             .enumerate()
-            .map(|(i, enabled)| {
-                let requested = exporting::Control {
-                    current: if enabled {
-                        exporting::Mode::Running
-                    } else {
-                        exporting::Mode::default()
-                    },
-                };
-                let mut cs = kvengine::new_change_set(meta.id, meta.ver);
-                cs.set_property_key(exporting::EXPORT_CONTROL_KEY.to_owned());
-                cs.set_property_value(requested.encode());
-                (cs, 10 + i as u64)
+            .map(|(offset, (enabled, ..))| {
+                (
+                    exporting::new_test_control_request(&meta, *enabled),
+                    41 + offset as u64,
+                )
             })
             .collect::<Vec<_>>();
 
-        for (cs, log_index) in &requests {
-            let requested = exporting::Control::decode(Some(&cs.property_value));
-            ctx.exec_log_index = *log_index;
-            let mut applied = cs.clone();
-            exporting::prepare_export_control(&mut applied, &meta, ctx.exec_log_index);
-            applied.sequence = ctx.exec_log_index;
-            meta.apply_change_set(&applied);
-            let mut wb = rfengine::WriteBatch::new();
-            write_engine_meta(&mut wb, 1, &meta);
-            engines.raft.write(wb).unwrap();
-
-            // Online KV apply consumes the original request, not the resolved copy.
-            let mut builder = rlog::CustomBuilder::new();
-            builder.set_change_set(cs);
-            let req = builder.build();
-            let custom = rlog::CustomRaftLog::new_from_data(req.get_data());
-            applier
-                .exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)
-                .unwrap();
-            let shard = engines.kv.get_shard(1).unwrap();
-            let kv_control = exporting::Control::decode(
-                shard.get_property(exporting::EXPORT_CONTROL_KEY).as_deref(),
+        for ((cs, index), (_, expected, clears_progress)) in requests.iter().zip(history) {
+            assert_eq!(
+                apply_control_request(&mut applier, &mut ctx, &engines.raft, &mut meta, cs, *index),
+                (clears_progress, expected.clone(), expected.clone()),
+                "control apply at {index}"
             );
-            assert_eq!(kv_control, exporting::Control::load(&engines.raft, 1));
-            assert_eq!(kv_control.is_running(), requested.is_running());
         }
 
-        // Recovery starts with metadata already preprocessed through the final Start.
-        for (cs, log_index) in requests {
+        // Replaying older Enables must preserve the final Stop, otherwise restart
+        // silently re-enables export and can retain logs behind its GC fence.
+        for (cs, index) in requests {
             let mut entry = Entry::default();
-            entry.index = log_index;
-            let mut builder = rlog::CustomBuilder::new();
-            builder.set_change_set(&cs);
-            let req = builder.build();
+            entry.index = index;
+            let req = change_set_request(&cs);
             let custom = rlog::CustomRaftLog::new_from_data(req.get_data());
             let recovered =
                 recover_change_set(&mut ctx, &entry, &meta, None, &custom, None).unwrap();
             assert_eq!(
                 exporting::Control::decode(Some(&recovered.property_value)),
-                exporting::Control::from_meta(&meta)
+                stopped,
+                "replay at {index}"
             );
         }
+        // Delayed physical flushes must leave the preprocessed control authoritative.
+        assert!(!kvengine::is_property_need_flush(
+            exporting::EXPORT_CONTROL_KEY
+        ));
+        assert!(!kvengine::is_property_need_initial_flush(
+            exporting::EXPORT_CONTROL_KEY
+        ));
     }
 
     fn build_pessimistic_txn_chunk(engine: &kvengine::Engine, chunk_id: u64, keys: &[&[u8]]) {

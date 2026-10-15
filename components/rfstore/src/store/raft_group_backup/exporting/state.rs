@@ -98,6 +98,8 @@ impl PeerContext {
         if meta.seq > peer.durable_commit_index || meta.data_sequence > peer.durable_commit_index {
             return;
         }
+        // TODO: Renew an existing initial snapshot only when the current
+        // exported_index has been truncated or the Region epoch version changes.
         if current
             .as_ref()
             .and_then(|state| state.initial_snapshot.as_ref())
@@ -609,46 +611,203 @@ fn apply_export_state(
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use kvengine::dfs::FileType;
+
     use super::*;
+    use crate::store::{initial_region, tests::new_test_peer_env};
+
+    fn state(
+        snapshot: (u64, u64, &[u8]),
+        progress: (u64, u64),
+        dependencies: &[(FileType, u64, u64)],
+    ) -> RegionExportState {
+        let mut state = RegionExportState::new();
+        // Join and persistence treat the selected snapshot payload as opaque.
+        state.mut_initial_snapshot().index = snapshot.0;
+        state.mut_initial_snapshot().snapshot_data = snapshot.2.to_vec();
+        state.base_segment_id = snapshot.1;
+        (state.exported_index, state.end_segment_id) = progress;
+        state.dependency_objects = dependencies
+            .iter()
+            .map(|&(file_type, file_id, index)| FileDependency {
+                file_type: file_type as u32,
+                file_id,
+                index,
+                ..Default::default()
+            })
+            .collect();
+        state
+    }
+
+    fn assert_state(mut actual: RegionExportState, mut expected: RegionExportState) {
+        for state in [&mut actual, &mut expected] {
+            state
+                .dependency_objects
+                .sort_by_key(|dep| (dep.file_type, dep.file_id));
+        }
+        assert_eq!(actual, expected);
+    }
+
+    fn request_export(
+        peer: &Peer,
+        ctx: &mut RaftContext,
+        export: &mut PeerContext,
+        requested: CommittedLogBackupRegion,
+    ) -> mpsc::Receiver<Result<rfenginepb::RegionExport>> {
+        let (tx, rx) = mpsc::channel();
+        export.request_log_export(
+            peer,
+            ctx,
+            requested,
+            Box::new(move |result| tx.send(result).unwrap()),
+        );
+        rx
+    }
+
+    fn receive_export(
+        reply: mpsc::Receiver<Result<rfenginepb::RegionExport>>,
+    ) -> Result<rfenginepb::RegionExport> {
+        reply.recv_timeout(Duration::from_secs(3)).unwrap()
+    }
+
+    fn finish_batch(ctx: &mut RaftContext) {
+        if !ctx.raft_wb.is_empty() {
+            ctx.global
+                .engines
+                .raft
+                .write(std::mem::take(&mut ctx.raft_wb))
+                .unwrap();
+        }
+        ctx.export_batch.notify(&ctx.global);
+    }
 
     #[test]
-    fn test_export_state_gossip_skips_future_versions() {
-        for version in [0, 1, 2, 127, u64::MAX] {
-            let mut state = RegionExportState::new();
-            state.exported_index = 42;
-            state.mut_unknown_fields().add_varint(8, version);
-            let data = encode_raft_log_export_state(&state);
-            assert_eq!(decode_raft_log_export_state(&data).is_some(), version <= 1);
+    fn test_joined_history_retains_replay_tail_after_restart() {
+        use FileType::{Blob, Sst, TxnChunk};
+
+        // The newer prologue covers old references, but not the published tail.
+        // Equal file IDs across file types must remain distinct dependencies.
+        let history = [
+            state(
+                (10, 500, b"old"),
+                (30, 900),
+                &[(Sst, 11, 22), (Blob, 11, 23), (Sst, 77, 19)],
+            ),
+            state(
+                (20, 700, b"new-z"),
+                (21, 800),
+                &[(Sst, 11, 21), (Blob, 88, 20)],
+            ),
+            state((20, 650, b"new-a"), (25, 850), &[(TxnChunk, 44, 25)]),
+        ];
+        let mut expected = state(
+            (20, 650, b"new-a"),
+            (30, 900),
+            &[(Sst, 11, 22), (Blob, 11, 23), (TxnChunk, 44, 25)],
+        );
+        let mut joined = history[0].clone();
+        for update in [&history[1], &history[2], &history[0], &history[1]] {
+            join_export_state(&mut joined, update.clone());
+        }
+        assert_state(joined.clone(), expected.clone());
+
+        let dir = tempfile::tempdir().unwrap();
+        let raft = super::super::open_test_raft(dir.path());
+        let mut wb = rfengine::WriteBatch::new();
+        write_export_state(&mut wb, 103, &initial_region(13, 211, 103), &joined);
+        raft.write(wb).unwrap();
+        raft.stop_worker(true);
+        drop(raft);
+        let recovered = super::super::open_test_raft(dir.path());
+        expected.version = RegionExportStateVersion::V1;
+        assert_state(load_export_state(&recovered, 103).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_encoding_retains_local_versions_while_gossip_rejects_future_versions() {
+        for (version, stored_version) in [
+            (0, RegionExportStateVersion::V1),
+            (1, RegionExportStateVersion::V1),
+            (127, RegionExportStateVersion::Unspecified),
+        ] {
+            let mut input = state(
+                (17, 509, b"snapshot"),
+                (43, 907),
+                &[(FileType::Blob, 811, 39)],
+            );
+            // Independent wire input: protobuf field 8 is the version enum.
+            input.merge_from_bytes(&[0x40, version]).unwrap();
+            let mut expected = input.clone();
+            expected.version = stored_version;
+            let mut wb = rfengine::WriteBatch::new();
+            write_export_state(&mut wb, 103, &initial_region(13, 211, 103), &input);
+            let stored = wb.get_state(103, RAFT_LOG_EXPORT_STATE_KEY).unwrap();
+            assert_state(decode_export_state(stored).unwrap(), expected.clone());
+            let gossip = decode_raft_log_export_state(&encode_raft_log_export_state(&input));
+            if version == 127 {
+                assert!(gossip.is_none());
+            } else {
+                assert_state(gossip.unwrap(), expected);
+            }
         }
     }
 
     #[test]
-    fn test_export_state_writes_version_to_storage_and_messages() {
-        let mut region = kvproto::metapb::Region::new();
-        region.id = 1;
-        for version in [0, 1, 127] {
-            // Parsing a future enum value stores it in protobuf unknown fields.
-            let mut state: RegionExportState =
-                protobuf::parse_from_bytes(&[0x40, version]).unwrap();
-            state.exported_index = 42;
-            let original = state.write_to_bytes().unwrap();
+    fn test_export_requests_receive_snapshot_identity_and_terminal_errors_after_notification() {
+        tikv_util::thread_group::set_properties(Some(Default::default()));
+        tikv_util::defer!(tikv_util::thread_group::mark_shutdown());
+        let mut region = initial_region(1, 211, 103);
+        region.mut_region_epoch().version = 29;
+        region.start_key = tikv_util::codec::bytes::encode_bytes(b"snapshot-a");
+        region.end_key = tikv_util::codec::bytes::encode_bytes(b"snapshot-z");
+        let (peer, mut ctx, _dir) = new_test_peer_env(&region, None);
+        let mut export = PeerContext::default();
+        let requested = CommittedLogBackupRegion::from_region(&region);
+        let reply = request_export(&peer.peer, &mut ctx, &mut export, requested.clone());
 
-            let mut wb = rfengine::WriteBatch::new();
-            write_export_state(&mut wb, 2, &region, &state);
-            let persisted = wb.get_state(2, RAFT_LOG_EXPORT_STATE_KEY).unwrap();
-            let message = encode_raft_log_export_state(&state);
-            assert_eq!(persisted, &message[RAFT_LOG_EXPORT_STATE_PREFIX.len()..]);
-
-            if version == 0 {
-                let decoded: RegionExportState = protobuf::parse_from_bytes(persisted).unwrap();
-                assert_eq!(decoded.version, RegionExportStateVersion::V1);
-                assert_eq!(decoded.exported_index, 42);
-            } else {
-                assert_eq!(persisted, original);
+        // The reply's identity comes from the selected snapshot, not the live Peer.
+        let mut snapshot_region = region.clone();
+        snapshot_region.mut_region_epoch().version = 19;
+        let mut meta = peer.peer.get_store().shard_meta.as_ref().unwrap().clone();
+        meta.ver = 19;
+        let mut published = RegionExportState::new();
+        published.exported_index = peer.peer.get_store().commit_index() + 7;
+        published
+            .set_initial_snapshot(Prologue::new(&snapshot_region, &meta, 503).initial_snapshot);
+        write_export_state(&mut ctx.raft_wb, 103, &region, &published);
+        export.on_progress(&mut ctx.export_batch, &published);
+        assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+        finish_batch(&mut ctx);
+        published.version = RegionExportStateVersion::V1;
+        assert_eq!(
+            receive_export(reply).unwrap(),
+            rfenginepb::RegionExport {
+                region_id: 211,
+                epoch_version: 19,
+                start_key: region.start_key,
+                end_key: region.end_key,
+                state: Some(published).into(),
+                ..Default::default()
             }
-            // Storage decoding retains future versions; compatibility gates gossip only.
-            assert!(decode_export_state(persisted).is_some());
-            assert_eq!(state.write_to_bytes().unwrap(), original);
-        }
+        );
+
+        let mut stale = requested.clone();
+        stale.epoch_version += 1;
+        let stale_reply = request_export(&peer.peer, &mut ctx, &mut export, stale);
+        let failed_reply = request_export(&peer.peer, &mut ctx, &mut export, requested);
+        export.fail_log_export(&peer.peer, &mut ctx.export_batch, "upload unavailable");
+        assert_eq!(
+            failed_reply.try_recv().unwrap_err(),
+            mpsc::TryRecvError::Empty
+        );
+        finish_batch(&mut ctx);
+        assert!(matches!(
+            receive_export(stale_reply).unwrap_err(),
+            crate::Error::EpochNotMatch(_, _)
+        ));
+        assert!(matches!(receive_export(failed_reply).unwrap_err(),
+            crate::Error::ExportNotReady { region_id: 211, peer_id: 103, message } if message == "upload unavailable"));
     }
 }

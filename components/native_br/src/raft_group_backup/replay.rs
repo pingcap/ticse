@@ -754,23 +754,24 @@ mod tests {
     }
 
     #[test]
-    fn test_replay_refuses_truncated_archive() {
-        let batches = replay_inputs(stream::iter([Ok(vec![
-            write_record(10, 1),
-            write_record(11, 1),
-        ])]));
-        let error = replay_test_regions(&[2, 2], batches).unwrap_err();
-        assert!(error.to_string().contains("incomplete"));
-    }
-
-    #[test]
-    fn test_parallel_replay_preserves_source_error() {
-        let batches = replay_inputs(stream::iter([
-            Ok(vec![write_record(10, 1)]),
-            Err(committed_log_error("test segment decode error")),
-        ]));
-        let error = replay_test_regions(&[2, 2], batches).unwrap_err();
-        assert!(error.to_string().contains("test segment decode error"));
+    fn test_replay_rejects_incomplete_archive_and_preserves_source_error() {
+        for (batches, expected_error) in [
+            (
+                vec![Ok(vec![write_record(10, 1), write_record(11, 1)])],
+                "Region 11 is incomplete: expected index 2, exported index 2",
+            ),
+            (
+                vec![
+                    Ok(vec![write_record(10, 1)]),
+                    Err(committed_log_error("test segment decode error")),
+                ],
+                "test segment decode error",
+            ),
+        ] {
+            let error =
+                replay_test_regions(&[1, 2], replay_inputs(stream::iter(batches))).unwrap_err();
+            assert!(error.to_string().contains(expected_error), "{}", error);
+        }
     }
 
     #[test]

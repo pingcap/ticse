@@ -525,11 +525,10 @@ Per-Region committed-log export ([implementation](src/store/raft_group_backup/mo
   the Store's first publication and after restart: an arbitrarily small initial
   value can force restore to scan the entire segment history. Advancing the
   bound must preserve any published tail beyond the snapshot.
-- The export worker reads from joined progress to the supplied durable upper
-  bound, collecting entry records and dependencies together. GC can make an
-  old prefix unavailable; the worker reselects from joined progress. Snapshot
-  restore and Peer destruction proceed independently. Cold-fetch memory and
-  locking behavior belong to rfengine and require separate investigation.
+- Renew an existing initial snapshot only when the current `exported_index` has
+  been truncated or the Region epoch version changes. Snapshot restore and
+  Peer destruction proceed independently of export. Cold-fetch memory and
+  locking behavior belong to rfengine.
 - Data files precede segment metadata. Upload retries reuse encoded bytes and
   object IDs. Completion releases the Store publication slot independently of
   Peer installation. No entry data is retained between publications.

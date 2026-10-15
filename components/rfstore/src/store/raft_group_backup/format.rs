@@ -235,206 +235,161 @@ pub fn restore_entry(record: RaftEntryRecord) -> Entry {
     entry
 }
 
+/// Materializes caller-selected blocks in file order for archive tests.
+#[cfg(test)]
+pub(super) fn decode_blocks(
+    data: Bytes,
+    file: &RaftEntrySegmentDataFile,
+    start: u64,
+    regions: &BTreeSet<u64>,
+    cluster: u64,
+) -> Result<Vec<(u64, Vec<Entry>)>> {
+    segment_data_file_blocks(data, file, start, regions, cluster)?
+        .into_iter()
+        .map(|block| Ok((block.region_id, block.decode()?)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    use eraftpb::EntryType::{self, EntryConfChange, EntryConfChangeV2, EntryNormal};
+
     use super::*;
 
-    #[test]
-    fn test_segment_round_trip_and_checksum() {
-        let mut entry = Entry::default();
-        entry.index = 12;
-        entry.term = 3;
-        entry.context = vec![5].into();
-        entry.data = b"data".to_vec().into();
+    fn entry(index: u64, term: u64, kind: EntryType, context: &[u8], data: &[u8]) -> Entry {
+        Entry {
+            entry_type: kind,
+            context: context.to_vec().into(),
+            ..super::super::test_entry(index, term, data)
+        }
+    }
 
-        let mut segment = RaftEntrySegment::new();
-        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
-        segment.segment_id = 42;
-        segment.cluster_id = 7;
-        segment.entries.push(record_entry(7, &entry));
-        let encoded = encode_segment(&mut segment);
-        let decoded = decode_segment(&encoded).unwrap();
-        assert_eq!(decoded.segment_id, 42);
-        assert_eq!(decoded.cluster_id, 7);
-        let record = decoded.entries.into_vec().into_iter().next().unwrap();
-        assert_eq!(restore_entry(record), entry);
+    fn data_file(
+        histories: &[(u64, Vec<Entry>)],
+        compression: rfengine::CompressionType,
+    ) -> (Bytes, RaftEntrySegmentDataFile) {
+        let mut data = Vec::new();
+        let mut blocks = Vec::new();
+        for (region, entries) in histories {
+            append_segment_region_block(
+                &mut data,
+                &mut blocks,
+                *region,
+                entries
+                    .iter()
+                    .map(|entry| record_entry(*region, entry))
+                    .collect(),
+                907,
+                compression,
+            );
+        }
+        let mut file = RaftEntrySegmentDataFile::default();
+        file.id = 503;
+        file.compression_type = compression.to();
+        file.region_blocks = blocks.into();
+        (data.into(), file)
+    }
 
-        segment.version = RAFT_ENTRY_SEGMENT_VERSION + 1;
-        decode_segment(&encode_segment(&mut segment)).unwrap_err();
-
-        let mut corrupted = encoded.to_vec();
-        *corrupted.last_mut().unwrap() ^= 1;
-        decode_segment(&corrupted).unwrap_err();
+    // Construct consumer input independently of the production checksum writer.
+    fn checked_bytes(segment: &mut RaftEntrySegment) -> Bytes {
+        segment.checksum = 0;
+        segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
+        segment.write_to_bytes().unwrap().into()
     }
 
     #[test]
-    fn test_segment_data_file_compression_round_trip() {
-        let region_entries = |region_id, indexes: &[u64]| {
+    fn test_ranged_selection_preserves_complete_histories_in_file_order() {
+        let histories = [
+            (101, vec![entry(7, 3, EntryNormal, &[], b"outside")]),
             (
-                region_id,
-                indexes
-                    .iter()
-                    .map(|index| {
-                        let mut entry = Entry::new();
-                        entry.index = *index;
-                        entry.data = vec![region_id as u8; 4096].into();
-                        entry
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        };
-        let regions = [
-            region_entries(1, &[10]),
-            region_entries(3, &[20, 21]),
-            region_entries(7, &[30]),
+                211,
+                vec![
+                    entry(11, 5, EntryNormal, &[9], b"alpha"),
+                    entry(12, 7, EntryConfChangeV2, &[], b"member"),
+                ],
+            ),
+            (307, vec![entry(17, 11, EntryNormal, &[3], b"middle")]),
+            (409, vec![entry(23, 13, EntryNormal, &[], b"")]),
         ];
-        let encode = |compression_type| {
-            let mut data = Vec::new();
-            let mut region_blocks = Vec::new();
-            for (region_id, entries) in &regions {
-                append_segment_region_block(
-                    &mut data,
-                    &mut region_blocks,
-                    *region_id,
-                    entries
-                        .iter()
-                        .map(|entry| record_entry(*region_id, entry))
-                        .collect(),
-                    7,
-                    compression_type,
-                );
-            }
-            (Bytes::from(data), region_blocks)
-        };
-
-        let uncompressed = encode(rfengine::CompressionType::NoCompression);
-        let compressed = encode(rfengine::CompressionType::Lz4Compression);
-        assert!(compressed.0.len() < uncompressed.0.len());
-        for block in &uncompressed.1 {
-            let start = block.compressed_offset as usize;
-            let end = start + block.compressed_length as usize;
+        let requested = BTreeSet::from([211, 409]);
+        let expected = vec![histories[1].clone(), histories[3].clone()];
+        for compression in [
+            rfengine::CompressionType::NoCompression,
+            rfengine::CompressionType::Lz4Compression,
+        ] {
+            let (data, mut file) = data_file(&histories, compression);
+            let expected_range = file.region_blocks[1].compressed_offset..data.len() as u64;
+            file.region_blocks.reverse();
+            let range = segment_data_file_range(&file, &requested).unwrap().unwrap();
+            assert_eq!(range, expected_range);
             assert_eq!(
-                decode_segment(&uncompressed.0[start..end])
-                    .unwrap()
-                    .segment_id,
-                0
+                decode_blocks(
+                    data.slice(range.start as usize..range.end as usize),
+                    &file,
+                    range.start,
+                    &requested,
+                    907
+                )
+                .unwrap(),
+                expected
+            );
+            assert_eq!(
+                segment_data_file_range(&file, &BTreeSet::from([999])).unwrap(),
+                None
             );
         }
+    }
+
+    #[test]
+    fn test_independent_archive_rejects_corruption_and_misidentified_blocks() {
+        let mut segment = RaftEntrySegment::default();
+        segment.version = 1;
+        segment.cluster_id = 907;
+        segment.segment_id = 601;
+        segment.entries.push(RaftEntryRecord {
+            region_id: 211,
+            index: 31,
+            term: 17,
+            entry_type: EntryConfChange as u32,
+            proposal_context: 7,
+            data: b"independent entry".to_vec(),
+            ..Default::default()
+        });
+        let data = checked_bytes(&mut segment);
+        assert_eq!(decode_segment(&data).unwrap(), segment);
+        let mut file = RaftEntrySegmentDataFile::default();
+        file.id = 503;
+        file.region_blocks.push(RaftEntrySegmentRegionBlock {
+            region_id: 211,
+            compressed_length: data.len() as u64,
+            ..Default::default()
+        });
+        let requested = BTreeSet::from([211]);
+        let mut blocks = segment_data_file_blocks(data.clone(), &file, 0, &requested, 907).unwrap();
+        assert_eq!(blocks.len(), 1);
+        let block = blocks.pop().unwrap();
+        // Queued blocks must share the download rather than copy its allocation.
+        assert_eq!(block.data.as_ptr(), data.as_ptr());
         assert_eq!(
-            regions
-                .iter()
-                .map(|(_, entries)| entries.len())
-                .sum::<usize>(),
-            4
+            (block.region_id, block.decode().unwrap()),
+            (
+                211,
+                vec![entry(31, 17, EntryConfChange, &[7], b"independent entry")]
+            )
         );
 
-        for ((data, region_blocks), compression_type) in [
-            (uncompressed, rfengine::CompressionType::NoCompression),
-            (compressed, rfengine::CompressionType::Lz4Compression),
-        ] {
-            let mut file = RaftEntrySegmentDataFile::new();
-            file.id = 42;
-            file.compression_type = compression_type.to();
-            file.region_blocks = region_blocks.into();
-            assert_eq!(
-                file.region_blocks
-                    .iter()
-                    .map(|block| block.region_id)
-                    .collect::<Vec<_>>(),
-                vec![1, 3, 7]
-            );
+        // Keep protobuf valid so failure specifically proves checksum validation.
+        let mut corrupted = segment.clone();
+        corrupted.entries[0].term += 1;
+        decode_segment(&corrupted.write_to_bytes().unwrap()).unwrap_err();
+        segment.version = 2;
+        decode_segment(&checked_bytes(&mut segment)).unwrap_err();
 
-            let requested = BTreeSet::from([3]);
-            let range = segment_data_file_range(&file, &requested).unwrap().unwrap();
-            let mut blocks = segment_data_file_blocks(
-                data.slice(range.start as usize..range.end as usize),
-                &file,
-                range.start,
-                &requested,
-                7,
-            )
-            .unwrap();
-            assert_eq!(blocks.len(), 1);
-            let block = blocks.pop().unwrap();
-            assert_eq!(block.region_id, 3);
-            assert_eq!(block.data.as_ptr(), data[range.start as usize..].as_ptr());
-            assert_eq!(block.decode().unwrap(), regions[1].1);
-
-            // Corruption is detected only when the selected block is decoded.
-            let mut corrupted = data.to_vec();
-            corrupted[range.end as usize - 1] ^= 1;
-            let mut blocks = segment_data_file_blocks(
-                Bytes::from(corrupted).slice(range.start as usize..range.end as usize),
-                &file,
-                range.start,
-                &requested,
-                7,
-            )
-            .unwrap();
-            blocks.pop().unwrap().decode().unwrap_err();
-
-            // The decoder validates both the cluster and the indexed Region.
-            let mut blocks =
-                segment_data_file_blocks(data.clone(), &file, 0, &requested, 8).unwrap();
-            blocks.pop().unwrap().decode().unwrap_err();
-            let mut mismatched_file = file.clone();
-            mismatched_file.region_blocks[1].region_id = 5;
-            let mut blocks = segment_data_file_blocks(
-                data.clone(),
-                &mismatched_file,
-                0,
-                &BTreeSet::from([5]),
-                7,
-            )
-            .unwrap();
-            blocks.pop().unwrap().decode().unwrap_err();
-
-            let envelope = segment_data_file_range(&file, &BTreeSet::from([1, 7]))
-                .unwrap()
-                .unwrap();
-            assert_eq!(envelope, 0..data.len() as u64);
-            let blocks =
-                segment_data_file_blocks(data.clone(), &file, 0, &BTreeSet::from([1, 7]), 7)
-                    .unwrap();
-            assert_eq!(
-                blocks
-                    .iter()
-                    .map(|block| block.region_id)
-                    .collect::<Vec<_>>(),
-                [1, 7]
-            );
-            let entries = blocks
-                .into_iter()
-                .flat_map(|block| block.decode().unwrap())
-                .collect::<Vec<_>>();
-            assert_eq!(entries, [regions[0].1[0].clone(), regions[2].1[0].clone()]);
-
-            let mut shuffled_file = file.clone();
-            let mut shuffled_blocks = std::mem::take(&mut shuffled_file.region_blocks).into_vec();
-            shuffled_blocks.reverse();
-            shuffled_file.region_blocks = shuffled_blocks.into();
-            let shuffled_range = segment_data_file_range(&shuffled_file, &BTreeSet::from([1, 7]))
-                .unwrap()
-                .unwrap();
-            assert_eq!(shuffled_range, envelope);
-            let blocks = segment_data_file_blocks(
-                data.clone(),
-                &shuffled_file,
-                0,
-                &BTreeSet::from([1, 7]),
-                7,
-            )
-            .unwrap();
-            assert_eq!(
-                blocks
-                    .iter()
-                    .map(|block| block.region_id)
-                    .collect::<Vec<_>>(),
-                [1, 7]
-            );
-
-            segment_data_file_blocks(data.slice(1..), &file, 1, &BTreeSet::from([1, 3, 7]), 7)
-                .unwrap_err();
+        decode_blocks(data.clone(), &file, 0, &requested, 908).unwrap_err();
+        for (download, start) in [(data.slice(1..), 1), (data.slice(..data.len() - 1), 0)] {
+            decode_blocks(download, &file, start, &requested, 907).unwrap_err();
         }
+        file.region_blocks[0].region_id = 307;
+        decode_blocks(data, &file, 0, &BTreeSet::from([307]), 907).unwrap_err();
     }
 }

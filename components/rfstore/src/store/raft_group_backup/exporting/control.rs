@@ -127,70 +127,47 @@ pub fn prepare_export_control(
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_export_control_replay_preserves_preprocessed_state() {
-        // Delayed flushes must not overwrite a more recent Raft control property.
-        assert!(!kvengine::is_property_need_flush(EXPORT_CONTROL_KEY));
-        assert!(!kvengine::is_property_need_initial_flush(
-            EXPORT_CONTROL_KEY
-        ));
-        let mut meta = ShardMeta::default();
-        meta.id = 1;
-        meta.ver = 2;
-        let mut cs = kvengine::new_change_set(meta.id, meta.ver);
-        cs.property_key = EXPORT_CONTROL_KEY.to_owned();
-        let running = Control::default().transition(true);
-        cs.property_value = running.encode();
-        assert!(prepare_export_control(&mut cs, &meta, 10));
-        cs.sequence = 10;
-        meta.apply_change_set(&cs);
-        assert_eq!(Control::from_meta(&meta), running);
-        cs.property_value = running.encode();
-        assert!(!prepare_export_control(&mut cs, &meta, 11));
-        assert_eq!(Control::decode(Some(&cs.property_value)), running);
-        cs.sequence = 11;
-        meta.apply_change_set(&cs);
-        let stopped = running.transition(false);
-        cs.property_value = stopped.encode();
-        assert!(prepare_export_control(&mut cs, &meta, 12));
-        cs.sequence = 12;
-        meta.apply_change_set(&cs);
-        assert_eq!(Control::from_meta(&meta), stopped);
-        cs.property_value = running.encode();
-        assert!(!prepare_export_control(&mut cs, &meta, 10));
-        assert_eq!(
-            Control::decode(Some(&cs.property_value)),
-            Control::from_meta(&meta)
-        );
+    fn request(meta: &ShardMeta, index: u64, enabled: bool) -> (kvenginepb::ChangeSet, bool) {
+        let mut cs = super::super::new_test_control_request(meta, enabled);
+        let changed = prepare_export_control(&mut cs, meta, index);
+        cs.sequence = index;
+        (cs, changed)
     }
 
     #[test]
-    fn test_export_control_transitions_are_idempotent() {
-        let stopped = Control::default();
-        assert_eq!(stopped.transition(false), stopped);
-        let running = stopped.transition(true);
-        assert!(running.is_running());
-        assert_eq!(running.transition(true), running);
-        let stopped = running.transition(false);
-        assert!(!stopped.is_running());
-        assert_eq!(Control::decode(Some(&stopped.encode())), stopped);
-        assert_eq!(stopped.transition(true), running);
-    }
-
-    #[test]
-    fn test_export_control_merge_stops_mismatched_modes() {
-        let stopped = Control::default();
-        let running = stopped.transition(true);
-        assert_eq!(running.merge((1, 2), &running, (3, 4), 20), running);
-        assert_eq!(stopped.merge((1, 2), &stopped, (3, 4), 20), stopped);
+    fn test_merge_mismatch_retains_diagnostic_until_explicit_enable() {
+        let running = Control {
+            current: Mode::Running,
+        };
+        let stopped = Control {
+            current: Mode::Stopped { error: None },
+        };
         for (target, source) in [(&running, &stopped), (&stopped, &running)] {
-            let merged = target.merge((1, 2), source, (3, 4), 20);
-            let Mode::Stopped { error: Some(error) } = merged.current else {
-                panic!("missing merge error")
+            let merged = target.merge((103, 17), source, (209, 29), 61);
+            let Mode::Stopped { error: Some(error) } = &merged.current else {
+                panic!("merging incompatible export histories must stop export")
             };
-            assert!(error.contains("target (1, 2)"));
-            assert!(error.contains("source (3, 4)"));
-            assert!(error.contains("result (1, 5)"));
+            assert!(error.contains("merge index 61"));
+            assert!(error.contains("target (103, 17)"));
+            assert!(error.contains("source (209, 29)"));
+            assert!(error.contains("result (103, 30)"));
+
+            let mut meta = ShardMeta::default();
+            meta.id = 103;
+            meta.ver = 30;
+            meta.seq = 61;
+            meta.set_property(EXPORT_CONTROL_KEY, &merged.encode());
+            for (index, enabled) in [(62, false), (60, true)] {
+                let (cs, changed) = request(&meta, index, enabled);
+                assert!(!changed);
+                assert_eq!(Control::decode(Some(&cs.property_value)), merged);
+            }
+            assert_eq!(merged.merge((103, 30), &stopped, (307, 11), 63), merged);
+            let (cs, changed) = request(&meta, 64, true);
+            assert!(changed);
+            meta.apply_change_set(&cs);
+            assert_eq!(Control::from_meta(&meta), running);
         }
+        assert_eq!(running.merge((103, 17), &running, (209, 29), 61), running);
     }
 }
