@@ -1100,6 +1100,65 @@ fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
     cluster.stop();
 }
 
+/// Split completion in PD does not mean every peer has applied the split or
+/// that the new regions have elected leaders. Establish those conditions
+/// before installing failpoints, then allow a full election interval to move
+/// each leader rather than using the harness's shorter fixed transfer wait.
+fn prepare_cross_keyspace_merge_leaders(
+    cluster: &ServerCluster,
+    client: &mut test_cloud_server::client::ClusterClient,
+    source_key: &[u8],
+    target_key: &[u8],
+) {
+    let nodes = cluster.get_nodes();
+    for key in [source_key, target_key] {
+        cluster.wait_region_replicated(key, nodes.len());
+    }
+    let source = client.get_region_by_key(source_key);
+    let target = client.get_region_by_key(target_key);
+    assert!(test_cloud_server::try_wait(
+        || [&source, &target].iter().all(|region| {
+            nodes.iter().all(|&node| {
+                cluster
+                    .get_kvengine(node)
+                    .get_shard_with_ver(region.id, region.epoch.version)
+                    .is_ok_and(|shard| shard.get_initial_flushed())
+            })
+        }),
+        30
+    ));
+
+    for (region, node, key) in [
+        (&source, nodes[0], source_key),
+        (&target, nodes[1], target_key),
+    ] {
+        // A successful read also waits for the split region's current-term
+        // entry to apply, so leader transfer starts from a usable leader.
+        assert!(client.get_key_version(key, u64::MAX).unwrap().is_none());
+        let peer = region
+            .peers
+            .iter()
+            .find(|peer| peer.store_id == cluster.get_store_id(node))
+            .unwrap()
+            .clone();
+        cluster
+            .get_pd_client()
+            .transfer_leader(region.id, peer.clone(), vec![]);
+        assert!(
+            cluster.wait_leader(region.id, peer.clone(), Duration::from_secs(30)),
+            "region {} must transfer leadership to {:?}",
+            region.id,
+            peer
+        );
+        client.clear_region_cache();
+        assert!(client.get_key_version(key, u64::MAX).unwrap().is_none());
+    }
+    assert_ne!(
+        cluster.leader_of_region(source.id).unwrap().store_id,
+        cluster.leader_of_region(target.id).unwrap().store_id
+    );
+}
+
 #[test]
 fn test_cross_keyspace_merge_rejects_late_memory_locks() {
     test_util::init_log_for_test();
@@ -1122,28 +1181,9 @@ fn test_cross_keyspace_merge_rejects_late_memory_locks() {
             client.try_split(key, 10).unwrap();
         }
         cluster.wait_pd_region_count(4);
+        prepare_cross_keyspace_merge_leaders(&cluster, &mut client, &start, &middle);
         let left = client.get_region_by_key(&start);
         let right = client.get_region_by_key(&middle);
-        let nodes = cluster.get_nodes();
-        cluster.transfer_leader(
-            left.id,
-            left.peers
-                .iter()
-                .find(|p| p.store_id == cluster.get_store_id(nodes[0]))
-                .unwrap()
-                .clone(),
-        );
-        cluster.transfer_leader(
-            right.id,
-            right
-                .peers
-                .iter()
-                .find(|p| p.store_id == cluster.get_store_id(nodes[1]))
-                .unwrap()
-                .clone(),
-        );
-        assert!(client.get_key_version(&start, u64::MAX).unwrap().is_none());
-        assert!(client.get_key_version(&middle, u64::MAX).unwrap().is_none());
         let id = if lock_source { left.id } else { right.id };
         let lock_key = if lock_source {
             start.clone()
@@ -1235,34 +1275,9 @@ fn test_cross_keyspace_merge_rejects_committed_unapplied_writes() {
             client.try_split(key, 10).unwrap();
         }
         cluster.wait_pd_region_count(4);
+        prepare_cross_keyspace_merge_leaders(&cluster, &mut client, &start, &middle);
         let source = client.get_region_by_key(&start);
         let target = client.get_region_by_key(&middle);
-        let nodes = cluster.get_nodes();
-        for (region, node) in [(&source, nodes[0]), (&target, nodes[1])] {
-            cluster.transfer_leader(
-                region.id,
-                region
-                    .peers
-                    .iter()
-                    .find(|p| p.store_id == cluster.get_store_id(node))
-                    .unwrap()
-                    .clone(),
-            );
-        }
-        assert!(client.get_key_version(&start, u64::MAX).unwrap().is_none());
-        assert!(client.get_key_version(&middle, u64::MAX).unwrap().is_none());
-        assert!(test_cloud_server::try_wait(
-            || [source.id, target.id].iter().all(|&id| {
-                nodes.iter().all(|&node| {
-                    cluster
-                        .get_kvengine(node)
-                        .get_shard(id)
-                        .unwrap()
-                        .get_initial_flushed()
-                })
-            }),
-            10
-        ));
 
         // Block only the region receiving a real transactional write. The
         // other region must still apply PrepareMerge on its different leader.
