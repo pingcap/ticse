@@ -898,7 +898,7 @@ lazy_static! {
     .unwrap();
 }
 
-// streamed compaction inputs, in their own block because the blocks above are
+// Streamed compaction inputs, in their own block because the blocks above are
 // at the macro recursion limit. `wait_seconds` records every read that had to
 // block on a late prefetch: many short waits point at a small
 // `read-ahead-segments`, long waits at slow S3.
