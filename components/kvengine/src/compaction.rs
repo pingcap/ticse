@@ -10799,6 +10799,50 @@ mod tests {
         open_inputs_for_test(fs, &req).await
     }
 
+    /// A blob footer whose properties offset runs past the file must fail the
+    /// request, as `BlobTable::new` and the online `IaFile` path do, not panic
+    /// the worker while slicing the index out of the meta tail.
+    #[test]
+    fn test_open_inputs_rejects_a_corrupt_blob_footer() {
+        use crate::table::blobtable::{blobtable::BlobTable, builder::BlobFooter};
+
+        let _serial = metrics_test_lock();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        rt.block_on(async {
+            let mut req = empty_compaction_request();
+            build_blob_input(&mut req, &fs, 21, 4, 1024).await;
+            let data = fs.read_file(21, dfs::Options::default()).await.unwrap();
+            let footer_off = data.len() - BlobTable::footer_size();
+            let mut footer = BlobFooter::default();
+            footer.unmarshal(&data[footer_off..]);
+            footer.properties_offset = data.len() as u32 + (1 << 20);
+            let mut corrupted = data[..footer_off].to_vec();
+            footer.marshal(&mut corrupted);
+            fs.create(21, Bytes::from(corrupted), dfs::Options::default())
+                .await
+                .unwrap();
+            req.compaction_tp = CompactionType::Major(MajorCompaction {
+                blob_tables: vec![21],
+                ..Default::default()
+            });
+
+            let fetcher = new_segment_fetcher_for_test(fs.clone());
+            let result = open_inputs(
+                &fetcher,
+                TEST_SEGMENT_SIZE,
+                2,
+                &req,
+                dfs::Options::default(),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "a corrupt blob footer must fail the request"
+            );
+        });
+    }
+
     /// `open_inputs` over a major request carrying only `blob_tables`.
     async fn measure_blob_tables(
         fs: &Arc<dyn dfs::Dfs>,

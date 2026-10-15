@@ -648,6 +648,9 @@ async fn open_blob_tables(
                 footer.index_offset
             )));
         }
+        // `index_len` is an unchecked subtraction, so a corrupt footer would
+        // slice past the meta tail and panic instead of failing the request.
+        footer.validate(meta_off + meta.len() as u64)?;
         let layout = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
         max_block += layout.max_block_size;
         let mut segments = vec![];
