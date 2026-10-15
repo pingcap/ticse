@@ -3,27 +3,24 @@
 
 //! Initializes committed-log replay and joins the shared restore pipeline.
 
-use std::{collections::BTreeSet, fs, path::PathBuf, sync::Arc};
+use std::{fs, path::PathBuf, sync::Arc};
 
 use api_version::ApiV2;
 use cloud_encryption::MasterKey;
-use kvengine::dfs::{Dfs, FileType};
+use kvengine::dfs::Dfs;
 use pd_client::{PdClient, pd_control::PdControl};
 use tempfile::Builder as TempDirBuilder;
 use tokio::runtime::Runtime;
 
-use super::{
-    manifest::load_committed_log_backup_meta,
-    replay::{SegmentReplayPlan, recovery_concurrency},
-    source::{list_segments, read_files},
-};
+use super::{committed_log_error, manifest::load_committed_log_backup_meta, replay::replay_backup};
 use crate::{
     error::{Error, Result},
     limiter::ThroughputLimiter,
+    region_scan::keyspace_region_range,
     restore::RestoreConfig,
     restore_keyspace::{
         BackupCluster, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
-        resolve_flush_and_restore_cluster,
+        resolve_flush_and_restore_cluster, resolve_master_key, snapshot_restore_config,
     },
 };
 
@@ -39,7 +36,7 @@ pub struct CommittedLogRestoreContext {
 
 /// Restores one keyspace from a self-contained committed-log backup meta.
 ///
-/// Segment replay applies directly to the restore-side KVEngine. The remaining
+/// Segment replay produces durable snapshots in its own KVEngine. The remaining
 /// lock resolution, flush, region alignment, snapshot delivery, and file
 /// retention stages are shared with normal native BR restoration.
 pub fn restore_keyspace_from_committed_log(
@@ -73,28 +70,52 @@ pub fn restore_keyspace_from_committed_log(
     };
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
-    let backup_meta = load_committed_log_backup_meta(context.dfs.as_ref(), backup_name)?;
+    let mut backup_meta = load_committed_log_backup_meta(context.dfs.as_ref(), backup_name)?;
+    let (start, end) = keyspace_region_range(keyspace_id);
+    let regions = backup_meta
+        .take_regions()
+        .into_iter()
+        .filter(|region| {
+            region.start_key >= start
+                && (end.is_empty() || (!region.end_key.is_empty() && region.end_key <= end))
+        })
+        .collect::<Vec<_>>();
+    backup_meta.set_regions(regions.into());
+    if backup_meta.regions.is_empty() {
+        return Err(Error::BackupEmptyForKeyspace(keyspace_id));
+    }
     let backup_ts = backup_meta.backup_ts;
-    let replay_plan = SegmentReplayPlan::new(&backup_meta)?;
-    let txn_chunk_ids = backup_meta
+    let source_cluster_id = backup_meta.cluster_id;
+    let master_key =
+        resolve_master_key(&context.dfs, &context.config.security, context.master_key)?;
+    reporter.report_step(RestoreStep::ReplayCommittedLog);
+    let replay_config =
+        snapshot_restore_config(&working_path.join("replay"), &context.config.security);
+    let backup_meta = replay_backup(
+        backup_meta,
+        &replay_config,
+        context.pd_client.clone(),
+        context.dfs.clone(),
+        master_key.clone(),
+        context.config.committed_log_prefetch,
+        reporter.clone(),
+    )?;
+    let snapshots = backup_meta
         .regions
         .iter()
-        .flat_map(|region| region.get_state().dependency_objects.iter())
-        .filter(|dependency| dependency.file_type == FileType::TxnChunk as u32)
-        .map(|dependency| dependency.file_id)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let shards_need_flush = replay_plan.shards_need_flush();
-
-    // Loading initial_snapshots is the first part of direct replay. Keep the
-    // externally visible replay/extract step order monotonic.
-    reporter.report_step(RestoreStep::ReplayCommittedLog);
-    let mut cluster = BackupCluster::of_committed_log_initial_snapshots(
-        backup_meta.cluster_id,
+        .map(|region| {
+            rfstore::store::peer_storage::decode_snap_data(
+                &region.get_state().get_initial_snapshot().snapshot_data,
+            )
+            .map(|(_, snapshot)| snapshot)
+            .map_err(|err| committed_log_error(format!("invalid replay snapshot: {err}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    reporter.report_step(RestoreStep::ExtractBackupShards);
+    let mut cluster = BackupCluster::of_snapshots(
+        source_cluster_id,
         keyspace_id,
-        replay_plan.initial_snapshots(),
-        txn_chunk_ids,
+        &snapshots,
         working_path,
         context.pd_client,
         context.pd_control,
@@ -102,33 +123,8 @@ pub fn restore_keyspace_from_committed_log(
         context.config.clone(),
         target_keyspace_id,
         backup_ts,
-        context.master_key,
+        Some(master_key),
     )?;
-
-    cluster.add_shards_need_flush(&shards_need_flush);
-    let replay = replay_plan.start(cluster.get_kvengine(), recovery_concurrency())?;
-    let segment_objects = if replay.requires_entries() {
-        context
-            .dfs
-            .get_runtime()
-            .block_on(list_segments(context.dfs.as_ref(), &backup_meta))?
-    } else {
-        Vec::new()
-    };
-    let files = read_files(
-        context.dfs.clone(),
-        backup_meta,
-        segment_objects,
-        context.config.committed_log_prefetch,
-        reporter.clone(),
-    );
-    let replayed_metas = replay.run(
-        context.dfs.get_runtime(),
-        files,
-        context.config.committed_log_prefetch,
-    )?;
-    cluster.set_replayed_shard_metas(replayed_metas);
-    reporter.report_step(RestoreStep::ExtractBackupShards);
 
     resolve_flush_and_restore_cluster(
         &mut cluster,

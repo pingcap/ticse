@@ -498,10 +498,10 @@ Important invariants:
   reconstructed if the keyspace changes.
 - `shards_need_flush` and `shards_need_truncate` are computed only after shards
   are loaded. Rfengine-backed restore derives them from Raft state; direct
-  snapshot sources derive them from their captured data or replay boundaries.
-- The master key is resolved once for a restore path when `BackupCluster` is
-  built. If the caller already has a resolved key, `BackupCluster` reuses it;
-  otherwise it decrypts from `restore_conf.security`.
+  snapshot sources derive them from the materialized data.
+- The master key is resolved once per restore path and reused across replay
+  and cluster engines. `BackupCluster` reuses an injected key or resolves one
+  from `restore_conf.security` when needed.
 - After `BackupCluster` is built, the cached key is reused for WAL scanning
   and kvengine setup. Do not issue a second KMS decrypt from later helper
   paths.
@@ -509,9 +509,27 @@ Important invariants:
 ### Raft-group backup and restore
 
 Raft-group backup tracks each Region's snapshot and committed-log position
-independently of source Store layout. Stores batch publication; one keyspace
-manifest combines Region positions into a backup point. Restore loads their
-initial_snapshots into a temporary KVEngine, then reuses the keyspace pipeline
+independently of source Store layout. Stores batch publication. Architectural
+requirements for the replay/restore boundary:
+
+- Backup and replay must support arbitrary Region sets across keyspaces. The
+  current single-keyspace backup scope is a collection policy, never a restore
+  restriction. Keyspace selection and coverage checks belong to the requested
+  keyspace restore operation, while replay operates on individual Region epochs.
+- Replay consumes and returns `CommittedLogBackupMeta`, preserving the backup
+  timestamp, Region identities, and captured `exported_index` targets while
+  materializing snapshots. This representation can also serve as a checkpoint;
+  checkpoint persistence is a separate feature. A snapshot at or beyond its
+  same-epoch target completes final restore replay, provided the required MVCC
+  and transaction history remains available. Locks remain unresolved, and exact
+  split/merge dependency positions remain exact requirements.
+- Cluster identity validation belongs exclusively to the top-level API. Replay
+  tasks and snapshot wire representations carry operational state, without
+  cluster/keyspace identity fields added solely for validation. Restore policy
+  receives any required source identity through trusted runtime context.
+
+Restore finishes replay in an independently owned temporary KVEngine, then
+loads the materialized snapshots into the keyspace pipeline
 ([implementation](src/raft_group_backup/restore.rs)):
 - Committed-log backup is an explicit backup type. Ordinary backup requests do
   not request committed-log export or return export positions.
@@ -550,32 +568,16 @@ initial_snapshots into a temporary KVEngine, then reuses the keyspace pipeline
   and are skipped, the exact next index is consumed, and a greater selected
   index fails as a hole. Completion also verifies that every Region reached its
   exported index.
-- Replay consumes a `Stream` of entry batches, without
-  DFS access or prefetch configuration. Before replay starts its pool,
-  `src/raft_group_backup/source.rs` lists the selected segment metadata object keys
-  once. Their count is the expected total for the shared atomic progress counter,
-  and the same list drives archive-order downloads; listing reads no metadata
-  contents or data files.
-  The source then validates and decodes those objects on the polling thread.
-  Construction does no I/O, so restores containing only initial_snapshots can
-  drop the stream without starting downloads. Record index bounds remain the replayer's
-  responsibility; initial_snapshots come only from the manifest.
-  Each Region owns one YATP task consuming a bounded stream across files.
-  Channel backpressure limits pending batches; file dispatch drives tracing
-  and progress. Each worker reuses one thread-local `ApplyContext`.
-  Prefetch independently queues compressed byte ranges on the DFS runtime in
-  archive order. `RestoreConfig::committed_log_prefetch` bounds the completed
-  queue and each metadata/data download window; at most another window of data
-  downloads can be in flight or waiting to enter the queue. These are
-  file-count, not byte limits. Dropping the stream cancels its producer and
-  pending reads via a futures `RemoteHandle`. Ordered `try_buffered` streams and
-  a bounded channel
-  implement prefetch within the source; replay planning and pool orchestration
-  remain in `src/raft_group_backup/replay.rs`. Data-file traces retain a shared
-  segment trace until dispatch releases them. The last reference advances the
-  atomic segment progress counter; unfinished traces log an aborted lifecycle
-  on drop. Segment and data files share one attempt-scoped span ID;
-  Region replay owns a separate trace.
+- `CommittedLogReplayer` consumes entry batches independently of DFS access
+  and prefetch configuration. The source adapter selects files by Region ID
+  across segment keyspace groups; a backup's first Region never determines
+  the keyspace scope of replay. Completed snapshots require no segment reads.
+- The source lists metadata keys once to establish progress totals, then uses
+  the same list for archive-order downloads. One file window spans download,
+  queued compressed blocks, and Region apply, so a slow Region also bounds
+  prefetch. This is a file-count bound, not a memory limit. Decoding runs on
+  Region workers. Segment traces stay alive through their final block's apply
+  and flush, so progress measures completed consumption rather than downloads.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add
   per-Region content preflight checks unless a concrete end-to-end failure can
@@ -584,16 +586,17 @@ initial_snapshots into a temporary KVEngine, then reuses the keyspace pipeline
 - Recovery applies user writes, transaction-file references, ingest, and
   property changes. It skips Raft admin and physical layout records and fails
   closed on unexpected topology or encryption state.
-- Committed-log and online-snapshot restore share the snapshot-shard KVEngine
-  initialization path and provide static Region metadata for lock resolution
-  instead of reconstructing rfengine state. `is_online_snapshot` gates source-voter
-  placement, required scheduling guards, and target epoch fences. Online snapshot
-  installs captured memtables; committed-log restore applies streamed entries.
+- `BackupCluster::of_snapshots` consumes complete `ChangeSet` snapshots and
+  derives synthetic Region metadata for lock resolution. Exported-log state
+  stays in the replay adapter. Online snapshots retain their captured Region
+  metadata and memtables; `is_online_snapshot` gates source-voter placement,
+  required scheduling guards, and target epoch fences.
 - Replay owns its shard metadata and synchronously flushes at complete entry
   boundaries after 256 MiB of applied KV writes per Region, plus the final
-  tail. Flush does not advance source log or metadata sequences. Completed
-  metadata is handed to `MetaApplier` before lock resolution. This limits
-  replay memtable growth, not total restore memory, and publishes no checkpoint.
+  tail. Flush preserves source log and metadata sequence semantics. Its output
+  must survive engine replacement, including consumed empty-entry progress and
+  lock-only transaction-file references. The replay engine closes before cluster
+  construction. Intermediate flushes limit memtable growth and publish no checkpoint.
 - The committed-log backup timestamp is the MVCC cutoff; each region's exported
   index is the Raft replay ceiling. Lock resolution, flush, region alignment,
   snapshot delivery, and retained-file handling remain shared with native BR.
@@ -1212,7 +1215,14 @@ The repository-level tip applies here too:
 
 ## Testing and validation
 
-This crate has unit tests and depends heavily on integration tests.
+Replay and snapshot-loading tests share an independent MVCC data oracle.
+Assess them by the data-loss, visibility, or resource-retention failures they
+detect; repeating internal rules and counters does not establish restore
+correctness. Exercise the durable producer/consumer boundary directly, keep
+case bodies focused on data history, and remove narrower cases subsumed by
+those paths. See the [snapshot fixtures](src/snapshot_test.rs) and
+[shared data oracle](../kvengine/src/test_engine.rs).
+
 Suggested workflows:
 - `cargo test -p native_br` for unit tests.
 - `cargo test -p native_br --features failpoints` for failpoint coverage.

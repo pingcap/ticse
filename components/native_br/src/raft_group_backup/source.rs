@@ -7,7 +7,6 @@ use std::{
     sync::Arc,
 };
 
-use api_version::ApiV2;
 use bytes::Bytes;
 use engine_traits::GetObjectOptions;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
@@ -35,7 +34,7 @@ use crate::{
 /// is released.
 pub(super) fn read_files(
     dfs: Arc<dyn Dfs>,
-    meta: CommittedLogBackupMeta,
+    meta: &CommittedLogBackupMeta,
     objects: Vec<(u64, String)>,
     capacity: usize,
     reporter: Arc<dyn ReportRestoreStepTrait>,
@@ -45,14 +44,12 @@ pub(super) fn read_files(
     reporter.start_replay_segments(objects.len() as u64);
     let capacity = capacity.max(1);
     let cluster_id = meta.cluster_id;
-    let keyspace_id =
-        ApiV2::get_u32_keyspace_id_by_key(&meta.regions[0].start_key).unwrap_or_default();
     let region_segments = meta
         .regions
         .iter()
         .filter_map(|region| {
             let state = region.get_state();
-            if state.get_initial_snapshot().index == state.exported_index {
+            if state.get_initial_snapshot().index >= state.exported_index {
                 return None;
             }
             Some((
@@ -63,19 +60,11 @@ pub(super) fn read_files(
         .collect();
     let metadata_dfs = dfs.clone();
     let segments = stream::iter(objects)
-        .map(move |object| {
-            read_segment(
-                metadata_dfs.clone(),
-                object,
-                cluster_id,
-                keyspace_id,
-                reporter.clone(),
-            )
-        })
+        .map(move |object| read_segment(metadata_dfs.clone(), object, cluster_id, reporter.clone()))
         .buffered(capacity);
     let files = segments
         .map(move |segment| {
-            let files = select_files(segment?, keyspace_id, &region_segments)?;
+            let files = select_files(segment?, &region_segments)?;
             Ok::<_, Error>(stream::iter(files.map(Ok::<_, Error>)))
         })
         .try_flatten();
@@ -116,6 +105,9 @@ pub(super) async fn list_segments(
     let Some(minimum) = meta
         .regions
         .iter()
+        .filter(|region| {
+            region.get_state().get_initial_snapshot().index < region.get_state().exported_index
+        })
         .map(|region| region.get_state().base_segment_id)
         .min()
     else {
@@ -124,6 +116,9 @@ pub(super) async fn list_segments(
     let maximum = meta
         .regions
         .iter()
+        .filter(|region| {
+            region.get_state().get_initial_snapshot().index < region.get_state().exported_index
+        })
         .map(|region| region.get_state().end_segment_id)
         .max()
         .unwrap();
@@ -135,15 +130,10 @@ async fn read_segment(
     dfs: Arc<dyn Dfs>,
     (segment_id, key): (u64, String),
     cluster_id: u64,
-    keyspace_id: u32,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<DownloadedSegment> {
     let trace = Arc::new(SegmentObjectTrace::segment(
-        cluster_id,
-        keyspace_id,
-        segment_id,
-        &key,
-        reporter,
+        cluster_id, segment_id, &key, reporter,
     ));
     let data = read_object(dfs.as_ref(), key, GetObjectOptions::default()).await?;
     trace.download_finished(data.len());
@@ -165,7 +155,6 @@ async fn read_segment(
 /// Selects byte ranges using metadata alone, before any data-file I/O.
 fn select_files(
     segment: DownloadedSegment,
-    keyspace_id: u32,
     region_segments: &BTreeMap<u64, RangeInclusive<u64>>,
 ) -> Result<impl Iterator<Item = FileRead>> {
     let DownloadedSegment {
@@ -183,7 +172,6 @@ fn select_files(
     for file in metadata
         .segment_data
         .into_iter()
-        .filter(|data| data.keyspace_id == keyspace_id)
         .flat_map(|data| data.data_files.into_vec())
     {
         let Some(range) = segment_data_file_range(&file, region_ids.as_ref()).map_err(|err| {

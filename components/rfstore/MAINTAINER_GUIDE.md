@@ -1128,7 +1128,10 @@ Recover handler overview.
   changes, and owns the replay-side shard metadata. At entry boundaries it
   flushes each 256 MiB of applied KV writes and each completed Region's tail,
   releasing cached snapshots and locks first. Flush preserves source sequences;
-  final in-memory metadata is returned to native BR without a checkpoint.
+  final metadata includes lock-only transaction-file references even when no
+  SST was flushed. Consumed Raft progress can exceed the data sequence after
+  empty or property-only entries; native BR records that progress separately
+  when materializing its replay output, without publishing a checkpoint.
   `replay_committed_logs` runs each Region's ordered stream in one YATP task
   across files, verifies completion at EOF, and returns metadata. It owns the
   pool lifetime and reuses one `ApplyContext` per worker.

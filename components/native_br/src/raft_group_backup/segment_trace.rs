@@ -30,7 +30,6 @@ impl SegmentObjectTrace {
     /// Starts the metadata download for a new segment attempt.
     pub fn segment(
         cluster_id: u64,
-        keyspace_id: u32,
         segment_id: u64,
         key: &str,
         reporter: Arc<dyn ReportRestoreStepTrait>,
@@ -39,7 +38,6 @@ impl SegmentObjectTrace {
         info!("committed-log segment download started";
             "span_id" => format_args!("s{span_id:016x}"),
             "cluster_id" => cluster_id,
-            "keyspace_id" => keyspace_id,
             "segment_id" => segment_id,
             "object_key" => key);
         Self {

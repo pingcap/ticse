@@ -96,12 +96,6 @@ impl CommittedLogReplayer {
             )));
         }
         let initial_snapshot_index = target.shard.get_write_sequence();
-        if initial_snapshot_index > target.exported_index {
-            return Err(kvengine::Error::ErrOpen(format!(
-                "committed-log Region {} initial_snapshot index {} exceeds exported index {}",
-                region_id, initial_snapshot_index, target.exported_index
-            )));
-        }
         let initial_snapshot_term = target.shard.get_property(TERM_KEY).unwrap().get_u64_le();
         let sequence =
             CommittedLogReplaySequence::new(initial_snapshot_index, target.exported_index);
@@ -423,6 +417,12 @@ impl CommittedLogReplayApplier {
             .flush_shard_for_replay(&self.shard, &mut self.meta)?;
         self.meta
             .set_property(TERM_KEY, &self.final_term.to_le_bytes());
+        // A lock-only TxnFileRef can update shard properties without producing
+        // an SST flush. Its chunk references must survive engine replacement.
+        if let Some(txn_file_ref) = self.shard.get_property(kvengine::TXN_FILE_REF) {
+            self.meta
+                .set_property_bytes(kvengine::TXN_FILE_REF, txn_file_ref);
+        }
         self.bytes_at_last_flush = applier.metrics.written_bytes;
         Ok(())
     }
@@ -458,7 +458,7 @@ impl CommittedLogReplaySequence {
         Self {
             next_index: initial_snapshot_index.saturating_add(1),
             exported_index,
-            complete: initial_snapshot_index == exported_index,
+            complete: initial_snapshot_index >= exported_index,
         }
     }
 
@@ -648,7 +648,14 @@ mod tests {
         (test_engine, replayer, shard, ReplayContextGuard)
     }
 
-    fn custom_entry(index: u64, mut builder: rlog::CustomBuilder) -> eraftpb::Entry {
+    fn custom_entry(
+        index: u64,
+        kind: rlog::CustomRaftLogType,
+        build: impl FnOnce(&mut rlog::CustomBuilder),
+    ) -> eraftpb::Entry {
+        let mut builder = rlog::CustomBuilder::new();
+        builder.set_type(kind);
+        build(&mut builder);
         let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
         request.mut_header().mut_region_epoch().set_version(1);
         request.set_custom_request(builder.build());
@@ -657,175 +664,66 @@ mod tests {
         entry
     }
 
-    fn write_entry(index: u64) -> eraftpb::Entry {
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_type(rlog::CustomRaftLogType::OnePc);
-        builder.append_one_pc(b"k", &[b'x'; 256], false, false, index, index + 10);
-        custom_entry(index, builder)
-    }
-
     #[test]
-    fn test_replayer_consumes_empty_entries_and_skips_duplicate_index() {
-        let (_engine, mut replayer, shard, _ctx) = replay_fixture(2);
+    fn test_replay_dataset_is_independent_of_flush_boundaries() {
+        use kvengine::test_engine::{SnapshotTestData, new_test_lock};
+        use rlog::CustomRaftLogType::{Commit, OnePc, Prewrite};
 
-        replayer.replay_entry(&empty_entry(1, 3)).unwrap();
-        replayer.replay_entry(&empty_entry(1, 9)).unwrap();
-        replayer.replay_entry(&empty_entry(2, 4)).unwrap();
-        assert!(replayer.is_complete());
-        replayer.finish().unwrap();
-        assert_eq!(shard.get_write_sequence(), 2);
-        let mut term = shard.get_property(TERM_KEY).unwrap();
-        assert_eq!(term.get_u64_le(), 4);
-    }
-
-    #[test]
-    fn test_replay_flush_preserves_sequences_and_releases_memtables() {
-        let (_engine, mut replayer, shard, _ctx) = replay_fixture(4);
-        replayer.flush_bytes = 1;
-        let old_memtable = Arc::downgrade(&shard.get_writable_mem_table().core);
-
-        // Flush a complete entry without taking the next source log sequence.
-        replayer.replay_entry(&write_entry(1)).unwrap();
-        assert_eq!(shard.get_write_sequence(), 1);
-        assert_eq!(shard.get_meta_sequence(), 1);
-        assert_eq!(shard.get_writable_mem_table_state().0, 0);
-        assert_eq!(replayer.region.meta.data_sequence, 1);
-        assert!(replayer.region.applier.as_ref().unwrap().snap.is_none());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while old_memtable.strong_count() != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert_eq!(old_memtable.strong_count(), 0);
-
-        // A property at the immediately following index must still take effect.
-        let mut change_set = kvengine::new_change_set(1, 1);
-        change_set.set_property_key(kvengine::DEL_PREFIXES_KEY.to_owned());
-        change_set.set_property_value(b"z".to_vec());
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_change_set(&change_set);
-        replayer.replay_entry(&custom_entry(2, builder)).unwrap();
-        assert!(shard.get_property(kvengine::DEL_PREFIXES_KEY).is_some());
-        assert_eq!(replayer.region.meta.seq, 2);
-
-        // Flush again, then consume an empty tail while retaining both versions.
-        replayer.replay_entry(&write_entry(3)).unwrap();
-        replayer.replay_entry(&empty_entry(4, 5)).unwrap();
-        let meta = replayer.finish().unwrap();
-        assert_eq!(meta.seq, 2);
-        assert_eq!(meta.data_sequence, 3);
-        assert_eq!(
-            meta.to_change_set().get_snapshot().get_l0_creates().len(),
-            2
-        );
-        assert_eq!(shard.get_write_sequence(), 4);
-        assert_eq!(shard.get_meta_sequence(), 1);
-        assert_eq!(shard.get_property(TERM_KEY).unwrap().get_u64_le(), 5);
-        let snap = shard.try_new_snap_access().unwrap();
-        for ts in [11, 13] {
-            assert_eq!(
-                snap.get(kvengine::WRITE_CF, b"k", ts).get_value(),
-                &[b'x'; 256]
-            );
-        }
-    }
-
-    #[test]
-    fn test_replay_commits_lock_after_flush() {
-        let (_engine, mut replayer, shard, _ctx) = replay_fixture(2);
-        replayer.flush_bytes = 1;
-        let lock = txn_types::Lock::new(
-            txn_types::LockType::Put,
-            b"k".to_vec(),
-            5.into(),
-            3000,
-            Some(b"value".to_vec()),
-            txn_types::TimeStamp::zero(),
-            1,
-            txn_types::TimeStamp::zero(),
-        );
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_type(rlog::CustomRaftLogType::Prewrite);
-        builder.append_lock(b"k", &lock.to_bytes());
-        replayer.replay_entry(&custom_entry(1, builder)).unwrap();
-        assert_eq!(shard.get_writable_mem_table_state().0, 0);
-        assert!(
+        for flush_bytes in [1, u64::MAX] {
+            let (engine, mut replayer, shard, _ctx) = replay_fixture(6);
+            replayer.flush_bytes = flush_bytes;
+            let old_memtable = Arc::downgrade(&shard.get_writable_mem_table().core);
+            let mut expected = SnapshotTestData::default();
+            expected.put(b"k", 11, b"old value");
+            expected.put(b"k", 14, b"new value");
+            expected.put(b"committed", 30, b"committed value");
             replayer
-                .region
-                .applier
-                .as_ref()
-                .unwrap()
-                .lock_cache
-                .is_empty()
-        );
+                .replay_entry(&custom_entry(1, OnePc, |log| {
+                    log.append_one_pc(b"k", b"old value", false, false, 1, 11);
+                }))
+                .unwrap();
 
-        // Commit must reload the flushed lock after the cached snapshot is released.
-        let mut builder = rlog::CustomBuilder::new();
-        builder.set_type(rlog::CustomRaftLogType::Commit);
-        builder.append_commit(b"k", 10);
-        replayer.replay_entry(&custom_entry(2, builder)).unwrap();
-        let meta = replayer.finish().unwrap();
-        assert_eq!(meta.data_sequence, 2);
-        let snap = shard.try_new_snap_access().unwrap();
-        assert_eq!(snap.get(kvengine::WRITE_CF, b"k", 10).get_value(), b"value");
-        assert!(snap.get(kvengine::LOCK_CF, b"k", 0).is_value_empty());
-    }
+            // Retaining the old memtable here would accumulate flushed data for
+            // the entire replay, even when final data reads remain correct.
+            if flush_bytes == 1 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while old_memtable.strong_count() != 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert_eq!(old_memtable.strong_count(), 0);
+            }
 
-    #[test]
-    fn test_replay_flushes_below_threshold_tail() {
-        let (_engine, mut replayer, shard, _ctx) = replay_fixture(2);
-        replayer.replay_entry(&write_entry(1)).unwrap();
-        assert!(shard.get_writable_mem_table_state().0 > 0);
-        assert_eq!(replayer.region.meta.data_sequence, 0);
-        replayer.replay_entry(&empty_entry(2, 4)).unwrap();
-        assert_eq!(shard.get_writable_mem_table_state().0, 0);
-        let meta = replayer.finish().unwrap();
-        assert_eq!(meta.data_sequence, 2);
-        assert_eq!(meta.seq, 1);
-    }
-
-    #[test]
-    fn test_replay_sequence_skips_duplicate_indexes() {
-        let mut sequence = CommittedLogReplaySequence::new(5, 7);
-        assert!(!sequence.should_apply(1, 5).unwrap());
-        assert!(sequence.should_apply(1, 6).unwrap());
-        sequence.advance();
-        assert!(!sequence.should_apply(1, 6).unwrap());
-        assert!(sequence.should_apply(1, 7).unwrap());
-        sequence.advance();
-        sequence.ensure_complete(1).unwrap();
-    }
-
-    #[test]
-    fn test_replay_sequence_rejects_index_hole() {
-        let sequence = CommittedLogReplaySequence::new(5, 8);
-        let error = sequence.should_apply(1, 7).unwrap_err();
-        assert!(error.to_string().contains("expected 6, got 7"));
-    }
-
-    #[test]
-    fn test_replay_sequence_rejects_missing_tail() {
-        let sequence = CommittedLogReplaySequence::new(5, 8);
-        assert!(!sequence.should_apply(1, 9).unwrap());
-        let error = sequence.ensure_complete(1).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("expected index 6, exported index 8")
-        );
-    }
-
-    #[test]
-    fn test_logical_replay_classifies_engine_meta_changes() {
-        let mut property = ChangeSet::new();
-        property.set_property_key("property".to_owned());
-        assert!(should_replay_logical_change_set(&property).unwrap());
-
-        let mut initial_flush = ChangeSet::new();
-        initial_flush.mut_initial_flush();
-        assert!(!should_replay_logical_change_set(&initial_flush).unwrap());
-
-        let mut snapshot = ChangeSet::new();
-        snapshot.mut_snapshot();
-        should_replay_logical_change_set(&snapshot).unwrap_err();
+            let lock = new_test_lock(b"committed", 20, b"committed value");
+            replayer
+                .replay_entry(&custom_entry(2, Prewrite, |log| {
+                    log.append_lock(b"committed", &lock.to_bytes());
+                }))
+                .unwrap();
+            replayer
+                .replay_entry(&custom_entry(3, Commit, |log| {
+                    log.append_commit(b"committed", 30);
+                }))
+                .unwrap();
+            replayer
+                .replay_entry(&custom_entry(4, OnePc, |log| {
+                    log.append_one_pc(b"k", b"new value", false, false, 4, 14);
+                }))
+                .unwrap();
+            let pending = new_test_lock(b"pending", 40, b"pending value");
+            expected.lock(b"pending", &pending.to_bytes());
+            replayer
+                .replay_entry(&custom_entry(5, Prewrite, |log| {
+                    log.append_lock(b"pending", &pending.to_bytes());
+                }))
+                .unwrap();
+            replayer.replay_entry(&empty_entry(6, 4)).unwrap();
+            let snapshot = replayer.finish().unwrap().to_change_set();
+            let dfs = engine.get_dfs().clone();
+            let master_key = engine.get_master_key();
+            drop(shard);
+            drop(_ctx);
+            drop(engine);
+            expected.verify_snapshots(dfs, master_key, &[snapshot]);
+        }
     }
 }

@@ -71,9 +71,10 @@ use slog_global::{debug, error, info, warn};
 use tempfile::Builder as TempDirBuilder;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
-    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
-    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try,
+    codec::bytes::encode_bytes_maybe_empty, config::AbsoluteOrPercentSize, defer,
+    http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
+    sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{
     runtime::Runtime,
@@ -130,8 +131,9 @@ const SNAPSHOT_RESTORE_PEER_ID: u64 = 0;
 
 pub const RESTORE_RFENGINE_CONCURRENCY: usize = 3;
 
+/// Loads materialized snapshots without replaying a local Raft engine.
 #[derive(Clone)]
-struct SnapshotNoopRecovery;
+pub struct SnapshotNoopRecovery;
 
 impl kvengine::RecoverHandler for SnapshotNoopRecovery {
     fn recover(
@@ -1426,14 +1428,6 @@ pub(crate) struct OnlineSnapshotShard {
     pub(crate) mem_table_data: Vec<u8>,
 }
 
-/// One committed-log initial_snapshot used to initialize the restore-side
-/// KVEngine.
-#[derive(Clone)]
-pub(crate) struct CommittedLogInitialSnapshotShard {
-    pub(crate) region: metapb::Region,
-    pub(crate) change_set: pb::ChangeSet,
-}
-
 impl fmt::Debug for BackupShard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BackupShard")
@@ -2376,7 +2370,8 @@ impl Drop for BackupCluster {
     }
 }
 
-fn resolve_master_key(
+/// Reuses the caller's master key or resolves it once for the restore path.
+pub fn resolve_master_key(
     dfs: &Arc<dyn Dfs>,
     security_conf: &SecurityConfig,
     injected: Option<MasterKey>,
@@ -2387,6 +2382,57 @@ fn resolve_master_key(
     Ok(box_try!(
         dfs.get_runtime().block_on(security_conf.new_master_key())
     ))
+}
+
+/// Builds the temporary engine configuration shared by snapshot restoration
+/// and replay. The path belongs to one engine instance.
+/// Initialization also persists the configuration and sets process-wide panic
+/// and memory settings through `TikvServer::init_config`.
+pub fn snapshot_restore_config(path: &Path, security_conf: &SecurityConfig) -> TikvConfig {
+    // Use the server defaults expected by init_kv_engine and config validation.
+    let mut config = TikvConfig::default();
+    // Isolate this engine's cache files, LOCK, and persisted configuration from
+    // other replay/restore engines in the same process.
+    config.storage.data_dir = path.to_str().unwrap().to_string();
+    // Keep reconstructed Raft data under the same working directory.
+    // TODO: Verify the need for this override; infer_raft_db_path already
+    // derives data_dir/raft when raftdb_path is empty.
+    config.raft_store.raftdb_path = path.join("raft").to_str().unwrap().to_string();
+    // init_kv_engine parses this directly, so the default empty string is
+    // unusable. Match the remote worker's level for SSTs uploaded to DFS.
+    // TODO: Measure restore CPU cost and upload bytes at level 5 versus 3.
+    config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
+    // TODO: Verify the effect of this compactor limit; it maps to KVEngine's
+    // num_compactors, but for_restore disables background compaction.
+    config.rocksdb.max_background_jobs = 2;
+    // Keep RocksDB config validation satisfied after lowering background jobs:
+    // max_sub_compactions must be positive and no greater than that limit.
+    // TODO: Verify any effect beyond validation; KVEngine does not read this.
+    config.rocksdb.max_sub_compactions = 1;
+    // Preserve the caller's TLS settings during config validation.
+    // TODO: Verify whether this copy is needed; the engine receives its master
+    // key and security manager separately from the restore caller.
+    config.security = security_conf.clone();
+    // Restore-side RfEngines should not publish lightweight backups.
+    // TODO: Verify any effect of this override; false is already the default,
+    // and reconstructed RfEngines are opened without a DFS publisher.
+    config.rfengine.lightweight_backup = false;
+    // Snapshots can exceed local disk capacity. Prepare IA-eligible WRITE_CF
+    // SSTs for on-demand reads even when the source storage class is Standard;
+    // IA-ineligible files, including LOCK_CF SSTs, still load locally.
+    config.kvengine.ia.force_ia = true;
+    // Leave memory for replay memtables and non-IA caches.
+    // TODO: Validate the 5% memory-quota budget under concurrent restores;
+    // this bounds each engine's IA memory queue independently.
+    config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
+    // Bound transient IA disk-cache growth alongside other worker data.
+    // TODO: Validate the 20% filesystem-capacity budget against restore cache
+    // hit rates and disk usage; dynamic sizing also accounts for non-IA usage.
+    config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
+    // Normalize and validate paths before opening engines.
+    // TODO: Verify the need for full server initialization, which also persists
+    // config and changes process-wide panic/memory settings for temporary engines.
+    TikvServer::init_config(config).get_current()
 }
 
 impl BackupCluster {
@@ -2847,13 +2893,12 @@ impl BackupCluster {
         Ok(cluster)
     }
 
-    /// Builds the restore-side KVEngine directly from committed-log
-    /// initial_snapshots.
-    pub(crate) fn of_committed_log_initial_snapshots<'a>(
+    /// Builds a cluster from complete, durable snapshots whose locks may still
+    /// need resolution. Region metadata is derived from the snapshot ranges.
+    pub fn of_snapshots<'a>(
         source_cluster_id: u64,
         keyspace_id: u32,
-        initial_snapshots: impl IntoIterator<Item = &'a CommittedLogInitialSnapshotShard>,
-        txn_chunk_ids: Vec<u64>,
+        snapshots: impl IntoIterator<Item = &'a pb::ChangeSet>,
         path: PathBuf,
         pd_client: Arc<dyn PdClient>,
         pd_control: Option<PdControl>,
@@ -2863,7 +2908,6 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let initial_snapshots = initial_snapshots.into_iter().collect::<Vec<_>>();
         let mut cluster = Self::new_snapshot_restore_cluster(
             source_cluster_id,
             keyspace_id,
@@ -2876,26 +2920,28 @@ impl BackupCluster {
             truncate_ts,
             master_key,
         )?;
-        cluster.initialize_snapshot_shards(
-            initial_snapshots
-                .iter()
-                .map(|initial_snapshot| &initial_snapshot.change_set),
-        )?;
+        cluster.initialize_snapshot_shards(snapshots)?;
         cluster.verify_snapshot_shards()?;
 
-        cluster.initialize_static_region_metas(initial_snapshots.into_iter().map(
-            |initial_snapshot| {
+        let regions = cluster
+            .shards
+            .values()
+            .map(|shard| {
                 let mut peer = metapb::Peer::default();
                 peer.set_id(SNAPSHOT_RESTORE_PEER_ID);
                 peer.set_store_id(SNAPSHOT_RESTORE_STORE_ID);
-                (
-                    initial_snapshot.change_set.get_shard_id(),
-                    initial_snapshot.region.clone(),
-                    peer,
-                )
-            },
-        ));
-        cluster.txn_chunk_ids_in_wal = Some(txn_chunk_ids);
+                let mut region = metapb::Region::default();
+                region.set_id(shard.region_id);
+                region.mut_region_epoch().set_version(shard.ver());
+                region.set_start_key(encode_bytes_maybe_empty(shard.start()));
+                if shard.end() != GLOBAL_SHARD_END_KEY {
+                    region.set_end_key(encode_bytes_maybe_empty(shard.end()));
+                }
+                region.set_peers(vec![peer.clone()].into());
+                (shard.region_id, region, peer)
+            })
+            .collect::<Vec<_>>();
+        cluster.initialize_static_region_metas(regions);
         cluster.check_all_shard_files()?;
 
         let config = cluster.generate_store_config(SNAPSHOT_RESTORE_STORE_ID);
@@ -3289,25 +3335,7 @@ impl BackupCluster {
     }
 
     fn generate_store_config(&self, store_id: u64) -> TikvConfig {
-        let (store_path, rf_engine_path) = (
-            self.path.join(store_id.to_string()),
-            self.path.join(store_id.to_string()).join("raft"),
-        );
-
-        let mut config = TikvConfig::default();
-        config.storage.data_dir = store_path.to_str().unwrap().to_string();
-        config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
-        config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
-        config.rocksdb.max_background_jobs = 2;
-        config.rocksdb.max_sub_compactions = 1;
-        config.security = self.security_conf.clone();
-
-        config.rfengine.lightweight_backup = false;
-        config.kvengine.ia.force_ia = true;
-        config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
-        config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
-
-        TikvServer::init_config(config).get_current()
+        snapshot_restore_config(&self.path.join(store_id.to_string()), &self.security_conf)
     }
 
     fn collect_keyspace_shards(
@@ -4170,17 +4198,6 @@ impl BackupCluster {
 
     pub fn add_shards_need_flush(&mut self, shard_ids: &[u64]) {
         self.shards_need_flush.extend(shard_ids);
-    }
-
-    /// Hands complete replay metadata back to the existing restore pipeline.
-    pub(crate) fn set_replayed_shard_metas(&self, metas: Vec<ShardMeta>) {
-        let applier = self.meta_applier.as_ref().unwrap();
-        let mut shards = applier.shards.wl();
-        let shards = shards.as_mut().unwrap();
-        for meta in metas {
-            let id = meta.id;
-            shards.get_mut(&id).unwrap().meta = meta;
-        }
     }
 
     pub fn flush_shards(
