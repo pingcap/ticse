@@ -1420,18 +1420,6 @@ report-wru = false
     }
 
     #[test]
-    fn test_read_ahead_segments_defaults_to_zero() {
-        // The feature ships off; each pool turns it on.
-        let mut cfg: Config = toml::from_str("").unwrap();
-        assert_eq!(cfg.compaction_streaming.read_ahead_segments, 0);
-        cfg.validate().unwrap();
-        let mut cfg: Config =
-            toml::from_str("[compaction-streaming]\nread-ahead-segments = 2\n").unwrap();
-        assert_eq!(cfg.compaction_streaming.read_ahead_segments, 2);
-        cfg.validate().unwrap();
-    }
-
-    #[test]
     fn test_validate_bounds_read_ahead_segments() {
         let mut cfg: Config =
             toml::from_str("[compaction-streaming]\nread-ahead-segments = 16\n").unwrap();

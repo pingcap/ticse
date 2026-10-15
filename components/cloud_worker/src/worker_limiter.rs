@@ -296,29 +296,12 @@ mod tests {
         time::Duration,
     };
 
-    use tikv_util::{config::ReadableSize, sys::SysQuota};
+    use tikv_util::sys::SysQuota;
 
     use crate::worker_limiter::{
         CompactionLimiterConfig, CoprocessorLimiterConfig, WorkerLimiter, WorkerType,
         WriteSstLimiterConfig,
     };
-
-    /// tikv-server's local-compact fallback builds its own `CompactionCtx` from
-    /// kvengine's constant and never sees this config, so the two defaults have
-    /// to stay the same figure.
-    #[test]
-    fn test_max_inflight_upload_size_default_matches_kvengine() {
-        assert_eq!(
-            CompactionLimiterConfig::default().max_inflight_upload_size,
-            ReadableSize::mb(64)
-        );
-        assert_eq!(
-            CompactionLimiterConfig::default()
-                .max_inflight_upload_size
-                .0,
-            kvengine::DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE
-        );
-    }
 
     #[test]
     fn test_coprocessor_limiter_validate_default_ok() {

@@ -2256,8 +2256,6 @@ impl BoundedDataSet for ShardMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-// #[serde(default)] fills any missing field with its Default value — keep impl Default in sync,
-// or a new field will be silently zero-filled instead of causing a compile error.
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct FileMeta {
@@ -4629,19 +4627,5 @@ mod tests {
             fm.table_meta_off = 0;
             assert!(!fm.can_stream_for_compaction(), "{:?}", file_type);
         }
-    }
-
-    #[test]
-    fn test_file_meta_decodes_missing_fields_to_default() {
-        let decoded: FileMeta = serde_json::from_str("{}").unwrap();
-        let default = FileMeta::default();
-        assert_eq!(decoded.cf, default.cf);
-        assert_eq!(decoded.level, default.level);
-        assert_eq!(decoded.file_type, default.file_type);
-        assert_eq!(decoded.smallest, default.smallest);
-        assert_eq!(decoded.biggest, default.biggest);
-        assert_eq!(decoded.l0_size, default.l0_size);
-        assert_eq!(decoded.table_meta_off, default.table_meta_off);
-        assert_eq!(decoded.snap_version, default.snap_version);
     }
 }

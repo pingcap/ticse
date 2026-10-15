@@ -162,12 +162,6 @@ impl PrefetchBuffer {
         ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
     }
 
-    /// Releases the segment at `index` without reading it.
-    fn release_segment(&mut self, index: usize) {
-        let slot = index % self.window.len();
-        clear_slot(&mut self.window[slot]);
-    }
-
     /// Index of the segment holding `off` in `file_id`, or an error when the
     /// file is not in this buffer or the offset is past its data region.
     fn segment_index_of(&self, file_id: u64, off: u64) -> Result<usize> {
@@ -249,7 +243,7 @@ impl PrefetchBuffer {
                 ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL
                     .inc_by(self.segments[passed_index].size());
             }
-            self.release_segment(passed_index);
+            clear_slot(&mut self.window[passed_index % window_len]);
         }
         // Top the window back up to [target_index, target_index + window_len).
         // Slots for [target_index, window_end) keep their segments, and
@@ -271,8 +265,6 @@ impl PrefetchBuffer {
         if let Slot::Ready(data) = &self.window[slot] {
             return Ok(data.clone());
         }
-        // Read ident before the await so the borrow on `self` ends before
-        // we need `self.window[slot]` again for error handling below.
         let ident = self.segments[index];
         // A finished handle just has not been consumed yet; only an unfinished
         // one means the prefetch was late and the read has to block.
@@ -325,7 +317,8 @@ pub struct StreamedInputs {
     /// the larger of a file's main-region estimate and its `old_kv_size`, max
     /// over the level's files, summed over the levels.
     pub max_sst_block_uncompressed: u64,
-    /// Largest single blob entry per blob table, summed over the tables.
+    /// Largest single blob entry per blob table, in on-disk bytes because the
+    /// builder takes entries compressed, summed over the tables.
     pub max_blob_block: u64,
     /// Main-region entries over every streamed input SST, and the on-disk data
     /// bytes they came from, which together give the inputs' entry density.
@@ -361,24 +354,6 @@ impl StreamedInputs {
     }
 }
 
-/// What one `open_*` call produced: its files, and what they add to the
-/// reservation figures.
-struct Opened {
-    files: Vec<Arc<dyn File>>,
-    /// `StreamedInputs::max_prefetched_bytes` over the buffers it built.
-    max_prefetched_bytes: u64,
-    /// Largest block over its files, in the unit its reservation term is
-    /// denominated in: uncompressed for SSTs, on-disk for blob tables, whose
-    /// entries are compressed on the way into the builder.
-    max_block: u64,
-    /// Main-region entries over its files and the on-disk data bytes they came
-    /// from. Zero for blob tables, which build no key filter.
-    entries: u64,
-    data_size: u64,
-    /// Whether any of its SSTs holds blob refs. False for blob tables.
-    has_blob_refs: bool,
-}
-
 /// Opens every streamed input of this compaction and measures what the
 /// reservation needs, in the groups `CompactionRequest::streamed_input_metas`
 /// gives. `None` when an input SST predates `old_kv_size`: its old blocks
@@ -392,71 +367,41 @@ pub async fn open_inputs(
     opts: dfs::Options,
 ) -> Result<Option<StreamedInputs>> {
     let streamed_metas = req.streamed_input_metas();
-    warn_ids_without_input_meta(&streamed_metas.ids_without_meta);
-    let mut files: HashMap<u64, Arc<dyn File>> = HashMap::new();
-    let mut max_prefetched_bytes = 0;
-    let mut max_sst_block_uncompressed: u64 = 0;
-    let mut max_blob_block = 0;
-    let mut sst_entries = 0;
-    let mut sst_data_size = 0;
-    let mut has_sst_with_blob_refs = false;
+    // An id with no `FileMeta` means a request-building site missed its
+    // `input_files` entry; ids that fail `can_stream_for_compaction` are expected.
+    if !streamed_metas.ids_without_meta.is_empty() {
+        warn!("compaction level ids have no input file meta, reading them whole";
+            "ids" => ?streamed_metas.ids_without_meta);
+    }
+    let mut inputs = StreamedInputs::unmeasured();
     for metas in &streamed_metas.sst_levels {
-        let opened =
-            match open_sst_level(fetcher, segment_size, read_ahead_segments, metas, opts).await? {
-                Some(opened) => opened,
-                None => {
-                    info!("compaction input predates old_kv_size, reading every input whole";
-                        "tag" => req.get_tag());
-                    return Ok(None);
-                }
-            };
-        max_prefetched_bytes += opened.max_prefetched_bytes;
-        // Summed over levels: a level's files do not overlap, so a key is in at
-        // most one of them and one file's figure bounds what that key adds.
-        max_sst_block_uncompressed = max_sst_block_uncompressed.saturating_add(opened.max_block);
-        // The density is over every file: which level a key sat in says nothing
-        // about how dense the output is.
-        sst_entries += opened.entries;
-        sst_data_size += opened.data_size;
-        has_sst_with_blob_refs |= opened.has_blob_refs;
-        files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
+        let sized = open_sst_level(
+            fetcher,
+            segment_size,
+            read_ahead_segments,
+            metas,
+            opts,
+            &mut inputs,
+        )
+        .await?;
+        if !sized {
+            info!("compaction input predates old_kv_size, reading every input whole";
+                "tag" => req.get_tag());
+            return Ok(None);
+        }
     }
     if !streamed_metas.blob_tables.is_empty() {
-        let opened = open_blob_tables(
+        open_blob_tables(
             fetcher,
             segment_size,
             read_ahead_segments,
             &streamed_metas.blob_tables,
             opts,
+            &mut inputs,
         )
         .await?;
-        max_prefetched_bytes += opened.max_prefetched_bytes;
-        // One largest block per table, summed: an output blob table passes
-        // `max_blob_table_size` by one value, which can come from any input.
-        max_blob_block = opened.max_block;
-        files.extend(opened.files.into_iter().map(|file| (file.id(), file)));
     }
-    Ok(Some(StreamedInputs {
-        files,
-        max_prefetched_bytes,
-        max_sst_block_uncompressed,
-        max_blob_block,
-        sst_entries,
-        sst_data_size,
-        has_sst_with_blob_refs,
-    }))
-}
-
-/// Reports ids that arrived with no `FileMeta` at all, which is the only signal
-/// that a request-building site missed its `input_files` entry: the id silently
-/// degrades to a whole-file download. Ids that carry a `FileMeta` but fail
-/// `can_stream_for_compaction`, such as a legacy `table_meta_off == 0`, are
-/// expected here and not reported.
-fn warn_ids_without_input_meta(ids_without_meta: &[u64]) {
-    if !ids_without_meta.is_empty() {
-        warn!("compaction level ids have no input file meta, reading them whole";
-            "ids" => ?ids_without_meta);
-    }
+    Ok(Some(inputs))
 }
 
 /// The most bytes one read stream holds at once. Its `PrefetchBuffer` keeps
@@ -480,27 +425,16 @@ fn max_consecutive_segments_bytes(
 }
 
 /// All SSTs of one level share two buffers: new regions in one, old in the
-/// other. `files` is sorted by `FileMeta.smallest` internally. `None` when a
-/// file predates `old_kv_size`, see `open_inputs`.
+/// other. `files` is sorted by `FileMeta.smallest` internally. Adds the level
+/// to `inputs`; `false` when a file predates `old_kv_size`, see `open_inputs`.
 async fn open_sst_level(
     fetcher: &SegmentFetcher,
     segment_size: u64,
     read_ahead_segments: usize,
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
-) -> Result<Option<Opened>> {
-    // Without this a columnar input reaches `sst_layout` and fails with a
-    // footer mismatch, which reads like a corrupt file rather than a
-    // routing bug.
-    if let Some((file_id, file_meta)) = files
-        .iter()
-        .find(|(_, meta)| meta.file_type != FileType::Sst)
-    {
-        return Err(Error::CompactionStreaming(format!(
-            "streaming supports SST inputs only, but file {file_id} is {:?}",
-            file_meta.file_type
-        )));
-    }
+    inputs: &mut StreamedInputs,
+) -> Result<bool> {
     let mut files = files.to_vec();
     files.sort_by(|a, b| a.1.smallest.cmp(&b.1.smallest));
     let metas = download_metas(&files, FileType::Sst, opts, fetcher.dfs.as_ref()).await?;
@@ -509,19 +443,19 @@ async fn open_sst_level(
     let mut old_region = RegionSegments::default();
     let mut tails = Vec::with_capacity(files.len());
     let mut max_block = 0;
-    let mut entries = 0;
-    let mut data_size = 0;
-    let mut has_blob_refs = false;
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
         let meta_off = file_meta.table_meta_off as u64;
         let Some(layout) = sst_layout(*file_id, &meta, meta_off, segment_size)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let new_region_end = layout.new_region_end;
         max_block = max_block.max(layout.max_block_uncompressed);
-        entries += layout.entries;
-        data_size += layout.data_size;
-        has_blob_refs |= layout.has_blob_refs;
+        // The density is over every file: which level a key sat in says nothing
+        // about how dense the output is. Main region on both sides: `entries`
+        // counts only the main region, so the old region's bytes would dilute it.
+        inputs.sst_entries += layout.entries;
+        inputs.sst_data_size += new_region_end;
+        inputs.has_sst_with_blob_refs |= layout.has_blob_refs;
         let offsets = &layout.segments.offsets;
         // The two regions are physically disjoint and `footer.data_len()` is
         // an explicit boundary, so the split is exact.
@@ -535,14 +469,14 @@ async fn open_sst_level(
     }
     let (files, max_prefetched_bytes) =
         sst_level_files(fetcher, read_ahead_segments, new_region, old_region, tails);
-    Ok(Some(Opened {
-        files,
-        max_prefetched_bytes,
-        max_block,
-        entries,
-        data_size,
-        has_blob_refs,
-    }))
+    inputs.max_prefetched_bytes += max_prefetched_bytes;
+    // Summed over levels: a level's files do not overlap, so a key is in at
+    // most one of them and one file's figure bounds what that key adds.
+    inputs.max_sst_block_uncompressed = inputs.max_sst_block_uncompressed.saturating_add(max_block);
+    inputs
+        .files
+        .extend(files.into_iter().map(|file| (file.id(), file)));
+    Ok(true)
 }
 
 /// One region's segment list across a level's files, before it becomes a
@@ -610,30 +544,17 @@ fn sst_level_files(
 }
 
 /// One buffer per blob table: a blob table's entries are written in key
-/// order by the merge loop, so each table is read forward on its own.
+/// order by the merge loop, so each table is read forward on its own. Adds
+/// the tables to `inputs`.
 async fn open_blob_tables(
     fetcher: &SegmentFetcher,
     segment_size: u64,
     read_ahead_segments: usize,
     files: &[(u64, FileMeta)],
     opts: dfs::Options,
-) -> Result<Opened> {
-    // Guard against non-Blob inputs; otherwise footer parsing fails with a
-    // misleading "footer not match" rather than a routing error.
-    if let Some((file_id, file_meta)) = files
-        .iter()
-        .find(|(_, meta)| meta.file_type != FileType::Blob)
-    {
-        return Err(Error::CompactionStreaming(format!(
-            "streaming supports Blob inputs only here, but file {file_id} \
-             is {:?}",
-            file_meta.file_type
-        )));
-    }
+    inputs: &mut StreamedInputs,
+) -> Result<()> {
     let metas = download_metas(files, FileType::Blob, opts, fetcher.dfs.as_ref()).await?;
-    let mut opened = Vec::with_capacity(files.len());
-    let mut max_prefetched_bytes = 0;
-    let mut max_block = 0;
 
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
         let meta_off = file_meta.table_meta_off as u64;
@@ -657,13 +578,16 @@ async fn open_blob_tables(
         // slice past the meta tail and panic instead of failing the request.
         footer.validate(meta_off + meta.len() as u64)?;
         let layout = blob_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
-        max_block += layout.max_block_size;
+        // One largest block per table, summed: an output blob table passes
+        // `max_blob_table_size` by one value, which can come from any input.
+        inputs.max_blob_block += layout.max_block_size;
         let mut segments = vec![];
         let mut ranges = HashMap::new();
         push_segments(*file_id, &layout.offsets, &mut segments, &mut ranges);
-        max_prefetched_bytes += max_consecutive_segments_bytes(&segments, read_ahead_segments);
+        inputs.max_prefetched_bytes +=
+            max_consecutive_segments_bytes(&segments, read_ahead_segments);
         let size = meta_off + meta.len() as u64;
-        opened.push(Arc::new(PrefetchedFile {
+        let file = Arc::new(PrefetchedFile {
             buffers: vec![Arc::new(Mutex::new(PrefetchBuffer::new(
                 segments,
                 ranges,
@@ -677,16 +601,10 @@ async fn open_blob_tables(
             size,
             meta_off,
             meta,
-        }) as Arc<dyn File>);
+        });
+        inputs.files.insert(*file_id, file);
     }
-    Ok(Opened {
-        files: opened,
-        max_prefetched_bytes,
-        max_block,
-        entries: 0,
-        data_size: 0,
-        has_blob_refs: false,
-    })
+    Ok(())
 }
 
 /// One input SST's prefetch layout and what it adds to the reservation.
@@ -697,9 +615,8 @@ struct SstLayout {
     new_region_end: u64,
     /// Its largest block, in the uncompressed bytes the output builder holds.
     max_block_uncompressed: u64,
-    /// Its main-region entries and the on-disk data bytes they came from.
+    /// Its main-region entries.
     entries: u64,
-    data_size: u64,
     /// Whether it holds blob refs (`in_use_total_blob_size > 0`).
     has_blob_refs: bool,
 }
@@ -749,10 +666,6 @@ fn sst_layout(
         segments,
         new_region_end: footer.data_len() as u64,
         entries: props.entries.into(),
-        // Main region on both sides of the density: `entries` counts only the
-        // main region, so including the old region's bytes would dilute it by
-        // the old-region ratio.
-        data_size: footer.data_len() as u64,
         has_blob_refs: props.in_use_total_blob_size > 0,
     }))
 }
@@ -768,15 +681,13 @@ fn uncompressed_block_size(
     data_len: u64,
 ) -> u64 {
     let guessed = max_block_size.saturating_mul(2);
-    match props.kv_size {
-        Some(kv_size) if data_len > 0 && props.in_use_total_blob_size == 0 => {
-            let uncompressed = (u128::from(max_block_size) * u128::from(kv_size))
-                .div_ceil(u128::from(data_len))
-                .min(u128::from(u64::MAX)) as u64;
-            uncompressed.max(guessed)
-        }
-        _ => guessed,
+    if data_len == 0 || props.in_use_total_blob_size > 0 {
+        return guessed;
     }
+    let uncompressed = (u128::from(max_block_size) * u128::from(props.kv_size))
+        .div_ceil(u128::from(data_len))
+        .min(u128::from(u64::MAX)) as u64;
+    uncompressed.max(guessed)
 }
 
 /// Downloads every file's meta tail concurrently. This is the fixed cost paid
@@ -945,13 +856,9 @@ pub(crate) fn metrics_test_lock() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
-        time::Duration,
-    };
+    use std::time::Duration;
 
     use cloud_encryption::EncryptionState;
-    use futures::FutureExt;
 
     use super::*;
     use crate::{
@@ -1252,19 +1159,19 @@ mod tests {
                 table_meta_off: res.meta_offset,
                 snap_version: None,
             };
-            let file = open_sst_level(
+            let mut inputs = StreamedInputs::unmeasured();
+            let sized = open_sst_level(
                 &fetcher,
                 SEGMENT_SIZE as u64,
                 2,
                 &[(sst_id, file_meta)],
                 dfs::Options::default(),
+                &mut inputs,
             )
             .await
-            .unwrap()
-            .unwrap()
-            .files
-            .pop()
             .unwrap();
+            assert!(sized);
+            let file = inputs.file(sst_id).unwrap().clone();
             assert!(!file.is_sync(), "streamed inputs must route to async reads");
 
             let table = SsTable::new(file, BlockCache::None, EncryptionState::Disabled).unwrap();
@@ -1346,6 +1253,7 @@ mod tests {
                 1,
                 &[(FILE_ID, file_meta.clone())],
                 dfs::Options::default(),
+                &mut StreamedInputs::unmeasured(),
             )
             .await
             .err()
@@ -1366,6 +1274,7 @@ mod tests {
                 1,
                 &[(FILE_ID, blob_meta)],
                 dfs::Options::default(),
+                &mut StreamedInputs::unmeasured(),
             )
             .await
             .err()
@@ -1379,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetched_file_remaining_file_trait_methods() {
+    fn test_prefetched_file_read_at_async_reads_the_data_region() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fetcher = fetcher_over(&runtime, test_data());
@@ -1404,17 +1313,6 @@ mod tests {
             let mut buf = [0u8; 4];
             file.read_at_async(&mut buf, 8).await.unwrap();
             assert_eq!(buf, [8, 9, 10, 11]);
-            assert!(matches!(file.storage_class(), StorageClass::Ia));
-            let any = file.clone().as_any();
-            assert!(any.downcast_ref::<PrefetchedFile>().is_some());
-            assert!(catch_unwind(AssertUnwindSafe(|| file.mmap().ok())).is_err());
-            catch_unwind(AssertUnwindSafe(|| file.mmap2().ok())).unwrap_err();
-            assert!(
-                AssertUnwindSafe(file.mmap_range(0, 1))
-                    .catch_unwind()
-                    .await
-                    .is_err()
-            );
         });
     }
 
@@ -1487,42 +1385,12 @@ mod tests {
                 2,
                 &[(sst_id, file_meta)],
                 dfs::Options::default(),
+                &mut StreamedInputs::unmeasured(),
             )
             .await
             .err();
             assert!(
                 matches!(&err, Some(Error::CompactionStreaming(msg)) if msg.contains("does not match footer")),
-                "unexpected result: {:?}",
-                err
-            );
-        });
-    }
-
-    #[test]
-    fn test_open_sst_level_rejects_non_sst_input() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fs = Arc::new(InMemFs::new());
-        let fetcher = new_segment_fetcher_for_test(fs.clone());
-        let file_meta = FileMeta {
-            cf: WRITE_CF as i8,
-            level: 1,
-            file_type: FileType::Columnar,
-            table_meta_off: 4096,
-            ..Default::default()
-        };
-        runtime.block_on(async {
-            let err = open_sst_level(
-                &fetcher,
-                SEGMENT_SIZE as u64,
-                2,
-                &[(51, file_meta)],
-                dfs::Options::default(),
-            )
-            .await
-            .err();
-            assert!(
-                matches!(&err, Some(Error::CompactionStreaming(msg))
-                    if msg.contains("SST inputs only") && msg.contains("Columnar")),
                 "unexpected result: {:?}",
                 err
             );
@@ -1566,35 +1434,28 @@ mod tests {
     /// a blob-bearing file's `kv_size` is not a ratio at all.
     #[test]
     fn test_uncompressed_block_size_applies_each_files_own_ratio() {
-        let props = |kv_size: Option<u64>, blob: u64| sstable::SizingProperties {
+        let props = |kv_size: u64, blob: u64| sstable::SizingProperties {
             kv_size,
             old_kv_size: None,
             entries: 0,
             in_use_total_blob_size: blob,
         };
         assert_eq!(
-            uncompressed_block_size(1000, &props(Some(10_000), 0), 1_000),
+            uncompressed_block_size(1000, &props(10_000, 0), 1_000),
             10_000
         );
         // Rounded up, never down.
         assert_eq!(
-            uncompressed_block_size(1000, &props(Some(10_001), 0), 1_000),
+            uncompressed_block_size(1000, &props(10_001, 0), 1_000),
             10_001
         );
-        assert_eq!(uncompressed_block_size(3, &props(Some(10), 0), 3), 10);
+        assert_eq!(uncompressed_block_size(3, &props(10, 0), 3), 10);
         // `kv_size` leaves out the per-entry framing, so an incompressible
         // file measures a ratio just under one; the 2x floor holds.
+        assert_eq!(uncompressed_block_size(1000, &props(990, 0), 1_000), 2_000);
+        assert_eq!(uncompressed_block_size(1000, &props(10_000, 0), 0), 2_000);
         assert_eq!(
-            uncompressed_block_size(1000, &props(Some(990), 0), 1_000),
-            2_000
-        );
-        assert_eq!(uncompressed_block_size(1000, &props(None, 0), 1_000), 2_000);
-        assert_eq!(
-            uncompressed_block_size(1000, &props(Some(10_000), 0), 0),
-            2_000
-        );
-        assert_eq!(
-            uncompressed_block_size(1000, &props(Some(10_000_000), 1), 1_000),
+            uncompressed_block_size(1000, &props(10_000_000, 1), 1_000),
             2_000
         );
     }

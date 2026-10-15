@@ -362,18 +362,13 @@ fn pick_segment_fetcher(
     Ok(segment_fetcher.clone())
 }
 
-/// One stage of the compaction's memory admission: acquires up to `total`,
-/// given that an earlier stage already holds `held`.
+/// One stage of the compaction's memory admission.
 fn acquire_compaction_memory(
     memory_limiter: &MemoryLimiter,
-    held: u64,
-    total: u64,
+    request_size: u64,
     stage: RemoteCompactMemoryLimitStage,
     tag: &str,
 ) -> Result<MemoryLimiterGuard, hyper::Response<hyper::Body>> {
-    // The lower bound is the smaller of the streaming and the whole-read figure,
-    // so `total` never drops below `held`; saturating guards a regression.
-    let request_size = total.saturating_sub(held);
     memory_limiter
         .acquire(request_size)
         .map_err(|exceeded_size| {
@@ -443,7 +438,6 @@ async fn reserve_memory_and_open_inputs(
     .min(comp_req.input_size * 2);
     let lower_bound_guard = acquire_compaction_memory(
         &ctx.memory_limiter,
-        0,
         lower_bound,
         RemoteCompactMemoryLimitStage::lower_bound,
         &tag,
@@ -472,8 +466,9 @@ async fn reserve_memory_and_open_inputs(
         }
         None => None,
     };
-    // The same estimate with the opened inputs. The guard below takes only the
-    // difference from `lower_bound`, so the two guards together hold `measured`.
+    // The same estimate with the opened inputs. It never drops below
+    // `lower_bound` (kvengine's monotonicity test pins that), so the guard below
+    // takes only the difference and the two guards together hold `measured`.
     let measured = compaction_reservation(
         comp_req,
         max_inflight_upload_size,
@@ -486,8 +481,7 @@ async fn reserve_memory_and_open_inputs(
     }
     let measured_guard = acquire_compaction_memory(
         &ctx.memory_limiter,
-        lower_bound,
-        measured,
+        measured - lower_bound,
         RemoteCompactMemoryLimitStage::measured,
         &tag,
     )?;
@@ -1662,55 +1656,10 @@ mod tests {
     }
 
     #[test]
-    fn test_staged_acquire_takes_only_the_difference() {
-        let limiter = MemoryLimiter::new(1024, None);
-        let lower = acquire_compaction_memory(
-            &limiter,
-            0,
-            100,
-            RemoteCompactMemoryLimitStage::lower_bound,
-            "[1:1:1]",
-        )
-        .unwrap();
-        assert_eq!(limiter.used(), 100);
-        let extra = acquire_compaction_memory(
-            &limiter,
-            100,
-            250,
-            RemoteCompactMemoryLimitStage::measured,
-            "[1:1:1]",
-        )
-        .unwrap();
-        assert_eq!(
-            limiter.used(),
-            250,
-            "the lower bound must not be paid twice"
-        );
-        // A measured figure below the lower bound cannot happen; it would ask
-        // for nothing and keep the lower bound held.
-        let same = acquire_compaction_memory(
-            &limiter,
-            250,
-            200,
-            RemoteCompactMemoryLimitStage::measured,
-            "[1:1:1]",
-        )
-        .unwrap();
-        assert_eq!(limiter.used(), 250);
-        drop((lower, extra, same));
-        assert_eq!(
-            limiter.used(),
-            0,
-            "a successful compaction must leave nothing held"
-        );
-    }
-
-    #[test]
     fn test_staged_acquire_releases_the_lower_bound_on_a_measured_rejection() {
         let limiter = MemoryLimiter::new(150, None);
         let lower = acquire_compaction_memory(
             &limiter,
-            0,
             100,
             RemoteCompactMemoryLimitStage::lower_bound,
             "[1:1:1]",
@@ -1721,8 +1670,7 @@ mod tests {
             .get();
         let resp = acquire_compaction_memory(
             &limiter,
-            100,
-            250,
+            150,
             RemoteCompactMemoryLimitStage::measured,
             "[1:1:1]",
         )

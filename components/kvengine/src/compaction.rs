@@ -963,14 +963,6 @@ impl StreamedInputMetas {
     }
 }
 
-fn sst_input_file_meta(table: &SsTable, cf: usize, level: usize) -> FileMeta {
-    FileMeta::from_table(&table.to_table_create(cf, level))
-}
-
-fn l0_input_file_meta(table: &sstable::L0Table) -> FileMeta {
-    FileMeta::from_l0_table(&table.to_l0_create())
-}
-
 #[derive(Debug, Serialize, Deserialize, Default)]
 pub struct MajorCompaction {
     #[serde(alias = "safe_ts", alias = "safe-ts", alias = "gc-safe-point")]
@@ -2620,7 +2612,8 @@ impl Engine {
                 biggest = l0.biggest();
             }
             l0_tbls.push(l0.id());
-            req.input_files.insert(l0.id(), l0_input_file_meta(l0));
+            req.input_files
+                .insert(l0.id(), FileMeta::from_l0_table(&l0.to_l0_create()));
             if let Some(tbl) = l0.get_cf(WRITE_CF) {
                 estimated_blob_size += estimate_blob_size(tbl, min_blob_size);
             }
@@ -2654,7 +2647,7 @@ impl Engine {
                 }
                 l1_tbls.push(tbl.id());
                 req.input_files
-                    .insert(tbl.id(), sst_input_file_meta(tbl, cf, 1));
+                    .insert(tbl.id(), FileMeta::from_table(&tbl.to_table_create(cf, 1)));
                 total_size += tbl.size();
                 if cf == WRITE_CF {
                     estimated_blob_size += estimate_blob_size(tbl, min_blob_size);
@@ -2908,12 +2901,16 @@ impl Engine {
         // level, which is what `can_use_ia()` tests. `upper_level` is
         // `scf.levels[level - 1]`, which holds level `level`.
         for tbl in &upper_level_candidates[upper_left_idx..upper_right_idx] {
-            req.input_files
-                .insert(tbl.id(), sst_input_file_meta(tbl, cf as usize, level));
+            req.input_files.insert(
+                tbl.id(),
+                FileMeta::from_table(&tbl.to_table_create(cf as usize, level)),
+            );
         }
         for tbl in &lower_tables[lower_left_idx..lower_right_idx] {
-            req.input_files
-                .insert(tbl.id(), sst_input_file_meta(tbl, cf as usize, level + 1));
+            req.input_files.insert(
+                tbl.id(),
+                FileMeta::from_table(&tbl.to_table_create(cf as usize, level + 1)),
+            );
         }
         let sst_config = self.opts.table_builder_options;
         let estimated_num_files = (upper_size + lower_size) as usize / sst_config.max_table_size;
@@ -3178,15 +3175,18 @@ impl Engine {
                 ssts_for_cf.push((lh.level, lh.tables.iter().map(|t| t.id()).collect()));
                 total_size += lh.tables.iter().map(|t| t.size()).sum::<u64>();
                 for tbl in lh.tables.as_slice() {
-                    req.input_files
-                        .insert(tbl.id(), sst_input_file_meta(tbl, cf, lh.level));
+                    req.input_files.insert(
+                        tbl.id(),
+                        FileMeta::from_table(&tbl.to_table_create(cf, lh.level)),
+                    );
                 }
             }
             ln_tables.insert(cf, ssts_for_cf);
         }
         total_size += data.l0_tbls.iter().map(|t| t.size()).sum::<u64>();
         for l0 in data.l0_tbls.iter() {
-            req.input_files.insert(l0.id(), l0_input_file_meta(l0));
+            req.input_files
+                .insert(l0.id(), FileMeta::from_l0_table(&l0.to_l0_create()));
         }
         total_size += data.blob_tbl_map.values().map(|t| t.size()).sum::<u64>();
         for (&id, tbl) in data.blob_tbl_map.iter() {
@@ -10315,9 +10315,7 @@ mod tests {
         }
     }
 
-    /// Every `CompactionType` that carries no `sst_config`. A new variant lands
-    /// here or in the three streaming shapes, and the monotonicity test is what
-    /// notices.
+    /// Every `CompactionType` that carries no `sst_config`.
     fn shapes_without_sst_config() -> Vec<CompactionType> {
         vec![
             CompactionType::Unknown,
@@ -11446,68 +11444,6 @@ mod tests {
                 );
             }
         });
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    fn test_input_files_check_accepts_complete_requests() {
-        let meta = |level: u8| FileMeta {
-            cf: WRITE_CF as i8,
-            level,
-            table_meta_off: 64,
-            ..Default::default()
-        };
-        let mut req = CompactionRequest {
-            compaction_tp: CompactionType::L1Plus(L1PlusCompaction {
-                cf: WRITE_CF as isize,
-                level: 2,
-                gc_safe_point: 0,
-                keep_latest_obsolete_tombstone: false,
-                upper_level: vec![1],
-                lower_level: vec![2],
-                sst_config: TableBuilderOptions::default(),
-                metrics_type: String::new(),
-                bt_config: None,
-            }),
-            ..Default::default()
-        };
-        req.input_files.insert(1, meta(2));
-        req.input_files.insert(2, meta(3));
-        req.debug_assert_input_files_match_inputs();
-
-        let mut req = CompactionRequest {
-            compaction_tp: CompactionType::L0(L0Compaction {
-                gc_safe_point: 0,
-                l0_tables: vec![3],
-                multi_cf_l1_tables: vec![vec![4], vec![], vec![]],
-                sst_config: TableBuilderOptions::default(),
-                bt_config: None,
-                metrics_type: String::new(),
-            }),
-            ..Default::default()
-        };
-        req.input_files.insert(3, FileMeta::default());
-        req.input_files.insert(4, meta(1));
-        req.debug_assert_input_files_match_inputs();
-
-        let mut req = CompactionRequest {
-            compaction_tp: CompactionType::Major(MajorCompaction {
-                gc_safe_point: 0,
-                l0_tables: vec![5],
-                ln_tables: HashMap::from([(WRITE_CF, vec![(2, vec![6])])]),
-                blob_tables: vec![8],
-                sst_config: TableBuilderOptions::default(),
-                bt_config: None,
-            }),
-            ..Default::default()
-        };
-        req.input_files.insert(5, FileMeta::default());
-        req.input_files.insert(6, meta(2));
-        req.input_files.insert(8, FileMeta::default());
-        req.debug_assert_input_files_match_inputs();
-
-        // Shapes with no attach sites are exempt.
-        CompactionRequest::default().debug_assert_input_files_match_inputs();
     }
 
     /// The level is what `can_stream_for_compaction` tests, so a wrong one

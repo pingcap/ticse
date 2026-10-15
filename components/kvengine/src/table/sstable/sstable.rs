@@ -1526,9 +1526,9 @@ pub fn parse_file_id(path: &Path) -> Result<u64> {
 #[derive(Default)]
 pub struct SizingProperties {
     /// `key + user_meta + value` summed over the main-region entries, so the
-    /// bytes the builder held before it compressed them. `None` on a file
-    /// written before the property existed.
-    pub kv_size: Option<u64>,
+    /// bytes the builder held before it compressed them. Every file that has
+    /// `old_kv_size` also has it.
+    pub kv_size: u64,
     /// The same for the old-version entries. `None` on a file written before
     /// the property existed.
     pub old_kv_size: Option<u64>,
@@ -1567,7 +1567,7 @@ pub fn read_sizing_properties(
         let (key, val, remain) = parse_prop_data(prop_slice)?;
         prop_slice = remain;
         if key == PROP_KEY_KV_SIZE {
-            props.kv_size = Some(parse_u64_property(val)?);
+            props.kv_size = parse_u64_property(val)?;
         } else if key == PROP_KEY_OLD_KV_SIZE {
             props.old_kv_size = Some(parse_u64_property(val)?);
         } else if key == PROP_KEY_ENTRIES {
