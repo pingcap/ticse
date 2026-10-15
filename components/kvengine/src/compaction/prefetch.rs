@@ -934,7 +934,7 @@ pub(crate) fn new_segment_fetcher_for_test(fs: Arc<dyn Dfs>) -> SegmentFetcher {
     SegmentFetcher::new(fs, 8)
 }
 
-/// Serializes tests that assert on the process-global prefetch metrics.
+/// Serializes tests that assert on the process-global streaming metrics.
 /// Every test that reads or bumps those counters must hold it, in this module
 /// and in the streaming compaction tests, or delta assertions race.
 #[cfg(test)]
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn test_window_holds_at_most_prefetch_segments_plus_one() {
+    fn test_window_holds_at_most_read_ahead_segments_plus_one() {
         let _serial = metrics_test_lock();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         // Held by the test fn, not moved into the block: `InMemFs` owns a runtime

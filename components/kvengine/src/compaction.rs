@@ -4946,7 +4946,7 @@ async fn load_blob_tables(
     streamed_inputs: Option<&StreamedInputs>,
 ) -> Result<HashMap<u64, BlobTable>> {
     let opts = opts.with_type(FileType::Blob);
-    // streamed inputs come back from `streamed_inputs`; the rest are loaded as
+    // Streamed inputs come back from `streamed_inputs`; the rest are loaded as
     // before.
     let files = load_table_files(
         blob_table_ids,
