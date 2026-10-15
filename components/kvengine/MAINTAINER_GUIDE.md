@@ -1203,6 +1203,15 @@ Why:
   - L0 (PackedFile): comes from columnar L0 files → index quickly
   - L1 (PackedFile): merged from multiple FTS L0 files → read fewer files
   - L2 (DedicatedFile): target at single logical partition, optimize for read, use compaction similar as Tantivy (size tiered)
+- DedicatedFile IA sub-file boundaries use raw Tantivy component offsets.
+  `TermInfo` ranges are field-local: postings start after each field's 8-byte
+  header, while positions start at the field slice itself. Recover physical
+  field ranges from Tantivy's `SegmentReader::postings_field_range` and
+  `positions_field_range` before selecting term boundaries; fields without
+  positions contribute no position boundaries.
+  The range conversion and multi-field read-boundary tests in
+  [dedicated_file](src/table/fts/dedicated_file/) must be reviewed together when
+  changing the Tantivy file format.
 - Brute-force is used where index structures are not yet available.
 
 ### 20.2 Tracking And Watermarks
