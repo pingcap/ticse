@@ -4269,6 +4269,7 @@ dependencies = [
 [[package]]
 name = "grpcio"
 version = "0.10.5"
+source = "git+https://github.com/hujiatao0/grpc-rs.git?rev=f5882d0ebb45f9184b458a88af58fc68443141b8#f5882d0ebb45f9184b458a88af58fc68443141b8"
 dependencies = [
  "futures-executor",
  "futures-util",
@@ -4305,6 +4306,7 @@ dependencies = [
 [[package]]
 name = "grpcio-sys"
 version = "0.10.3+1.44.0-patched"
+source = "git+https://github.com/hujiatao0/grpc-rs.git?rev=f5882d0ebb45f9184b458a88af58fc68443141b8#f5882d0ebb45f9184b458a88af58fc68443141b8"
 dependencies = [
  "bindgen",
  "cc",
@@ -12009,7 +12011,7 @@ version = "1.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
 dependencies = [
- "cfg-if 0.1.10",
+ "cfg-if 1.0.0",
  "rand 0.8.5",
  "static_assertions",
 ]

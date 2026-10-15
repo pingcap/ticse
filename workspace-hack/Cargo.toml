@@ -40,8 +40,8 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { path = "../../grpc-rs", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { path = "../../grpc-rs/grpc-sys", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "f5882d0ebb45f9184b458a88af58fc68443141b8", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "f5882d0ebb45f9184b458a88af58fc68443141b8", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
@@ -135,8 +135,8 @@ futures-sink = { version = "0.3" }
 futures-task = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", features = ["channel", "compat", "io", "sink"] }
 getrandom = { version = "0.2", default-features = false, features = ["std"] }
-grpcio = { path = "../../grpc-rs", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
-grpcio-sys = { path = "../../grpc-rs/grpc-sys", default-features = false, features = ["openssl-vendored"] }
+grpcio = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "f5882d0ebb45f9184b458a88af58fc68443141b8", default-features = false, features = ["nightly", "openssl-vendored", "protobuf-codec"] }
+grpcio-sys = { git = "https://github.com/hujiatao0/grpc-rs.git", rev = "f5882d0ebb45f9184b458a88af58fc68443141b8", default-features = false, features = ["openssl-vendored"] }
 half = { version = "2", default-features = false, features = ["num-traits"] }
 hashbrown-3575ec1268b04181 = { package = "hashbrown", version = "0.15" }
 hashbrown-582f2526e08bb6a0 = { package = "hashbrown", version = "0.14", features = ["raw"] }
