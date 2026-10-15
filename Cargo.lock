@@ -4269,7 +4269,7 @@ dependencies = [
 [[package]]
 name = "grpcio"
 version = "0.10.5"
-source = "git+https://github.com/hujiatao0/grpc-rs.git?rev=f5882d0ebb45f9184b458a88af58fc68443141b8#f5882d0ebb45f9184b458a88af58fc68443141b8"
+source = "git+https://github.com/hujiatao0/grpc-rs.git?rev=58c4d7cac4d84bb95489fe8e83dfde8b4e969ee5#58c4d7cac4d84bb95489fe8e83dfde8b4e969ee5"
 dependencies = [
  "futures-executor",
  "futures-util",
@@ -4306,7 +4306,7 @@ dependencies = [
 [[package]]
 name = "grpcio-sys"
 version = "0.10.3+1.44.0-patched"
-source = "git+https://github.com/hujiatao0/grpc-rs.git?rev=f5882d0ebb45f9184b458a88af58fc68443141b8#f5882d0ebb45f9184b458a88af58fc68443141b8"
+source = "git+https://github.com/hujiatao0/grpc-rs.git?rev=58c4d7cac4d84bb95489fe8e83dfde8b4e969ee5#58c4d7cac4d84bb95489fe8e83dfde8b4e969ee5"
 dependencies = [
  "bindgen",
  "cc",
