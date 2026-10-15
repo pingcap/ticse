@@ -472,11 +472,11 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
     rows.append(&mut write_rows(&mut dag_test, 21, 27, false));
     rows.append(&mut write_rows(&mut dag_test, 100, 400, false));
 
+    let select_key_range = dag_test.get_key_range_all();
     if enable_ia {
-        dag_test.perform_major_compaction();
+        dag_test.perform_major_compaction_for_ia_scan(&select_key_range);
     }
 
-    let select_key_range = dag_test.get_key_range_all();
     let snapshot = dag_test.fetch_snapshot(dag_test.get_ts().into_inner(), vec![select_key_range]);
 
     let req = {
@@ -3147,6 +3147,21 @@ impl<'a> DagTest<'a> {
     }
 
     pub fn perform_major_compaction(&self) {
+        self.perform_major_compaction_with(Self::expect_compacted);
+    }
+
+    fn perform_major_compaction_for_ia_scan(&mut self, key_range: &coppb::KeyRange) {
+        let region_id = self
+            .fetch_snapshot(self.get_ts().into_inner(), vec![key_range.clone()])
+            .ctx
+            .get_region_id();
+        self.cluster
+            .flush_memtable_and_wait(region_id, MAJOR_COMPACTION_DEFAULT_TIMEOUT)
+            .unwrap();
+        self.perform_major_compaction_with(Self::expect_ia_scan_ready);
+    }
+
+    fn perform_major_compaction_with(&self, expect_compacted: impl Fn(&ShardStats) -> bool) {
         let pd_client = self.cluster.get_pd_client();
         request_major_compaction(&self.ctx.rt, pd_client.as_ref(), KEYSPACE_ID);
 
@@ -3155,7 +3170,7 @@ impl<'a> DagTest<'a> {
             &self.cluster,
             pd_client.as_ref(),
             KEYSPACE_ID,
-            Self::expect_compacted,
+            expect_compacted,
             true,
             MAJOR_COMPACTION_DEFAULT_TIMEOUT,
         )
@@ -3164,6 +3179,14 @@ impl<'a> DagTest<'a> {
 
     pub fn expect_compacted(stats: &ShardStats) -> bool {
         stats.compaction_score < 1.0 && stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0)
+    }
+
+    fn expect_ia_scan_ready(stats: &ShardStats) -> bool {
+        let write_cf_levels = &stats.cfs[WRITE_CF].levels;
+        // Per-CF levels start at L1; L0 is recorded separately.
+        stats.mem_table_is_empty()
+            && stats.l0_cf_table_size[WRITE_CF] == 0
+            && write_cf_levels.iter().any(|level| level.num_tables > 0)
     }
 
     fn set_memory_limiter_cap(&mut self, cap: u64) {

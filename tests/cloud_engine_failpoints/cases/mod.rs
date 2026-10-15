@@ -18,6 +18,7 @@ mod test_committed_lock_scan;
 mod test_compaction;
 mod test_disk_usage;
 mod test_encryption_auto_rotate;
+mod test_flush_memtable;
 mod test_load_data;
 mod test_merge;
 mod test_native_br;
