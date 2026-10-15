@@ -3450,17 +3450,40 @@ impl Shard {
         &[]
     }
 
-    /// Whether the shard is empty.
+    /// Whether this shard can discard row data in a cross-keyspace merge.
     ///
-    /// NOTE: use with caution.
-    /// The empty status of shard is not reliable, as the applying to kvengine
-    /// would be late.
-    pub(crate) fn is_empty(&self) -> bool {
-        let data = self.get_data();
-        if data.mem_tbls.iter().any(|mem_tbl| !mem_tbl.is_empty()) {
+    /// A deletion marker only proves deletion of the start keyspace. Spanning
+    /// ranges must have no physical rows anywhere, even if estimated size is
+    /// zero. The proposing leader must also fence pending Raft application.
+    pub fn is_empty_for_cross_keyspace_merge(&self) -> bool {
+        if self.has_txn_file_locks() {
             return false;
         }
-        self.get_estimated_size() == 0
+        if crate::is_same_keyspace_merge(
+            &self.outer_start,
+            &self.outer_end,
+            &self.outer_start,
+            &self.outer_end,
+            true,
+        ) {
+            return self.has_no_physical_rows()
+                || self.get_del_prefixes().cover_full_keyspace(
+                    ApiV2::get_keyspace_prefix(&self.outer_start).unwrap_or_default(),
+                );
+        }
+        self.has_no_physical_rows()
+    }
+
+    fn has_no_physical_rows(&self) -> bool {
+        let data = self.get_data();
+        data.mem_tbls.iter().all(|table| table.is_empty())
+            && data.l0_tbls.is_empty()
+            && data
+                .cfs
+                .iter()
+                .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
+            && data.unloaded_tbls.is_empty()
+            && !data.has_txn_file_locks()
     }
 
     /// Whether a range spanning one or more whole transactional keyspaces has
@@ -3473,15 +3496,7 @@ impl Shard {
         ) {
             return false;
         }
-        let data = self.get_data();
-        data.mem_tbls.iter().all(|table| table.is_empty())
-            && data.l0_tbls.is_empty()
-            && data
-                .cfs
-                .iter()
-                .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
-            && data.unloaded_tbls.is_empty()
-            && !data.has_txn_file_locks()
+        self.has_no_physical_rows()
     }
 
     pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {

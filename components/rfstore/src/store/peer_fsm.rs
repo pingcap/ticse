@@ -1871,6 +1871,32 @@ impl<'a> PeerMsgHandler<'a> {
             return Ok(());
         }
         let admin_req = msg.get_admin_request();
+        let require_empty_check = self.fsm.peer.merge_requires_empty_check(msg);
+        if require_empty_check {
+            // Development threshold: release branches must use the first
+            // release containing both writers and replay support. This gate
+            // does not make rollback or same-version older builds compatible.
+            if !self
+                .ctx
+                .global
+                .feature_gate
+                .can_enable(pd_client::Feature::require(26, 3, 99))
+            {
+                return Err(box_err!(
+                    "full-range merge requires cluster version 26.3.99"
+                ));
+            }
+            let applied = self.fsm.peer.get_store().applied_index();
+            let last = self.fsm.peer.raft_group.raft.raft_log.last_index();
+            if applied != last {
+                fail_point!("cross_keyspace_merge_rejected_unapplied_data");
+                return Err(box_err!(
+                    "cross-keyspace merge requires applied data: applied {}, last {}",
+                    applied,
+                    last
+                ));
+            }
+        }
         let region = self.fsm.peer.get_preprocessed_region();
         if admin_req.has_prepare_merge() {
             // Reject starting a merge while an `ENCRYPTION_META_KEY` update is still
@@ -2043,6 +2069,35 @@ impl<'a> PeerMsgHandler<'a> {
             if source_meta_cs.merge_from_bytes(source_meta).is_err() {
                 return Err(box_err!("failed to get merge source change set from meta"));
             }
+            if require_empty_check {
+                let snapshot = source_meta_cs.get_snapshot();
+                if !source_meta_cs.has_snapshot()
+                    || source_meta_cs.get_shard_id() != source_region.get_id()
+                    || source_meta_cs.get_shard_ver()
+                        != source_region.get_region_epoch().get_version()
+                    || snapshot.get_outer_start() != super::util::raw_start_key(source_region)
+                    || snapshot.get_outer_end() != super::util::raw_end_key(source_region)
+                {
+                    return Err(box_err!(
+                        "cross-keyspace merge source snapshot does not match source region"
+                    ));
+                }
+                let source_meta = kvengine::ShardMeta::new(self.store_id(), &source_meta_cs);
+                if !source_meta.is_empty_for_cross_keyspace_merge() {
+                    return Err(box_err!(
+                        "cross-keyspace merge source snapshot is not empty or not fully flushed"
+                    ));
+                }
+                // The target may have a different leader and accept writes after
+                // source PrepareMerge. Recheck its applied data on that leader.
+                let shard = self.ctx.global.engines.kv.get_shard_with_ver(
+                    self.region_id(),
+                    region.get_region_epoch().get_version(),
+                )?;
+                if !shard.is_empty_for_cross_keyspace_merge() || shard.has_over_bound_data() {
+                    return Err(box_err!("cross-keyspace merge target is not empty"));
+                }
+            }
             let source_fts_indexes =
                 tracked_fts_indexes_from_snapshot(source_meta_cs.get_snapshot());
 
@@ -2065,7 +2120,10 @@ impl<'a> PeerMsgHandler<'a> {
             );
             let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
                 source_snap.get_outer_start(),
+                source_snap.get_outer_end(),
                 target_meta.range.outer_start.as_ref(),
+                target_meta.range.outer_end.as_ref(),
+                require_empty_check || source_snap.get_full_range_merge(),
             );
             if !clear_source
                 && !clear_target

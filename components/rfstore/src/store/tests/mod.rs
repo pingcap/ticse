@@ -218,6 +218,7 @@ pub(crate) fn new_test_raft_ctx(
     let schema_worker = LazyWorker::new("test-schema-worker");
 
     let global_ctx: GlobalContext = GlobalContext {
+        feature_gate: pd_client::FeatureGate::default(),
         cfg,
         engines,
         store: metapb::Store::default(),

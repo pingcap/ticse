@@ -1099,3 +1099,242 @@ fn test_in_memory_pessimistic_lock_mark_deleted_and_removes_after_apply() {
 
     cluster.stop();
 }
+
+#[test]
+fn test_cross_keyspace_merge_rejects_late_memory_locks() {
+    test_util::init_log_for_test();
+    for lock_source in [true, false] {
+        let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+            cfg.pessimistic_txn.pipelined = true;
+            cfg.pessimistic_txn.in_memory = true;
+            cfg.raft_store.raft_election_timeout_ticks = 50;
+        });
+        cluster.wait_region_replicated(&[], 3);
+        cluster.get_pd_client().disable_default_operator();
+        let mut client = cluster.new_client();
+        let start = api_version::ApiV2::get_txn_keyspace_prefix(100);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        let end = api_version::ApiV2::get_txn_keyspace_prefix(102);
+        // The right region spans two keyspaces; both inputs initially have no
+        // rows, so the merge passes the engine check before the injected lock.
+        for key in [&start, &middle, &end] {
+            client.try_split(key, 10).unwrap();
+        }
+        cluster.wait_pd_region_count(4);
+        let left = client.get_region_by_key(&start);
+        let right = client.get_region_by_key(&middle);
+        let nodes = cluster.get_nodes();
+        cluster.transfer_leader(
+            left.id,
+            left.peers
+                .iter()
+                .find(|p| p.store_id == cluster.get_store_id(nodes[0]))
+                .unwrap()
+                .clone(),
+        );
+        cluster.transfer_leader(
+            right.id,
+            right
+                .peers
+                .iter()
+                .find(|p| p.store_id == cluster.get_store_id(nodes[1]))
+                .unwrap()
+                .clone(),
+        );
+        assert!(client.get_key_version(&start, u64::MAX).unwrap().is_none());
+        assert!(client.get_key_version(&middle, u64::MAX).unwrap().is_none());
+        let id = if lock_source { left.id } else { right.id };
+        let lock_key = if lock_source {
+            start.clone()
+        } else {
+            middle.clone()
+        };
+        let ext = cluster.get_txn_ext(id).unwrap();
+        let hook = if lock_source {
+            "before_propose_locks_before_prepare_merge"
+        } else {
+            "before_freeze_cross_keyspace_merge_target"
+        };
+        let (reached, guard) = cfg_notify_once(hook);
+        let (rejected_tx, rejected_rx) = channel();
+        let rejected_guard = FailpointGuard::new().cfg_callback(
+            "cross_keyspace_merge_rejected_memory_locks",
+            move || {
+                let _ = rejected_tx.send(());
+            },
+        );
+        let mut merge_client = cluster.new_client();
+        let (src, dst) = (start.clone(), middle.clone());
+        let merge = thread::spawn(move || merge_client.try_merge_and_wait(&src, &dst, 30));
+        let resume = reached
+            .blocking_recv()
+            .expect("merge must reach the lock fence");
+        let lock = PessimisticLock {
+            primary: lock_key.clone().into_boxed_slice(),
+            start_ts: 10.into(),
+            ttl: 3000,
+            for_update_ts: 20.into(),
+            min_commit_ts: 30.into(),
+            last_change_ts: 15.into(),
+            versions_to_last_change: 3,
+        };
+        ext.pessimistic_locks
+            .write()
+            .insert(vec![(Key::from_raw(&lock_key), lock)])
+            .unwrap();
+        resume.send(()).unwrap();
+        drop(guard);
+        rejected_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("late lock must reject the merge");
+        drop(rejected_guard);
+        assert_eq!(ext.pessimistic_locks.read().status, LocksStatus::Normal);
+        assert!(!ext.pessimistic_locks.read().is_empty());
+        for node in cluster.get_nodes() {
+            assert!(
+                !cluster
+                    .get_snap(node, &lock_key)
+                    .has_data_in_prefix(&lock_key),
+                "late lock must never be persisted and then discarded"
+            );
+        }
+        // Once the concurrent lock is gone, the same merge can finish and the
+        // target lock table must become writable at its new epoch.
+        ext.pessimistic_locks.write().clear();
+        assert!(merge.join().unwrap());
+        client.clear_region_cache();
+        let merged = client.get_region_id(&start);
+        assert!(test_cloud_server::try_wait(
+            || cluster
+                .get_txn_ext(merged)
+                .is_some_and(|ext| ext.pessimistic_locks.read().status == LocksStatus::Normal),
+            10
+        ));
+        cluster.stop();
+    }
+}
+
+#[test]
+fn test_cross_keyspace_merge_rejects_committed_unapplied_writes() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    test_util::init_log_for_test();
+    for write_source in [true, false] {
+        let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+            cfg.raft_store.raft_election_timeout_ticks = 100;
+        });
+        cluster.wait_region_replicated(&[], 3);
+        cluster.get_pd_client().disable_default_operator();
+        let mut client = cluster.new_client();
+        let start = api_version::ApiV2::get_txn_keyspace_prefix(100);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        let end = api_version::ApiV2::get_txn_keyspace_prefix(102);
+        for key in [&start, &middle, &end] {
+            client.try_split(key, 10).unwrap();
+        }
+        cluster.wait_pd_region_count(4);
+        let source = client.get_region_by_key(&start);
+        let target = client.get_region_by_key(&middle);
+        let nodes = cluster.get_nodes();
+        for (region, node) in [(&source, nodes[0]), (&target, nodes[1])] {
+            cluster.transfer_leader(
+                region.id,
+                region
+                    .peers
+                    .iter()
+                    .find(|p| p.store_id == cluster.get_store_id(node))
+                    .unwrap()
+                    .clone(),
+            );
+        }
+        assert!(client.get_key_version(&start, u64::MAX).unwrap().is_none());
+        assert!(client.get_key_version(&middle, u64::MAX).unwrap().is_none());
+        assert!(test_cloud_server::try_wait(
+            || [source.id, target.id].iter().all(|&id| {
+                nodes.iter().all(|&node| {
+                    cluster
+                        .get_kvengine(node)
+                        .get_shard(id)
+                        .unwrap()
+                        .get_initial_flushed()
+                })
+            }),
+            10
+        ));
+
+        // Block only the region receiving a real transactional write. The
+        // other region must still apply PrepareMerge on its different leader.
+        let id = if write_source { source.id } else { target.id };
+        let mut key = if write_source {
+            start.clone()
+        } else {
+            middle.clone()
+        };
+        key.extend_from_slice(b"a");
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let resume = release.clone();
+        defer!({
+            *resume.0.lock().unwrap() = true;
+            resume.1.notify_all();
+        });
+        let (applied_tx, applied_rx) = channel();
+        let apply_guard =
+            FailpointGuard::new().cfg_callback("rfstore_on_handle_apply", move || {
+                if tikv_util::get_current_region() != id {
+                    return;
+                }
+                let _ = applied_tx.send(());
+                tokio::task::block_in_place(|| {
+                    let released = release.0.lock().unwrap();
+                    let (released, timeout) = release
+                        .1
+                        .wait_timeout_while(released, Duration::from_secs(30), |released| {
+                            !*released
+                        })
+                        .unwrap();
+                    assert!(*released && !timeout.timed_out(), "apply was never resumed");
+                });
+            });
+        let mut writer = cluster.new_client();
+        let write_key = key.clone();
+        let write =
+            thread::spawn(move || writer.put_kv([0], |_| write_key.clone(), |_| b"keep".to_vec()));
+        applied_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("write must reach apply");
+        assert!(!write.is_finished());
+
+        let (rejected_tx, rejected_rx) = channel();
+        let reject_guard = FailpointGuard::new().cfg_callback(
+            "cross_keyspace_merge_rejected_unapplied_data",
+            move || {
+                // A transient unrelated proposal on the other leader must not
+                // satisfy the assertion for the deliberately paused region.
+                if tikv_util::get_current_region() == id {
+                    let _ = rejected_tx.send(());
+                }
+            },
+        );
+        client.pd_client().merge_region(source.id, target.id);
+        rejected_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("merge must reject unapplied writes");
+        drop(reject_guard);
+
+        // Once apply resumes, the write must survive. It makes the range
+        // nonempty, so retrying the merge must not discard it either.
+        *resume.0.lock().unwrap() = true;
+        resume.1.notify_all();
+        drop(apply_guard);
+        write.join().unwrap();
+        client.clear_region_cache();
+        assert_eq!(
+            client.get_key_version(&key, u64::MAX).unwrap(),
+            Some(b"keep".to_vec())
+        );
+        assert_ne!(client.get_region_id(&start), client.get_region_id(&middle));
+        cluster.stop();
+    }
+}

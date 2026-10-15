@@ -127,6 +127,9 @@ message Snapshot {
   repeated VectorIndex vector_indexes = 16;
   repeated int64 columnar_table_ids = 17;
   uint64 columnar_l2_snap_version = 18;
+  // Only set in CommitMerge source_meta after full-range empty-data checks.
+  // Absent/false retains the historical start-only merge interpretation.
+  bool full_range_merge = 19;
 
   // Below are FTS related fields
   repeated TableIndexId fts_indexes = 40;

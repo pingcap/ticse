@@ -888,6 +888,17 @@ Merge flow (high level).
 - Overbound data triggers trim operations instead of merging.
 - Unconverted L0s block merges to avoid incorrect data layout.
 - Txn file locks block merges for safety.
+- Newly admitted merges with equal start keyspaces but a spanning input require
+  the PD feature gate (development threshold 26.3.99), applied-to-last-index
+  fences on both leaders, and atomic freezing of each in-memory lock table.
+  The target also verifies the prepared source snapshot is fully flushed and
+  has no rows to retain. PD placement rules alone are not a write barrier.
+- CommitMerge records the decision in `source_meta.snapshot.full_range_merge`.
+  Both preprocessing and live apply must consume it; unmarked historical logs
+  retain start-only data/encryption semantics. Release branches must gate on
+  the first release supporting this decision. Downgrades, old-store rejoin and
+  older development builds with the same version are not protected by PD's
+  monotonic version gate.
 
 Merge rollback flow.
 - Peers track `want_rollback_merge_peers` for quorum decisions.

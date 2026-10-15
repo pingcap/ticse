@@ -30,7 +30,7 @@ use raft::StateRole::{Candidate, Follower, Leader, PreCandidate};
 use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{
     coprocessor::{ObserveHandle, RegionChangeReason},
-    store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
+    store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
 };
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -2385,6 +2385,206 @@ fn test_serialize_encryption_meta_proposals() {
     handler.propose_raft_command(req3, TraceContext::default(), Callback::None, None);
     assert!(fsm.peer.pending_encryption_meta_change.is_some());
 
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+// Exercise the check on each leader independently: source and target can be
+// hosted on different stores and must fence their own unapplied Raft writes.
+#[test]
+fn test_full_range_merge_gates_unknown_old_versions_and_unapplied_writes() {
+    set_properties(Some(GroupProperties::default()));
+    ::test_util::init_log_for_test();
+    for prepare in [true, false] {
+        let start = ApiV2::get_txn_keyspace_prefix(1);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        let end = ApiV2::get_txn_keyspace_prefix(3);
+        let mut local = initial_region(1, 1, 1);
+        local.set_start_key(encode_bytes(if prepare { &start } else { &middle }));
+        local.set_end_key(encode_bytes(if prepare { &middle } else { &end }));
+        let (mut fsm, mut ctx, _tmp_dir) = build_test_env_with_region_and_role(
+            TestConfig::default(),
+            local,
+            metapb::PeerRole::Voter,
+        );
+        let mut other = fsm.peer.region().clone();
+        other.set_id(2);
+        other.set_start_key(encode_bytes(if prepare { &middle } else { &start }));
+        other.set_end_key(encode_bytes(if prepare { &end } else { &middle }));
+        let mut req = RaftCmdRequest::default();
+        req.mut_header()
+            .set_region_epoch(fsm.peer.region().get_region_epoch().clone());
+        let admin = req.mut_admin_request();
+        if prepare {
+            admin.set_cmd_type(AdminCmdType::PrepareMerge);
+            admin.mut_prepare_merge().set_target(other);
+        } else {
+            admin.set_cmd_type(AdminCmdType::CommitMerge);
+            admin.mut_commit_merge().set_source(other);
+        }
+        assert!(fsm.peer.merge_requires_empty_check(&req));
+        for version in ["0.0.0", "26.3.16", "26.3.98"] {
+            // This test must simulate a new PD connection with no known version.
+            unsafe {
+                ctx.global.feature_gate.reset_version(version).unwrap();
+            }
+            let err = PeerMsgHandler::new(&mut fsm, &mut ctx)
+                .check_merge_proposal(&req, None)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("requires cluster version"), "{}", err);
+        }
+        ctx.global.feature_gate.set_version("26.3.99").unwrap();
+        // Append an ordinary entry without applying it. Even committed entries
+        // cannot be inspected through the engine until application catches up.
+        fsm.peer.raft_group.raft.state = Leader;
+        fsm.peer.raft_group.raft.term = fsm.peer.get_store().applied_index_term();
+        fsm.peer
+            .raft_group
+            .propose(vec![], b"pending write".to_vec())
+            .unwrap();
+        let last = fsm.peer.raft_group.raft.raft_log.last_index();
+        fsm.peer.raft_group.raft.raft_log.committed = last;
+        assert!(last > fsm.peer.get_store().applied_index());
+        let err = PeerMsgHandler::new(&mut fsm, &mut ctx)
+            .check_merge_proposal(&req, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("requires applied data"), "{}", err);
+    }
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_full_range_merge_validates_source_snapshot_bounds_version_and_rows() {
+    set_properties(Some(GroupProperties::default()));
+    let start = ApiV2::get_txn_keyspace_prefix(1);
+    let mut middle = start.clone();
+    middle.extend_from_slice(b"m");
+    let end = ApiV2::get_txn_keyspace_prefix(3);
+    let mut region = initial_region(1, 1, 1);
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&middle));
+    let (mut fsm, mut ctx, _tmp_dir) =
+        build_test_env_with_region_and_role(TestConfig::default(), region, metapb::PeerRole::Voter);
+    ctx.global.feature_gate.set_version("26.3.99").unwrap();
+    let mut source = fsm.peer.region().clone();
+    source.set_id(2);
+    source.set_start_key(encode_bytes(&middle));
+    source.set_end_key(encode_bytes(&end));
+    let mut req = RaftCmdRequest::default();
+    req.mut_admin_request()
+        .set_cmd_type(AdminCmdType::CommitMerge);
+    req.mut_admin_request()
+        .mut_commit_merge()
+        .set_source(source);
+    let mut source_meta = kvengine::new_change_set(2, 1);
+    source_meta.mut_snapshot().set_outer_start(middle.clone());
+    source_meta.mut_snapshot().set_outer_end(end);
+    source_meta.mut_snapshot().set_inner_key_off(4);
+    let check = |fsm: &mut PeerFsm,
+                 ctx: &mut RaftContext,
+                 req: &mut RaftCmdRequest,
+                 source_meta: &kvenginepb::ChangeSet| {
+        req.mut_admin_request()
+            .mut_commit_merge()
+            .set_source_meta(source_meta.write_to_bytes().unwrap());
+        PeerMsgHandler::new(fsm, ctx).check_merge_proposal(req, None)
+    };
+    check(&mut fsm, &mut ctx, &mut req, &source_meta).unwrap();
+    source_meta.set_shard_ver(2);
+    assert!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot does not match")
+    );
+    source_meta.set_shard_ver(1);
+    source_meta.mut_snapshot().set_outer_start(start);
+    assert!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("snapshot does not match")
+    );
+    source_meta.mut_snapshot().set_outer_start(middle);
+    source_meta.set_parent(source_meta.clone());
+    assert!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("not fully flushed")
+    );
+    source_meta.clear_parent();
+    let mut table = kvenginepb::TableCreate::default();
+    table.set_id(99);
+    table.set_cf(0);
+    table.set_level(1);
+    table.set_smallest(b"row".to_vec());
+    table.set_biggest(b"row".to_vec());
+    source_meta.mut_snapshot().mut_table_creates().push(table);
+    assert!(
+        check(&mut fsm, &mut ctx, &mut req, &source_meta)
+            .unwrap_err()
+            .to_string()
+            .contains("source snapshot is not empty")
+    );
+    mark_shutdown();
+}
+
+#[test]
+fn test_failed_commit_merge_unfreezes_memory_locks() {
+    set_properties(Some(GroupProperties::default()));
+    let (mut fsm, _ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::MergingRegion;
+    fsm.peer.post_propose_fail(Some(AdminCmdType::CommitMerge));
+    assert_eq!(
+        fsm.peer.txn_ext.pessimistic_locks.read().status,
+        LocksStatus::Normal
+    );
+    // An unrelated rejection cannot release a merge's lock fence.
+    fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::MergingRegion;
+    fsm.peer.post_propose_fail(Some(AdminCmdType::BatchSplit));
+    assert_eq!(
+        fsm.peer.txn_ext.pessimistic_locks.read().status,
+        LocksStatus::MergingRegion
+    );
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_merge_range_check_decodes_region_keys_and_accepts_exclusive_boundary() {
+    set_properties(Some(GroupProperties::default()));
+    let start = ApiV2::get_txn_keyspace_prefix(255);
+    let mut middle = start.clone();
+    middle.extend_from_slice(b"m");
+    let boundary = b"x\0\x01\0".to_vec();
+    let mut region = initial_region(1, 1, 1);
+    region.set_start_key(encode_bytes(&start));
+    region.set_end_key(encode_bytes(&middle));
+    let (fsm, _ctx, _tmp_dir) =
+        build_test_env_with_region_and_role(TestConfig::default(), region, metapb::PeerRole::Voter);
+    let mut target = fsm.peer.region().clone();
+    target.set_id(2);
+    target.set_start_key(encode_bytes(&middle));
+    target.set_end_key(encode_bytes(&boundary));
+    let mut req = RaftCmdRequest::default();
+    req.mut_admin_request()
+        .set_cmd_type(AdminCmdType::PrepareMerge);
+    req.mut_admin_request()
+        .mut_prepare_merge()
+        .set_target(target.clone());
+    assert!(!fsm.peer.merge_requires_empty_check(&req));
+    let mut overshoot = boundary;
+    overshoot.push(b'a');
+    target.set_end_key(encode_bytes(&overshoot));
+    req.mut_admin_request()
+        .mut_prepare_merge()
+        .set_target(target);
+    assert!(fsm.peer.merge_requires_empty_check(&req));
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

@@ -1893,18 +1893,54 @@ impl ShardMeta {
         self.seq = sequence;
     }
 
-    pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64) {
+    /// Whether a prepared and fully flushed merge source has no rows to retain.
+    /// Unlike approximate statistics, this also protects requests from an older
+    /// source leader whose PrepareMerge did not perform the new apply fence.
+    pub fn is_empty_for_cross_keyspace_merge(&self) -> bool {
+        if !self.initial_flushed() || self.has_txn_file_locks() {
+            return false;
+        }
+        let within_keyspace = is_same_keyspace_merge(
+            &self.range.outer_start,
+            &self.range.outer_end,
+            &self.range.outer_start,
+            &self.range.outer_end,
+            true,
+        );
+        if within_keyspace {
+            if let Some(prefixes) = self.get_property(DEL_PREFIXES_KEY) {
+                if DeletePrefixes::unmarshal(&prefixes, self.range.keyspace_id).cover_full_keyspace(
+                    ApiV2::get_keyspace_prefix(&self.range.outer_start).unwrap_or_default(),
+                ) {
+                    return true;
+                }
+            }
+        }
+        self.files.values().all(|file| !file.is_sst_file())
+    }
+
+    pub fn commit_merge(&mut self, source: &ShardMeta, sequence: u64, full_range_merge: bool) {
         // If the regions are not belong to the same keyspace, reset the encryption_key
         // property.
-        let belongs_to_same_keyspace =
-            ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
+        let belongs_to_same_keyspace = is_same_keyspace_merge(
+            &source.range.outer_start,
+            &source.range.outer_end,
+            &self.range.outer_start,
+            &self.range.outer_end,
+            full_range_merge,
+        );
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
             self.del_property(ENCRYPTION_META_KEY);
         }
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source.range.outer_start, &self.range.outer_start);
+        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+            &source.range.outer_start,
+            &source.range.outer_end,
+            &self.range.outer_start,
+            &self.range.outer_end,
+            full_range_merge,
+        );
 
         // Include the max_ts and source files in the parent for future initial flush.
         self.max_ts = std::cmp::max(self.max_ts, source.max_ts);
@@ -1977,6 +2013,8 @@ impl ShardMeta {
         } else {
             self.range.outer_start = source.range.outer_start.clone();
         }
+        self.range =
+            ShardRange::from_bytes(self.range.outer_start.clone(), self.range.outer_end.clone());
         self.ver = max(self.ver, source.ver) + 1;
         let source_mem_tbl_version = source.base_version + source.seq;
         let target_mem_tbl_version = self.base_version + sequence;
@@ -3793,7 +3831,7 @@ mod tests {
             .fts_l2_files
             .push(new_fts_ded_info(8600, table_id + 1, 60, 95));
 
-        target.commit_merge(&source, 500);
+        target.commit_merge(&source, 500, false);
 
         assert!(target.fts_indexes.contains(&(table_id, 1)));
         assert!(target.fts_indexes.contains(&(table_id, 2)));

@@ -4,6 +4,7 @@
 use std::{
     cmp::{max, min},
     collections::HashMap,
+    convert::TryInto,
     iter::Iterator,
     sync::{
         Arc,
@@ -323,8 +324,13 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source_shard.outer_start, &target_shard.outer_start);
+        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+            &source_shard.outer_start,
+            &source_shard.outer_end,
+            &target_shard.outer_start,
+            &target_shard.outer_end,
+            true,
+        );
         if !clear_source
             && !clear_target
             && !has_consistent_tracked_fts_indexes(
@@ -341,9 +347,12 @@ impl Engine {
         let target_sc_spec =
             StorageClassSpec::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
-        let belongs_to_same_keyspace = ApiV2::is_belongs_to_same_keyspace(
+        let belongs_to_same_keyspace = is_same_keyspace_merge(
             &source_shard.outer_start,
+            &source_shard.outer_end,
             &target_shard.outer_start,
+            &target_shard.outer_end,
+            true,
         );
         // Check if the source and target shards belong to the same keyspace but have
         // different encryption properties. This situation might occur during
@@ -386,14 +395,10 @@ impl Engine {
             source_sc_spec.is_specified() || target_sc_spec.is_specified()
         };
 
-        let shard_is_empty = |shard: &Shard| -> bool {
-            shard.is_empty()
-                || shard.get_del_prefixes().cover_full_keyspace(
-                    ApiV2::get_keyspace_prefix(&shard.outer_start).unwrap_or_default(),
-                )
-        };
-        let source_require_empty = clear_source && !shard_is_empty(source_shard.as_ref());
-        let target_require_empty = clear_target && !shard_is_empty(target_shard.as_ref());
+        let source_require_empty =
+            clear_source && !source_shard.is_empty_for_cross_keyspace_merge();
+        let target_require_empty =
+            clear_target && !target_shard.is_empty_for_cross_keyspace_merge();
 
         Ok(CheckMergeResult {
             source_overbound: source_shard.has_over_bound_data(),
@@ -467,8 +472,13 @@ impl Engine {
         self.prepare_update_shard_version(&old_shard, sequence, true);
         let source_snap = source.get_snapshot();
 
-        let belongs_to_same_keyspace =
-            ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
+        let belongs_to_same_keyspace = is_same_keyspace_merge(
+            &source_snap.outer_start,
+            &source_snap.outer_end,
+            &old_shard.outer_start,
+            &old_shard.outer_end,
+            source_snap.get_full_range_merge(),
+        );
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
             old_shard.del_property(ENCRYPTION_META_KEY);
@@ -480,8 +490,13 @@ impl Engine {
                 .deregister_current_key_for_shard(shard_id);
         }
 
-        let (clear_source, clear_target) =
-            need_clear_region_data_on_merge(&source_snap.outer_start, &old_shard.outer_start);
+        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+            &source_snap.outer_start,
+            &source_snap.outer_end,
+            &old_shard.outer_start,
+            &old_shard.outer_end,
+            source_snap.get_full_range_merge(),
+        );
 
         if clear_target {
             info!(
@@ -505,13 +520,15 @@ impl Engine {
         let mut new_shard = self.new_shard_version(&old_shard, sequence);
 
         // TODO: Do we need to merge pending operations here?
-        new_shard.range.outer_start = min(
-            old_shard.outer_start.clone(),
-            source_snap.outer_start.clone().into(),
-        );
-        new_shard.range.outer_end = max(
-            old_shard.outer_end.clone(),
-            source_snap.outer_end.clone().into(),
+        new_shard.range = ShardRange::from_bytes(
+            min(
+                old_shard.outer_start.clone(),
+                source_snap.outer_start.clone().into(),
+            ),
+            max(
+                old_shard.outer_end.clone(),
+                source_snap.outer_end.clone().into(),
+            ),
         );
         new_shard.ver = max(shard_ver, source.shard_ver) + 1;
         // make sure the new mem-table version is greater than source.
@@ -990,10 +1007,45 @@ pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
     split_keys.len()
 }
 
+/// Whether both merge inputs are contained in the same transactional keyspace.
+///
+/// End keys are exclusive: the next keyspace prefix is a valid upper bound.
+/// A spanning or unbounded transactional range must use cross-keyspace merge
+/// handling even when both starts have the same prefix. Non-transactional
+/// starts retain the existing API v1/Raw key comparison semantics.
+/// `full_range_merge` is the decision recorded in CommitMerge; false preserves
+/// historical logs, including their data-retention and encryption semantics.
+pub fn is_same_keyspace_merge(
+    source_start: &[u8],
+    source_end: &[u8],
+    target_start: &[u8],
+    target_end: &[u8],
+    full_range_merge: bool,
+) -> bool {
+    let within_keyspace = |start: &[u8], end: &[u8]| {
+        ApiV2::get_keyspace_prefix(start).is_none_or(|prefix| {
+            // Keyspace IDs have fixed width. Generic prefix successors trim
+            // trailing 0xff bytes and would reject the valid K255 -> K256 end.
+            let next = (u32::from_be_bytes(prefix.try_into().unwrap()) + 1).to_be_bytes();
+            let upper = if next[0] == prefix[0] {
+                &next[..]
+            } else {
+                &next[..1]
+            };
+            !end.is_empty() && start < end && end <= upper
+        })
+    };
+    ApiV2::is_belongs_to_same_keyspace(source_start, target_start)
+        && (!full_range_merge
+            || (within_keyspace(source_start, source_end)
+                && within_keyspace(target_start, target_end)))
+}
+
 /// Whether to clear the data of source and/or target regions on merge.
 ///
-/// Merging regions of different keyspaces only happens when the keyspace(s)
-/// has been deleted. The validity of which was ensured by PD.
+/// Callers must establish that the inputs are safe to discard. PD placement
+/// constraints alone do not fence writes or prove that a spanning range is
+/// empty.
 ///
 /// In this condition, we must clear the data of region in keyspace.
 ///
@@ -1001,10 +1053,18 @@ pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
 /// offset), the merged SSTs will violate data correctness.
 pub fn need_clear_region_data_on_merge(
     source_outer_start: &[u8],
+    source_outer_end: &[u8],
     target_outer_start: &[u8],
+    target_outer_end: &[u8],
+    full_range_merge: bool,
 ) -> (bool /* clear_source */, bool /* clear_target */) {
-    let is_same_keyspace_merge =
-        ApiV2::is_belongs_to_same_keyspace(source_outer_start, target_outer_start);
+    let is_same_keyspace_merge = is_same_keyspace_merge(
+        source_outer_start,
+        source_outer_end,
+        target_outer_start,
+        target_outer_end,
+        full_range_merge,
+    );
     let clear_region = |key: &[u8]| -> bool {
         let key_mode = ApiV2::parse_key_mode(key);
         let in_keyspace = key_mode == KeyMode::Txn || key_mode == KeyMode::Raw;
@@ -1088,9 +1148,367 @@ mod tests {
         for (idx, (source_outer_start, target_outer_start, expected)) in
             cases.into_iter().enumerate()
         {
-            let res = need_clear_region_data_on_merge(source_outer_start, target_outer_start);
+            let source_end = keys::next_key(source_outer_start);
+            let target_end = keys::next_key(target_outer_start);
+            let res = need_clear_region_data_on_merge(
+                source_outer_start,
+                &source_end,
+                target_outer_start,
+                &target_end,
+                true,
+            );
             assert_eq!(res, expected, "case {}", idx);
         }
+    }
+
+    #[test]
+    fn test_same_keyspace_merge_uses_exclusive_full_ranges() {
+        for (id, end) in [
+            (0, &b"x\0\0\x01"[..]),
+            (1, &b"x\0\0\x02"[..]),
+            (255, &b"x\0\x01\0"[..]),
+            (65535, &b"x\x01\0\0"[..]),
+            (0xffffff, &b"y"[..]),
+        ] {
+            let start = ApiV2::get_txn_keyspace_prefix(id);
+            let mut middle = start.clone();
+            middle.extend_from_slice(b"m");
+            let mut overshoot = end.to_vec();
+            overshoot.push(b'a');
+            for (right_end, same) in [(end, true), (&overshoot[..], false), (&[][..], false)] {
+                assert_eq!(
+                    is_same_keyspace_merge(&start, &middle, &middle, right_end, true),
+                    same
+                );
+                assert_eq!(
+                    is_same_keyspace_merge(&middle, right_end, &start, &middle, true),
+                    same
+                );
+                assert_eq!(
+                    need_clear_region_data_on_merge(&start, &middle, &middle, right_end, true),
+                    (!same, !same)
+                );
+            }
+        }
+        // Preserve API v1 and Raw handling, including unbounded ends.
+        assert!(is_same_keyspace_merge(b"t", b"u", b"u", b"", true));
+        assert!(is_same_keyspace_merge(
+            b"r0000", b"r0010", b"r0010", b"", true
+        ));
+        assert_eq!(
+            need_clear_region_data_on_merge(b"t", b"x000", b"x000", b"", true),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn test_consecutive_cross_keyspace_merges_clear_encryption_and_meta() {
+        ::test_util::init_log_for_test();
+        for use_meta in [false, true] {
+            for reverse in [false, true] {
+                let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
+                let start = ApiV2::get_txn_keyspace_prefix(1);
+                let mut middle = start.clone();
+                middle.extend_from_slice(b"m");
+                let boundary = ApiV2::get_txn_keyspace_prefix(2);
+                let end = ApiV2::get_txn_keyspace_prefix(3);
+                let key = engine.get_master_key().generate_encryption_key();
+                let make_shard = |id, start: &[u8], end: &[u8], encrypted| {
+                    let mut props = pb::Properties::new();
+                    props.shard_id = id;
+                    if encrypted && !use_meta {
+                        props.mut_keys().push(ENCRYPTION_KEY.to_string());
+                        props.mut_values().push(key.export());
+                    }
+                    let shard = Arc::new(Shard::new(
+                        engine.get_engine_id(),
+                        &props,
+                        1,
+                        ShardRange::new(start, end),
+                        KEYSPACE_PREFIX_LEN,
+                        engine.core.opts.clone(),
+                        &engine.get_master_key(),
+                        engine.get_encryption_key_manager(),
+                    ));
+                    if encrypted && use_meta {
+                        let mut meta = pb::EncryptionMeta::default();
+                        meta.set_keyspace_id(1);
+                        meta.mut_current().set_file_id(10);
+                        meta.mut_current().set_data_key_id(1);
+                        meta.mut_master_key().set_vendor("test".into());
+                        meta.mut_master_key().set_cmek_id("merge-test".into());
+                        meta.mut_master_key()
+                            .set_ciphertext(engine.get_master_key().export().to_vec());
+                        let data_key = engine
+                            .get_master_key()
+                            .generate_encryption_key_v2()
+                            .with_key_id(1)
+                            .unwrap();
+                        meta.mut_data_keys()
+                            .entry(1)
+                            .or_default()
+                            .set_ciphertext(data_key.export());
+                        shard.set_property(ENCRYPTION_META_KEY, &meta.write_to_bytes().unwrap());
+                    }
+                    store_bool(&shard.initial_flushed, true);
+                    engine.insert_shard(shard);
+                };
+                make_shard(2, &start, &middle, true);
+                make_shard(3, &middle, &boundary, true);
+                make_shard(4, &boundary, &end, false);
+                let snapshot = |id| {
+                    let shard = engine.get_shard(id).unwrap();
+                    protobuf::parse_from_bytes::<pb::ChangeSet>(
+                        &SnapAccess::new(&shard).marshal_online_snapshot(1),
+                    )
+                    .unwrap()
+                };
+                let merge = |source, target| {
+                    let src = engine.get_shard(source).unwrap();
+                    let dst = engine.get_shard(target).unwrap();
+                    let check = engine
+                        .check_merge(src.id, src.ver, dst.id, dst.ver)
+                        .unwrap();
+                    assert!(!check.inconsistent_encryption_key, "{:?}", check);
+                    assert!(
+                        !check.source_require_empty && !check.target_require_empty,
+                        "{:?}",
+                        check
+                    );
+                    let mut target_meta = ShardMeta::new(engine.get_engine_id(), &snapshot(target));
+                    engine
+                        .prepare_merge(src.id, src.ver, src.get_write_sequence() + 1)
+                        .unwrap();
+                    let mut source_cs = snapshot(source);
+                    source_cs.mut_snapshot().full_range_merge = true;
+                    let source_meta = ShardMeta::new(engine.get_engine_id(), &source_cs);
+                    let sequence = dst.get_write_sequence() + 10;
+                    target_meta.commit_merge(&source_meta, sequence, true);
+                    engine
+                        .commit_merge(dst.id, dst.ver, &ChangeSet::new(source_cs), sequence)
+                        .unwrap();
+                    let merged = engine.get_shard(target).unwrap();
+                    store_bool(&merged.initial_flushed, true);
+                    let recovered =
+                        ShardMeta::new(engine.get_engine_id(), &target_meta.to_change_set());
+                    assert_eq!(merged.range, recovered.range);
+                    assert!(recovered.files.is_empty());
+                    for property in [ENCRYPTION_KEY, ENCRYPTION_META_KEY] {
+                        assert!(merged.get_property(property).is_none());
+                        assert!(recovered.get_property(property).is_none());
+                    }
+                    assert!(merged.try_get_encryption_key().unwrap().is_none());
+                };
+                // B+C removes encryption; the resulting D starts inside A's keyspace.
+                let d = if reverse {
+                    merge(4, 3);
+                    3
+                } else {
+                    merge(3, 4);
+                    4
+                };
+                assert_eq!(engine.get_shard(d).unwrap().outer_start.as_ref(), middle);
+                assert_eq!(engine.get_shard(d).unwrap().outer_end.as_ref(), end);
+                // This second merge was rejected by the start-only encryption check.
+                let merged = if reverse {
+                    merge(d, 2);
+                    2
+                } else {
+                    merge(2, d);
+                    d
+                };
+                assert_eq!(
+                    engine.get_shard(merged).unwrap().outer_start.as_ref(),
+                    start
+                );
+                assert_eq!(engine.get_shard(merged).unwrap().outer_end.as_ref(), end);
+            }
+        }
+    }
+
+    #[test]
+    fn test_unmarked_merge_replay_preserves_rows_encryption_and_files() {
+        use crate::{
+            shard::{ShardCfBuilder, ShardDataBuilder},
+            table::{
+                ChecksumType, Value,
+                file::InMemFile,
+                sstable::{BlockCache, Builder, SsTable},
+            },
+        };
+
+        for reverse in [false, true] {
+            let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
+            let start = ApiV2::get_txn_keyspace_prefix(1);
+            let mut middle = start.clone();
+            middle.extend_from_slice(b"m");
+            let end = ApiV2::get_txn_keyspace_prefix(3);
+            let key = engine.get_master_key().generate_encryption_key();
+            for (id, low, high) in [(2, &start, &middle), (3, &middle, &end)] {
+                let mut props = pb::Properties::new();
+                props.shard_id = id;
+                props.mut_keys().push(ENCRYPTION_KEY.into());
+                props.mut_values().push(key.export());
+                let shard = Arc::new(Shard::new(
+                    engine.get_engine_id(),
+                    &props,
+                    1,
+                    ShardRange::new(low, high),
+                    KEYSPACE_PREFIX_LEN,
+                    engine.core.opts.clone(),
+                    &engine.get_master_key(),
+                    engine.get_encryption_key_manager(),
+                ));
+                store_bool(&shard.initial_flushed, true);
+                engine.insert_shard(shard);
+            }
+            let (source_id, target_id) = if reverse { (3, 2) } else { (2, 3) };
+            let install_table = |id| {
+                let target = engine.get_shard(id).unwrap();
+                let mut row_key = target.outer_start.to_vec();
+                row_key.extend_from_slice(b"a");
+                // A real encrypted SST proves that old logs retain both row bytes
+                // in the engine and the corresponding durable file metadata.
+                let opts = &engine.opts.table_builder_options;
+                let mut builder = Builder::new(
+                    100 + id,
+                    opts.block_size,
+                    opts.compression_tps[0],
+                    opts.compression_lvl,
+                    ChecksumType::Crc32,
+                    Some(key.clone()),
+                );
+                builder
+                    .add(
+                        InnerKey::from_outer_key(&row_key),
+                        &Value::new_with_meta_version(0, 10, 0, b"keep"),
+                        None,
+                    )
+                    .unwrap();
+                let mut bytes = Vec::new();
+                builder.finish(0, &mut bytes).unwrap();
+                let table = SsTable::new(
+                    Arc::new(InMemFile::new(100 + id, bytes.into())),
+                    BlockCache::None,
+                    target.get_encryption_state(),
+                )
+                .unwrap();
+                let mut cf = ShardCfBuilder::new(WRITE_CF);
+                cf.add_table(table.clone(), 1);
+                let mut cfs = target.get_data().cfs.clone();
+                cfs[WRITE_CF] = cf.build();
+                let mut data = ShardDataBuilder::new(target.get_data());
+                data.set_cfs(cfs);
+                target.set_data(data.build());
+                (row_key, table)
+            };
+            let (source_row, source_table) = install_table(source_id);
+            let (target_row, _) = install_table(target_id);
+            let snapshot = |id| {
+                let shard = engine.get_shard(id).unwrap();
+                protobuf::parse_from_bytes::<pb::ChangeSet>(
+                    &SnapAccess::new(&shard).marshal_online_snapshot(1),
+                )
+                .unwrap()
+            };
+            let mut target_meta = ShardMeta::new(engine.get_engine_id(), &snapshot(target_id));
+            engine.prepare_merge(source_id, 1, 10).unwrap();
+            let source = snapshot(source_id);
+            assert!(!source.get_snapshot().get_full_range_merge());
+            let source_meta = ShardMeta::new(engine.get_engine_id(), &source);
+            target_meta.commit_merge(&source_meta, 20, false);
+            let mut source_change = ChangeSet::new(source);
+            source_change
+                .ln_tables
+                .insert(100 + source_id, source_table);
+            engine
+                .commit_merge(target_id, 1, &source_change, 20)
+                .unwrap();
+            let merged = engine.get_shard(target_id).unwrap();
+            let snap = SnapAccess::new(&merged);
+            for row_key in [source_row, target_row] {
+                let item = snap.get(WRITE_CF, &row_key, 10);
+                assert_eq!(item.get_value(), b"keep");
+            }
+            assert_eq!(merged.get_property(ENCRYPTION_KEY).unwrap(), key.export());
+            let recovered = ShardMeta::new(engine.get_engine_id(), &target_meta.to_change_set());
+            assert!(recovered.files.contains_key(&102));
+            assert!(recovered.files.contains_key(&103));
+            assert_eq!(
+                recovered.get_property(ENCRYPTION_KEY).unwrap(),
+                key.export()
+            );
+            assert_eq!(recovered.range, merged.range);
+        }
+    }
+
+    #[test]
+    fn test_spanning_merge_rejects_rows_despite_start_keyspace_tombstone() {
+        let (engine, _apply_tx) = crate::test_engine::new_test_engine_api_v2();
+        let start = ApiV2::get_txn_keyspace_prefix(1);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        let end = ApiV2::get_txn_keyspace_prefix(3);
+        for (id, low, high) in [(2, &start, &middle), (3, &middle, &end)] {
+            let mut props = pb::Properties::new();
+            props.shard_id = id;
+            let shard = Arc::new(Shard::new(
+                engine.get_engine_id(),
+                &props,
+                1,
+                ShardRange::new(low, high),
+                KEYSPACE_PREFIX_LEN,
+                engine.core.opts.clone(),
+                &engine.get_master_key(),
+                engine.get_encryption_key_manager(),
+            ));
+            store_bool(&shard.initial_flushed, true);
+            engine.insert_shard(shard);
+        }
+        let spanning = engine.get_shard(3).unwrap();
+        spanning.merge_del_prefix(&start);
+        let mut live_key = ApiV2::get_txn_keyspace_prefix(2);
+        live_key.extend_from_slice(b"z");
+        let mut wb = WriteBatch::new(3);
+        wb.set_sequence(10);
+        wb.put(WRITE_CF, &live_key, b"live", 0, &[1], 10);
+        engine.write(&mut wb, &[]);
+        store_u64(&spanning.estimated_size, 0);
+        assert!(spanning.get_del_prefixes().cover_full_keyspace(&start));
+        assert!(!spanning.is_empty_for_cross_keyspace_merge());
+        assert!(engine.check_merge(2, 1, 3, 1).unwrap().target_require_empty);
+        assert!(engine.check_merge(3, 1, 2, 1).unwrap().source_require_empty);
+
+        // Even a contained region must not rely on zero size estimates, and a
+        // deletion marker must not bypass outstanding txn-file locks.
+        let contained = engine.get_shard(2).unwrap();
+        let mut key = start.clone();
+        key.extend_from_slice(b"a");
+        let mut wb = WriteBatch::new(2);
+        wb.set_sequence(10);
+        wb.put(WRITE_CF, &key, b"live", 0, &[1], 10);
+        engine.write(&mut wb, &[]);
+        store_u64(&contained.estimated_size, 0);
+        assert!(!contained.is_empty_for_cross_keyspace_merge());
+        contained.merge_del_prefix(&start);
+        assert!(contained.is_empty_for_cross_keyspace_merge());
+        let data = contained.get_data();
+        let file = crate::table::TxnFile::new(
+            crate::table::TxnFileId::new(2, 1, 20),
+            vec![],
+            crate::table::TxnCtx::new(
+                Bytes::new(),
+                Bytes::new(),
+                20,
+                data.inner_start(),
+                data.inner_end(),
+            ),
+        )
+        .unwrap();
+        let mut builder = crate::shard::ShardDataBuilder::new(data);
+        builder.set_lock_txn_files(vec![file]);
+        contained.set_data(builder.build());
+        assert!(!contained.is_empty_for_cross_keyspace_merge());
     }
 
     #[test]

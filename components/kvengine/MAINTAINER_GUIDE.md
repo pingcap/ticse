@@ -179,6 +179,15 @@ Why:
 - `ShardRange` stores outer start and exclusive outer end.
 - `inner_key_off` is preserved to handle mixed keyspace boundaries.
 - Global end key uses a sentinel for empty/end-of-keyspace.
+- New transactional merge classification checks both complete ranges; an end
+  equal to the next keyspace prefix is valid. A spanning input cannot use its
+  start keyspace's deletion marker to prove the whole input empty. Its row
+  stores and txn-file locks must be physically absent, with caller-side Raft
+  apply and in-memory lock fences.
+- Merge data clearing and encryption retention use the logged
+  `Snapshot.full_range_merge` decision in both live and persisted metadata;
+  absent markers preserve historical start-only semantics during replay.
+  Rebuild `ShardRange` after union so its cached keyspace ID matches the bounds.
 
 ### 4.3 MVCC Metadata
 

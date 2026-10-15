@@ -985,6 +985,11 @@ impl Peer {
             let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
             pessimistic_locks.term = self.term();
             pessimistic_locks.version = self.region().get_region_epoch().get_version();
+            if reason == RegionChangeReason::CommitMerge
+                && pessimistic_locks.status == LocksStatus::MergingRegion
+            {
+                pessimistic_locks.status = LocksStatus::Normal;
+            }
         }
         let progress = ReadProgress::region(region);
         // Always update read delegate's region to avoid stale region info after a
@@ -3365,7 +3370,11 @@ impl PreprocessRef<'_> {
         let source_meta_bytes = commit_merge.get_source_meta();
         source.merge_from_bytes(source_meta_bytes).unwrap();
         let source_meta = ShardMeta::new(self.peer.store_id, &source);
-        new_meta.commit_merge(&source_meta, entry.index);
+        new_meta.commit_merge(
+            &source_meta,
+            entry.index,
+            source.get_snapshot().get_full_range_merge(),
+        );
         new_meta.set_property(TERM_KEY, &entry.term.to_le_bytes());
         let merged_region = new_merged_region(source_region, self.get_preprocessed_region());
         self.update_meta_on_version_change(ctx, &new_meta, &merged_region, None);
@@ -4550,6 +4559,35 @@ impl Peer {
         Ok((min_m, min_c))
     }
 
+    /// Whether full-range classification opens a new data-clearing path.
+    /// These merges require applied row-data checks on each proposing leader.
+    pub fn merge_requires_empty_check(&self, req: &RaftCmdRequest) -> bool {
+        let admin = req.get_admin_request();
+        let (source, target) = if admin.has_prepare_merge() {
+            (
+                self.get_preprocessed_region(),
+                admin.get_prepare_merge().get_target(),
+            )
+        } else if admin.has_commit_merge() {
+            (
+                admin.get_commit_merge().get_source(),
+                self.get_preprocessed_region(),
+            )
+        } else {
+            return false;
+        };
+        let source_start = super::util::raw_start_key(source);
+        let target_start = super::util::raw_start_key(target);
+        ApiV2::is_belongs_to_same_keyspace(&source_start, &target_start)
+            && !kvengine::is_same_keyspace_merge(
+                &source_start,
+                &super::util::raw_end_key(source),
+                &target_start,
+                &super::util::raw_end_key(target),
+                true,
+            )
+    }
+
     fn pre_propose_prepare_merge(
         &mut self,
         raft_ctx: &mut RaftContext,
@@ -4619,7 +4657,11 @@ impl Peer {
         // Propose in-memory pessimistic locks before PrepareMerge.
         // The entry size limit is 90% of raft_entry_max_size.
         let entry_size_limit = raft_ctx.cfg.raft_entry_max_size.0 as usize * 9 / 10;
-        self.propose_locks_before_prepare_merge(raft_ctx, entry_size_limit)?;
+        self.propose_locks_before_prepare_merge(
+            raft_ctx,
+            entry_size_limit,
+            self.merge_requires_empty_check(req),
+        )?;
 
         req.mut_admin_request()
             .mut_prepare_merge()
@@ -4667,7 +4709,28 @@ impl Peer {
                     self.pre_propose_prepare_merge(raft_ctx, req)?;
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
-                AdminCmdType::CommitMerge | AdminCmdType::RollbackMerge => {
+                AdminCmdType::CommitMerge => {
+                    if self.merge_requires_empty_check(req) {
+                        let commit = req.mut_admin_request().mut_commit_merge();
+                        let mut source = kvenginepb::ChangeSet::default();
+                        source.merge_from_bytes(commit.get_source_meta())?;
+                        source.mut_snapshot().full_range_merge = true;
+                        commit.set_source_meta(source.write_to_bytes()?);
+                        // Check and freeze atomically against scheduler threads.
+                        // Epoch checking blocks fallback Raft writes after proposal.
+                        fail_point!("before_freeze_cross_keyspace_merge_target");
+                        let mut locks = self.txn_ext.pessimistic_locks.write();
+                        if !locks.is_empty() || locks.status != LocksStatus::Normal {
+                            fail_point!("cross_keyspace_merge_rejected_memory_locks");
+                            return Err(box_err!(
+                                "cross-keyspace merge target has in-memory locks or is frozen"
+                            ));
+                        }
+                        locks.status = LocksStatus::MergingRegion;
+                    }
+                    ctx.insert(ProposalContext::PRE_PROCESS);
+                }
+                AdminCmdType::RollbackMerge => {
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 _ => {}
@@ -5194,13 +5257,24 @@ impl Peer {
         &mut self,
         raft_ctx: &mut RaftContext,
         size_limit: usize,
+        require_empty: bool,
     ) -> Result<()> {
         fail_point!("before_propose_locks_before_prepare_merge", |_| Ok(()));
         let pessimistic_locks = self.txn_ext.pessimistic_locks.upgradable_read();
+        if require_empty && pessimistic_locks.status != LocksStatus::Normal {
+            return Err(box_err!("cross-keyspace merge source lock table is frozen"));
+        }
         if pessimistic_locks.is_empty() {
             let mut pessimistic_locks = RwLockUpgradableReadGuard::upgrade(pessimistic_locks);
             pessimistic_locks.status = LocksStatus::MergingRegion;
             return Ok(());
+        }
+
+        if require_empty {
+            // The scheduler can insert locks after check_merge_proposal. Never
+            // persist these locks after the physical-empty check on this path.
+            fail_point!("cross_keyspace_merge_rejected_memory_locks");
+            return Err(box_err!("cross-keyspace merge source has in-memory locks"));
         }
 
         // Check that locks are in Normal status - if not, the locks might be
@@ -5267,24 +5341,25 @@ impl Peer {
         Ok(())
     }
 
-    /// Handles failure after proposing PrepareMerge.
-    ///
-    /// If the PrepareMerge proposal failed, we need to reset the lock status
-    /// from `MergingRegion` back to `Normal` if we're not actually merging.
+    /// Unfreeze an aborted merge proposal, unless a merge is already pending.
     pub(crate) fn post_propose_fail(&mut self, req_admin_cmd_type: Option<AdminCmdType>) {
-        if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
-            // If we just failed to propose PrepareMerge, the pessimistic locks status
-            // may have become MergingRegion incorrectly. Revert it unless we're
-            // actually in a merge.
+        if matches!(
+            req_admin_cmd_type,
+            Some(AdminCmdType::PrepareMerge | AdminCmdType::CommitMerge)
+        ) {
             let is_merging = self.is_merging()
                 || self
                     .cmd_epoch_checker
                     .last_cmd_index(AdminCmdType::PrepareMerge)
+                    .is_some()
+                || self
+                    .cmd_epoch_checker
+                    .last_cmd_index(AdminCmdType::CommitMerge)
                     .is_some();
             if !is_merging {
-                let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
-                if pessimistic_locks.status == LocksStatus::MergingRegion {
-                    pessimistic_locks.status = LocksStatus::Normal;
+                let mut locks = self.txn_ext.pessimistic_locks.write();
+                if locks.status == LocksStatus::MergingRegion {
+                    locks.status = LocksStatus::Normal;
                 }
             }
         }
@@ -5893,6 +5968,89 @@ mod tests {
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_empty_merge_freezes_locks_and_restores_on_failure_apply_and_role_change() {
+        use tikv_util::thread_group::{GroupProperties, mark_shutdown, set_properties};
+
+        use crate::store::tests::{new_test_engines, new_test_peer_fsm, new_test_raft_ctx};
+
+        set_properties(Some(GroupProperties::default()));
+        let (engines, _tmp_dir) = new_test_engines();
+        let mut fsm =
+            new_test_peer_fsm(engines.clone(), &super::super::initial_region(1, 1, 1)).unwrap();
+        let mut ctx = new_test_raft_ctx(engines, None);
+        fsm.peer.activate_in_memory_pessimistic_locks();
+        fsm.peer
+            .propose_locks_before_prepare_merge(&mut ctx, 1024, true)
+            .unwrap();
+        assert!(!fsm.peer.txn_ext.pessimistic_locks.read().is_writable());
+        fsm.peer.post_propose_fail(Some(AdminCmdType::PrepareMerge));
+        assert!(fsm.peer.txn_ext.pessimistic_locks.read().is_writable());
+
+        let start = ApiV2::get_txn_keyspace_prefix(1);
+        let mut middle = start.clone();
+        middle.extend_from_slice(b"m");
+        let end = ApiV2::get_txn_keyspace_prefix(3);
+        let mut target = fsm.peer.region().clone();
+        target.set_start_key(tikv_util::codec::bytes::encode_bytes(&start));
+        target.set_end_key(tikv_util::codec::bytes::encode_bytes(&middle));
+        fsm.peer.mut_store().set_region(target.clone());
+        let mut source = target.clone();
+        source.set_id(2);
+        source.set_start_key(tikv_util::codec::bytes::encode_bytes(&middle));
+        source.set_end_key(tikv_util::codec::bytes::encode_bytes(&end));
+        let mut req = RaftCmdRequest::default();
+        req.mut_admin_request()
+            .set_cmd_type(AdminCmdType::CommitMerge);
+        let commit = req.mut_admin_request().mut_commit_merge();
+        commit.set_source(source);
+        let mut source_meta = kvengine::new_change_set(2, 1);
+        source_meta.mut_snapshot().set_outer_start(middle);
+        source_meta.mut_snapshot().set_outer_end(end);
+        commit.set_source_meta(source_meta.write_to_bytes().unwrap());
+        fsm.peer.pre_propose(&mut ctx, &mut req).unwrap();
+        assert!(!fsm.peer.txn_ext.pessimistic_locks.read().is_writable());
+        let mut logged = kvenginepb::ChangeSet::default();
+        logged
+            .merge_from_bytes(req.get_admin_request().get_commit_merge().get_source_meta())
+            .unwrap();
+        assert!(logged.get_snapshot().get_full_range_merge());
+        fsm.peer.post_propose_fail(Some(AdminCmdType::CommitMerge));
+        assert!(fsm.peer.txn_ext.pessimistic_locks.read().is_writable());
+
+        // Apply publishes the new epoch and releases the target fence under
+        // the same lock, so an old-epoch scheduler request cannot slip through.
+        fsm.peer.pre_propose(&mut ctx, &mut req).unwrap();
+        target.mut_region_epoch().version += 1;
+        let mut store_meta = super::super::StoreMeta::new(0);
+        store_meta.cop_host = Some(coprocessor::CoprocessorHost::default());
+        store_meta.set_region(
+            target.clone(),
+            &mut fsm.peer,
+            RegionChangeReason::CommitMerge,
+        );
+        let locks = fsm.peer.txn_ext.pessimistic_locks.read();
+        assert!(locks.is_writable());
+        assert_eq!(locks.version, target.get_region_epoch().get_version());
+        drop(locks);
+
+        // Losing leadership disables the table; reactivation updates its term
+        // and epoch instead of retaining a previous proposal's frozen status.
+        fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::MergingRegion;
+        fsm.peer.clear_in_memory_pessimistic_locks();
+        assert_eq!(
+            fsm.peer.txn_ext.pessimistic_locks.read().status,
+            LocksStatus::NotLeader
+        );
+        fsm.peer.activate_in_memory_pessimistic_locks();
+        assert!(fsm.peer.txn_ext.pessimistic_locks.read().is_writable());
+        assert_eq!(
+            fsm.peer.txn_ext.pessimistic_locks.read().term,
+            fsm.peer.term()
+        );
+        mark_shutdown();
     }
 
     #[test]

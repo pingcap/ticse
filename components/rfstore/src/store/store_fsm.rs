@@ -277,6 +277,7 @@ impl RaftBatchSystem {
         let pd_scheduler = workers.pd_worker.scheduler();
         let cold_store_liveness = Arc::default();
         let ctx = GlobalContext {
+            feature_gate: pd_client.feature_gate().clone(),
             cfg: cfg.clone(),
             engines: engines.clone(),
             store: meta,
@@ -1201,6 +1202,7 @@ impl ColdStoreLiveness {
 
 #[derive(Clone)]
 pub(crate) struct GlobalContext {
+    pub(crate) feature_gate: pd_client::FeatureGate,
     pub(crate) cfg: Arc<VersionTrack<Config>>,
     pub(crate) engines: Engines,
     pub(crate) store: metapb::Store,
