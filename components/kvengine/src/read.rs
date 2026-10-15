@@ -3204,6 +3204,15 @@ pub struct Iterator {
 }
 
 impl Iterator {
+    /// Returns each underlying source's cursor without seeking or advancing.
+    /// Keys use the table-layer inner encoding; invalid sources are `None`.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn source_cursors_for_test(&self) -> Vec<Option<table::SourceCursor>> {
+        let mut cursors = Vec::new();
+        self.inner.collect_source_cursors(&mut cursors);
+        cursors
+    }
+
     pub fn valid(&self) -> bool {
         self.val.is_valid()
     }

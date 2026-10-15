@@ -342,6 +342,11 @@
 ## scans and the storage-backed KV ScanLock path. Set to 0 to disable checkpoints in both paths.
 # cloud-store-fair-cpu-checkpoint-entries = 512
 
+## Maximum total size of committed-lock keys and values cached while a CloudStore scanner validates
+## one range. Set to 0 to make scans return KeyIsLocked for every committed-lock read-through hint.
+## This option can be updated online; an update applies to new requests.
+# read-through-lock-cache-size = "1MB"
+
 ## The number of slots in Scheduler latches, which controls write concurrency.
 ## In most cases you can use the default value. When importing data, you can set it to a larger
 ## value.
