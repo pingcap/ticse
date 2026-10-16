@@ -6,6 +6,7 @@ pub mod diagnostics;
 mod kv;
 mod request_decoder;
 mod rpc_context;
+mod rpc_serde;
 mod sst_service;
 
 pub use kv::Service as KvService;

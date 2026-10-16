@@ -93,6 +93,8 @@ fn test_serde_custom_tikv_config() {
         grpc_concurrency: 123,
         grpc_fairness_pool_size: 0,
         grpc_fairness_use_read_pool: false,
+        grpc_fairness_large_body_threshold: ReadableSize::mb(1),
+        grpc_fairness_large_body_max_concurrency: 2,
         grpc_request_use_fairness_pool: false,
         grpc_response_use_fairness_pool: false,
         grpc_concurrent_stream: 1_234,

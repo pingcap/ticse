@@ -70,6 +70,7 @@ use txn_types::{self, Key};
 use super::{
     batch::{BatcherBuilder, ReqBatcher},
     rpc_context::RpcContext,
+    rpc_serde::{LimitedBatchSink, LimitedUnarySink},
 };
 use crate::server::{Error, Result as ServerResult};
 
@@ -228,14 +229,18 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
     ) where
         S: futures::Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + Unpin + 'static,
     {
-        self.handle_dispatched_batch_commands(RpcContext::Grpc(ctx), stream, sink);
+        self.handle_dispatched_batch_commands(
+            RpcContext::Grpc(ctx),
+            stream,
+            LimitedBatchSink::new(sink, None),
+        );
     }
 
     pub(super) fn handle_dispatched_batch_commands<S>(
         &mut self,
         ctx: RpcContext<'_>,
         stream: S,
-        mut sink: DuplexSink<BatchCommandsResponse>,
+        mut sink: LimitedBatchSink,
     ) where
         S: futures::Stream<Item = GrpcResult<BatchCommandsRequest>> + Send + Unpin + 'static,
     {
@@ -318,7 +323,7 @@ macro_rules! handle_request {
     };
     ($fn_name: ident, $future_name: ident, $req_ty: ident, $resp_ty: ident, $time_detail: tt) => {
         paste::paste! {
-            pub(super) fn [<handle_ $fn_name>](&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: UnarySink<$resp_ty>) {
+            pub(super) fn [<handle_ $fn_name>](&mut self, ctx: RpcContext<'_>, req: $req_ty, sink: LimitedUnarySink<$resp_ty>) {
                 forward_unary!(self.proxy, $fn_name, ctx, req, sink);
                 let begin_instant = Instant::now_coarse();
                 // trace id should not be added here, it should be added to future_xxx rather than kv_xxx
@@ -378,7 +383,7 @@ macro_rules! set_total_time {
 macro_rules! unimplemented_requests {
     ($($name:ident($request:ty, $response:ty);)*) => {
         paste::paste! {
-        $(pub(super) fn [<handle_ $name>](&mut self, ctx: RpcContext<'_>, _: $request, sink: UnarySink<$response>) {
+        $(pub(super) fn [<handle_ $name>](&mut self, ctx: RpcContext<'_>, _: $request, sink: LimitedUnarySink<$response>) {
             fail_unimplemented!(ctx, sink, stringify!($name));
         })*
         }
@@ -488,7 +493,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: ImportRequest,
-        sink: UnarySink<ImportResponse>,
+        sink: LimitedUnarySink<ImportResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(kv_import));
     }
@@ -497,7 +502,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: GcRequest,
-        sink: UnarySink<GcResponse>,
+        sink: LimitedUnarySink<GcResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(kv_gc));
     }
@@ -506,7 +511,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         req: Request,
-        sink: UnarySink<Response>,
+        sink: LimitedUnarySink<Response>,
     ) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
@@ -535,7 +540,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         req: DelegateRequest,
-        sink: UnarySink<DelegateResponse>,
+        sink: LimitedUnarySink<DelegateResponse>,
     ) {
         let begin_instant = Instant::now_coarse();
         let future = self.copr.handle_delegate_request(req);
@@ -563,7 +568,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         mut req: UnsafeDestroyRangeRequest,
-        sink: UnarySink<UnsafeDestroyRangeResponse>,
+        sink: LimitedUnarySink<UnsafeDestroyRangeResponse>,
     ) {
         let begin_instant = Instant::now_coarse();
         let start = req.take_start_key();
@@ -775,7 +780,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         mut req: SplitRegionRequest,
-        sink: UnarySink<SplitRegionResponse>,
+        sink: LimitedUnarySink<SplitRegionResponse>,
     ) {
         forward_unary!(self.proxy, split_region, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
@@ -850,7 +855,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         req: ReadIndexRequest,
-        sink: UnarySink<ReadIndexResponse>,
+        sink: LimitedUnarySink<ReadIndexResponse>,
     ) {
         forward_unary!(self.proxy, read_index, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
@@ -936,7 +941,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         mut request: CheckLeaderRequest,
-        sink: UnarySink<CheckLeaderResponse>,
+        sink: LimitedUnarySink<CheckLeaderResponse>,
     ) {
         let check_leader_scheduler = if let Some(s) = &self.check_leader_scheduler {
             s.clone()
@@ -984,7 +989,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _request: StoreSafeTsRequest,
-        sink: UnarySink<StoreSafeTsResponse>,
+        sink: LimitedUnarySink<StoreSafeTsResponse>,
     ) {
         // TODO(x) implement it.
         let task = async move {
@@ -1003,7 +1008,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         request: GetLockWaitInfoRequest,
-        sink: UnarySink<GetLockWaitInfoResponse>,
+        sink: LimitedUnarySink<GetLockWaitInfoResponse>,
     ) {
         let (cb, f) = paired_future_callback();
         self.storage
@@ -1026,7 +1031,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _request: GetHealthFeedbackRequest,
-        sink: UnarySink<GetHealthFeedbackResponse>,
+        sink: LimitedUnarySink<GetHealthFeedbackResponse>,
     ) {
         let attacher = HealthFeedbackAttacher::new(
             self.store_id,
@@ -1050,7 +1055,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawGetRequest,
-        sink: UnarySink<RawGetResponse>,
+        sink: LimitedUnarySink<RawGetResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_get));
     }
@@ -1059,7 +1064,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchGetRequest,
-        sink: UnarySink<RawBatchGetResponse>,
+        sink: LimitedUnarySink<RawBatchGetResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_get));
     }
@@ -1068,7 +1073,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawPutRequest,
-        sink: UnarySink<RawPutResponse>,
+        sink: LimitedUnarySink<RawPutResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_put));
     }
@@ -1077,7 +1082,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchPutRequest,
-        sink: UnarySink<RawBatchPutResponse>,
+        sink: LimitedUnarySink<RawBatchPutResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_put));
     }
@@ -1086,7 +1091,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawDeleteRequest,
-        sink: UnarySink<RawDeleteResponse>,
+        sink: LimitedUnarySink<RawDeleteResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_delete));
     }
@@ -1095,7 +1100,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchDeleteRequest,
-        sink: UnarySink<RawBatchDeleteResponse>,
+        sink: LimitedUnarySink<RawBatchDeleteResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_delete));
     }
@@ -1104,7 +1109,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawScanRequest,
-        sink: UnarySink<RawScanResponse>,
+        sink: LimitedUnarySink<RawScanResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_scan));
     }
@@ -1113,7 +1118,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawDeleteRangeRequest,
-        sink: UnarySink<RawDeleteRangeResponse>,
+        sink: LimitedUnarySink<RawDeleteRangeResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_delete_range));
     }
@@ -1122,7 +1127,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawBatchScanRequest,
-        sink: UnarySink<RawBatchScanResponse>,
+        sink: LimitedUnarySink<RawBatchScanResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_batch_scan));
     }
@@ -1131,7 +1136,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawGetKeyTtlRequest,
-        sink: UnarySink<RawGetKeyTtlResponse>,
+        sink: LimitedUnarySink<RawGetKeyTtlResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_get_key_ttl));
     }
@@ -1140,7 +1145,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawCasRequest,
-        sink: UnarySink<RawCasResponse>,
+        sink: LimitedUnarySink<RawCasResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_compare_and_swap));
     }
@@ -1149,7 +1154,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawChecksumRequest,
-        sink: UnarySink<RawChecksumResponse>,
+        sink: LimitedUnarySink<RawChecksumResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_checksum));
     }
@@ -1158,7 +1163,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RegisterLockObserverRequest,
-        sink: UnarySink<RegisterLockObserverResponse>,
+        sink: LimitedUnarySink<RegisterLockObserverResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(register_lock_observer));
     }
@@ -1167,7 +1172,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: CheckLockObserverRequest,
-        sink: UnarySink<CheckLockObserverResponse>,
+        sink: LimitedUnarySink<CheckLockObserverResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(check_lock_observer));
     }
@@ -1176,7 +1181,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RemoveLockObserverRequest,
-        sink: UnarySink<RemoveLockObserverResponse>,
+        sink: LimitedUnarySink<RemoveLockObserverResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(remove_lock_observer));
     }
@@ -1185,7 +1190,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: PhysicalScanLockRequest,
-        sink: UnarySink<PhysicalScanLockResponse>,
+        sink: LimitedUnarySink<PhysicalScanLockResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(physical_scan_lock));
     }
@@ -1194,7 +1199,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: RawCoprocessorRequest,
-        sink: UnarySink<RawCoprocessorResponse>,
+        sink: LimitedUnarySink<RawCoprocessorResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(raw_coprocessor));
     }
@@ -1203,7 +1208,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: DispatchTaskRequest,
-        sink: UnarySink<DispatchTaskResponse>,
+        sink: LimitedUnarySink<DispatchTaskResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(dispatch_mpp_task));
     }
@@ -1212,7 +1217,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: CancelTaskRequest,
-        sink: UnarySink<CancelTaskResponse>,
+        sink: LimitedUnarySink<CancelTaskResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(cancel_mpp_task));
     }
@@ -1221,7 +1226,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: IsAliveRequest,
-        sink: UnarySink<IsAliveResponse>,
+        sink: LimitedUnarySink<IsAliveResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(is_alive));
     }
@@ -1230,7 +1235,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         &mut self,
         ctx: RpcContext<'_>,
         _: CompactRequest,
-        sink: UnarySink<CompactResponse>,
+        sink: LimitedUnarySink<CompactResponse>,
     ) {
         fail_unimplemented!(ctx, sink, stringify!(compact));
     }
@@ -1257,7 +1262,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
 macro_rules! grpc_handlers {
     ($($name:ident($request:ty, $sink:ty);)*) => {
         $(fn $name(&mut self, ctx: GrpcContext<'_>, request: $request, sink: $sink) {
-            paste::paste! { Self::[<handle_ $name>](self, RpcContext::Grpc(ctx), request, sink); }
+            paste::paste! { Self::[<handle_ $name>](self, RpcContext::Grpc(ctx), request, LimitedUnarySink::new(sink, None)); }
         })*
     };
 }

@@ -245,11 +245,16 @@ impl FairRpcContext {
         self.pool.spawn(self.keyspace_id, future);
     }
 
-    /// Run the synchronous handler with this worker's reusable service.
-    /// The TLS borrow ends before any asynchronous response task is polled.
-    pub fn dispatch<S: 'static>(self, handler: impl FnOnce(&mut S, Self) + Send + 'static) {
+    /// Prepare asynchronously before borrowing this worker's reusable service.
+    /// The synchronous handler releases the TLS borrow before response polling.
+    pub fn dispatch<S: 'static, P: Send + 'static>(
+        self,
+        prepare: impl Future<Output = P> + Send + 'static,
+        handler: impl FnOnce(&mut S, Self, P) + Send + 'static,
+    ) {
         let pool = self.pool.clone();
         pool.spawn(self.keyspace_id, async move {
+            let prepared = prepare.await;
             (self.pool.initialize_worker_service)();
             WORKER_SERVICE.with(|slot| {
                 let mut service = slot.borrow_mut();
@@ -257,7 +262,7 @@ impl FairRpcContext {
                     .as_mut()
                     .and_then(|service| service.downcast_mut::<S>())
                     .expect("gRPC fairness worker service is initialized with the handler's type");
-                handler(service, self);
+                handler(service, self, prepared);
             });
         });
     }

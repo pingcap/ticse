@@ -185,9 +185,18 @@ pub struct Config {
     /// This executor selection requires a restart.
     #[online_config(skip)]
     pub grpc_fairness_use_read_pool: bool,
+    /// Protobuf bodies larger than this size share the RPC serde concurrency
+    /// limit while their direction's fairness switch is enabled. Online
+    /// changes apply at codec admission.
+    pub grpc_fairness_large_body_threshold: ReadableSize,
+    /// Maximum combined large-body serialization and deserialization
+    /// operations. Shared across unary RPCs and BatchCommands. Online decreases
+    /// let active codecs finish before admitting work under the new limit.
+    pub grpc_fairness_large_body_max_concurrency: usize,
     /// Decode unary and BatchCommands requests on the fair pool when the peer
-    /// has a cached keyspace ID. Online changes apply to new unary RPCs and
-    /// subsequent polls of existing BatchCommands streams.
+    /// has a cached keyspace ID. Large unary cache misses use keyspace zero.
+    /// Online changes apply to new unary RPCs and subsequent polls of existing
+    /// BatchCommands streams.
     pub grpc_request_use_fairness_pool: bool,
     /// Serialize responses on the fair pool using the decoded request's
     /// keyspace ID, independently of request decoding and its peer cache.
@@ -335,6 +344,8 @@ impl Default for Config {
             grpc_concurrency: *DEFAULT_GRPC_CONCURRENCY,
             grpc_fairness_pool_size: 0,
             grpc_fairness_use_read_pool: false,
+            grpc_fairness_large_body_threshold: ReadableSize::mb(1),
+            grpc_fairness_large_body_max_concurrency: 2,
             grpc_request_use_fairness_pool: false,
             grpc_response_use_fairness_pool: false,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
@@ -461,6 +472,15 @@ impl Config {
             if value == 0 {
                 return Err(box_err!("server.{} should not be 0.", label));
             }
+        }
+
+        if self.grpc_fairness_large_body_max_concurrency == 0
+            || self.grpc_fairness_large_body_max_concurrency > tokio::sync::Semaphore::MAX_PERMITS
+        {
+            return Err(box_err!(
+                "server.grpc-fairness-large-body-max-concurrency must be between 1 and {}",
+                tokio::sync::Semaphore::MAX_PERMITS
+            ));
         }
 
         if self.end_point_recursion_limit < 100 {

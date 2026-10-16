@@ -969,8 +969,9 @@ at poll boundaries, including on existing streams. Migration transfers one
 pinned future to the selected executor without closing the stream or polling
 it concurrently. Each message's first subrequest identifies its keyspace,
 which is retained for response routing even while fairness is off. Peer mapping
-is read and updated only with request fairness enabled; a cache miss decodes on
-gRPC and subsequent polls can use the learned mapping without reconnecting.
+is read and updated only with request fairness enabled; a BatchCommands cache
+miss decodes on gRPC and subsequent polls can use the learned mapping without
+reconnecting.
 
 RPC fairness uses independent CPU-accounted workers by default. The restart-only
 `server.grpc-fairness-pool-size` overrides their count; zero inherits
@@ -981,6 +982,16 @@ admission, so decoding and responses can progress when read admission is full.
 They use normal multilevel scheduling with random task IDs, independent of
 keyspace IDs; BatchCommands keeps each task's ID across executor migration.
 Worker-local services initialize on first RPC use on shared read-pool threads.
+Large protobuf bodies share one asynchronous serialization/deserialization budget
+across unary and BatchCommands RPCs, in either executor mode. Each direction's
+fairness switch enables its limit; encoding checks only coprocessor and BatchGet
+responses, including mixed BatchCommands. Threshold and concurrency changes apply
+at codec admission on existing streams too. Shrinking retires free and returning
+permits on the same semaphore, preserving the count of active codecs and waiters.
+Permits cover only synchronous codec work,
+never storage execution or transport waits. Large unary peer-cache misses use
+keyspace zero on the fair pool so they can await admission outside the CQ.
+See [the limiter and sink adapters](src/service/rpc_serde.rs) for the boundary.
 
 Key behaviors.
 - Request handlers are spawned on the tokio runtime.

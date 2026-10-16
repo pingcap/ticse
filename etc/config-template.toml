@@ -272,8 +272,17 @@
 ## Requires restart. RPC tasks retain their own CPU accounting and skip read admission limits.
 # grpc-fairness-use-read-pool = false
 
+## Bodies strictly larger than this protobuf payload size share one serde limit.
+## Applies to each direction with RPC fairness enabled, in either pool mode.
+## Encoding checks coprocessor and BatchGet responses, including mixed BatchCommands.
+## 0 treats every nonempty body as large. Both settings support online changes.
+## Lowering concurrency lets active codecs finish before new work is admitted.
+# grpc-fairness-large-body-threshold = "1MB"
+# grpc-fairness-large-body-max-concurrency = 2
+
 ## Decode unary and BatchCommands requests on the keyspace fairness pool.
-## Requires a cached peer keyspace ID. Online changes apply to new unary RPCs
+## Large unary cache misses use keyspace zero; other misses decode on gRPC.
+## Online changes apply to new unary RPCs
 ## and subsequent polls of existing BatchCommands streams.
 # grpc-request-use-fairness-pool = false
 

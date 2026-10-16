@@ -20,6 +20,7 @@ use super::{
     KvService,
     kv::batch_commands_request,
     rpc_context::{BatchKeyspace, BatchRpcContext, FairRpcContext, FairRpcPool, RpcContext},
+    rpc_serde::{LimitedBatchSink, LimitedUnarySink, RpcSerdeLimiter},
 };
 
 /// Shared observations of nonzero keyspace IDs by remote client address.
@@ -125,6 +126,20 @@ fn deserialize_request<T: Message>(mut reader: MessageReader) -> grpcio::Result<
     Ok(request)
 }
 
+/// Hold admission only around protobuf decoding, including decode errors.
+async fn deserialize_limited_request<T: Message>(
+    reader: MessageReader,
+    limiter: Option<&Arc<RpcSerdeLimiter>>,
+) -> grpcio::Result<T> {
+    let permit = match limiter {
+        Some(limiter) => limiter.acquire(reader.len() as u64).await,
+        None => None,
+    };
+    let request = deserialize_request::<T>(reader);
+    drop(permit);
+    request
+}
+
 // Handlers receive the owned payload without protobuf decoding. The
 // request serializer is required by Method but never used by a server handler.
 fn raw_request_method<Resp: Message>(
@@ -151,22 +166,31 @@ fn raw_request_method<Resp: Message>(
 
 // RpcContext borrows a completion queue. Copy only the metadata needed by the
 // business handler on cache hits, then drop the original context on its CQ.
-fn dispatch<S, H>(
+fn dispatch<S, H, Req>(
     service: &mut S,
     ctx: grpcio::RpcContext<'_>,
     fair_ctx: Option<FairRpcContext>,
+    reader: MessageReader,
+    limiter: Option<Arc<RpcSerdeLimiter>>,
     handler: H,
 ) where
     S: 'static,
-    H: for<'a> FnOnce(&mut S, RpcContext<'a>) + Send + 'static,
+    Req: Message + Send + 'static,
+    H: for<'a> FnOnce(&mut S, RpcContext<'a>, grpcio::Result<Req>) + Send + 'static,
 {
     match fair_ctx {
         Some(ctx) => {
-            ctx.dispatch(move |service, ctx| {
-                handler(service, RpcContext::Fair(ctx));
+            let prepare =
+                async move { deserialize_limited_request::<Req>(reader, limiter.as_ref()).await };
+            ctx.dispatch(prepare, move |service, ctx, request| {
+                handler(service, RpcContext::Fair(ctx), request);
             });
         }
-        None => handler(service, RpcContext::Grpc(ctx)),
+        None => handler(
+            service,
+            RpcContext::Grpc(ctx),
+            deserialize_request::<Req>(reader),
+        ),
     }
 }
 
@@ -175,12 +199,13 @@ fn dispatch<S, H>(
 /// Register this after the generated TiKV service so these handlers replace the
 /// generated ones. Other streaming RPCs retain their generated handlers.
 /// Request fairness alone queries and updates the peer cache; cache hits
-/// dispatch decoding to YATP. Response fairness uses the decoded request ID,
-/// including on decoding-cache misses. BatchCommands identifies its tenant
-/// from the first subrequest of each message. Unary settings are snapshotted
-/// per RPC; existing BatchCommands tasks follow online changes at poll
-/// boundaries. Decode errors retain their existing handling, and responses
-/// retain their generated protobuf encoding.
+/// dispatch decoding to YATP. Large unary cache misses also use YATP with
+/// keyspace zero so permit waits never block the CQ. Response fairness uses the
+/// decoded request ID, including on decoding-cache misses. BatchCommands
+/// identifies its tenant from the first subrequest of each message. Unary
+/// settings are snapshotted per RPC; existing BatchCommands tasks follow online
+/// changes at poll boundaries. Decode errors retain their existing handling,
+/// and responses retain their generated protobuf encoding.
 pub fn create_request_decoder_service<T, L, F>(
     service: KvService<T, L, F>,
     config: Arc<VersionTrack<Config>>,
@@ -193,6 +218,7 @@ where
 {
     let mut builder = ServiceBuilder::new();
     let client_keyspaces = Arc::new(ClientKeyspaces::default());
+    let limiter = Arc::new(RpcSerdeLimiter::new(config.clone()));
     let (threads, use_read_pool) = {
         let cfg = config.value();
         let threads = if cfg.grpc_fairness_pool_size == 0 {
@@ -229,6 +255,7 @@ where
             let mut service = service.clone();
             let client_keyspaces = client_keyspaces.clone();
             let pool = pool.clone();
+            let limiter = limiter.clone();
             let mut config_tracker = config.clone().tracker("grpc-serde".to_owned());
             let mut flags = {
                 let cfg = config.value();
@@ -245,13 +272,19 @@ where
                     (peer, previous, client_keyspaces.clone())
                 });
                 let fair_ctx = observation.as_ref().and_then(|(peer, previous, _)| {
-                    previous.map(|keyspace_id| {
+                    // Large cache misses must also leave the CQ to wait for a
+                    // permit. Charge their initial decode to keyspace zero.
+                    previous.or_else(|| limiter.is_large(reader.len() as u64).then_some(0)).map(|keyspace_id| {
                         FairRpcContext::new(&ctx, peer, keyspace_id, pool(), response_use_fairness_pool)
                     })
                 });
                 let response_pool = response_use_fairness_pool.then(|| pool.clone());
-                dispatch(&mut service, ctx, fair_ctx, move |service, ctx| {
-                    match deserialize_request::<$req_ty>(reader) {
+                let request_limiter = request_use_fairness_pool.then(|| limiter.clone());
+                let check_response_size = response_use_fairness_pool
+                    && matches!(stringify!($rpc), "coprocessor" | "delegate_coprocessor" | "kv_batch_get");
+                let sink = LimitedUnarySink::new(sink, check_response_size.then(|| limiter.clone()));
+                dispatch(&mut service, ctx, fair_ctx, reader, request_limiter, move |service, ctx, request: grpcio::Result<$req_ty>| {
+                    match request {
                         Ok($req) => {
                             let keyspace_id = $keyspace_id;
                             if let Some((peer, previous, client_keyspaces)) = &observation {
@@ -543,7 +576,7 @@ where
     builder = builder.add_duplex_streaming_handler(&method, move |ctx, stream, sink| {
         // Retain the address once so this stream can enable request fairness
         // later. The peer map is accessed only while request fairness is on.
-        let peer = ctx.peer();
+        let peer = Arc::new(ctx.peer());
         let keyspace = Arc::new(BatchKeyspace::default());
         let request_keyspace = {
             let peer = peer.clone();
@@ -560,24 +593,43 @@ where
         let mut config_tracker = config.clone().tracker("grpc-serde-batch-decode".to_owned());
         let mut request_use_fairness_pool = config.value().grpc_request_use_fairness_pool;
         let client_keyspaces = client_keyspaces.clone();
-        let stream = stream.map(move |reader| {
-            if let Some(config) = config_tracker.any_new() {
-                request_use_fairness_pool = config.grpc_request_use_fairness_pool;
-            }
-            let request = reader.and_then(deserialize_request::<BatchCommandsRequest>)?;
-            let id = request
-                .get_requests()
-                .first()
-                .map(batch_request_keyspace_id)
-                .unwrap_or(0);
-            keyspace.set(id);
-            if request_use_fairness_pool {
-                let previous = client_keyspaces.get(&peer);
-                client_keyspaces.observe(&peer, previous, id);
-            }
-            Ok(request)
-        });
-        service.handle_dispatched_batch_commands(RpcContext::Batch(ctx, batch_ctx), stream, sink);
+        let response_sink = LimitedBatchSink::new(sink, Some((limiter.clone(), config.clone())));
+        let limiter = limiter.clone();
+        let stream = stream
+            .then(move |reader| {
+                if let Some(config) = config_tracker.any_new() {
+                    request_use_fairness_pool = config.grpc_request_use_fairness_pool;
+                }
+                let limiter = limiter.clone();
+                let client_keyspaces = client_keyspaces.clone();
+                let peer = peer.clone();
+                let keyspace = keyspace.clone();
+                async move {
+                    let reader = reader?;
+                    let request = deserialize_limited_request::<BatchCommandsRequest>(
+                        reader,
+                        request_use_fairness_pool.then_some(&limiter),
+                    )
+                    .await?;
+                    let id = request
+                        .get_requests()
+                        .first()
+                        .map(batch_request_keyspace_id)
+                        .unwrap_or(0);
+                    keyspace.set(id);
+                    if request_use_fairness_pool {
+                        let previous = client_keyspaces.get(&peer);
+                        client_keyspaces.observe(&peer, previous, id);
+                    }
+                    Ok(request)
+                }
+            })
+            .boxed();
+        service.handle_dispatched_batch_commands(
+            RpcContext::Batch(ctx, batch_ctx),
+            stream,
+            response_sink,
+        );
     });
     builder.build()
 }
