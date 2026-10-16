@@ -386,7 +386,6 @@ impl IaCapacity {
 #[derive(Default)]
 pub struct IaManagerOptionsBuilder {
     capacity: Option<IaCapacity>,
-    bounded_memory_store: bool,
     segment_size: Option<i64>,
     freq_update_interval: Option<Duration>,
     dfs_concurrency: Option<usize>,
@@ -411,12 +410,6 @@ pub struct IaManagerOptionsBuilder {
 impl IaManagerOptionsBuilder {
     pub fn capacity(mut self, capacity: IaCapacity) -> Self {
         self.capacity = Some(capacity);
-        self
-    }
-
-    /// Account for shared payload backing in both memory queues and readers.
-    pub fn bounded_memory_store(mut self) -> Self {
-        self.bounded_memory_store = true;
         self
     }
 
@@ -574,7 +567,7 @@ impl IaManagerOptionsBuilder {
             }
         };
         let options = IaManagerOptions {
-            bounded_memory_store: self.bounded_memory_store,
+            bounded_memory_store: false,
             memory_limiter: None,
             mem_cap: mem_cap.into(),
             disk_cap: disk_cap.into(),

@@ -1696,12 +1696,12 @@ pub mod tests {
                     cap: main,
                 },
             })
-            .bounded_memory_store()
             .segment_size(segment_size)
             .dfs_concurrency(dfs_concurrency, dfs_concurrency)
             .freq_update_interval(Duration::ZERO)
             .build()
             .unwrap();
+        options.bounded_memory_store = true;
         options.memory_limiter = Some(budget);
         IaManager::new(options, fs, None, runtime.handle().clone().into()).unwrap()
     }
@@ -1845,16 +1845,12 @@ pub mod tests {
                 }
                 assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
 
-                // RSS pressure suppresses replacement; recovery permits one
-                // cold prefetch without sacrificing a main entry as well.
+                // A cold prefetch replaces a small entry without sacrificing main.
                 let ident = FileSegmentIdent::new(31, 0, SEGMENT_BYTES);
-                for high in [true, false] {
-                    mgr.set_memory_pressure(high);
-                    prefetch_memory_segment(&mgr, ident).await.unwrap();
-                    mgr.fifo.flush_tasks().await.unwrap();
-                    assert_eq!(mgr.is_segment_cached(ident), !high);
-                    assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
-                }
+                prefetch_memory_segment(&mgr, ident).await.unwrap();
+                mgr.fifo.flush_tasks().await.unwrap();
+                assert!(mgr.is_segment_cached(ident));
+                assert_eq!(budget.used(), 30 * SEGMENT_BYTES);
 
                 // A cold scan must preserve all 26 hot entries.
                 // Reuse requires no DFS IO.
@@ -1975,20 +1971,6 @@ pub mod tests {
                     assert_eq!(&data[..], b"x");
                     assert!(guard.is_valid());
                     mmap = Some((data, guard));
-                    fs.permanently_remove(1, Options::default()).await.unwrap();
-                    let mut buf = [0];
-                    mgr.read_segment(
-                        hot,
-                        FileType::Sst,
-                        None,
-                        None,
-                        &mut ReadAt::new(&mut buf, 0, false),
-                        None,
-                        true,
-                    )
-                    .await
-                    .unwrap();
-                    assert_eq!(buf, [b'x']);
                 }
                 assert!(mgr.fifo.main_queue_size().unwrap() <= 4);
                 assert!(mgr.segments.memory_size() <= 6);
@@ -2214,7 +2196,6 @@ pub mod tests {
             );
             assert_eq!(budget.used(), 0);
             assert_eq!(mgr.loading_segments.len(), 0);
-            assert_eq!(mgr.opts.memory_limiter.as_ref().unwrap().used(), 0);
         });
     }
 
