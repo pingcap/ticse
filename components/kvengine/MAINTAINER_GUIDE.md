@@ -389,9 +389,11 @@ Memtable storage invariants:
   nodes without per-key or per-version `Arc` operations. The normal concurrent
   iterator remains owning, and writing a sealed Crossbeam memtable is a bug.
 - The owning Crossbeam iterator entry extends the dependency's borrow lifetime.
-  Its wrapper owns the same skiplist and explicitly drops the entry first. Its
-  `Send` proof relies on the pinned Crossbeam revision keeping only an atomic
-  node reference, while navigation and release pin the calling thread. Any
+  Each iterator creates a private `Arc<SkipList>` shared with its entries so
+  repositioning does not update the shared core's reference count. The entry
+  wrapper drops the entry before its owner. Its `Send` proof relies on the
+  pinned Crossbeam revision keeping only an atomic node reference, while
+  navigation and release pin the calling thread. Any
   Crossbeam revision change must re-audit `Entry`/`RefEntry`, navigation,
   release, and drop order, then rerun the forward/reverse deletion and
   cross-thread iterator tests.
@@ -620,7 +622,9 @@ Why:
 
 - `Iterator::set_range` keeps the current cursor for a monotonic range only
   when the writable memtable has no key of the iterator's CF in the new range.
-  Otherwise it seeks every source.
+  Otherwise it seeks every source. The check borrows the skiplist for a fresh
+  lower-bound lookup of physical keys, including tombstones, without creating
+  an iterator or consulting the length counter.
 
 Why:
 
