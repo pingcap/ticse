@@ -424,9 +424,14 @@ max-ts, in-memory locks, reads, split/schema work, and data compaction. A
 witness rejects KV, replica-read, stale-read, and ordinary admin requests even
 while it temporarily leads Raft.
 
-Recovery leader transfer uses versioned request and reply contexts. A full
-voter replies with its durable Raft log index. The witness transfers only when
-that target is caught up and has no target-local snapshot or topology change.
+A witness leader autonomously probes an active full voter on Raft ticks; PD
+is not required. Versioned recovery contexts bind the target, term, epoch and
+session to separate durable-log and ordered-apply progress. The prototype waits
+for the entire committed prefix to apply, conservatively including KV entries,
+before standard raft-rs transfer. It ignores ordinary PD transfer requests and
+does not restart an active transfer's timeout. Lost probes and timed-out transfers
+are retried; role changes invalidate the session. Regions containing a witness
+never enter Cold, so elections and recovery keep ticking without PD.
 Unrelated learner snapshots do not block recovery transfer, while the ordinary
 transfer path keeps its all-peer snapshot check.
 

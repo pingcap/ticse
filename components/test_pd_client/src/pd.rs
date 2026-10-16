@@ -1221,6 +1221,7 @@ pub struct TestPdClient {
     is_incompatible: bool,
     tso: AtomicU64,
     trigger_tso_failure: AtomicBool,
+    available: Arc<AtomicBool>,
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
@@ -1255,6 +1256,7 @@ impl TestPdClient {
             is_incompatible,
             tso: AtomicU64::new(1),
             trigger_tso_failure: AtomicBool::new(false),
+            available: Arc::new(AtomicBool::new(true)),
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
             keyspace_encryption: Default::default(),
@@ -1366,7 +1368,21 @@ impl TestPdClient {
         Ok(self.cluster.rl().get_stores())
     }
 
+    /// Simulates a PD outage for metadata, heartbeats, scheduling and TSO.
+    /// The switch is per client so tests can run concurrently.
+    pub fn set_available(&self, available: bool) {
+        self.available.store(available, Ordering::SeqCst);
+    }
+
+    fn check_available(&self) -> Result<()> {
+        if !self.available.load(Ordering::SeqCst) {
+            return Err(box_err!("test PD is unavailable"));
+        }
+        Ok(())
+    }
+
     fn check_bootstrap(&self) -> Result<()> {
+        self.check_available()?;
         if !self.is_cluster_bootstrapped().unwrap() {
             return Err(Error::ClusterNotBootstrapped(self.cluster_id));
         }
@@ -1979,6 +1995,7 @@ impl PdClient for TestPdClient {
     }
 
     fn alloc_id(&self) -> Result<u64> {
+        self.check_available()?;
         self.cluster.rl().alloc_id()
     }
 
@@ -2164,6 +2181,7 @@ impl PdClient for TestPdClient {
         Self: Sized,
     {
         let cluster1 = Arc::clone(&self.cluster);
+        let available = self.available.clone();
         let timer = self.timer.clone();
         let mut cluster = self.cluster.wl();
         let store = cluster
@@ -2173,24 +2191,31 @@ impl PdClient for TestPdClient {
         let rx = store.receiver.take().unwrap();
         let st1 = rx.map(|resp| vec![resp]);
         let st2 = stream::unfold(
-            (timer, cluster1, store_id),
-            |(timer, cluster1, store_id)| async move {
+            (timer, cluster1, store_id, available),
+            |(timer, cluster1, store_id, available)| async move {
                 timer
                     .delay(std::time::Instant::now() + Duration::from_millis(500))
                     .compat()
                     .await
                     .unwrap();
                 let mut cluster = cluster1.wl();
-                let resps = cluster.poll_heartbeat_responses_for(store_id);
+                let resps = if available.load(Ordering::SeqCst) {
+                    cluster.poll_heartbeat_responses_for(store_id)
+                } else {
+                    vec![]
+                };
                 drop(cluster);
-                Some((resps, (timer, cluster1, store_id)))
+                Some((resps, (timer, cluster1, store_id, available)))
             },
         );
+        let response_available = self.available.clone();
         Box::pin(
             stream::select(st1, st2)
                 .for_each(move |resps| {
                     for resp in resps {
-                        f(resp);
+                        if response_available.load(Ordering::SeqCst) {
+                            f(resp);
+                        }
                     }
                     futures::future::ready(())
                 })
@@ -2478,6 +2503,9 @@ impl PdClient for TestPdClient {
     }
 
     fn batch_get_tso(&self, count: u32) -> PdFuture<TimeStamp> {
+        if let Err(e) = self.check_available() {
+            return Box::pin(err(e));
+        }
         fail_point!("test_raftstore_get_tso", |t| {
             let duration = Duration::from_millis(t.map_or(1000, |t| t.parse().unwrap()));
             Box::pin(async move {

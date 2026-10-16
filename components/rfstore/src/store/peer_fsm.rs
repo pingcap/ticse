@@ -91,8 +91,8 @@ use crate::{
         msg::Callback,
         notify_req_region_removed,
         peer::{
-            ColdPeerState, Peer, RECOVERY_TRANSFER_LEADER_REPLY_CTX, StaleState,
-            TRANSFER_LEADER_COMMAND_REPLY_CTX,
+            ColdPeerState, Peer, RECOVERY_TRANSFER_LEADER_REPLY_CTX,
+            RECOVERY_TRANSFER_LEADER_REQUEST_CTX, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX,
         },
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
@@ -663,10 +663,19 @@ impl PeerFsm {
         shard: &Shard,
         estimated_size: u64,
     ) -> bool {
-        ctx.cfg
-            .cold_region
-            .policy
-            .allows_cold(self.peer.is_leader())
+        // Witness recovery must keep ticking even when PD cannot wake a cold
+        // Region. Apply the exclusion to every peer, including the full voters.
+        !self
+            .peer
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_is_witness())
+            && ctx
+                .cfg
+                .cold_region
+                .policy
+                .allows_cold(self.peer.is_leader())
             && is_cold_data_candidate(
                 &shard.range,
                 shard.get_max_ts(),
@@ -1318,6 +1327,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer.need_campaign = false;
         }
         peer.check_snapshot_ack_timeout();
+        peer.maybe_transfer_witness_leader(&self.ctx.cfg);
     }
 
     fn on_apply_result(&mut self, res: MsgApplyResult) {
@@ -1378,6 +1388,23 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_transfer_leader_msg(&mut self, msg: &eraftpb::Message) {
+        if msg
+            .get_context()
+            .starts_with(RECOVERY_TRANSFER_LEADER_REQUEST_CTX)
+        {
+            self.fsm.peer.execute_recovery_transfer(msg);
+            return;
+        }
+        if msg
+            .get_context()
+            .starts_with(RECOVERY_TRANSFER_LEADER_REPLY_CTX)
+        {
+            self.fsm.peer.on_recovery_transfer_reply(self.ctx, msg);
+            return;
+        }
+        if self.fsm.peer.is_witness() {
+            return;
+        }
         // log_term is set by original leader, represents the term last log is written
         // in, which should be equal to the original leader's term.
         if msg.get_log_term() != self.fsm.peer.term() {
@@ -1388,11 +1415,10 @@ impl<'a> PeerMsgHandler<'a> {
                 Some(p) => p,
                 None => return,
             };
-            let recovery = msg.get_context() == RECOVERY_TRANSFER_LEADER_REPLY_CTX;
             match self
                 .fsm
                 .peer
-                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from, recovery)
+                .ready_to_transfer_leader(self.ctx, msg.get_index(), &from, false)
             {
                 Some(reason) => {
                     info!(
@@ -1408,7 +1434,7 @@ impl<'a> PeerMsgHandler<'a> {
                 None => {
                     // Propose in-memory pessimistic locks before transferring leader.
                     // Returns true if locks were proposed and transfer should be delayed.
-                    if !recovery && self.propose_locks_before_transfer_leader(msg) {
+                    if self.propose_locks_before_transfer_leader(msg) {
                         // If some pessimistic locks are just proposed, we propose another
                         // TransferLeader command instead of transferring leader immediately.
                         // This command acts as a fence - when the follower applies it,
