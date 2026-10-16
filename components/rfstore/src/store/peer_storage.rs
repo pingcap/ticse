@@ -1323,13 +1323,17 @@ pub fn encode_snap_data(region: &metapb::Region, change_set: &kvenginepb::Change
     buf.freeze()
 }
 
-pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
-    let mut offset = 0;
-    let size1 = LittleEndian::read_u32(data) as usize;
-    offset += 4;
+/// Decodes the Region identity without loading the snapshot's file metadata.
+pub fn decode_snap_region(data: &[u8]) -> Result<metapb::Region> {
+    let size = LittleEndian::read_u32(data) as usize;
     let mut region = metapb::Region::default();
-    region.merge_from_bytes(&data[offset..(offset + size1)])?;
-    offset += size1;
+    region.merge_from_bytes(&data[4..4 + size])?;
+    Ok(region)
+}
+
+pub fn decode_snap_data(data: &[u8]) -> Result<(metapb::Region, kvenginepb::ChangeSet)> {
+    let region = decode_snap_region(data)?;
+    let mut offset = 4 + LittleEndian::read_u32(data) as usize;
     let size2 = LittleEndian::read_u32(&data[offset..]) as usize;
     offset += 4;
     let mut change_set = kvenginepb::ChangeSet::default();

@@ -24,7 +24,9 @@ use crate::{
             NATIVE_BR_RAFT_LOG_EXPORT_RFENGINE_WRITE_DURATION_SECONDS,
         },
         peer::PreprocessContext,
-        peer_storage::{RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data, encode_snap_data},
+        peer_storage::{
+            RAFT_LOG_EXPORT_STATE_KEY, decode_snap_data, decode_snap_region, encode_snap_data,
+        },
         store_fsm::GlobalContext,
     },
 };
@@ -84,27 +86,29 @@ impl PeerContext {
         if let Some(state) = &current {
             self.on_progress(&mut ctx.export_batch, state);
         }
-        let Some(meta) = peer.get_store().shard_meta.as_ref() else {
-            return;
-        };
-        if !meta.initial_flushed() {
-            self.fail_log_export(
-                peer,
-                &mut ctx.export_batch,
-                "export initial_snapshot metadata is not initial-flushed",
-            );
-            return;
-        }
-        if meta.seq > peer.durable_commit_index || meta.data_sequence > peer.durable_commit_index {
-            return;
-        }
-        // TODO: Renew an existing initial snapshot only when the current
-        // exported_index has been truncated or the Region epoch version changes.
-        if current
-            .as_ref()
-            .and_then(|state| state.initial_snapshot.as_ref())
-            .is_none_or(|snapshot| snapshot.index < meta.data_sequence)
-        {
+        // Running export control implies that the shard metadata exists.
+        let meta = peer.get_store().shard_meta.as_ref().unwrap();
+        let region = peer.get_preprocessed_region();
+        let renew_snapshot = current.as_ref().is_none_or(|state| {
+            let snapshot = state.get_initial_snapshot();
+            let snapshot_region = decode_snap_region(&snapshot.snapshot_data)
+                .expect("rfstore writes valid export snapshots");
+            snapshot_region.get_region_epoch().version != region.get_region_epoch().version
+                || (state.exported_index <= peer.get_store().truncated_index()
+                    && snapshot.index < meta.data_sequence)
+        });
+        if renew_snapshot {
+            if !meta.initial_flushed() {
+                self.fail_log_export(
+                    peer,
+                    &mut ctx.export_batch,
+                    "export initial_snapshot metadata is not initial-flushed",
+                );
+                return;
+            }
+            if meta.seq.max(meta.data_sequence) > peer.durable_commit_index {
+                return;
+            }
             let watermark = ctx
                 .global
                 .raft_log_export_last_segment
@@ -115,7 +119,7 @@ impl PeerContext {
                 .as_ref()
                 .filter(|state| state.exported_index > meta.data_sequence)
                 .map_or(watermark, |state| state.base_segment_id);
-            let prologue = Prologue::new(peer.get_preprocessed_region(), meta, base_segment_id);
+            let prologue = Prologue::new(region, meta, base_segment_id);
             let mut state = RegionExportState::new();
             state.exported_index = prologue.initial_snapshot.index;
             state.end_segment_id = watermark;
@@ -277,6 +281,9 @@ impl Peer {
             // Make old nodes drop this as an extra message instead of stepping the
             // empty inner message as MsgHup and starting an election.
             let mut extra_msg = ExtraMessage::default();
+            // TODO: Add a dedicated export-state message to kvproto and dispatch
+            // by its type before production. MsgPreLoadRegionResponse is only a
+            // temporary carrier and must not be used in production.
             extra_msg.set_type(ExtraMessageType::MsgPreLoadRegionResponse);
             msg.set_extra_msg(extra_msg);
             msg.set_extra_ctx(data.clone());

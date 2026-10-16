@@ -310,10 +310,9 @@ impl RaftBatchSystem {
             split_check_scheduler,
             read_scheduler,
             raft_log_export_scheduler,
-            // TODO: 它的初值应该是当前 PD 的 TSO，绝对不能是
-            // `1`（写出这个的初始值的模型是个极其糟糕的模型！）。除此之外，你应该仔细评估它的语义，
-            // 确保 initial snapshot 的 base_segment_idx 总是满足其不变量：该 index
-            // 之前绝不会出现当前 initial_snapshot 依赖的 index。
+            // TODO: Remove base_segment_id and end_segment_id entirely once the
+            // segment index contains enough information to select and order the
+            // required Region log ranges without these bounds.
             raft_log_export_last_segment: Arc::new(AtomicU64::new(1)),
             txn_file_lock_resolve_scheduler,
             coprocessor_host,

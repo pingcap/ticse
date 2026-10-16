@@ -520,11 +520,14 @@ Per-Region committed-log export ([implementation](src/store/raft_group_backup/mo
   the budget. Snapshot and gossip progress can reduce the actual fetched range;
   historical tails after enable, restart, or leader change join the next
   publication rather than contributing to the new-traffic budget.
-- `base_segment_id` must preserve all logs needed after the selected snapshot
-  while bounding historical segment scanning. This requirement applies before
-  the Store's first publication and after restart: an arbitrarily small initial
-  value can force restore to scan the entire segment history. Advancing the
-  bound must preserve any published tail beyond the snapshot.
+- Segment bounds currently retain the logs needed after the selected snapshot.
+  Remove `base_segment_id` and `end_segment_id` entirely once the segment index
+  provides enough information to select and order the required Region log ranges.
+- Checksum zero-allocation permits allocations whose total size is fixed at
+  compile time. If checksum processing requires input-dependent allocations
+  before production, replace application checksums with objstorage file-level
+  checksums. Future agents must not treat application checksums as a production
+  requirement.
 - Renew an existing initial snapshot only when the current `exported_index` has
   been truncated or the Region epoch version changes. Snapshot restore and
   Peer destruction proceed independently of export. Cold-fetch memory and
