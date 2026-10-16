@@ -58,23 +58,6 @@ struct Measured<T> {
     submission: u64,
 }
 
-// The collector updates about every ten seconds. Leave headroom before
-// increasing R from an observation that may predate new in-flight writes.
-fn store_lsm_health(ratio: Option<f64>) -> Health {
-    match ratio {
-        Some(ratio) if ratio.is_finite() && ratio >= 0.0 => {
-            if ratio >= 1.0 {
-                Health::Pressured
-            } else if ratio >= 0.9 {
-                Health::Hold
-            } else {
-                Health::Healthy
-            }
-        }
-        _ => Health::Unknown,
-    }
-}
-
 /// Shared state of one scheduler. Pending payloads must not own this scheduler.
 pub struct Admission<T> {
     controller: Mutex<Controller<Measured<T>>>,
@@ -314,7 +297,11 @@ impl<T> Admission<T> {
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
         let mut pressure = observation.pressure;
         if controller.io_budget.is_some() {
-            pressure.lsm.health = store_lsm_health(observation.store_lsm_ratio);
+            pressure.lsm.health = match observation.store_lsm_ratio {
+                Some(ratio) if ratio >= 1.0 => Health::Pressured,
+                Some(ratio) if ratio.is_finite() && ratio >= 0.0 => Health::Healthy,
+                _ => Health::Unknown,
+            };
         }
         controller.update_feedback(pressure, observation.io, now);
         let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
@@ -501,22 +488,6 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_store_lsm_recovery_leaves_headroom_without_an_extra_cut() {
-        for (ratio, health) in [
-            (Some(0.899), Health::Healthy),
-            (Some(0.9), Health::Hold),
-            (Some(0.999), Health::Hold),
-            (Some(1.0), Health::Pressured),
-            (Some(-0.1), Health::Unknown),
-            (Some(f64::NAN), Health::Unknown),
-            (Some(f64::INFINITY), Health::Unknown),
-            (None, Health::Unknown),
-        ] {
-            assert_eq!(store_lsm_health(ratio), health);
-        }
-    }
 
     fn limits() -> Limits {
         Limits {

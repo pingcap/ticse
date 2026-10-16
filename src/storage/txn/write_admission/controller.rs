@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::budget::{Budget, Charge, Config as IoConfig, MAX_FEEDBACK_GAP};
+use super::budget::{Budget, Charge, Config as IoConfig};
 
 pub const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 const BURST: Duration = Duration::from_millis(100);
@@ -265,21 +265,6 @@ struct Pending<T> {
     protected: bool,
 }
 
-/// Last joint recovery gates. Unlike the last rate-action reason, these
-/// explain why a busy controller is holding its current rate now.
-#[derive(Debug, Default)]
-struct RecoveryStatus {
-    safety_healthy: bool,
-    lane_open: bool,
-    io_healthy: bool,
-    strict_io_safe: bool,
-    binding: bool,
-    drained: bool,
-    historical_valid: bool,
-    historical_ready: bool,
-    normal_ready: bool,
-}
-
 #[derive(Default)]
 struct Tenant {
     pending: BTreeSet<u64>,
@@ -341,9 +326,6 @@ pub struct Controller<T> {
     last_admitted: Instant,
     next_probe: Instant,
     healthy_since: Option<Instant>,
-    strict_healthy_since: Option<Instant>,
-    last_feedback_at: Option<Instant>,
-    recovery: RecoveryStatus,
     pressured_since: [Option<Instant>; 3],
     epochs: [u64; 3],
     decrease_pending: [bool; 3],
@@ -393,9 +375,6 @@ impl<T> Controller<T> {
             last_admitted: now,
             next_probe: now,
             healthy_since: None,
-            strict_healthy_since: None,
-            last_feedback_at: None,
-            recovery: RecoveryStatus::default(),
             pressured_since: [None; 3],
             epochs: [0; 3],
             decrease_pending: [false; 3],
@@ -575,24 +554,19 @@ impl<T> Controller<T> {
         self.budget_backlog().0
     }
 
-    fn budget_backlog(&self) -> (bool, bool, bool, bool) {
+    fn budget_backlog(&self) -> (bool, bool, bool) {
         let Some(budget) = &self.io_budget else {
-            return (false, false, false, false);
+            return (false, false, false);
         };
         let mut elastic = false;
         let mut private = false;
         let mut safety_command_blocked = false;
-        let mut runnable = false;
         for (_, tenant_id) in &self.ready {
             let id = *self.tenants[tenant_id].pending.first().unwrap();
             let request = self.requests[&id].request;
             if !self.fits(request) {
                 continue;
             }
-            // Pending service is demand even when the head has just earned
-            // credit. Sampling only token-blocked heads aliases periodic
-            // grants and can hide a continuously nonempty runnable queue.
-            runnable = true;
             if (request.cost as f64) <= budget.config.guard_cost {
                 private |= budget
                     .guarantee_candidate(request.tenant, request.cost)
@@ -603,16 +577,14 @@ impl<T> Controller<T> {
                 safety_command_blocked |= !envelope_fits;
             }
         }
-        (elastic, private, safety_command_blocked, runnable)
+        (elastic, private, safety_command_blocked)
     }
 
     pub fn track_budget_backlog(&mut self, now: Instant) {
-        let (elastic, private, safety_command_blocked, runnable) = self.budget_backlog();
-        let runnable = runnable && self.mode == Mode::Auto && !self.memory_pressure;
+        let (elastic, private, safety_command_blocked) = self.budget_backlog();
         if let Some(budget) = &mut self.io_budget {
             budget.safety_command_blocked = safety_command_blocked;
             budget.pending_backlog(elastic, private, now);
-            budget.runnable_pending(runnable, now);
         }
     }
 
@@ -627,9 +599,6 @@ impl<T> Controller<T> {
             // A mode switch cannot replace a previously reduced finite Store
             // rate with the startup rate or forgive outstanding debt.
             self.healthy_since = None;
-            self.strict_healthy_since = None;
-            self.last_feedback_at = None;
-            self.recovery = RecoveryStatus::default();
             self.reason = "mode_change";
             self.dynamic_health = [Health::Unknown; 3];
         } else {
@@ -669,39 +638,6 @@ impl<T> Controller<T> {
 
     pub fn dynamic_feedback_status(&self) -> (u8, [Health; 3]) {
         (self.dynamic_causes, self.dynamic_health)
-    }
-
-    /// Fixed-cardinality recovery evidence, using the same gates as control.
-    pub fn recovery_status(&self, now: Instant) -> [(&'static str, f64); 14] {
-        let elapsed = |since: Option<Instant>| {
-            since.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64())
-        };
-        let s = &self.recovery;
-        [
-            ("recovery_safety_healthy", f64::from(s.safety_healthy)),
-            ("recovery_lane_open", f64::from(s.lane_open)),
-            ("recovery_io_healthy", f64::from(s.io_healthy)),
-            ("recovery_strict_io_safe", f64::from(s.strict_io_safe)),
-            ("recovery_binding", f64::from(s.binding)),
-            ("recovery_old_grants_retired", f64::from(s.drained)),
-            ("recovery_historical_valid", f64::from(s.historical_valid)),
-            ("recovery_historical_ready", f64::from(s.historical_ready)),
-            ("recovery_normal_ready", f64::from(s.normal_ready)),
-            ("recovery_healthy_seconds", elapsed(self.healthy_since)),
-            (
-                "recovery_strict_healthy_seconds",
-                elapsed(self.strict_healthy_since),
-            ),
-            (
-                "recovery_validated_rate",
-                self.validated_rate.unwrap_or(f64::NAN),
-            ),
-            (
-                "recovery_validated_active_set_epoch",
-                self.validated_active_set_epoch as f64,
-            ),
-            ("recovery_active_cut_causes", self.dynamic_causes as f64),
-        ]
     }
 
     /// The currently token-blocked head, if any. Its age measures the
@@ -1403,9 +1339,6 @@ impl<T> Controller<T> {
         self.state = State::Bootstrap;
         self.reason = reason;
         self.healthy_since = None;
-        self.strict_healthy_since = None;
-        self.last_feedback_at = None;
-        self.recovery = RecoveryStatus::default();
         self.pressured_since = [None; 3];
         self.bootstrap_completed = false;
         self.next_probe = now;
@@ -1422,18 +1355,6 @@ impl<T> Controller<T> {
         io: Option<kvengine::write_pressure::RaftIoSample>,
         now: Instant,
     ) {
-        self.recovery = RecoveryStatus::default();
-        if self
-            .last_feedback_at
-            .is_some_and(|at| now.saturating_duration_since(at) > MAX_FEEDBACK_GAP)
-        {
-            // A fresh trailing window cannot certify the unobserved gap.
-            // In particular, historical recovery must earn its two seconds
-            // again instead of borrowing pre-pause health.
-            self.healthy_since = None;
-            self.strict_healthy_since = None;
-        }
-        self.last_feedback_at = Some(now);
         self.refill(now);
         if self.mode != Mode::Auto {
             return;
@@ -1547,7 +1468,6 @@ impl<T> Controller<T> {
                 }
                 self.last_adjust = now;
                 self.healthy_since = None;
-                self.strict_healthy_since = None;
                 self.action_grant_watermark = self.next_grant_id;
                 self.decrease_pending = [false; 3];
                 self.allocate_io(now);
@@ -1570,29 +1490,24 @@ impl<T> Controller<T> {
         let has_io_cause = self.dynamic_causes & IO_CAUSE != 0;
         let exploring = self.dynamic_causes == 0;
         let probing_io = exploring || self.dynamic_causes == IO_CAUSE;
-        // Five-second recovery may tolerate a small bounded physical queue,
-        // while historical two-second recovery still needs continuous strict
-        // stability. One clock cannot safely represent both conditions.
         let eligible_health = !lane_paused
             && safety_healthy
             && if probing_io && detailed_io {
+                // Tiny physical queue oscillations can hold strict recovery
+                // forever under periodic batches. The independent probe gate
+                // still requires low IO latency and no material backlog.
                 io_decision.probe_safe
+            } else if self.dynamic_causes != 0 && !has_io_cause && detailed_io {
+                io_decision.safety_recoverable
             } else {
                 io_healthy
             };
-        let strict_health = !lane_paused && safety_healthy && io_decision.safety_recoverable;
-        let healthy_for = if eligible_health {
-            now.saturating_duration_since(*self.healthy_since.get_or_insert(now))
-        } else {
+        if !eligible_health {
             self.healthy_since = None;
-            Duration::ZERO
-        };
-        let strict_healthy_for = if strict_health {
-            now.saturating_duration_since(*self.strict_healthy_since.get_or_insert(now))
-        } else {
-            self.strict_healthy_since = None;
-            Duration::ZERO
-        };
+            return;
+        }
+        let since = *self.healthy_since.get_or_insert(now);
+        let healthy_for = now.saturating_duration_since(since);
         let budget = self.io_budget.as_ref().unwrap();
         let binding = (if probing_io && detailed_io {
             io_decision.probe_binding
@@ -1600,23 +1515,21 @@ impl<T> Controller<T> {
             io_decision.binding
         }) || budget.shortfall > 0.0
             || self.has_elastic_backlog();
-        if self.dynamic_causes == 0
-            && eligible_health
-            && io_healthy
-            && io_decision.recover
-            && binding
-            && drained
-        {
+        if self.dynamic_causes == 0 && io_healthy && io_decision.recover && binding && drained {
             self.validated_rate = Some(rate);
             self.validated_active_set_epoch = budget.active_set_epoch();
         }
+        if now.saturating_duration_since(self.last_adjust) < ADJUST_INTERVAL || !binding || !drained
+        {
+            return;
+        }
+
         let historical = self.validated_rate.filter(|_| {
             self.validated_active_set_epoch == self.io_budget.as_ref().unwrap().active_set_epoch()
         });
-        let safety_recovery = strict_health
-            && !has_io_cause
+        let safety_recovery = !has_io_cause
             && self.dynamic_causes != 0
-            && strict_healthy_for >= HEALTHY_WINDOW
+            && healthy_for >= HEALTHY_WINDOW
             && io_decision.queue_stable
             && io_decision.old_work_retired
             && historical.is_some_and(|point| rate < point);
@@ -1625,23 +1538,8 @@ impl<T> Controller<T> {
         } else {
             io_healthy && (io_decision.recover || (coarse_io && drained))
         };
-        let io_recovery = eligible_health && healthy_for >= Duration::from_secs(5) && io_recovery;
-        self.recovery = RecoveryStatus {
-            safety_healthy,
-            lane_open: !lane_paused,
-            io_healthy,
-            strict_io_safe: strict_health,
-            binding,
-            drained,
-            historical_valid: historical.is_some(),
-            historical_ready: safety_recovery,
-            normal_ready: io_recovery,
-        };
-        if now.saturating_duration_since(self.last_adjust) < ADJUST_INTERVAL
-            || !binding
-            || !drained
-            || (!safety_recovery && !io_recovery)
-        {
+        let io_recovery = healthy_for >= Duration::from_secs(5) && io_recovery;
+        if !safety_recovery && !io_recovery {
             return;
         }
         let next = (rate * (1.0 + INCREASE)).min((1u64 << 53) as f64);
@@ -1660,8 +1558,6 @@ impl<T> Controller<T> {
             "healthy_probe"
         };
         self.last_adjust = now;
-        self.healthy_since = None;
-        self.strict_healthy_since = None;
         self.action_grant_watermark = self.next_grant_id;
         if !safety_recovery || next >= historical.unwrap() {
             self.dynamic_causes = 0;
@@ -2086,7 +1982,7 @@ mod tests {
     }
 
     #[test]
-    fn test_periodic_credit_wait_alone_does_not_recover_lsm_cut() {
+    fn test_periodic_queue_oscillation_does_not_relax_lsm_recovery() {
         let now = Instant::now();
         let mut c = dynamic_controller(now);
         c.dynamic_causes = LSM_CAUSE;
@@ -2104,190 +2000,6 @@ mod tests {
         }
         assert_eq!(c.rate, Some(1_600.0));
         assert_eq!(c.dynamic_causes, LSM_CAUSE);
-    }
-
-    #[test]
-    fn test_continuous_runnable_demand_recovers_safety_cuts_with_small_io_oscillation() {
-        for cause in [LSM_CAUSE, APPLY_CAUSE, IO_CAUSE | LSM_CAUSE] {
-            let now = Instant::now();
-            let mut c = dynamic_controller(now);
-            c.dynamic_causes = cause;
-            c.state = State::Regulated;
-            c.rate = Some(1_600.0);
-            c.allocate_io(now);
-            let budget = c.io_budget.as_mut().unwrap();
-            budget.set_active(1, true, now);
-            budget.set_active(2, true, now);
-            // Model continuous executable demand with only 40% token-blocked
-            // time. There is no historical rate to take the faster path.
-            budget.runnable_pending(true, now);
-            for second in 1..=6 {
-                let queued = if second % 2 == 0 {
-                    32 * 1024
-                } else {
-                    16 * 1024
-                };
-                feedback_window(&mut c, now, second, 100, queued, 100, 0.99);
-                if second < 6 {
-                    assert_eq!(c.rate, Some(1_600.0));
-                }
-            }
-            assert_eq!(c.rate, Some(1_680.0));
-            assert_eq!(c.reason, "healthy_probe");
-            assert!(c.recovery.normal_ready);
-            assert!(!c.recovery.historical_ready);
-            assert!(
-                c.io_budget
-                    .as_ref()
-                    .unwrap()
-                    .tenant_status()
-                    .all(|t| t.guaranteed == 200.0)
-            );
-        }
-    }
-
-    #[test]
-    fn test_small_io_oscillation_does_not_earn_fast_historical_recovery() {
-        let now = Instant::now();
-        let mut c = dynamic_controller(now);
-        c.dynamic_causes = LSM_CAUSE;
-        c.state = State::Regulated;
-        c.rate = Some(1_600.0);
-        c.allocate_io(now);
-        let budget = c.io_budget.as_mut().unwrap();
-        budget.set_active(1, true, now);
-        c.validated_rate = Some(2_000.0);
-        c.validated_active_set_epoch = budget.active_set_epoch();
-        budget.runnable_pending(true, now);
-        for second in 1..=4 {
-            let queued = if second % 2 == 0 {
-                32 * 1024
-            } else {
-                16 * 1024
-            };
-            feedback_window(&mut c, now, second, 100, queued, 100, 0.99);
-            assert_eq!(c.rate, Some(1_600.0));
-            assert!(!c.recovery.historical_ready);
-        }
-        assert!(c.recovery.historical_valid);
-        assert!(c.healthy_since.is_some());
-    }
-
-    #[test]
-    fn test_historical_recovery_restarts_health_after_a_feedback_gap() {
-        let now = Instant::now();
-        let mut c = dynamic_controller(now);
-        c.dynamic_causes = LSM_CAUSE;
-        c.state = State::Regulated;
-        c.rate = Some(1_600.0);
-        c.allocate_io(now);
-        // This legal head cannot fit the current ordinary envelope. It
-        // supplies executable demand without depending on sampled credits.
-        c.enqueue(request(1, 800, now), 1, now).unwrap();
-        c.validated_rate = Some(2_000.0);
-        c.validated_active_set_epoch = c.io_budget.as_ref().unwrap().active_set_epoch();
-        for tick in 1..=15 {
-            let at = now + SAMPLE_INTERVAL * tick;
-            c.update_feedback(
-                pressure(at, tick as u64, Health::Healthy),
-                Some(super::super::budget::tests::sample(at, tick as u64, 100)),
-                at,
-            );
-        }
-        assert_eq!(c.rate, Some(1_600.0));
-
-        // A new healthy trailing window after the pause says nothing about
-        // the missing interval. It must not immediately restore the rate.
-        let resumed = now + Duration::from_millis(3_500);
-        c.update_feedback(
-            pressure(resumed, 16, Health::Healthy),
-            Some(super::super::budget::tests::sample(resumed, 16, 100)),
-            resumed,
-        );
-        assert_eq!(c.rate, Some(1_600.0));
-        assert_eq!(c.strict_healthy_since, Some(resumed));
-        for tick in 1..=20 {
-            let at = resumed + SAMPLE_INTERVAL * tick;
-            c.update_feedback(
-                pressure(at, 16 + tick as u64, Health::Healthy),
-                Some(super::super::budget::tests::sample(
-                    at,
-                    16 + tick as u64,
-                    100,
-                )),
-                at,
-            );
-            if tick < 20 {
-                assert_eq!(c.rate, Some(1_600.0));
-            }
-        }
-        assert_eq!(c.rate, Some(1_680.0));
-        assert_eq!(c.reason, "safety_recovery");
-    }
-
-    #[test]
-    fn test_safety_hold_does_not_increase_or_validate_rate() {
-        let now = Instant::now();
-        let mut c = dynamic_controller(now);
-        c.io_budget.as_mut().unwrap().set_active(1, true, now);
-        c.io_budget.as_mut().unwrap().runnable_pending(true, now);
-        for second in 1..=8 {
-            super::super::budget::tests::seed_feedback_demand(
-                c.io_budget.as_mut().unwrap(),
-                0.99,
-                1.0,
-            );
-            for tick in 1..=10 {
-                let generation = (second - 1) * 10 + tick;
-                let at = now + Duration::from_millis(generation * 100);
-                let io = super::super::budget::tests::sample(at, generation, 100);
-                let mut observation = pressure(at, generation, Health::Healthy);
-                observation.lsm.health = Health::Hold;
-                c.update_feedback(observation, Some(io), at);
-                assert_eq!(c.rate, Some(2_000.0));
-                assert!(c.validated_rate.is_none());
-                assert!(c.healthy_since.is_none());
-                assert!(c.strict_healthy_since.is_none());
-            }
-        }
-    }
-
-    #[test]
-    fn test_runnable_pending_ignores_memory_and_inflight_blocked_work() {
-        let now = Instant::now();
-        let mut c = dynamic_controller(now);
-        c.enqueue(request(1, 10, now), 1, now).unwrap();
-        c.track_budget_backlog(now);
-        for second in 1..=3 {
-            for tick in 1..=10 {
-                let generation = (second - 1) * 10 + tick;
-                let at = now + Duration::from_millis(generation * 100);
-                c.update_feedback(
-                    pressure(at, generation, Health::Healthy),
-                    Some(super::super::budget::tests::sample(at, generation, 100)),
-                    at,
-                );
-                c.track_budget_backlog(at);
-            }
-            let at = now + Duration::from_secs(second);
-            let ratio = c
-                .io_budget
-                .as_ref()
-                .unwrap()
-                .feedback_status(at)
-                .into_iter()
-                .find(|(kind, _)| *kind == "runnable_pending_ratio_1s")
-                .unwrap()
-                .1;
-            assert_eq!(ratio, if second == 1 { 1.0 } else { 0.0 });
-            // First block on process memory, then on inflight resources.
-            c.memory_pressure = second == 1;
-            if second == 2 {
-                c.inflight_count = c.limits.inflight_count;
-            }
-            c.track_budget_backlog(at);
-        }
-        assert_eq!(c.rate, Some(2_000.0));
     }
 
     #[test]

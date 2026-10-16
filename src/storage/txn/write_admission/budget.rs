@@ -17,8 +17,6 @@ const WINDOW: Duration = Duration::from_secs(1);
 // third confirmed window for a rate cut; live stalls retain their fast gate.
 const PRESSURE_WINDOWS: usize = 3;
 const FRESHNESS: Duration = Duration::from_millis(500);
-/// Longest feedback gap that can join consecutive complete decision windows.
-pub const MAX_FEEDBACK_GAP: Duration = WINDOW.saturating_add(FRESHNESS);
 const COOLDOWN: Duration = Duration::from_secs(2);
 const HEALTHY: Duration = Duration::from_secs(5);
 const MIN_QUEUE_GROWTH_BYTES: f64 = 1024.0;
@@ -27,8 +25,8 @@ const IDLE_GRACE: Duration = Duration::from_secs(1);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
 const PROBE_BACKLOG_RATIO: f64 = 0.25;
 // A queue smaller than one ordinary physical batch can fluctuate between
-// snapshots without representing a growing IO backlog. Recovery and upward
-// probes still require the strict latency and live-age recovery thresholds.
+// snapshots without representing a growing IO backlog. Latency and live age
+// must still satisfy the stricter recovery thresholds before an upward probe.
 const PROBE_QUEUE_MEAN_BYTES: f64 = 64.0 * 1024.0;
 const PROBE_QUEUE_LIVE_BYTES: usize = 256 * 1024;
 
@@ -167,8 +165,8 @@ pub struct IoDecision {
     pub health: Health,
     pub binding: bool,
     /// Fresh IO is safe for a bounded probe despite only tiny queue
-    /// oscillation. Cuts and fast historical safety recovery keep strict
-    /// queue-growth checks; slower recovery may tolerate bounded oscillation.
+    /// oscillation. Cuts and safety-domain recovery keep stricter queue-growth
+    /// checks; IO-only cuts may recover through this probe.
     pub probe_safe: bool,
     /// Store credit is limiting offered demand under the probe threshold.
     pub probe_binding: bool,
@@ -331,8 +329,6 @@ pub struct Budget {
     probe_demand_windows: usize,
     backlog_since: Option<Instant>,
     backlog_time: Duration,
-    runnable_pending_since: Option<Instant>,
-    runnable_pending_time: Duration,
     private_backlog_since: Option<Instant>,
     private_backlog_time: Duration,
     window_private_backlog_ratio: f64,
@@ -354,7 +350,6 @@ pub struct Budget {
     window_total_rate: f64,
     window_capacity_utilization: f64,
     window_backlog_ratio: f64,
-    window_runnable_pending_ratio: f64,
     queued_bytes_sum: f64,
     queue_samples: usize,
     previous_queue_mean: f64,
@@ -428,8 +423,6 @@ impl Budget {
             probe_demand_windows: 0,
             backlog_since: None,
             backlog_time: Duration::ZERO,
-            runnable_pending_since: None,
-            runnable_pending_time: Duration::ZERO,
             private_backlog_since: None,
             private_backlog_time: Duration::ZERO,
             window_private_backlog_ratio: 0.0,
@@ -451,7 +444,6 @@ impl Budget {
             window_total_rate: 0.0,
             window_capacity_utilization: 0.0,
             window_backlog_ratio: 0.0,
-            window_runnable_pending_ratio: 0.0,
             queued_bytes_sum: 0.0,
             queue_samples: 0,
             previous_queue_mean: 0.0,
@@ -534,9 +526,6 @@ impl Budget {
         self.capacity_time = 0.0;
         self.backlog_time = Duration::ZERO;
         self.backlog_since = None;
-        self.runnable_pending_time = Duration::ZERO;
-        self.runnable_pending_since = None;
-        self.window_runnable_pending_ratio = 0.0;
         self.private_backlog_time = Duration::ZERO;
         self.private_backlog_since = None;
         self.queued_bytes_sum = 0.0;
@@ -1068,17 +1057,6 @@ impl Budget {
         self.private_backlog_since = private.then_some(now);
     }
 
-    /// Track pending work whose admission resources fit, independently of
-    /// whether the head currently has credit. A busy Store can serve such a
-    /// queue continuously without being token-blocked at most sample instants.
-    /// Closed or reopening elastic lanes must not accumulate demand evidence.
-    pub fn runnable_pending(&mut self, pending: bool, now: Instant) {
-        if let Some(start) = self.runnable_pending_since.take() {
-            self.runnable_pending_time += now.saturating_duration_since(start);
-        }
-        self.runnable_pending_since = (pending && !self.stalled && !self.reopening).then_some(now);
-    }
-
     /// Record an action after the caller has changed R and repartitioned it.
     /// The IO watermark and admission grant watermark jointly gate the next
     /// decision; continuously busy stores need not become completely idle.
@@ -1301,19 +1279,13 @@ impl Budget {
             self.stall_recovery.entered_at = Some(now);
             self.stall_recovery.watermark = sample.submitted_through;
         }
-        if let Some(previous) = self.last_decision_at {
-            let gap = now.saturating_duration_since(previous);
-            // Fresh completed windows may arrive one second apart. Their
-            // strict health is continuous unless a whole decision window was
-            // missed; fast probe evidence retains its shorter freshness bound.
-            if gap > MAX_FEEDBACK_GAP {
-                self.healthy_since = None;
-            }
-            if gap > FRESHNESS {
-                self.probe_healthy_since = None;
-                self.demand_windows = 0;
-                self.probe_demand_windows = 0;
-            }
+        if self
+            .last_decision_at
+            .is_some_and(|at| now.saturating_duration_since(at) > FRESHNESS)
+        {
+            self.probe_healthy_since = None;
+            self.demand_windows = 0;
+            self.probe_demand_windows = 0;
         }
         self.last_generation = sample.generation;
         self.last_submitted_through = sample.submitted_through;
@@ -1385,9 +1357,6 @@ impl Budget {
             self.probe_healthy_since = None;
             self.demand_windows = 0;
             self.probe_demand_windows = 0;
-            self.runnable_pending_since = None;
-            self.runnable_pending_time = Duration::ZERO;
-            self.window_runnable_pending_ratio = 0.0;
         }
         if now.saturating_duration_since(self.last_window) < WINDOW {
             let mut decision = self.last_decision;
@@ -1413,7 +1382,7 @@ impl Budget {
                 && !live_stall
                 && probe_queue_safe
                 && probe_live_safe;
-            if (live_queue_growth && !probe_queue_safe) || !probe_live_safe {
+            if live_queue_growth || live_stall {
                 if decision.health == Health::Healthy {
                     decision.health = Health::Hold;
                 }
@@ -1427,8 +1396,6 @@ impl Budget {
                 decision.probe_binding = false;
                 decision.safety_recoverable = false;
                 decision.queue_stable = false;
-                self.healthy_since = None;
-                self.demand_windows = 0;
             }
             if !decision.probe_safe {
                 self.probe_healthy_since = None;
@@ -1442,7 +1409,7 @@ impl Budget {
         let elapsed = now
             .saturating_duration_since(self.last_window)
             .as_secs_f64();
-        if elapsed > MAX_FEEDBACK_GAP.as_secs_f64() {
+        if elapsed > (WINDOW + FRESHNESS).as_secs_f64() {
             // Missing decision windows cannot join two separate IO bursts.
             self.high_windows = 0;
         }
@@ -1451,18 +1418,15 @@ impl Budget {
             self.private_backlog_since.is_some(),
             now,
         );
-        self.runnable_pending(self.runnable_pending_since.is_some(), now);
         let utilization = if self.rate_time > 0.0 {
             (self.granted_elastic - self.refunded_elastic).max(0.0) / self.rate_time
         } else {
             0.0
         };
         let backlog = self.backlog_time.as_secs_f64() / elapsed;
-        let runnable_pending = self.runnable_pending_time.as_secs_f64() / elapsed;
         let private_backlog = self.private_backlog_time.as_secs_f64() / elapsed;
         self.window_utilization = utilization;
         self.window_backlog_ratio = backlog;
-        self.window_runnable_pending_ratio = runnable_pending;
         self.window_private_backlog_ratio = private_backlog;
         self.window_rate = self.granted_elastic / elapsed;
         self.window_total_rate =
@@ -1485,7 +1449,6 @@ impl Budget {
         self.rate_time = 0.0;
         self.capacity_time = 0.0;
         self.backlog_time = Duration::ZERO;
-        self.runnable_pending_time = Duration::ZERO;
         self.private_backlog_time = Duration::ZERO;
         self.last_window = now;
         let persist = sample.persist.quantile(0.99).map(|v| v / 1e6);
@@ -1588,14 +1551,8 @@ impl Budget {
         if small_service_floor {
             self.reason = "service_floor";
         }
-        // A small ordinary batch can make queued bytes alternate while every
-        // latency stays below the recovery thresholds. Preserve strict growth
-        // checks for pressure cuts and the faster historical safety path.
-        let recovery_queue_safe = !growing
-            || (queue_mean <= PROBE_QUEUE_MEAN_BYTES
-                && sample.queued_bytes <= PROBE_QUEUE_LIVE_BYTES);
         let healthy = sample.persist.count >= 200
-            && recovery_queue_safe
+            && !growing
             && !live_stall
             && sample.oldest_age < self.config.queue_recovery
             && sample.active_persist_age < self.config.persist_recovery
@@ -1633,9 +1590,7 @@ impl Budget {
                 self.relief_ineffective += 1;
             }
         }
-        let binding = (self.effective_rate > 0.0
-            && utilization >= 0.95
-            && (backlog >= 0.8 || runnable_pending >= 0.8))
+        let binding = (self.effective_rate > 0.0 && utilization >= 0.95 && backlog >= 0.8)
             || (self.effective_rate == 0.0 && private_backlog >= 0.8 && self.shortfall > 0.0)
             || (self.safety_command_blocked && (backlog >= 0.8 || private_backlog >= 0.8));
         let probe_binding = binding
@@ -1781,10 +1736,6 @@ impl Budget {
                 self.window_capacity_utilization,
             ),
             ("elastic_backlog_ratio_1s", self.window_backlog_ratio),
-            (
-                "runnable_pending_ratio_1s",
-                self.window_runnable_pending_ratio,
-            ),
             (
                 "private_backlog_ratio_1s",
                 self.window_private_backlog_ratio,
@@ -2113,7 +2064,7 @@ pub(super) mod tests {
                 assert!(!decision.probe_ready);
             }
         }
-        assert_eq!(decision.health, Health::Healthy);
+        assert_eq!(decision.health, Health::Hold);
         assert!(decision.probe_safe);
         assert!(decision.probe_binding);
         assert!(decision.probe_ready);
@@ -2143,138 +2094,6 @@ pub(super) mod tests {
         }
         assert_eq!(budget.demand_windows, 0);
         assert_eq!(budget.probe_demand_windows, 0);
-    }
-
-    #[test]
-    fn test_runnable_pending_recovers_with_intermittent_credit_blocking() {
-        let now = Instant::now();
-        let mut budget = Budget::new(config(), now);
-        budget.set_active(1, true, now);
-        budget.runnable_pending(true, now);
-        let mut decision = IoDecision::default();
-        for second in 1..=6 {
-            decision = periodic_window(&mut budget, now, second, 0.99);
-            assert!(decision.binding);
-            assert_eq!(budget.window_runnable_pending_ratio, 1.0);
-            assert_eq!(budget.window_backlog_ratio, 0.4);
-            if second < 6 {
-                assert!(!decision.recover);
-            }
-        }
-        assert!(decision.recover);
-        assert!(!decision.cut);
-        // Recovery tolerates the small queue oscillation; the faster safety
-        // path still cannot call a growing physical queue stable.
-        assert!(!decision.safety_recoverable);
-        assert!(!decision.queue_stable);
-        assert_eq!(budget.total_rate, 2_000.0);
-    }
-
-    #[test]
-    fn test_runnable_pending_requires_sustained_resource_ready_demand_and_utilization() {
-        let now = Instant::now();
-        for (pending_fraction, utilization) in [(0.0, 0.99), (0.4, 0.99), (1.0, 0.94)] {
-            let mut budget = Budget::new(config(), now);
-            budget.set_active(1, true, now);
-            for second in 1..=8 {
-                seed_feedback_demand(&mut budget, utilization, 0.4);
-                for tick in 1..=10 {
-                    let before =
-                        now + Duration::from_millis((second - 1) * 1_000 + (tick - 1) * 100);
-                    // The caller reports false for an empty queue or a head
-                    // that cannot fit the current admission resources.
-                    budget.runnable_pending((tick as f64) <= pending_fraction * 10.0, before);
-                    let at = before + Duration::from_millis(100);
-                    let decision =
-                        budget.update(periodic_sample(at, (second - 1) * 10 + tick, second), at);
-                    assert!(!decision.binding);
-                    assert!(!decision.recover);
-                }
-                assert_eq!(budget.window_runnable_pending_ratio, pending_fraction);
-            }
-        }
-    }
-
-    #[test]
-    fn test_runnable_demand_does_not_recover_unsafe_or_stale_io() {
-        let now = Instant::now();
-        for unsafe_source in [
-            "queue_growth",
-            "persist",
-            "live_queue",
-            "live_persist",
-            "sparse",
-            "stale",
-        ] {
-            let mut budget = Budget::new(config(), now);
-            budget.set_active(1, true, now);
-            budget.runnable_pending(true, now);
-            for second in 1..=8 {
-                seed_feedback_demand(&mut budget, 0.99, 0.4);
-                for tick in 1..=10 {
-                    let generation = (second - 1) * 10 + tick;
-                    let at = now + Duration::from_millis(generation * 100);
-                    let mut io = periodic_sample(at, generation, second);
-                    match unsafe_source {
-                        "queue_growth" => io.queued_bytes = second as usize * 512 * 1024,
-                        "persist" => io = sample(at, generation, 700),
-                        "live_queue" => io.oldest_age = Duration::from_micros(700),
-                        "live_persist" => io.active_persist_age = Duration::from_micros(700),
-                        "sparse" => io.persist.count = 199,
-                        "stale" => io.observed_at = now - FRESHNESS,
-                        _ => unreachable!(),
-                    }
-                    let decision = budget.update(io, at);
-                    assert!(!decision.recover, "unsafe source: {}", unsafe_source);
-                    assert!(!decision.probe_ready, "unsafe source: {}", unsafe_source);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_stale_partial_sample_revokes_accumulated_recovery_health() {
-        let now = Instant::now();
-        let mut budget = Budget::new(config(), now);
-        budget.set_active(1, true, now);
-        budget.runnable_pending(true, now);
-        for second in 1..=6 {
-            periodic_window(&mut budget, now, second, 0.99);
-        }
-        assert!(budget.demand_windows >= 3);
-        assert!(budget.healthy_since.is_some());
-        let at = now + Duration::from_millis(6_100);
-        let mut stale = sample(at, 61, 100);
-        stale.observed_at = now;
-        let decision = budget.update(stale, at);
-        assert_eq!(decision.health, Health::Unknown);
-        assert!(!decision.recover);
-        assert_eq!(budget.demand_windows, 0);
-        assert!(budget.healthy_since.is_none());
-    }
-
-    #[test]
-    fn test_mode_change_discards_runnable_pending_time() {
-        let now = Instant::now();
-        let mut budget = Budget::new(config(), now);
-        budget.set_active(1, true, now);
-        budget.runnable_pending(true, now);
-        periodic_window(&mut budget, now, 1, 0.99);
-        assert_eq!(budget.window_runnable_pending_ratio, 1.0);
-        let changed_at = now + Duration::from_secs(5);
-        budget.reset_positive(changed_at);
-        assert!(budget.runnable_pending_since.is_none());
-        assert!(budget.runnable_pending_time.is_zero());
-        assert_eq!(budget.window_runnable_pending_ratio, 0.0);
-        seed_feedback_demand(&mut budget, 0.99, 0.4);
-        let mut decision = IoDecision::default();
-        for tick in 1..=10 {
-            let at = changed_at + Duration::from_millis(tick * 100);
-            decision = budget.update(periodic_sample(at, 10 + tick, 1), at);
-        }
-        assert_eq!(budget.window_runnable_pending_ratio, 0.0);
-        assert!(!decision.binding);
-        assert!(!decision.recover);
     }
 
     #[test]
@@ -2783,7 +2602,7 @@ pub(super) mod tests {
 
         let at = now + WINDOW + Duration::from_millis(100);
         let mut growing = sample(at, 2, 100);
-        growing.queued_bytes = 512 * 1024;
+        growing.queued_bytes = 4_096;
         let partial = budget.update(growing, at);
         assert_eq!(partial.health, Health::Hold);
         assert!(!partial.safety_recoverable);
@@ -2793,7 +2612,7 @@ pub(super) mod tests {
         for i in 3..=11 {
             let at = now + Duration::from_millis(1_000 + 100 * (i - 1));
             let mut growing = sample(at, i, 100);
-            growing.queued_bytes = 512 * 1024;
+            growing.queued_bytes = 4_096;
             full = budget.update(growing, at);
         }
         assert_eq!(full.health, Health::Hold);
@@ -2843,13 +2662,10 @@ pub(super) mod tests {
         // recovery must not keep the existing elastic partition closed.
         for tick in 4..=14 {
             let at = now + Duration::from_millis(100 * tick);
-            budget.runnable_pending(true, at);
             let decision = budget.update(busy_recovery_sample(at, tick), at);
             assert!(!decision.probe_safe);
             assert!(!decision.probe_ready);
             assert!(!decision.recover);
-            assert!(budget.runnable_pending_since.is_none());
-            assert_eq!(budget.window_runnable_pending_ratio, 0.0);
             assert!(!decision.safety_recoverable);
             assert_eq!(decision.stalled, tick < 14);
             assert!(budget.healthy_since.is_none());
@@ -3391,44 +3207,6 @@ pub(super) mod tests {
         }
         assert!(!budget.ineffective);
         assert_eq!(budget.reason, "relief_recovered");
-    }
-
-    #[test]
-    fn test_ineffective_relief_restarts_health_after_missing_or_unhealthy_feedback() {
-        let now = Instant::now();
-        for interruption in ["missing_window", "persist", "stale"] {
-            let mut budget = Budget::new(config(), now);
-            budget.set_active(1, true, now);
-            budget.ineffective = true;
-            for second in 1..=5 {
-                let at = now + Duration::from_secs(second);
-                budget.update(sample(at, second, 100), at);
-                assert!(budget.ineffective);
-            }
-
-            // A missing full window and explicit unsafe feedback must both
-            // discard the previous four seconds of healthy evidence.
-            if interruption != "missing_window" {
-                let at = now + Duration::from_secs(6);
-                let mut interrupted = sample(at, 6, 700);
-                if interruption == "stale" {
-                    interrupted.observed_at = now;
-                }
-                budget.update(interrupted, at);
-                assert!(budget.healthy_since.is_none());
-                assert!(budget.ineffective);
-            }
-            for second in 7..=12 {
-                let at = now + Duration::from_secs(second);
-                budget.update(sample(at, second, 100), at);
-                assert_eq!(budget.healthy_since, Some(now + Duration::from_secs(7)));
-                if second < 12 {
-                    assert!(budget.ineffective, "interruption: {}", interruption);
-                }
-            }
-            assert!(!budget.ineffective, "interruption: {}", interruption);
-            assert_eq!(budget.reason, "relief_recovered");
-        }
     }
 
     #[test]
