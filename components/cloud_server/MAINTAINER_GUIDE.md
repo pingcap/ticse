@@ -498,7 +498,9 @@ It ties memory usage to write throttling.
 Key design points.
 - The max speed is derived from hard limit and PD heartbeat interval.
 - The min speed is clamped to `CLOUD_MIN_THROTTLE_SPEED`.
-- Flow control is enabled via storage config.
+- Store enforcement requires both `storage.flow-control.enable` and
+  `store-limiter-enabled`; Region limiters still follow the former. The latter
+  is startup-only and preserves the Store limits used by LSM observations.
 
 ### Resource controller
 

@@ -487,6 +487,12 @@
 ## When enabled, it disables kvdb's write stall and raftdb's write stall(except memtable) and vice versa.
 # enable = true
 
+## CSE/NextGen only; startup only. Disable Store memtable throttling while
+## retaining the configured Store soft/hard limits and LSM pressure feedback.
+## Region limiters still follow `enable`; Store enforcement requires both flags.
+## This does not enable write admission or prove it can replace StoreLimiter.
+# store-limiter-enabled = true
+
 ## When the number of immutable memtables of kvdb reaches the threshold, the flow controller begins to work
 # memtables-threshold = 5
 

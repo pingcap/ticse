@@ -664,6 +664,11 @@ pub struct FlowControlConfig {
     pub l0_files_threshold: u64,
 
     // Store level flow controls:
+    /// Execute the Store memtable limiter when flow control is enabled.
+    /// Disabling this leaves Region limiters and the Store memory thresholds
+    /// used by write-admission feedback and diagnostics unchanged.
+    #[online_config(skip)]
+    pub store_limiter_enabled: bool,
     #[online_config(skip)]
     pub soft_store_mem_limit: Option<ReadableSize>,
     #[online_config(skip)]
@@ -698,6 +703,7 @@ impl Default for FlowControlConfig {
             hard_pending_compaction_bytes_limit: ReadableSize::gb(1024),
             memtables_threshold: 5,
             l0_files_threshold: 20,
+            store_limiter_enabled: true,
             soft_store_mem_limit: None,
             hard_store_mem_limit: None,
             soft_region_mem_limit: ReadableSize::mb(DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB),
@@ -1182,6 +1188,61 @@ impl WriteAdmissionConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_store_limiter_switch_defaults_to_enabled_and_roundtrips() {
+        let legacy: FlowControlConfig = toml::from_str("enable = true").unwrap();
+        assert!(legacy.store_limiter_enabled);
+        assert!(FlowControlConfig::default().store_limiter_enabled);
+
+        let mut config: FlowControlConfig = toml::from_str(
+            r#"
+            enable = true
+            store-limiter-enabled = false
+            soft-store-mem-limit = "512MiB"
+            hard-store-mem-limit = "1GiB"
+            "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        assert!(config.enable);
+        assert!(!config.store_limiter_enabled);
+        assert_eq!(config.soft_store_mem_limit, Some(ReadableSize::mb(512)));
+        assert_eq!(config.hard_store_mem_limit, Some(ReadableSize::gb(1)));
+        let encoded = toml::to_string(&config).unwrap();
+        assert!(encoded.contains("store-limiter-enabled = false"));
+        assert_eq!(
+            toml::from_str::<FlowControlConfig>(&encoded).unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn test_disabled_store_limiter_still_derives_and_validates_memory_limits() {
+        let mut config = FlowControlConfig {
+            store_limiter_enabled: false,
+            ..Default::default()
+        };
+        config.validate().unwrap();
+        let total_mem = SysQuota::memory_limit_in_bytes() as f64;
+        assert_eq!(
+            config.soft_store_mem_limit,
+            Some(ReadableSize((total_mem * SOFT_STORE_MEM_LIMIT_RATE) as u64))
+        );
+        assert_eq!(
+            config.hard_store_mem_limit,
+            Some(ReadableSize((total_mem * HARD_STORE_MEM_LIMIT_RATE) as u64))
+        );
+
+        config.soft_store_mem_limit = Some(ReadableSize::gb(2));
+        config.hard_store_mem_limit = Some(ReadableSize::gb(1));
+        assert!(config.validate().is_err());
+        config.soft_store_mem_limit = Some(ReadableSize::mb(512));
+        config.validate().unwrap();
+        config.soft_region_mem_limit = ReadableSize::gb(2);
+        config.hard_region_mem_limit = ReadableSize::gb(1);
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn test_write_admission_dynamic_store_config_roundtrip_and_validation() {

@@ -25,6 +25,27 @@ The configuration lives beside the scheduler's existing storage controls.
 waiting, or rejecting requests. It is useful for checking estimates and signals,
 but cannot validate the closed-loop behavior of `auto`.
 
+## Store flow-control enforcement
+
+The CSE Store memtable limiter can be disabled independently at startup:
+
+```toml
+[storage.flow-control]
+enable = true
+store-limiter-enabled = false # default true; startup only
+```
+
+Store enforcement requires both flags. Region memtable/L0 limiters still follow
+`enable`. Disabling only `store-limiter-enabled` preserves the configured Store
+soft/hard limits, their validation, and periodic Store LSM pressure observations
+used by admission. Leave those limits unchanged when comparing admission with
+Store enforcement: zeroing or raising them changes the feedback reference too.
+AC mode is independent; in Off/DryRun this switch does not provide AC protection.
+The existing memtable quota gauge remains zero when Store enforcement is off;
+that does not mean the memtable usage or LSM pressure source is unavailable.
+This switch supports controlled validation and does not establish that the
+current AC policy safely replaces StoreLimiter.
+
 ## Cost and placement
 
 Admission runs after TxnFile conversion and before latch acquisition/task-slot
@@ -204,7 +225,8 @@ admission controls only this scheduler's foreground commands. Heavy restore,
 replication, ingest or compaction traffic can therefore keep foreground admission
 restricted without being directly limited by it. L0/memtable occupancy is the
 initial LSM proxy, not a calibrated compaction-debt model. Existing region/Store
-flow control remains in place as downstream protection.
+flow control remains enabled by default as downstream protection; Store
+enforcement can be disabled separately as described above.
 
 Metrics use the `tikv_storage_write_admission_` prefix: mode/state/reason, effective
 pressure per domain, R/tokens, pending/in-flight usage, active keyspaces, admitted
@@ -298,6 +320,6 @@ a leader's tenant and cannot coordinate voting-follower Stores.
 Protected pending/in-flight bytes and slots come from the existing Store
 resource limits, rather than per-keyspace configuration. The sum of private
 burst, elastic burst/debt, outstanding grants and at most one probe must remain
-bounded. StoreLimiter and RegionLimiter remain downstream protection in this
-experimental version; validate Auto with their pacing effects avoided first,
-then test combined enforcement separately.
+bounded. StoreLimiter and RegionLimiter remain downstream protection by default
+in this experimental version; validate Auto with their pacing effects avoided
+first, then test combined enforcement separately.

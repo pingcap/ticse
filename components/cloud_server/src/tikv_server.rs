@@ -1887,14 +1887,14 @@ impl TikvServer {
             .pd_store_heartbeat_tick_interval
             .as_millis();
 
-        // Memory usage of store is reported on every
-        // `pd_store_heartbeat_tick_interval`, so it's safe to set `max_speed_limit` to
-        // `hard_limit / interval`, that even if there is no flush in next period, the
-        // memory usage will not exceed `hard_limit`.
+        // Scale the maximum byte rate by the configured heartbeat interval.
+        // This feedback limiter does not reserve memory for in-flight writes
+        // or enforce a hard memtable allocation boundary.
         let max_speed_limit = hard_limit * 1_000 / interval_ms;
 
         let options = LimiterOptions {
-            enable: config.storage.flow_control.enable,
+            enable: config.storage.flow_control.enable
+                && config.storage.flow_control.store_limiter_enabled,
             soft_limit,
             hard_limit,
             max_speed_limit: max_speed_limit.max(CLOUD_MIN_THROTTLE_SPEED),
@@ -2304,6 +2304,26 @@ impl Stop for Arc<resource_control::ServiceLimitFetcher> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_store_limiter_switch_respects_flow_control_master_switch() {
+        for (flow_enabled, store_enabled, expected_enabled) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let mut config = TikvConfig::default();
+            config.storage.flow_control.enable = flow_enabled;
+            config.storage.flow_control.store_limiter_enabled = store_enabled;
+            config.storage.flow_control.soft_store_mem_limit = Some(ReadableSize::mb(512));
+            config.storage.flow_control.hard_store_mem_limit = Some(ReadableSize::gb(1));
+            let (flow_controller, store_limiter) = TikvServer::init_flow_control(&config);
+            assert_eq!(flow_controller.enabled(), expected_enabled);
+            assert_eq!(store_limiter.enabled(), expected_enabled);
+            assert_eq!(store_limiter.soft_resource_limit(), ReadableSize::mb(512).0);
+        }
+    }
 
     #[test]
     fn test_startup_config_json_redacts_dfs_credentials() {

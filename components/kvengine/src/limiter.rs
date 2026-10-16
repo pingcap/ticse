@@ -148,6 +148,9 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
 
     /// Charges `bytes` and returns the delay together with this limiter's tag.
     pub fn consume_delay(&self, _region_id: u64, bytes: usize, keyspace_id: u32) -> ThrottleDelay {
+        if !self.enabled() {
+            return ThrottleDelay::UNLIMITED;
+        }
         let duration = self.limiter.consume_duration(bytes);
         if duration.is_zero() {
             return ThrottleDelay::UNLIMITED;
@@ -165,7 +168,9 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
     }
 
     pub fn unconsume(&self, _region_id: u64, bytes: usize) {
-        self.limiter.unconsume(bytes);
+        if self.enabled() {
+            self.limiter.unconsume(bytes);
+        }
     }
 
     pub fn is_unlimited(&self, _region_id: u64) -> bool {
@@ -198,7 +203,9 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
     }
 
     pub fn set_speed_limit(&self, _region_id: u64, speed_limit: f64) {
-        self.limiter.set_speed_limit(speed_limit);
+        if self.enabled() {
+            self.limiter.set_speed_limit(speed_limit);
+        }
     }
 }
 
@@ -1275,6 +1282,39 @@ mod tests {
         assert_eq!(fmt_u32_metric_label(0, &mut buf), "0");
         assert_eq!(fmt_u32_metric_label(42, &mut buf), "42");
         assert_eq!(fmt_u32_metric_label(u32::MAX, &mut buf), "4294967295");
+    }
+
+    #[test]
+    fn test_disabled_store_limiter_keeps_pressure_limit_without_throttling() {
+        let limiter = StoreLimiter::new(LimiterOptions {
+            enable: false,
+            soft_limit: 1024,
+            hard_limit: 2048,
+            max_speed_limit: 4096,
+            min_speed_limit: 1024,
+        });
+        let labeled = ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER
+            .with_label_values(&[StoreMemTable::TAG, "910014"]);
+        let before = labeled.get();
+
+        limiter.set_speed_limit(0, 1.0);
+        limiter.update_usage(&ShardTag::default(), 4096, || {
+            panic!("disabled enforcement must not evaluate process-memory throttling")
+        });
+        assert!(!limiter.enabled());
+        assert!(limiter.is_unlimited(0));
+        assert_eq!(limiter.soft_resource_limit(), 1024);
+        // The existing quota metric describes enforcement, not the configured
+        // LSM reference boundary retained above.
+        assert_eq!(limiter.resource_max_limit(), 0);
+        assert_eq!(
+            limiter.consume_delay(1, 4096, 910_014),
+            ThrottleDelay::UNLIMITED
+        );
+        assert_eq!(limiter.total_bytes_consumed(0), 0);
+        limiter.unconsume(1, 4096);
+        assert_eq!(limiter.total_bytes_consumed(0), 0);
+        assert_eq!(labeled.get(), before);
     }
 
     #[test]

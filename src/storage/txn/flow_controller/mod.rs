@@ -210,4 +210,53 @@ mod tests {
         assert!(!delay.is_zero());
         assert_eq!(delay.limiter, "region-memtable");
     }
+
+    #[test]
+    fn test_helper_disabled_store_keeps_region_throttling() {
+        for (memtable_speed, l0_speed, expected) in [
+            (1.0, f64::INFINITY, "region-memtable"),
+            (f64::INFINITY, 1.0, "region-l0table"),
+        ] {
+            let store = Arc::new(StoreLimiter::new(LimiterOptions {
+                enable: false,
+                soft_limit: 1024,
+                hard_limit: 2048,
+                ..Default::default()
+            }));
+            store.set_speed_limit(0, 1.0);
+            let region = RegionLimiter::new(
+                LimiterOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+                LimiterOptions {
+                    enable: true,
+                    ..Default::default()
+                },
+            );
+            region.set_speed_limits(memtable_speed, l0_speed);
+            let helper = FlowControlHelper::new(
+                1,
+                4096,
+                910_015,
+                Arc::new(FlowController::Cloud(store.clone())),
+                Some(region),
+            );
+            let store_metric = ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER
+                .with_label_values(&["store-memtable", "910015"]);
+            let region_metric = ENGINE_LIMITER_THROTTLE_BY_KEYSPACE_COUNTER
+                .with_label_values(&[expected, "910015"]);
+            let (store_before, region_before) = (store_metric.get(), region_metric.get());
+            assert!(helper.enabled());
+            assert!(!helper.is_unlimited());
+            let delay = helper.consume();
+            assert!(!delay.is_zero());
+            assert_eq!(delay.limiter, expected);
+            assert_eq!(store_metric.get(), store_before);
+            assert_eq!(region_metric.get(), region_before + 1);
+            assert_eq!(store.total_bytes_consumed(0), 0);
+            helper.unconsume();
+            assert_eq!(store.total_bytes_consumed(0), 0);
+        }
+    }
 }

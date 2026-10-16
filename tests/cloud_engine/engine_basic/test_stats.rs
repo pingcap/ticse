@@ -10,6 +10,39 @@ use tikv_util::config::ReadableSize;
 use super::*;
 use crate::alloc_node_id;
 
+#[test]
+fn test_disabled_store_limiter_preserves_lsm_pressure() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.storage.flow_control.enable = true;
+        conf.storage.flow_control.store_limiter_enabled = false;
+        conf.storage.flow_control.soft_store_mem_limit = Some(ReadableSize::kb(1));
+        conf.storage.flow_control.hard_store_mem_limit = Some(ReadableSize::kb(2));
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(128);
+    });
+    let mut client = cluster.new_client();
+    client.put_kv(0..16, i_to_key, |_| vec![b'x'; 1024]);
+    let engine = cluster.get_kvengine(node_id);
+
+    // Disabled Store enforcement still publishes real occupancy relative to
+    // the configured soft limit, including pressure above that limit.
+    let stats = engine.collect_store_usage_stats();
+    assert!(stats.mem_tables_memory_usage > 1024);
+    let first = engine.write_pressure.lsm().unwrap();
+    // The heartbeat may publish a newer collection between these calls.
+    assert!(first.store_ratio.unwrap() > 1.0);
+    assert!(first.ratio.unwrap() >= first.store_ratio.unwrap());
+    assert_eq!(engine.memtables_quota(), 0);
+    assert!(engine.opts.flow_control.enable);
+
+    // A new collection still advances the source epoch while enforcement is off.
+    engine.collect_store_usage_stats();
+    let second = engine.write_pressure.lsm().unwrap();
+    assert!(second.generation > first.generation);
+    assert!(second.observed_at >= first.observed_at);
+    cluster.stop();
+}
+
 // Returns (estimated_kv_size, max_ts).
 // Note: Results would change over time due to compaction.
 fn get_stats_by_shard_interface(engine: &kvengine::Engine) -> (u64, u64) {

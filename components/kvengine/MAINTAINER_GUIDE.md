@@ -1472,6 +1472,9 @@ Why:
 ### 25.1 Store And Region Limiters
 
 - Store limiter throttles write throughput based on memtable usage.
+- Store enforcement can be disabled independently of Region limiters at startup.
+  Keep its configured soft/hard boundaries when disabled: Store LSM observations
+  still use the soft boundary, independently of token-bucket enforcement.
 - Region limiter controls per-shard memtable and L0 growth.
 - Submitted memtable size and estimated live memory usage are separate stats;
   store/region memory limiters and the memtable-memory gauge use live usage.

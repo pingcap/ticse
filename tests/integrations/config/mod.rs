@@ -693,6 +693,7 @@ fn test_serde_custom_tikv_config() {
         ttl_check_poll_interval: ReadableDuration::hours(0),
         flow_control: FlowControlConfig {
             enable: false,
+            store_limiter_enabled: true,
             l0_files_threshold: 10,
             memtables_threshold: 10,
             soft_pending_compaction_bytes_limit: ReadableSize(1),
