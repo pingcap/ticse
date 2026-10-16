@@ -248,6 +248,7 @@ impl Default for ReadRescheduleConfig {
 pub struct StorageRuntimeConfig {
     read_reschedule: ReadRescheduleConfig,
     enable_get_in_read_pool: Arc<AtomicBool>,
+    batch_get_resource_tag_max_keys: Arc<AtomicUsize>,
     lock_hints: LockHintConfig,
 }
 
@@ -257,6 +258,9 @@ impl StorageRuntimeConfig {
         Self {
             read_reschedule: ReadRescheduleConfig::new(config),
             enable_get_in_read_pool: Arc::new(AtomicBool::new(config.enable_get_in_read_pool)),
+            batch_get_resource_tag_max_keys: Arc::new(AtomicUsize::new(
+                config.batch_get_resource_tag_max_keys,
+            )),
             lock_hints: LockHintConfig::new(
                 &config.committed_locks_allowed_origins,
                 &config.resolved_locks_allowed_origins,
@@ -284,6 +288,17 @@ impl StorageRuntimeConfig {
 
     pub(crate) fn set_enable_get_in_read_pool(&self, value: bool) {
         self.enable_get_in_read_pool.store(value, Ordering::Relaxed);
+    }
+
+    /// Maximum number of leading BatchGet keys included in resource-metering
+    /// tags. Zero includes all keys. Each request reads this value once.
+    pub fn batch_get_resource_tag_max_keys(&self) -> usize {
+        self.batch_get_resource_tag_max_keys.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_batch_get_resource_tag_max_keys(&self, value: usize) {
+        self.batch_get_resource_tag_max_keys
+            .store(value, Ordering::Relaxed);
     }
 }
 
@@ -383,6 +398,11 @@ pub struct Config {
     /// Number of BatchGet keys between fair-CPU checkpoints. Zero disables
     /// checkpoints owned by the BatchGet loop.
     pub batch_get_fairness_checkpoint_keys: usize,
+    /// Maximum number of leading transactional BatchGet keys included in
+    /// resource-metering tags. Zero includes all keys. A nonzero limit reduces
+    /// the key ranges available for resource-based split statistics, but does
+    /// not limit the keys read by the request.
+    pub batch_get_resource_tag_max_keys: usize,
     /// Number of physical iterator entries between cooperative checkpoints in
     /// bottom-level CloudStore scans and the storage-backed KV ScanLock path.
     /// Zero disables checkpoints in both paths.
@@ -479,6 +499,7 @@ impl Default for Config {
             range_scan_reschedule_check_keys: DEFAULT_RANGE_SCAN_RESCHEDULE_CHECK_KEYS,
             range_scan_max_time_slice_us: DEFAULT_RANGE_SCAN_MAX_TIME_SLICE_US,
             batch_get_fairness_checkpoint_keys: DEFAULT_BATCH_GET_FAIRNESS_CHECKPOINT_KEYS,
+            batch_get_resource_tag_max_keys: 0,
             cloud_store_fair_cpu_checkpoint_entries:
                 DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
             scheduler_concurrency: DEFAULT_SCHED_CONCURRENCY,

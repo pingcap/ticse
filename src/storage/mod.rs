@@ -1234,8 +1234,15 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
         let priority_tag = get_priority_tag(priority);
+        let resource_tag_max_keys = self.runtime_config.batch_get_resource_tag_max_keys();
+        let resource_tag_keys_count = if resource_tag_max_keys == 0 {
+            keys.len()
+        } else {
+            resource_tag_max_keys.min(keys.len())
+        };
         let raw_key_ranges = keys
             .iter()
+            .take(resource_tag_keys_count)
             .filter_map(|key| key.to_raw().ok().map(|raw| (raw.clone(), raw)))
             .collect();
         let resource_tag = self

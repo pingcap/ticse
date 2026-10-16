@@ -366,6 +366,11 @@
 ## the BatchGet loop.
 # batch-get-fairness-checkpoint-keys = 32
 
+## Maximum number of leading transactional BatchGet keys included in resource-metering tags.
+## Set to 0 to include all keys. This only limits tag ranges used for resource attribution and
+## resource-based split statistics; the request still reads all keys. Supports online changes.
+# batch-get-resource-tag-max-keys = 0
+
 ## Number of physical iterator entries between cooperative checkpoints in bottom-level CloudStore
 ## scans and the storage-backed KV ScanLock path. Set to 0 to disable checkpoints in both paths.
 # cloud-store-fair-cpu-checkpoint-entries = 512
