@@ -723,6 +723,11 @@ error = '''
 KV:Storage:InvalidMaxTsUpdate
 '''
 
+["KV:Storage:TxnProtocolIncompatible"]
+error = '''
+KV:Storage:TxnProtocolIncompatible
+'''
+
 ["KV:Storage:Committed"]
 error = '''
 KV:Storage:Committed

@@ -90,6 +90,29 @@ impl Drop for TestEngine {
 }
 
 impl TestEngine {
+    /// Clears a memtable-only fixture between cases without starting new
+    /// workers. The shard must be inactive, with no persisted tables or
+    /// live test readers.
+    pub fn reset_memtables(&self, shard_id: u64) {
+        let shard = self.get_shard(shard_id).unwrap();
+        assert!(
+            !shard.is_active(),
+            "disable background flush before resetting a fixture"
+        );
+        let data = shard.get_data();
+        assert!(data.l0_tbls.is_empty());
+        assert!(
+            data.cfs
+                .iter()
+                .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
+        );
+        let empty = data.get_writable_mem_table().new_empty_like();
+        let mut builder = ShardDataBuilder::new(data);
+        builder.set_mem_tbls(vec![empty]);
+        shard.set_data(builder.build());
+        self.refresh_shard_states(&shard);
+    }
+
     pub fn key_builder(&self) -> &KeyBuilder {
         &self.key_builder
     }

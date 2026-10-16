@@ -1203,6 +1203,15 @@ Why:
   - L0 (PackedFile): comes from columnar L0 files → index quickly
   - L1 (PackedFile): merged from multiple FTS L0 files → read fewer files
   - L2 (DedicatedFile): target at single logical partition, optimize for read, use compaction similar as Tantivy (size tiered)
+- DedicatedFile IA sub-file boundaries use raw Tantivy component offsets.
+  `TermInfo` ranges are field-local: postings start after each field's 8-byte
+  header, while positions start at the field slice itself. Recover physical
+  field ranges from Tantivy's `SegmentReader::postings_field_range` and
+  `positions_field_range` before selecting term boundaries; fields without
+  positions contribute no position boundaries.
+  The range conversion and multi-field read-boundary tests in
+  [dedicated_file](src/table/fts/dedicated_file/) must be reviewed together when
+  changing the Tantivy file format.
 - Brute-force is used where index structures are not yet available.
 
 ### 20.2 Tracking And Watermarks
@@ -1479,6 +1488,16 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- A non-zero disk cap enables IA. A zero memory cap bypasses the small queue
+  through the existing main-queue promotion path; remote reads still use the
+  existing temporary-memory admission budget. Small-queue enablement is fixed
+  at startup: online memory-cap updates cannot switch between zero and nonzero;
+  changing this state requires a restart.
+- Remote loads use FIFO admission independently of queue capacity. Refilling a
+  tracked main entry schedules persistence. Ordinary cache hits only update
+  already-tracked entries, even if they arrive before admission or after
+  eviction; admission and startup restoration own queue insertion. This avoids
+  duplicate saves when a hit races the original admission.
 - `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and
@@ -1521,12 +1540,12 @@ Why:
   Startup and online updates both reject non-finite or negative ratios. Online
   ratio updates are retained but remain inert while `dynamic-capacity` is
   disabled.
-- Online memory-cap updates must be at least `64 * segment-size`, matching the
-  dynamic small-queue floor. Startup keeps the existing behavior, and a
+- Online memory-cap updates must be zero or at least `64 * segment-size`,
+  matching the dynamic small-queue floor. Startup keeps the existing behavior; a
   disk-only update does not revalidate an unchanged memory cap.
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
-- A new remote segment larger than the live small queue is rejected before
+- With the small queue enabled, a larger new remote segment is rejected before
   its remote read starts. A read that already passed this check is allowed to
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing and restart-restored main-store segments remain readable
@@ -1537,7 +1556,8 @@ Why:
   loading and trigger eviction even when the small queue is full. Admission
   grows when the periodic reporter applies a memory-cap increase but remains
   at its high-water mark after decreases; active S3-FIFO trimming enforces the
-  lower live cache cap without revoking in-use permits.
+  lower live cache cap without revoking in-use permits. Pending disk writes
+  retain their memory permits until IO finishes, even after FIFO eviction.
 - Dropping a DFS segment-read waiter requests cancellation of its spawned
   download. The task owns its concurrency permits, memory reservation and IO
   charge until it actually stops. Successful reads commit the charge. Failed or

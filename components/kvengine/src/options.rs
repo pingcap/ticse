@@ -136,7 +136,8 @@ pub struct Options {
 
     pub txn_file_worker_pool_size: usize,
 
-    /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    /// Enable IA by setting `ia.disk_cap > 0`. Set `ia.mem_cap` to 0 to disable
+    /// the small queue while keeping the disk cache enabled.
     pub ia: IaConfig,
 
     /// Ignore columnar table load and ingest when start kvengine. This is used

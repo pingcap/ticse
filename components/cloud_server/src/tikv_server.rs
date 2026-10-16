@@ -1155,8 +1155,7 @@ impl TikvServer {
             self.legacy_admission.coprocessor_quota_limiter.clone(),
             self.legacy_admission.overload_protector.clone(),
         );
-        copr.set_read_reschedule_config(storage.get_read_reschedule_config());
-        copr.set_lock_hint_config(storage.get_runtime_config().lock_hints().clone());
+        copr.set_storage_runtime_config(storage.get_runtime_config());
         coprocessor::register_keyspace_cpu_metric();
         let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
             Arc::new(VersionTrack::new(self.config.kvengine.clone()));
@@ -1193,6 +1192,7 @@ impl TikvServer {
             Box::new(ServerConfigManager::new(
                 server_config.clone(),
                 server.get_grpc_mem_quota().clone(),
+                server.txn_protocol_admission_config(),
                 copr_config_manager,
             )),
         );

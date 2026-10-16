@@ -18,6 +18,7 @@ use rfstore::store::RegionSnapshot;
 use security::SecurityManager;
 use tempfile::TempDir;
 use tikv::storage::{
+    config::StorageRuntimeConfig,
     mvcc::CloudReader,
     txn::{CloudDeltaScanner, CloudStore, Store, TxnEntryScanner},
 };
@@ -274,7 +275,7 @@ fn test_cloud_store_shared_lock_wrapper_is_read_compatible() {
         TsSet::Empty,
         false,
         false,
-        Default::default(),
+        StorageRuntimeConfig::default(),
     );
 
     let mut statistics = Statistics::default();
