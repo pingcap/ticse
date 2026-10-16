@@ -39,13 +39,17 @@ use tikv_util::{
     worker::{ReceiverWrapper, Worker},
 };
 use txn_types::{Lock, LockType, TimeStamp};
+use uuid::Uuid;
 
 use super::*;
 use crate::{
     Error, RaftRouter,
     store::{
         initial_region,
-        peer::{RECOVERY_TRANSFER_LEADER_REPLY_CTX, RECOVERY_TRANSFER_LEADER_REQUEST_CTX},
+        peer::{
+            RECOVERY_TRANSFER_LEADER_REPLY_CTX, RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
+            RecoveryTransfer,
+        },
         *,
     },
 };
@@ -1584,26 +1588,146 @@ fn test_normal_transfer_waits_for_unrelated_learner_snapshot() {
 }
 
 #[test]
-fn test_recovery_transfer_reports_persisted_index() {
+fn test_recovery_transfer_reports_durable_log_and_ordered_apply() {
     ::test_util::init_log_for_test();
-    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let mut region = initial_region(1, 1, 1);
+    let mut witness = new_peer(2, 2);
+    witness.set_is_witness(true);
+    region.mut_peers().push(witness);
+    let (mut fsm, _raft_ctx, _tmp_dir) = build_test_env_with_region(TestConfig::default(), region);
     fsm.peer.raft_group.raft.leader_id = 2;
     fsm.peer.raft_group.raft.msgs.clear();
     let persisted = fsm.peer.raft_group.raft.raft_log.persisted;
-
+    let applied = fsm.peer.get_store().applied_index();
+    let mut probe = RecoveryTransfer {
+        session_id: Uuid::new_v4(),
+        epoch: fsm.peer.region().get_region_epoch().clone(),
+        last_index: persisted,
+        commit_index: applied,
+        persisted_index: 0,
+        applied_index: 0,
+    };
     let mut request = raft_proto::eraftpb::Message::default();
     request.set_msg_type(MessageType::MsgTransferLeader);
     request.set_from(2);
     request.set_to(fsm.peer.peer_id());
-    request.set_context(bytes::Bytes::from_static(
-        RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
-    ));
-    fsm.peer.execute_transfer_leader(&mut raft_ctx, &request);
+    request.set_log_term(fsm.peer.term());
 
+    // Log persistence alone is insufficient when the committed prefix still
+    // contains unapplied management commands.
+    probe.commit_index = applied + 1;
+    request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+    fsm.peer.execute_recovery_transfer(&request);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+    probe.commit_index = applied;
+    probe.last_index = persisted + 1;
+    request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+    fsm.peer.execute_recovery_transfer(&request);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    probe.last_index = persisted;
+    request.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+    fsm.peer.execute_recovery_transfer(&request);
     let response = fsm.peer.raft_group.raft.msgs.pop().unwrap();
-    assert_eq!(response.get_index(), persisted);
-    assert_eq!(response.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX);
+    let reply =
+        RecoveryTransfer::decode(response.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX)
+            .unwrap();
+    assert_eq!(reply.session_id, probe.session_id);
+    assert_eq!(reply.persisted_index, persisted);
+    assert_eq!(reply.applied_index, applied);
+    assert_eq!(reply.epoch, probe.epoch);
 
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_recovery_rejects_stale_replies_and_preserves_transfer_timeout() {
+    ::test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_witness_test_env(TestConfig::default());
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    let last_index = fsm.peer.get_store().last_index();
+    let term = fsm.peer.term();
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(last_index, term));
+    fsm.peer.raft_group.raft.raft_log.committed = last_index;
+    {
+        let progress = fsm.peer.raft_group.raft.mut_prs().get_mut(2).unwrap();
+        progress.matched = last_index;
+        progress.recent_active = true;
+    }
+    fsm.peer.raft_group.raft.msgs.clear();
+    fsm.peer.maybe_transfer_witness_leader(&raft_ctx.cfg);
+    let request = fsm
+        .peer
+        .raft_group
+        .raft
+        .msgs
+        .iter()
+        .find(|msg| msg.get_msg_type() == MessageType::MsgTransferLeader)
+        .unwrap();
+    let mut reply =
+        RecoveryTransfer::decode(request.get_context(), RECOVERY_TRANSFER_LEADER_REQUEST_CTX)
+            .unwrap();
+    reply.persisted_index = last_index;
+    reply.applied_index = last_index;
+    let mut message = raft_proto::eraftpb::Message::default();
+    message.set_msg_type(MessageType::MsgTransferLeader);
+    message.set_from(2);
+    message.set_to(fsm.peer.peer_id());
+    message.set_log_term(term);
+
+    let mut stale = reply.clone();
+    stale.session_id = Uuid::new_v4();
+    message.set_context(stale.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+    stale = reply.clone();
+    stale.epoch.set_conf_ver(stale.epoch.get_conf_ver() + 1);
+    message.set_context(stale.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+    stale = reply.clone();
+    stale.applied_index = last_index - 1;
+    message.set_context(stale.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+    message.set_context(reply.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+    message.set_log_term(term + 1);
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert!(fsm.peer.raft_group.raft.lead_transferee.is_none());
+
+    message.set_log_term(term);
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    assert_eq!(fsm.peer.raft_group.raft.lead_transferee, Some(2));
+    fsm.peer.raft_group.raft.msgs.clear();
+    // Neither duplicate replies nor the recovery tick may restart an active
+    // raft-rs transfer; otherwise a lost TimeoutNow could stall it forever.
+    fsm.peer.on_recovery_transfer_reply(&mut raft_ctx, &message);
+    fsm.peer.maybe_transfer_witness_leader(&raft_ctx.cfg);
+    assert!(fsm.peer.raft_group.raft.msgs.is_empty());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_region_disables_cold_for_full_voters() {
+    ::test_util::init_log_for_test();
+    let mut region = cold_test_region();
+    append_peer(&mut region, 2, 2);
+    region.mut_peers()[1].set_is_witness(true);
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
+    raft_ctx.cfg.cold_region.policy = ColdRegionPolicy::Enabled;
+    for role in [Follower, Leader] {
+        fsm.peer.raft_group.raft.r.state = role;
+        fsm.peer.saturate_election_elapsed();
+        fsm.refresh_cold_state(&raft_ctx);
+        assert_eq!(fsm.peer.cold_state(), ColdPeerState::Regular);
+    }
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }

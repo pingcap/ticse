@@ -104,13 +104,69 @@ pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
 /// initial request.
 pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 
-/// Contexts for the typed transfer used while a witness is the temporary
-/// Raft leader. The target reports durable log progress and the witness skips
-/// data-state fences before transferring leadership to a full voter.
+/// Wire tags for the witness recovery handshake. Legacy transfer responses are
+/// never accepted by a witness: they report KV apply rather than durable logs.
 pub(crate) const RECOVERY_TRANSFER_LEADER_REQUEST_CTX: &[u8] =
-    b"cse-recovery-transfer-leader-v1/request";
+    b"cse-recovery-transfer-leader-v2/request";
 pub(crate) const RECOVERY_TRANSFER_LEADER_REPLY_CTX: &[u8] =
-    b"cse-recovery-transfer-leader-v1/reply";
+    b"cse-recovery-transfer-leader-v2/reply";
+
+/// A term-local recovery probe. The request fixes the log and committed-entry
+/// fences; the reply echoes them and reports the target's independent progress.
+/// Epoch and session checks prevent an old reply from completing a new
+/// recovery.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RecoveryTransfer {
+    pub session_id: Uuid,
+    pub epoch: metapb::RegionEpoch,
+    pub last_index: u64,
+    pub commit_index: u64,
+    pub persisted_index: u64,
+    pub applied_index: u64,
+}
+
+impl RecoveryTransfer {
+    pub fn encode(&self, tag: &[u8]) -> bytes::Bytes {
+        let mut buf = bytes::BytesMut::with_capacity(tag.len() + 64);
+        buf.extend_from_slice(tag);
+        buf.extend_from_slice(self.session_id.as_bytes());
+        buf.put_u64_le(self.epoch.get_version());
+        buf.put_u64_le(self.epoch.get_conf_ver());
+        buf.put_u64_le(self.last_index);
+        buf.put_u64_le(self.commit_index);
+        buf.put_u64_le(self.persisted_index);
+        buf.put_u64_le(self.applied_index);
+        buf.freeze()
+    }
+
+    pub fn decode(mut data: &[u8], tag: &[u8]) -> Option<Self> {
+        data = data.strip_prefix(tag)?;
+        if data.len() != 64 {
+            return None;
+        }
+        let session_id = Uuid::from_slice(&data[..16]).ok()?;
+        data.advance(16);
+        let mut epoch = metapb::RegionEpoch::default();
+        epoch.set_version(data.get_u64_le());
+        epoch.set_conf_ver(data.get_u64_le());
+        Some(Self {
+            session_id,
+            epoch,
+            last_index: data.get_u64_le(),
+            commit_index: data.get_u64_le(),
+            persisted_index: data.get_u64_le(),
+            applied_index: data.get_u64_le(),
+        })
+    }
+}
+
+struct WitnessRecovery {
+    session_id: Uuid,
+    term: u64,
+    epoch: metapb::RegionEpoch,
+    target: u64,
+    last_probe: Option<StdInstant>,
+}
 
 // Keep full voters at raft-rs' default priority so a rolling upgrade does not
 // prefer upgraded full voters over otherwise equal older ones.
@@ -629,6 +685,8 @@ pub(crate) struct Peer {
 
     /// lead_transferee if the peer is in a leadership transferring.
     pub lead_transferee: u64,
+    // Allocated only while a witness leads; never restore leadership from disk.
+    witness_recovery: Option<Box<WitnessRecovery>>,
 
     /// Record the shard meta sequence at the time of last buckets splitting. If
     /// the meta sequence changed, buckets will be refreshed.
@@ -795,6 +853,7 @@ impl Peer {
             cmd_epoch_checker: Default::default(),
             need_campaign: false,
             lead_transferee: raft::INVALID_ID,
+            witness_recovery: None,
             last_bucket_update_meta_sequence: 0,
             buckets: None,
             bucket_version: 0,
@@ -2003,6 +2062,7 @@ impl Peer {
         let start = tikv_util::time::Instant::now_coarse();
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
+            self.witness_recovery = None;
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied
@@ -4327,6 +4387,11 @@ impl Peer {
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
+        // Recovery selects and probes its own target. PD or a manual transfer
+        // must not overwrite that target or restart raft-rs' transfer timeout.
+        if self.is_witness() {
+            return false;
+        }
         // Checks if safe to transfer leader.
         if self.raft_group.raft.has_pending_conf() {
             let pending_conf_index = self.raft_group.raft.pending_conf_index;
@@ -4353,11 +4418,6 @@ impl Peer {
         // log is always its current term. Not just set term because raft library
         // forbids setting it for MsgTransferLeader messages.
         msg.set_log_term(self.term());
-        if self.is_witness() {
-            msg.set_context(bytes::Bytes::from_static(
-                RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
-            ));
-        }
         self.raft_group.raft.msgs.push(msg);
         true
     }
@@ -4995,66 +5055,205 @@ impl Peer {
         Ok(Either::Left(propose_index))
     }
 
-    /// Responds to a pre-transfer MsgTransferLeader from the leader.
-    ///
-    /// This handles the initial "pre-transfer" phase where the leader checks
-    /// if this follower is ready to become the new leader. The response
-    /// Ordinary responses include `applied_index`. A typed witness-recovery
-    /// response includes the follower's durable Raft log index so the witness
-    /// can verify that the target full voter can take over without relying on
-    /// apply progress.
-    ///
-    /// Note: MsgTransferLeader is a raft message exchanged directly between
-    /// peers, NOT a raft log entry. It does not go through raft replication
-    /// or apply.
-    ///
-    /// This is different from `ack_transfer_leader_msg()` which responds to
-    /// AdminCmdType::TransferLeader (a raft command that goes through the log).
+    /// Drives witness-to-full-voter handoff without PD. Raft itself repairs the
+    /// follower's logs. Probe at heartbeat cadence and leave an active transfer
+    /// alone so raft-rs can finish it or time it out before the next attempt.
+    pub(crate) fn maybe_transfer_witness_leader(&mut self, cfg: &Config) {
+        if !self.is_witness() || !self.is_leader() {
+            self.witness_recovery = None;
+            return;
+        }
+        if self.raft_group.raft.lead_transferee.is_some()
+            || !self.has_applied_to_current_term()
+            || self.raft_group.raft.has_pending_conf()
+            || self.in_joint_state()
+            || self.is_splitting()
+            || self.is_merging()
+        {
+            return;
+        }
+        let last_index = self.get_store().last_index();
+        // Prefer the most advanced active full voter, with peer ID as a stable
+        // tie breaker. Learners and peers needing a snapshot cannot take over.
+        let target = self
+            .region()
+            .get_peers()
+            .iter()
+            .filter_map(|peer| {
+                if peer.get_is_witness() || peer.get_role() != PeerRole::Voter {
+                    return None;
+                }
+                let progress = self.raft_group.raft.prs().get(peer.get_id())?;
+                (progress.recent_active
+                    && progress.state != ProgressState::Snapshot
+                    && progress.matched >= last_index)
+                    .then_some((progress.matched, cmp::Reverse(peer.get_id())))
+            })
+            .max()
+            .map(|(_, id)| id.0);
+        let Some(target) = target else {
+            return;
+        };
+        let term = self.term();
+        let epoch = self.region().get_region_epoch().clone();
+        if self.witness_recovery.as_ref().is_none_or(|recovery| {
+            recovery.term != term || recovery.epoch != epoch || recovery.target != target
+        }) {
+            self.witness_recovery = Some(Box::new(WitnessRecovery {
+                session_id: Uuid::new_v4(),
+                term,
+                epoch: epoch.clone(),
+                target,
+                last_probe: None,
+            }));
+        }
+        let recovery = self.witness_recovery.as_mut().unwrap();
+        let interval = cfg.raft_base_tick_interval.0 * cfg.raft_heartbeat_ticks as u32;
+        if recovery
+            .last_probe
+            .is_some_and(|sent| sent.elapsed() < interval)
+        {
+            return;
+        }
+        recovery.last_probe = Some(StdInstant::now());
+        let probe = RecoveryTransfer {
+            session_id: recovery.session_id,
+            epoch,
+            last_index,
+            commit_index: self.raft_group.raft.raft_log.committed,
+            persisted_index: 0,
+            applied_index: 0,
+        };
+        self.raft_group.ping();
+        let mut msg = eraftpb::Message::default();
+        msg.set_msg_type(MessageType::MsgTransferLeader);
+        msg.set_from(self.peer_id());
+        msg.set_to(target);
+        msg.set_log_term(term);
+        msg.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX));
+        self.raft_group.raft.msgs.push(msg);
+    }
+
+    /// Reports both durable logs and ordered apply progress. The prototype
+    /// waits through the committed prefix, conservatively including KV
+    /// entries, so no committed configuration or topology command is left
+    /// unapplied at handoff.
+    pub(crate) fn execute_recovery_transfer(&mut self, msg: &eraftpb::Message) {
+        let Some(mut probe) =
+            RecoveryTransfer::decode(msg.get_context(), RECOVERY_TRANSFER_LEADER_REQUEST_CTX)
+        else {
+            return;
+        };
+        if self.is_witness()
+            || self.is_leader()
+            || msg.get_from() != self.leader_id()
+            || msg.get_log_term() != self.term()
+            || !self
+                .region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_id() == msg.get_from() && peer.get_is_witness())
+            || self.peer.get_role() != PeerRole::Voter
+            || &probe.epoch != self.region().get_region_epoch()
+            || !self.get_store().region_match_preprocessed()
+            || self.is_applying_snapshot()
+            || self.has_pending_snapshot()
+            || self.is_splitting()
+            || self.is_merging()
+            || self.raft_group.raft.has_pending_conf()
+        {
+            return;
+        }
+        probe.persisted_index = self.raft_group.raft.raft_log.persisted;
+        probe.applied_index = self.get_store().applied_index();
+        if probe.persisted_index < probe.last_index || probe.applied_index < probe.commit_index {
+            return;
+        }
+        let mut reply = eraftpb::Message::default();
+        reply.set_msg_type(MessageType::MsgTransferLeader);
+        reply.set_from(self.peer_id());
+        reply.set_to(msg.get_from());
+        reply.set_log_term(self.term());
+        reply.set_context(probe.encode(RECOVERY_TRANSFER_LEADER_REPLY_CTX));
+        self.raft_group.raft.msgs.push(reply);
+    }
+
+    /// Accepts only the current recovery target and term. Recheck against
+    /// current progress, since another control entry may have committed
+    /// after the probe.
+    pub(crate) fn on_recovery_transfer_reply(
+        &mut self,
+        ctx: &mut RaftContext,
+        msg: &eraftpb::Message,
+    ) {
+        let Some(reply) =
+            RecoveryTransfer::decode(msg.get_context(), RECOVERY_TRANSFER_LEADER_REPLY_CTX)
+        else {
+            return;
+        };
+        let Some(recovery) = self.witness_recovery.as_ref() else {
+            return;
+        };
+        if !self.is_leader()
+            || !self.is_witness()
+            || recovery.term != self.term()
+            || msg.get_log_term() != self.term()
+            || recovery.target != msg.get_from()
+            || recovery.session_id != reply.session_id
+            || recovery.epoch != reply.epoch
+            || &reply.epoch != self.region().get_region_epoch()
+            || self.raft_group.raft.lead_transferee.is_some()
+            || reply.applied_index < self.raft_group.raft.raft_log.committed
+            || self
+                .raft_group
+                .raft
+                .prs()
+                .get(msg.get_from())
+                .is_none_or(|progress| progress.matched < self.get_store().last_index())
+        {
+            return;
+        }
+        let Some(target) = self
+            .region()
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_id() == msg.get_from())
+            .cloned()
+        else {
+            return;
+        };
+        if target.get_role() != PeerRole::Voter || self.in_joint_state() {
+            return;
+        }
+        if self
+            .ready_to_transfer_leader(ctx, reply.persisted_index, &target, true)
+            .is_some()
+        {
+            return;
+        }
+        info!("witness transfers leadership to recovered full voter";
+            "tag" => self.tag(), "term" => self.term(), "target" => target.get_id(),
+            "persisted_index" => reply.persisted_index, "applied_index" => reply.applied_index);
+        self.transfer_leader(&target);
+    }
+
+    /// Responds to the ordinary pre-transfer handshake with KV apply progress.
     pub(crate) fn execute_transfer_leader(
         &mut self,
         _ctx: &mut RaftContext,
         msg: &eraftpb::Message,
     ) {
-        let recovery = msg.get_context() == RECOVERY_TRANSFER_LEADER_REQUEST_CTX;
-        let pending_snapshot =
-            self.get_store().is_applying_snapshot() || self.has_pending_snapshot();
-        let topology_change = recovery
-            && (self.is_splitting()
-                || self.is_merging()
-                || self.raft_group.raft.has_pending_conf());
-        if pending_snapshot
-            || msg.get_from() != self.leader_id()
-            || (recovery && self.is_witness())
-            || topology_change
-        {
-            info!(
-                "reject transferring leader";
-                "tag" => self.tag(),
-                "peer_id" => self.peer.get_id(),
-                "from" => msg.get_from(),
-                "pending_snapshot" => pending_snapshot,
-                "recovery" => recovery,
-                "topology_change" => topology_change,
-            );
+        let pending_snapshot = self.is_applying_snapshot() || self.has_pending_snapshot();
+        if pending_snapshot || msg.get_from() != self.leader_id() {
             return;
         }
-
-        let mut msg = eraftpb::Message::new();
-        msg.set_from(self.peer_id());
-        msg.set_to(self.leader_id());
-        msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
-        msg.set_index(if recovery {
-            self.raft_group.raft.raft_log.persisted
-        } else {
-            self.get_store().applied_index()
-        });
-        msg.set_log_term(self.term());
-        if recovery {
-            msg.set_context(bytes::Bytes::from_static(
-                RECOVERY_TRANSFER_LEADER_REPLY_CTX,
-            ));
-        }
-        self.raft_group.raft.msgs.push(msg);
+        let mut reply = eraftpb::Message::default();
+        reply.set_from(self.peer_id());
+        reply.set_to(self.leader_id());
+        reply.set_msg_type(MessageType::MsgTransferLeader);
+        reply.set_index(self.get_store().applied_index());
+        reply.set_log_term(self.term());
+        self.raft_group.raft.msgs.push(reply);
     }
 
     /// Return true to if the transfer leader request is accepted.
@@ -6064,6 +6263,34 @@ mod tests {
             ),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn test_recovery_transfer_wire_validation() {
+        let transfer = RecoveryTransfer {
+            session_id: Uuid::new_v4(),
+            epoch: metapb::RegionEpoch::default(),
+            last_index: 100,
+            commit_index: 90,
+            persisted_index: 100,
+            applied_index: 90,
+        };
+        for tag in [
+            RECOVERY_TRANSFER_LEADER_REQUEST_CTX,
+            RECOVERY_TRANSFER_LEADER_REPLY_CTX,
+        ] {
+            let encoded = transfer.encode(tag);
+            assert_eq!(
+                RecoveryTransfer::decode(&encoded, tag),
+                Some(transfer.clone())
+            );
+            assert!(RecoveryTransfer::decode(&encoded[..encoded.len() - 1], tag).is_none());
+            let mut invalid = encoded.to_vec();
+            invalid.push(0);
+            assert!(RecoveryTransfer::decode(&invalid, tag).is_none());
+        }
+        let request = transfer.encode(RECOVERY_TRANSFER_LEADER_REQUEST_CTX);
+        assert!(RecoveryTransfer::decode(&request, RECOVERY_TRANSFER_LEADER_REPLY_CTX).is_none());
     }
 
     #[test]
