@@ -182,6 +182,7 @@ fn acquire_shared_secondary(
     start_ts: TimeStamp,
     for_update_ts: TimeStamp,
 ) {
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let (_, primary_errors) = client
         .kv_pessimistic_lock(
             primary.to_vec().into(),

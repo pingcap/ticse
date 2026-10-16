@@ -958,11 +958,12 @@ fn test_txn_protocol_read_index_does_not_expose_shared_lock_wrapper() {
 #[test]
 fn test_txn_protocol_forwarding_uses_execution_node_policy() {
     test_util::init_log_for_test();
-    let node_ids = alloc_node_id_vec(2);
+    // Match PD's default three voters and preserve quorum during the restart.
+    let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, cfg| {
         cfg.pessimistic_txn.pipelined = false;
     });
-    cluster.wait_region_replicated(&[], 2);
+    cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
     let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
     client.split_keyspace(keyspace_id);
@@ -983,7 +984,7 @@ fn test_txn_protocol_forwarding_uses_execution_node_policy() {
     cluster.restart_node(forward_node, Duration::ZERO, false, |_, cfg| {
         cfg.storage.allow_legacy_shared_lock_declaration = true;
     });
-    cluster.wait_region_replicated(&[], 2);
+    cluster.wait_region_replicated(&[], 3);
 
     let start_version = prewrite_shared_holder(&mut client, &primary, &shared_key);
     let (ctx, _) = prepare_region_ctx(&mut client, &shared_key, TXN_PROTOCOL_VERSION_LEGACY);

@@ -21,7 +21,7 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_pd_client::PdClientExt;
-use tikv::config::TikvConfig;
+use tikv::{config::TikvConfig, storage::txn_protocol::TXN_PROTOCOL_VERSION_SHARED_LOCK};
 use tikv_util::{config::ReadableSize, info};
 
 use crate::cases::{i_to_key, i_to_keyspace_key, random_value_1kb};
@@ -322,6 +322,7 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
 
     let mut client = cluster.new_client();
     let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     client.split_keyspace(keyspace_id);
 
     let key = i_to_key(240);
@@ -434,6 +435,7 @@ fn test_shared_lock_logs_survive_compaction_and_restart() {
     cluster.wait_region_replicated(&key, 1);
 
     let mut restarted_client = cluster.new_client();
+    restarted_client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let start_ts_3 = restarted_client.get_ts();
     let for_update_ts_3 = restarted_client.get_ts();
     let (_results, key_errors) = restarted_client

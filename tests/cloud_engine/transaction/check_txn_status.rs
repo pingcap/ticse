@@ -30,6 +30,7 @@ fn acquire_shared_pessimistic_secondary(
     primary_key: &[u8],
     shared_key: &[u8],
 ) -> (TimeStamp, TimeStamp) {
+    client.set_txn_protocol_version(TXN_PROTOCOL_VERSION_SHARED_LOCK);
     let start_ts = client.get_ts();
     let for_update_ts = client.get_ts();
     let (_, key_errors) = client
