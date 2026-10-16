@@ -25,9 +25,7 @@ use tikv_util::defer;
 
 use crate::{
     restore::RestoreConfig,
-    restore_keyspace::{
-        BackupCluster, MetaIterator, SnapshotNoopRecovery, snapshot_restore_config,
-    },
+    restore_keyspace::{BackupCluster, MetaIterator, SnapshotNoopRecovery, replay_engine_config},
 };
 
 /// An outer key in a non-default keyspace.
@@ -99,7 +97,7 @@ impl SnapshotTestEnv {
                 .map(|cs| (cs.shard_id, cs.clone()))
                 .collect(),
         );
-        let config = snapshot_restore_config(&self.path.path().join("source"), &Default::default());
+        let config = replay_engine_config(&self.path.path().join("source"), &Default::default());
         let (engine, _sender, _receiver) = TikvServer::init_kv_engine(
             self.pd.clone(),
             &config,

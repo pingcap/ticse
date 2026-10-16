@@ -2384,11 +2384,11 @@ pub fn resolve_master_key(
     ))
 }
 
-/// Builds the temporary engine configuration shared by snapshot restoration
-/// and replay. The path belongs to one engine instance.
+/// Builds the temporary engine configuration for committed-log replay.
+/// The path belongs to one engine instance.
 /// Initialization also persists the configuration and sets process-wide panic
 /// and memory settings through `TikvServer::init_config`.
-pub fn snapshot_restore_config(path: &Path, security_conf: &SecurityConfig) -> TikvConfig {
+pub fn replay_engine_config(path: &Path, security_conf: &SecurityConfig) -> TikvConfig {
     // Use the server defaults expected by init_kv_engine and config validation.
     let mut config = TikvConfig::default();
     // Isolate this engine's cache files, LOCK, and persisted configuration from
@@ -2400,7 +2400,7 @@ pub fn snapshot_restore_config(path: &Path, security_conf: &SecurityConfig) -> T
     config.raft_store.raftdb_path = path.join("raft").to_str().unwrap().to_string();
     // init_kv_engine parses this directly, so the default empty string is
     // unusable. Match the remote worker's level for SSTs uploaded to DFS.
-    // TODO: Measure restore CPU cost and upload bytes at level 5 versus 3.
+    // TODO: Measure replay CPU cost and upload bytes at level 5 versus 3.
     config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
     // TODO: Verify the effect of this compactor limit; it maps to KVEngine's
     // num_compactors, but for_restore disables background compaction.
@@ -2422,7 +2422,7 @@ pub fn snapshot_restore_config(path: &Path, security_conf: &SecurityConfig) -> T
     // IA-ineligible files, including LOCK_CF SSTs, still load locally.
     config.kvengine.ia.force_ia = true;
     // Leave memory for replay memtables and non-IA caches.
-    // TODO: Validate the 5% memory-quota budget under concurrent restores;
+    // TODO: Validate the 5% memory-quota budget under concurrent replays;
     // this bounds each engine's IA memory queue independently.
     config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
     // Bound transient IA disk-cache growth alongside other worker data.
@@ -3335,7 +3335,25 @@ impl BackupCluster {
     }
 
     fn generate_store_config(&self, store_id: u64) -> TikvConfig {
-        snapshot_restore_config(&self.path.join(store_id.to_string()), &self.security_conf)
+        let (store_path, rf_engine_path) = (
+            self.path.join(store_id.to_string()),
+            self.path.join(store_id.to_string()).join("raft"),
+        );
+
+        let mut config = TikvConfig::default();
+        config.storage.data_dir = store_path.to_str().unwrap().to_string();
+        config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
+        config.dfs.zstd_compression_level = ZSTD_COMPRESSION_LEVEL.to_string();
+        config.rocksdb.max_background_jobs = 2;
+        config.rocksdb.max_sub_compactions = 1;
+        config.security = self.security_conf.clone();
+
+        config.rfengine.lightweight_backup = false;
+        config.kvengine.ia.force_ia = true;
+        config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
+        config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
+
+        TikvServer::init_config(config).get_current()
     }
 
     fn collect_keyspace_shards(

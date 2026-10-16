@@ -43,32 +43,6 @@ fn replay_flush_bytes() -> u64 {
     REPLAY_FLUSH_BYTES
 }
 
-/// One Region to replay from a committed-log initial_snapshot.
-pub struct CommittedLogReplayTarget {
-    region: metapb::Region,
-    shard: Arc<Shard>,
-    meta: ShardMeta,
-    exported_index: u64,
-}
-
-impl CommittedLogReplayTarget {
-    /// Creates a replay target whose shard has already loaded its
-    /// initial_snapshot.
-    pub fn new(
-        region: metapb::Region,
-        shard: Arc<Shard>,
-        meta: ShardMeta,
-        exported_index: u64,
-    ) -> Self {
-        Self {
-            region,
-            shard,
-            meta,
-            exported_index,
-        }
-    }
-}
-
 /// Applies finite batches of committed Raft entries to an initialized KVEngine.
 ///
 /// Duplicate indexes are skipped, while an index greater than the next
@@ -84,29 +58,34 @@ pub struct CommittedLogReplayer {
 impl CommittedLogReplayer {
     /// Creates a direct replayer for a shard that has already loaded its
     /// committed-log initial_snapshot.
-    pub fn new(engine: Engine, mut target: CommittedLogReplayTarget) -> kvengine::Result<Self> {
+    pub fn new(
+        engine: &Engine,
+        mut region: metapb::Region,
+        shard: Arc<Shard>,
+        meta: ShardMeta,
+        exported_index: u64,
+    ) -> kvengine::Result<Self> {
         let store_id = engine.get_engine_id();
-        let region_id = target.shard.id;
-        if target.region.get_id() != region_id
-            || target.region.get_region_epoch().get_version() != target.shard.ver
-            || target.meta.id != region_id
-            || target.meta.ver != target.shard.ver
+        let region_id = shard.id;
+        if region.get_id() != region_id
+            || region.get_region_epoch().get_version() != shard.ver
+            || meta.id != region_id
+            || meta.ver != shard.ver
         {
             return Err(kvengine::Error::ErrOpen(format!(
                 "committed-log replay target does not match shard {}:{}",
-                region_id, target.shard.ver
+                region_id, shard.ver
             )));
         }
-        let initial_snapshot_index = target.shard.get_write_sequence();
-        let initial_snapshot_term = target.shard.get_property(TERM_KEY).unwrap().get_u64_le();
-        let sequence =
-            CommittedLogReplaySequence::new(initial_snapshot_index, target.exported_index);
+        let initial_snapshot_index = shard.get_write_sequence();
+        let initial_snapshot_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
+        let sequence = CommittedLogReplaySequence::new(initial_snapshot_index, exported_index);
         let stats = CommittedLogReplayStats::new(
-            &target.region,
+            &region,
             store_id,
             initial_snapshot_index,
             initial_snapshot_term,
-            target.exported_index,
+            exported_index,
         );
         let stats = if sequence.is_complete() {
             stats.observe(0, 0);
@@ -114,16 +93,16 @@ impl CommittedLogReplayer {
         } else {
             Some(stats)
         };
-        let source_region = target.region.clone();
+        let source_region = region.clone();
         let mut peer = metapb::Peer::default();
         peer.set_id(region_id);
         peer.set_store_id(store_id);
-        target.region.set_peers(vec![peer].into());
+        region.set_peers(vec![peer].into());
         Ok(Self {
             region: CommittedLogReplayApplier {
-                shard: target.shard,
-                meta: target.meta,
-                region: Some(target.region),
+                shard,
+                meta,
+                region: Some(region),
                 store_id,
                 applier: None,
                 sequence,
@@ -135,11 +114,6 @@ impl CommittedLogReplayer {
             source_region,
             flushed_snapshot: None,
         })
-    }
-
-    /// Returns whether the Region reached its exported index.
-    pub fn is_complete(&self) -> bool {
-        self.region.sequence.is_complete()
     }
 
     fn region_id(&self) -> u64 {
@@ -404,9 +378,6 @@ impl CommittedLogReplayApplier {
     }
 
     fn flush(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
-        if self.applier.is_none() {
-            return Ok(());
-        }
         let span_id = self.stats.as_ref().unwrap().span_id;
         let start = Instant::now();
         info!("committed-log region flush started";
@@ -422,9 +393,7 @@ impl CommittedLogReplayApplier {
     }
 
     fn flush_inner(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
-        let Some(applier) = self.applier.as_mut() else {
-            return Ok(());
-        };
+        let applier = self.applier.as_mut().unwrap();
         let index = self.sequence.consumed_index;
         let mut write_batch = ctx.get_engine_wb(self.shard.id);
         write_batch.set_sequence(index);
@@ -451,21 +420,12 @@ impl CommittedLogReplayApplier {
     }
 
     fn finalize(&mut self, ctx: &mut ApplyContext) -> kvengine::Result<()> {
-        if self.stats.is_none() {
-            return Ok(());
-        }
-        let (written_bytes, written_keys) = self
-            .applier
-            .as_ref()
-            .map(|applier| (applier.metrics.written_bytes, applier.metrics.written_keys))
-            .unwrap_or_default();
         self.flush(ctx)?;
-        self.applier.take();
-        self.region.take();
+        let applier = self.applier.take().unwrap();
         self.stats
             .take()
             .unwrap()
-            .observe(written_bytes, written_keys);
+            .observe(applier.metrics.written_bytes, applier.metrics.written_keys);
         Ok(())
     }
 }
@@ -484,7 +444,7 @@ impl CommittedLogReplaySequence {
     }
 
     fn should_apply(&self, region_id: u64, index: u64) -> kvengine::Result<bool> {
-        if self.is_complete() || index > self.exported_index || index <= self.consumed_index {
+        if index > self.exported_index || index <= self.consumed_index {
             return Ok(false);
         }
         if index > self.consumed_index + 1 {
@@ -647,8 +607,9 @@ mod tests {
         region.set_peers(vec![peer].into());
         let mut meta = ShardMeta::new(engine.get_engine_id(), &test_engine::new_initial_cs(false));
         meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-        let target = CommittedLogReplayTarget::new(region, shard.clone(), meta, exported_index);
-        let replayer = CommittedLogReplayer::new(engine.clone(), target).unwrap();
+        let replayer =
+            CommittedLogReplayer::new(&engine, region, shard.clone(), meta, exported_index)
+                .unwrap();
         (test_engine, replayer, shard)
     }
 

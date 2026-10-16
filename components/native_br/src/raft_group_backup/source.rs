@@ -86,32 +86,38 @@ impl ReplayInput {
 }
 
 impl SegmentDownloader {
-    /// Captures the manifest's remaining Region segment ranges without I/O.
+    /// Validates and captures the manifest's remaining Region segment ranges
+    /// without I/O. Complete snapshots require no segment range.
     pub fn new(
         dfs: Arc<dyn Dfs>,
         meta: &CommittedLogBackupMeta,
         reporter: Arc<dyn ReportRestoreStepTrait>,
-    ) -> Self {
-        let region_segments = meta
-            .regions
-            .iter()
-            .filter_map(|region| {
-                let state = region.get_state();
-                if state.get_initial_snapshot().index >= state.exported_index {
-                    return None;
-                }
-                Some((
+    ) -> Result<Self> {
+        let mut region_segments = BTreeMap::new();
+        for region in &meta.regions {
+            let state = region.get_state();
+            if state.get_initial_snapshot().index >= state.exported_index {
+                continue;
+            }
+            if state.end_segment_id < state.base_segment_id {
+                return Err(committed_log_error(format!(
+                    "region {} has no segment for indexes {} through {}",
                     region.region_id,
-                    state.base_segment_id..=state.end_segment_id,
-                ))
-            })
-            .collect();
-        Self {
+                    state.get_initial_snapshot().index + 1,
+                    state.exported_index,
+                )));
+            }
+            region_segments.insert(
+                region.region_id,
+                state.base_segment_id..=state.end_segment_id,
+            );
+        }
+        Ok(Self {
             dfs,
             cluster_id: meta.cluster_id,
             region_segments,
             reporter,
-        }
+        })
     }
 
     /// Lists selected segment metadata keys in archive order without reading

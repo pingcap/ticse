@@ -517,16 +517,19 @@ requirements for the replay/restore boundary:
   restriction. Keyspace selection and coverage checks belong to the requested
   keyspace restore operation, while replay operates on individual Region epochs.
 - Replay exchanges `RegionExport` states, preserving source identities and
-  captured targets. `ReplaySession` owns replayer construction and snapshot
-  loading; callers submit batches, collect completions, and decide when their
-  goal is met. Its exported snapshot is frozen at the last successful flush,
-  separately from consumed progress. Final restore requires snapshots at or
-  beyond their same-epoch targets with required MVCC and transaction history.
-  Locks remain unresolved; split/merge dependency positions remain exact.
+  captured targets. `ReplaySession` starts empty; callers submit snapshot loads
+  for new Regions and replay batches through the same completion protocol,
+  then decide when their goal is met. Its exported snapshot is frozen at the
+  last successful flush, separately from consumed progress. Final restore
+  requires snapshots at or beyond their same-epoch targets with required MVCC
+  and transaction history. Locks remain unresolved; split/merge dependency
+  positions remain exact.
 - Cluster identity validation belongs exclusively to the top-level API. Replay
   tasks and snapshot wire representations carry operational state, without
   cluster/keyspace identity fields added solely for validation. Restore policy
   receives any required source identity through trusted runtime context.
+- Replay engine configuration requires separate validation; keep it independent
+  of the established restore engine configuration.
 
 Restore finishes replay in an independently owned temporary KVEngine, then
 loads the materialized snapshots into the keyspace pipeline
@@ -568,11 +571,11 @@ loads the materialized snapshots into the keyspace pipeline
   and are skipped, the exact next index is consumed, and a greater selected
   index fails as a hole. Completion also verifies that every Region reached its
   exported index.
-- `SegmentDownloader` owns segment source context and one Region selection
-  shared by listing and file reads. Download futures borrow this immutable
-  context; the driver owns their execution and shared file window. Apply still
-  resolves table and transaction-file references. Selection spans keyspace
-  groups by Region ID, and complete snapshots require no segment reads.
+- `SegmentDownloader` owns archive addressing, segment range validation, and
+  Region selection independently of Session execution. Download futures borrow
+  this immutable context; the driver owns their execution and shared file window.
+  Apply still resolves table and transaction-file references. Selection spans
+  keyspace groups by Region ID, and complete snapshots require no segment reads.
 - The source lists metadata keys once to establish progress totals, then uses
   the same list for archive-order downloads. One file window spans download,
   queued compressed blocks, and Region apply, so a slow Region also bounds

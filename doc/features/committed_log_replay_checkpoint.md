@@ -9,8 +9,9 @@
 当前第一版只在 replay 途中 flush, 不持久化 checkpoint. 每个 region 累计
 256 MiB 的 apply KV 写入量后, 在完整 entry 边界同步 flush; region 完成时也
 flush 尾部. Replay Applier 自己维护 metadata, 释放缓存的 snapshot 和 lock cache
-后复用 KVEngine 的 L0 flush, 保留源 Raft index 和 metadata sequence. 完成后把
-完整的内存 metadata 交回恢复流程. 失败仍从原始 initial_snapshot 重做.
+后复用 KVEngine 的 L0 flush, 保留源 Raft index 和 metadata sequence. 每次成功
+flush 后保存对应的 snapshot state, 由 Session 的持有者决定何时结束恢复.
+失败仍从原始 initial_snapshot 重做.
 
 这个阈值不包含预取, 解码, txn 文件和所有 region 的总内存, 单条 entry 也可能
 超过阈值, 因此它缓解 memtable 增长, 不提供进程级内存上限. 下文的 checkpoint
@@ -54,23 +55,15 @@ Replay 始终细化同一份 backup meta: 保留 `backup_ts`, Region identity �
 | A 完成后的 checkpoint | 100 / 100 | 20 / 70 |
 | Final output | 100 / 100 | 70 / 70 |
 
-以下为接口草案, 输入与输出直接使用现有 protobuf type:
-
-```rust
-pub async fn replay_backup(
-    meta: rfenginepb::CommittedLogBackupMeta,
-    context: ReplayContext,
-) -> Result<rfenginepb::CommittedLogBackupMeta>;
-
-impl BackupCluster {
-    pub fn from_snapshots(
-        snapshots: Vec<kvenginepb::ChangeSet>,
-        options: SnapshotRestoreOptions,
-    ) -> Result<Self>;
-}
-```
-
-`ReplayContext` 提供 log source, temporary engine, replay concurrency 和 checkpoint 发布所需的 runtime 资源. Source adapter 完成文件选择和 prefetch, 每个 entries stream 在对应 Region worker 上 polling 和 decoding. 任意 Region 集合使用相同的 replay API. Intermediate checkpoint 发布与最终返回共用 backup meta 的 serialization 和 loading 格式; 恢复直接以最近发布的 meta 再次调用 `replay_backup`.
+当前本地执行接口为 [`ReplaySession`](../../components/native_br/src/raft_group_backup/replay.rs).
+Session 从空状态开始, 持有者可以随时提交新 Region 的 `RegionExport` 加载任务,
+与 replay batch 共用 completion 协议. 加载完成后对应 Region 才接受 replay inputs,
+通过 `regions()` 读取 consumed progress 和最近一次成功 flush 的 export state.
+[`SegmentDownloader`](../../components/native_br/src/raft_group_backup/source.rs)
+独立负责 segment 寻址和文件读取; driver 控制 download futures 与 batch admission.
+每个 Region 独占其 replayer, 在有限 worker job 中完成 decoding 和 apply,
+按 FIFO 接续已提交的输入. EOF 与最终目标检查属于具体 restore operation.
+未来的 intermediate checkpoint 发布与最终输出继续共用 backup meta 的格式.
 
 每次 Region flush 和最后的 flush 共用 snapshot materialization. 在位置 `C` flush 完成并确认文件持久化后, 用新 snapshot 替换该 Region 的 `initial_snapshot`, 精确记录 consumed index/term, 同时保留 metadata sequence 的独立语义. 其余 Region 保持最近接受的状态. 对尚未完成的 Region, 保留从新 snapshot 到固定目标的有效 segment bounds, 并只保留 index 大于 `C` 的 log dependencies. Snapshot 本身引用的文件及 transaction references 由完整 snapshot payload 描述. 所有引用可持久恢复之后, 才能发布更新后的完整 backup meta.
 
@@ -78,7 +71,7 @@ impl BackupCluster {
 
 Snapshot 替换时保持 payload 与有效 segment lower bound 成对选择, 或保守保留输入中仍能定位剩余 tail 的 lower bound. Source exporter 的 `join_export_state` 用于汇总持续增长的 export progress, 会取更大的 `exported_index`. Backup checkpoint 更新保持已选定的目标, 只接受可用的恢复进度; 两者各自维护对应的语义.
 
-`SnapshotRestoreOptions` 属于 consumer 的 runtime context, 提供 source/target keyspace, restore cutoff, 已在 API 边界验证的 source identity, PD control 和 engine 资源. 当前 keyspace restore 从通用 backup meta 中选择所需 Region, 完成 replay 后由 adapter 解码各 state 的 snapshot 为完整 `ChangeSet`, 再交给 `BackupCluster` 加载并校验该 operation 的 coverage. ExportState 的 log bounds 和 dependencies 留在 backup/replay 层, cluster 只消费 snapshot. Snapshot 本身保留 unresolved locks, 后续沿用 lock resolution 和 restore pipeline.
+Consumer 的 runtime context 提供 source/target keyspace, restore cutoff, 已在 API 边界验证的 source identity, PD control 和 engine 资源. 当前 keyspace restore 从通用 backup meta 中选择所需 Region, 完成 replay 后由 adapter 解码各 state 的 snapshot 为完整 `ChangeSet`, 再交给 `BackupCluster` 加载并校验该 operation 的 coverage. ExportState 的 log bounds 和 dependencies 留在 backup/replay 层, cluster 只消费 snapshot. Snapshot 本身保留 unresolved locks, 后续沿用 lock resolution 和 restore pipeline.
 
 `S >= T` 的替代关系要求同一 Region epoch, 并保留 backup cutoff 所需的 MVCC 和 transaction history. 接受更晚的 snapshot 时仍保留原 backup 目标. Split/merge 的 Create 输入要求精确位置, 按下文的 task dependency 约束选择对应 snapshot.
 
