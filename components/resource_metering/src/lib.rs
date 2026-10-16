@@ -6,6 +6,7 @@
 #![feature(core_intrinsics)]
 
 use std::{
+    hash::{Hash, Hasher},
     intrinsics::unlikely,
     pin::Pin,
     sync::{
@@ -39,6 +40,7 @@ use tikv_util::{
     warn,
     worker::{Scheduler, Worker},
 };
+use xxhash_rust::xxh3::Xxh3;
 
 mod collector;
 mod config;
@@ -339,30 +341,79 @@ impl<T: futures::Stream> futures::Stream for InTags<T> {
 /// This structure is the actual internal data of [ResourceMeteringTag], and all
 /// internal data comes from the request's [Context] and the request itself.
 ///
+/// Range identity uses a cached 128-bit fingerprint instead of comparing all
+/// keys on every aggregation. Fingerprint collisions can merge range
+/// statistics. Fields are immutable outside this crate so the cached hashes
+/// stay valid.
+///
 /// [Context]: kvproto::kvrpcpb::Context
-#[derive(Debug, Default, Eq, PartialEq, Clone, Hash)]
+#[derive(Debug, Clone)]
 pub struct TagInfos {
-    pub store_id: u64,
-    pub region_id: u64,
-    pub peer_id: u64,
+    store_id: u64,
+    region_id: u64,
+    peer_id: u64,
     /// Raw outer-key spans for read requests. Non-empty `(k, k)` represents an
     /// exact point. Other pairs represent forward `[start, end)` ranges, with
     /// an empty end meaning unbounded. `(empty, empty)` retains the unbounded
     /// range meaning, so an API v1 empty-key point is indistinguishable here.
-    pub raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
-    pub extra_attachment: Arc<Vec<u8>>,
+    raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    extra_attachment: Arc<Vec<u8>>,
+    ranges_hash: u128,
+    tag_hash: u64,
 }
 
 impl TagInfos {
-    pub fn from_rpc_context(context: &kvproto::kvrpcpb::Context) -> Self {
-        let peer = context.get_peer();
+    /// Creates immutable tag information and hashes its payload once.
+    pub fn new(
+        store_id: u64,
+        region_id: u64,
+        peer_id: u64,
+        raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
+        extra_attachment: Arc<Vec<u8>>,
+    ) -> Self {
+        let mut hasher = Xxh3::new();
+        raw_key_ranges.hash(&mut hasher);
+        let ranges_hash = hasher.digest128();
+        let mut hasher = Xxh3::new();
+        (store_id, region_id, peer_id, ranges_hash, &extra_attachment).hash(&mut hasher);
         Self {
-            store_id: peer.get_store_id(),
-            peer_id: peer.get_id(),
-            region_id: context.get_region_id(),
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
+            store_id,
+            region_id,
+            peer_id,
+            raw_key_ranges,
+            extra_attachment,
+            ranges_hash,
+            tag_hash: hasher.finish(),
         }
+    }
+
+    /// Returns the store associated with this tag.
+    pub fn store_id(&self) -> u64 {
+        self.store_id
+    }
+
+    /// Returns the region associated with this tag.
+    pub fn region_id(&self) -> u64 {
+        self.region_id
+    }
+
+    /// Returns the peer associated with this tag.
+    pub fn peer_id(&self) -> u64 {
+        self.peer_id
+    }
+
+    /// Returns the original ranges retained for hot-range statistics.
+    pub fn raw_key_ranges(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.raw_key_ranges
+    }
+
+    /// Returns the resource group tag retained for reporting.
+    pub fn extra_attachment(&self) -> &Arc<Vec<u8>> {
+        &self.extra_attachment
+    }
+
+    pub fn from_rpc_context(context: &kvproto::kvrpcpb::Context) -> Self {
+        Self::from_rpc_context_with_key_ranges(context, vec![])
     }
 
     /// Creates tag information with raw outer key ranges for a read request.
@@ -371,13 +422,37 @@ impl TagInfos {
         raw_key_ranges: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Self {
         let peer = context.get_peer();
-        Self {
-            store_id: peer.get_store_id(),
-            peer_id: peer.get_id(),
-            region_id: context.get_region_id(),
+        Self::new(
+            peer.get_store_id(),
+            context.get_region_id(),
+            peer.get_id(),
             raw_key_ranges,
-            extra_attachment: Arc::new(Vec::from(context.get_resource_group_tag())),
-        }
+            Arc::new(Vec::from(context.get_resource_group_tag())),
+        )
+    }
+}
+
+impl Default for TagInfos {
+    fn default() -> Self {
+        Self::new(0, 0, 0, vec![], Arc::new(vec![]))
+    }
+}
+
+impl PartialEq for TagInfos {
+    fn eq(&self, other: &Self) -> bool {
+        self.ranges_hash == other.ranges_hash
+            && self.store_id == other.store_id
+            && self.region_id == other.region_id
+            && self.peer_id == other.peer_id
+            && self.extra_attachment == other.extra_attachment
+    }
+}
+
+impl Eq for TagInfos {}
+
+impl Hash for TagInfos {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tag_hash.hash(state);
     }
 }
 
@@ -392,19 +467,126 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_tag_infos_range_identity() {
+        let ranges = vec![(vec![b'a'; 10_000], vec![b'b'; 10_000]); 100];
+        let tag = Arc::new(TagInfos::new(
+            1,
+            2,
+            3,
+            ranges.clone(),
+            Arc::new(b"tag".to_vec()),
+        ));
+        let same = Arc::new(TagInfos::new(
+            1,
+            2,
+            3,
+            ranges.clone(),
+            Arc::new(b"tag".to_vec()),
+        ));
+        assert!(!Arc::ptr_eq(&tag, &same));
+        assert_eq!(tag, same);
+        let mut records = collections::HashMap::default();
+        records.insert(tag, 1);
+        assert_eq!(records.insert(same.clone(), 2), Some(1));
+        for different in [
+            TagInfos::new(4, 2, 3, ranges.clone(), Arc::new(b"tag".to_vec())),
+            TagInfos::new(1, 4, 3, ranges.clone(), Arc::new(b"tag".to_vec())),
+            TagInfos::new(1, 2, 4, ranges.clone(), Arc::new(b"tag".to_vec())),
+            TagInfos::new(1, 2, 3, ranges, Arc::new(b"other".to_vec())),
+        ] {
+            assert_ne!(*same, different);
+            assert!(records.insert(Arc::new(different), 3).is_none());
+        }
+        assert_eq!(records.len(), 5);
+        assert_eq!(
+            TagInfos::default(),
+            TagInfos::from_rpc_context(&Default::default())
+        );
+    }
+
+    #[test]
+    fn test_tag_infos_range_hash_preserves_boundaries() {
+        let ranges = [
+            vec![],
+            vec![(vec![], vec![])],
+            vec![(b"ab".to_vec(), b"c".to_vec())],
+            vec![(b"a".to_vec(), b"bc".to_vec())],
+            vec![
+                (b"a".to_vec(), b"b".to_vec()),
+                (b"c".to_vec(), b"d".to_vec()),
+            ],
+            vec![
+                (b"c".to_vec(), b"d".to_vec()),
+                (b"a".to_vec(), b"b".to_vec()),
+            ],
+        ];
+        let mut records = collections::HashMap::default();
+        for range in ranges {
+            let tag = TagInfos::new(1, 2, 3, range, Arc::default());
+            assert!(records.insert(tag, ()).is_none());
+        }
+        assert_eq!(records.len(), 6);
+    }
+
+    #[test]
+    fn test_tag_infos_eq_uses_full_fingerprint() {
+        let tag = TagInfos::default();
+        let mut same_fingerprint = tag.clone();
+        // Simulate a fingerprint collision: equality deliberately ignores the
+        // original ranges and accepts the cached range identity.
+        same_fingerprint.raw_key_ranges = vec![(b"a".to_vec(), b"b".to_vec())];
+        assert_eq!(tag, same_fingerprint);
+
+        let mut records = collections::HashMap::default();
+        records.insert(tag.clone(), ());
+        for bit in [0, 64] {
+            let mut different = tag.clone();
+            // Keep the map hash identical to force Eq to distinguish both
+            // halves of the 128-bit fingerprint.
+            different.ranges_hash ^= 1u128 << bit;
+            assert_ne!(tag, different);
+            assert!(records.insert(different, ()).is_none());
+        }
+        assert_eq!(records.len(), 3);
+    }
+
+    #[test]
+    fn test_tag_infos_hash_only_reads_cache() {
+        #[derive(Default)]
+        struct BytesHashed(usize);
+
+        impl Hasher for BytesHashed {
+            fn finish(&self) -> u64 {
+                0
+            }
+
+            fn write(&mut self, bytes: &[u8]) {
+                self.0 += bytes.len();
+            }
+        }
+
+        let tag = TagInfos::new(
+            1,
+            2,
+            3,
+            vec![(vec![b'a'; 10_000], vec![b'b'; 10_000]); 100],
+            Arc::new(vec![b't'; 10_000]),
+        );
+        for tag in [TagInfos::default(), tag] {
+            let mut hasher = BytesHashed::default();
+            tag.hash(&mut hasher);
+            assert_eq!(hasher.0, size_of::<u64>());
+        }
+    }
+
+    #[test]
     fn test_attach() {
         // Use a thread created by ourself. If we use unit test thread directly,
         // the test results may be affected by parallel testing.
         std::thread::spawn(|| {
             let resource_tag_factory = ResourceTagFactory::new_for_test();
             let tag = ResourceMeteringTag {
-                infos: Arc::new(TagInfos {
-                    store_id: 1,
-                    region_id: 2,
-                    peer_id: 3,
-                    raw_key_ranges: vec![],
-                    extra_attachment: Arc::new(b"12345".to_vec()),
-                }),
+                infos: Arc::new(TagInfos::new(1, 2, 3, vec![], Arc::new(b"12345".to_vec()))),
                 resource_tag_factory,
             };
             {
@@ -436,13 +618,13 @@ mod tests {
         std::thread::spawn(|| {
             let resource_tag_factory = ResourceTagFactory::new_for_test();
             let tag = ResourceMeteringTag {
-                infos: Arc::new(TagInfos {
-                    store_id: 1,
-                    region_id: 2,
-                    peer_id: 3,
-                    raw_key_ranges: vec![],
-                    extra_attachment: Arc::new(b"block-read-only".to_vec()),
-                }),
+                infos: Arc::new(TagInfos::new(
+                    1,
+                    2,
+                    3,
+                    vec![],
+                    Arc::new(b"block-read-only".to_vec()),
+                )),
                 resource_tag_factory,
             };
 

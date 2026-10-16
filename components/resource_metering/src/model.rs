@@ -1092,27 +1092,9 @@ mod tests {
 
     #[test]
     fn test_records() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"a".to_vec())));
+        let tag2 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"b".to_vec())));
+        let tag3 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"c".to_vec())));
         let mut records = Records::default();
         let mut raw_map = HashMap::default();
         raw_map.insert(
@@ -1316,27 +1298,9 @@ mod tests {
 
     #[test]
     fn test_raw_records_agg_and_top_k() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"a".to_vec())));
+        let tag2 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"b".to_vec())));
+        let tag3 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"c".to_vec())));
         let mut records = HashMap::default();
         records.insert(
             tag1,
@@ -1423,27 +1387,9 @@ mod tests {
     // Issue: https://github.com/tikv/tikv/issues/12234
     #[test]
     fn test_issue_12234() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"a".to_vec())));
+        let tag2 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"b".to_vec())));
+        let tag3 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"c".to_vec())));
 
         // Keep cpu_time same for all tags.
         let mut raw_records = RawRecords {
@@ -1511,51 +1457,15 @@ mod tests {
 
     #[test]
     fn test_raw_records_agg() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"a".to_vec())));
+        let tag2 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"b".to_vec())));
+        let tag3 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"c".to_vec())));
         // tag4's extra tag is equal to tag1's
-        let tag4 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 2,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag4 = Arc::new(TagInfos::new(0, 2, 0, vec![], Arc::new(b"a".to_vec())));
         // tag5's extra tag is equal to tag1's
-        let tag5 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 3,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag5 = Arc::new(TagInfos::new(0, 3, 0, vec![], Arc::new(b"a".to_vec())));
         // tag6's extra tag is equal to tag2's
-        let tag6 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 5,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
+        let tag6 = Arc::new(TagInfos::new(0, 5, 0, vec![], Arc::new(b"b".to_vec())));
         let mut records = HashMap::default();
         records.insert(
             tag1.clone(),
@@ -1692,51 +1602,15 @@ mod tests {
 
     #[test]
     fn test_raw_records_agg_by_region() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 2,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 3,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(0, 1, 0, vec![], Arc::new(b"a".to_vec())));
+        let tag2 = Arc::new(TagInfos::new(0, 2, 0, vec![], Arc::new(b"b".to_vec())));
+        let tag3 = Arc::new(TagInfos::new(0, 3, 0, vec![], Arc::new(b"c".to_vec())));
         // tag4's region_id is equal to tag1's
-        let tag4 = Arc::new(TagInfos {
-            store_id: 1,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag4 = Arc::new(TagInfos::new(1, 1, 0, vec![], Arc::new(b"a".to_vec())));
         // tag5's region_id is equal to tag1's
-        let tag5 = Arc::new(TagInfos {
-            store_id: 2,
-            region_id: 1,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
+        let tag5 = Arc::new(TagInfos::new(2, 1, 0, vec![], Arc::new(b"a".to_vec())));
         // tag6's region_id is equal to tag2's
-        let tag6 = Arc::new(TagInfos {
-            store_id: 3,
-            region_id: 2,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
+        let tag6 = Arc::new(TagInfos::new(3, 2, 0, vec![], Arc::new(b"b".to_vec())));
         let mut records = HashMap::default();
         records.insert(
             tag1.clone(),
@@ -1858,27 +1732,9 @@ mod tests {
 
     #[test]
     fn test_pick_top_k_cpu_network_io() {
-        let tag1 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"a".to_vec()),
-        });
-        let tag2 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"b".to_vec()),
-        });
-        let tag3 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"c".to_vec()),
-        });
+        let tag1 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"a".to_vec())));
+        let tag2 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"b".to_vec())));
+        let tag3 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"c".to_vec())));
         let mut records = HashMap::default();
         // tag1 largest network
         records.insert(
@@ -1942,20 +1798,8 @@ mod tests {
         assert_eq!(others.cpu_time, 0);
 
         // With unpicked tags
-        let tag4 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"d".to_vec()),
-        });
-        let tag5 = Arc::new(TagInfos {
-            store_id: 0,
-            region_id: 0,
-            peer_id: 0,
-            raw_key_ranges: vec![],
-            extra_attachment: Arc::new(b"ad".to_vec()),
-        });
+        let tag4 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"d".to_vec())));
+        let tag5 = Arc::new(TagInfos::new(0, 0, 0, vec![], Arc::new(b"ad".to_vec())));
         let mut records = rs.records.clone();
         // tag4 won't be picked
         records.insert(
