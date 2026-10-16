@@ -1122,18 +1122,19 @@ Recover handler overview.
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
 - `CommittedLogReplayer` is a separate fail-closed path for native BR. It
-  accepts streamed entries after initial_snapshot shards are loaded directly into
+  accepts finite entry batches after initial_snapshot shards are loaded into
   KVEngine, enforces gap-free per-Region index order, replays only logical
   changes, and owns the replay-side shard metadata. At entry boundaries it
   flushes each 256 MiB of applied KV writes and each completed Region's tail,
   releasing cached snapshots and locks first. Flush preserves source sequences;
   final metadata includes lock-only transaction-file references even when no
   SST was flushed. Consumed Raft progress can exceed the data sequence after
-  empty or property-only entries; native BR records that progress separately
-  when materializing its replay output, without publishing a checkpoint.
-  `replay_committed_logs` runs each Region's ordered stream in one YATP task
-  across files, verifies completion at EOF, and returns metadata. It owns the
-  pool lifetime and reuses one `ApplyContext` per worker.
+  empty or property-only entries. Each successful flush freezes an exportable
+  snapshot before later entries mutate metadata. Source Region identity stays
+  in this snapshot while apply uses synthetic peers. The native BR session owns
+  each replayer exclusively, transferring it to a finite worker job and back.
+  `CommittedLogReplayPool` reuses one scratch `ApplyContext` per worker and joins
+  workers on drop; the session's caller owns admission and completion policy.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

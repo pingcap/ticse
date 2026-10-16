@@ -105,6 +105,7 @@ pub fn restore_keyspace_from_committed_log(
         .iter()
         .map(|region| {
             rfstore::store::peer_storage::decode_snap_data(
+                // TODO: 这一步必须检查确认所有的 snapshot data 都已经到 exprted_index。
                 &region.get_state().get_initial_snapshot().snapshot_data,
             )
             .map(|(_, snapshot)| snapshot)

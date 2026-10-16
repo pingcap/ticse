@@ -1,19 +1,18 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cell::RefCell, sync::Arc};
+use std::{cell::RefCell, future::Future, sync::Arc};
 
 use bytes::Buf;
-use futures::{Stream, TryStreamExt, future::try_join_all};
 use kvengine::{Engine, Shard, ShardMeta};
 use kvenginepb::ChangeSet;
 use kvproto::metapb;
 use protobuf::Message;
 use raft_proto::eraftpb;
+use rfenginepb::InitialSnapshot;
 use slog_global::info;
 use tikv_util::{
-    defer,
     time::Instant,
-    yatp_pool::{DefaultTicker, YatpPoolBuilder},
+    yatp_pool::{DefaultTicker, FuturePool, YatpPoolBuilder},
 };
 use trace_event::types::TraceContext;
 
@@ -25,6 +24,7 @@ use crate::store::{
         NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES,
         NATIVE_BR_COMMITTED_LOG_REGION_REPLAY_DURATION_SECONDS,
     },
+    peer_storage::encode_snap_data,
     raft_group_backup::exporting,
     recovery_log::{prepare_txn_file_ref, recover_change_set},
     rlog,
@@ -69,7 +69,7 @@ impl CommittedLogReplayTarget {
     }
 }
 
-/// Streams committed Raft entries directly into an initialized KVEngine.
+/// Applies finite batches of committed Raft entries to an initialized KVEngine.
 ///
 /// Duplicate indexes are skipped, while an index greater than the next
 /// expected index fails as a hole. Every selected index is consumed even when
@@ -77,12 +77,14 @@ impl CommittedLogReplayTarget {
 pub struct CommittedLogReplayer {
     region: CommittedLogReplayApplier,
     flush_bytes: u64,
+    source_region: metapb::Region,
+    flushed_snapshot: Option<InitialSnapshot>,
 }
 
 impl CommittedLogReplayer {
     /// Creates a direct replayer for a shard that has already loaded its
     /// committed-log initial_snapshot.
-    pub fn new(engine: Engine, target: CommittedLogReplayTarget) -> kvengine::Result<Self> {
+    pub fn new(engine: Engine, mut target: CommittedLogReplayTarget) -> kvengine::Result<Self> {
         let store_id = engine.get_engine_id();
         let region_id = target.shard.id;
         if target.region.get_id() != region_id
@@ -112,6 +114,11 @@ impl CommittedLogReplayer {
         } else {
             Some(stats)
         };
+        let source_region = target.region.clone();
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(store_id);
+        target.region.set_peers(vec![peer].into());
         Ok(Self {
             region: CommittedLogReplayApplier {
                 shard: target.shard,
@@ -125,6 +132,8 @@ impl CommittedLogReplayer {
                 stats,
             },
             flush_bytes: replay_flush_bytes(),
+            source_region,
+            flushed_snapshot: None,
         })
     }
 
@@ -137,20 +146,27 @@ impl CommittedLogReplayer {
         self.region.shard.id
     }
 
-    async fn run(
-        mut self,
-        batches: impl Stream<Item = kvengine::Result<Vec<eraftpb::Entry>>>,
-    ) -> kvengine::Result<ShardMeta> {
-        futures::pin_mut!(batches);
-        while let Some(entries) = batches.try_next().await? {
-            tikv_util::set_current_region(self.region_id());
-            for entry in entries {
-                self.replay_entry(&entry)?;
-            }
-            yatp::task::future::reschedule().await;
-        }
+    /// Applies one finite batch on a committed-log replay pool worker.
+    /// Includes the existing synchronous flushes and retains ownership on
+    /// error.
+    pub fn replay_entries(&mut self, entries: Vec<eraftpb::Entry>) -> kvengine::Result<()> {
         tikv_util::set_current_region(self.region_id());
-        self.finish()
+        for entry in entries {
+            self.replay_entry(&entry)?;
+        }
+        Ok(())
+    }
+
+    /// Returns the consumed Raft position, including entries without KV writes.
+    pub fn consumed_index(&self) -> u64 {
+        self.region.sequence.consumed_index
+    }
+
+    /// Takes the latest snapshot produced by a successful flush since the last
+    /// call. The snapshot is frozen before subsequent entries can mutate
+    /// metadata.
+    pub fn take_flushed_snapshot(&mut self) -> Option<InitialSnapshot> {
+        self.flushed_snapshot.take()
     }
 
     fn replay_entry(&mut self, entry: &eraftpb::Entry) -> kvengine::Result<()> {
@@ -167,16 +183,15 @@ impl CommittedLogReplayer {
                     >= self.flush_bytes
             }) {
                 self.region.flush(ctx)?;
+            } else {
+                return Ok(());
             }
+            let mut snapshot = InitialSnapshot::default();
+            snapshot.index = self.consumed_index();
+            snapshot.snapshot_data =
+                encode_snap_data(&self.source_region, &self.region.meta.to_change_set()).to_vec();
+            self.flushed_snapshot = Some(snapshot);
             Ok(())
-        })
-    }
-
-    fn finish(mut self) -> kvengine::Result<ShardMeta> {
-        with_replay_context(|ctx| {
-            self.region.sequence.ensure_complete(self.region.shard.id)?;
-            self.region.finalize(ctx)?;
-            Ok(self.region.meta)
         })
     }
 }
@@ -208,36 +223,52 @@ fn destroy_replay_context() {
     });
 }
 
-/// Replays each Region's ordered stream in one YATP task. Workers reuse their
-/// apply contexts; EOF verifies each target index before returning metadata.
-/// Input streams are polled on the worker, allowing deferred decoding there.
-/// Dropping this future shuts down the pool and cancels pending tasks.
-pub async fn replay_committed_logs<S>(
-    engine: Engine,
-    concurrency: usize,
-    regions: impl IntoIterator<Item = (CommittedLogReplayer, S)>,
-) -> kvengine::Result<Vec<ShardMeta>>
-where
-    S: Stream<Item = kvengine::Result<Vec<eraftpb::Entry>>> + Send + 'static,
-{
-    let concurrency = concurrency.max(1);
-    let pool = YatpPoolBuilder::new(DefaultTicker)
-        .name_prefix("committed-log-replay")
-        .stack_size(10 << 20)
-        .thread_count(1, concurrency, concurrency)
-        .after_start(move || init_replay_context(engine.clone()))
-        .before_stop(destroy_replay_context)
-        .build_future_pool();
-    defer!(pool.shutdown());
-    try_join_all(regions.into_iter().map(|(replay, batches)| async {
-        let handle = pool
-            .spawn_handle(replay.run(batches))
+/// Owns workers initialized with the replay engine's apply context. Dropping
+/// the pool cancels queued work and joins workers before replay resources drop.
+pub struct CommittedLogReplayPool {
+    pool: FuturePool,
+}
+
+impl CommittedLogReplayPool {
+    /// Creates the workers used for snapshot loading, decoding, and replay.
+    pub fn new(engine: Engine, concurrency: usize) -> Self {
+        let concurrency = concurrency.max(1);
+        let pool = YatpPoolBuilder::new(DefaultTicker)
+            .name_prefix("committed-log-replay")
+            .stack_size(10 << 20)
+            .thread_count(1, concurrency, concurrency)
+            .after_start(move || init_replay_context(engine.clone()))
+            .before_stop(destroy_replay_context)
+            .build_future_pool();
+        Self { pool }
+    }
+
+    /// Submits finite work and returns its result. Dropping the result future
+    /// leaves the work owned by this pool until it completes or the pool drops.
+    pub fn spawn<F>(
+        &self,
+        work: F,
+    ) -> kvengine::Result<impl Future<Output = kvengine::Result<F::Output>> + Send + use<F>>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send,
+    {
+        let handle = self
+            .pool
+            .spawn_handle(work)
             .map_err(|err| kvengine::Error::Other(Box::new(err)))?;
-        handle
-            .await
-            .map_err(|err| kvengine::Error::Other(Box::new(err)))?
-    }))
-    .await
+        Ok(async move {
+            handle
+                .await
+                .map_err(|err| kvengine::Error::Other(Box::new(err)))
+        })
+    }
+}
+
+impl Drop for CommittedLogReplayPool {
+    fn drop(&mut self) {
+        self.pool.shutdown();
+    }
 }
 
 /// Owns one Region's logical metadata and synchronous physical flushes while
@@ -269,7 +300,7 @@ impl CommittedLogReplayApplier {
 
         if self.applier.is_none() {
             let snap = self.shard.try_new_snap_access()?;
-            let apply_state = RaftApplyState::new(self.sequence.next_index - 1, self.final_term);
+            let apply_state = RaftApplyState::new(self.sequence.consumed_index, self.final_term);
             self.applier = Some(Applier::new_for_recover(
                 self.store_id,
                 self.region.take().unwrap(),
@@ -380,11 +411,7 @@ impl CommittedLogReplayApplier {
         let start = Instant::now();
         info!("committed-log region flush started";
             "span_id" => format_args!("r{span_id:016x}"),
-            "index" => if self.sequence.is_complete() {
-                self.sequence.exported_index
-            } else {
-                self.sequence.next_index - 1
-            },
+            "index" => self.sequence.consumed_index,
             "final" => self.sequence.is_complete());
         let result = self.flush_inner(ctx);
         info!("committed-log region flush finished";
@@ -398,11 +425,7 @@ impl CommittedLogReplayApplier {
         let Some(applier) = self.applier.as_mut() else {
             return Ok(());
         };
-        let index = if self.sequence.is_complete() {
-            self.sequence.exported_index
-        } else {
-            self.sequence.next_index - 1
-        };
+        let index = self.sequence.consumed_index;
         let mut write_batch = ctx.get_engine_wb(self.shard.id);
         write_batch.set_sequence(index);
         write_batch.set_property(TERM_KEY, &self.final_term.to_le_bytes());
@@ -448,53 +471,39 @@ impl CommittedLogReplayApplier {
 }
 
 struct CommittedLogReplaySequence {
-    next_index: u64,
+    consumed_index: u64,
     exported_index: u64,
-    complete: bool,
 }
 
 impl CommittedLogReplaySequence {
     fn new(initial_snapshot_index: u64, exported_index: u64) -> Self {
         Self {
-            next_index: initial_snapshot_index.saturating_add(1),
+            consumed_index: initial_snapshot_index,
             exported_index,
-            complete: initial_snapshot_index >= exported_index,
         }
     }
 
     fn should_apply(&self, region_id: u64, index: u64) -> kvengine::Result<bool> {
-        if self.complete || index > self.exported_index || index < self.next_index {
+        if self.is_complete() || index > self.exported_index || index <= self.consumed_index {
             return Ok(false);
         }
-        if index > self.next_index {
+        if index > self.consumed_index + 1 {
             return Err(kvengine::Error::ErrOpen(format!(
                 "committed-log Region {} has an index hole: expected {}, got {}",
-                region_id, self.next_index, index
+                region_id,
+                self.consumed_index + 1,
+                index
             )));
         }
         Ok(true)
     }
 
     fn advance(&mut self) {
-        if self.next_index == self.exported_index {
-            self.complete = true;
-            return;
-        }
-        self.next_index += 1;
+        self.consumed_index += 1;
     }
 
     fn is_complete(&self) -> bool {
-        self.complete
-    }
-
-    fn ensure_complete(&self, region_id: u64) -> kvengine::Result<()> {
-        if self.is_complete() {
-            return Ok(());
-        }
-        Err(kvengine::Error::ErrOpen(format!(
-            "committed-log Region {} is incomplete: expected index {}, exported index {}",
-            region_id, self.next_index, self.exported_index
-        )))
+        self.consumed_index >= self.exported_index
     }
 }
 
@@ -603,6 +612,7 @@ mod tests {
     use kvengine::test_engine;
 
     use super::*;
+    use crate::store::peer_storage::decode_snap_data;
 
     struct ReplayContextGuard;
 
@@ -706,7 +716,10 @@ mod tests {
             for entry in &history[1..] {
                 replayer.replay_entry(entry).unwrap();
             }
-            let snapshot = replayer.finish().unwrap().to_change_set();
+            let exported = replayer.take_flushed_snapshot().unwrap();
+            assert_eq!(exported.index, 6);
+            let (_, snapshot) = decode_snap_data(&exported.snapshot_data).unwrap();
+            drop(replayer);
             let dfs = engine.get_dfs().clone();
             let master_key = engine.get_master_key();
             drop(shard);

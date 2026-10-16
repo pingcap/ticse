@@ -3,18 +3,10 @@
 use std::sync::Arc;
 
 use rfenginepb::RaftEntrySegmentDataFile;
-use rfstore::store::raft_group_backup::format::RaftEntrySegmentBlock;
 use slog_global::info;
 use tikv_util::time::Instant;
 
 use crate::restore_keyspace::ReportRestoreStepTrait;
-
-/// Compressed blocks from one downloaded data file.
-pub(super) struct ReplayBatch {
-    pub blocks: Vec<RaftEntrySegmentBlock>,
-    pub trace: SegmentObjectTrace,
-    pub segment_trace: Arc<SegmentObjectTrace>,
-}
 
 /// Traces an object's lifetime. Releasing a segment's last reference advances
 /// the reporter's progress; replay errors are handled by the caller.

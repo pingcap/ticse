@@ -1,26 +1,26 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    future::Future,
+    sync::Arc,
+};
 
 use cloud_encryption::MasterKey;
 use cloud_server::TikvServer;
 use file_system::{IoRateLimitMode, IoRateLimiter};
 use futures::{
-    Stream, StreamExt, TryFutureExt, TryStreamExt,
-    channel::{mpsc, oneshot},
-    future::pending,
-    stream::{FuturesOrdered, FuturesUnordered},
+    FutureExt, Stream, StreamExt, TryStreamExt,
+    future::BoxFuture,
+    stream::{FusedStream, FuturesOrdered, FuturesUnordered},
 };
 use kvengine::{ShardMeta, dfs::Dfs, limiter::StoreLimiter};
 use kvproto::metapb;
 use pd_client::PdClient;
-use raft::eraftpb;
 use rfenginepb::{CommittedLogBackupMeta, RegionExport};
 use rfstore::store::{
-    CommittedLogReplayTarget, CommittedLogReplayer,
+    CommittedLogReplayPool, CommittedLogReplayTarget, CommittedLogReplayer,
     peer_storage::{decode_snap_data, encode_snap_data},
-    raft_group_backup::format::RaftEntrySegmentBlock,
-    replay_committed_logs,
 };
 use tikv::config::TikvConfig;
 use tikv_util::defer;
@@ -28,95 +28,325 @@ use tikv_util::defer;
 use super::{
     COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
     manifest::region_export_matches_region,
-    segment_trace::{ReplayBatch, SegmentObjectTrace},
-    source::{list_segments, read_files},
+    source::{ReplayBatch, ReplayInput, SegmentDownloader},
 };
 use crate::{
     error::Result,
     restore_keyspace::{MetaIterator, ReportRestoreStepTrait, SnapshotNoopRecovery},
 };
 
-/// Decoded input shared by shard loading and Region replay initialization.
-struct ReplayRegion {
-    region: metapb::Region,
-    meta: ShardMeta,
-    snapshot_index: u64,
-    exported_index: u64,
+/// Identifies one submission within a replay session.
+pub type BatchId = u64;
+
+/// Replay progress last reported by a Region worker. The export retains the
+/// source identity and target; its snapshot represents the last successful
+/// flush, which can precede the consumed index.
+pub struct RegionProgress {
+    pub consumed_index: u64,
+    pub export: RegionExport,
 }
 
-impl ReplayRegion {
-    fn new(export: &RegionExport) -> Result<Self> {
-        let region_id = export.region_id;
-        if !export.has_state() {
-            return Err(committed_log_error(format!(
-                "region {region_id} has no export state"
-            )));
-        }
-        let target = export.get_state();
-        if !target.has_initial_snapshot() {
-            return Err(committed_log_error(format!(
-                "region {region_id} has no initial_snapshot"
-            )));
-        }
-        let initial_snapshot = target.get_initial_snapshot();
-        let (region, change_set) = decode_snap_data(&initial_snapshot.snapshot_data)
-            .map_err(|err| committed_log_error(format!("invalid initial_snapshot: {err}")))?;
-        let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
-        if meta.data_sequence > initial_snapshot.index {
-            return Err(committed_log_error(format!(
-                "region {} snapshot index {} precedes data sequence {}",
-                region.id, initial_snapshot.index, meta.data_sequence,
-            )));
-        }
-        if !region_export_matches_region(export, &region) {
-            return Err(committed_log_error(format!(
-                "region {region_id} has mismatched backup metadata"
-            )));
-        }
-        if initial_snapshot.index < target.exported_index
-            && target.end_segment_id < target.base_segment_id
-        {
-            return Err(committed_log_error(format!(
-                "region {} has no segment for indexes {} through {}",
-                region_id,
-                initial_snapshot.index.saturating_add(1),
-                target.exported_index
-            )));
-        }
-        // The exporter waits for an initial-flushed shard and archives its complete
-        // current snapshot. Its lineage parent is only needed to reconstruct an
-        // unflushed child in the source engine. Keeping that parent in the synthetic
-        // restore shard would make recovery look for historical epoch state that is
-        // outside this region's self-contained initial_snapshot.
-        meta.parent = None;
+enum RegionExecution {
+    Ready(CommittedLogReplayer),
+    Running,
+}
+
+struct ReplayRegion {
+    execution: RegionExecution,
+    pending: VecDeque<(BatchId, ReplayInput)>,
+    progress: RegionProgress,
+}
+
+struct PendingBatch {
+    remaining: usize,
+    // Retain the batch through the last apply and flush.
+    _batch: ReplayBatch,
+}
+
+struct ReplayCompletion {
+    region_id: u64,
+    batch_id: BatchId,
+    replayer: CommittedLogReplayer,
+    result: Result<()>,
+}
+
+/// Cooperatively replays explicitly submitted batches. Region workers own their
+/// replayers exclusively and return them after finite work. The caller controls
+/// admission and decides when the reported Region states satisfy its goal.
+pub struct ReplaySession {
+    // Drop the pool first, joining workers before releasing batch traces or
+    // Region state. The engine itself remains owned by the caller.
+    pool: CommittedLogReplayPool,
+    regions: HashMap<u64, ReplayRegion>,
+    tasks: FuturesUnordered<BoxFuture<'static, kvengine::Result<ReplayCompletion>>>,
+    batches: HashMap<BatchId, PendingBatch>,
+    completed: VecDeque<BatchId>,
+    next_batch_id: BatchId,
+    failed: bool,
+}
+
+impl ReplaySession {
+    /// Validates the exports, loads their initial snapshots, and constructs the
+    /// Region replayers on a replay worker. The engine must be reserved for
+    /// this session's Regions and stay open until the session is dropped.
+    pub async fn open(
+        engine: kvengine::Engine,
+        exports: Vec<RegionExport>,
+        worker_threads: usize,
+    ) -> Result<Self> {
+        let pool = CommittedLogReplayPool::new(
+            engine.clone(),
+            worker_threads.max(1).min(exports.len().max(1)),
+        );
+        let regions = pool
+            .spawn(async move {
+                let mut prepared = HashMap::with_capacity(exports.len());
+                for export in exports {
+                    let (region, meta) = validate_export(&export)?;
+                    let region_id = export.region_id;
+                    if prepared.insert(region_id, (export, region, meta)).is_some() {
+                        return Err(committed_log_error(format!("duplicate region {region_id}")));
+                    }
+                }
+                let metas = prepared
+                    .iter()
+                    .map(|(&id, (_, _, meta))| (id, meta.clone()))
+                    .collect();
+                engine.load_shards(
+                    metas,
+                    SnapshotNoopRecovery,
+                    Some(Arc::new(|_, table| table.has_locks())),
+                )?;
+                prepared
+                    .into_iter()
+                    .map(|(id, (mut export, region, mut meta))| {
+                        let snapshot_index = export.get_state().get_initial_snapshot().index;
+                        let shard = engine.get_shard_with_ver(meta.id, meta.ver)?;
+                        shard.update_write_sequence_on_recover(snapshot_index);
+                        meta.engine_id = engine.get_engine_id();
+                        // Normalize self-contained snapshots even when the input
+                        // already covers its target and no replay flush occurs.
+                        export.mut_state().mut_initial_snapshot().snapshot_data =
+                            encode_snap_data(&region, &meta.to_change_set()).to_vec();
+                        let target = CommittedLogReplayTarget::new(
+                            region,
+                            shard,
+                            meta,
+                            export.get_state().exported_index,
+                        );
+                        let replayer = CommittedLogReplayer::new(engine.clone(), target)?;
+                        Ok((
+                            id,
+                            ReplayRegion {
+                                execution: RegionExecution::Ready(replayer),
+                                pending: VecDeque::new(),
+                                progress: RegionProgress {
+                                    consumed_index: snapshot_index,
+                                    export,
+                                },
+                            },
+                        ))
+                    })
+                    .collect::<Result<HashMap<_, _>>>()
+            })?
+            .await??;
         Ok(Self {
-            region,
-            meta,
-            snapshot_index: initial_snapshot.index,
-            exported_index: target.exported_index,
+            pool,
+            regions,
+            tasks: FuturesUnordered::new(),
+            batches: HashMap::new(),
+            completed: VecDeque::new(),
+            next_batch_id: 0,
+            failed: false,
         })
     }
 
-    /// Creates a replayer after this Region's initial snapshot has been loaded.
-    fn into_replayer(mut self, engine: &kvengine::Engine) -> Result<CommittedLogReplayer> {
-        let engine_id = engine.get_engine_id();
-        let shard = engine.get_shard_with_ver(self.meta.id, self.meta.ver)?;
-        // Data sequence can lag consumed Raft progress after empty entries.
-        shard.update_write_sequence_on_recover(self.snapshot_index);
-        self.meta.engine_id = engine_id;
-        let mut peer = metapb::Peer::default();
-        peer.set_id(self.region.id);
-        peer.set_store_id(engine_id);
-        self.region.set_peers(vec![peer].into());
-        let target =
-            CommittedLogReplayTarget::new(self.region, shard, self.meta, self.exported_index);
-        Ok(CommittedLogReplayer::new(engine.clone(), target)?)
+    /// Submits one complete archive batch. Submission order defines each
+    /// Region's input order; independent Regions and batches can finish in any
+    /// order. Decoding and apply execute on workers, including synchronous I/O.
+    pub fn submit(&mut self, mut batch: ReplayBatch) -> Result<BatchId> {
+        self.ensure_healthy()?;
+        for region_id in batch.regions() {
+            if !self.regions.contains_key(&region_id) {
+                return Err(committed_log_error(format!(
+                    "batch contains unregistered region {region_id}",
+                )));
+            }
+        }
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let inputs = batch.take_inputs();
+        let remaining = inputs.len();
+        self.batches.insert(
+            batch_id,
+            PendingBatch {
+                remaining,
+                _batch: batch,
+            },
+        );
+        if remaining == 0 {
+            self.completed.push_back(batch_id);
+        }
+        for (region_id, input) in inputs {
+            self.regions
+                .get_mut(&region_id)
+                .unwrap()
+                .pending
+                .push_back((batch_id, input));
+            self.dispatch_region(region_id)?;
+        }
+        Ok(batch_id)
+    }
+
+    /// Advances submitted work until one batch completes. Errors are returned
+    /// immediately, even while other Regions or downloads remain pending.
+    /// Cancelling this wait preserves all work and progress in the session.
+    /// Call only when `pending_batches()` is nonzero.
+    pub async fn next_completed(&mut self) -> Result<BatchId> {
+        self.ensure_healthy()?;
+        loop {
+            if let Some(batch_id) = self.completed.pop_front() {
+                self.batches.remove(&batch_id).unwrap();
+                return Ok(batch_id);
+            }
+            let Some(completion) = self.tasks.next().await else {
+                return Err(committed_log_error("no replay batch awaiting completion"));
+            };
+            let completion = match completion {
+                Ok(completion) => completion,
+                Err(err) => {
+                    self.failed = true;
+                    return Err(err.into());
+                }
+            };
+            let ReplayCompletion {
+                region_id,
+                batch_id,
+                mut replayer,
+                result,
+            } = completion;
+            let region = self.regions.get_mut(&region_id).unwrap();
+            region.progress.consumed_index = replayer.consumed_index();
+            if let Some(snapshot) = replayer.take_flushed_snapshot() {
+                let state = region.progress.export.mut_state();
+                let mut dependencies = state.take_dependency_objects().into_vec();
+                dependencies.retain(|dependency| dependency.index > snapshot.index);
+                state.set_dependency_objects(dependencies.into());
+                state.set_initial_snapshot(snapshot);
+            }
+            region.execution = RegionExecution::Ready(replayer);
+            if let Err(err) = result {
+                self.failed = true;
+                return Err(err);
+            }
+            let batch = self.batches.get_mut(&batch_id).unwrap();
+            batch.remaining -= 1;
+            if batch.remaining == 0 {
+                self.completed.push_back(batch_id);
+            }
+            self.dispatch_region(region_id)?;
+        }
+    }
+
+    /// Counts submissions whose completion has not yet been collected.
+    pub fn pending_batches(&self) -> usize {
+        self.batches.len()
+    }
+
+    /// Borrows the latest reported execution and flushed export states. Reading
+    /// progress neither flushes data nor changes the session's lifecycle.
+    pub fn regions(&self) -> impl Iterator<Item = &RegionProgress> + '_ {
+        self.regions.values().map(|region| &region.progress)
+    }
+
+    fn ensure_healthy(&self) -> Result<()> {
+        if self.failed {
+            return Err(committed_log_error("replay session has failed"));
+        }
+        Ok(())
+    }
+
+    fn dispatch_region(&mut self, region_id: u64) -> Result<()> {
+        let region = self.regions.get_mut(&region_id).unwrap();
+        if matches!(region.execution, RegionExecution::Running) || region.pending.is_empty() {
+            return Ok(());
+        }
+        let RegionExecution::Ready(mut replayer) =
+            std::mem::replace(&mut region.execution, RegionExecution::Running)
+        else {
+            unreachable!();
+        };
+        let (batch_id, input) = region.pending.pop_front().unwrap();
+        let task = self.pool.spawn(async move {
+            let result = input
+                .decode()
+                .and_then(|entries| replayer.replay_entries(entries))
+                .map_err(crate::error::Error::from);
+            ReplayCompletion {
+                region_id,
+                batch_id,
+                replayer,
+                result,
+            }
+        });
+        match task {
+            Ok(task) => self.tasks.push(task.boxed()),
+            Err(err) => {
+                self.failed = true;
+                return Err(err.into());
+            }
+        }
+        Ok(())
     }
 }
 
-/// Materializes every Region through its backup target in an independently
-/// owned temporary engine. The returned meta retains unresolved locks and can
-/// be loaded after this engine closes.
+fn validate_export(export: &RegionExport) -> Result<(metapb::Region, ShardMeta)> {
+    let region_id = export.region_id;
+    if !export.has_state() {
+        return Err(committed_log_error(format!(
+            "region {region_id} has no export state"
+        )));
+    }
+    let target = export.get_state();
+    if !target.has_initial_snapshot() {
+        return Err(committed_log_error(format!(
+            "region {region_id} has no initial_snapshot"
+        )));
+    }
+    let initial_snapshot = target.get_initial_snapshot();
+    let (region, change_set) = decode_snap_data(&initial_snapshot.snapshot_data)
+        .map_err(|err| committed_log_error(format!("invalid initial_snapshot: {err}")))?;
+    let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
+    if meta.data_sequence > initial_snapshot.index {
+        return Err(committed_log_error(format!(
+            "region {} snapshot index {} precedes data sequence {}",
+            region.id, initial_snapshot.index, meta.data_sequence,
+        )));
+    }
+    if !region_export_matches_region(export, &region) {
+        return Err(committed_log_error(format!(
+            "region {region_id} has mismatched backup metadata"
+        )));
+    }
+    if initial_snapshot.index < target.exported_index
+        && target.end_segment_id < target.base_segment_id
+    {
+        return Err(committed_log_error(format!(
+            "region {} has no segment for indexes {} through {}",
+            region_id,
+            initial_snapshot.index.saturating_add(1),
+            target.exported_index,
+        )));
+    }
+    // Initial snapshots are self-contained. Their source lineage is only needed
+    // to reconstruct unflushed children and is outside this restore's input.
+    meta.parent = None;
+    Ok((region, meta))
+}
+
+/// Materializes the selected Regions in an independently owned temporary
+/// engine. The caller's restore policy requires every flushed snapshot to cover
+/// its target; the session itself only executes explicitly submitted batches.
 pub(super) fn replay_backup(
     mut backup_meta: CommittedLogBackupMeta,
     config: &TikvConfig,
@@ -126,17 +356,6 @@ pub(super) fn replay_backup(
     file_concurrency: usize,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<CommittedLogBackupMeta> {
-    let mut regions = HashMap::with_capacity(backup_meta.regions.len());
-    for export in &backup_meta.regions {
-        let region = ReplayRegion::new(export)?;
-        if regions.insert(export.region_id, region).is_some() {
-            return Err(committed_log_error(format!(
-                "duplicate region {}",
-                export.region_id
-            )));
-        }
-    }
-
     let mut meta_iter = MetaIterator::new(
         COMMITTED_LOG_SHARD_META_ENGINE_ID,
         Vec::new(),
@@ -158,57 +377,74 @@ pub(super) fn replay_backup(
         security_mgr,
     )?;
     defer!(engine.close());
-    let metas = regions
-        .iter()
-        .map(|(&id, region)| (id, region.meta.clone()))
-        .collect();
-    tikv_util::init_task_local_sync(|| {
-        engine.load_shards(
-            metas,
-            SnapshotNoopRecovery,
-            Some(Arc::new(|_, table| table.has_locks())),
-        )
-    })?;
-    let replayers = regions
-        .into_iter()
-        .map(|(id, region)| Ok((id, region.into_replayer(&engine)?)))
-        .collect::<Result<HashMap<_, _>>>()?;
-    let metas = dfs.get_runtime().block_on(async {
-        let objects = list_segments(dfs.as_ref(), &backup_meta).await?;
-        let files = read_files(
-            dfs.clone(),
-            &backup_meta,
-            objects,
-            file_concurrency,
-            reporter,
-        );
-        replay_regions(
+    dfs.get_runtime().block_on(async {
+        let mut session = ReplaySession::open(
             engine.clone(),
-            replayers,
-            files,
+            backup_meta.regions.to_vec(),
             recovery_concurrency(),
-            file_concurrency,
         )
-        .await
+        .await?;
+        // Downloader selects the remaining segment ranges from the original
+        // exports, including the all-snapshots-complete fast path.
+        let downloader = SegmentDownloader::new(dfs.clone(), &backup_meta, reporter);
+        let objects = downloader.list_segments().await?;
+        let files = downloader.read_files(objects, file_concurrency);
+        drive_replay(files, &mut session, file_concurrency).await?;
+        for progress in session.regions() {
+            let state = progress.export.get_state();
+            if state.get_initial_snapshot().index < state.exported_index {
+                return Err(committed_log_error(format!(
+                    "Region {} is incomplete: expected index {}, exported index {}",
+                    progress.export.region_id,
+                    progress.consumed_index + 1,
+                    state.exported_index,
+                )));
+            }
+        }
+        for export in backup_meta.regions.iter_mut() {
+            *export = session.regions[&export.region_id].progress.export.clone();
+            // Complete snapshots own all remaining file references, including
+            // inputs that were already past their target before replay began.
+            export.mut_state().dependency_objects.clear();
+        }
+        Ok::<_, crate::error::Error>(())
     })?;
-
-    let mut metas = metas
-        .into_iter()
-        .map(|meta| (meta.id, meta))
-        .collect::<HashMap<_, _>>();
-    for export in backup_meta.regions.iter_mut() {
-        let meta = metas.remove(&export.region_id).unwrap();
-        let state = export.mut_state();
-        let (region, _) = decode_snap_data(&state.get_initial_snapshot().snapshot_data)
-            .map_err(|err| committed_log_error(format!("invalid initial_snapshot: {err}")))?;
-        let shard = engine.get_shard_with_ver(meta.id, meta.ver)?;
-        let snapshot = state.mut_initial_snapshot();
-        snapshot.index = shard.get_write_sequence();
-        snapshot.snapshot_data = encode_snap_data(&region, &meta.to_change_set()).to_vec();
-        // The complete snapshot now owns the required file references.
-        state.dependency_objects.clear();
-    }
     Ok(backup_meta)
+}
+
+// This full-restore adapter owns admission and EOF policy. Other hosts can
+// submit batches and collect completions alongside their own work.
+async fn drive_replay<F>(
+    files: impl Stream<Item = Result<F>>,
+    session: &mut ReplaySession,
+    file_concurrency: usize,
+) -> Result<()>
+where
+    F: Future<Output = Result<ReplayBatch>>,
+{
+    let capacity = file_concurrency.max(1);
+    let files = files.fuse();
+    futures::pin_mut!(files);
+    let mut downloads = FuturesOrdered::new();
+    loop {
+        let pending = session.pending_batches();
+        if files.is_terminated() && downloads.is_empty() && pending == 0 {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            completed = session.next_completed(), if pending > 0 => { completed?; }
+            Some(downloaded) = downloads.next(), if !downloads.is_empty() => {
+                session.submit(downloaded?)?;
+            }
+            file = files.try_next(),
+                if !files.is_terminated() && downloads.len() + pending < capacity => {
+                if let Some(file) = file? {
+                    downloads.push_back(file);
+                }
+            }
+        }
+    }
 }
 
 /// Resolves the replay pool limit from RECOVERY_CONCURRENCY or CPU count.
@@ -222,142 +458,13 @@ fn recovery_concurrency() -> usize {
         .max(1)
 }
 
-/// Shared by a file's blocks until their Region workers finish applying them.
-/// Dropping the sender wakes dispatch on both completion and cancellation;
-/// the replay result carries errors independently.
-struct FileApplyGuard {
-    _trace: SegmentObjectTrace,
-    _segment_trace: Arc<SegmentObjectTrace>,
-    _finished: oneshot::Sender<()>,
-}
-
-struct ReplayBlock {
-    block: RaftEntrySegmentBlock,
-    file: Arc<FileApplyGuard>,
-}
-
-/// The worker applies each yielded batch before polling again. Retain the file
-/// across that yield, including any synchronous flush performed during apply.
-fn region_entries(
-    mut blocks: mpsc::UnboundedReceiver<ReplayBlock>,
-) -> impl Stream<Item = kvengine::Result<Vec<eraftpb::Entry>>> + Send + 'static {
-    async_stream::try_stream! {
-        while let Some(block) = blocks.next().await {
-            let entries = block.block.decode()
-                .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))?;
-            yield entries;
-            drop(block.file);
-        }
-    }
-}
-
-/// Runs Region workers and file dispatch together, cancelling both on failure.
-/// Restores containing only initial snapshots do not poll the input stream.
-async fn replay_regions<F>(
-    engine: kvengine::Engine,
-    replayers: HashMap<u64, CommittedLogReplayer>,
-    files: impl Stream<Item = Result<F>>,
-    concurrency: usize,
-    file_concurrency: usize,
-) -> Result<Vec<ShardMeta>>
-where
-    F: Future<Output = Result<ReplayBatch>>,
-{
-    let concurrency = concurrency.max(1).min(replayers.len().max(1));
-    let mut senders = HashMap::new();
-    let mut regions = Vec::with_capacity(replayers.len());
-    for (region_id, replay) in replayers {
-        let (sender, receiver) = mpsc::unbounded();
-        if !replay.is_complete() {
-            senders.insert(region_id, sender);
-        }
-        regions.push((replay, region_entries(receiver)));
-    }
-    let dispatch = async move {
-        if senders.is_empty() {
-            return Ok(());
-        }
-        dispatch(files, senders, file_concurrency).await
-    };
-    let (metas, ()) = futures::try_join!(
-        replay_committed_logs(engine, concurrency, regions).map_err(crate::error::Error::from),
-        dispatch,
-    )?;
-    Ok(metas)
-}
-
-/// Downloads and applying files share one capacity limit. Downloads are
-/// dispatched in archive order; apply can release file slots in any order.
-async fn dispatch<F>(
-    files: impl Stream<Item = Result<F>>,
-    senders: HashMap<u64, mpsc::UnboundedSender<ReplayBlock>>,
-    capacity: usize,
-) -> Result<()>
-where
-    F: Future<Output = Result<ReplayBatch>>,
-{
-    let capacity = capacity.max(1);
-    let mut downloads = FuturesOrdered::new();
-    let mut applying = FuturesUnordered::new();
-    let mut source_ended = false;
-    futures::pin_mut!(files);
-    loop {
-        if source_ended && downloads.is_empty() && applying.is_empty() {
-            return Ok(());
-        }
-        tokio::select! {
-            file = files.try_next(),
-                if !source_ended && downloads.len() + applying.len() < capacity => {
-                match file? {
-                    Some(download) => downloads.push_back(download),
-                    None => source_ended = true,
-                }
-            }
-            Some(batch) = downloads.next(), if !downloads.is_empty() => {
-                applying.push(dispatch_file(batch?, &senders).await);
-            }
-            // Sender drop means all block references were released. Errors
-            // are returned by the Region replay tasks, not this notification.
-            Some(_) = applying.next(), if !applying.is_empty() => {}
-        }
-    }
-}
-
-/// Enqueues every compressed block before waiting for any Region to apply.
-async fn dispatch_file(
-    batch: ReplayBatch,
-    senders: &HashMap<u64, mpsc::UnboundedSender<ReplayBlock>>,
-) -> oneshot::Receiver<()> {
-    let (finished, applied) = oneshot::channel();
-    let file = Arc::new(FileApplyGuard {
-        _trace: batch.trace,
-        _segment_trace: batch.segment_trace,
-        _finished: finished,
-    });
-    for block in batch.blocks {
-        let Some(sender) = senders.get(&block.region_id) else {
-            continue;
-        };
-        let block = ReplayBlock {
-            block,
-            file: file.clone(),
-        };
-        if sender.unbounded_send(block).is_err() {
-            // Let replay return its original error. Closing inputs here
-            // could hide it behind another Region's missing-tail error.
-            pending::<()>().await;
-        }
-    }
-    applied
-}
-
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, sync::Arc};
+    use std::{collections::BTreeMap, future::Future, sync::Arc};
 
     use api_version::ApiV2;
     use bytes::Bytes;
-    use futures::{FutureExt, future::ready, stream};
+    use futures::future::ready;
     use protobuf::Message;
     use rfenginepb::{
         RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
@@ -383,49 +490,44 @@ mod tests {
 
     fn replay_test_regions<F>(
         counts: &[u64],
-        files: impl Stream<Item = Result<F>>,
-    ) -> Result<Vec<ShardMeta>>
+        files: impl Stream<Item = Result<F>> + Send + 'static,
+    ) -> Result<()>
     where
-        F: Future<Output = Result<ReplayBatch>>,
+        F: Future<Output = Result<ReplayBatch>> + Send + 'static,
     {
         let (test_engine, _) = kvengine::test_engine::new_test_engine_default_options(false);
         let engine = &test_engine.engine;
         engine.remove_shard(1);
-        let mut replayers = HashMap::new();
-        for (offset, count) in counts.iter().enumerate() {
-            let id = offset as u64 + 10;
-            let mut cs = kvengine::test_engine::new_initial_cs(false);
-            cs.set_shard_id(id);
-            cs.mut_snapshot().outer_start = if offset == 0 {
-                Vec::new()
-            } else {
-                id.to_be_bytes().to_vec()
-            };
-            cs.mut_snapshot().outer_end = if offset + 1 == counts.len() {
-                ApiV2::get_keyspace_end_by_id(0)
-            } else {
-                (id + 1).to_be_bytes().to_vec()
-            };
-            cs.mut_snapshot().mut_properties().set_shard_id(id);
-            let shard = Arc::new(kvengine::Shard::new_for_ingest(
-                engine.get_engine_id(),
-                &cs,
-                engine.opts.clone(),
-                &engine.get_master_key(),
-                engine.get_encryption_key_manager(),
-            ));
-            shard.set_property(TERM_KEY, &1_u64.to_le_bytes());
-            engine.insert_shard(shard);
-            let mut meta = ShardMeta::new(engine.get_engine_id(), &cs);
-            meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-            let export = snapshot_export(&meta.to_change_set(), 0, *count, 0..=0);
-            let replay = ReplayRegion::new(&export)?.into_replayer(engine)?;
-            replayers.insert(id, replay);
-        }
-        engine
-            .fs
-            .get_runtime()
-            .block_on(replay_regions(engine.clone(), replayers, files, 2, 2))
+        engine.fs.get_runtime().block_on(async {
+            let mut session = ReplaySession::open(engine.clone(), test_exports(counts), 2).await?;
+            drive_replay(files, &mut session, 2).await
+        })
+    }
+
+    fn test_exports(counts: &[u64]) -> Vec<RegionExport> {
+        counts
+            .iter()
+            .enumerate()
+            .map(|(offset, count)| {
+                let id = offset as u64 + 10;
+                let mut cs = kvengine::test_engine::new_initial_cs(false);
+                cs.set_shard_id(id);
+                cs.mut_snapshot().outer_start = if offset == 0 {
+                    Vec::new()
+                } else {
+                    id.to_be_bytes().to_vec()
+                };
+                cs.mut_snapshot().outer_end = if offset + 1 == counts.len() {
+                    ApiV2::get_keyspace_end_by_id(0)
+                } else {
+                    (id + 1).to_be_bytes().to_vec()
+                };
+                cs.mut_snapshot().mut_properties().set_shard_id(id);
+                let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &cs);
+                meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
+                snapshot_export(&meta.to_change_set(), 0, *count, 0..=0)
+            })
+            .collect()
     }
 
     fn replay_inputs(
@@ -451,11 +553,7 @@ mod tests {
             .map(|block| block.region_id)
             .collect();
         let blocks = segment_data_file_blocks(data, &file, 0, &region_ids, 0).unwrap();
-        ReplayBatch {
-            blocks,
-            trace: file_trace,
-            segment_trace: trace,
-        }
+        ReplayBatch::new(blocks, file_trace, trace)
     }
 
     fn write_record(id: u64, index: u64) -> RaftEntryRecord {
@@ -751,116 +849,6 @@ mod tests {
             // Consume the returned snapshots directly after replay's engine closes.
             env.verify_cluster(&snapshots, &expected, &format!("replayed-{concurrency}"));
         }
-    }
-
-    #[test]
-    fn test_replay_rejects_incomplete_archive_and_preserves_source_error() {
-        for (batches, expected_error) in [
-            (
-                vec![Ok(vec![write_record(10, 1), write_record(11, 1)])],
-                "Region 11 is incomplete: expected index 2, exported index 2",
-            ),
-            (
-                vec![
-                    Ok(vec![write_record(10, 1)]),
-                    Err(committed_log_error("test segment decode error")),
-                ],
-                "test segment decode error",
-            ),
-        ] {
-            let error =
-                replay_test_regions(&[1, 2], replay_inputs(stream::iter(batches))).unwrap_err();
-            assert!(error.to_string().contains(expected_error), "{}", error);
-        }
-    }
-
-    #[test]
-    fn test_dispatch_shares_file_limit_across_download_and_apply() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let batches = replay_inputs(stream::iter([
-            Ok(vec![write_record(10, 1), write_record(11, 1)]),
-            Ok(vec![write_record(11, 2)]),
-            Ok(vec![write_record(10, 2), write_record(11, 3)]),
-        ]));
-        let (first_ready, first_download) = oneshot::channel();
-        let (second_ready, second_download) = oneshot::channel();
-        let (third_ready, third_download) = oneshot::channel();
-        let started = Arc::new(AtomicUsize::new(0));
-        let observed = started.clone();
-        let files = batches
-            .zip(stream::iter([
-                first_download,
-                second_download,
-                third_download,
-            ]))
-            .map(move |(download, ready)| {
-                let started = started.clone();
-                download.map(move |download| async move {
-                    started.fetch_add(1, Ordering::Relaxed);
-                    ready.await.unwrap();
-                    download.await
-                })
-            });
-        futures::executor::block_on(async {
-            let (slow, slow_blocks) = mpsc::unbounded();
-            let (fast, fast_blocks) = mpsc::unbounded();
-            let slow_entries = region_entries(slow_blocks);
-            let fast_entries = region_entries(fast_blocks);
-            let senders = HashMap::from([(10, slow), (11, fast)]);
-            let dispatch = dispatch(files, senders, 2);
-            futures::pin_mut!(dispatch, slow_entries, fast_entries);
-
-            // Later downloads can finish first, but no blocks overtake file one.
-            second_ready.send(()).unwrap();
-            assert!(dispatch.as_mut().now_or_never().is_none());
-            assert_eq!(observed.load(Ordering::Relaxed), 2);
-            assert!(fast_entries.try_next().now_or_never().is_none());
-            first_ready.send(()).unwrap();
-            assert!(dispatch.as_mut().now_or_never().is_none());
-            for index in 1..=2 {
-                let entries = fast_entries
-                    .try_next()
-                    .now_or_never()
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(entries[0].index, index);
-                assert!(dispatch.as_mut().now_or_never().is_none());
-                assert_eq!(observed.load(Ordering::Relaxed), 2);
-            }
-
-            // Polling after apply releases file two, while file one is still slow.
-            assert!(fast_entries.try_next().now_or_never().is_none());
-            assert!(dispatch.as_mut().now_or_never().is_none());
-            assert_eq!(observed.load(Ordering::Relaxed), 3);
-            third_ready.send(()).unwrap();
-            assert!(dispatch.as_mut().now_or_never().is_none());
-            let entries = fast_entries
-                .try_next()
-                .now_or_never()
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            assert_eq!(entries[0].index, 3);
-            assert!(fast_entries.try_next().now_or_never().is_none());
-
-            // Dequeueing the slow blocks still retains each file through apply.
-            for index in 1..=2 {
-                let entries = slow_entries
-                    .try_next()
-                    .now_or_never()
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(entries[0].index, index);
-                assert!(dispatch.as_mut().now_or_never().is_none());
-            }
-            assert!(slow_entries.try_next().now_or_never().is_none());
-            dispatch.await.unwrap();
-            assert!(slow_entries.try_next().await.unwrap().is_none());
-            assert!(fast_entries.try_next().await.unwrap().is_none());
-        });
     }
 
     #[test]

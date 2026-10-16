@@ -516,13 +516,13 @@ requirements for the replay/restore boundary:
   current single-keyspace backup scope is a collection policy, never a restore
   restriction. Keyspace selection and coverage checks belong to the requested
   keyspace restore operation, while replay operates on individual Region epochs.
-- Replay consumes and returns `CommittedLogBackupMeta`, preserving the backup
-  timestamp, Region identities, and captured `exported_index` targets while
-  materializing snapshots. This representation can also serve as a checkpoint;
-  checkpoint persistence is a separate feature. A snapshot at or beyond its
-  same-epoch target completes final restore replay, provided the required MVCC
-  and transaction history remains available. Locks remain unresolved, and exact
-  split/merge dependency positions remain exact requirements.
+- Replay exchanges `RegionExport` states, preserving source identities and
+  captured targets. `ReplaySession` owns replayer construction and snapshot
+  loading; callers submit batches, collect completions, and decide when their
+  goal is met. Its exported snapshot is frozen at the last successful flush,
+  separately from consumed progress. Final restore requires snapshots at or
+  beyond their same-epoch targets with required MVCC and transaction history.
+  Locks remain unresolved; split/merge dependency positions remain exact.
 - Cluster identity validation belongs exclusively to the top-level API. Replay
   tasks and snapshot wire representations carry operational state, without
   cluster/keyspace identity fields added solely for validation. Restore policy
@@ -568,16 +568,20 @@ loads the materialized snapshots into the keyspace pipeline
   and are skipped, the exact next index is consumed, and a greater selected
   index fails as a hole. Completion also verifies that every Region reached its
   exported index.
-- `CommittedLogReplayer` consumes entry batches independently of DFS access
-  and prefetch configuration. The source adapter selects files by Region ID
-  across segment keyspace groups; a backup's first Region never determines
-  the keyspace scope of replay. Completed snapshots require no segment reads.
+- `SegmentDownloader` owns segment source context and one Region selection
+  shared by listing and file reads. Download futures borrow this immutable
+  context; the driver owns their execution and shared file window. Apply still
+  resolves table and transaction-file references. Selection spans keyspace
+  groups by Region ID, and complete snapshots require no segment reads.
 - The source lists metadata keys once to establish progress totals, then uses
   the same list for archive-order downloads. One file window spans download,
   queued compressed blocks, and Region apply, so a slow Region also bounds
   prefetch. This is a file-count bound, not a memory limit. Decoding runs on
-  Region workers. Segment traces stay alive through their final block's apply
-  and flush, so progress measures completed consumption rather than downloads.
+  Region workers, with exclusive replayer ownership and per-Region FIFO order.
+  The caller controls admission at batch boundaries. Batches own archive
+  representation and source traces; replay schedules deferred Region inputs
+  and retains each opaque batch through apply and flush. Trace release on
+  cancellation also advances reporting.
 - Manifest construction validates only that the selected Region states form one
   exact, gap-free tree covering the keyspace. It must not read segments or add
   per-Region content preflight checks unless a concrete end-to-end failure can

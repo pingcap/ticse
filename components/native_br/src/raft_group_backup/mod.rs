@@ -20,13 +20,17 @@ pub(crate) use client::backup;
 pub use client::set_export_enabled;
 pub(crate) use manifest::backup_name;
 pub use manifest::load_committed_log_backup_meta;
+pub use replay::{BatchId, RegionProgress, ReplaySession};
 pub use restore::{CommittedLogRestoreContext, restore_keyspace_from_committed_log};
+pub use source::{ReplayBatch, SegmentDownloader};
 pub use stats::{CommittedLogStorageStats, collect_committed_log_storage_stats};
 
 pub(crate) const COMMITTED_LOG_BACKUP_DIR: &str = "committed_log_backup";
 pub(super) const COMMITTED_LOG_SHARD_META_ENGINE_ID: u64 = 0;
 
 fn committed_log_error(message: impl Into<String>) -> Error {
+    // TODO: 全部使用 BackupError 是极其糟糕的做法。应该使用单独的结构化
+    // Error，审视并移除不可能触发的错误。
     Error::BackupError(format!("committed raft log archive: {}", message.into()))
 }
 
