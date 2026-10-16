@@ -14,7 +14,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use dashmap::DashMap;
 use online_config::OnlineConfig;
 use quick_cache::sync::{Cache, GuardResult};
@@ -303,7 +303,7 @@ impl LocalStore for LocalMemoryStore {
     ) -> Result<Option<Bytes>> {
         let data = try_some!(self.get_with_check(key, end_off)?);
         Ok(Some(Bytes::copy_from_slice(
-            &data[start_off as usize..end_off as usize],
+            data.slice(start_off as usize..end_off as usize).chunk(),
         )))
     }
 
