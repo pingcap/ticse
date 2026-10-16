@@ -1093,6 +1093,11 @@ Experimental foreground write-admission calibration:
   small physical queue oscillations after old work retires, but still requires
   fresh low Raft IO latency and sustained budget-blocked demand. Pressure cuts
   and LSM/apply or mixed-cause recovery keep the stricter queue-growth check.
+  Reopening a stalled elastic lane restores only the existing `R` partition:
+  retire the stall-entry admission/physical watermarks and confirm a short,
+  bounded-backlog recovery window, then complete one metered restart probe
+  and fresh physical-IO confirmation. Closed-lane observations never earn an
+  upward rate probe; restarting neither seeds credit nor forgives debt.
 - `storage.write-admission.key-cost` and `request-cost` are online configurable
   **only for calibration tests**, with measured candidate defaults 588 and 26773.
   One scheduler command costs `bytes + key_cost * keys + request_cost`; these

@@ -86,6 +86,80 @@ cancellation and retries; they are coverage signals, not error counters. A
 snapshot of these counters cannot establish that all requests have completed.
 Also inspect each histogram's `_count`/sample rate before interpreting latency.
 
+## Store-wide Raft IO feedback for write admission
+
+`tikv_storage_write_admission_raft_io_feedback{kind}` is the internal physical
+IO source used by Auto admission. It is independent of the diagnostic keyspace
+allowlists. Its completed `persist`, `channel`, and `pending` histograms cover
+the trailing second; `persist_samples` counts physical persist calls, not
+requests. A missing P99 is `NaN`, not zero. The live `queued_units`,
+`queued_bytes`, `oldest_age_seconds`, and `active_persist_age_seconds` are
+snapshots at the control tick. The oldest age starts when a Raft batch is
+registered before the IO channel send and ends when its last persistence unit
+finishes, discounting overlap with at most the most recent intentional IO
+batching pause. The active persist age covers the current rfengine persist
+call. `submitted_through` is the latest registered batch envelope sequence;
+`completed_through` is the contiguous completion watermark. Later envelopes
+can finish without moving that watermark while an earlier one remains open.
+
+The controller samples this source at 100 ms intervals. A normal 1 s scrape of
+the live gauges can miss a shorter stall or queue excursion. Use the control
+window maxima and recovery diagnostics in
+`tikv_storage_write_admission_io_budget{kind}` when explaining a stall gate.
+The Store rate and token gauges can remain positive while a live stall closes
+the elastic lane; `effective_elastic_rate` reports the usable elastic rate.
+The guarantee pool can still serve commands no larger than the configured
+guarantee-eligible command cost threshold when private and Store tokens are
+available. After the initial stall clears, elastic grants remain closed while a
+metered restart probe checks whether new work can complete safely. The probe
+uses the existing
+single-flight probe debt and maximum command cost; it does not spend private
+guarantee credit. Ordinary large-command probes remain blocked during stall.
+
+The following `io_budget` kinds explain the live-stall decision without a
+keyspace or Region label:
+
+| Kind | Meaning |
+| --- | --- |
+| `control_window_oldest_age_max_seconds`, `control_window_active_persist_age_max_seconds`, `control_window_queued_bytes_max` | Maximum of the 100 ms control samples in the latest complete 1 s decision window. They retain sub-scrape excursions but are not physical IO histograms. |
+| `stall_entries`, `stall_exits` | Cumulative transitions into and out of the live-stall elastic gate in the current budget lifetime. |
+| `stall_closed_seconds` | Cumulative time while the elastic gate is closed, including both `stalled` and `stall_reopening`. The clock pauses in Off and DryRun. |
+| `stall_io_watermark`, `stall_grants_drained` | Physical IO envelope sequence captured at stall entry (refreshed on an Auto resume) and whether the Auto admission grants outstanding at stall entry have completed. The physical `completed_through` must also pass the watermark before a restart probe. |
+| `stall_recovery_healthy_seconds` | Continuous safe confirmation time before admitting a restart probe. This is independent of the longer evidence required to increase `R`; zero means confirmation has not started, was interrupted, or has finished. |
+| `stall_reopening`, `stall_restart_probe_ready`, `stall_restart_probe_outstanding`, `stall_restart_probe_completed` | `stall_reopening=1` means the restart phase is active and ordinary elastic grants remain closed. It may be reconfirming safety after a mode switch or unsafe sample, waiting for the probe, or checking physical IO after the probe. The ready flag requires confirmation, fresh live feedback, no outstanding probe and no probe debt; request size, pending private work and other admission checks still apply. An outstanding probe retains the single-flight charge until its permit completes. The completed flag means that permit finished but post-probe physical feedback has not yet allowed reopening. |
+| `stall_restart_probe_submitted_before`, `stall_restart_probe_completion_generation`, `stall_restart_probe_watermark` | Store-wide physical submission sequence last sampled before the probe grant, sample generation known when its permit completed, and the submission watermark captured on the first later sample that shows new IO. The completion watermark must pass the captured sequence before elastic grants resume. These Store sequences do not identify one request's IO. A zero watermark means none has been captured. |
+| `stall_recovery_resets`, `stall_recovery_reset_{stale,old_work,live_age,queue,latency,no_progress}` | Cumulative interruptions after safe confirmation had started, with a fixed reason breakdown. Repeated blocked ticks before confirmation starts do not increment these values. |
+
+`stall_recovery_blocked_{stale,old_work,live_age,queue,latency,no_progress,confirming}`
+are fixed one-hot diagnostics while `stalled=1` or `stall_reopening=1`.
+`old_work` means the stall-entry admission grants or a required physical IO
+watermark are still open.
+`stale` means consecutive control ticks or fresh source evidence are missing,
+except when the physical queue has fully drained.
+`live_age` means the oldest outstanding envelope or active persist is above
+its recovery threshold. `queue` means more than 256 KiB live queued bytes or
+more than 64 KiB mean queued bytes during confirmation. `latency` means the
+trailing physical persist or queue wait P99 has not fallen below its recovery
+threshold, or there are no usable completions while IO remains active.
+`no_progress` means the contiguous completion watermark failed to advance
+during a full safe confirmation window while work remained outstanding.
+`confirming` means the safe window is still accumulating. These are control
+states, not another source of IO latency; a normal small physical batch can
+cause a brief queue rise without sustained pressure. The restart probe does
+not raise `R`: after it completes, a fresh physical sample must satisfy the
+recovery bounds, and the usual upward-rate health window starts anew.
+
+`tikv_storage_write_admission_io_budget` is a bounded, Store-wide `GaugeVec`
+with fixed `kind` values. Its lifecycle counts and elapsed seconds are
+snapshots, not Prometheus counters with `_total` suffixes. Compare cumulative
+values only within one budget lifetime; configuration replacement or process
+restart can reset them. `tikv_storage_write_admission_io_reason`
+is a fixed one-hot last-event indicator, not an event count; `decision_health`
+reports the current completed-window classification independently of that
+last-event reason. A low completed-window P99 does not by itself prove that
+the elastic lane has reopened: inspect the live maxima, old-work/grant
+watermarks, recovery confirmation, `stalled` and `stall_reopening` together.
+
 ## Diagnosis and limits
 
 - Higher ks2 `scheduler_first_poll` or `scheduler_wake`, with stable ks2 poll CPU,

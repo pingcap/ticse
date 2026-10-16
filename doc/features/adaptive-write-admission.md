@@ -64,6 +64,20 @@ guarantee-only traffic still creates backlog. Confirmed LSM or apply safety
 pressure can reduce the guarantees sooner. An IO stall pauses elastic grants and
 large-command probes; explicit global safety pressure can stop all new grants.
 
+Reopening a stalled elastic lane does not increase `R`. The lane separately
+retires the admission grants and physical IO envelopes present when it closed,
+then confirms one second of fresh, low live/completed latency and bounded
+queueing (mean at most 64 KiB, live at most 256 KiB). Completed IO must keep
+making progress; a genuinely idle source can instead confirm no new submissions.
+Small batch oscillations within these bounds do not restart confirmation.
+Private grants continue while the lane admits one single-flight, metered
+restart probe through the existing probe-debt ledger. Ordinary elastic refill
+resumes only after that grant completes and fresh physical IO confirms its
+post-completion watermark has retired. Restarting preserves existing debt and
+does not seed credit. Closed-lane observations and the reopening tick cannot
+earn an upward rate probe; its longer healthy-demand window starts after
+service resumes.
+
 Every active keyspace has the same nominal guarantee `G`. With `N` active
 keyspaces, effective private rate is `g = min(G, R/N)`, aggregate private rate
 is `N*g`, and elastic rate is `E = R - N*g`. A keyspace remains active while it

@@ -34,6 +34,103 @@ fn queue_growing(current: f64, previous: f64) -> bool {
     current > previous + previous.mul_add(QUEUE_GROWTH_MARGIN, MIN_QUEUE_GROWTH_BYTES)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReopenBlock {
+    Stale,
+    OldWork,
+    LiveAge,
+    Queue,
+    Latency,
+    NoProgress,
+    Confirming,
+}
+
+const REOPEN_BLOCKS: [(ReopenBlock, &str, &str); 7] = [
+    (
+        ReopenBlock::Stale,
+        "stall_recovery_blocked_stale",
+        "stall_recovery_reset_stale",
+    ),
+    (
+        ReopenBlock::OldWork,
+        "stall_recovery_blocked_old_work",
+        "stall_recovery_reset_old_work",
+    ),
+    (
+        ReopenBlock::LiveAge,
+        "stall_recovery_blocked_live_age",
+        "stall_recovery_reset_live_age",
+    ),
+    (
+        ReopenBlock::Queue,
+        "stall_recovery_blocked_queue",
+        "stall_recovery_reset_queue",
+    ),
+    (
+        ReopenBlock::Latency,
+        "stall_recovery_blocked_latency",
+        "stall_recovery_reset_latency",
+    ),
+    (
+        ReopenBlock::NoProgress,
+        "stall_recovery_blocked_no_progress",
+        "stall_recovery_reset_no_progress",
+    ),
+    (
+        ReopenBlock::Confirming,
+        "stall_recovery_blocked_confirming",
+        "stall_recovery_reset_confirming",
+    ),
+];
+
+/// Reopening the existing rate partition is independent of earning a higher R.
+/// All evidence here comes from work completing while elastic is closed.
+#[derive(Debug, Default)]
+struct StallRecovery {
+    entered_at: Option<Instant>,
+    watermark: u64,
+    healthy_since: Option<Instant>,
+    completed_at_start: u64,
+    queued_bytes_sum: usize,
+    samples: usize,
+    blocked: Option<ReopenBlock>,
+    confirmed: bool,
+    resets: [u64; 7],
+    entries: u64,
+    exits: u64,
+    closed_seconds: f64,
+}
+
+impl StallRecovery {
+    fn reset(&mut self, reason: ReopenBlock) {
+        if self.healthy_since.take().is_some() {
+            self.resets[reason as usize] += 1;
+        }
+        self.queued_bytes_sum = 0;
+        self.samples = 0;
+        self.confirmed = false;
+        self.blocked = Some(reason);
+    }
+}
+
+/// Only a probe owned by this recovery attempt may reopen elastic. An older
+/// probe retains its ordinary debt/outstanding accounting after ownership is
+/// revoked by a new stall or mode change.
+#[derive(Clone, Copy, Debug, Default)]
+enum RestartProbe {
+    #[default]
+    None,
+    Outstanding {
+        submitted_before: u64,
+    },
+    Completed {
+        generation: u64,
+        at: Instant,
+        submitted_before: u64,
+        watermark: Option<u64>,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub initial_rate: f64,
@@ -207,6 +304,9 @@ pub struct Budget {
     pub shortfall: f64,
     pub relief_ineffective: u64,
     pub old_grants_drained: bool,
+    /// The controller captures the admission grant watermark when the lane
+    /// closes, separately from the last Store-rate action watermark.
+    pub stall_grants_drained: bool,
     /// A runnable elastic head fits its policy but not the current Store
     /// partition.
     pub safety_command_blocked: bool,
@@ -271,6 +371,15 @@ pub struct Budget {
     awaiting_relief: bool,
     stall_samples: usize,
     stalled: bool,
+    reopening: bool,
+    restart_probe: RestartProbe,
+    stall_recovery: StallRecovery,
+    window_oldest_age_max: Duration,
+    window_active_persist_age_max: Duration,
+    window_queued_bytes_max: usize,
+    decision_oldest_age_max: Duration,
+    decision_active_persist_age_max: Duration,
+    decision_queued_bytes_max: usize,
     idle_safe_since: Option<Instant>,
     idle_submitted_through: u64,
     last_live_sample_at: Option<Instant>,
@@ -293,6 +402,7 @@ impl Budget {
             shortfall: 0.0,
             relief_ineffective: 0,
             old_grants_drained: true,
+            stall_grants_drained: true,
             safety_command_blocked: false,
             tenants: BTreeMap::new(),
             elastic: Bucket::default(),
@@ -355,6 +465,15 @@ impl Budget {
             awaiting_relief: false,
             stall_samples: 0,
             stalled: false,
+            reopening: false,
+            restart_probe: RestartProbe::None,
+            stall_recovery: StallRecovery::default(),
+            window_oldest_age_max: Duration::ZERO,
+            window_active_persist_age_max: Duration::ZERO,
+            window_queued_bytes_max: 0,
+            decision_oldest_age_max: Duration::ZERO,
+            decision_active_persist_age_max: Duration::ZERO,
+            decision_queued_bytes_max: 0,
             idle_safe_since: None,
             idle_submitted_through: 0,
             last_live_sample_at: None,
@@ -412,12 +531,24 @@ impl Budget {
         self.queued_bytes_sum = 0.0;
         self.queue_samples = 0;
         self.previous_queue_mean = 0.0;
+        self.stall_recovery.reset(ReopenBlock::Stale);
+        self.restart_probe = RestartProbe::None;
+        self.window_oldest_age_max = Duration::ZERO;
+        self.window_active_persist_age_max = Duration::ZERO;
+        self.window_queued_bytes_max = 0;
+        self.decision_oldest_age_max = Duration::ZERO;
+        self.decision_active_persist_age_max = Duration::ZERO;
+        self.decision_queued_bytes_max = 0;
     }
 
     /// Stop the rate clock while admission is not enforcing. Existing debt and
     /// outstanding probes survive mode changes without free repayment.
     pub fn pause(&mut self, now: Instant) {
         self.last_refill = now;
+        if let Some(entered_at) = self.stall_recovery.entered_at.take() {
+            self.stall_recovery.closed_seconds +=
+                now.saturating_duration_since(entered_at).as_secs_f64();
+        }
         for tenant in self.tenants.values_mut() {
             tenant.last_refill = now;
         }
@@ -497,7 +628,11 @@ impl Budget {
             self.guaranteed_rate / self.active_count as f64
         };
         let elastic_rate = (rate - self.guaranteed_rate).max(0.0);
-        self.effective_rate = if self.stalled { 0.0 } else { elastic_rate };
+        self.effective_rate = if self.stalled || self.reopening {
+            0.0
+        } else {
+            elastic_rate
+        };
         self.normal_total.set_rate(rate, self.config.burst, 0.0);
         if rate > 0.0 {
             self.normal_total.capacity += self
@@ -618,6 +753,13 @@ impl Budget {
     /// bounded probe after fresh IO health and all previous probe debt clear.
     /// The caller also checks private pending work, resources and safety.
     pub fn probe_eligible(&self, id: u32, cost: u64, now: Instant) -> bool {
+        let restart_ready = self.reopening
+            && self.stall_recovery.confirmed
+            && self.stall_grants_drained
+            && matches!(self.restart_probe, RestartProbe::None)
+            && self
+                .last_live_sample_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= FRESHNESS);
         let known_healthy = {
             let decision = self.last_decision(now);
             decision.health == Health::Healthy
@@ -642,7 +784,7 @@ impl Budget {
         });
         cost <= self.config.max_command_cost
             && self.tenants.get(&id).is_some_and(|tenant| tenant.active)
-            && !self.normal_envelope_fits(id, cost)
+            && (self.reopening || !self.normal_envelope_fits(id, cost))
             && self.total_rate > 0.0
             && !self.stalled
             && !self.probe_outstanding
@@ -650,7 +792,7 @@ impl Budget {
             && self
                 .last_probe
                 .is_none_or(|at| now.saturating_duration_since(at) >= PROBE_INTERVAL)
-            && (known_healthy || idle_drained)
+            && (restart_ready || (!self.reopening && (known_healthy || idle_drained)))
     }
 
     /// A probe is a separate single-flight debt, never a private grant.
@@ -663,6 +805,11 @@ impl Budget {
         self.probe_debt += cost as f64;
         self.last_probe = Some(now);
         self.granted_probe += cost as f64;
+        if self.reopening {
+            self.restart_probe = RestartProbe::Outstanding {
+                submitted_before: self.last_submitted_through,
+            };
+        }
         Some(Charge {
             guarantee: 0.0,
             elastic: 0.0,
@@ -676,6 +823,20 @@ impl Budget {
         debug_assert!(charge.probe > 0.0 && self.probe_outstanding);
         self.refill(now);
         self.probe_outstanding = false;
+        if let RestartProbe::Outstanding { submitted_before } = self.restart_probe {
+            self.restart_probe = if started {
+                // Execution completion can include an error. Require a newer
+                // physical snapshot to cover any IO submitted by the probe.
+                RestartProbe::Completed {
+                    generation: self.last_generation,
+                    at: now,
+                    submitted_before,
+                    watermark: None,
+                }
+            } else {
+                RestartProbe::None
+            };
+        }
         if !started {
             self.probe_debt = (self.probe_debt - charge.probe).max(0.0);
             self.refunded_probe += charge.probe;
@@ -688,6 +849,12 @@ impl Budget {
 
     pub fn probe_outstanding(&self) -> bool {
         self.probe_outstanding
+    }
+
+    /// Normal elastic grants stay closed until a single accounted restart
+    /// probe completes and fresh physical feedback confirms its work retired.
+    pub fn reopening(&self) -> bool {
+        self.reopening
     }
 
     pub fn guaranteed_rate(&self) -> f64 {
@@ -937,12 +1104,180 @@ impl Budget {
         }
     }
 
+    /// Confirm safe IO for one accounted restart probe, then require newer
+    /// physical feedback to cover that probe before reopening the current R.
+    /// This accepts ordinary small batch queue oscillation independently of
+    /// the longer, stricter health window for an upward rate probe.
+    fn update_stall_recovery(&mut self, sample: RaftIoSample, now: Instant, fresh: bool) {
+        if !self.stalled && !self.reopening {
+            return;
+        }
+        if matches!(self.restart_probe, RestartProbe::Outstanding { .. }) {
+            // Fast stall detection still runs outside this helper. Do not
+            // mistake the single probe's own bounded work for another grant.
+            return;
+        }
+        let post_probe_watermark = if let RestartProbe::Completed {
+            generation,
+            at,
+            submitted_before,
+            watermark,
+        } = self.restart_probe
+        {
+            if sample.generation <= generation {
+                self.stall_recovery.reset(ReopenBlock::NoProgress);
+                return;
+            }
+            if sample.submitted_through <= submitted_before {
+                self.stall_recovery.blocked = Some(ReopenBlock::NoProgress);
+                if now.saturating_duration_since(at) >= PROBE_INTERVAL
+                    && self.stall_grants_drained
+                    && self
+                        .last_live_sample_at
+                        .is_some_and(|last| now.saturating_duration_since(last) <= FRESHNESS)
+                    && sample.queued_units == 0
+                    && sample.queued_bytes == 0
+                    && sample.oldest_age.is_zero()
+                    && sample.active_persist_age.is_zero()
+                    && sample.completed_through >= sample.submitted_through
+                    && sample.completed_through >= self.stall_recovery.watermark
+                {
+                    // A started request may fail before proposing. Keep the
+                    // lane closed and its debt accounted, but let a later
+                    // request perform the one restart probe instead.
+                    self.restart_probe = RestartProbe::None;
+                    self.stall_recovery.confirmed = true;
+                    self.stall_recovery.blocked = None;
+                }
+                return;
+            }
+            let watermark = watermark.unwrap_or(sample.submitted_through);
+            self.restart_probe = RestartProbe::Completed {
+                generation,
+                at,
+                submitted_before,
+                watermark: Some(watermark),
+            };
+            Some((at, watermark))
+        } else {
+            None
+        };
+        let drained = sample.queued_units == 0
+            && sample.queued_bytes == 0
+            && sample.oldest_age.is_zero()
+            && sample.active_persist_age.is_zero()
+            && sample.completed_through >= sample.submitted_through;
+        // An empty instantaneous snapshot is common between victim writes.
+        // Only unchanged submissions across live snapshots can substitute for
+        // completed-latency evidence on a genuinely idle source.
+        let idle = drained && self.idle_safe_since.is_some_and(|at| at < now);
+        let consecutive = self
+            .last_live_sample_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= FRESHNESS);
+        let block = if !consecutive
+            || (!fresh && !idle)
+            || post_probe_watermark.is_some_and(|(at, _)| sample.observed_at < at && !idle)
+        {
+            Some(ReopenBlock::Stale)
+        } else if !self.stall_grants_drained
+            || sample.completed_through < self.stall_recovery.watermark
+            || post_probe_watermark
+                .is_some_and(|(_, watermark)| sample.completed_through < watermark)
+        {
+            Some(ReopenBlock::OldWork)
+        } else if sample.oldest_age >= self.config.queue_recovery
+            || sample.active_persist_age >= self.config.persist_recovery
+        {
+            Some(ReopenBlock::LiveAge)
+        } else if sample.queued_bytes > PROBE_QUEUE_LIVE_BYTES {
+            Some(ReopenBlock::Queue)
+        } else if !idle
+            && (sample.elapsed < WINDOW
+                || sample
+                    .persist
+                    .quantile(0.99)
+                    .is_none_or(|us| us / 1e6 >= self.config.persist_recovery.as_secs_f64())
+                || sample
+                    .channel
+                    .quantile(0.99)
+                    .into_iter()
+                    .chain(sample.pending.quantile(0.99))
+                    .reduce(f64::max)
+                    .is_none_or(|us| us / 1e6 >= self.config.queue_recovery.as_secs_f64()))
+        {
+            Some(ReopenBlock::Latency)
+        } else {
+            None
+        };
+        if let Some(reason) = block {
+            self.stall_recovery.reset(reason);
+            return;
+        }
+
+        if post_probe_watermark.is_some() {
+            self.stall_recovery.exits += 1;
+            self.stall_recovery.closed_seconds += now
+                .saturating_duration_since(self.stall_recovery.entered_at.take().unwrap())
+                .as_secs_f64();
+            self.stall_recovery.healthy_since = None;
+            self.stall_recovery.queued_bytes_sum = 0;
+            self.stall_recovery.samples = 0;
+            self.stall_recovery.blocked = None;
+            self.stall_recovery.confirmed = false;
+            self.restart_probe = RestartProbe::None;
+            self.reopening = false;
+            self.stall_samples = 0;
+            self.reason = "stall_recovery";
+            return;
+        }
+
+        let recovery = &mut self.stall_recovery;
+        if recovery.confirmed {
+            return;
+        }
+        if recovery.healthy_since.is_none() {
+            recovery.completed_at_start = sample.completed_through;
+            recovery.healthy_since = Some(now);
+        }
+        let since = recovery.healthy_since.unwrap();
+        recovery.queued_bytes_sum += sample.queued_bytes;
+        recovery.samples += 1;
+        if recovery.queued_bytes_sum as f64 / recovery.samples as f64 > PROBE_QUEUE_MEAN_BYTES {
+            recovery.reset(ReopenBlock::Queue);
+            return;
+        }
+        recovery.blocked = Some(ReopenBlock::Confirming);
+        if now.saturating_duration_since(since) < WINDOW {
+            return;
+        }
+        if !idle && sample.completed_through <= recovery.completed_at_start {
+            recovery.reset(ReopenBlock::NoProgress);
+            return;
+        }
+
+        recovery.healthy_since = None;
+        recovery.queued_bytes_sum = 0;
+        recovery.samples = 0;
+        recovery.blocked = None;
+        recovery.confirmed = true;
+        self.stalled = false;
+        self.reopening = true;
+        self.stall_samples = 0;
+        self.reason = "stall_restart_probe";
+    }
+
     /// Consume each physical IO epoch once and propose an action from disjoint
     /// one-second windows. This never changes the Store admission rate.
     pub fn update(&mut self, sample: RaftIoSample, now: Instant) -> IoDecision {
         self.refill(now);
         if sample.generation <= self.last_generation {
             return self.last_decision(now);
+        }
+        if (self.stalled || self.reopening) && self.stall_recovery.entered_at.is_none() {
+            // Off and DryRun pause the enforcing clock without clearing the
+            // gate or its old-work watermark. Fresh Auto IO starts it again.
+            self.stall_recovery.entered_at = Some(now);
+            self.stall_recovery.watermark = sample.submitted_through;
         }
         if self
             .last_decision_at
@@ -956,6 +1291,11 @@ impl Budget {
         self.last_submitted_through = sample.submitted_through;
         self.queued_bytes_sum += sample.queued_bytes as f64;
         self.queue_samples += 1;
+        self.window_oldest_age_max = self.window_oldest_age_max.max(sample.oldest_age);
+        self.window_active_persist_age_max = self
+            .window_active_persist_age_max
+            .max(sample.active_persist_age);
+        self.window_queued_bytes_max = self.window_queued_bytes_max.max(sample.queued_bytes);
         let live_stall = sample.oldest_age >= self.config.stall
             || sample.active_persist_age >= self.config.stall;
         if live_stall {
@@ -967,19 +1307,28 @@ impl Budget {
             0
         };
         if self.stall_samples >= 3 && !self.stalled {
+            if !self.reopening {
+                self.stall_recovery.entries += 1;
+                self.stall_recovery.entered_at = Some(now);
+            }
             self.stalled = true;
+            self.reopening = false;
+            self.restart_probe = RestartProbe::None;
+            self.stall_recovery.watermark = sample.submitted_through;
+            self.stall_recovery.reset(ReopenBlock::OldWork);
             self.reason = "live_stall";
         }
         // Neither a closed elastic lane nor suppressed relief is evidence that
         // raising R is safe. Capture this before either state can clear below.
-        let probe_was_unblocked = !self.stalled && !self.ineffective;
+        let probe_was_unblocked = !self.stalled && !self.reopening && !self.ineffective;
+        let lane_was_open = !self.stalled && !self.reopening;
         let fresh = now.saturating_duration_since(sample.observed_at) <= FRESHNESS;
         let old_work_retired =
             self.old_grants_drained && sample.completed_through >= self.action_watermark;
         // The live fields are read at snapshot time even if no producer has
         // refreshed the completed-latency histogram's observed_at timestamp.
         // Require successive fresh ticks with no newly submitted work before
-        // reopening a stalled elastic lane or allowing a single large probe.
+        // allowing a single large-command probe without completed latencies.
         let idle_drained = old_work_retired
             && sample.queued_units == 0
             && sample.queued_bytes == 0
@@ -999,15 +1348,15 @@ impl Budget {
         } else {
             self.idle_safe_since = None;
         }
+        self.update_stall_recovery(sample, now, fresh);
         self.last_live_sample_at = Some(now);
-        if self.stalled
-            && self
-                .idle_safe_since
-                .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY)
-        {
-            self.stalled = false;
-            self.stall_samples = 0;
-            self.reason = "stall_idle_recovery";
+        if !lane_was_open {
+            // Quiet IO while elastic is closed does not validate a higher R,
+            // including the tick that reopens the existing rate partition.
+            self.healthy_since = None;
+            self.probe_healthy_since = None;
+            self.demand_windows = 0;
+            self.probe_demand_windows = 0;
         }
         if now.saturating_duration_since(self.last_window) < WINDOW {
             let mut decision = self.last_decision;
@@ -1022,7 +1371,8 @@ impl Budget {
             decision.probe_ready = false;
             decision.stalled = self.stalled;
             decision.old_work_retired = old_work_retired;
-            decision.safety_recoverable &= !live_stall && !live_queue_growth && old_work_retired;
+            decision.safety_recoverable &=
+                lane_was_open && !live_stall && !live_queue_growth && old_work_retired;
             decision.queue_stable &= fresh && !live_queue_growth;
             decision.probe_safe &= probe_was_unblocked
                 && !self.stalled
@@ -1120,6 +1470,12 @@ impl Budget {
         self.decision_queue_mean = queue_mean;
         self.decision_oldest_age = sample.oldest_age.as_secs_f64();
         self.decision_active_persist_age = sample.active_persist_age.as_secs_f64();
+        self.decision_oldest_age_max = self.window_oldest_age_max;
+        self.decision_active_persist_age_max = self.window_active_persist_age_max;
+        self.decision_queued_bytes_max = self.window_queued_bytes_max;
+        self.window_oldest_age_max = Duration::ZERO;
+        self.window_active_persist_age_max = Duration::ZERO;
+        self.window_queued_bytes_max = 0;
         self.decision_generation = sample.generation;
         self.decision_persist_samples = sample.persist.count;
         self.decision_persist = persist.unwrap_or(f64::NAN);
@@ -1186,7 +1542,12 @@ impl Budget {
         if self.ineffective && pressure && (growing || live_stall) {
             self.ineffective = false;
         }
-        let safety_recoverable = old_work_retired && !growing && !live_stall && !pressure;
+        let safety_recoverable = lane_was_open
+            && !self.stalled
+            && old_work_retired
+            && !growing
+            && !live_stall
+            && !pressure;
         if small_service_floor {
             self.reason = "service_floor";
         }
@@ -1246,6 +1607,7 @@ impl Budget {
             && old_work_retired
             && cooled
             && !self.stalled
+            && !self.reopening
             && !self.ineffective
             && if self.effective_rate > 0.0 {
                 self.window_rate > 0.0 || backlog >= 0.8
@@ -1255,13 +1617,9 @@ impl Budget {
         if self.ineffective {
             self.reason = "ineffective_relief";
         }
-        if healthy && old_work_retired {
+        if healthy && old_work_retired && lane_was_open && !self.stalled {
             let since = *self.healthy_since.get_or_insert(now);
             self.demand_windows = if binding { self.demand_windows + 1 } else { 0 };
-            if self.stalled && now.saturating_duration_since(since) >= HEALTHY {
-                self.stalled = false;
-                self.reason = "stall_recovery";
-            }
             if self.ineffective && now.saturating_duration_since(since) >= HEALTHY {
                 self.ineffective = false;
                 self.reason = "relief_recovered";
@@ -1346,7 +1704,7 @@ impl Budget {
 
     /// Current control evidence and settings, using the same internal window.
     pub fn feedback_status(&self, now: Instant) -> Vec<(&'static str, f64)> {
-        vec![
+        let mut status = vec![
             ("store_total_rate", self.total_rate),
             ("store_total_tokens", self.normal_total.tokens),
             ("guarantee_pool_rate", self.guaranteed_rate),
@@ -1430,6 +1788,93 @@ impl Budget {
             ),
             ("live_stall_seconds", self.config.stall.as_secs_f64()),
             ("stalled", f64::from(self.stalled)),
+            ("stall_reopening", f64::from(self.reopening)),
+            (
+                "stall_restart_probe_ready",
+                f64::from(
+                    self.reopening
+                        && self.stall_recovery.confirmed
+                        && matches!(self.restart_probe, RestartProbe::None)
+                        && !self.probe_outstanding
+                        && self.probe_debt == 0.0
+                        && self
+                            .last_live_sample_at
+                            .is_some_and(|at| now.saturating_duration_since(at) <= FRESHNESS),
+                ),
+            ),
+            (
+                "stall_restart_probe_outstanding",
+                f64::from(matches!(
+                    self.restart_probe,
+                    RestartProbe::Outstanding { .. }
+                )),
+            ),
+            (
+                "stall_restart_probe_completed",
+                f64::from(matches!(self.restart_probe, RestartProbe::Completed { .. })),
+            ),
+            (
+                "stall_restart_probe_watermark",
+                match self.restart_probe {
+                    RestartProbe::Completed { watermark, .. } => watermark.unwrap_or(0) as f64,
+                    _ => 0.0,
+                },
+            ),
+            (
+                "stall_restart_probe_submitted_before",
+                match self.restart_probe {
+                    RestartProbe::Outstanding { submitted_before }
+                    | RestartProbe::Completed {
+                        submitted_before, ..
+                    } => submitted_before as f64,
+                    RestartProbe::None => 0.0,
+                },
+            ),
+            (
+                "stall_restart_probe_completion_generation",
+                match self.restart_probe {
+                    RestartProbe::Completed { generation, .. } => generation as f64,
+                    _ => 0.0,
+                },
+            ),
+            ("stall_entries", self.stall_recovery.entries as f64),
+            ("stall_exits", self.stall_recovery.exits as f64),
+            (
+                "stall_closed_seconds",
+                self.stall_recovery.closed_seconds
+                    + self
+                        .stall_recovery
+                        .entered_at
+                        .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64()),
+            ),
+            ("stall_io_watermark", self.stall_recovery.watermark as f64),
+            ("stall_grants_drained", f64::from(self.stall_grants_drained)),
+            (
+                "stall_recovery_healthy_seconds",
+                self.stall_recovery
+                    .healthy_since
+                    .filter(|_| {
+                        self.last_live_sample_at
+                            .is_some_and(|at| now.saturating_duration_since(at) <= FRESHNESS)
+                    })
+                    .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64()),
+            ),
+            (
+                "stall_recovery_resets",
+                self.stall_recovery.resets.iter().sum::<u64>() as f64,
+            ),
+            (
+                "control_window_oldest_age_max_seconds",
+                self.decision_oldest_age_max.as_secs_f64(),
+            ),
+            (
+                "control_window_active_persist_age_max_seconds",
+                self.decision_active_persist_age_max.as_secs_f64(),
+            ),
+            (
+                "control_window_queued_bytes_max",
+                self.decision_queued_bytes_max as f64,
+            ),
             ("feedback_generation", self.last_generation as f64),
             ("decision_generation", self.decision_generation as f64),
             (
@@ -1469,7 +1914,19 @@ impl Budget {
                 self.healthy_since
                     .map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64()),
             ),
-        ]
+        ];
+        for (reason, blocked, reset) in REOPEN_BLOCKS {
+            status.push((
+                blocked,
+                f64::from(
+                    (self.stalled || self.reopening) && self.stall_recovery.blocked == Some(reason),
+                ),
+            ));
+            if reason != ReopenBlock::Confirming {
+                status.push((reset, self.stall_recovery.resets[reason as usize] as f64));
+            }
+        }
+        status
     }
 
     pub fn store_tokens(&self) -> f64 {
@@ -1546,6 +2003,37 @@ pub(super) mod tests {
         } else {
             16 * 1024
         };
+        io
+    }
+
+    fn enter_stall(budget: &mut Budget, now: Instant) -> Instant {
+        for generation in 1..=3 {
+            let at = now + Duration::from_millis(100 * generation);
+            let mut live = sample(at, generation, 100);
+            live.oldest_age = Duration::from_millis(11);
+            live.submitted_through = 101;
+            live.completed_through = 100;
+            let decision = budget.update(live, at);
+            assert_eq!(decision.stalled, generation == 3);
+            budget.allocate(budget.total_rate, at);
+        }
+        assert_eq!(budget.effective_rate, 0.0);
+        assert_eq!(budget.stall_recovery.watermark, 101);
+        now + Duration::from_millis(300)
+    }
+
+    fn busy_recovery_sample(at: Instant, generation: u64) -> RaftIoSample {
+        let mut io = sample(at, generation, 100);
+        io.submitted_through = 100 + generation;
+        io.completed_through = io.submitted_through - 1;
+        io.queued_units = 1;
+        io.queued_bytes = if generation % 2 == 0 {
+            16 * 1024
+        } else {
+            32 * 1024
+        };
+        io.oldest_age = Duration::from_micros(100);
+        io.active_persist_age = Duration::from_micros(100);
         io
     }
 
@@ -2157,6 +2645,318 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn test_small_busy_queue_reopens_current_rate_without_minting_credit() {
+        let now = Instant::now();
+        let mut cfg = config();
+        cfg.burst = Duration::from_millis(20);
+        let mut budget = Budget::new(cfg, now);
+        budget.allocate(1_200.0, now);
+        budget.set_active(1, true, now);
+        budget.set_active(2, true, now);
+        enter_stall(&mut budget, now);
+        budget.elastic.tokens = -7.0;
+        budget.tenants.get_mut(&2).unwrap().elastic.tokens = -7.0;
+
+        // The queue alternates between small ordinary batches while new
+        // victim work continuously retires. Its 1 KiB growth resets for R
+        // recovery must not keep the existing elastic partition closed.
+        for tick in 4..=14 {
+            let at = now + Duration::from_millis(100 * tick);
+            let decision = budget.update(busy_recovery_sample(at, tick), at);
+            assert!(!decision.probe_safe);
+            assert!(!decision.probe_ready);
+            assert!(!decision.recover);
+            assert!(!decision.safety_recoverable);
+            assert_eq!(decision.stalled, tick < 14);
+            assert!(budget.healthy_since.is_none());
+            assert!(budget.probe_healthy_since.is_none());
+            let private = budget.tenants[&1].guarantee.tokens;
+            let total = budget.total_tokens();
+            budget.allocate(budget.total_rate, at);
+            assert_eq!(budget.total_rate, 1_200.0);
+            assert!(budget.total_tokens() <= total);
+            assert_eq!(budget.tenants[&1].guarantee.tokens, private);
+            assert_eq!(budget.elastic.tokens, -7.0);
+            assert_eq!(budget.tenants[&2].elastic.tokens, -7.0);
+        }
+        assert!(budget.reopening());
+        assert_eq!(budget.effective_rate, 0.0);
+        assert_eq!(budget.stall_recovery.entries, 1);
+        assert_eq!(budget.stall_recovery.exits, 0);
+        assert_eq!(budget.stall_recovery.resets, [0; 7]);
+        assert!(budget.charge(2, 11, false).is_none());
+        assert_eq!(budget.charge(1, 10, true).unwrap().guarantee, 10.0);
+        let at = now + Duration::from_millis(1_400);
+        let total = budget.total_tokens();
+        let private = budget.tenants[&1].guarantee.tokens;
+        let probe = budget.charge_probe(2, 11, at).unwrap();
+        assert_eq!(probe.probe, 11.0);
+        assert_eq!(probe.guarantee + probe.elastic, 0.0);
+        assert_eq!(budget.total_tokens(), total);
+        assert_eq!(budget.tenants[&1].guarantee.tokens, private);
+        assert!(!budget.probe_eligible(2, 11, at));
+        budget.complete_probe(probe, true, at);
+        assert!(budget.reopening());
+        assert_eq!(budget.effective_rate, 0.0);
+        assert!(!budget.update(busy_recovery_sample(at, 14), at).probe_ready);
+        for tick in 15..=16 {
+            let at = now + Duration::from_millis(100 * tick);
+            budget.update(busy_recovery_sample(at, tick), at);
+            let total = budget.total_tokens();
+            budget.allocate(budget.total_rate, at);
+            assert!(budget.total_tokens() <= total);
+            assert_eq!(budget.reopening(), tick < 16);
+            assert_eq!(budget.elastic.tokens, -7.0);
+            assert_eq!(budget.tenants[&2].elastic.tokens, -7.0);
+        }
+        assert_eq!(budget.total_rate, 1_200.0);
+        assert_eq!(budget.effective_rate, 800.0);
+        assert_eq!(budget.stall_recovery.exits, 1);
+        assert!((budget.stall_recovery.closed_seconds - 1.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_stall_reopen_waits_for_entry_physical_and_admission_watermarks() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        enter_stall(&mut budget, now);
+        for tick in 4..=24 {
+            let at = now + Duration::from_millis(100 * tick);
+            let mut io = busy_recovery_sample(at, tick);
+            if tick <= 14 {
+                io.completed_through = 100;
+            } else {
+                budget.stall_grants_drained = false;
+            }
+            assert!(budget.update(io, at).stalled);
+            assert!(budget.stall_recovery.healthy_since.is_none());
+            assert_eq!(budget.stall_recovery.blocked, Some(ReopenBlock::OldWork));
+        }
+        budget.stall_grants_drained = true;
+        for tick in 25..=35 {
+            let at = now + Duration::from_millis(100 * tick);
+            assert_eq!(
+                budget.update(busy_recovery_sample(at, tick), at).stalled,
+                tick < 35
+            );
+        }
+        assert!(budget.reopening());
+        assert_eq!(budget.stall_recovery.exits, 0);
+    }
+
+    #[test]
+    fn test_unsafe_stall_reopen_evidence_resets_confirmation_with_reason() {
+        for expected in [
+            ReopenBlock::Stale,
+            ReopenBlock::LiveAge,
+            ReopenBlock::Queue,
+            ReopenBlock::Latency,
+            ReopenBlock::OldWork,
+        ] {
+            let now = Instant::now();
+            let mut budget = Budget::new(config(), now);
+            budget.set_active(1, true, now);
+            enter_stall(&mut budget, now);
+            let at = now + Duration::from_millis(400);
+            assert!(budget.update(busy_recovery_sample(at, 4), at).stalled);
+            assert!(budget.stall_recovery.healthy_since.is_some());
+            let at = now + Duration::from_millis(500);
+            let mut io = busy_recovery_sample(at, 5);
+            match expected {
+                ReopenBlock::Stale => io.observed_at = at - FRESHNESS - Duration::from_millis(1),
+                ReopenBlock::LiveAge => io.oldest_age = budget.config.stall,
+                ReopenBlock::Queue => io.queued_bytes = PROBE_QUEUE_LIVE_BYTES + 1,
+                ReopenBlock::Latency => {
+                    io.persist = sample(at, 5, 2_000).persist;
+                }
+                ReopenBlock::OldWork => budget.stall_grants_drained = false,
+                _ => unreachable!(),
+            }
+            assert!(budget.update(io, at).stalled);
+            assert!(budget.stall_recovery.healthy_since.is_none());
+            assert_eq!(budget.stall_recovery.blocked, Some(expected));
+            assert_eq!(budget.stall_recovery.resets[expected as usize], 1);
+            assert_eq!(budget.stall_recovery.entries, 1);
+            assert_eq!(budget.stall_recovery.exits, 0);
+        }
+    }
+
+    #[test]
+    fn test_nonempty_stall_reopen_requires_new_completion_progress() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        enter_stall(&mut budget, now);
+        for tick in 4..=14 {
+            let at = now + Duration::from_millis(100 * tick);
+            let mut io = busy_recovery_sample(at, tick);
+            io.completed_through = 101;
+            assert!(budget.update(io, at).stalled);
+        }
+        assert_eq!(budget.stall_recovery.blocked, Some(ReopenBlock::NoProgress));
+        assert_eq!(
+            budget.stall_recovery.resets[ReopenBlock::NoProgress as usize],
+            1
+        );
+    }
+
+    #[test]
+    fn test_restart_probe_without_new_io_retries_without_opening_or_free_credit() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        enter_stall(&mut budget, now);
+        for tick in 4..=14 {
+            let at = now + Duration::from_millis(100 * tick);
+            budget.update(busy_recovery_sample(at, tick), at);
+        }
+        let at = now + Duration::from_millis(1_400);
+        let charge = budget.charge_probe(1, 100, at).unwrap();
+        let tokens = budget.total_tokens();
+        budget.complete_probe(charge, true, at);
+        assert_eq!(budget.probe_debt(), 100.0);
+        assert_eq!(budget.total_tokens(), tokens);
+        for tick in 15..=17 {
+            let at = now + Duration::from_millis(100 * tick);
+            let mut idle = sample(at, tick, 100);
+            idle.submitted_through = 114;
+            idle.completed_through = 114;
+            budget.update(idle, at);
+            budget.allocate(budget.total_rate, at);
+            assert!(budget.reopening());
+            assert_eq!(budget.effective_rate, 0.0);
+            assert_eq!(budget.stall_recovery.exits, 0);
+        }
+        let at = now + Duration::from_millis(1_700);
+        assert!(budget.probe_eligible(1, 100, at));
+        let charge = budget.charge_probe(1, 100, at).unwrap();
+        let tokens = budget.total_tokens();
+        budget.complete_probe(charge, false, at);
+        assert_eq!(budget.total_tokens(), tokens);
+        assert_eq!(budget.probe_debt(), 0.0);
+        assert!(budget.reopening());
+        assert!(!budget.probe_eligible(1, 100, at));
+    }
+
+    #[test]
+    fn test_new_stall_or_mode_change_revokes_old_restart_probe_ownership() {
+        for mode_change in [false, true] {
+            let now = Instant::now();
+            let mut budget = Budget::new(config(), now);
+            budget.set_active(1, true, now);
+            enter_stall(&mut budget, now);
+            for tick in 4..=14 {
+                let at = now + Duration::from_millis(100 * tick);
+                budget.update(busy_recovery_sample(at, tick), at);
+            }
+            let at = now + Duration::from_millis(1_400);
+            let charge = budget.charge_probe(1, 100, at).unwrap();
+            if mode_change {
+                budget.reset_positive(at);
+                assert_eq!(budget.probe_debt(), 100.0);
+                assert!(budget.probe_outstanding());
+            }
+            for tick in 15..=17 {
+                let at = now + Duration::from_millis(100 * tick);
+                let mut io = busy_recovery_sample(at, tick);
+                if !mode_change {
+                    io.oldest_age = Duration::from_millis(11);
+                }
+                budget.update(io, at);
+            }
+            assert!(matches!(budget.restart_probe, RestartProbe::None));
+            let at = now + Duration::from_millis(1_700);
+            budget.complete_probe(charge, true, at);
+            assert!(matches!(budget.restart_probe, RestartProbe::None));
+            for tick in 18..=28 {
+                let at = now + Duration::from_millis(100 * tick);
+                budget.update(busy_recovery_sample(at, tick), at);
+                budget.allocate(budget.total_rate, at);
+                assert_eq!(budget.effective_rate, 0.0);
+                assert_eq!(budget.stall_recovery.exits, 0);
+            }
+            assert!(!budget.stalled);
+            assert!(budget.reopening());
+            assert!(budget.probe_eligible(1, 100, now + Duration::from_millis(2_800)));
+        }
+    }
+
+    #[test]
+    fn test_mode_pause_stops_stall_duration_and_restarts_confirmation() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        enter_stall(&mut budget, now);
+        for tick in 4..=8 {
+            let at = now + Duration::from_millis(100 * tick);
+            assert!(budget.update(busy_recovery_sample(at, tick), at).stalled);
+        }
+        budget.reset_positive(now + Duration::from_millis(800));
+        assert_eq!(budget.stall_recovery.entries, 1);
+        assert_eq!(budget.stall_recovery.watermark, 101);
+        assert_eq!(budget.stall_recovery.closed_seconds, 0.5);
+        assert!(budget.stall_recovery.entered_at.is_none());
+        assert!(budget.stall_recovery.healthy_since.is_none());
+        for second in 1..=10 {
+            let at = now + Duration::from_secs(second);
+            budget.pause(at);
+            let status = budget.feedback_status(at);
+            assert_eq!(
+                status
+                    .iter()
+                    .find(|(k, _)| *k == "stall_closed_seconds")
+                    .unwrap()
+                    .1,
+                0.5
+            );
+        }
+        let start = now + Duration::from_secs(10);
+        budget.reset_positive(start);
+        for tick in 1..=12 {
+            let at = start + Duration::from_millis(100 * tick);
+            assert_eq!(
+                budget
+                    .update(busy_recovery_sample(at, tick + 8), at)
+                    .stalled,
+                tick < 12
+            );
+        }
+        assert!(budget.reopening());
+        budget.pause(start + Duration::from_millis(1_200));
+        assert!((budget.stall_recovery.closed_seconds - 1.6).abs() < 1e-9);
+        assert_eq!(budget.stall_recovery.entries, 1);
+        assert_eq!(budget.stall_recovery.exits, 0);
+    }
+
+    #[test]
+    fn test_control_window_retains_live_peaks_between_decisions() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        for tick in 1..=20 {
+            let at = now + Duration::from_millis(100 * tick);
+            let mut io = sample(at, tick, 100);
+            if tick == 1 {
+                io.oldest_age = Duration::from_millis(11);
+                io.active_persist_age = Duration::from_millis(3);
+                io.queued_bytes = 200 * 1024;
+            }
+            budget.update(io, at);
+            if (10..20).contains(&tick) {
+                assert_eq!(budget.decision_oldest_age_max, Duration::from_millis(11));
+                assert_eq!(
+                    budget.decision_active_persist_age_max,
+                    Duration::from_millis(3)
+                );
+                assert_eq!(budget.decision_queued_bytes_max, 200 * 1024);
+            }
+        }
+        assert_eq!(budget.decision_oldest_age_max, Duration::ZERO);
+        assert_eq!(budget.decision_active_persist_age_max, Duration::ZERO);
+        assert_eq!(budget.decision_queued_bytes_max, 0);
+    }
+
+    #[test]
     fn test_idle_drain_reopens_stalled_lane_without_claiming_healthy_io() {
         let now = Instant::now();
         let mut budget = Budget::new(config(), now);
@@ -2190,6 +2990,18 @@ pub(super) mod tests {
             Health::Unknown
         );
         budget.allocate(budget.total_rate, start + HEALTHY);
+        assert!(budget.reopening());
+        assert_eq!(budget.effective_rate, 0.0);
+        let at = start + HEALTHY;
+        let probe = budget.charge_probe(1, 100, at).unwrap();
+        budget.complete_probe(probe, true, at);
+        let at = at + Duration::from_millis(100);
+        let mut completed = sample(at, 55, 100);
+        completed.submitted_through = 102;
+        completed.completed_through = 102;
+        budget.update(completed, at);
+        budget.allocate(budget.total_rate, at);
+        assert!(!budget.reopening());
         assert!(budget.effective_rate > 0.0);
     }
 
@@ -2200,53 +3012,48 @@ pub(super) mod tests {
         budget.allocate(2_000.0, now);
         budget.set_active(1, true, now);
         budget.safety_command_blocked = true;
-        let mut generation = 0;
-
-        for tick in 1..=3 {
-            generation += 1;
-            let at = now + Duration::from_millis(100 * tick);
-            let mut live = sample(at, generation, 100);
-            live.oldest_age = Duration::from_millis(11);
-            live.submitted_through = 101;
-            live.completed_through = 100;
-            budget.update(live, at);
-        }
-        assert!(budget.stalled);
-        budget.allocate(2_000.0, now + Duration::from_millis(300));
-        assert_eq!(budget.effective_rate, 0.0);
+        enter_stall(&mut budget, now);
 
         // Quiet physical IO while the lane is closed must not earn probe time,
         // even when a blocked command makes the Store look budget-bound.
-        for tick in 10..=60 {
+        for tick in 4..=14 {
             if tick % 10 == 0 {
                 seed_feedback_demand(&mut budget, 0.99, 0.9);
             }
-            generation += 1;
             let at = now + Duration::from_millis(100 * tick);
-            let mut idle = sample(at, generation, 100);
-            idle.submitted_through = 101;
-            idle.completed_through = 101;
-            let decision = budget.update(idle, at);
+            let decision = budget.update(busy_recovery_sample(at, tick), at);
             assert!(!decision.probe_safe);
             assert!(!decision.probe_ready);
+            assert!(!decision.recover);
         }
         assert!(!budget.stalled);
+        assert!(budget.reopening());
+        assert!(budget.healthy_since.is_none());
         assert!(budget.probe_healthy_since.is_none());
         assert_eq!(budget.probe_demand_windows, 0);
-        budget.allocate(2_000.0, now + Duration::from_secs(6));
+        let at = now + Duration::from_millis(1_400);
+        let probe = budget.charge_probe(1, 100, at).unwrap();
+        budget.complete_probe(probe, true, at);
+        for tick in 15..=16 {
+            let at = now + Duration::from_millis(100 * tick);
+            let decision = budget.update(busy_recovery_sample(at, tick), at);
+            assert!(!decision.probe_safe);
+            assert!(!decision.probe_ready);
+            assert!(budget.healthy_since.is_none());
+            assert!(budget.probe_healthy_since.is_none());
+        }
+        assert!(!budget.reopening());
+        budget.allocate(2_000.0, now + Duration::from_millis(1_600));
         assert!(budget.effective_rate > 0.0);
 
-        for tick in 61..=120 {
+        for tick in 17..=70 {
             if tick % 10 == 0 {
                 seed_feedback_demand(&mut budget, 0.99, 0.4);
             }
-            generation += 1;
             let at = now + Duration::from_millis(100 * tick);
-            let mut active = sample(at, generation, 100);
-            active.submitted_through = 101;
-            active.completed_through = 101;
+            let active = sample(at, tick, 100);
             let decision = budget.update(active, at);
-            if tick < 120 {
+            if tick < 70 {
                 assert!(!decision.probe_ready);
             } else {
                 assert!(decision.probe_safe);

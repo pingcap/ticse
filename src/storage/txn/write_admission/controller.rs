@@ -318,6 +318,9 @@ pub struct Controller<T> {
     next_grant_id: u64,
     inflight_grants: BTreeSet<u64>,
     action_grant_watermark: u64,
+    // Gate recovery must retire grants admitted before the stall, including
+    // those that had not reached the physical IO channel when it closed.
+    stall_grant_watermark: Option<u64>,
     last_refill: Instant,
     last_adjust: Instant,
     last_admitted: Instant,
@@ -366,6 +369,7 @@ impl<T> Controller<T> {
             next_grant_id: 0,
             inflight_grants: BTreeSet::new(),
             action_grant_watermark: 0,
+            stall_grant_watermark: None,
             last_refill: now,
             last_adjust: now,
             last_admitted: now,
@@ -1034,6 +1038,11 @@ impl<T> Controller<T> {
                 .min()
                 .map(|(_, id)| id);
             let normal = private.or_else(|| {
+                // Private service remains available during restart. Other
+                // work must first complete the single metered restart probe.
+                if budget.reopening() {
+                    return None;
+                }
                 self.reserved_head
                     .filter(|id| {
                         self.requests.get(id).is_some_and(|pending| {
@@ -1076,7 +1085,12 @@ impl<T> Controller<T> {
                 // permanent size-policy rejection.
                 let private_pending = self.ready.iter().any(|(_, tenant_id)| {
                     let id = *self.tenants[tenant_id].pending.first().unwrap();
-                    (self.requests[&id].request.cost as f64) <= budget.config.guard_cost
+                    let request = self.requests[&id].request;
+                    (request.cost as f64) <= budget.config.guard_cost
+                        && (!budget.reopening()
+                            || budget
+                                .guarantee_candidate(*tenant_id, request.cost)
+                                .is_some())
                 });
                 let safe_to_probe = !private_pending
                     && now >= self.next_probe
@@ -1349,12 +1363,23 @@ impl<T> Controller<T> {
             .inflight_grants
             .first()
             .is_none_or(|id| *id > self.action_grant_watermark);
+        let stall_grants_drained = self.stall_grant_watermark.is_none_or(|watermark| {
+            self.inflight_grants
+                .first()
+                .is_none_or(|id| *id > watermark)
+        });
         let budget = self.io_budget.as_mut().unwrap();
         budget.old_grants_drained = drained;
+        budget.stall_grants_drained = stall_grants_drained;
         let io_decision = match io {
             Some(sample) => budget.update(sample, now),
             None => budget.last_decision(now),
         };
+        if io_decision.stalled {
+            self.stall_grant_watermark.get_or_insert(self.next_grant_id);
+        } else {
+            self.stall_grant_watermark = None;
+        }
 
         let samples = [pressure.wal, pressure.apply, pressure.lsm];
         let mut health = [Health::Unknown; 3];
@@ -1459,11 +1484,13 @@ impl<T> Controller<T> {
 
         let safety_healthy =
             health[1] == Health::Healthy && health[2] == Health::Healthy && !self.memory_pressure;
-        let io_healthy = health[0] == Health::Healthy && !io_decision.stalled;
+        let lane_paused = io_decision.stalled || self.io_budget.as_ref().unwrap().reopening();
+        let io_healthy = health[0] == Health::Healthy && !lane_paused;
         let has_io_cause = self.dynamic_causes & IO_CAUSE != 0;
         let exploring = self.dynamic_causes == 0;
         let probing_io = exploring || self.dynamic_causes == IO_CAUSE;
-        let eligible_health = safety_healthy
+        let eligible_health = !lane_paused
+            && safety_healthy
             && if probing_io && detailed_io {
                 // Tiny physical queue oscillations can hold strict recovery
                 // forever under periodic batches. The independent probe gate
@@ -1731,6 +1758,140 @@ mod tests {
             c.update_feedback(pressure(at, generation, Health::Healthy), Some(idle), at);
         }
         now + Duration::from_millis(400)
+    }
+
+    #[test]
+    fn test_stall_recovery_retires_pre_stall_grants_across_mode_changes() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.enqueue(request(2, 50, now), 1, now).unwrap();
+        let (_, permit) = run(&mut c, now + SAMPLE_INTERVAL);
+        let rate = c.rate;
+
+        // This grant has not reached Raft IO yet. Its retirement must be
+        // checked independently of the watermark from the last rate action.
+        for tick in 2..=4 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            let mut io = super::super::budget::tests::sample(at, tick as u64, 100);
+            io.oldest_age = Duration::from_millis(11);
+            io.submitted_through = 101;
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), Some(io), at);
+        }
+        assert_eq!(c.stall_grant_watermark, Some(permit.grant_id));
+        for tick in 5..=30 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            let mut io = super::super::budget::tests::sample(at, tick as u64, 100);
+            io.submitted_through = 100 + tick as u64;
+            io.completed_through = io.submitted_through;
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), Some(io), at);
+            let budget = c.io_budget.as_ref().unwrap();
+            assert!(budget.old_grants_drained);
+            assert!(!budget.stall_grants_drained);
+            assert_eq!(budget.effective_rate, 0.0);
+        }
+
+        // Mode changes discard credit, but cannot forget ownership of an
+        // outstanding grant or turn it into post-stall work.
+        c.set_mode(Mode::Off, now + SAMPLE_INTERVAL * 31);
+        c.set_mode(Mode::Auto, now + SAMPLE_INTERVAL * 32);
+        assert_eq!(c.stall_grant_watermark, Some(permit.grant_id));
+        c.complete(permit, true, now + SAMPLE_INTERVAL * 32);
+        c.enqueue(
+            request(2, 50, now + SAMPLE_INTERVAL * 32),
+            2,
+            now + SAMPLE_INTERVAL * 32,
+        )
+        .unwrap();
+        let mut restart_probes = 0;
+        for tick in 33..=50 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            let mut io = super::super::budget::tests::sample(at, tick as u64, 100);
+            io.submitted_through = 100 + tick as u64;
+            io.completed_through = io.submitted_through;
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), Some(io), at);
+            if let Some(Action::Run(payload, probe)) = c.poll(at) {
+                assert_eq!(payload, 2);
+                assert_eq!(probe.io_charge.unwrap().probe, 50.0);
+                restart_probes += 1;
+                c.complete(probe, true, at);
+            }
+        }
+        assert_eq!(restart_probes, 1);
+        assert_eq!(c.stall_grant_watermark, None);
+        assert!(c.io_budget.as_ref().unwrap().effective_rate > 0.0);
+        assert_eq!(c.rate, rate);
+        assert_eq!(c.inflight_count, 0);
+    }
+
+    #[test]
+    fn test_small_command_can_restart_elastic_when_private_credit_is_empty() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        for tick in 1..=20 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            let mut io = super::super::budget::tests::sample(at, tick as u64, 100);
+            io.submitted_through = 100 + tick as u64;
+            io.completed_through = io.submitted_through;
+            if tick <= 3 {
+                io.oldest_age = Duration::from_millis(11);
+            }
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), Some(io), at);
+        }
+        assert!(c.io_budget.as_ref().unwrap().reopening());
+        let at = now + SAMPLE_INTERVAL * 20;
+        c.enqueue(request(2, 10, at), 1, at).unwrap();
+        let (_, probe) = run(&mut c, at);
+        let charge = probe.io_charge.unwrap();
+        assert_eq!(charge.guarantee, 0.0);
+        assert_eq!(charge.probe, 10.0);
+        c.complete(probe, true, at);
+        assert_eq!(c.io_budget.as_ref().unwrap().effective_rate, 0.0);
+
+        // Permit completion alone cannot reopen the lane while the fresh
+        // physical envelope following the probe is still outstanding.
+        let at = now + SAMPLE_INTERVAL * 21;
+        let mut io = super::super::budget::tests::sample(at, 21, 100);
+        io.submitted_through = 121;
+        io.completed_through = 120;
+        c.update_feedback(pressure(at, 21, Health::Healthy), Some(io), at);
+        assert_eq!(c.io_budget.as_ref().unwrap().effective_rate, 0.0);
+        let at = now + SAMPLE_INTERVAL * 22;
+        io.generation = 22;
+        io.observed_at = at;
+        io.completed_through = 121;
+        c.update_feedback(pressure(at, 22, Health::Healthy), Some(io), at);
+        assert!(!c.io_budget.as_ref().unwrap().reopening());
+        assert!(c.io_budget.as_ref().unwrap().effective_rate > 0.0);
+        assert_eq!(c.rate, Some(2_000.0));
+    }
+
+    #[test]
+    fn test_coarse_healthy_feedback_cannot_raise_rate_before_restart_probe() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.enqueue(request(2, 50, now), 1, now).unwrap();
+        for tick in 1..=20 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            let mut io = super::super::budget::tests::sample(at, tick as u64, 100);
+            io.submitted_through = 100 + tick as u64;
+            io.completed_through = io.submitted_through;
+            if tick <= 3 {
+                io.oldest_age = Duration::from_millis(11);
+            }
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), Some(io), at);
+        }
+        assert!(c.io_budget.as_ref().unwrap().reopening());
+
+        // Without new detailed IO, the controller falls back to coarse WAL.
+        // Its healthy clock must not bypass the outstanding restart check.
+        for tick in 21..=100 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), None, at);
+            assert_eq!(c.rate, Some(2_000.0));
+            assert!(c.healthy_since.is_none());
+        }
+        assert!(c.io_budget.as_ref().unwrap().reopening());
+        assert!(c.has_elastic_backlog());
     }
 
     fn feedback_window(

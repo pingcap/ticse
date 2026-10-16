@@ -286,13 +286,13 @@ lazy_static! {
     static ref TENANT_BLOCK_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
     static ref LANE_COST: RwLock<GrantCounters> = RwLock::new(GrantCounters::new());
     static ref IO_FEEDBACK: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_raft_io_feedback", "Completed trailing-second physical IO feedback; latency seconds, bytes encoded; missing percentiles are NaN", &["kind"]
+        "tikv_storage_write_admission_raft_io_feedback", "Completed trailing-second physical IO histograms and live outstanding-work snapshots; latency seconds, bytes encoded; missing percentiles are NaN", &["kind"]
     ).unwrap();
     static ref IO_SIZE_CLASS: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_raft_io_size_class", "Physical persist latency seconds and sample count by bounded encoded-byte size class", &["class", "kind"]
     ).unwrap();
     static ref IO_BUDGET: GaugeVec = register_gauge_vec!(
-        "tikv_storage_write_admission_io_budget", "One finite Store cost rate R, its equal-tenant guarantee and elastic partitions, probe debt, token balances and Raft IO feedback", &["kind"]
+        "tikv_storage_write_admission_io_budget", "One finite Store cost rate R, its tenant partitions, tokens, Raft IO feedback and stall recovery diagnostics; kind determines units and cumulative snapshots are gauges", &["kind"]
     ).unwrap();
     static ref IO_REASON: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_io_reason", "Most recent Raft IO diagnostic event (one-hot); use io_budget decision_health for current pressure", &["reason"]
@@ -616,6 +616,7 @@ pub fn record_io<T>(
         "stale",
         "ineffective_relief",
         "service_floor",
+        "stall_restart_probe",
         "stall_recovery",
     ] {
         IO_REASON
