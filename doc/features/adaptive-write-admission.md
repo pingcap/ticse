@@ -131,7 +131,7 @@ reclaimed by their admission deadline or shutdown.
 | --- | --- |
 | Raft IO/WAL | The recent one-second physical persist, channel/pending wait, batch size, and live queue age are the preferred feedback. The coarse WAL batch lifetime/busy signal is a fallback in the same IO domain, not another independent cut vote. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
-| LSM | The existing roughly 10 s Store memtable usage/soft-limit ratio; a fresh generation with ratio >= 1 is pressure. Region memtable/L0 pressure remains with RegionLimiter in this version. |
+| LSM | The existing roughly 10 s Store memtable usage/soft-limit ratio; a fresh generation with ratio >= 1 is pressure. Dynamic admission holds recovery at ratios from 0.9 to 1, leaving headroom before increasing R. Region memtable/L0 pressure remains with RegionLimiter in this version. |
 
 Fast observations run every 100 ms. Ordinary Raft IO cuts require three consecutive
 disjoint pressured one-second windows; missing or unpressured windows reset the
@@ -180,7 +180,12 @@ floor without a growing queue must not trigger repeated blind cuts.
 
 IO-origin recovery requires old work retired, fresh low persist/queue/live
 latency for about five seconds, and at least three windows of genuinely
-rate-constrained demand. LSM/apply-only recovery can return toward a previously
+rate-constrained demand. A continuously runnable pending queue for at least 80%
+of a window also establishes demand when elastic grants use at least 95% of
+their rate. This is distinct from time waiting for credit: a sampled head may
+have earned tokens while thousands of later commands still need service.
+Memory/slot-blocked work and closed elastic lanes do not earn this evidence.
+LSM/apply-only recovery can return toward a previously
 validated healthy work point after fresh relief for about two seconds, retired
 old work, no new IO backlog, and constrained executable demand. It must not
 borrow this faster path past a still-active IO cause. Unused private guarantee
@@ -196,8 +201,12 @@ and five seconds without pressure or stall. Queue growth is treated as a small
 oscillation only while its one-second mean stays within 64 KiB and its live
 size within 256 KiB.
 Every rate change resets the evidence clocks. Raw queue growth still votes for
-pressure cuts, while LSM/apply and mixed-cause recovery keep the stricter
-queue-growth and demand checks.
+pressure cuts and fast historical recovery retain strict queue-growth checks.
+Ordinary five-second recovery after LSM/apply or mixed causes permits the same
+bounded queue oscillation while retaining strict latency, sample freshness,
+old-work retirement, and sustained-demand requirements. Its health clock is
+independent of the stricter two-second historical clock; a transient idle tenant
+can invalidate the historical point without permanently preventing recovery.
 
 WAL/apply observers are Store-wide and see followers and background work, although
 admission controls only this scheduler's foreground commands. Heavy restore,
@@ -221,7 +230,9 @@ The Store-wide `resources` gauge also exposes a token-blocked reserved head's
 presence, keyspace ID, cost and age. The dynamic controller exposes the sole
 finite `R`, its private/elastic partition, active tenant count and capacity
 shortfall, per-domain decisions and action reasons, and separate ordinary/probe
-debt. Actual grant/refund counters by lane must reconcile to total admitted cost;
+debt. Recovery gauges expose the joint safety/lane/IO/demand/retirement gates,
+both healthy clocks, and the historical rate and its validity. Actual
+grant/refund counters by lane must reconcile to total admitted cost;
 completion throughput is an outcome, not a grant substitute. Keyspace metric
 labels remain bounded. The full design is in the [Lark design document](https://pingcap.feishu.cn/wiki/F0eqwF13MiGiL6kl5yNc8fdKnCd).
 

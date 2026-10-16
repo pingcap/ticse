@@ -1089,10 +1089,13 @@ Experimental foreground write-admission calibration:
   Store probe when health and outstanding-work checks permit. A probe never
   borrows private credit. Mode changes discard positive credit but preserve
   executed debt, in-flight ownership, and the current `R`.
-- An upward `R` probe with no active cut or an IO-only cut can tolerate bounded
-  small physical queue oscillations after old work retires, but still requires
-  fresh low Raft IO latency and sustained budget-blocked demand. Pressure cuts
-  and LSM/apply or mixed-cause recovery keep the stricter queue-growth check.
+- Ordinary five-second `R` recovery tolerates bounded small physical queue
+  oscillations after old work retires, with fresh low Raft IO latency and
+  sustained demand. Track resource-runnable pending separately from token
+  blocking so sampling earned credit cannot hide a saturated admission queue.
+  Dynamic Store LSM recovery leaves headroom below the pressure threshold.
+  Pressure cuts and fast historical recovery retain strict queue stability;
+  the historical path has its own healthy clock and active-set validation.
   Reopening a stalled elastic lane restores only the existing `R` partition:
   retire the stall-entry admission/physical watermarks and confirm a short,
   bounded-backlog recovery window, then complete one metered restart probe

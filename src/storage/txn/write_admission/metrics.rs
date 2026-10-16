@@ -644,6 +644,9 @@ pub fn record_io<T>(
     for (kind, value) in budget.feedback_status(now) {
         IO_BUDGET.with_label_values(&[kind]).set(value);
     }
+    for (kind, value) in c.recovery_status(now) {
+        IO_BUDGET.with_label_values(&[kind]).set(value);
+    }
     let mut tenant_values = BTreeMap::new();
     for tenant in budget.tenant_status() {
         add_tenant_gauge(
