@@ -11,6 +11,7 @@ pub mod lock_manager;
 mod proxy;
 mod raftkv;
 pub mod resolve;
+pub mod rpc_serde;
 pub mod service;
 pub mod status_server;
 

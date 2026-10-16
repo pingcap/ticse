@@ -13,14 +13,18 @@ use grpcio::{
 use kvproto::{coprocessor, disaggregated, kvrpcpb, mpp, tikvpb::BatchCommandsRequest};
 use protobuf::{CodedInputStream, Message};
 use rfstore::router::RaftStoreRouter;
-use tikv::{read_pool::ReadPoolHandle, server::Config, storage::lock_manager::LockManager};
+use tikv::{
+    read_pool::ReadPoolHandle,
+    server::{Config, rpc_serde::RpcSerdeLimiter},
+    storage::lock_manager::LockManager,
+};
 use tikv_util::config::VersionTrack;
 
 use super::{
     KvService,
     kv::batch_commands_request,
     rpc_context::{BatchKeyspace, BatchRpcContext, FairRpcContext, FairRpcPool, RpcContext},
-    rpc_serde::{LimitedBatchSink, LimitedUnarySink, RpcSerdeLimiter},
+    rpc_serde::{LimitedBatchSink, LimitedUnarySink},
 };
 
 /// Shared observations of nonzero keyspace IDs by remote client address.
@@ -210,6 +214,7 @@ pub fn create_request_decoder_service<T, L, F>(
     service: KvService<T, L, F>,
     config: Arc<VersionTrack<Config>>,
     read_pool: ReadPoolHandle,
+    limiter: Arc<RpcSerdeLimiter>,
 ) -> Service
 where
     T: RaftStoreRouter + 'static,
@@ -218,7 +223,6 @@ where
 {
     let mut builder = ServiceBuilder::new();
     let client_keyspaces = Arc::new(ClientKeyspaces::default());
-    let limiter = Arc::new(RpcSerdeLimiter::new(config.clone()));
     let (threads, use_read_pool) = {
         let cfg = config.value();
         let threads = if cfg.grpc_fairness_pool_size == 0 {

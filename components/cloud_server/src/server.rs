@@ -37,7 +37,7 @@ use tikv::{
     read_pool::ReadPool,
     server::{
         Config, Proxy, config::GrpcCompressionType, load_statistics::*,
-        metrics::SERVER_INFO_GAUGE_VEC, resolve::StoreAddrResolver,
+        metrics::SERVER_INFO_GAUGE_VEC, resolve::StoreAddrResolver, rpc_serde::RpcSerdeLimiter,
     },
     storage::{
         Error as StorageError, Storage, kv::Error as EngineError, lock_manager::LockManager,
@@ -174,7 +174,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
         cfg: &Arc<VersionTrack<Config>>,
         security_mgr: &Arc<SecurityManager>,
         storage: Storage<RaftKv, L, F>,
-        copr: Endpoint<RaftKv>,
+        mut copr: Endpoint<RaftKv>,
         raft_router: T,
         resolver: S,
         env: Arc<Environment>,
@@ -207,6 +207,8 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
             Some(cfg.value().health_feedback_interval.0)
         };
         let proxy = Proxy::new(security_mgr.clone(), &env, Arc::new(cfg.value().clone()));
+        let serde_limiter = Arc::new(RpcSerdeLimiter::new(cfg.clone()));
+        copr.set_remote_rpc_serde_limiter(serde_limiter.clone());
         let kv_service = KvService::new(
             store_id,
             storage,
@@ -263,6 +265,7 @@ impl<T: RaftStoreRouter + Unpin, S: StoreAddrResolver + 'static> Server<T, S> {
                     kv_service,
                     cfg.clone(),
                     read_pool.handle(),
+                    serde_limiter,
                 ))
                 .register_service(create_health(health_controller.get_grpc_health_service()));
             sb = security_mgr.bind(sb, &ip, addr.port());

@@ -47,6 +47,7 @@ use crate::{
         Error, HandlerOutput, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext,
         RequestHandler, Result, decode_query_digest, metrics::*,
     },
+    server::rpc_serde::RpcSerdeLimiter,
     storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
 
@@ -156,6 +157,7 @@ pub async fn remote_request(
         .body(hyper::Body::from(req_body))
         .map_err(|e| Error::Other(e.to_string()))?;
     let client = remote_ctx.client.clone();
+    let serde_limiter = remote_ctx.rpc_serde_limiter.clone();
     remote_ctx
         .runtime
         .spawn(async move {
@@ -178,13 +180,37 @@ pub async fn remote_request(
                     };
                     return Err(err);
                 }
-                Ok(body.to_vec())
+                let permit = match &serde_limiter {
+                    Some(limiter) => limiter.acquire_response(body.len() as u64).await,
+                    None => None,
+                };
+                let data = body.to_vec();
+                drop(body);
+                drop(permit);
+                Ok(data)
             })
             .await
             .map_err(|_| Error::DeadlineExceeded)?
         })
         .await
         .map_err(|err| Error::Other(format!("{tag} join remote request task failed: {err:?}")))?
+}
+
+/// Admit synchronous decoding and release the source buffer before returning
+/// the permit. Transport waits never hold the shared serde budget.
+async fn decode_remote_response(
+    remote_ctx: &RemoteContext,
+    data: Vec<u8>,
+) -> protobuf::ProtobufResult<Response> {
+    let permit = match &remote_ctx.rpc_serde_limiter {
+        Some(limiter) => limiter.acquire_response(data.len() as u64).await,
+        None => None,
+    };
+    let mut resp = Response::default();
+    let result = resp.merge_from_bytes(&data).map(|()| resp);
+    drop(data);
+    drop(permit);
+    result
 }
 
 pub async fn remote_handle_request(
@@ -202,8 +228,8 @@ pub async fn remote_handle_request(
         .remote_worker_addr
         .clone();
     let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
-    let mut resp = Response::default();
-    resp.merge_from_bytes(&resp_body)
+    let resp = decode_remote_response(remote_ctx, resp_body)
+        .await
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
     debug_assert!(
@@ -247,6 +273,8 @@ pub async fn remote_handle_request_with_retry(
 #[derive(Clone)]
 pub struct RemoteContext {
     pub core: Arc<RemoteContextCore>,
+    /// Optional server-wide budget shared with gRPC protobuf codecs.
+    pub rpc_serde_limiter: Option<Arc<RpcSerdeLimiter>>,
 }
 
 impl Deref for RemoteContext {
@@ -383,6 +411,7 @@ impl RemoteContext {
                 total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
             }),
+            rpc_serde_limiter: None,
         }
     }
 
@@ -1264,8 +1293,9 @@ impl RequestHandler for RemoteDagDispatcher {
         match ret {
             Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
-                let mut resp = kvproto::coprocessor::Response::default();
-                resp.merge_from_bytes(&data).unwrap();
+                let mut resp = decode_remote_response(&self.remote_ctx, data)
+                    .await
+                    .unwrap();
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized

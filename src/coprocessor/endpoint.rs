@@ -110,7 +110,7 @@ use crate::{
         FairCpuTaskType, ReadPoolHandle, ReadPoolTaskOptions, ReadPoolTaskPollCpuRecorder,
         sync_read_pool_metrics_to_current_tracker,
     },
-    server::Config,
+    server::{Config, rpc_serde::RpcSerdeLimiter},
     storage::{
         self, Engine, Snapshot,
         config::{ReadRescheduleConfig, ReadRescheduleOptions},
@@ -937,6 +937,14 @@ impl<E: Engine> Endpoint<E> {
             self.status_addr.clone(),
         ));
         self.remote_pool = Some(pool);
+    }
+
+    /// Shares the gRPC serde budget with the already configured remote context.
+    /// Install before cloning the endpoint for request handlers.
+    pub fn set_remote_rpc_serde_limiter(&mut self, limiter: Arc<RpcSerdeLimiter>) {
+        if let Some(remote_ctx) = self.remote_ctx.as_mut() {
+            remote_ctx.rpc_serde_limiter = Some(limiter);
+        }
     }
 
     /// Configures the resource controller before building the remote
