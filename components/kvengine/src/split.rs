@@ -324,12 +324,17 @@ impl Engine {
         if !target_shard.get_initial_flushed() {
             return Err(Error::CheckMerge("target not initial flushed".to_string()));
         }
-        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+        let belongs_to_same_keyspace = is_same_keyspace_merge(
             &source_shard.outer_start,
             &source_shard.outer_end,
             &target_shard.outer_start,
             &target_shard.outer_end,
             true,
+        );
+        let (clear_source, clear_target) = need_clear_region_data_on_merge(
+            &source_shard.outer_start,
+            &target_shard.outer_start,
+            belongs_to_same_keyspace,
         );
         if !clear_source
             && !clear_target
@@ -347,13 +352,6 @@ impl Engine {
         let target_sc_spec =
             StorageClassSpec::unmarshal(target_shard.get_property(STORAGE_CLASS_KEY).as_deref());
 
-        let belongs_to_same_keyspace = is_same_keyspace_merge(
-            &source_shard.outer_start,
-            &source_shard.outer_end,
-            &target_shard.outer_start,
-            &target_shard.outer_end,
-            true,
-        );
         // Check if the source and target shards belong to the same keyspace but have
         // different encryption properties. This situation might occur during
         // keyspace restoration. In such cases, merging should be avoided.
@@ -492,10 +490,8 @@ impl Engine {
 
         let (clear_source, clear_target) = need_clear_region_data_on_merge(
             &source_snap.outer_start,
-            &source_snap.outer_end,
             &old_shard.outer_start,
-            &old_shard.outer_end,
-            source_snap.get_full_range_merge(),
+            belongs_to_same_keyspace,
         );
 
         if clear_target {
@@ -1007,6 +1003,23 @@ pub fn get_split_shard_index(split_keys: &[Vec<u8>], key: &[u8]) -> usize {
     split_keys.len()
 }
 
+/// Whether a transactional range stays within its start keyspace.
+/// Non-transactional ranges retain API v1/Raw handling and impose no end-key
+/// restriction here.
+pub fn range_within_keyspace(start: &[u8], end: &[u8]) -> bool {
+    ApiV2::get_keyspace_prefix(start).is_none_or(|prefix| {
+        // Fixed-width IDs must retain trailing zeroes at K255 -> K256. The
+        // maximum keyspace ends at the next key-mode prefix instead.
+        let next = (u32::from_be_bytes(prefix.try_into().unwrap()) + 1).to_be_bytes();
+        let upper = if next[0] == prefix[0] {
+            &next[..]
+        } else {
+            &next[..1]
+        };
+        !end.is_empty() && start < end && end <= upper
+    })
+}
+
 /// Whether both merge inputs are contained in the same transactional keyspace.
 ///
 /// End keys are exclusive: the next keyspace prefix is a valid upper bound.
@@ -1022,27 +1035,16 @@ pub fn is_same_keyspace_merge(
     target_end: &[u8],
     full_range_merge: bool,
 ) -> bool {
-    let within_keyspace = |start: &[u8], end: &[u8]| {
-        ApiV2::get_keyspace_prefix(start).is_none_or(|prefix| {
-            // Keyspace IDs have fixed width. Generic prefix successors trim
-            // trailing 0xff bytes and would reject the valid K255 -> K256 end.
-            let next = (u32::from_be_bytes(prefix.try_into().unwrap()) + 1).to_be_bytes();
-            let upper = if next[0] == prefix[0] {
-                &next[..]
-            } else {
-                &next[..1]
-            };
-            !end.is_empty() && start < end && end <= upper
-        })
-    };
     ApiV2::is_belongs_to_same_keyspace(source_start, target_start)
         && (!full_range_merge
-            || (within_keyspace(source_start, source_end)
-                && within_keyspace(target_start, target_end)))
+            || (range_within_keyspace(source_start, source_end)
+                && range_within_keyspace(target_start, target_end)))
 }
 
 /// Whether to clear the data of source and/or target regions on merge.
 ///
+/// `same_keyspace` is the classification for this operation, including the
+/// logged full-range decision when replaying CommitMerge.
 /// Callers must establish that the inputs are safe to discard. PD placement
 /// constraints alone do not fence writes or prove that a spanning range is
 /// empty.
@@ -1053,22 +1055,13 @@ pub fn is_same_keyspace_merge(
 /// offset), the merged SSTs will violate data correctness.
 pub fn need_clear_region_data_on_merge(
     source_outer_start: &[u8],
-    source_outer_end: &[u8],
     target_outer_start: &[u8],
-    target_outer_end: &[u8],
-    full_range_merge: bool,
+    same_keyspace: bool,
 ) -> (bool /* clear_source */, bool /* clear_target */) {
-    let is_same_keyspace_merge = is_same_keyspace_merge(
-        source_outer_start,
-        source_outer_end,
-        target_outer_start,
-        target_outer_end,
-        full_range_merge,
-    );
     let clear_region = |key: &[u8]| -> bool {
         let key_mode = ApiV2::parse_key_mode(key);
         let in_keyspace = key_mode == KeyMode::Txn || key_mode == KeyMode::Raw;
-        !is_same_keyspace_merge && in_keyspace
+        !same_keyspace && in_keyspace
     };
     (
         clear_region(source_outer_start),
@@ -1150,12 +1143,17 @@ mod tests {
         {
             let source_end = keys::next_key(source_outer_start);
             let target_end = keys::next_key(target_outer_start);
-            let res = need_clear_region_data_on_merge(
+            let same_keyspace = is_same_keyspace_merge(
                 source_outer_start,
                 &source_end,
                 target_outer_start,
                 &target_end,
                 true,
+            );
+            let res = need_clear_region_data_on_merge(
+                source_outer_start,
+                target_outer_start,
+                same_keyspace,
             );
             assert_eq!(res, expected, "case {}", idx);
         }
@@ -1176,16 +1174,15 @@ mod tests {
             let mut overshoot = end.to_vec();
             overshoot.push(b'a');
             for (right_end, same) in [(end, true), (&overshoot[..], false), (&[][..], false)] {
-                assert_eq!(
-                    is_same_keyspace_merge(&start, &middle, &middle, right_end, true),
-                    same
-                );
+                let same_keyspace =
+                    is_same_keyspace_merge(&start, &middle, &middle, right_end, true);
+                assert_eq!(same_keyspace, same);
                 assert_eq!(
                     is_same_keyspace_merge(&middle, right_end, &start, &middle, true),
                     same
                 );
                 assert_eq!(
-                    need_clear_region_data_on_merge(&start, &middle, &middle, right_end, true),
+                    need_clear_region_data_on_merge(&start, &middle, same_keyspace),
                     (!same, !same)
                 );
             }
@@ -1196,9 +1193,37 @@ mod tests {
             b"r0000", b"r0010", b"r0010", b"", true
         ));
         assert_eq!(
-            need_clear_region_data_on_merge(b"t", b"x000", b"x000", b"", true),
+            need_clear_region_data_on_merge(b"t", b"x000", false),
             (false, true)
         );
+    }
+
+    fn insert_merge_shard(
+        engine: &Engine,
+        id: u64,
+        start: &[u8],
+        end: &[u8],
+        mut props: pb::Properties,
+    ) -> Arc<Shard> {
+        props.shard_id = id;
+        let shard = Arc::new(Shard::new(
+            engine.get_engine_id(),
+            &props,
+            1,
+            ShardRange::new(start, end),
+            KEYSPACE_PREFIX_LEN,
+            engine.core.opts.clone(),
+            &engine.get_master_key(),
+            engine.get_encryption_key_manager(),
+        ));
+        store_bool(&shard.initial_flushed, true);
+        engine.insert_shard(shard.clone());
+        shard
+    }
+
+    fn merge_snapshot(engine: &Engine, id: u64) -> pb::ChangeSet {
+        let shard = engine.get_shard(id).unwrap();
+        protobuf::parse_from_bytes(&SnapAccess::new(&shard).marshal_online_snapshot(1)).unwrap()
     }
 
     #[test]
@@ -1215,21 +1240,11 @@ mod tests {
                 let key = engine.get_master_key().generate_encryption_key();
                 let make_shard = |id, start: &[u8], end: &[u8], encrypted| {
                     let mut props = pb::Properties::new();
-                    props.shard_id = id;
                     if encrypted && !use_meta {
                         props.mut_keys().push(ENCRYPTION_KEY.to_string());
                         props.mut_values().push(key.export());
                     }
-                    let shard = Arc::new(Shard::new(
-                        engine.get_engine_id(),
-                        &props,
-                        1,
-                        ShardRange::new(start, end),
-                        KEYSPACE_PREFIX_LEN,
-                        engine.core.opts.clone(),
-                        &engine.get_master_key(),
-                        engine.get_encryption_key_manager(),
-                    ));
+                    let shard = insert_merge_shard(&engine, id, start, end, props);
                     if encrypted && use_meta {
                         let mut meta = pb::EncryptionMeta::default();
                         meta.set_keyspace_id(1);
@@ -1250,19 +1265,10 @@ mod tests {
                             .set_ciphertext(data_key.export());
                         shard.set_property(ENCRYPTION_META_KEY, &meta.write_to_bytes().unwrap());
                     }
-                    store_bool(&shard.initial_flushed, true);
-                    engine.insert_shard(shard);
                 };
                 make_shard(2, &start, &middle, true);
                 make_shard(3, &middle, &boundary, true);
                 make_shard(4, &boundary, &end, false);
-                let snapshot = |id| {
-                    let shard = engine.get_shard(id).unwrap();
-                    protobuf::parse_from_bytes::<pb::ChangeSet>(
-                        &SnapAccess::new(&shard).marshal_online_snapshot(1),
-                    )
-                    .unwrap()
-                };
                 let merge = |source, target| {
                     let src = engine.get_shard(source).unwrap();
                     let dst = engine.get_shard(target).unwrap();
@@ -1275,11 +1281,12 @@ mod tests {
                         "{:?}",
                         check
                     );
-                    let mut target_meta = ShardMeta::new(engine.get_engine_id(), &snapshot(target));
+                    let mut target_meta =
+                        ShardMeta::new(engine.get_engine_id(), &merge_snapshot(&engine, target));
                     engine
                         .prepare_merge(src.id, src.ver, src.get_write_sequence() + 1)
                         .unwrap();
-                    let mut source_cs = snapshot(source);
+                    let mut source_cs = merge_snapshot(&engine, source);
                     source_cs.mut_snapshot().full_range_merge = true;
                     let source_meta = ShardMeta::new(engine.get_engine_id(), &source_cs);
                     let sequence = dst.get_write_sequence() + 10;
@@ -1346,21 +1353,9 @@ mod tests {
             let key = engine.get_master_key().generate_encryption_key();
             for (id, low, high) in [(2, &start, &middle), (3, &middle, &end)] {
                 let mut props = pb::Properties::new();
-                props.shard_id = id;
                 props.mut_keys().push(ENCRYPTION_KEY.into());
                 props.mut_values().push(key.export());
-                let shard = Arc::new(Shard::new(
-                    engine.get_engine_id(),
-                    &props,
-                    1,
-                    ShardRange::new(low, high),
-                    KEYSPACE_PREFIX_LEN,
-                    engine.core.opts.clone(),
-                    &engine.get_master_key(),
-                    engine.get_encryption_key_manager(),
-                ));
-                store_bool(&shard.initial_flushed, true);
-                engine.insert_shard(shard);
+                insert_merge_shard(&engine, id, low, high, props);
             }
             let (source_id, target_id) = if reverse { (3, 2) } else { (2, 3) };
             let install_table = |id| {
@@ -1404,16 +1399,10 @@ mod tests {
             };
             let (source_row, source_table) = install_table(source_id);
             let (target_row, _) = install_table(target_id);
-            let snapshot = |id| {
-                let shard = engine.get_shard(id).unwrap();
-                protobuf::parse_from_bytes::<pb::ChangeSet>(
-                    &SnapAccess::new(&shard).marshal_online_snapshot(1),
-                )
-                .unwrap()
-            };
-            let mut target_meta = ShardMeta::new(engine.get_engine_id(), &snapshot(target_id));
+            let mut target_meta =
+                ShardMeta::new(engine.get_engine_id(), &merge_snapshot(&engine, target_id));
             engine.prepare_merge(source_id, 1, 10).unwrap();
-            let source = snapshot(source_id);
+            let source = merge_snapshot(&engine, source_id);
             assert!(!source.get_snapshot().get_full_range_merge());
             let source_meta = ShardMeta::new(engine.get_engine_id(), &source);
             target_meta.commit_merge(&source_meta, 20, false);
@@ -1450,20 +1439,7 @@ mod tests {
         middle.extend_from_slice(b"m");
         let end = ApiV2::get_txn_keyspace_prefix(3);
         for (id, low, high) in [(2, &start, &middle), (3, &middle, &end)] {
-            let mut props = pb::Properties::new();
-            props.shard_id = id;
-            let shard = Arc::new(Shard::new(
-                engine.get_engine_id(),
-                &props,
-                1,
-                ShardRange::new(low, high),
-                KEYSPACE_PREFIX_LEN,
-                engine.core.opts.clone(),
-                &engine.get_master_key(),
-                engine.get_encryption_key_manager(),
-            ));
-            store_bool(&shard.initial_flushed, true);
-            engine.insert_shard(shard);
+            insert_merge_shard(&engine, id, low, high, pb::Properties::default());
         }
         let spanning = engine.get_shard(3).unwrap();
         spanning.merge_del_prefix(&start);

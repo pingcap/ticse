@@ -1900,14 +1900,7 @@ impl ShardMeta {
         if !self.initial_flushed() || self.has_txn_file_locks() {
             return false;
         }
-        let within_keyspace = is_same_keyspace_merge(
-            &self.range.outer_start,
-            &self.range.outer_end,
-            &self.range.outer_start,
-            &self.range.outer_end,
-            true,
-        );
-        if within_keyspace {
+        if range_within_keyspace(&self.range.outer_start, &self.range.outer_end) {
             if let Some(prefixes) = self.get_property(DEL_PREFIXES_KEY) {
                 if DeletePrefixes::unmarshal(&prefixes, self.range.keyspace_id).cover_full_keyspace(
                     ApiV2::get_keyspace_prefix(&self.range.outer_start).unwrap_or_default(),
@@ -1936,10 +1929,8 @@ impl ShardMeta {
 
         let (clear_source, clear_target) = need_clear_region_data_on_merge(
             &source.range.outer_start,
-            &source.range.outer_end,
             &self.range.outer_start,
-            &self.range.outer_end,
-            full_range_merge,
+            belongs_to_same_keyspace,
         );
 
         // Include the max_ts and source files in the parent for future initial flush.

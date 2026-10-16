@@ -2118,12 +2118,17 @@ impl<'a> PeerMsgHandler<'a> {
                 InnerKey::from_outer_end_key(target_meta.range.outer_end.as_ref()),
                 true,
             );
-            let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
+            let same_keyspace = kvengine::is_same_keyspace_merge(
                 source_snap.get_outer_start(),
                 source_snap.get_outer_end(),
                 target_meta.range.outer_start.as_ref(),
                 target_meta.range.outer_end.as_ref(),
                 require_empty_check || source_snap.get_full_range_merge(),
+            );
+            let (clear_source, clear_target) = kvengine::need_clear_region_data_on_merge(
+                source_snap.get_outer_start(),
+                &target_meta.range.outer_start,
+                same_keyspace,
             );
             if !clear_source
                 && !clear_target

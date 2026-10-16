@@ -3459,19 +3459,11 @@ impl Shard {
         if self.has_txn_file_locks() {
             return false;
         }
-        if crate::is_same_keyspace_merge(
-            &self.outer_start,
-            &self.outer_end,
-            &self.outer_start,
-            &self.outer_end,
-            true,
-        ) {
-            return self.has_no_physical_rows()
-                || self.get_del_prefixes().cover_full_keyspace(
-                    ApiV2::get_keyspace_prefix(&self.outer_start).unwrap_or_default(),
-                );
-        }
         self.has_no_physical_rows()
+            || (crate::range_within_keyspace(&self.outer_start, &self.outer_end)
+                && self.get_del_prefixes().cover_full_keyspace(
+                    ApiV2::get_keyspace_prefix(&self.outer_start).unwrap_or_default(),
+                ))
     }
 
     fn has_no_physical_rows(&self) -> bool {

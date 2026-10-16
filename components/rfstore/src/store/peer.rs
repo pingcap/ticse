@@ -6017,6 +6017,12 @@ mod tests {
             .merge_from_bytes(req.get_admin_request().get_commit_merge().get_source_meta())
             .unwrap();
         assert!(logged.get_snapshot().get_full_range_merge());
+        // An unrelated rejection must not release the merge's lock fence.
+        fsm.peer.post_propose_fail(Some(AdminCmdType::BatchSplit));
+        assert_eq!(
+            fsm.peer.txn_ext.pessimistic_locks.read().status,
+            LocksStatus::MergingRegion
+        );
         fsm.peer.post_propose_fail(Some(AdminCmdType::CommitMerge));
         assert!(fsm.peer.txn_ext.pessimistic_locks.read().is_writable());
 

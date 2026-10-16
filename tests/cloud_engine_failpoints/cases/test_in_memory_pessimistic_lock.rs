@@ -1159,29 +1159,42 @@ fn prepare_cross_keyspace_merge_leaders(
     );
 }
 
+fn new_cross_keyspace_merge_cluster(
+    in_memory_locks: bool,
+) -> (
+    ServerCluster,
+    test_cloud_server::client::ClusterClient,
+    Vec<u8>,
+    Vec<u8>,
+) {
+    let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
+        if in_memory_locks {
+            cfg.pessimistic_txn.pipelined = true;
+            cfg.pessimistic_txn.in_memory = true;
+        }
+        cfg.raft_store.raft_election_timeout_ticks = if in_memory_locks { 50 } else { 100 };
+    });
+    cluster.wait_region_replicated(&[], 3);
+    cluster.get_pd_client().disable_default_operator();
+    let mut client = cluster.new_client();
+    let start = api_version::ApiV2::get_txn_keyspace_prefix(100);
+    let mut middle = start.clone();
+    middle.extend_from_slice(b"m");
+    let end = api_version::ApiV2::get_txn_keyspace_prefix(102);
+    // The right input spans two keyspaces; both inputs initially have no rows.
+    for key in [&start, &middle, &end] {
+        client.try_split(key, 10).unwrap();
+    }
+    cluster.wait_pd_region_count(4);
+    prepare_cross_keyspace_merge_leaders(&cluster, &mut client, &start, &middle);
+    (cluster, client, start, middle)
+}
+
 #[test]
 fn test_cross_keyspace_merge_rejects_late_memory_locks() {
     test_util::init_log_for_test();
     for lock_source in [true, false] {
-        let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
-            cfg.pessimistic_txn.pipelined = true;
-            cfg.pessimistic_txn.in_memory = true;
-            cfg.raft_store.raft_election_timeout_ticks = 50;
-        });
-        cluster.wait_region_replicated(&[], 3);
-        cluster.get_pd_client().disable_default_operator();
-        let mut client = cluster.new_client();
-        let start = api_version::ApiV2::get_txn_keyspace_prefix(100);
-        let mut middle = start.clone();
-        middle.extend_from_slice(b"m");
-        let end = api_version::ApiV2::get_txn_keyspace_prefix(102);
-        // The right region spans two keyspaces; both inputs initially have no
-        // rows, so the merge passes the engine check before the injected lock.
-        for key in [&start, &middle, &end] {
-            client.try_split(key, 10).unwrap();
-        }
-        cluster.wait_pd_region_count(4);
-        prepare_cross_keyspace_merge_leaders(&cluster, &mut client, &start, &middle);
+        let (mut cluster, mut client, start, middle) = new_cross_keyspace_merge_cluster(true);
         let left = client.get_region_by_key(&start);
         let right = client.get_region_by_key(&middle);
         let id = if lock_source { left.id } else { right.id };
@@ -1261,21 +1274,7 @@ fn test_cross_keyspace_merge_rejects_committed_unapplied_writes() {
 
     test_util::init_log_for_test();
     for write_source in [true, false] {
-        let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, cfg| {
-            cfg.raft_store.raft_election_timeout_ticks = 100;
-        });
-        cluster.wait_region_replicated(&[], 3);
-        cluster.get_pd_client().disable_default_operator();
-        let mut client = cluster.new_client();
-        let start = api_version::ApiV2::get_txn_keyspace_prefix(100);
-        let mut middle = start.clone();
-        middle.extend_from_slice(b"m");
-        let end = api_version::ApiV2::get_txn_keyspace_prefix(102);
-        for key in [&start, &middle, &end] {
-            client.try_split(key, 10).unwrap();
-        }
-        cluster.wait_pd_region_count(4);
-        prepare_cross_keyspace_merge_leaders(&cluster, &mut client, &start, &middle);
+        let (mut cluster, mut client, start, middle) = new_cross_keyspace_merge_cluster(false);
         let source = client.get_region_by_key(&start);
         let target = client.get_region_by_key(&middle);
 

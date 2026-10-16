@@ -30,7 +30,7 @@ use raft::StateRole::{Candidate, Follower, Leader, PreCandidate};
 use raft_proto::eraftpb::{Entry, EntryType, MessageType};
 use raftstore::{
     coprocessor::{ObserveHandle, RegionChangeReason},
-    store::{LocksStatus, fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
+    store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT},
 };
 use tikv_util::{
     codec::bytes::encode_bytes,
@@ -2531,27 +2531,6 @@ fn test_full_range_merge_validates_source_snapshot_bounds_version_and_rows() {
             .to_string()
             .contains("source snapshot is not empty")
     );
-    mark_shutdown();
-}
-
-#[test]
-fn test_failed_commit_merge_unfreezes_memory_locks() {
-    set_properties(Some(GroupProperties::default()));
-    let (mut fsm, _ctx, _tmp_dir) = build_test_env(TestConfig::default());
-    fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::MergingRegion;
-    fsm.peer.post_propose_fail(Some(AdminCmdType::CommitMerge));
-    assert_eq!(
-        fsm.peer.txn_ext.pessimistic_locks.read().status,
-        LocksStatus::Normal
-    );
-    // An unrelated rejection cannot release a merge's lock fence.
-    fsm.peer.txn_ext.pessimistic_locks.write().status = LocksStatus::MergingRegion;
-    fsm.peer.post_propose_fail(Some(AdminCmdType::BatchSplit));
-    assert_eq!(
-        fsm.peer.txn_ext.pessimistic_locks.read().status,
-        LocksStatus::MergingRegion
-    );
-    set_properties(Some(GroupProperties::default()));
     mark_shutdown();
 }
 
