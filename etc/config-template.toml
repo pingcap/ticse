@@ -274,10 +274,12 @@
 
 ## Bodies strictly larger than this protobuf payload size share one serde limit.
 ## Applies to each direction with RPC fairness enabled, in either pool mode.
-## Encoding checks coprocessor and BatchGet responses, including mixed BatchCommands.
+## Encoding checks unary coprocessor/BatchGet and all BatchCommands responses.
+## BatchCommands subresponses exceeding the threshold are sent in separate messages.
 ## Response fairness also gates remote-coprocessor response copying and decoding.
+## Response sends hold admission until completion or a 5s send timeout.
 ## 0 treats every nonempty body as large. Both settings support online changes.
-## Lowering concurrency lets active codecs finish before new work is admitted.
+## Lowering concurrency lets active operations finish before new work is admitted.
 # grpc-fairness-large-body-threshold = "1MB"
 # grpc-fairness-large-body-max-concurrency = 2
 

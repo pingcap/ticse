@@ -189,9 +189,9 @@ pub struct Config {
     /// limit while their direction's fairness switch is enabled. Online
     /// changes apply at codec admission.
     pub grpc_fairness_large_body_threshold: ReadableSize,
-    /// Maximum combined large-body serialization and deserialization
-    /// operations. Shared across unary RPCs and BatchCommands. Online decreases
-    /// let active codecs finish before admitting work under the new limit.
+    /// Maximum combined large-body codec/copy operations and pending response
+    /// sends. Sends hold admission until completion or a 5s timeout. Online
+    /// decreases let active operations finish before admitting new work.
     pub grpc_fairness_large_body_max_concurrency: usize,
     /// Decode unary and BatchCommands requests on the fair pool when the peer
     /// has a cached keyspace ID. Large unary cache misses use keyspace zero.

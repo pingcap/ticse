@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Copyright 2026 PingCAP, Inc.
 
-//! Shared admission for synchronous large-body RPC codecs and response copying.
+//! Shared admission for large-body RPC codecs, response copying and sends.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use super::Config;
 
 /// One service-wide budget for large protobuf bodies in both directions.
-/// Retain the same semaphore across online changes so active codecs still
+/// Retain the same semaphore across online changes so active operations still
 /// count.
 pub struct RpcSerdeLimiter {
     semaphore: Arc<Semaphore>,
@@ -23,12 +23,11 @@ struct LimiterState {
     threshold: u64,
     concurrency: usize,
     response_fairness: bool,
-    // Retire these permits as active codecs finish or queued acquisitions resume.
+    // Retire these permits as active operations finish or queued acquisitions resume.
     shrink_debt: usize,
 }
 
-/// Releases codec admission immediately, retiring a permit after an online
-/// shrink.
+/// Releases admission on drop, retiring a permit after an online shrink.
 pub struct RpcSerdePermit {
     permit: Option<OwnedSemaphorePermit>,
     limiter: Arc<RpcSerdeLimiter>,

@@ -6,6 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
+    task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,7 +15,7 @@ use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
     sink::SinkExt,
-    stream::{StreamExt, TryStreamExt},
+    stream::{self, StreamExt, TryStreamExt},
 };
 use grpcio::{
     ClientStreamingSink, DuplexSink, Error as GrpcError, RequestStream, Result as GrpcResult,
@@ -42,7 +43,7 @@ use rfstore::{
 };
 use tikv::{
     coprocessor::Endpoint,
-    server::{Proxy, load_statistics::ThreadLoadPool, metrics::*},
+    server::{Proxy, load_statistics::ThreadLoadPool, metrics::*, rpc_serde::RpcSerdeLimiter},
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
@@ -56,7 +57,7 @@ use tikv::{
 use tikv_kv::StageLatencyStats;
 use tikv_util::{
     future::{paired_future_callback, poll_future_notify},
-    mpsc::future::{BatchReceiver, Sender, WakePolicy, unbounded},
+    mpsc::future::{Receiver, Sender, WakePolicy, unbounded},
     time::{Instant, nanos_to_secs},
     worker::Scheduler,
 };
@@ -281,12 +282,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         );
 
         let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
-        let response_retriever = BatchReceiver::new(
-            rx,
-            GRPC_MSG_MAX_BATCH_SIZE,
-            MeasuredBatchResponse::default,
-            collect_batch_resp,
-        );
+        let response_retriever = batch_responses(rx, sink.response_limiter());
 
         let mut response_retriever = response_retriever.map(move |mut item| {
             handle_measures_for_batch_commands(&mut item);
@@ -2634,6 +2630,47 @@ use tikv_alloc::MemoryTraceGuard;
 use tikv_util::timer::GLOBAL_TIMER_HANDLE;
 
 use crate::RaftKv;
+
+/// Keep each oversized subresponse in its own message while retaining ordered
+/// batching for adjacent small responses. Retain one lookahead response when a
+/// large response follows a partially collected batch.
+fn batch_responses(
+    mut rx: Receiver<MeasuredSingleResponse>,
+    limiter: Option<Arc<RpcSerdeLimiter>>,
+) -> impl futures::Stream<Item = MeasuredBatchResponse> {
+    let mut pending = None;
+    let is_large = move |response: &MeasuredSingleResponse| {
+        limiter
+            .as_ref()
+            .is_some_and(|limiter| limiter.is_large(u64::from(response.resp.compute_size())))
+    };
+    stream::poll_fn(move |cx| {
+        let first = match pending.take() {
+            Some(response) => response,
+            None => match rx.poll_next_unpin(cx) {
+                Poll::Ready(Some(response)) => response,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            },
+        };
+        let large = is_large(&first);
+        let mut batch = MeasuredBatchResponse::default();
+        collect_batch_resp(&mut batch, first);
+        if !large {
+            for _ in 1..GRPC_MSG_MAX_BATCH_SIZE {
+                let Poll::Ready(Some(response)) = rx.poll_next_unpin(cx) else {
+                    break;
+                };
+                if is_large(&response) {
+                    pending = Some(response);
+                    break;
+                }
+                collect_batch_resp(&mut batch, response);
+            }
+        }
+        Poll::Ready(Some(batch))
+    })
+}
 
 fn collect_batch_resp(v: &mut MeasuredBatchResponse, mut e: MeasuredSingleResponse) {
     v.batch_resp.mut_request_ids().push(e.id);

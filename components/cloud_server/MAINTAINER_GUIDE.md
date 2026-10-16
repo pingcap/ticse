@@ -987,13 +987,18 @@ across unary and BatchCommands RPCs and remote-coprocessor response copying and
 decoding, in either executor mode. The server injects the same limiter into the
 configured remote endpoint before cloning services. Each direction's fairness
 switch enables its limit; remote responses use response fairness. Encoding checks
-only coprocessor and BatchGet responses, including mixed BatchCommands. Threshold
+unary coprocessor/BatchGet and all BatchCommands responses. Threshold
 and concurrency changes apply at codec admission on existing streams too.
 Shrinking retires free and returning permits on the same semaphore, preserving
-the count of active codecs and waiters. Permits cover synchronous codec work
-and remote response-buffer copying and cleanup, never storage execution or
-transport waits. Large unary peer-cache misses use
-keyspace zero on the fair pool so they can await admission outside the CQ.
+the count of active operations and waiters. Oversized BatchCommands subresponses
+are isolated in separate messages without reordering IDs or measurements. Response
+send permits span serialization and send completion, with a 5s timeout after
+admission; a stream send timeout terminates that stream, while unary timeout
+ends the local wait without retracting the submitted send. Admitted stream messages
+are flushed before acquiring another permit, even with enhanced batching. Request
+decoding and remote response copying/cleanup still release admission after
+synchronous work. Large unary peer-cache misses use keyspace zero on the fair
+pool so they can await admission outside the CQ.
 See [the shared limiter](../../src/server/rpc_serde.rs) and
 [sink adapters](src/service/rpc_serde.rs) for the boundary.
 

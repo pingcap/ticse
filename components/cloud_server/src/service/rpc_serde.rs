@@ -5,21 +5,57 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
-use futures::{FutureExt, Sink, future::BoxFuture, ready};
-use grpcio::{DuplexSink, RpcStatus, UnarySink, UnarySinkResult, WriteFlags};
-use kvproto::tikvpb::{
-    BatchCommandsResponse, BatchCommandsResponse_Response_oneof_cmd as BatchResponse,
+use futures::{
+    FutureExt, Sink,
+    compat::Future01CompatExt,
+    future::{BoxFuture, Either, select},
+    ready,
 };
+use grpcio::{DuplexSink, RpcStatus, RpcStatusCode, UnarySink, UnarySinkResult, WriteFlags};
+use kvproto::tikvpb::BatchCommandsResponse;
 use protobuf::Message;
 use tikv::server::{
     Config,
     rpc_serde::{RpcSerdeLimiter, RpcSerdePermit},
 };
-use tikv_util::config::{Tracker, VersionTrack};
+use tikv_util::{
+    config::{Tracker, VersionTrack},
+    timer::SteadyTimer,
+};
 
-/// Acquire before grpcio's synchronous serialization and release before IO.
+const LARGE_BODY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Holds large-body admission through send completion, with a bounded wait.
+struct PendingSend {
+    _permit: RpcSerdePermit,
+    timeout: BoxFuture<'static, ()>,
+}
+
+impl PendingSend {
+    fn new(permit: RpcSerdePermit) -> Self {
+        Self {
+            _permit: permit,
+            timeout: SteadyTimer::default()
+                .delay(LARGE_BODY_SEND_TIMEOUT)
+                .compat()
+                .map(|_| ())
+                .boxed(),
+        }
+    }
+}
+
+fn send_timeout_error() -> grpcio::Error {
+    grpcio::Error::RpcFailure(RpcStatus::with_message(
+        RpcStatusCode::DEADLINE_EXCEEDED,
+        "large-body response send timed out after 5s".to_owned(),
+    ))
+}
+
+/// Acquire before serialization and hold admission until sending completes or
+/// the large-body send timeout expires.
 pub(super) struct LimitedUnarySink<T> {
     sink: UnarySink<T>,
     limiter: Option<Arc<RpcSerdeLimiter>>,
@@ -41,9 +77,23 @@ impl<T: Message> LimitedUnarySink<T> {
             Some(limiter) => limiter.acquire(u64::from(response.compute_size())).await,
             None => None,
         };
+        let pending_send = permit.map(PendingSend::new);
         let send = self.sink.success(response);
-        drop(permit);
-        send.await
+        match pending_send {
+            Some(mut pending) => {
+                let result = match select(send, pending.timeout.as_mut()).await {
+                    Either::Left((result, _)) => result,
+                    Either::Right(((), _send)) => {
+                        // grpcio exposes no cancellation handle for an already
+                        // submitted unary send; bound the admission lifetime.
+                        Err(send_timeout_error())
+                    }
+                };
+                drop(pending);
+                result
+            }
+            None => send.await,
+        }
     }
 }
 
@@ -55,6 +105,7 @@ pub(super) struct LimitedBatchSink {
     response_fairness: bool,
     pending: Option<(BatchCommandsResponse, WriteFlags)>,
     acquire: Option<BoxFuture<'static, Option<RpcSerdePermit>>>,
+    sending: Option<PendingSend>,
 }
 
 impl LimitedBatchSink {
@@ -74,27 +125,62 @@ impl LimitedBatchSink {
             response_fairness,
             pending: None,
             acquire: None,
+            sending: None,
         }
+    }
+
+    /// Shares the online size threshold with the response batcher,
+    /// independently of whether response fairness currently gates send
+    /// admission.
+    pub fn response_limiter(&self) -> Option<Arc<RpcSerdeLimiter>> {
+        self.limiter.as_ref().map(|(limiter, _)| limiter.clone())
     }
 
     pub fn enhance_batch(&mut self, enabled: bool) {
         self.sink.enhance_batch(enabled);
     }
 
+    fn poll_sending(&mut self, cx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {
+        let Some(sending) = &mut self.sending else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = match Pin::new(&mut self.sink).poll_flush(cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                ready!(sending.timeout.as_mut().poll(cx));
+                // Propagate the error so the send task drops the sink and
+                // cancels the stream rather than accumulating more writes.
+                Err(send_timeout_error())
+            }
+        };
+        self.sending = None;
+        Poll::Ready(result)
+    }
+
     fn poll_pending(&mut self, cx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {
+        ready!(self.poll_sending(cx))?;
         if self.pending.is_none() {
             return Poll::Ready(Ok(()));
         }
-        // Do not retain a CPU permit while waiting for transport readiness.
+        // Wait for the previous write before acquiring the next permit.
         ready!(Pin::new(&mut self.sink).poll_ready(cx))?;
         let permit = match &mut self.acquire {
             Some(acquire) => ready!(acquire.as_mut().poll(cx)),
             None => None,
         };
         self.acquire = None;
-        let result = Pin::new(&mut self.sink).start_send(self.pending.take().unwrap());
-        drop(permit);
-        Poll::Ready(result)
+        let mut item = self.pending.take().unwrap();
+        if let Some(permit) = permit {
+            // Flush every admitted message, including under enhanced batching,
+            // so a buffered message cannot hold the last permit indefinitely.
+            item.1 = item.1.buffer_hint(false);
+            self.sending = Some(PendingSend::new(permit));
+        }
+        if let Err(err) = Pin::new(&mut self.sink).start_send(item) {
+            self.sending = None;
+            return Poll::Ready(Err(err));
+        }
+        self.poll_sending(cx)
     }
 }
 
@@ -116,15 +202,7 @@ impl Sink<(BatchCommandsResponse, WriteFlags)> for LimitedBatchSink {
             if let Some(config) = tracker.any_new() {
                 this.response_fairness = config.grpc_response_use_fairness_pool;
             }
-            // Only coprocessor and BatchGet payloads need an encoding size check.
-            let check_size = this.response_fairness
-                && item.0.get_responses().iter().any(|response| {
-                    matches!(
-                        response.cmd.as_ref(),
-                        Some(BatchResponse::Coprocessor(_) | BatchResponse::BatchGet(_))
-                    )
-                });
-            if check_size {
+            if this.response_fairness {
                 let size = u64::from(item.0.compute_size());
                 if limiter.is_large(size) {
                     let limiter = limiter.clone();
