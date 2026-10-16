@@ -1088,9 +1088,10 @@ impl<T> Controller<T> {
                     let request = self.requests[&id].request;
                     (request.cost as f64) <= budget.config.guard_cost
                         && (!budget.reopening()
-                            || budget
-                                .guarantee_candidate(*tenant_id, request.cost)
-                                .is_some())
+                            || (self.fits(request)
+                                && budget
+                                    .guarantee_candidate(*tenant_id, request.cost)
+                                    .is_some()))
                 });
                 let safe_to_probe = !private_pending
                     && now >= self.next_probe
@@ -1863,6 +1864,51 @@ mod tests {
         assert!(!c.io_budget.as_ref().unwrap().reopening());
         assert!(c.io_budget.as_ref().unwrap().effective_rate > 0.0);
         assert_eq!(c.rate, Some(2_000.0));
+    }
+
+    #[test]
+    fn test_unrunnable_private_head_does_not_block_stall_restart_probe() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        let command_memory = request(1, 10, now).memory + ENTRY_OVERHEAD;
+        c.limits.inflight_count = 2;
+        c.limits.inflight_bytes = 2 * command_memory;
+
+        for tick in 1..=20 {
+            let at = now + SAMPLE_INTERVAL * tick;
+            let mut io = super::super::budget::tests::sample(at, tick as u64, 100);
+            io.submitted_through = 100 + tick as u64;
+            io.completed_through = io.submitted_through;
+            if tick <= 3 {
+                io.oldest_age = Duration::from_millis(11);
+            }
+            c.update_feedback(pressure(at, tick as u64, Health::Healthy), Some(io), at);
+        }
+        assert!(c.io_budget.as_ref().unwrap().reopening());
+
+        // One protected victim grant occupies its tenant's private slot. The
+        // next victim head must leave the second slot for the offender probe.
+        let at = now + SAMPLE_INTERVAL * 20;
+        c.enqueue(request(1, 10, at), 1, at).unwrap();
+        let at = at + SAMPLE_INTERVAL;
+        let (payload, victim) = run(&mut c, at);
+        assert_eq!(payload, 1);
+        assert!(victim.protected);
+        c.enqueue(request(1, 10, at), 2, at).unwrap();
+        let victim_head = c.requests[&c.next_id].request;
+        c.enqueue(request(2, 50, at), 3, at).unwrap();
+        let offender_head = c.requests[&c.next_id].request;
+        assert!(!c.fits(victim_head));
+        assert!(c.fits(offender_head));
+        let budget = c.io_budget.as_ref().unwrap();
+        assert!(budget.guarantee_candidate(1, victim_head.cost).is_some());
+        assert!(budget.probe_eligible(2, offender_head.cost, at));
+
+        let (payload, probe) = run(&mut c, at);
+        assert_eq!(payload, 3);
+        assert_eq!(probe.io_charge.unwrap().probe, offender_head.cost as f64);
+        c.complete(probe, false, at);
+        c.complete(victim, true, at);
     }
 
     #[test]
