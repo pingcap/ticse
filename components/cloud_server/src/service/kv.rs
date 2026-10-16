@@ -233,7 +233,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         self.handle_dispatched_batch_commands(
             RpcContext::Grpc(ctx),
             stream,
-            LimitedBatchSink::new(sink, None),
+            LimitedBatchSink::new(sink, None, Arc::default()),
         );
     }
 
@@ -1258,7 +1258,7 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
 macro_rules! grpc_handlers {
     ($($name:ident($request:ty, $sink:ty);)*) => {
         $(fn $name(&mut self, ctx: GrpcContext<'_>, request: $request, sink: $sink) {
-            paste::paste! { Self::[<handle_ $name>](self, RpcContext::Grpc(ctx), request, LimitedUnarySink::new(sink, None)); }
+            paste::paste! { Self::[<handle_ $name>](self, RpcContext::Grpc(ctx), request, LimitedUnarySink::new(sink, None, 0, false)); }
         })*
     };
 }

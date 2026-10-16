@@ -211,6 +211,11 @@ pub(super) struct FairRpcContext {
 }
 
 impl FairRpcContext {
+    /// Tenant used to schedule request decoding, before the payload is decoded.
+    pub fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
+
     pub fn new(
         ctx: &GrpcContext<'_>,
         peer: &str,
@@ -280,7 +285,8 @@ impl BatchKeyspace {
         self.0.store(u64::from(keyspace_id) + 1, Ordering::Release);
     }
 
-    fn get(&self) -> Option<u32> {
+    /// Latest decoded tenant, or none before the stream's first message.
+    pub fn get(&self) -> Option<u32> {
         let encoded = self.0.load(Ordering::Acquire);
         (encoded != 0).then(|| (encoded - 1) as u32)
     }

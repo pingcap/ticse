@@ -47,7 +47,7 @@ use crate::{
         Error, HandlerOutput, MEMTRACE_ROOT, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG, ReqContext,
         RequestHandler, Result, decode_query_digest, metrics::*,
     },
-    server::rpc_serde::RpcSerdeLimiter,
+    server::rpc_serde::{RpcBodyKind, RpcSerdeLimiter},
     storage::{mvcc::NewerTsCheckState, txn::check_locks},
 };
 
@@ -136,6 +136,9 @@ pub(crate) fn remote_cop_request_tag(snap: &SnapAccess, req_ctx: &ReqContext) ->
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
+    /// Origin tenant for shared large-body admission metrics across runtime
+    /// hops.
+    pub keyspace_id: u32,
     pub key: String,
     pub cop_req: Vec<u8>,
     pub req_body: Bytes,
@@ -147,6 +150,7 @@ pub async fn remote_request(
     tag: &str,
     req_body: Bytes,
     deadline: Deadline,
+    keyspace_id: u32,
 ) -> Result<Vec<u8>> {
     let req = hyper::Request::builder()
         .method(hyper::Method::POST)
@@ -181,7 +185,16 @@ pub async fn remote_request(
                     return Err(err);
                 }
                 let permit = match &serde_limiter {
-                    Some(limiter) => limiter.acquire_response(body.len() as u64).await,
+                    Some(limiter) => {
+                        limiter.observe_body_size(
+                            body.len() as u64,
+                            keyspace_id,
+                            RpcBodyKind::RemoteResponse,
+                        );
+                        limiter
+                            .acquire_response(body.len() as u64, keyspace_id)
+                            .await
+                    }
                     None => None,
                 };
                 let data = body.to_vec();
@@ -201,9 +214,14 @@ pub async fn remote_request(
 async fn decode_remote_response(
     remote_ctx: &RemoteContext,
     data: Vec<u8>,
+    keyspace_id: u32,
 ) -> protobuf::ProtobufResult<Response> {
     let permit = match &remote_ctx.rpc_serde_limiter {
-        Some(limiter) => limiter.acquire_response(data.len() as u64).await,
+        Some(limiter) => {
+            limiter
+                .acquire_response(data.len() as u64, keyspace_id)
+                .await
+        }
         None => None,
     };
     let mut resp = Response::default();
@@ -227,8 +245,16 @@ pub async fn remote_handle_request(
         .value()
         .remote_worker_addr
         .clone();
-    let resp_body = remote_request(remote_ctx, &worker_url, tag, req_body, deadline).await?;
-    let resp = decode_remote_response(remote_ctx, resp_body)
+    let resp_body = remote_request(
+        remote_ctx,
+        &worker_url,
+        tag,
+        req_body,
+        deadline,
+        remote_req.keyspace_id,
+    )
+    .await?;
+    let resp = decode_remote_response(remote_ctx, resp_body, remote_req.keyspace_id)
         .await
         .map_err(|err| Error::Other(format!("{tag}: decode response failed: {err:?}")))?;
 
@@ -1242,6 +1268,7 @@ impl RemoteDagDispatcher {
                 &self.tag,
                 req_body.clone(),
                 deadline,
+                self.req.get_context().get_keyspace_id(),
             )
             .await
             {
@@ -1293,9 +1320,13 @@ impl RequestHandler for RemoteDagDispatcher {
         match ret {
             Ok((data, met_newer_ts)) => {
                 let memory_size = data.capacity();
-                let mut resp = decode_remote_response(&self.remote_ctx, data)
-                    .await
-                    .unwrap();
+                let mut resp = decode_remote_response(
+                    &self.remote_ctx,
+                    data,
+                    self.req.get_context().get_keyspace_id(),
+                )
+                .await
+                .unwrap();
                 // The worker snapshot message does not carry the origin
                 // shard's write sequence. Veto worker-side cache admission if
                 // the origin observed newer data omitted from the serialized

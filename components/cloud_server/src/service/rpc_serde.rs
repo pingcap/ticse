@@ -19,12 +19,14 @@ use kvproto::tikvpb::BatchCommandsResponse;
 use protobuf::Message;
 use tikv::server::{
     Config,
-    rpc_serde::{RpcSerdeLimiter, RpcSerdePermit},
+    rpc_serde::{RpcBodyKind, RpcSerdeLimiter, RpcSerdePermit},
 };
 use tikv_util::{
     config::{Tracker, VersionTrack},
     timer::SteadyTimer,
 };
+
+use super::rpc_context::BatchKeyspace;
 
 const LARGE_BODY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -59,11 +61,23 @@ fn send_timeout_error() -> grpcio::Error {
 pub(super) struct LimitedUnarySink<T> {
     sink: UnarySink<T>,
     limiter: Option<Arc<RpcSerdeLimiter>>,
+    keyspace_id: u32,
+    limit_response: bool,
 }
 
 impl<T> LimitedUnarySink<T> {
-    pub fn new(sink: UnarySink<T>, limiter: Option<Arc<RpcSerdeLimiter>>) -> Self {
-        Self { sink, limiter }
+    pub fn new(
+        sink: UnarySink<T>,
+        limiter: Option<Arc<RpcSerdeLimiter>>,
+        keyspace_id: u32,
+        limit_response: bool,
+    ) -> Self {
+        Self {
+            sink,
+            limiter,
+            keyspace_id,
+            limit_response,
+        }
     }
 
     pub fn fail(self, status: RpcStatus) -> UnarySinkResult {
@@ -74,7 +88,15 @@ impl<T> LimitedUnarySink<T> {
 impl<T: Message> LimitedUnarySink<T> {
     pub async fn success(self, response: T) -> grpcio::Result<()> {
         let permit = match &self.limiter {
-            Some(limiter) => limiter.acquire(u64::from(response.compute_size())).await,
+            Some(limiter) => {
+                let size = u64::from(response.compute_size());
+                limiter.observe_body_size(size, self.keyspace_id, RpcBodyKind::GrpcResponse);
+                if self.limit_response {
+                    limiter.acquire(size, self.keyspace_id).await
+                } else {
+                    None
+                }
+            }
             None => None,
         };
         let pending_send = permit.map(PendingSend::new);
@@ -101,6 +123,7 @@ impl<T: Message> LimitedUnarySink<T> {
 /// Each message snapshots the online response-fairness switch.
 pub(super) struct LimitedBatchSink {
     sink: DuplexSink<BatchCommandsResponse>,
+    keyspace: Arc<BatchKeyspace>,
     limiter: Option<(Arc<RpcSerdeLimiter>, Tracker<Config>)>,
     response_fairness: bool,
     pending: Option<(BatchCommandsResponse, WriteFlags)>,
@@ -112,6 +135,7 @@ impl LimitedBatchSink {
     pub fn new(
         sink: DuplexSink<BatchCommandsResponse>,
         limiter: Option<(Arc<RpcSerdeLimiter>, Arc<VersionTrack<Config>>)>,
+        keyspace: Arc<BatchKeyspace>,
     ) -> Self {
         let mut response_fairness = false;
         let limiter = limiter.map(|(limiter, config)| {
@@ -121,6 +145,7 @@ impl LimitedBatchSink {
         });
         Self {
             sink,
+            keyspace,
             limiter,
             response_fairness,
             pending: None,
@@ -202,12 +227,13 @@ impl Sink<(BatchCommandsResponse, WriteFlags)> for LimitedBatchSink {
             if let Some(config) = tracker.any_new() {
                 this.response_fairness = config.grpc_response_use_fairness_pool;
             }
-            if this.response_fairness {
-                let size = u64::from(item.0.compute_size());
-                if limiter.is_large(size) {
-                    let limiter = limiter.clone();
-                    this.acquire = Some(async move { limiter.acquire(size).await }.boxed());
-                }
+            let size = u64::from(item.0.compute_size());
+            let keyspace_id = this.keyspace.get().unwrap_or(0);
+            limiter.observe_body_size(size, keyspace_id, RpcBodyKind::GrpcResponse);
+            if this.response_fairness && limiter.is_large(size) {
+                let limiter = limiter.clone();
+                this.acquire =
+                    Some(async move { limiter.acquire(size, keyspace_id).await }.boxed());
             }
         }
         self.pending = Some(item);

@@ -15,7 +15,10 @@ use protobuf::{CodedInputStream, Message};
 use rfstore::router::RaftStoreRouter;
 use tikv::{
     read_pool::ReadPoolHandle,
-    server::{Config, rpc_serde::RpcSerdeLimiter},
+    server::{
+        Config,
+        rpc_serde::{RpcBodyKind, RpcSerdeLimiter},
+    },
     storage::lock_manager::LockManager,
 };
 use tikv_util::config::VersionTrack;
@@ -134,9 +137,10 @@ fn deserialize_request<T: Message>(mut reader: MessageReader) -> grpcio::Result<
 async fn deserialize_limited_request<T: Message>(
     reader: MessageReader,
     limiter: Option<&Arc<RpcSerdeLimiter>>,
+    keyspace_id: u32,
 ) -> grpcio::Result<T> {
     let permit = match limiter {
-        Some(limiter) => limiter.acquire(reader.len() as u64).await,
+        Some(limiter) => limiter.acquire(reader.len() as u64, keyspace_id).await,
         None => None,
     };
     let request = deserialize_request::<T>(reader);
@@ -184,8 +188,10 @@ fn dispatch<S, H, Req>(
 {
     match fair_ctx {
         Some(ctx) => {
-            let prepare =
-                async move { deserialize_limited_request::<Req>(reader, limiter.as_ref()).await };
+            let keyspace_id = ctx.keyspace_id();
+            let prepare = async move {
+                deserialize_limited_request::<Req>(reader, limiter.as_ref(), keyspace_id).await
+            };
             ctx.dispatch(prepare, move |service, ctx, request| {
                 handler(service, RpcContext::Fair(ctx), request);
             });
@@ -286,11 +292,14 @@ where
                 let request_limiter = request_use_fairness_pool.then(|| limiter.clone());
                 let check_response_size = response_use_fairness_pool
                     && matches!(stringify!($rpc), "coprocessor" | "delegate_coprocessor" | "kv_batch_get");
-                let sink = LimitedUnarySink::new(sink, check_response_size.then(|| limiter.clone()));
+                let size_observer = limiter.clone();
+                let request_size = reader.len() as u64;
                 dispatch(&mut service, ctx, fair_ctx, reader, request_limiter, move |service, ctx, request: grpcio::Result<$req_ty>| {
                     match request {
                         Ok($req) => {
                             let keyspace_id = $keyspace_id;
+                            size_observer.observe_body_size(request_size, keyspace_id, RpcBodyKind::GrpcRequest);
+                            let sink = LimitedUnarySink::new(sink, Some(size_observer), keyspace_id, check_response_size);
                             if let Some((peer, previous, client_keyspaces)) = &observation {
                                 if keyspace_id != 0 && Some(keyspace_id) != *previous {
                                     client_keyspaces.observe(peer, *previous, keyspace_id);
@@ -304,6 +313,7 @@ where
                             paste::paste! { service.[<handle_ $rpc>](ctx, $req, sink); }
                         },
                         Err(err) => {
+                            size_observer.observe_body_size(request_size, 0, RpcBodyKind::GrpcRequest);
                             // Preserve grpcio's existing decode-error text, including
                             // its reference to a response rather than a request.
                             let status = RpcStatus::with_message(
@@ -597,7 +607,11 @@ where
         let mut config_tracker = config.clone().tracker("grpc-serde-batch-decode".to_owned());
         let mut request_use_fairness_pool = config.value().grpc_request_use_fairness_pool;
         let client_keyspaces = client_keyspaces.clone();
-        let response_sink = LimitedBatchSink::new(sink, Some((limiter.clone(), config.clone())));
+        let response_sink = LimitedBatchSink::new(
+            sink,
+            Some((limiter.clone(), config.clone())),
+            keyspace.clone(),
+        );
         let limiter = limiter.clone();
         let stream = stream
             .then(move |reader| {
@@ -610,16 +624,28 @@ where
                 let keyspace = keyspace.clone();
                 async move {
                     let reader = reader?;
+                    let size = reader.len() as u64;
+                    // Match the tenant hint used by request scheduling. The
+                    // first message may not have a known tenant yet.
+                    let decode_keyspace_id = if request_use_fairness_pool {
+                        client_keyspaces.get(&peer).unwrap_or(0)
+                    } else {
+                        0
+                    };
                     let request = deserialize_limited_request::<BatchCommandsRequest>(
                         reader,
                         request_use_fairness_pool.then_some(&limiter),
+                        decode_keyspace_id,
                     )
-                    .await?;
+                    .await;
                     let id = request
-                        .get_requests()
-                        .first()
+                        .as_ref()
+                        .ok()
+                        .and_then(|request| request.get_requests().first())
                         .map(batch_request_keyspace_id)
                         .unwrap_or(0);
+                    limiter.observe_body_size(size, id, RpcBodyKind::GrpcRequest);
+                    let request = request?;
                     keyspace.set(id);
                     if request_use_fairness_pool {
                         let previous = client_keyspaces.get(&peer);

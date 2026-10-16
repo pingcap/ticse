@@ -192,6 +192,7 @@ pub struct Config {
     /// Maximum combined large-body codec/copy operations and pending response
     /// sends. Sends hold admission until completion or a 5s timeout. Online
     /// decreases let active operations finish before admitting new work.
+    /// Zero disables the concurrency limit.
     pub grpc_fairness_large_body_max_concurrency: usize,
     /// Decode unary and BatchCommands requests on the fair pool when the peer
     /// has a cached keyspace ID. Large unary cache misses use keyspace zero.
@@ -345,7 +346,7 @@ impl Default for Config {
             grpc_fairness_pool_size: 0,
             grpc_fairness_use_read_pool: false,
             grpc_fairness_large_body_threshold: ReadableSize::mb(1),
-            grpc_fairness_large_body_max_concurrency: 2,
+            grpc_fairness_large_body_max_concurrency: 0,
             grpc_request_use_fairness_pool: false,
             grpc_response_use_fairness_pool: false,
             grpc_concurrent_stream: DEFAULT_GRPC_CONCURRENT_STREAM,
@@ -474,11 +475,9 @@ impl Config {
             }
         }
 
-        if self.grpc_fairness_large_body_max_concurrency == 0
-            || self.grpc_fairness_large_body_max_concurrency > tokio::sync::Semaphore::MAX_PERMITS
-        {
+        if self.grpc_fairness_large_body_max_concurrency > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(box_err!(
-                "server.grpc-fairness-large-body-max-concurrency must be between 1 and {}",
+                "server.grpc-fairness-large-body-max-concurrency must be between 0 (unlimited) and {}",
                 tokio::sync::Semaphore::MAX_PERMITS
             ));
         }

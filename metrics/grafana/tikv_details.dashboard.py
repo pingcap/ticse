@@ -258,7 +258,7 @@ def Templates() -> Templating:
             template(
                 name="keyspace_id",
                 type="query",
-                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                query='label_values({__name__=~"tikv_cpu_token_wait_duration_seconds_count|tikv_yatp_pool_keyspace_task_slice_cpu_duration_seconds_count|tikv_rpc_large_body_semaphore_wait_duration_seconds_count|tikv_rpc_large_body_size_bytes_count", k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
                 data_source=DATASOURCE,
                 hide=SHOW,
                 multi=True,
@@ -3229,6 +3229,52 @@ def SchedulerKeyspaceMetrics() -> RowPanel:
 
 def GrpcKeyspaceMetrics() -> RowPanel:
     layout = keyspace_pool_metrics("gRPC Keyspace Metrics", "grpc-fair", "gRPC")
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title=f"Large Body {direction.title()} Size",
+                description="Protobuf payload bytes strictly above the current large-body threshold, independent of fairness switches and the concurrency limit. Requests are recorded after decoding using the decoded tenant; decode failures use keyspace zero. Incoming remote-coprocessor responses are recorded once before copying, without recounting at decode. Sources are shown separately.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                metric="tikv_rpc_large_body_size_bytes",
+                label_selectors=[
+                    'keyspace_id=~"$keyspace_id"',
+                    f'direction="{direction}"',
+                ],
+                by_labels=["instance", "keyspace_id", "source"],
+                hide_p9999=True,
+                hide_count=True,
+                additional_groupby=False,
+            )
+            for direction in ["request", "response"]
+        ]
+    )
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title=title,
+                description=description,
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric=f"tikv_rpc_large_body_semaphore_{metric}_duration_seconds",
+                label_selectors=['keyspace_id=~"$keyspace_id"'],
+                by_labels=["instance", "keyspace_id"],
+                hide_p9999=True,
+                hide_count=True,
+                additional_groupby=False,
+            )
+            for title, metric, description in [
+                (
+                    "Large Body Semaphore Wait Duration",
+                    "wait",
+                    "Per-keyspace wall time awaiting the shared large-body permit, including scheduler delays and canceled waits. Covers gRPC codecs/sends and remote-coprocessor response copies/decodes. Small bodies bypass measurement; unknown decode tenants use keyspace zero.",
+                ),
+                (
+                    "Large Body Semaphore Hold Duration",
+                    "hold",
+                    "Per-keyspace wall time from acquiring the shared large-body permit until releasing it. Response sends include serialization and send completion, error, cancellation or the 5s send timeout; copies and decodes include synchronous work and source-buffer cleanup.",
+                ),
+            ]
+        ]
+    )
     layout.row(
         [
             graph_panel(

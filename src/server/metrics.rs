@@ -255,6 +255,27 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
+    pub static ref RPC_LARGE_BODY_SEMAPHORE_WAIT_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_rpc_large_body_semaphore_wait_duration_seconds",
+        "Wall time waiting for shared large-body admission per keyspace, including canceled waits",
+        &["keyspace_id"],
+        exponential_buckets(1e-6, 2.0, 25).unwrap() // 1us ~ 16.8s
+    )
+    .unwrap();
+    pub static ref RPC_LARGE_BODY_SEMAPHORE_HOLD_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_rpc_large_body_semaphore_hold_duration_seconds",
+        "Wall time holding shared large-body admission per keyspace until permit release",
+        &["keyspace_id"],
+        exponential_buckets(1e-6, 2.0, 25).unwrap() // 1us ~ 16.8s
+    )
+    .unwrap();
+    pub static ref RPC_LARGE_BODY_SIZE: HistogramVec = register_histogram_vec!(
+        "tikv_rpc_large_body_size_bytes",
+        "Protobuf payload sizes strictly above the online large-body threshold, recorded once per message boundary independently of the concurrency limit",
+        &["keyspace_id", "direction", "source"],
+        exponential_buckets(1024.0, 2.0, 23).unwrap() // 1KiB ~ 4GiB
+    )
+    .unwrap();
     pub static ref SERVER_INFO_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_server_info",
         "Indicate the tikv server info, and the value is the server startup timestamp(s).",

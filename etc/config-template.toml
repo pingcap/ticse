@@ -278,10 +278,11 @@
 ## BatchCommands subresponses exceeding the threshold are sent in separate messages.
 ## Response fairness also gates remote-coprocessor response copying and decoding.
 ## Response sends hold admission until completion or a 5s send timeout.
-## 0 treats every nonempty body as large. Both settings support online changes.
+## Threshold 0 treats every nonempty body as large; concurrency 0 means unlimited.
+## Both settings support online changes.
 ## Lowering concurrency lets active operations finish before new work is admitted.
 # grpc-fairness-large-body-threshold = "1MB"
-# grpc-fairness-large-body-max-concurrency = 2
+# grpc-fairness-large-body-max-concurrency = 0
 
 ## Decode unary and BatchCommands requests on the keyspace fairness pool.
 ## Large unary cache misses use keyspace zero; other misses decode on gRPC.

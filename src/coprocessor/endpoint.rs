@@ -1345,6 +1345,7 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let remote_req = RemoteRequest {
+                    keyspace_id: req_ctx.context.get_keyspace_id(),
                     cop_req,
                     ..Default::default()
                 };
@@ -1396,6 +1397,7 @@ impl<E: Engine> Endpoint<E> {
                 Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
 
                 let remote_req = RemoteRequest {
+                    keyspace_id: req_ctx.context.get_keyspace_id(),
                     cop_req,
                     ..Default::default()
                 };
