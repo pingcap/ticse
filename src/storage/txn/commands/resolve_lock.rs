@@ -108,6 +108,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             ),
             context.statistics,
         );
+        // Compatible callers need no extra lock lookup before commit/cleanup.
+        let needs_shared_lock_check = txn_protocol_policy
+            .for_request(&ctx)
+            .require_shared_lock()
+            .is_err();
 
         let mut scan_key = self.scan_key.take();
         let rows = key_locks.len();
@@ -120,7 +125,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 .get(&current_lock.ts)
                 .expect("txn status not found");
 
-            if matches!(reader.load_lock(&current_key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(current_lock.ts))
+            // Strict version 0/1 callers need this extra read to reject a matching
+            // shared-lock holder before commit/cleanup can mutate it. Version 2
+            // is the normal steady state and skips this read; the duplicate-read
+            // overhead for transitional callers is an accepted tradeoff.
+            if needs_shared_lock_check
+                && matches!(reader.load_lock(&current_key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(current_lock.ts))
             {
                 reader.validate_shared_lock_declaration()?;
             }

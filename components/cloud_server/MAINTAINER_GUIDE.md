@@ -949,17 +949,25 @@ Why this matters.
 - Minimizes per method boilerplate using macros.
 
 ### Transaction RPC compatibility
-Transaction RPCs carry a caller declaration in `Context`. The executing node
-checks the binary-wide supported range before any transaction work; a rejected
-request returns a structured region error and no partial response payload.
-Forwarding preserves the original Context, so the executing node applies its
-own startup-fixed policy.
+Transaction RPCs carry a caller declaration in `Context`. By default, the
+executing node checks the binary-wide supported range before any transaction
+work; a rejected request returns a structured region error and no partial
+response payload.
+
+`server.enable-txn-protocol-admission` defaults to true and can be changed
+online as an emergency escape hatch. Disabling it bypasses global version
+rejection while retaining caller audit, bypass metrics, and rate-limited
+warnings. Invalid-request validation and shared-lock feature enforcement
+remain active.
 
 Shared-lock wrappers require a declaration that supports them. The
 `storage.allow-legacy-shared-lock-declaration` setting is a restart-only,
 version-zero-only migration exemption: it never widens global admission and it
 does not treat a legacy caller as shared-lock capable. It must be disabled
 after callers have upgraded.
+
+Forwarding preserves the original Context. The executing node applies its own
+admission setting and startup-fixed shared-lock policy.
 
 BatchCommands checks each request before it enters GET coalescing; one rejected
 request must not affect other request IDs on the stream. Async ResolveLock may

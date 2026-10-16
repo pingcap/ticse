@@ -60,13 +60,24 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLockLi
             ),
             context.statistics,
         );
+        // Compatible callers need no extra lock lookup before commit/cleanup.
+        let needs_shared_lock_check = context
+            .txn_protocol_policy
+            .for_request(&self.ctx)
+            .require_shared_lock()
+            .is_err();
 
         let rows = self.resolve_keys.len();
         // ti-client guarantees the size of resolve_keys will not too large, so no
         // necessary to control the write_size as ResolveLock.
         let mut released_locks = ReleasedLocks::new();
         for (index, key) in self.resolve_keys.into_iter().enumerate() {
-            if matches!(reader.load_lock(&key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.start_ts))
+            // Strict version 0/1 callers need this extra read to reject a matching
+            // shared-lock holder before commit/cleanup can mutate it. Version 2
+            // is the normal steady state and skips this read; the duplicate-read
+            // overhead for transitional callers is an accepted tradeoff.
+            if needs_shared_lock_check
+                && matches!(reader.load_lock(&key)?, Some(tikv_util::Either::Right(shared_locks)) if shared_locks.contains_start_ts(self.start_ts))
             {
                 reader.validate_shared_lock_declaration()?;
             }
