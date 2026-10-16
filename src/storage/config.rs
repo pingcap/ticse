@@ -433,8 +433,9 @@ pub struct Config {
     /// Keyspace fairness takes precedence and always uses the fair read pool.
     pub enable_get_in_read_pool: bool,
     /// Comma-separated request origins allowed to use committed-lock hints.
-    /// Supports `tidb`, `unknown`, and `*`; `!` excludes an origin and always
-    /// wins. Empty denies all; a deny-only list implicitly allows others.
+    /// Supports `unknown`, `tidb`, `ticdc`, `br`, `tiflash`, and `*`; `!`
+    /// excludes an origin and always wins. Empty denies all; a deny-only
+    /// list implicitly allows others.
     pub committed_locks_allowed_origins: String,
     /// Origin policy for resolved-lock hints, with the same syntax as above.
     pub resolved_locks_allowed_origins: String,
