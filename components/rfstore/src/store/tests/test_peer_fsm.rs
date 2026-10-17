@@ -1789,6 +1789,7 @@ fn test_witness_snapshot_targets_and_metadata_persistence() {
     fsm.peer.raft_group.raft.r.state = Leader;
     fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
     fsm.peer.handle_raft_ready(&mut raft_ctx, None);
+    assert_eq!(fsm.peer.get_store().witness_gc_limit(), None);
     let ready_number = raft_ctx.persist_readies.last().unwrap().ready_number;
     assert!(matches!(
         raft::Storage::snapshot(fsm.peer.get_store(), 0, 3),
@@ -1799,6 +1800,7 @@ fn test_witness_snapshot_targets_and_metadata_persistence() {
     fsm.peer.mut_store().on_persist_ready(ready_number - 1);
     raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
     fsm.peer.on_persist_ready(&mut raft_ctx, ready_number);
+    assert!(fsm.peer.get_store().witness_gc_limit().is_some());
     raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap();
     // request_index and unresolved initial flush still use the existing checks.
     raft::Storage::snapshot(fsm.peer.get_store(), data_index + 1, 3).unwrap_err();
@@ -4346,4 +4348,198 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
+}
+
+// Build a recoverable file boundary at 10 and a retained suffix through 15.
+// The metadata entry itself is newer than the data it makes recoverable.
+fn build_witness_gc_env() -> (PeerFsm, RaftContext, TempDir) {
+    let (mut fsm, ctx, dir) = build_witness_test_env(TestConfig::default());
+    let store = fsm.peer.mut_store();
+    let mut wb = rfengine::WriteBatch::new();
+    let initial = RaftTruncatedState {
+        truncated_index: RAFT_INIT_LOG_INDEX,
+        truncated_index_term: RAFT_INIT_LOG_TERM,
+    };
+    wb.set_state(
+        1,
+        1,
+        0,
+        rfengine::RAFT_TRUNCATED_STATE_KEY,
+        &initial.marshal(),
+    );
+    wb.truncate_raft_log(1, 1, 0, RAFT_INIT_LOG_INDEX);
+    for index in 6..=15 {
+        wb.append_raft_log(
+            1,
+            1,
+            0,
+            &Entry {
+                index,
+                term: 6,
+                ..Default::default()
+            },
+        );
+    }
+    store.raft_state.last_index = 15;
+    store.raft_state.commit = 15;
+    store.raft_state.term = 6;
+    store.raft_state.last_preprocessed_index = 15;
+    wb.set_state(
+        1,
+        1,
+        0,
+        &rfengine::raft_state_key(1),
+        &store.raft_state.marshal(),
+    );
+    store.set_applied_state(RaftApplyState::new(15, 6));
+    let meta = store.shard_meta.as_mut().unwrap();
+    meta.data_sequence = 10;
+    meta.seq = 14;
+    meta.set_property(TERM_KEY, &6u64.to_le_bytes());
+    write_engine_meta(&mut wb, 1, meta);
+    store.write_witness_apply_state(&mut wb);
+    store.engines.raft.write(wb).unwrap();
+    (fsm, ctx, dir)
+}
+
+fn run_witness_gc_tick(fsm: &mut PeerFsm, ctx: &mut RaftContext) {
+    ctx.cfg.raft_log_gc_tick_interval = ReadableDuration::millis(1);
+    fsm.ticker.update_peer_ticker(&ctx.cfg, fsm.region_id());
+    fsm.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
+    PeerMsgHandler::new(fsm, ctx).handle_msgs(&mut vec![Box::new(PeerMsg::Tick)]);
+}
+
+#[test]
+fn test_witness_gc_caps_data_and_control_and_pins_recovery() {
+    let (mut fsm, mut ctx, _dir) = build_witness_gc_env();
+    let raft = ctx.global.engines.raft.clone();
+    // A W leader pins the recovery suffix, even under extreme size pressure.
+    ctx.cfg.raft_log_gc_size_limit = Some(tikv_util::config::ReadableSize(1));
+    fsm.peer.raft_group.raft.state = Leader;
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    fsm.peer.raft_group.raft.state = Follower;
+
+    // Parent/dependent protection takes precedence over local file progress.
+    raft.add_dependent(1, 99);
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    raft.remove_dependent(1, 99);
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::default());
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), RAFT_INIT_LOG_INDEX);
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+
+    // Control effects can lag the file boundary. A pending truncate cannot
+    // bypass this limit, and cannot stall later control progress.
+    fsm.peer.pending_truncate = Some((6, 14));
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(8, 6));
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 8);
+    raft.write(std::mem::take(&mut ctx.raft_wb)).unwrap();
+    assert_eq!(
+        load_witness_apply_state(&raft, 1)
+            .unwrap()
+            .unwrap()
+            .applied_index,
+        8
+    );
+    assert!(raft.get_term(1, 8).is_none());
+    assert_eq!(raft.get_term(1, 9), Some(6));
+
+    // Finishing control apply permits the data boundary, never meta.seq or
+    // last_index. A W has no right to advance data_sequence by itself.
+    fsm.peer
+        .mut_store()
+        .set_applied_state(RaftApplyState::new(15, 6));
+    run_witness_gc_tick(&mut fsm, &mut ctx);
+    assert_eq!(fsm.peer.get_store().truncated_index(), 10);
+    raft.write(std::mem::take(&mut ctx.raft_wb)).unwrap();
+    assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+    assert_eq!(
+        load_witness_apply_state(&raft, 1)
+            .unwrap()
+            .unwrap()
+            .applied_index,
+        15
+    );
+    assert_eq!(raft.get_term(1, 11), Some(6));
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_witness_gc_crash_child() {
+    let Ok(marker) = std::env::var("CSE_WITNESS_GC_CRASH_MARKER") else {
+        return;
+    };
+    let (mut fsm, mut ctx, dir) = build_witness_gc_env();
+    std::fs::write(marker, dir.path().to_str().unwrap()).unwrap();
+    fsm.peer
+        .mut_store()
+        .truncate_witness_raft_log(&mut ctx.raft_wb, 15);
+    let wb = std::mem::take(&mut ctx.raft_wb);
+    ctx.global.engines.raft.apply(&wb);
+    if std::env::var("CSE_WITNESS_GC_CRASH_PHASE").unwrap() == "after-persist" {
+        ctx.global.engines.raft.persist(wb).unwrap();
+    }
+    // Terminate without destructors, engine close or graceful node shutdown.
+    // Also give background reclamation a chance to observe the memory update.
+    std::thread::sleep(Duration::from_millis(100));
+    std::process::exit(86);
+}
+
+#[test]
+fn test_witness_gc_recovers_atomic_boundary_after_crash() {
+    let parent = ::test_util::temp_dir("witness_gc_crash", true);
+    for phase in ["before-persist", "after-persist"] {
+        let marker = parent.path().join(phase);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::test_peer_fsm::test_witness_gc_crash_child",
+                "--nocapture",
+            ])
+            .env("CSE_WITNESS_GC_CRASH_MARKER", &marker)
+            .env("CSE_WITNESS_GC_CRASH_PHASE", phase)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dir = std::path::PathBuf::from(std::fs::read_to_string(&marker).unwrap());
+        let mut cfg = rfengine::RfEngineConfig::default();
+        cfg.wal_sync_dir = dir.join("wal").to_str().unwrap().to_owned();
+        let raft = rfengine::RfEngine::open(&dir.join("rfengine"), &cfg, Some(&dir), None).unwrap();
+        let expected = if phase == "before-persist" {
+            RAFT_INIT_LOG_INDEX
+        } else {
+            10
+        };
+        assert_eq!(
+            load_raft_truncated_state(&raft, 1).unwrap().get_index(),
+            expected
+        );
+        assert_eq!(load_engine_meta(&raft, 1, 1).unwrap().data_sequence, 10);
+        assert_eq!(
+            load_witness_apply_state(&raft, 1)
+                .unwrap()
+                .unwrap()
+                .applied_index,
+            15
+        );
+        assert_eq!(raft.get_term(1, expected + 1), Some(6));
+        if phase == "after-persist" {
+            assert!(raft.get_term(1, 10).is_none());
+            assert!(super::super::file_refs::witness_dfs_gc_fenced(&raft));
+        }
+        raft.close_writer();
+        drop(raft);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

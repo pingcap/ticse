@@ -336,8 +336,8 @@ fn test_witness_recovers_lagging_full_voter_without_pd() {
     pd.set_available(true);
 }
 
-/// A replacement W starts at a flushed snapshot boundary, so the old log
-/// prefix required by F is already truncated without enabling prototype W GC.
+/// W independently GCs the prefix required by a lagging F, then recovers F
+/// from shared DFS and the retained suffix without PD.
 #[test]
 fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -351,12 +351,12 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     use test_raftstore::{new_region_leader_cmd, new_status_request};
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
-    let mut cluster = new_node_cluster(0, 4);
+    let mut cluster = new_node_cluster(0, 3);
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
     cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
-    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(50);
     cluster.cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     cluster.cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
     cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
@@ -386,7 +386,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     );
 
     // Flush acknowledged writes while F cannot receive logs. Only the shared
-    // DFS files will contain these keys after the replacement W drops the prefix.
+    // DFS files will contain these keys after W drops the prefix.
     for i in 0..16 {
         cluster.must_put(format!("snapshot-key-{i}").as_bytes(), b"from-dfs");
     }
@@ -421,28 +421,41 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     };
     assert!(snapshot_index > follower_last_index);
 
-    // Replace W using normal membership changes. Its bootstrap snapshot really
-    // truncates the missing prefix, and restarting reloads ShardMeta from raft db.
-    pd.must_add_peer(region_id, new_witness_peer(4, 4));
-    pd.must_remove_peer(region_id, new_witness_peer(2, 2));
-    cluster.stop_node(2);
+    // W independently truncates to the persisted file boundary even though
+    // F is behind. Restart W to recover that exact boundary from raft db.
+    cluster.wait_log_truncated(2, 2, snapshot_index);
     assert_eq!(
-        cluster.truncated_state(4, 4).unwrap().get_index(),
+        cluster.truncated_state(2, 2).unwrap().get_index(),
         snapshot_index
     );
-    cluster.stop_node(4);
-    cluster.run_node(4).unwrap();
+    cluster.stop_node(2);
+    cluster.run_node(2).unwrap();
     assert_eq!(
-        cluster.truncated_state(4, 4).unwrap().get_index(),
+        cluster.truncated_state(2, 2).unwrap().get_index(),
         snapshot_index
     );
     assert!(
         cluster
-            .get_raft_engine(4)
-            .get_term(4, follower_last_index + 1)
+            .get_raft_engine(2)
+            .get_term(2, follower_last_index + 1)
             .is_none()
     );
-    shard_must_not_exist(&cluster.get_engine(4), region_id);
+    let references =
+        rfstore::store::file_refs::collect_witness_file_references(&cluster.get_raft_engine(2), 2)
+            .unwrap();
+    let meta = load_engine_meta(&cluster.get_raft_engine(2), 2, 2).unwrap();
+    let referenced_files = &references
+        .iter()
+        .find(|(id, _)| *id == region_id)
+        .unwrap()
+        .1;
+    for file_id in meta.all_file_keys() {
+        assert!(referenced_files.contains(&file_id));
+    }
+    assert!(rfstore::store::file_refs::witness_dfs_gc_fenced(
+        &cluster.get_raft_engine(2)
+    ));
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
 
     // Keep a committed suffix beyond the snapshot so recovery must install DFS
     // data and then replay logs before the typed transfer can complete.
@@ -451,7 +464,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     }
     let committed = cluster.raft_state(1, 1).unwrap().get_commit();
     let started = std::time::Instant::now();
-    while load_witness_apply_state(&cluster.get_raft_engine(4), 4)
+    while load_witness_apply_state(&cluster.get_raft_engine(2), 2)
         .unwrap()
         .is_none_or(|state| state.get_applied_index() < committed)
     {
@@ -463,9 +476,9 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     let transfer_count = Arc::new(AtomicUsize::new(0));
     let transfers = transfer_count.clone();
     cluster.sim.wl().add_send_filter(
-        4,
+        2,
         Box::new(
-            RegionPacketFilter::new(region_id, 4)
+            RegionPacketFilter::new(region_id, 2)
                 .direction(Direction::Send)
                 .msg_type(MessageType::MsgSnapshot)
                 .msg_type(MessageType::MsgTimeoutNow)
@@ -498,14 +511,14 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
             })
     };
     let started = std::time::Instant::now();
-    while local_leader(4) != Some(4) {
+    while local_leader(2) != Some(2) {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "W did not win the election"
         );
         sleep_ms(10);
     }
-    shard_must_not_exist(&cluster.get_engine(4), region_id);
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
     block_logs.store(false, Ordering::SeqCst);
     let snapshot = snapshot_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(snapshot.get_metadata().get_index(), snapshot_index);
@@ -518,7 +531,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     assert!(!change_set.get_snapshot().get_l0_creates().is_empty());
 
     let started = std::time::Instant::now();
-    while local_leader(3) != Some(3) || local_leader(4) != Some(3) {
+    while local_leader(3) != Some(3) || local_leader(2) != Some(3) {
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "snapshot recovery did not finish"
@@ -563,6 +576,6 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     assert_eq!(resp.get_responses()[0].get_get().get_value(), b"available");
     block_on(pd.get_region_by_id(region_id)).unwrap_err();
     block_on(pd.get_tso()).unwrap_err();
-    shard_must_not_exist(&cluster.get_engine(4), region_id);
+    shard_must_not_exist(&cluster.get_engine(2), region_id);
     pd.set_available(true);
 }

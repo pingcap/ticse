@@ -646,6 +646,52 @@ impl PeerStorage {
         PeerTag::new(self.store_id, RegionIdVer::from_region(&self.region))
     }
 
+    /// Returns the recoverable prefix for LogOnly GC. The control cursor is
+    /// not a data boundary: only a persisted, initial-flushed ShardMeta can
+    /// prove that shared DFS files replace the removed data log entries.
+    pub(crate) fn witness_gc_limit(&self) -> Option<u64> {
+        if self.pending_metadata_ready != 0
+            || self.is_applying_snapshot()
+            || !self.region_match_preprocessed()
+        {
+            return None;
+        }
+        let meta = self.shard_meta.as_ref()?;
+        if !meta.initial_flushed() {
+            return None;
+        }
+        Some(meta.data_sequence.min(self.applied_index()))
+    }
+
+    /// Persists the control cursor and its metadata in the same batch as the
+    /// truncation record. rfengine replays this batch atomically on restart.
+    pub(crate) fn truncate_witness_raft_log(
+        &mut self,
+        wb: &mut rfengine::WriteBatch,
+        requested: u64,
+    ) {
+        let Some(limit) = self.witness_gc_limit() else {
+            return;
+        };
+        let index = requested.min(limit);
+        if index <= self.truncated_index() {
+            return;
+        }
+        let term = raft::Storage::term(self, index).unwrap();
+        write_engine_meta(wb, self.peer_id, self.shard_meta.as_ref().unwrap());
+        write_peer_state(wb, self.peer_id, &self.region, PeerState::Normal, None);
+        self.write_witness_apply_state(wb);
+        self.truncate_raft_log(wb, index, term);
+        info!(
+            "{} truncate witness raft logs to {}, term {}, data boundary {}, control {}",
+            self.tag(),
+            index,
+            term,
+            self.snapshot_index(),
+            self.applied_index()
+        );
+    }
+
     pub(crate) fn truncate_raft_log(
         &mut self,
         wb: &mut rfengine::WriteBatch,
@@ -1128,6 +1174,13 @@ fn init_last_term(
     if let Some(term) = term {
         return Ok(term);
     }
+    // GC can remove the entire retained suffix. W has no kvengine Shard to
+    // recover the last term from; the atomic truncation record owns it.
+    if let Some(state) = load_raft_truncated_state(&engines.raft, peer_id) {
+        if state.get_index() == last_index {
+            return Ok(state.get_term());
+        }
+    }
     if let Some(shard) = engines.kv.get_shard(region.get_id()) {
         let term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
         return Ok(term);
@@ -1171,6 +1224,12 @@ pub fn write_peer_state(
     peer_state: PeerState,
     merge_state: Option<MergeState>,
 ) {
+    if region.get_peers().iter().any(|peer| peer.get_is_witness()) {
+        // Protect the whole Region, including Full peers, before publishing
+        // membership or snapshot metadata. This survives removal and restart.
+        raft_wb.set_state(0, 0, 0, rfengine::WITNESS_DFS_GC_FENCE_KEY, &[1]);
+    }
+
     let store_id = region
         .get_peers()
         .iter()
@@ -1661,6 +1720,25 @@ fn validate_states(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_witness_recovers_last_term_when_gc_removes_entire_suffix() {
+        let (engines, _dir) = crate::store::tests::new_test_engines();
+        let mut wb = rfengine::WriteBatch::new();
+        let truncated = RaftTruncatedState {
+            truncated_index: 10,
+            truncated_index_term: 7,
+        };
+        wb.truncate_raft_log(1, 1, 0, 10);
+        wb.set_state(1, 1, 0, RAFT_TRUNCATED_STATE_KEY, &truncated.marshal());
+        engines.raft.write(wb).unwrap();
+        let region = crate::store::initial_region(1, 1, 1);
+        let state = RaftState {
+            last_index: 10,
+            ..Default::default()
+        };
+        assert_eq!(init_last_term(&engines, 1, &region, state).unwrap(), 7);
+    }
 
     #[test]
     fn test_snapshot_mode_round_trip_and_validation() {

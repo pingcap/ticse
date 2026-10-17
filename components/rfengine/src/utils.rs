@@ -25,6 +25,10 @@ pub const KV_ENGINE_META_SNAP_DIFF_KEY: &[u8] = &[8];
 /// Full peers persist their apply position in kvengine. A witness has no local
 /// data shard, so its control state machine needs an rfengine-owned cursor.
 pub const WITNESS_APPLY_STATE_KEY: &[u8] = &[9];
+/// Sticky store-level fence for destructive DFS GC after hosting a witness
+/// Region. Stored under peer 0; removing a peer must not release old recovery
+/// or snapshot references. A future coordinated GC protocol may retire it.
+pub const WITNESS_DFS_GC_FENCE_KEY: &[u8] = &[10];
 
 pub const LAST_WAL_CHUNK_SUFFIX: &str = ".last";
 

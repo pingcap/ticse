@@ -1704,8 +1704,29 @@ impl StatusServer {
     async fn dump_kvengine_stats(
         req: Request<Body>,
         engine: &kvengine::Engine,
+        rfengine: &RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
+        if path == "/kvengine/gc_file_refs" {
+            let kv = engine.clone();
+            let raft = rfengine.clone();
+            return Ok(
+                match tokio::task::spawn_blocking(move || {
+                    rfstore::store::file_refs::collect_gc_file_references(&kv, &raft)
+                })
+                .await
+                {
+                    Ok(Ok(refs)) => Response::builder()
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(serde_json::to_vec(&refs).unwrap()))
+                        .unwrap(),
+                    result => make_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("DFS reference collection failed: {:?}", result),
+                    ),
+                },
+            );
+        }
         let last = get_last_path_segment(path);
         let res;
         if let Ok(id) = u64::from_str(last) {
@@ -1741,6 +1762,14 @@ impl StatusServer {
             res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/files") {
             // NOTE: Must be the last for /kvengine/files... paths.
+            // Legacy collectors cannot understand W references or the new
+            // fence. Refuse their collection phase before they mark objects.
+            if rfstore::store::file_refs::witness_dfs_gc_fenced(rfengine) {
+                return Ok(make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "DFS GC is fenced by LogOnly peer references; use /kvengine/gc_file_refs for inspection",
+                ));
+            }
             let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
                 .get_all_shard_id_vers()
                 .iter()
@@ -4565,7 +4594,7 @@ impl StatusServer {
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_stats(req, &ctx.kvengine, &ctx.rfengine).await
                                 }
                             }
                             (Method::POST, "/kvengine/online-snapshot/prepare") => {

@@ -103,6 +103,9 @@ Invariant:
 Invariant:
 - Truncation only moves forward unless a special restore path resets it.
 - A tombstone peer should never be resurrected without a restore path.
+- `WITNESS_DFS_GC_FENCE_KEY` belongs to store-level peer 0. It is persisted
+  with witness Region state and must outlive peer truncation/removal; it is
+  not a per-peer file manifest and cannot be cleared by peer cleanup.
 
 ### Dependents (split safety)
 
