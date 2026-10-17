@@ -25,9 +25,9 @@ use native_br::{
     common::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, create_pd_client},
     error::{Error, Result},
 };
-use pd_client::{PdClient, RpcClient, util::get_all_stores_except_tiflash};
+use pd_client::{PdClient, util::get_all_stores_except_tiflash};
 use rfstore::store::file_refs::{GC_FILE_REFERENCES_VERSION, GcFileReferences};
-use security::{GetSecurityManager, SecurityConfig, SecurityManager};
+use security::{SecurityConfig, SecurityManager};
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 use tokio::sync::{Mutex, Semaphore, mpsc::Sender};
 
@@ -160,7 +160,6 @@ pub(crate) fn execute_dfsgc(arg: DfsGcArgs) {
             // situations such as SST files are created long before applied to kvengine.
             let start_time = chrono::Utc::now() - start_time_safe_interval;
 
-            gc_worker.collect_valid_files()?;
             runtime.block_on(gc_worker.remove_garbage_files(start_after.clone(), start_time))?;
             Ok(())
         };
@@ -249,7 +248,7 @@ impl DfsGcConfig {
 
 #[derive(Clone)]
 struct GcWorker {
-    pd: Arc<RpcClient>,
+    pd: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     progress_file_path: PathBuf,
     valid_files: Arc<HashSet<u64>>,
@@ -308,7 +307,7 @@ impl S3Object {
 
 impl GcWorker {
     fn new(
-        pd: Arc<RpcClient>,
+        pd: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
         progress_file_path: PathBuf,
         gc_lifetime: Option<Duration>,
@@ -330,6 +329,8 @@ impl GcWorker {
         let all_stores = get_all_stores_except_tiflash(self.pd.as_ref())?;
         let start_time = Instant::now();
         let stores_len = all_stores.len();
+        let mut store_ids: Vec<_> = all_stores.iter().map(Store::get_id).collect();
+        store_ids.sort_unstable();
         if stores_len == 0 {
             return Err(box_err!("no stores available for DFS reference collection"));
         }
@@ -338,10 +339,13 @@ impl GcWorker {
         for store in all_stores {
             let tx = tx.clone();
             let security_mgr = self.pd.get_security_mgr().clone();
+            let self_immutable_gc = self.dfs.immutable_gc_enabled();
             self.dfs.get_runtime().spawn(async move {
                 // Send failed when receive error from following `rx.recv()` and close the
                 // channel. So it can be ignored.
-                let _ = tx.send(Self::get_store_files(store, cluster_id, security_mgr).await);
+                let _ = tx.send(
+                    Self::get_store_files(store, cluster_id, security_mgr, self_immutable_gc).await,
+                );
             });
         }
         let mut valid_files = HashSet::default();
@@ -370,6 +374,16 @@ impl GcWorker {
             ));
         }
 
+        let mut current_ids: Vec<_> = get_all_stores_except_tiflash(self.pd.as_ref())?
+            .iter()
+            .map(Store::get_id)
+            .collect();
+        current_ids.sort_unstable();
+        if store_ids != current_ids {
+            return Err(box_err!(
+                "store membership changed during DFS reference collection"
+            ));
+        }
         self.valid_files = Arc::new(valid_files);
         Ok(())
     }
@@ -378,6 +392,7 @@ impl GcWorker {
         store: Store,
         cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
+        immutable_gc: bool,
     ) -> Result<Vec<(u64, Vec<u64>)>> {
         let uri =
             security_mgr.build_uri(format!("{}/kvengine/gc_file_refs", &store.status_address))?;
@@ -402,11 +417,19 @@ impl GcWorker {
                     err
                 ))
             })?;
+        let refs: GcFileReferences =
+            serde_json::from_slice(&body).map_err(|err| Error::Other(box_err!(err)))?;
+        if refs.immutable_gc != immutable_gc {
+            return Err(box_err!(
+                "DFS immutable GC mode mismatch on store {}",
+                store.get_id()
+            ));
+        }
         validate_store_file_references(&body, cluster_id, store.get_id())
     }
 
     async fn remove_garbage_files(
-        &self,
+        &mut self,
         mut start_after: String,
         start_time: DateTime<chrono::Utc>,
     ) -> Result<()> {
@@ -450,6 +473,10 @@ impl GcWorker {
                 files_len,
                 file_objs.len()
             );
+            // Capture candidate physical keys BEFORE the reference snapshot.
+            // A new publisher creates a different immutable key; an old round
+            // (including requests replayed after a crash) cannot touch it.
+            self.collect_valid_files()?;
             let mut objs_len = 0;
             for s3_obj in file_objs {
                 let in_whitelist = self.file_types_whitelist.contains(&s3_obj.ftype);
@@ -467,13 +494,21 @@ impl GcWorker {
                 );
             }
 
+            let mut first_error = None;
             for _ in 0..objs_len {
                 let (file_id, exec_result) = rx.recv().await.unwrap();
                 if let Err(e) = exec_result {
                     error!("{} exec_result error: {:?}", file_id, e);
-                    return Err(e);
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
                 }
                 stat.lock().await.checked += 1;
+            }
+            // Do not leave tasks from an aborted page running in a subsequent
+            // round, and do not advance the crash-resume cursor on failure.
+            if let Some(error) = first_error {
+                return Err(error);
             }
 
             if let Some(next_start_after) = next_start_after {
@@ -515,7 +550,8 @@ impl GcWorker {
                     Ok(true) => {
                         warn!("{} in-used but removed: {:?}", s3_obj.file_id, s3_obj);
                         stat.lock().await.in_used_and_removed += 1;
-                        if let Err(e) = gc_worker.dfs.retain_file(&s3_obj.key).await {
+                        let retain = gc_worker.dfs.retain_file(&s3_obj.key).await;
+                        if let Err(e) = retain {
                             Err(Error::DfsError(e))
                         } else {
                             info!("{} is retained", s3_obj.file_id);
@@ -558,9 +594,13 @@ impl GcWorker {
         };
 
         if !removed {
-            self.dfs
-                .remove(s3_obj.file_id, Some(s3_obj.size), opts)
-                .await;
+            if self.dfs.immutable_gc_enabled() {
+                self.dfs.mark_gc_object(&s3_obj.key, s3_obj.size).await?;
+            } else {
+                self.dfs
+                    .remove(s3_obj.file_id, Some(s3_obj.size), opts)
+                    .await;
+            }
             stat.lock().await.removed += 1;
             info!(
                 "{}.{} ({}) is removed",
@@ -570,7 +610,14 @@ impl GcWorker {
             let duration = *start_time - s3_obj.last_modified;
 
             if duration > gc_lifetime {
-                if let Err(err) = self.dfs.permanently_remove(s3_obj.file_id, opts).await {
+                let removal = if self.dfs.immutable_gc_enabled() {
+                    // Production always delegates physical expiry to lifecycle.
+                    // The CLI's physical deletion is for test endpoints only.
+                    self.dfs.permanently_remove_gc_object(&s3_obj.key).await
+                } else {
+                    self.dfs.permanently_remove(s3_obj.file_id, opts).await
+                };
+                if let Err(err) = removal {
                     warn!("{} permanently_remove error: {:?}", s3_obj.file_id, err);
                     return Err(Error::DfsError(err));
                 } else {
@@ -661,6 +708,7 @@ mod tests {
             cluster_id: 123,
             store_id: 456,
             gc_fenced: false,
+            immutable_gc: false,
             files: vec![(1, vec![10, 20])],
         };
         let bytes = serde_json::to_vec(&refs).unwrap();
@@ -685,5 +733,263 @@ mod tests {
                 .to_string()
                 .contains("no objects may be marked or deleted")
         );
+    }
+
+    #[test]
+    fn test_witness_immutable_gc_reclaims_garbage_during_writes_and_restart() {
+        test_util::init_log_for_test();
+        use bytes::Bytes;
+        use test_cloud_server::{ServerCluster, alloc_node_id_vec, oss::prepare_dfs};
+        use test_pd_client::PdClientExt;
+        use tikv_util::store::new_witness_peer;
+
+        fn run_round(worker: &mut GcWorker, runtime: &tokio::runtime::Runtime) {
+            let started = Instant::now();
+            loop {
+                match runtime.block_on(worker.remove_garbage_files(
+                    String::new(),
+                    chrono::Utc::now() + chrono::Duration::hours(1),
+                )) {
+                    Ok(()) => return,
+                    Err(error) => {
+                        assert!(
+                            error.to_string().contains("503 Service Unavailable"),
+                            "{error:?}"
+                        );
+                        assert!(
+                            started.elapsed() < Duration::from_secs(15),
+                            "inventory did not stabilize: {error:?}"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+
+        let (_dir, _oss, mut dfs_config) = prepare_dfs("witness-concurrent-gc");
+        dfs_config.immutable_gc = true;
+        let nodes = alloc_node_id_vec(3);
+        let mut cluster = ServerCluster::new(nodes.clone(), |_, cfg| {
+            cfg.dfs = dfs_config.clone();
+            cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
+        });
+        cluster.wait_region_replicated(&[], 3);
+        let pd = cluster.get_pd_client();
+        pd.disable_default_operator();
+        let region = pd.get_region(&[]).unwrap();
+        let witness_store = cluster.get_store_id(nodes[2]);
+        let old = region
+            .get_peers()
+            .iter()
+            .find(|peer| peer.get_store_id() == witness_store)
+            .unwrap()
+            .clone();
+        pd.must_remove_peer(region.get_id(), old);
+        pd.must_add_peer(
+            region.get_id(),
+            new_witness_peer(witness_store, pd.alloc_id().unwrap()),
+        );
+        let mut client = cluster.new_client();
+        client.put_kv(
+            0..10,
+            |i| format!("xkey_{i:08}").into_bytes(),
+            |_| b"value".to_vec(),
+        );
+        cluster.flush_memtable(region.get_id()).unwrap();
+        assert!(cluster.wait_for_memtable_flushed(region.get_id(), Duration::from_secs(15)));
+        let dfs = new_dfs_from_config(dfs_config);
+        let garbage = pd.alloc_id().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime
+            .block_on(dfs.create(
+                garbage,
+                Bytes::from_static(b"garbage"),
+                dfs::Options::default(),
+            ))
+            .unwrap();
+        runtime
+            .block_on(dfs.protect_gc_reference(garbage, FileType::Sst))
+            .unwrap();
+        let garbage_key = dfs.file_key(garbage, FileType::Sst);
+        let progress = tempfile::tempdir().unwrap();
+        let mut worker = GcWorker::new(
+            cluster.get_pure_pd_client(),
+            dfs.clone(),
+            progress.path().join("gc.progress"),
+            None,
+            4,
+            vec![FileType::Sst],
+        );
+        // Run the actual GC worker while writes, metadata persistence and log
+        // truncation continue. A witness does not fence unrelated garbage.
+        let mut other = worker.clone();
+        other.progress_file_path = progress.path().join("other-gc.progress");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for batch in 1..4 {
+                    client.put_kv(
+                        batch * 10..batch * 10 + 10,
+                        |i| format!("xkey_{i:08}").into_bytes(),
+                        |_| b"value".to_vec(),
+                    );
+                }
+            });
+            scope.spawn(move || {
+                let runtime = tokio::runtime::Runtime::new().unwrap();
+                for _ in 0..3 {
+                    run_round(&mut other, &runtime);
+                }
+            });
+            for _ in 0..3 {
+                run_round(&mut worker, &runtime);
+            }
+        });
+        // Physical expiry follows the two concurrent marking collectors.
+        worker.gc_lifetime = Some(chrono::Duration::zero());
+        run_round(&mut worker, &runtime);
+        assert!(
+            !runtime
+                .block_on(dfs.exist(garbage_key.clone(), garbage_key))
+                .unwrap()
+        );
+        cluster.restart_node(nodes[2], Duration::from_millis(10), true, |_, _| {});
+        run_round(&mut worker, &runtime);
+        let inventory = rfstore::store::file_refs::collect_gc_file_references(
+            &cluster.get_kvengine(nodes[2]),
+            &cluster.get_rfengine(nodes[2]),
+        )
+        .unwrap();
+        assert!(!inventory.gc_fenced);
+        assert!(inventory.immutable_gc);
+        for (_, ids) in inventory.files {
+            for id in ids {
+                // This test only writes row SSTs; verify the shared baseline
+                // remains available after W's force restart and subsequent GC.
+                assert!(
+                    runtime
+                        .block_on(dfs.exists(id, dfs::Options::default()))
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_immutable_gc_crash_child() {
+        use protobuf::Message;
+        let Ok(directory) = std::env::var("CSE_IMMUTABLE_GC_CRASH_DIR") else {
+            return;
+        };
+        let directory = PathBuf::from(directory);
+        let config: DFSConfig =
+            serde_json::from_slice(&fs::read(directory.join("dfs.json")).unwrap()).unwrap();
+        let dfs = new_dfs_from_config(config);
+        let raft = rfengine::RfEngine::open(
+            &directory.join("raft"),
+            &rfengine::RfEngineConfig::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut capability = rfengine::WriteBatch::new();
+        capability.set_state(0, 0, 0, rfengine::IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+        raft.write(capability).unwrap();
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.set_shard_id(1);
+        cs.mut_snapshot()
+            .mut_l0_creates()
+            .push(kvenginepb::L0Create {
+                id: 420,
+                ..Default::default()
+            });
+        dfs.get_runtime()
+            .block_on(dfs.protect_gc_reference(420, FileType::Sst))
+            .unwrap();
+        if std::env::var("CSE_IMMUTABLE_GC_CRASH_PHASE").unwrap() == "after-persist" {
+            let mut wb = rfengine::WriteBatch::new();
+            wb.set_state(
+                1,
+                1,
+                0,
+                rfengine::KV_ENGINE_META_KEY,
+                &cs.write_to_bytes().unwrap(),
+            );
+            raft.write(wb).unwrap();
+        }
+        // Neither DFS cache nor rfengine gets a graceful shutdown.
+        std::process::exit(86);
+    }
+
+    #[test]
+    fn test_immutable_gc_recovers_marked_reference_after_process_crash() {
+        use bytes::Bytes;
+        use test_cloud_server::oss::prepare_dfs;
+        let (_dir, _oss, mut config) = prepare_dfs("immutable-crash");
+        config.immutable_gc = true;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for phase in ["before-persist", "after-persist"] {
+            let config = DFSConfig {
+                prefix: format!("{}/{}", config.prefix, phase),
+                ..config.clone()
+            };
+            let directory = tempfile::tempdir().unwrap();
+            fs::write(
+                directory.path().join("dfs.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let dfs = new_dfs_from_config(config.clone());
+            runtime
+                .block_on(dfs.create(
+                    420,
+                    Bytes::from_static(b"baseline"),
+                    dfs::Options::default(),
+                ))
+                .unwrap();
+            let canonical = dfs.file_key(420, FileType::Sst);
+            runtime.block_on(dfs.mark_gc_object(&canonical, 8)).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dfsgc::tests::test_immutable_gc_crash_child",
+                    "--nocapture",
+                ])
+                .env("CSE_IMMUTABLE_GC_CRASH_DIR", directory.path())
+                .env("CSE_IMMUTABLE_GC_CRASH_PHASE", phase)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(86),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // Expire the old key, then start both engines without any cache.
+            runtime
+                .block_on(dfs.permanently_remove_gc_object(&canonical))
+                .unwrap();
+            let reopened = new_dfs_from_config(config.clone());
+            let raft = rfengine::RfEngine::open(
+                &directory.path().join("raft"),
+                &rfengine::RfEngineConfig::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                raft.get_state(0, rfengine::IMMUTABLE_DFS_GC_REQUIRED_KEY)
+                    .is_some()
+            );
+            assert_eq!(
+                raft.get_state(1, rfengine::KV_ENGINE_META_KEY).is_some(),
+                phase == "after-persist"
+            );
+            assert_eq!(
+                runtime
+                    .block_on(reopened.read_file(420, dfs::Options::default()))
+                    .unwrap(),
+                b"baseline"[..]
+            );
+        }
     }
 }

@@ -1526,6 +1526,13 @@ Why:
 - Dfs trait provides create/read/remove and runtime access.
 - Local and in-memory DFS implementations are available.
 - S3-backed DFS supports storage class operations.
+- `dfs.immutable-gc` protects new durable references with fresh physical recovery
+  keys below the canonical file's lifecycle prefix. Logical file IDs and file
+  contents do not change. Reads resolve recovery keys after restart; GC must
+  mark/delete exact listed keys and must never canonicalize a recovery key.
+  Copies remain while their logical file ID is referenced. See
+  [the protocol and rollout constraints](../../doc/features/witness-immutable-gc.md).
+
 - S3-backed DFS also speaks the GCS XML API through the
   `storage.googleapis.com` endpoint. It uses path-style requests and defaults an
   empty signing region to `auto`.

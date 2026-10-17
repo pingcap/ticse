@@ -351,7 +351,12 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     use test_raftstore::{new_region_leader_cmd, new_status_request};
     use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
 
+    let (_dfs_dir, _oss, mut dfs_config) =
+        test_cloud_server::oss::prepare_dfs("witness-snapshot-gc");
+    dfs_config.immutable_gc = true;
+    let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
     let mut cluster = new_node_cluster(0, 3);
+    cluster.set_dfs(dfs.clone());
     cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
     cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
     cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
@@ -428,6 +433,22 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
         cluster.truncated_state(2, 2).unwrap().get_index(),
         snapshot_index
     );
+    // Expire the canonical baseline keys. W must reconstruct protection from
+    // ShardMeta and discover recovery copies before sending F a snapshot.
+    let references =
+        rfstore::store::file_refs::collect_raft_file_references(&cluster.get_raft_engine(2), 2)
+            .unwrap();
+    for (_, files) in references {
+        for id in files {
+            let key = dfs.file_key(id, kvengine::dfs::FileType::Sst);
+            dfs.get_runtime()
+                .block_on(dfs.mark_gc_object(&key, 0))
+                .unwrap();
+            dfs.get_runtime()
+                .block_on(dfs.permanently_remove_gc_object(&key))
+                .unwrap();
+        }
+    }
     cluster.stop_node(2);
     cluster.run_node(2).unwrap();
     assert_eq!(
@@ -441,7 +462,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
             .is_none()
     );
     let references =
-        rfstore::store::file_refs::collect_witness_file_references(&cluster.get_raft_engine(2), 2)
+        rfstore::store::file_refs::collect_raft_file_references(&cluster.get_raft_engine(2), 2)
             .unwrap();
     let meta = load_engine_meta(&cluster.get_raft_engine(2), 2, 2).unwrap();
     let referenced_files = &references
@@ -452,7 +473,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     for file_id in meta.all_file_keys() {
         assert!(referenced_files.contains(&file_id));
     }
-    assert!(rfstore::store::file_refs::witness_dfs_gc_fenced(
+    assert!(rfstore::store::file_refs::legacy_dfs_gc_fenced(
         &cluster.get_raft_engine(2)
     ));
     shard_must_not_exist(&cluster.get_engine(2), region_id);

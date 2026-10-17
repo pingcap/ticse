@@ -106,6 +106,10 @@ Invariant:
 - `WITNESS_DFS_GC_FENCE_KEY` belongs to store-level peer 0. It is persisted
   with witness Region state and must outlive peer truncation/removal; it is
   not a per-peer file manifest and cannot be cleared by peer cleanup.
+- rfstore's `RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX` and
+  `IMMUTABLE_DFS_GC_REQUIRED_KEY` also belong to peer 0. Snapshot roots use the
+  existing ChangeSets format and outlive source peer removal; the capability
+  requirement cannot be cleared on restart or ordinary peer cleanup.
 
 ### Dependents (split safety)
 

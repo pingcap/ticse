@@ -90,6 +90,8 @@ struct ServiceContext {
     tagging: Mutex<HashMap<String, Tagging>>, // file path -> Tagging
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    get_delay_rules: DelayRules,
+    get_request_count: Arc<AtomicU64>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
@@ -98,6 +100,7 @@ struct ServiceContext {
     throttle_count: Arc<AtomicU32>,
     // CopyObject error injection: returns HTTP 200 with <Error> XML body.
     copy_error_count: Arc<AtomicU32>,
+    copy_request_count: Arc<AtomicU64>,
     multipart_uploads: MultipartUploadState,
     port: Arc<AtomicU16>,
 }
@@ -260,6 +263,8 @@ pub struct ObjectStorageService {
     runtime: Runtime,
     delay_ms: Arc<AtomicU32>,
     put_delay_rules: DelayRules,
+    get_delay_rules: DelayRules,
+    get_request_count: Arc<AtomicU64>,
     as_if_date: Arc<Mutex<Option<DateTime<Utc>>>>,
     read_limiter: Arc<IoRateLimiter>,
     write_limiter: Arc<IoRateLimiter>,
@@ -268,6 +273,7 @@ pub struct ObjectStorageService {
     throttle_count: Arc<AtomicU32>,
     // CopyObject error injection: returns HTTP 200 with <Error> XML body.
     copy_error_count: Arc<AtomicU32>,
+    copy_request_count: Arc<AtomicU64>,
 }
 
 impl ObjectStorageService {
@@ -287,12 +293,15 @@ impl ObjectStorageService {
             runtime,
             delay_ms: Default::default(),
             put_delay_rules: Default::default(),
+            get_delay_rules: Default::default(),
+            get_request_count: Default::default(),
             as_if_date: Arc::new(Mutex::new(None)),
             read_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             write_limiter: Arc::new(IoRateLimiter::new(IoRateLimitMode::AllIo, true, true)),
             fail_all: Arc::new(AtomicBool::new(false)),
             throttle_count: Default::default(),
             copy_error_count: Default::default(),
+            copy_request_count: Default::default(),
         }
     }
 
@@ -303,6 +312,23 @@ impl ObjectStorageService {
     pub fn set_delay(&self, delay: Duration) {
         self.delay_ms
             .store(delay.as_millis() as u32, Ordering::Relaxed);
+    }
+
+    /// Number of CopyObject requests that reached the server, before injected
+    /// delay.
+    pub fn copy_request_count(&self) -> u64 {
+        self.copy_request_count.load(Ordering::SeqCst)
+    }
+
+    /// Delay data GET before opening the backing file, to test expiry races.
+    pub fn set_get_delay(&self, keyword: &str, delay: Duration) {
+        self.get_delay_rules
+            .insert(keyword.to_owned(), delay.as_millis() as u64);
+    }
+
+    /// Data GET requests received before any injected delay.
+    pub fn get_request_count(&self) -> u64 {
+        self.get_request_count.load(Ordering::SeqCst)
     }
 
     pub fn set_put_delay(&self, keyword: &str, delay: Duration) {
@@ -584,6 +610,15 @@ impl ObjectStorageService {
         let Ok((start, end)) = Self::parse_get_object_req_range(&parts.headers) else {
             return Ok(Self::bad_request("bad range".to_string()));
         };
+        ctx.get_request_count.fetch_add(1, Ordering::SeqCst);
+        let delay = ctx
+            .get_delay_rules
+            .iter()
+            .find(|rule| parts.uri.path().contains(rule.key()))
+            .map(|rule| *rule.value());
+        if let Some(delay) = delay {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         let res = if let Ok(mut file) = File::open(&file_path) {
             ctx.do_delay().await;
 
@@ -712,11 +747,16 @@ impl ObjectStorageService {
             .to_str()
             .unwrap();
         let target = parts.uri.path();
+        ctx.copy_request_count.fetch_add(1, Ordering::SeqCst);
+        ctx.do_put_delay(target).await;
         let file_path = Self::make_file_path(&ctx.store_path, parts.uri.path());
         let file = file_path.as_os_str().to_str().unwrap().to_owned();
 
         if copy_source != target {
-            let source = Self::make_file_path(&ctx.store_path, &format!("/{}", copy_source));
+            let source = Self::make_file_path(
+                &ctx.store_path,
+                &format!("/{}", copy_source.trim_start_matches('/')),
+            );
             let parent = file_path.parent().unwrap();
             info!("moving local file"; "copy_source" => copy_source, "target" => target,
                 "file_path" => %file_path.display(), "source" => %source.display());
@@ -1208,12 +1248,15 @@ impl ObjectStorageService {
             tagging: Default::default(),
             delay_ms: self.delay_ms.clone(),
             put_delay_rules: self.put_delay_rules.clone(),
+            get_delay_rules: self.get_delay_rules.clone(),
+            get_request_count: self.get_request_count.clone(),
             as_if_date: self.as_if_date.clone(),
             read_limiter: self.read_limiter.clone(),
             write_limiter: self.write_limiter.clone(),
             fail_all: self.fail_all.clone(),
             throttle_count: self.throttle_count.clone(),
             copy_error_count: self.copy_error_count.clone(),
+            copy_request_count: self.copy_request_count.clone(),
             multipart_uploads: MultipartUploadState {
                 uploads: Arc::new(Mutex::new(HashMap::new())),
             },

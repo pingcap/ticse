@@ -3848,6 +3848,7 @@ impl BackupCluster {
             store_id: old_shard.store_id,
             raft: rf_engine,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,

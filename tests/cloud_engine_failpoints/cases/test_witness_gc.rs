@@ -61,7 +61,7 @@ fn test_witness_gc_waits_for_metadata_io_before_truncating() {
         cluster.truncated_state(2, 2).unwrap().get_index(),
         previous_truncated
     );
-    assert!(rfstore::store::file_refs::witness_dfs_gc_fenced(
+    assert!(rfstore::store::file_refs::legacy_dfs_gc_fenced(
         &cluster.get_raft_engine(2)
     ));
     drop(guard);

@@ -2807,6 +2807,8 @@ dependencies = [
  "slog-global",
  "slog-term",
  "tempfile",
+ "test_cloud_server",
+ "test_pd_client",
  "test_util",
  "tidb_query_datatype",
  "tikv",

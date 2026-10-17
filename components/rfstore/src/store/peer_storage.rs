@@ -505,6 +505,12 @@ impl raft::Storage for PeerStorage {
     }
 
     fn snapshot(&self, request_index: u64, to: u64) -> raft::Result<eraftpb::Snapshot> {
+        if self.engines.kv.get_dfs().immutable_gc_enabled() && self.pending_metadata_ready != 0 {
+            self.snapshot_not_ready_peers.borrow_mut().insert(to);
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
         let local_is_witness = self
             .region()
             .get_peers()
@@ -573,6 +579,18 @@ impl raft::Storage for PeerStorage {
 
         let mut snap = eraftpb::Snapshot::default();
         let change_set = self.shard_meta.as_ref().unwrap().to_change_set();
+        if self.engines.kv.get_dfs().immutable_gc_enabled() {
+            super::file_refs::pin_recovery_snapshot(
+                &self.engines.raft,
+                self.get_region_id(),
+                to,
+                snap_index,
+                &change_set,
+            )
+            .map_err(|err| {
+                raft::Error::Store(StorageError::Other(tikv_util::box_err!("{:?}", err)))
+            })?;
+        }
         let snap_data = if target_is_witness {
             WITNESS_SNAPSHOT_COUNTER_VEC.generate.inc();
             encode_log_only_snap_data(self.region(), &change_set)
@@ -600,6 +618,7 @@ impl PeerStorage {
         is_witness: bool,
         read_scheduler: Scheduler<ReadTask>,
     ) -> Result<PeerStorage> {
+        super::file_refs::ensure_immutable_gc_mode(&engines.raft, engines.kv.get_dfs().as_ref())?;
         let keyspace_id =
             ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
         let raft_state = init_raft_state(&engines.raft, peer_id, &region)?;
@@ -615,6 +634,7 @@ impl PeerStorage {
                 meta.recover_txn_file_locks_from_kv(&engines.kv);
                 meta.fix_table_meta_offset(&engines.kv);
             }
+            super::file_refs::protect_restarted_peer(&engines, peer_id, &meta)?;
             shard_meta = Some(meta);
         }
         let last_term = init_last_term(&engines, peer_id, &region, raft_state)?;
@@ -975,6 +995,7 @@ impl PeerStorage {
         self.last_term = last_term;
         self.apply_state.applied_index = last_index;
         self.apply_state.applied_index_term = last_term;
+        ctx.dfs_file_adoptions.push(change_set.clone());
         let shard_meta = ShardMeta::new(self.store_id, &change_set);
         write_engine_meta(&mut ctx.raft_wb, self.peer_id, &shard_meta);
         self.truncate_raft_log(&mut ctx.raft_wb, last_index, last_term);

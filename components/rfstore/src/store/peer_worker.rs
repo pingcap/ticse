@@ -1030,6 +1030,7 @@ fn persist_states(ctx: &mut RaftContext, io_sender: &Sender<Option<IoWorkerTask>
     let raft_wb_entry_trackers = mem::take(&mut ctx.raft_wb_entry_trackers);
     let readies = mem::take(&mut ctx.persist_readies);
     let io_task = IoTask {
+        dfs_file_adoptions: mem::take(&mut ctx.dfs_file_adoptions),
         raft_wb,
         readies,
         remove_dependents,
@@ -1115,6 +1116,7 @@ fn batch_end(ctx: &mut RaftContext, batch_duration: Duration) {
 
 pub(crate) struct IoWorker {
     engine: rfengine::RfEngine,
+    dfs: Arc<dyn kvengine::dfs::Dfs>,
     receiver: Receiver<Option<IoWorkerTask>>,
     router: RaftRouter,
     trans: Box<dyn Transport>,
@@ -1131,6 +1133,7 @@ pub(crate) struct IoWorker {
 impl IoWorker {
     pub(crate) fn new(
         engine: rfengine::RfEngine,
+        dfs: Arc<dyn kvengine::dfs::Dfs>,
         router: RaftRouter,
         trans: Box<dyn Transport>,
         max_batch_size: usize,
@@ -1148,6 +1151,7 @@ impl IoWorker {
         (
             Self {
                 engine,
+                dfs,
                 receiver,
                 router,
                 trans,
@@ -1172,6 +1176,7 @@ impl IoWorker {
     }
 
     pub(crate) fn run(&mut self) {
+        super::file_refs::ensure_immutable_gc_mode(&self.engine, self.dfs.as_ref()).unwrap();
         while let Ok(Some(t)) = self.receiver.recv() {
             match t {
                 IoWorkerTask::IoTask(io_task) => {
@@ -1229,11 +1234,13 @@ impl IoWorker {
 
     fn handle_tasks(&mut self, mut tasks: Vec<IoTask>) {
         let now = StdInstant::now();
+        let mut snapshots = Vec::new();
         for task in &mut tasks {
             if !task.raft_wb.is_empty() {
                 let wb = mem::take(&mut task.raft_wb);
                 self.wb.merge_write_batch(wb);
             }
+            snapshots.append(&mut task.dfs_file_adoptions);
             // Waterfall metrics: record the timestamp right before persisting raft entries.
             observe_before_write(&mut task.raft_wb_entry_trackers, &self.metrics, now);
         }
@@ -1242,6 +1249,16 @@ impl IoWorker {
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
+            self.dfs
+                .get_runtime()
+                .block_on(super::file_refs::protect_write_batch_references(
+                    self.dfs.as_ref(),
+                    &wb,
+                    &snapshots,
+                ))
+                .unwrap_or_else(|err| {
+                    panic!("protect DFS references before Raft persistence: {:?}", err)
+                });
             fail_point!(
                 "rfstore_before_save_on_store_1",
                 self.engine.get_engine_id() == 1,

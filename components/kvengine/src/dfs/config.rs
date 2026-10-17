@@ -38,6 +38,12 @@ pub struct Config {
     /// Set to true during recovery for safety.
     pub read_only: bool,
 
+    /// Use immutable recovery copies instead of resurrecting a GC-marked key.
+    /// Enable on every TiKV and cse-ctl in a namespace before enabling LogOnly
+    /// GC. Does not require bucket versioning or lifecycle configuration
+    /// changes.
+    pub immutable_gc: bool,
+
     /// Read throughput limit (bytes/sec) for DFS reads.
     ///
     /// Set to 0 to disable (unlimited).
@@ -65,6 +71,7 @@ impl Default for Config {
             zstd_compression_level: "".to_string(),
             allow_fallback_local: true,
             read_only: false,
+            immutable_gc: false,
             max_read_throughput: ReadableSize(0),
             conn_options: ConnOptions::default(),
             azure: AzureConfig::default(),
@@ -108,6 +115,7 @@ impl Config {
         );
 
         Self::env_or_default_bool("DFS_ALLOW_FALLBACK_LOCAL", &mut self.allow_fallback_local);
+        Self::env_or_default_bool("DFS_IMMUTABLE_GC", &mut self.immutable_gc);
     }
 }
 

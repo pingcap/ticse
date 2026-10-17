@@ -381,6 +381,7 @@ pub struct PersistReady {
 
 /// IOTask contains I/O tasks which need to be persisted to raft db.
 pub(crate) struct IoTask {
+    pub(crate) dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
     pub(crate) readies: Vec<PersistReady>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,

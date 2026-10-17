@@ -1,29 +1,34 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-//! Reference inspection for peers without a kvengine Shard. This reuses the
+//! Shared DFS recovery references for Full and LogOnly peers. This reuses the
 //! persisted ShardMeta and retained log suffix, including uncommitted entries.
-//! The inventory is not a lease: destructive DFS GC stays fenced until a
-//! protocol coordinates new references, snapshot users and peer migration.
+//! Immutable recovery keys isolate new references from in-flight GC requests.
+//! The collector must list each candidate page before collecting references.
 
 use std::collections::HashSet;
 
-use kvengine::{ENCRYPTION_META_KEY, TXN_FILE_REF};
+use kvengine::{
+    ENCRYPTION_META_KEY, TXN_FILE_REF,
+    dfs::{Dfs, FileType},
+};
 use kvenginepb::{ChangeSet, Properties, Snapshot};
 use kvproto::raft_serverpb::{PeerState, RegionLocalState};
 use protobuf::Message;
-use rfengine::{RfEngine, WriteBatch};
+use rfengine::{
+    IMMUTABLE_DFS_GC_REQUIRED_KEY, RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX, RfEngine, WriteBatch,
+};
 use serde::{Deserialize, Serialize};
 use tikv_util::box_err;
 
 use crate::{
     Result,
-    store::{load_engine_meta_from_wb, load_last_peer_state, rlog},
+    store::{load_engine_meta_from_wb, rlog},
 };
 
 /// Wire format required by the DFS GC collector; older endpoints are unsafe
 /// because they omit peers that have no user Shard.
-pub const GC_FILE_REFERENCES_VERSION: u32 = 1;
+pub const GC_FILE_REFERENCES_VERSION: u32 = 2;
 
 /// Store identity and file references for diagnostics and DFS GC admission.
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,15 +37,17 @@ pub struct GcFileReferences {
     pub cluster_id: u64,
     pub store_id: u64,
     pub gc_fenced: bool,
+    pub immutable_gc: bool,
     pub files: Vec<(u64, Vec<u64>)>,
 }
 
-/// Whether this store has durably hosted a Region containing a LogOnly peer.
-/// The fence deliberately outlives peer removal and in-flight recovery.
-pub fn witness_dfs_gc_fenced(raft: &RfEngine) -> bool {
+/// Whether legacy inventories are unsafe after hosting a LogOnly peer or using
+/// immutable recovery copies. This fence deliberately survives peer removal.
+pub fn legacy_dfs_gc_fenced(raft: &RfEngine) -> bool {
     if raft
         .get_state(0, rfengine::WITNESS_DFS_GC_FENCE_KEY)
         .is_some()
+        || raft.get_state(0, IMMUTABLE_DFS_GC_REQUIRED_KEY).is_some()
     {
         return true;
     }
@@ -62,28 +69,18 @@ pub fn witness_dfs_gc_fenced(raft: &RfEngine) -> bool {
     fenced
 }
 
-/// Collects W metadata (including parent chains) and external references from
-/// all retained entries. Missing or concurrently truncated logs return an
-/// error, never a partial inventory. New references can still appear after
-/// collection, so this must not be used to lift the sticky GC fence.
-pub fn collect_witness_file_references(
+/// Collects Full and W metadata (including parent chains) and external
+/// references from all retained entries. Missing or concurrently truncated logs
+/// return an error, never a partial inventory. New references can still appear
+/// after collection; immutable physical keys fence those concurrent
+/// publications.
+pub fn collect_raft_file_references(
     raft: &RfEngine,
     store_id: u64,
 ) -> Result<Vec<(u64, Vec<u64>)>> {
     let mut result = Vec::new();
     for (region_id, peer_id) in raft.get_region_peer_map() {
         if region_id == 0 {
-            continue;
-        }
-        let Some(local_state) = load_last_peer_state(raft, peer_id) else {
-            return Err(box_err!("missing Region state for peer {}", peer_id));
-        };
-        if !local_state
-            .get_region()
-            .get_peers()
-            .iter()
-            .any(|peer| peer.get_id() == peer_id && peer.get_is_witness())
-        {
             continue;
         }
         let states = raft.get_peer_all_states(peer_id, false);
@@ -94,16 +91,10 @@ pub fn collect_witness_file_references(
         let Some(state) = wb.get_latest_peer_state(peer_id) else {
             return Err(box_err!("missing Region state for peer {}", peer_id));
         };
-        if state.get_state() == PeerState::Tombstone
-            || !state
-                .get_region()
-                .get_peers()
-                .iter()
-                .any(|p| p.get_id() == peer_id && p.get_is_witness())
-        {
+        if state.get_state() == PeerState::Tombstone {
             continue;
         }
-        let mut ids = HashSet::new();
+        let mut ids = FileReferences::default();
         if let Some(meta) = load_engine_meta_from_wb(&wb, store_id, peer_id) {
             collect_change_set_files(&meta.to_change_set(), &mut ids)?;
         }
@@ -127,15 +118,7 @@ pub fn collect_witness_file_references(
                 ));
             }
             for entry in &entries {
-                if let Some(cmd) = super::get_preprocess_cmd(entry) {
-                    if let Some(log) = rlog::get_custom_log(&cmd) {
-                        if rlog::is_engine_meta_log(log.get_raw()) {
-                            collect_change_set_files(&log.get_change_set()?, &mut ids)?;
-                        } else if rlog::is_txn_file_ref(log.get_raw()) {
-                            ids.extend(log.get_txn_file_ref()?.get_chunk_ids());
-                        }
-                    }
-                }
+                collect_entry_files(entry, &mut ids)?;
             }
             low = entries.last().unwrap().index + 1;
         }
@@ -146,8 +129,14 @@ pub fn collect_witness_file_references(
                 peer_id
             ));
         }
-        ids.remove(&0);
-        let mut files: Vec<_> = ids.into_iter().collect();
+        let mut files: Vec<_> = ids
+            .files
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| *id != 0)
+            .collect();
+        files.sort_unstable();
+        files.dedup();
         files.sort_unstable();
         result.push((region_id, files));
     }
@@ -169,18 +158,254 @@ pub fn collect_gc_file_references(
         ids.extend(shard.get_unapplied_pending_files());
         files.push((shard.id, ids));
     }
-    files.extend(collect_witness_file_references(raft, ident.get_store_id())?);
+    files.extend(collect_raft_file_references(raft, ident.get_store_id())?);
     files.push((0, kv.get_files_in_blacklist().iter().copied().collect()));
+    // Read outgoing snapshot roots after peer metadata: publishing a root
+    // precedes replacing the metadata from which that snapshot was built.
+    let mut snapshots = FileReferences::default();
+    let mut error = None;
+    raft.iterate_peer_states(0, false, |key, value| {
+        if key.first() == Some(&RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX)
+            && key.len() == 17
+            && !value.is_empty()
+        {
+            let mut roots = kvenginepb::ChangeSets::default();
+            let parsed = roots
+                .merge_from_bytes(value)
+                .map_err(crate::Error::from)
+                .and_then(|_| {
+                    for cs in roots.get_change_sets() {
+                        collect_change_set_files(cs, &mut snapshots)?;
+                    }
+                    Ok(())
+                });
+            if let Err(err) = parsed {
+                error = Some(err);
+            }
+        }
+        true
+    });
+    if let Some(error) = error {
+        return Err(error);
+    }
+    files.push((0, snapshots.files.into_iter().map(|(id, _)| id).collect()));
     Ok(GcFileReferences {
         version: GC_FILE_REFERENCES_VERSION,
         cluster_id: ident.get_cluster_id(),
         store_id: ident.get_store_id(),
-        gc_fenced: witness_dfs_gc_fenced(raft),
+        gc_fenced: legacy_dfs_gc_fenced(raft) && !kv.get_dfs().immutable_gc_enabled(),
+        immutable_gc: kv.get_dfs().immutable_gc_enabled(),
         files,
     })
 }
 
-fn collect_properties(props: &Properties, ids: &mut HashSet<u64>) -> Result<()> {
+// Root peer state keys below this prefix survive source peer removal. A
+// target's durable AppendResponse retires the corresponding in-flight roots.
+
+/// Once immutable recovery copies are used, disabling key resolution on
+/// restart would make expired canonical keys unreadable. Persist the capability
+/// before creating any copy, and reject an incompatible restart.
+pub(crate) fn ensure_immutable_gc_mode(raft: &RfEngine, dfs: &dyn Dfs) -> Result<()> {
+    let required = raft.get_state(0, IMMUTABLE_DFS_GC_REQUIRED_KEY).is_some();
+    if required && !dfs.immutable_gc_enabled() {
+        return Err(box_err!(
+            "this store requires dfs.immutable-gc after using recovery copies"
+        ));
+    }
+    if !required && dfs.immutable_gc_enabled() {
+        let mut wb = WriteBatch::new();
+        wb.set_state(0, 0, 0, IMMUTABLE_DFS_GC_REQUIRED_KEY, &[1]);
+        raft.write(wb)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct FileReferences {
+    files: HashSet<(u64, FileType)>,
+}
+
+impl FileReferences {
+    fn insert(&mut self, id: u64, kind: FileType) {
+        if id != 0 {
+            self.files.insert((id, kind));
+        }
+    }
+
+    fn extend(&mut self, ids: impl IntoIterator<Item = u64>, kind: FileType) {
+        for id in ids {
+            self.insert(id, kind);
+        }
+    }
+
+    async fn protect(self, dfs: &dyn Dfs) -> Result<()> {
+        use futures::{StreamExt, TryStreamExt};
+        futures::stream::iter(self.files.into_iter().map(|(id, kind)| async move {
+            dfs.protect_gc_reference(id, kind)
+                .await
+                .map_err(|err| crate::Error::Other(Box::new(err)))
+        }))
+        .buffer_unordered(16)
+        .try_collect::<Vec<_>>()
+        .await?;
+        Ok(())
+    }
+}
+
+fn collect_entry_files(entry: &raft_proto::eraftpb::Entry, ids: &mut FileReferences) -> Result<()> {
+    if let Some(cmd) = super::get_preprocess_cmd(entry) {
+        if let Some(log) = rlog::get_custom_log(&cmd) {
+            if rlog::is_engine_meta_log(log.get_raw()) {
+                collect_change_set_files(&log.get_change_set()?, ids)?;
+            } else if rlog::is_txn_file_ref(log.get_raw()) {
+                ids.extend(
+                    log.get_txn_file_ref()?.get_chunk_ids().iter().copied(),
+                    FileType::TxnChunk,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Protect incoming log/snapshot references before the IO worker persists the
+/// batch or acknowledges it. Metadata checkpoints generated locally reuse the
+/// protection established when their source log was received.
+pub(crate) async fn protect_write_batch_references(
+    dfs: &dyn Dfs,
+    wb: &WriteBatch,
+    snapshots: &[ChangeSet],
+) -> Result<()> {
+    if !dfs.immutable_gc_enabled() {
+        return Ok(());
+    }
+    let mut ids = FileReferences::default();
+    for cs in snapshots {
+        collect_change_set_files(cs, &mut ids)?;
+    }
+    for (_, peer) in wb.get_region_peer_map() {
+        let mut error = None;
+        wb.read_peer_logs(peer, |logs| {
+            for log in logs {
+                if let Err(err) = collect_entry_files(&log.to_entry(), &mut ids) {
+                    error = Some(err);
+                    break;
+                }
+            }
+        });
+        if let Some(error) = error {
+            return Err(error);
+        }
+    }
+    ids.protect(dfs).await
+}
+
+/// Re-establish protection from ShardMeta and the retained suffix after a
+/// restart, before the peer can acknowledge writes, recover another peer, or
+/// GC.
+pub(crate) fn protect_restarted_peer(
+    engines: &super::Engines,
+    peer: u64,
+    meta: &kvengine::ShardMeta,
+) -> Result<()> {
+    let dfs = engines.kv.get_dfs();
+    if !dfs.immutable_gc_enabled() {
+        return Ok(());
+    }
+    let mut ids = FileReferences::default();
+    collect_change_set_files(&meta.to_change_set(), &mut ids)?;
+    let stats = engines.raft.get_peer_stats(peer);
+    let mut low = (stats.truncated_idx + 1).max(super::RAFT_INIT_LOG_INDEX + 1);
+    while low <= stats.last_idx {
+        let mut entries = Vec::new();
+        engines.raft.fetch_raft_entries_to(
+            peer,
+            low,
+            stats.last_idx + 1,
+            Some(1024 * 1024),
+            &mut entries,
+            None,
+        )?;
+        if entries.is_empty() {
+            return Err(box_err!("missing restart logs for peer {}", peer));
+        }
+        for entry in &entries {
+            collect_entry_files(entry, &mut ids)?;
+        }
+        low = entries.last().unwrap().index + 1;
+    }
+    dfs.get_runtime().block_on(ids.protect(dfs.as_ref()))
+}
+
+/// Persist the baseline's references before an outgoing snapshot can outlive
+/// the current ShardMeta. This also survives a crash or source peer removal.
+pub(crate) fn pin_recovery_snapshot(
+    raft: &RfEngine,
+    region: u64,
+    to: u64,
+    index: u64,
+    cs: &ChangeSet,
+) -> Result<()> {
+    if cs.get_snapshot().get_data_sequence() != index {
+        return Err(box_err!(
+            "snapshot reference index does not match ShardMeta"
+        ));
+    }
+    let key = recovery_snapshot_key(region, to);
+    let mut roots = load_recovery_snapshot_roots(raft, &key)?;
+    if roots.get_change_sets().iter().any(|old| old == cs) {
+        return Ok(());
+    }
+    roots.mut_change_sets().push(cs.clone());
+    let mut wb = WriteBatch::new();
+    wb.set_state(0, 0, 0, &key, &roots.write_to_bytes()?);
+    raft.write(wb)?;
+    Ok(())
+}
+
+fn recovery_snapshot_key(region: u64, to: u64) -> Vec<u8> {
+    let mut key = vec![RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX];
+    for value in [region, to] {
+        key.extend_from_slice(&value.to_be_bytes());
+    }
+    key
+}
+
+fn load_recovery_snapshot_roots(raft: &RfEngine, key: &[u8]) -> Result<kvenginepb::ChangeSets> {
+    let mut roots = kvenginepb::ChangeSets::default();
+    if let Some(value) = raft.get_state(0, key) {
+        roots.merge_from_bytes(&value)?;
+    }
+    Ok(roots)
+}
+
+/// Only a durable, non-rejected AppendResponse from the target transfers
+/// ownership of the snapshot references. Timeouts alone never release roots.
+pub(crate) fn release_recovery_snapshots(
+    raft: &RfEngine,
+    region: u64,
+    to: u64,
+    index: u64,
+) -> Result<()> {
+    let key = recovery_snapshot_key(region, to);
+    // The common append path does one lookup and no global root scan.
+    if raft.get_state(0, &key).is_none_or(|value| value.is_empty()) {
+        return Ok(());
+    }
+    let mut roots = load_recovery_snapshot_roots(raft, &key)?;
+    let count = roots.get_change_sets().len();
+    let mut retained = roots.take_change_sets().into_vec();
+    retained.retain(|cs| cs.get_snapshot().get_data_sequence() > index);
+    roots.set_change_sets(retained.into());
+    if roots.get_change_sets().len() != count {
+        let mut wb = WriteBatch::new();
+        wb.set_state(0, 0, 0, &key, &roots.write_to_bytes()?);
+        raft.write(wb)?;
+    }
+    Ok(())
+}
+
+fn collect_properties(props: &Properties, ids: &mut FileReferences) -> Result<()> {
     if props.get_keys().len() != props.get_values().len() {
         return Err(box_err!("incomplete properties in DFS reference inventory"));
     }
@@ -190,38 +415,65 @@ fn collect_properties(props: &Properties, ids: &mut HashSet<u64>) -> Result<()> 
     Ok(())
 }
 
-fn collect_property(key: &str, value: &[u8], ids: &mut HashSet<u64>) -> Result<()> {
+fn collect_property(key: &str, value: &[u8], ids: &mut FileReferences) -> Result<()> {
     if key == TXN_FILE_REF {
         let mut refs = kvenginepb::TxnFileRefs::default();
         refs.merge_from_bytes(value)?;
         for txn in refs.get_txn_file_refs() {
-            ids.extend(txn.get_chunk_ids());
+            ids.extend(txn.get_chunk_ids().iter().copied(), FileType::TxnChunk);
         }
     } else if key == ENCRYPTION_META_KEY {
         let mut meta = kvenginepb::EncryptionMeta::default();
         meta.merge_from_bytes(value)?;
-        ids.insert(meta.get_current().get_file_id());
-        ids.extend(meta.get_history().iter().map(|epoch| epoch.get_file_id()));
+        ids.insert(meta.get_current().get_file_id(), FileType::EncryptionDict);
+        ids.extend(
+            meta.get_history().iter().map(|epoch| epoch.get_file_id()),
+            FileType::EncryptionDict,
+        );
     }
     Ok(())
 }
 
-fn collect_snapshot_files(snap: &Snapshot, ids: &mut HashSet<u64>) -> Result<()> {
-    ids.extend(snap.get_l0_creates().iter().map(|f| f.get_id()));
-    ids.extend(snap.get_table_creates().iter().map(|f| f.get_id()));
-    ids.extend(snap.get_blob_creates().iter().map(|f| f.get_id()));
-    ids.extend(snap.get_columnar_creates().iter().map(|f| f.get_id()));
-    ids.insert(snap.get_schema_meta().get_file_id());
+fn collect_snapshot_files(snap: &Snapshot, ids: &mut FileReferences) -> Result<()> {
+    ids.extend(
+        snap.get_l0_creates().iter().map(|f| f.get_id()),
+        FileType::Sst,
+    );
+    ids.extend(
+        snap.get_table_creates().iter().map(|f| f.get_id()),
+        FileType::Sst,
+    );
+    ids.extend(
+        snap.get_blob_creates().iter().map(|f| f.get_id()),
+        FileType::Blob,
+    );
+    ids.extend(
+        snap.get_columnar_creates().iter().map(|f| f.get_id()),
+        FileType::Columnar,
+    );
+    ids.insert(snap.get_schema_meta().get_file_id(), FileType::Schema);
     for index in snap.get_vector_indexes() {
-        ids.extend(index.get_files().iter().map(|f| f.get_id()));
+        ids.extend(
+            index.get_files().iter().map(|f| f.get_id()),
+            FileType::VectorIndex,
+        );
     }
-    ids.extend(snap.get_fts_l0_files().iter().map(|f| f.get_id()));
-    ids.extend(snap.get_fts_l1_files().iter().map(|f| f.get_id()));
-    ids.extend(snap.get_fts_l2_files().iter().map(|f| f.get_id()));
+    ids.extend(
+        snap.get_fts_l0_files().iter().map(|f| f.get_id()),
+        FileType::FtsPackedFile,
+    );
+    ids.extend(
+        snap.get_fts_l1_files().iter().map(|f| f.get_id()),
+        FileType::FtsPackedFile,
+    );
+    ids.extend(
+        snap.get_fts_l2_files().iter().map(|f| f.get_id()),
+        FileType::FtsDedicatedFile,
+    );
     collect_properties(snap.get_properties(), ids)
 }
 
-fn collect_change_set_files(cs: &ChangeSet, ids: &mut HashSet<u64>) -> Result<()> {
+fn collect_change_set_files(cs: &ChangeSet, ids: &mut FileReferences) -> Result<()> {
     for snap in [
         cs.get_snapshot(),
         cs.get_snapshot_diff(),
@@ -234,25 +486,39 @@ fn collect_change_set_files(cs: &ChangeSet, ids: &mut HashSet<u64>) -> Result<()
         collect_change_set_files(cs.get_parent(), ids)?;
     }
     let flush = cs.get_flush();
-    ids.insert(flush.get_l0_create().get_id());
-    ids.extend(flush.get_l0_creates().iter().map(|f| f.get_id()));
+    ids.insert(flush.get_l0_create().get_id(), FileType::Sst);
+    ids.extend(
+        flush.get_l0_creates().iter().map(|f| f.get_id()),
+        FileType::Sst,
+    );
     collect_properties(flush.get_properties(), ids)?;
     ids.extend(
         cs.get_compaction()
             .get_table_creates()
             .iter()
             .map(|f| f.get_id()),
+        FileType::Sst,
     );
     ids.extend(
         cs.get_compaction()
             .get_blob_tables()
             .iter()
             .map(|f| f.get_id()),
+        FileType::Blob,
     );
     let ingest = cs.get_ingest_files();
-    ids.extend(ingest.get_l0_creates().iter().map(|f| f.get_id()));
-    ids.extend(ingest.get_table_creates().iter().map(|f| f.get_id()));
-    ids.extend(ingest.get_blob_creates().iter().map(|f| f.get_id()));
+    ids.extend(
+        ingest.get_l0_creates().iter().map(|f| f.get_id()),
+        FileType::Sst,
+    );
+    ids.extend(
+        ingest.get_table_creates().iter().map(|f| f.get_id()),
+        FileType::Sst,
+    );
+    ids.extend(
+        ingest.get_blob_creates().iter().map(|f| f.get_id()),
+        FileType::Blob,
+    );
     collect_properties(ingest.get_properties(), ids)?;
     for change in [
         cs.get_destroy_range(),
@@ -261,26 +527,43 @@ fn collect_change_set_files(cs: &ChangeSet, ids: &mut HashSet<u64>) -> Result<()
         cs.get_major_compaction().get_sstable_change(),
         cs.get_columnar_compaction().get_columnar_change(),
     ] {
-        ids.extend(change.get_table_creates().iter().map(|f| f.get_id()));
-        ids.extend(change.get_columnar_creates().iter().map(|f| f.get_id()));
+        ids.extend(
+            change.get_table_creates().iter().map(|f| f.get_id()),
+            FileType::Sst,
+        );
+        ids.extend(
+            change.get_columnar_creates().iter().map(|f| f.get_id()),
+            FileType::Columnar,
+        );
     }
     ids.extend(
         cs.get_major_compaction()
             .get_new_blob_tables()
             .iter()
             .map(|f| f.get_id()),
+        FileType::Blob,
     );
-    ids.insert(cs.get_update_schema_meta().get_file_id());
+    ids.insert(cs.get_update_schema_meta().get_file_id(), FileType::Schema);
     ids.extend(
         cs.get_update_vector_index()
             .get_added()
             .iter()
             .map(|f| f.get_id()),
+        FileType::VectorIndex,
     );
     let fts = cs.get_fts_update();
-    ids.extend(fts.get_l0_add_files().iter().map(|f| f.get_id()));
-    ids.extend(fts.get_l1_add_files().iter().map(|f| f.get_id()));
-    ids.extend(fts.get_l2_add_files().iter().map(|f| f.get_id()));
+    ids.extend(
+        fts.get_l0_add_files().iter().map(|f| f.get_id()),
+        FileType::FtsPackedFile,
+    );
+    ids.extend(
+        fts.get_l1_add_files().iter().map(|f| f.get_id()),
+        FileType::FtsPackedFile,
+    );
+    ids.extend(
+        fts.get_l2_add_files().iter().map(|f| f.get_id()),
+        FileType::FtsDedicatedFile,
+    );
     for props in cs.get_split().get_new_shards() {
         collect_properties(props, ids)?;
     }
@@ -319,7 +602,7 @@ mod tests {
     fn test_witness_references_include_metadata_parents_and_uncommitted_logs() {
         let (engines, _dir) = new_test_engines();
         let raft = &engines.raft;
-        assert!(!witness_dfs_gc_fenced(raft));
+        assert!(!legacy_dfs_gc_fenced(raft));
         let mut region = initial_region(1, 1, 1);
         region.mut_peers()[0].set_is_witness(true);
         let mut wb = WriteBatch::new();
@@ -396,7 +679,7 @@ mod tests {
         append_external_log(&mut wb, 7, builder);
         raft.write(wb).unwrap();
         // Neither external log is committed or preprocessed into ShardMeta.
-        let refs = collect_witness_file_references(raft, 1).unwrap();
+        let refs = collect_raft_file_references(raft, 1).unwrap();
         assert_eq!(
             refs,
             vec![(
@@ -406,7 +689,7 @@ mod tests {
                 ]
             )]
         );
-        assert!(witness_dfs_gc_fenced(raft));
+        assert!(legacy_dfs_gc_fenced(raft));
 
         // Conflicting uncommitted tails and peer removal cannot release the
         // store fence; old recovery/snapshot users may still need the files.
@@ -422,13 +705,13 @@ mod tests {
             },
         );
         raft.write(wb).unwrap();
-        let refs = collect_witness_file_references(raft, 1).unwrap();
+        let refs = collect_raft_file_references(raft, 1).unwrap();
         assert_eq!(refs, vec![(1, vec![101, 102, 103])]);
         let mut wb = WriteBatch::new();
         wb.truncate_raft_log(1, 1, 0, rfengine::TRUNCATE_ALL_INDEX);
         raft.write(wb).unwrap();
-        assert!(collect_witness_file_references(raft, 1).unwrap().is_empty());
-        assert!(witness_dfs_gc_fenced(raft));
+        assert!(collect_raft_file_references(raft, 1).unwrap().is_empty());
+        assert!(legacy_dfs_gc_fenced(raft));
     }
 
     #[test]
@@ -454,12 +737,84 @@ mod tests {
         for _ in 0..100 {
             // A concurrent inventory is informational; a true fence always
             // forbids GC, including when collection races or returns an error.
-            assert!(witness_dfs_gc_fenced(&engines.raft));
-            let _ = collect_witness_file_references(&engines.raft, 1);
+            assert!(legacy_dfs_gc_fenced(&engines.raft));
+            let _ = collect_raft_file_references(&engines.raft, 1);
         }
         writer.join().unwrap();
-        assert!(witness_dfs_gc_fenced(&engines.raft));
-        let refs = collect_witness_file_references(&engines.raft, 1).unwrap();
+        assert!(legacy_dfs_gc_fenced(&engines.raft));
+        let refs = collect_raft_file_references(&engines.raft, 1).unwrap();
         assert_eq!(refs[0].1, (1006..1106).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_witness_gc_snapshot_roots_preserve_metadata_generations_until_ack() {
+        let (engines, _dir) = new_test_engines();
+        let raft = &engines.raft;
+        let mut ident = kvproto::raft_serverpb::StoreIdent::default();
+        ident.set_cluster_id(1);
+        ident.set_store_id(1);
+        let mut wb = WriteBatch::new();
+        wb.set_state(
+            0,
+            0,
+            0,
+            rfengine::STORE_IDENT_KEY,
+            &ident.write_to_bytes().unwrap(),
+        );
+        raft.write(wb).unwrap();
+        let mut cs = ChangeSet::default();
+        cs.set_sequence(6);
+        cs.mut_snapshot().set_data_sequence(10);
+        cs.mut_snapshot()
+            .mut_l0_creates()
+            .push(kvenginepb::L0Create {
+                id: 101,
+                ..Default::default()
+            });
+        pin_recovery_snapshot(raft, 1, 2, 10, &cs).unwrap();
+        cs.set_sequence(7);
+        cs.mut_snapshot().mut_l0_creates()[0].set_id(102);
+        pin_recovery_snapshot(raft, 1, 2, 10, &cs).unwrap();
+        cs.mut_snapshot().mut_l0_creates()[0].set_id(103);
+        cs.mut_snapshot().set_data_sequence(12);
+        pin_recovery_snapshot(raft, 1, 3, 12, &cs).unwrap();
+        let ids = || {
+            collect_gc_file_references(&engines.kv, raft)
+                .unwrap()
+                .files
+                .into_iter()
+                .flat_map(|(_, files)| files)
+                .collect::<HashSet<_>>()
+        };
+        assert!(ids().is_superset(&[101, 102, 103].iter().copied().collect()));
+        // Source deletion and a stale/other-target acknowledgement cannot
+        // release an in-flight snapshot's references.
+        let mut wb = WriteBatch::new();
+        wb.truncate_raft_log(1, 1, 0, rfengine::TRUNCATE_ALL_INDEX);
+        raft.write(wb).unwrap();
+        release_recovery_snapshots(raft, 1, 2, 9).unwrap();
+        assert!(ids().is_superset(&[101, 102, 103].iter().copied().collect()));
+        release_recovery_snapshots(raft, 1, 2, 10).unwrap();
+        assert_eq!(ids(), [103].iter().copied().collect());
+        release_recovery_snapshots(raft, 1, 3, 12).unwrap();
+        assert!(ids().is_empty());
+    }
+
+    #[test]
+    fn test_witness_gc_capability_rejects_disabling_key_resolution() {
+        let (engines, _dir) = new_test_engines();
+        let dfs = kvengine::dfs::S3Fs::new_from_config(kvengine::dfs::DFSConfig {
+            immutable_gc: true,
+            prefix: "test".to_owned(),
+            s3_endpoint: "http://127.0.0.1:9".to_owned(),
+            s3_bucket: "test".to_owned(),
+            s3_key_id: "test".to_owned(),
+            s3_secret_key: "test".to_owned(),
+            s3_region: "local".to_owned(),
+            ..Default::default()
+        });
+        ensure_immutable_gc_mode(&engines.raft, &dfs).unwrap();
+        assert!(legacy_dfs_gc_fenced(&engines.raft));
+        ensure_immutable_gc_mode(&engines.raft, engines.kv.get_dfs().as_ref()).unwrap_err();
     }
 }
