@@ -22,6 +22,7 @@ pub enum Block {
     #[default]
     Disabled,
     Stale,
+    LsmPressure,
     Settling,
     LsmEpochs,
     MemtableHeadroom,
@@ -35,9 +36,10 @@ pub enum Block {
 }
 
 impl Block {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Disabled,
         Self::Stale,
+        Self::LsmPressure,
         Self::Settling,
         Self::LsmEpochs,
         Self::MemtableHeadroom,
@@ -54,6 +56,7 @@ impl Block {
         match self {
             Self::Disabled => "disabled",
             Self::Stale => "stale_lsm",
+            Self::LsmPressure => "lsm_pressure",
             Self::Settling => "settling",
             Self::LsmEpochs => "lsm_epochs",
             Self::MemtableHeadroom => "memtable_headroom",
@@ -84,6 +87,7 @@ pub struct Recovery {
     last_generation: u64,
     epochs_after_action: u64,
     action_at: Instant,
+    retired_at: Option<Instant>,
 }
 
 impl Recovery {
@@ -102,6 +106,7 @@ impl Recovery {
             last_generation: 0,
             epochs_after_action: 0,
             action_at: now,
+            retired_at: None,
         }
     }
 
@@ -126,13 +131,14 @@ impl Recovery {
         if self.samples.len() > OBSERVATIONS {
             self.samples.pop_front();
         }
-        if sample.at > self.action_at {
+        if self.retired_at.is_some_and(|at| sample.at > at) {
             self.epochs_after_action += 1;
         }
     }
 
     fn reset_action(&mut self, now: Instant) {
         self.action_at = now;
+        self.retired_at = None;
         self.epochs_after_action = 0;
         if self.pending {
             self.interrupted += 1;
@@ -153,6 +159,17 @@ impl Recovery {
         self.reset_action(now);
         self.samples.clear();
         self.blocked = Block::Disabled;
+    }
+
+    /// LSM snapshots collected before older work retires cannot validate its
+    /// eventual memtable growth. Restart slow validation after retirement.
+    pub fn retired(&mut self, retired: bool, now: Instant) {
+        if retired {
+            self.retired_at.get_or_insert(now);
+        } else {
+            self.retired_at = None;
+            self.epochs_after_action = 0;
+        }
     }
 
     pub fn projected_ratio(&self) -> f64 {
@@ -178,7 +195,10 @@ impl Recovery {
         {
             return Block::Stale;
         }
-        if now.saturating_duration_since(self.action_at) < SETTLE {
+        let Some(retired_at) = self.retired_at else {
+            return Block::OldGrants;
+        };
+        if now.saturating_duration_since(retired_at) < SETTLE {
             return Block::Settling;
         }
         if self.samples.len() < OBSERVATIONS || self.epochs_after_action < 2 {
@@ -210,9 +230,15 @@ impl Recovery {
         self.blocked = Block::Settling;
     }
 
-    pub fn status(&self, now: Instant) -> [(&'static str, f64); 13] {
+    pub fn status(&self, now: Instant) -> [(&'static str, f64); 14] {
         [
             ("enabled", f64::from(self.enabled)),
+            (
+                "retirement_age_seconds",
+                self.retired_at.map_or(f64::NAN, |at| {
+                    now.saturating_duration_since(at).as_secs_f64()
+                }),
+            ),
             ("pending", f64::from(self.pending)),
             ("attempts", self.attempts as f64),
             ("confirmed", self.confirmed as f64),
@@ -258,6 +284,7 @@ mod tests {
         let now = Instant::now();
         let mut r = Recovery::new(now);
         r.cut(true, now);
+        r.retired(true, now);
         for tick in 1..=25 {
             observe(&mut r, now + Duration::from_secs(tick), 1, 0.5);
         }
@@ -270,6 +297,7 @@ mod tests {
         let now = Instant::now();
         let mut r = Recovery::new(now);
         r.cut(true, now);
+        r.retired(true, now);
         for (generation, ratio) in [(1, 0.5), (2, 0.65), (3, 0.7)] {
             observe(
                 &mut r,
@@ -292,6 +320,7 @@ mod tests {
         let now = Instant::now();
         let mut r = Recovery::new(now);
         r.cut(true, now);
+        r.retired(true, now);
         for generation in 1..=3 {
             observe(
                 &mut r,
@@ -303,6 +332,7 @@ mod tests {
         let at = now + Duration::from_secs(30);
         assert_eq!(r.gate(at), Block::Ready);
         r.probe(100.0, 105.0, at);
+        r.retired(true, at);
         observe(&mut r, at + Duration::from_secs(10), 4, 0.5);
         assert_eq!(r.gate(at + Duration::from_secs(10)), Block::Settling);
         assert_eq!(r.gate(at + Duration::from_secs(20)), Block::LsmEpochs);
@@ -316,10 +346,34 @@ mod tests {
     }
 
     #[test]
+    fn test_lsm_epochs_before_retirement_cannot_validate_probe() {
+        let now = Instant::now();
+        let mut r = Recovery::new(now);
+        r.cut(true, now);
+        for generation in 1..=3 {
+            observe(
+                &mut r,
+                now + Duration::from_secs(generation * 10),
+                generation,
+                0.5,
+            );
+        }
+        let retired = now + Duration::from_secs(30);
+        assert_eq!(r.gate(retired), Block::OldGrants);
+        r.retired(true, retired);
+        assert_eq!(r.gate(retired), Block::Settling);
+        observe(&mut r, retired + Duration::from_secs(10), 4, 0.5);
+        assert_eq!(r.gate(retired + Duration::from_secs(20)), Block::LsmEpochs);
+        observe(&mut r, retired + Duration::from_secs(20), 5, 0.5);
+        assert_eq!(r.gate(retired + Duration::from_secs(20)), Block::Ready);
+    }
+
+    #[test]
     fn test_cut_or_mode_switch_interrupts_probe_without_forgiving_rate() {
         let now = Instant::now();
         let mut r = Recovery::new(now);
         r.cut(true, now);
+        r.retired(true, now);
         r.probe(100.0, 105.0, now);
         r.cut(false, now + Duration::from_secs(1));
         assert_eq!(r.interrupted, 1);

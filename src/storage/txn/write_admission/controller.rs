@@ -1395,6 +1395,7 @@ impl<T> Controller<T> {
             Some(sample) => budget.update(sample, now),
             None => budget.last_decision(now),
         };
+        self.recovery.retired(io_decision.old_work_retired, now);
         if io_decision.stalled {
             self.stall_grant_watermark.get_or_insert(self.next_grant_id);
         } else {
@@ -1519,6 +1520,10 @@ impl<T> Controller<T> {
             super::recovery::Block::Memory
         } else if health[1] != Health::Healthy {
             super::recovery::Block::Apply
+        } else if health[2] == Health::Unknown {
+            super::recovery::Block::Stale
+        } else if health[2] != Health::Healthy {
+            super::recovery::Block::LsmPressure
         } else {
             super::recovery::Block::Io
         };

@@ -209,7 +209,7 @@ and small-queue checks below, independently of request-level tenant activation
 or a missing historical work point. Each increase still requires fresh healthy
 Apply and detailed IO observations and retirement of pre-action grants and Raft
 work. It waits at least 20 seconds and two new LSM epochs after the previous
-rate action. The latest three Store usage/soft-limit ratios, plus positive
+rate action's older grants and Raft work retire. The latest three Store usage/soft-limit ratios, plus positive
 endpoint growth projected over the next 20 seconds, must stay at or below 0.8.
 This conservative headroom allows for collector lag and already-admitted writes;
 it does not convert admission cost into memtable bytes or establish a hard
