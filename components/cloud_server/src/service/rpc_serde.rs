@@ -9,10 +9,11 @@ use std::{
 };
 
 use futures::{
-    FutureExt, Sink,
+    FutureExt, Sink, SinkExt, Stream, StreamExt,
     compat::Future01CompatExt,
-    future::{BoxFuture, Either, select},
+    future::{BoxFuture, Either, poll_fn, select},
     ready,
+    stream::FuturesUnordered,
 };
 use grpcio::{DuplexSink, RpcStatus, RpcStatusCode, UnarySink, UnarySinkResult, WriteFlags};
 use kvproto::tikvpb::BatchCommandsResponse;
@@ -28,7 +29,9 @@ use tikv_util::{
 
 use super::rpc_context::BatchKeyspace;
 
-const LARGE_BODY_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const LARGE_BODY_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_PENDING_BATCH_RESPONSES: usize = 16;
+const MAX_PENDING_BATCH_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Holds large-body admission through send completion, with a bounded wait.
 struct PendingSend {
@@ -52,7 +55,7 @@ impl PendingSend {
 fn send_timeout_error() -> grpcio::Error {
     grpcio::Error::RpcFailure(RpcStatus::with_message(
         RpcStatusCode::DEADLINE_EXCEEDED,
-        "large-body response send timed out after 5s".to_owned(),
+        "large-body response send timed out after 60s".to_owned(),
     ))
 }
 
@@ -119,8 +122,8 @@ impl<T: Message> LimitedUnarySink<T> {
     }
 }
 
-/// Buffer at most one response while waiting for the shared serde budget.
-/// Each message snapshots the online response-fairness switch.
+/// Owns the stream's single writer. Each message snapshots the online
+/// response-fairness switch before waiting for admission.
 pub(super) struct LimitedBatchSink {
     sink: DuplexSink<BatchCommandsResponse>,
     keyspace: Arc<BatchKeyspace>,
@@ -163,6 +166,97 @@ impl LimitedBatchSink {
 
     pub fn enhance_batch(&mut self, enabled: bool) {
         self.sink.enhance_batch(enabled);
+    }
+
+    /// Lets ready responses bypass large responses waiting for admission.
+    /// Admission futures belong to this send task, so cancellation drops both
+    /// queued responses and their permits. Read-ahead stops at 16 responses or
+    /// 64 MiB; the last response may exceed the byte budget on its own.
+    pub async fn send_responses<S>(&mut self, mut responses: S) -> grpcio::Result<()>
+    where
+        S: Stream<Item = BatchCommandsResponse> + Unpin,
+    {
+        let mut waiting = FuturesUnordered::new();
+        let mut pending_bytes = 0;
+        let mut input_closed = false;
+        loop {
+            let next = poll_fn(|cx| -> Poll<grpcio::Result<_>> {
+                // Register for peer cancellation even while every response is
+                // waiting for admission and no write is in flight.
+                ready!(Pin::new(&mut self.sink).poll_ready(cx))?;
+                loop {
+                    // Prefer admitted responses so a continuous stream of
+                    // small responses cannot starve a large response.
+                    if let Poll::Ready(Some((response, permit, size))) = waiting.poll_next_unpin(cx)
+                    {
+                        pending_bytes -= size;
+                        return Poll::Ready(Ok(Some((response, permit))));
+                    }
+                    if input_closed {
+                        return if waiting.is_empty() {
+                            Poll::Ready(Ok(None))
+                        } else {
+                            Poll::Pending
+                        };
+                    }
+                    if waiting.len() >= MAX_PENDING_BATCH_RESPONSES
+                        || pending_bytes >= MAX_PENDING_BATCH_RESPONSE_BYTES
+                    {
+                        return Poll::Pending;
+                    }
+                    let response = match ready!(responses.poll_next_unpin(cx)) {
+                        Some(response) => response,
+                        None => {
+                            input_closed = true;
+                            continue;
+                        }
+                    };
+                    match self.response_admission(&response) {
+                        Some((size, acquire)) => {
+                            pending_bytes += size;
+                            waiting.push(async move { (response, acquire.await, size) });
+                        }
+                        None => return Poll::Ready(Ok(Some((response, None)))),
+                    }
+                }
+            })
+            .await?;
+            let Some((response, permit)) = next else {
+                return Ok(());
+            };
+            self.sending = permit.map(PendingSend::new);
+            if let Err(err) = self
+                .sink
+                .start_send_unpin((response, WriteFlags::default().buffer_hint(false)))
+            {
+                self.sending = None;
+                return Err(err);
+            }
+            // No other task writes this sink. Flushing also holds admission
+            // until write completion or the existing send timeout.
+            self.flush().await?;
+        }
+    }
+
+    fn response_admission(
+        &mut self,
+        response: &BatchCommandsResponse,
+    ) -> Option<(u64, BoxFuture<'static, Option<RpcSerdePermit>>)> {
+        let (limiter, tracker) = self.limiter.as_mut()?;
+        if let Some(config) = tracker.any_new() {
+            self.response_fairness = config.grpc_response_use_fairness_pool;
+        }
+        let size = u64::from(response.compute_size());
+        let keyspace_id = self.keyspace.get().unwrap_or(0);
+        limiter.observe_body_size(size, keyspace_id, RpcBodyKind::GrpcResponse);
+        if !self.response_fairness || !limiter.is_large(size) {
+            return None;
+        }
+        let limiter = limiter.clone();
+        Some((
+            size,
+            async move { limiter.acquire(size, keyspace_id).await }.boxed(),
+        ))
     }
 
     fn poll_sending(&mut self, cx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {
@@ -222,20 +316,7 @@ impl Sink<(BatchCommandsResponse, WriteFlags)> for LimitedBatchSink {
         item: (BatchCommandsResponse, WriteFlags),
     ) -> grpcio::Result<()> {
         debug_assert!(self.pending.is_none());
-        let this = &mut *self;
-        if let Some((limiter, tracker)) = &mut this.limiter {
-            if let Some(config) = tracker.any_new() {
-                this.response_fairness = config.grpc_response_use_fairness_pool;
-            }
-            let size = u64::from(item.0.compute_size());
-            let keyspace_id = this.keyspace.get().unwrap_or(0);
-            limiter.observe_body_size(size, keyspace_id, RpcBodyKind::GrpcResponse);
-            if this.response_fairness && limiter.is_large(size) {
-                let limiter = limiter.clone();
-                this.acquire =
-                    Some(async move { limiter.acquire(size, keyspace_id).await }.boxed());
-            }
-        }
+        self.acquire = self.response_admission(&item.0).map(|(_, acquire)| acquire);
         self.pending = Some(item);
         Ok(())
     }

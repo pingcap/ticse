@@ -284,20 +284,17 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Service<T, L, F>
         let grpc_thread_load = Arc::clone(&self.grpc_thread_load);
         let response_retriever = batch_responses(rx, sink.response_limiter());
 
-        let mut response_retriever = response_retriever.map(move |mut item| {
+        let response_retriever = response_retriever.map(move |mut item| {
             handle_measures_for_batch_commands(&mut item);
             let mut r = item.batch_resp;
             GRPC_RESP_BATCH_COMMANDS_SIZE.observe(r.request_ids.len() as f64);
             r.set_transport_layer_load(grpc_thread_load.total_load() as u64);
             health_feedback_attacher.attach_if_needed(&mut r);
-            GrpcResult::<(BatchCommandsResponse, WriteFlags)>::Ok((
-                r,
-                WriteFlags::default().buffer_hint(false),
-            ))
+            r
         });
 
         let send_task = async move {
-            sink.send_all(&mut response_retriever).await?;
+            sink.send_responses(response_retriever).await?;
             sink.close().await?;
             Ok(())
         }

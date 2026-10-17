@@ -992,11 +992,12 @@ and concurrency changes apply at codec admission on existing streams too; zero
 concurrency (the default) bypasses admission and wakes queued waiters when observed.
 Shrinking retires free and returning permits on the same semaphore, preserving
 the count of active operations and waiters. Oversized BatchCommands subresponses
-are isolated in separate messages without reordering IDs or measurements. Response
-send permits span serialization and send completion, with a 5s timeout after
-admission; a stream send timeout terminates that stream, while unary timeout
-ends the local wait without retracting the submitted send. Admitted stream messages
-are flushed before acquiring another permit, even with enhanced batching. Request
+are isolated in separate messages. Local responses may bypass messages waiting
+for admission, retaining each response's request ID and measurements. Admission
+waits are stream-owned with bounded read-ahead; one writer serializes and flushes
+each ready message. Response send permits span serialization and send completion,
+with a 60s send timeout; a stream send timeout terminates that stream, while unary
+timeout ends the local wait without retracting the submitted send. Request
 decoding and remote response copying/cleanup release admission after synchronous
 work. Per-keyspace histograms track admission waits (including cancellation),
 permit lifetimes, and large payload sizes by direction and source. Size recording
