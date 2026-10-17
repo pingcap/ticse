@@ -335,3 +335,234 @@ fn test_witness_recovers_lagging_full_voter_without_pd() {
     shard_must_not_exist(&cluster.get_engine(2), region_id);
     pd.set_available(true);
 }
+
+/// A replacement W starts at a flushed snapshot boundary, so the old log
+/// prefix required by F is already truncated without enabling prototype W GC.
+#[test]
+fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use futures::executor::block_on;
+    use raft::eraftpb::MessageType;
+    use rfstore::store::{
+        ColdRegionPolicy, decode_snap_data, load_engine_meta, load_witness_apply_state,
+        rlog::CustomBuilder,
+    };
+    use test_raftstore::{new_region_leader_cmd, new_status_request};
+    use tikv_util::{HandyRwLock, config::ReadableDuration, store::new_witness_peer};
+
+    let mut cluster = new_node_cluster(0, 4);
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(20);
+    cluster.cfg.raft_store.raft_heartbeat_ticks = 2;
+    cluster.cfg.raft_store.raft_election_timeout_ticks = 10;
+    cluster.cfg.raft_store.raft_store_max_leader_lease = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(60);
+    cluster.cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.pd_store_heartbeat_tick_interval = ReadableDuration::millis(100);
+    cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
+    let pd = cluster.pd_client.clone();
+    pd.disable_default_operator();
+    let region_id = cluster.run_conf_change();
+    pd.must_add_peer(region_id, new_peer(3, 3));
+    pd.must_add_peer(region_id, new_witness_peer(2, 2));
+    cluster.must_put(b"baseline", b"before-failure");
+    must_get_equal(
+        &cluster.get_engine(3),
+        region_id,
+        b"baseline",
+        b"before-failure",
+    );
+    let follower_last_index = cluster.raft_state(3, 3).unwrap().get_last_index();
+    let block_logs = Arc::new(AtomicBool::new(true));
+    cluster.sim.wl().add_recv_filter(
+        3,
+        Box::new(
+            RegionPacketFilter::new(region_id, 3)
+                .direction(Direction::Recv)
+                .msg_type(MessageType::MsgAppend)
+                .msg_type(MessageType::MsgSnapshot)
+                .when(block_logs.clone()),
+        ),
+    );
+
+    // Flush acknowledged writes while F cannot receive logs. Only the shared
+    // DFS files will contain these keys after the replacement W drops the prefix.
+    for i in 0..16 {
+        cluster.must_put(format!("snapshot-key-{i}").as_bytes(), b"from-dfs");
+    }
+    let before_flush = cluster.raft_state(1, 1).unwrap().get_commit();
+    let mut region = pd.get_region(b"baseline").unwrap();
+    let mut flush = new_request(region_id, region.get_region_epoch().clone(), vec![], false);
+    flush.mut_header().set_peer(new_peer(1, 1));
+    let mut builder = CustomBuilder::new();
+    builder.set_switch_mem_table(1);
+    flush.set_custom_request(builder.build());
+    let resp = cluster.call_command(flush, Duration::from_secs(5)).unwrap();
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    let started = std::time::Instant::now();
+    let snapshot_index = loop {
+        let meta = load_engine_meta(&cluster.get_raft_engine(1), 1, 1).unwrap();
+        if meta.data_sequence >= before_flush {
+            assert!(meta.seq > meta.data_sequence);
+            assert!(
+                !meta
+                    .to_change_set()
+                    .get_snapshot()
+                    .get_l0_creates()
+                    .is_empty()
+            );
+            break meta.data_sequence;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "flush did not finish"
+        );
+        sleep_ms(10);
+    };
+    assert!(snapshot_index > follower_last_index);
+
+    // Replace W using normal membership changes. Its bootstrap snapshot really
+    // truncates the missing prefix, and restarting reloads ShardMeta from raft db.
+    pd.must_add_peer(region_id, new_witness_peer(4, 4));
+    pd.must_remove_peer(region_id, new_witness_peer(2, 2));
+    cluster.stop_node(2);
+    assert_eq!(
+        cluster.truncated_state(4, 4).unwrap().get_index(),
+        snapshot_index
+    );
+    cluster.stop_node(4);
+    cluster.run_node(4).unwrap();
+    assert_eq!(
+        cluster.truncated_state(4, 4).unwrap().get_index(),
+        snapshot_index
+    );
+    assert!(
+        cluster
+            .get_raft_engine(4)
+            .get_term(4, follower_last_index + 1)
+            .is_none()
+    );
+    shard_must_not_exist(&cluster.get_engine(4), region_id);
+
+    // Keep a committed suffix beyond the snapshot so recovery must install DFS
+    // data and then replay logs before the typed transfer can complete.
+    for i in 0..8 {
+        cluster.must_put(format!("suffix-key-{i}").as_bytes(), b"from-log");
+    }
+    let committed = cluster.raft_state(1, 1).unwrap().get_commit();
+    let started = std::time::Instant::now();
+    while load_witness_apply_state(&cluster.get_raft_engine(4), 4)
+        .unwrap()
+        .is_none_or(|state| state.get_applied_index() < committed)
+    {
+        assert!(started.elapsed() < Duration::from_secs(10));
+        sleep_ms(10);
+    }
+    region = pd.get_region(b"baseline").unwrap();
+    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
+    let transfer_count = Arc::new(AtomicUsize::new(0));
+    let transfers = transfer_count.clone();
+    cluster.sim.wl().add_send_filter(
+        4,
+        Box::new(
+            RegionPacketFilter::new(region_id, 4)
+                .direction(Direction::Send)
+                .msg_type(MessageType::MsgSnapshot)
+                .msg_type(MessageType::MsgTimeoutNow)
+                .when(Arc::new(AtomicBool::new(false)))
+                .set_msg_callback(Arc::new(move |msg| {
+                    if msg.get_to_peer().get_id() == 3 {
+                        if msg.get_message().get_msg_type() == MessageType::MsgSnapshot {
+                            let _ = snapshot_tx.send(msg.get_message().get_snapshot().clone());
+                        } else {
+                            transfers.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                })),
+        ),
+    );
+    pd.set_available(false);
+    block_on(pd.get_region_by_id(region_id)).unwrap_err();
+    block_on(pd.get_tso()).unwrap_err();
+    cluster.stop_node(1);
+    let local_leader = |store_id| {
+        let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
+        cluster
+            .call_command(req, Duration::from_secs(1))
+            .ok()
+            .map(|resp| {
+                resp.get_status_response()
+                    .get_region_leader()
+                    .get_leader()
+                    .get_id()
+            })
+    };
+    let started = std::time::Instant::now();
+    while local_leader(4) != Some(4) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "W did not win the election"
+        );
+        sleep_ms(10);
+    }
+    shard_must_not_exist(&cluster.get_engine(4), region_id);
+    block_logs.store(false, Ordering::SeqCst);
+    let snapshot = snapshot_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(snapshot.get_metadata().get_index(), snapshot_index);
+    let (snapshot_region, change_set) = decode_snap_data(snapshot.get_data()).unwrap();
+    assert_eq!(snapshot_region, region);
+    assert_eq!(
+        change_set.get_snapshot().get_data_sequence(),
+        snapshot_index
+    );
+    assert!(!change_set.get_snapshot().get_l0_creates().is_empty());
+
+    let started = std::time::Instant::now();
+    while local_leader(3) != Some(3) || local_leader(4) != Some(3) {
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "snapshot recovery did not finish"
+        );
+        sleep_ms(10);
+    }
+    assert!(transfer_count.load(Ordering::SeqCst) > 0);
+    assert!(cluster.truncated_state(3, 3).unwrap().get_index() >= snapshot_index);
+    for i in 0..16 {
+        must_get_equal(
+            &cluster.get_engine(3),
+            region_id,
+            format!("snapshot-key-{i}").as_bytes(),
+            b"from-dfs",
+        );
+    }
+    for i in 0..8 {
+        must_get_equal(
+            &cluster.get_engine(3),
+            region_id,
+            format!("suffix-key-{i}").as_bytes(),
+            b"from-log",
+        );
+    }
+    let mut write = new_write_request(
+        region_id,
+        region.get_region_epoch().clone(),
+        new_put_cmd(b"after-snapshot", b"available"),
+    );
+    write.mut_header().set_peer(new_peer(3, 3));
+    let resp = cluster.call_command(write, Duration::from_secs(5)).unwrap();
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    let mut read = new_request(
+        region_id,
+        region.get_region_epoch().clone(),
+        vec![new_get_cmd(b"after-snapshot")],
+        false,
+    );
+    read.mut_header().set_peer(new_peer(3, 3));
+    let resp = cluster.call_command(read, Duration::from_secs(5)).unwrap();
+    assert!(!resp.get_header().has_error(), "{:?}", resp);
+    assert_eq!(resp.get_responses()[0].get_get().get_value(), b"available");
+    block_on(pd.get_region_by_id(region_id)).unwrap_err();
+    block_on(pd.get_tso()).unwrap_err();
+    shard_must_not_exist(&cluster.get_engine(4), region_id);
+    pd.set_available(true);
+}

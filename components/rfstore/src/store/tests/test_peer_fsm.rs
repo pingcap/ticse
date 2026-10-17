@@ -1752,7 +1752,7 @@ fn test_split_child_inherits_witness_capability() {
 }
 
 #[test]
-fn test_witness_pauses_snapshot_to_non_witness_peers() {
+fn test_witness_snapshot_targets_and_metadata_persistence() {
     ::test_util::init_log_for_test();
     let mut region = initial_region(1, 1, 1);
     region.mut_peers()[0].set_is_witness(true);
@@ -1760,23 +1760,57 @@ fn test_witness_pauses_snapshot_to_non_witness_peers() {
     learner.set_role(metapb::PeerRole::Learner);
     region.mut_peers().push(learner);
     region.mut_peers().push(new_peer(3, 3));
-    let (fsm, _raft_ctx, _tmp_dir) = build_test_env_with_region(TestConfig::default(), region);
+    let (mut fsm, mut raft_ctx, _tmp_dir) =
+        build_test_env_with_region(TestConfig::default(), region);
 
-    for peer_id in [2, 3] {
+    // Data learners and unknown peers cannot receive recovery snapshots from W.
+    for peer_id in [2, 99] {
         assert!(matches!(
             raft::Storage::snapshot(fsm.peer.get_store(), 0, peer_id),
             Err(raft::Error::Store(
                 raft::StorageError::SnapshotTemporarilyUnavailable
             ))
         ));
-        assert!(
-            fsm.peer
-                .get_store()
-                .snapshot_not_ready_peers
-                .borrow()
-                .contains(&peer_id)
-        );
     }
+    let store = fsm.peer.mut_store();
+    let meta = store.shard_meta.as_mut().unwrap();
+    // Metadata can be newer than the file boundary. Snapshot index must stay
+    // at data_sequence, never at the ChangeSet or control apply index.
+    meta.seq += 10;
+    let data_index = meta.data_sequence;
+    let snap = raft::Storage::snapshot(store, 0, 3).unwrap();
+    assert_eq!(snap.get_metadata().get_index(), data_index);
+    let (snapshot_region, cs) = decode_snap_data(snap.get_data()).unwrap();
+    assert_eq!(snap.get_data(), encode_snap_data(&snapshot_region, &cs));
+    assert_eq!(cs.get_snapshot().get_data_sequence(), data_index);
+    assert!(cs.get_sequence() > data_index);
+
+    // Processing Ready may update ShardMeta before its IO batch finishes.
+    fsm.peer.raft_group.raft.r.state = Leader;
+    fsm.peer.raft_group.raft.leader_id = fsm.peer.peer_id();
+    fsm.peer.handle_raft_ready(&mut raft_ctx, None);
+    let ready_number = raft_ctx.persist_readies.last().unwrap().ready_number;
+    assert!(matches!(
+        raft::Storage::snapshot(fsm.peer.get_store(), 0, 3),
+        Err(raft::Error::Store(
+            raft::StorageError::SnapshotTemporarilyUnavailable
+        ))
+    ));
+    fsm.peer.mut_store().on_persist_ready(ready_number - 1);
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
+    fsm.peer.on_persist_ready(&mut raft_ctx, ready_number);
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap();
+    // request_index and unresolved initial flush still use the existing checks.
+    raft::Storage::snapshot(fsm.peer.get_store(), data_index + 1, 3).unwrap_err();
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = Some(Box::new(ShardMeta::default()));
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
+    fsm.peer.mut_store().shard_meta.as_mut().unwrap().parent = None;
+    // A baseline below first_index - 1 cannot bridge the missing log range.
+    let term = fsm.peer.get_store().snapshot_term();
+    fsm.peer
+        .mut_store()
+        .truncate_raft_log(&mut raft_ctx.raft_wb, data_index + 1, term);
+    raft::Storage::snapshot(fsm.peer.get_store(), 0, 3).unwrap_err();
 
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();

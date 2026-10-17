@@ -439,9 +439,13 @@ A witness advances a durable control apply cursor in rfengine and preprocesses
 ShardMeta updates, but it never applies user data or materializes a KVEngine
 shard. Snapshot generation is selected by the target peer: a witness target
 receives a tagged LogOnly snapshot, while a full target receives a full
-snapshot. A witness source cannot generate a full snapshot for any non-witness
-peer. Startup recovery must likewise exclude witness ShardMeta from KVEngine
-recovery; the metadata remains in rfengine for Raft and control recovery.
+snapshot. A witness source can generate a full snapshot for a full voter from
+ShardMeta and the shared DFS files, after the Ready carrying the metadata has
+persisted. The receiver still prepares files and completes data installation;
+W never materializes them. Data learners, including TiFlash, wait for a full
+leader. Existing initial-flush, epoch, request-index and retained-suffix checks
+still apply. Startup recovery must likewise exclude witness ShardMeta from
+KVEngine recovery; metadata remains in rfengine for Raft and control recovery.
 
 Peer capability is immutable within a conf change. Replacing a full peer with a
 witness, or the reverse, requires removing the old peer and adding a new peer.
@@ -449,9 +453,10 @@ Split children inherit `is_witness` from the corresponding parent peer.
 The prototype rejects split, merge, and restore-shard proposals for regions
 that contain a witness until their control-only semantics are implemented.
 
-Never run the full-peer Raft log GC rule on a witness. Witness truncation needs
-a durable control checkpoint and a separately computed SafeMax. Until that
-protocol is active, retaining the witness log suffix is the safe fallback.
+Never run the full-peer Raft log GC rule on a witness. Truncation needs a
+recoverable snapshot boundary from durable ShardMeta, durable control progress,
+and recovery/parent dependency limits. Until that safe-limit protocol is active,
+retaining witness logs is the fallback.
 
 ## Internal data structures and caches
 rfstore maintains several per peer caches for performance.
