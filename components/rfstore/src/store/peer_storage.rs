@@ -199,6 +199,9 @@ pub(crate) struct PeerStorage {
     pub(crate) snap_state: SnapState,
 
     pub(crate) shard_meta: Option<kvengine::ShardMeta>,
+    // A witness may preprocess metadata ahead of IO. Do not publish a recovery
+    // snapshot until the Ready carrying its latest metadata has persisted.
+    pending_metadata_ready: u64,
     /// Boxed because it's set only while a snapshot is being applied. Inline,
     /// it would push every `PeerFsm` into a larger allocation size class.
     pub(crate) restored_snapshot: Option<Box<RestoredSnapshot>>,
@@ -508,17 +511,26 @@ impl raft::Storage for PeerStorage {
             .iter()
             .find(|peer| peer.get_id() == self.peer_id)
             .is_some_and(|peer| peer.get_is_witness());
-        let target_is_witness = self
+        let target = self
             .region()
             .get_peers()
             .iter()
-            .find(|peer| peer.get_id() == to)
-            .is_some_and(|peer| peer.get_is_witness());
-        if local_is_witness && !target_is_witness {
-            info!(
-                "witness can not generate a full snapshot";
+            .find(|peer| peer.get_id() == to);
+        let target_is_witness = target.is_some_and(|peer| peer.get_is_witness());
+        // A recovering witness can restore a full voter from shared DFS files.
+        // Data learners (including TiFlash) must wait for a full leader; they
+        // must never receive a LogOnly snapshot. Unknown targets are rejected.
+        if local_is_witness
+            && (self.pending_metadata_ready != 0
+                || target.is_none_or(|peer| {
+                    !peer.get_is_witness() && peer.get_role() != metapb::PeerRole::Voter
+                }))
+        {
+            debug!(
+                "witness snapshot is not ready for target";
                 "region" => self.tag(),
                 "to" => to,
+                "pending_metadata_ready" => self.pending_metadata_ready,
             );
             self.snapshot_not_ready_peers.borrow_mut().insert(to);
             return Err(raft::Error::Store(
@@ -542,6 +554,13 @@ impl raft::Storage for PeerStorage {
             ));
         }
         let snap_index = self.snapshot_index();
+        // Metadata must describe a baseline at or above the retained prefix.
+        // Otherwise installing it would leave a gap before the log suffix.
+        if snap_index < self.truncated_index() {
+            return Err(raft::Error::Store(
+                StorageError::SnapshotTemporarilyUnavailable,
+            ));
+        }
         if snap_index < request_index {
             info!("requesting index is too high"; "region" => self.tag(),
                 "request_index" => request_index, "snap_index" => snap_index);
@@ -613,6 +632,7 @@ impl PeerStorage {
             last_term,
             snap_state: SnapState::Relax,
             shard_meta,
+            pending_metadata_ready: 0,
             restored_snapshot: None,
             on_apply_snapshot_msgs: vec![],
             snapshot_not_ready_peers: RefCell::default(),
@@ -781,6 +801,14 @@ impl PeerStorage {
         let start = tikv_util::time::Instant::now_coarse();
         let mut res = None;
         let prev_raft_state = self.raft_state;
+        if self
+            .region()
+            .get_peers()
+            .iter()
+            .any(|peer| peer.get_id() == self.peer_id && peer.get_is_witness())
+        {
+            self.pending_metadata_ready = ready.number();
+        }
         if !ready.snapshot().is_empty() {
             let prev_region = self.region().clone();
             self.restore_snapshot(ready, ctx).unwrap();
@@ -820,6 +848,14 @@ impl PeerStorage {
             );
         }
         res
+    }
+
+    /// Makes metadata eligible for snapshot generation only after its IO batch
+    /// completes. An older callback must not release a newer metadata batch.
+    pub(crate) fn on_persist_ready(&mut self, ready_number: u64) {
+        if ready_number >= self.pending_metadata_ready {
+            self.pending_metadata_ready = 0;
+        }
     }
 
     pub fn write_raft_state(&mut self, ctx: &mut RaftContext) {
