@@ -1002,57 +1002,41 @@ fn test_txn_file_split_active_resolve_uses_heartbeat_updated_ttl() {
     oss.shutdown();
 }
 
-#[rstest]
-#[case::put(kvrpcpb::Op::Put)]
-#[case::delete(kvrpcpb::Op::Del)]
-fn test_txn_file_optimistic_prewrite_conflicts_with_committed_lock(#[case] op: kvrpcpb::Op) {
-    check_txn_file_committed_lock_conflict(op, None, "pruned", false);
-}
+#[test]
+fn test_txn_file_prewrite_conflicts_with_committed_lock() {
+    use PrewriteRequestPessimisticAction::{
+        DoConstraintCheck, DoPessimisticCheck, SkipPessimisticCheck,
+    };
+    use kvrpcpb::Op::{CheckNotExists, Del, Insert, Put};
 
-#[rstest]
-#[case::legacy_constraint("legacy", PrewriteRequestPessimisticAction::DoConstraintCheck)]
-#[case::pruned_constraint("pruned", PrewriteRequestPessimisticAction::DoConstraintCheck)]
-#[case::legacy_skip("legacy", PrewriteRequestPessimisticAction::SkipPessimisticCheck)]
-#[case::pruned_skip("pruned", PrewriteRequestPessimisticAction::SkipPessimisticCheck)]
-fn test_txn_file_pessimistic_prewrite_checks_extra_cf(
-    #[case] scan_mode: &str,
-    #[case] action: PrewriteRequestPessimisticAction,
-    #[values(
-        kvrpcpb::Op::Put,
-        kvrpcpb::Op::Del,
-        kvrpcpb::Op::Insert,
-        kvrpcpb::Op::CheckNotExists
-    )]
-    op: kvrpcpb::Op,
-) {
-    check_txn_file_committed_lock_conflict(op, Some(action), scan_mode, false);
-}
+    // Optimistic cases originally ran only in pruned mode.
+    let cases = [
+        ("optimistic_put", Put, None, false),
+        ("optimistic_delete", Del, None, false),
+        ("constraint_put", Put, Some(DoConstraintCheck), false),
+        ("constraint_delete", Del, Some(DoConstraintCheck), false),
+        ("constraint_insert", Insert, Some(DoConstraintCheck), false),
+        (
+            "constraint_check_not_exists",
+            CheckNotExists,
+            Some(DoConstraintCheck),
+            false,
+        ),
+        ("skip_put", Put, Some(SkipPessimisticCheck), false),
+        ("skip_delete", Del, Some(SkipPessimisticCheck), false),
+        ("skip_insert", Insert, Some(SkipPessimisticCheck), false),
+        (
+            "skip_check_not_exists",
+            CheckNotExists,
+            Some(SkipPessimisticCheck),
+            false,
+        ),
+        ("mixed_put", Put, Some(SkipPessimisticCheck), true),
+        ("mixed_delete", Del, Some(SkipPessimisticCheck), true),
+        ("lost_lock", Put, Some(DoPessimisticCheck), false),
+    ];
 
-#[rstest]
-#[case::legacy("legacy")]
-#[case::pruned("pruned")]
-fn test_txn_file_pessimistic_prewrite_mixed_blocks_check_extra_cf(
-    #[case] scan_mode: &str,
-    #[values(kvrpcpb::Op::Put, kvrpcpb::Op::Del)] op: kvrpcpb::Op,
-) {
-    check_txn_file_committed_lock_conflict(
-        op,
-        Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck),
-        scan_mode,
-        true,
-    );
-}
-
-#[rstest]
-#[case::legacy("legacy")]
-#[case::pruned("pruned")]
-fn test_txn_file_pessimistic_prewrite_do_check_rejects_lost_lock(#[case] scan_mode: &str) {
-    check_txn_file_committed_lock_conflict(
-        kvrpcpb::Op::Put,
-        Some(PrewriteRequestPessimisticAction::DoPessimisticCheck),
-        scan_mode,
-        false,
-    );
+    check_txn_file_committed_lock_conflict(&cases);
 }
 
 #[rstest]
@@ -1413,16 +1397,18 @@ fn test_txn_file_extra_cf_conflict_boundaries(
 }
 
 fn check_txn_file_committed_lock_conflict(
-    op: kvrpcpb::Op,
-    action: Option<PrewriteRequestPessimisticAction>,
-    scan_mode: &str,
-    mixed_blocks: bool,
+    cases: &[(
+        &str,
+        kvrpcpb::Op,
+        Option<PrewriteRequestPessimisticAction>,
+        bool,
+    )],
 ) {
     let (temp_dir, mut oss, dfs_config) = prepare_dfs("txn-file-committed-lock");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
         conf.dfs = dfs_config.clone();
-        conf.storage.extra_cf_scan_mode = scan_mode.to_owned();
+        conf.storage.extra_cf_scan_mode = "legacy".to_owned();
         conf.storage.check_backup_ts = false;
     })
     .pd(pd_wrapper)
@@ -1436,255 +1422,330 @@ fn check_txn_file_committed_lock_conflict(
         ..Default::default()
     });
     client.split_keyspace(KEYSPACE_ID);
-    let key = Bytes::from(generate_keyspace_key(KEYSPACE_ID)(0));
-    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &key);
-    let commit_normal = |mutations: TxnMutations, start_ts, commit_ts| {
-        let mut req = build_txn_file_prewrite_req(ctx.clone(), key.to_vec(), start_ts, vec![]);
-        mutations.set_prewrite_req(&mut req);
-        let resp = kv_client.kv_prewrite(&req).unwrap();
-        assert!(
-            !resp.has_region_error() && resp.get_errors().is_empty(),
-            "{:?}",
-            resp
-        );
-        let mut req = CommitRequest::new();
-        req.set_context(ctx.clone());
-        req.set_keys(vec![key.to_vec()].into());
-        req.set_start_version(start_ts);
-        req.set_commit_version(commit_ts);
-        let resp = kv_client.kv_commit(&req).unwrap();
-        assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
-    };
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
 
-    // Seed only Put/Delete cases; Insert/CheckNotExists must not hit AlreadyExist.
-    let initial_value = match op {
-        kvrpcpb::Op::Put | kvrpcpb::Op::Del => {
-            let initial = TxnMutations::from_normal(vec![Mutation {
-                op: kvrpcpb::Op::Put,
+    for (mode_index, scan_mode) in ["legacy", "pruned"].iter().copied().enumerate() {
+        if scan_mode == "pruned" {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "storage.extra-cf-scan-mode": scan_mode,
+            }))
+            .unwrap();
+            let (status, response_body) = rt.block_on(async {
+                let req = hyper::Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "http://{}/config",
+                        cluster.status_addr(cluster.get_nodes()[0])
+                    ))
+                    .body(hyper::Body::from(body))
+                    .unwrap();
+                let resp = hyper::Client::new().request(req).await.unwrap();
+                let status = resp.status();
+                let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+                (status, body)
+            });
+            assert!(
+                status.is_success(),
+                "switch to {} failed: {}, {:?}",
+                scan_mode,
+                status,
+                response_body
+            );
+        }
+        for (case_index, &(case_name, op, action, mixed_blocks)) in cases.iter().enumerate() {
+            if action.is_none() && scan_mode == "legacy" {
+                continue;
+            }
+            // Every case has its own keys and timestamp range in the shared region.
+            let case_index = mode_index * cases.len() + case_index;
+            let key = Bytes::from(gen_key(case_index * 2));
+            let neighbor_key = gen_key(case_index * 2 + 1);
+            let ts_offset = u64::try_from(case_index).unwrap() * 100;
+            let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &key);
+            let commit_normal = |mutations: TxnMutations, start_ts, commit_ts| {
+                let mut req =
+                    build_txn_file_prewrite_req(ctx.clone(), key.to_vec(), start_ts, vec![]);
+                mutations.set_prewrite_req(&mut req);
+                let resp = kv_client.kv_prewrite(&req).unwrap();
+                assert!(
+                    !resp.has_region_error() && resp.get_errors().is_empty(),
+                    "{:?}",
+                    resp
+                );
+                let mut req = CommitRequest::new();
+                req.set_context(ctx.clone());
+                req.set_keys(vec![key.to_vec()].into());
+                req.set_start_version(start_ts);
+                req.set_commit_version(commit_ts);
+                let resp = kv_client.kv_commit(&req).unwrap();
+                assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
+            };
+
+            // Seed only Put/Delete cases; Insert/CheckNotExists must not hit AlreadyExist.
+            let initial_value = match op {
+                kvrpcpb::Op::Put | kvrpcpb::Op::Del => {
+                    let initial = TxnMutations::from_normal(vec![Mutation {
+                        op: kvrpcpb::Op::Put,
+                        key: key.clone(),
+                        value: Bytes::from_static(b"initial"),
+                        ..Default::default()
+                    }]);
+                    commit_normal(initial, 1 + ts_offset, 5 + ts_offset);
+                    Some(b"initial".to_vec())
+                }
+                kvrpcpb::Op::Insert | kvrpcpb::Op::CheckNotExists => None,
+                other => panic!("unsupported regression operation: {:?}", other),
+            };
+
+            // Given: T2's persisted file exists before T1's lock-only commit at 20.
+            let mutation = Mutation {
+                op,
                 key: key.clone(),
-                value: Bytes::from_static(b"initial"),
+                value: match op {
+                    kvrpcpb::Op::Put | kvrpcpb::Op::Insert => Bytes::from_static(b"replacement"),
+                    _ => Bytes::new(),
+                },
+                ..Default::default()
+            };
+            let encoded_action =
+                action.unwrap_or(PrewriteRequestPessimisticAction::SkipPessimisticCheck);
+            let mut file_req =
+                build_txn_file_prewrite_req(ctx.clone(), key.to_vec(), 15 + ts_offset, vec![]);
+            let dfs = cluster.get_dfs().unwrap();
+            if mixed_blocks {
+                // Persist separate unconstrained and constrained blocks in the same V2 chunk.
+                let chunk_id = 100 + u64::try_from(case_index).unwrap();
+                let mut builder = TxnChunkBuilder::new(chunk_id, 1, None, TXN_FILE_FORMAT_V2);
+                builder.add_entry(
+                    InnerKey::from_outer_key(&key),
+                    u8::try_from(op.value()).unwrap(),
+                    PessimisticAction::SkipCheck,
+                    &mutation.value,
+                );
+                builder.add_entry(
+                    InnerKey::from_outer_key(&neighbor_key),
+                    u8::try_from(kvrpcpb::Op::CheckNotExists.value()).unwrap(),
+                    PessimisticAction::DoConstraintCheck,
+                    &[],
+                );
+                let mut data = Vec::new();
+                builder.finish(&mut data);
+                block_on(dfs.create(
+                    chunk_id,
+                    data.into(),
+                    dfs::Options::default().with_type(FileType::TxnChunk),
+                ))
+                .unwrap();
+                file_req.set_txn_file_chunks(vec![chunk_id]);
+            } else {
+                let file_mutations = block_on(TxnMutations::build(
+                    vec![mutation.clone()],
+                    vec![encoded_action],
+                    TxnWriteMethod::FileBased,
+                    client.txn_file_helper(),
+                ))
+                .unwrap();
+                file_mutations.set_prewrite_req(&mut file_req);
+            }
+            assert!(file_req.get_mutations().is_empty());
+            assert_eq!(file_req.get_txn_file_chunks().len(), 1);
+            let chunk_id = file_req.get_txn_file_chunks()[0];
+            let bytes = block_on(dfs.read_file(
+                chunk_id,
+                dfs::Options::default().with_type(FileType::TxnChunk),
+            ))
+            .unwrap();
+            let chunk = TxnChunk::new(
+                Arc::new(InMemFile::new(chunk_id, bytes)),
+                BlockCache::None,
+                EncryptionState::Disabled,
+            )
+            .unwrap();
+            assert_eq!(
+                chunk.get_index().num_blocks(),
+                if mixed_blocks { 2 } else { 1 }
+            );
+            assert_eq!(&chunk.get_index().smallest()[..], &key[4..]);
+            assert_eq!(
+                &chunk.get_index().biggest()[..],
+                if mixed_blocks {
+                    &neighbor_key[4..]
+                } else {
+                    &key[4..]
+                },
+            );
+            if mixed_blocks {
+                assert!(chunk.get_check_constraint_blocks().get(1));
+            }
+            // Inspect the single-entry V2 block, including its persisted action byte.
+            let mut block = chunk.load_block(0, &mut Vec::new()).unwrap();
+            assert_eq!(block.get_u32_le(), 1);
+            let prefix_len = usize::from(block.get_u16_le());
+            assert_eq!(block.get_u32_le(), 0);
+            let _entry_end = block.get_u32_le();
+            let suffix_len = usize::from(block.get_u16_le());
+            assert_eq!(prefix_len + suffix_len, key.len() - 4);
+            assert_eq!(&block[..suffix_len], &key[4 + prefix_len..]);
+            block.advance(suffix_len);
+            assert_eq!(i32::from(block.get_u8()), op.value());
+            assert_eq!(i32::from(block.get_u8()), encoded_action.value());
+            if action == Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+                && matches!(op, kvrpcpb::Op::Put | kvrpcpb::Op::Del)
+            {
+                assert!(!chunk.get_check_constraint_blocks().get(0));
+            }
+
+            let lock_mutations = TxnMutations::from_normal(vec![Mutation {
+                op: kvrpcpb::Op::Lock,
+                key: key.clone(),
                 ..Default::default()
             }]);
-            commit_normal(initial, 1, 5);
-            Some(b"initial".to_vec())
-        }
-        kvrpcpb::Op::Insert | kvrpcpb::Op::CheckNotExists => None,
-        other => panic!("unsupported regression operation: {:?}", other),
-    };
-
-    // Given: T2's persisted file exists before T1's lock-only commit at 20.
-    let mutation = Mutation {
-        op,
-        key: key.clone(),
-        value: match op {
-            kvrpcpb::Op::Put | kvrpcpb::Op::Insert => Bytes::from_static(b"replacement"),
-            _ => Bytes::new(),
-        },
-        ..Default::default()
-    };
-    let encoded_action = action.unwrap_or(PrewriteRequestPessimisticAction::SkipPessimisticCheck);
-    let mut file_req = build_txn_file_prewrite_req(ctx.clone(), key.to_vec(), 15, vec![]);
-    let dfs = cluster.get_dfs().unwrap();
-    let neighbor_key = generate_keyspace_key(KEYSPACE_ID)(1);
-    if mixed_blocks {
-        // Persist separate unconstrained and constrained blocks in the same V2 chunk.
-        let chunk_id = 100;
-        let mut builder = TxnChunkBuilder::new(chunk_id, 1, None, TXN_FILE_FORMAT_V2);
-        builder.add_entry(
-            InnerKey::from_outer_key(&key),
-            u8::try_from(op.value()).unwrap(),
-            PessimisticAction::SkipCheck,
-            &mutation.value,
-        );
-        builder.add_entry(
-            InnerKey::from_outer_key(&neighbor_key),
-            u8::try_from(kvrpcpb::Op::CheckNotExists.value()).unwrap(),
-            PessimisticAction::DoConstraintCheck,
-            &[],
-        );
-        let mut data = Vec::new();
-        builder.finish(&mut data);
-        block_on(dfs.create(
-            chunk_id,
-            data.into(),
-            dfs::Options::default().with_type(FileType::TxnChunk),
-        ))
-        .unwrap();
-        file_req.set_txn_file_chunks(vec![chunk_id]);
-    } else {
-        let file_mutations = block_on(TxnMutations::build(
-            vec![mutation.clone()],
-            vec![encoded_action],
-            TxnWriteMethod::FileBased,
-            client.txn_file_helper(),
-        ))
-        .unwrap();
-        file_mutations.set_prewrite_req(&mut file_req);
-    }
-    assert!(file_req.get_mutations().is_empty());
-    assert_eq!(file_req.get_txn_file_chunks().len(), 1);
-    let chunk_id = file_req.get_txn_file_chunks()[0];
-    let bytes = block_on(dfs.read_file(
-        chunk_id,
-        dfs::Options::default().with_type(FileType::TxnChunk),
-    ))
-    .unwrap();
-    let chunk = TxnChunk::new(
-        Arc::new(InMemFile::new(chunk_id, bytes)),
-        BlockCache::None,
-        EncryptionState::Disabled,
-    )
-    .unwrap();
-    assert_eq!(
-        chunk.get_index().num_blocks(),
-        if mixed_blocks { 2 } else { 1 }
-    );
-    assert_eq!(&chunk.get_index().smallest()[..], &key[4..]);
-    assert_eq!(
-        &chunk.get_index().biggest()[..],
-        if mixed_blocks {
-            &neighbor_key[4..]
-        } else {
-            &key[4..]
-        },
-    );
-    if mixed_blocks {
-        assert!(chunk.get_check_constraint_blocks().get(1));
-    }
-    // Inspect the single-entry V2 block, including its persisted action byte.
-    let mut block = chunk.load_block(0, &mut Vec::new()).unwrap();
-    assert_eq!(block.get_u32_le(), 1);
-    let prefix_len = usize::from(block.get_u16_le());
-    assert_eq!(block.get_u32_le(), 0);
-    let _entry_end = block.get_u32_le();
-    let suffix_len = usize::from(block.get_u16_le());
-    assert_eq!(prefix_len + suffix_len, key.len() - 4);
-    assert_eq!(&block[..suffix_len], &key[4 + prefix_len..]);
-    block.advance(suffix_len);
-    assert_eq!(i32::from(block.get_u8()), op.value());
-    assert_eq!(i32::from(block.get_u8()), encoded_action.value());
-    if action == Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
-        && matches!(op, kvrpcpb::Op::Put | kvrpcpb::Op::Del)
-    {
-        assert!(!chunk.get_check_constraint_blocks().get(0));
-    }
-
-    let lock_mutations = TxnMutations::from_normal(vec![Mutation {
-        op: kvrpcpb::Op::Lock,
-        key: key.clone(),
-        ..Default::default()
-    }]);
-    commit_normal(lock_mutations, 10, 20);
-    let mvcc = client.kv_get_mvcc_by_key(&key).unwrap().unwrap();
-    assert!(
-        !mvcc.has_lock(),
-        "T1 must have released its live lock: {:?}",
-        mvcc
-    );
-    let lock_writes = mvcc
-        .get_writes()
-        .iter()
-        .filter(|write| write.commit_ts >= 10)
-        .collect::<Vec<_>>();
-    assert_eq!(lock_writes.len(), 1, "{:?}", mvcc);
-    assert_eq!(lock_writes[0].get_type(), kvrpcpb::Op::Lock);
-    assert_eq!(lock_writes[0].start_ts, 10);
-    assert_eq!(lock_writes[0].commit_ts, 20);
-    assert_eq!(client.get_key_version(&key, 30).unwrap(), initial_value);
-
-    let mut control_req = build_txn_file_prewrite_req(ctx.clone(), key.to_vec(), 15, vec![]);
-    // Ordinary pessimistic prewrite forbids CheckNotExists; Insert exercises
-    // its equivalent absent-key constraint and EXTRA_CF conflict precedence.
-    let control_mutation = Mutation {
-        op: match op {
-            kvrpcpb::Op::CheckNotExists => kvrpcpb::Op::Insert,
-            other => other,
-        },
-        ..mutation
-    };
-    TxnMutations::from_normal(vec![control_mutation]).set_prewrite_req(&mut control_req);
-    let for_update_ts = match action {
-        Some(PrewriteRequestPessimisticAction::DoConstraintCheck) => 25,
-        Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
-        | Some(PrewriteRequestPessimisticAction::DoPessimisticCheck) => 18,
-        None => 0,
-    };
-    file_req.set_for_update_ts(for_update_ts);
-    control_req.set_for_update_ts(for_update_ts);
-    control_req.set_pessimistic_actions(action.into_iter().collect());
-    assert!(control_req.get_txn_file_chunks().is_empty());
-    let control_resp = kv_client.kv_prewrite(&control_req).unwrap();
-    assert!(!control_resp.has_region_error(), "{:?}", control_resp);
-    assert_eq!(control_resp.get_errors().len(), 1, "{control_resp:?}");
-    let control_error = &control_resp.get_errors()[0];
-    match action {
-        Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
-        | Some(PrewriteRequestPessimisticAction::DoPessimisticCheck) => {
+            commit_normal(lock_mutations, 10 + ts_offset, 20 + ts_offset);
+            let mvcc = client.kv_get_mvcc_by_key(&key).unwrap().unwrap();
             assert!(
-                control_error
-                    .get_abort()
-                    .contains("PessimisticLockNotFound"),
-                "{:?}",
-                control_error
+                !mvcc.has_lock(),
+                "T1 must have released its live lock: {:?}",
+                mvcc
             );
-        }
-        _ => {
-            assert!(control_error.has_conflict(), "{:?}", control_error);
-            let conflict = control_error.get_conflict();
-            assert_eq!(conflict.get_key(), key.as_ref());
-            assert_eq!(conflict.get_primary(), key.as_ref());
-            assert_eq!(conflict.start_ts, 15);
-            assert_eq!(conflict.conflict_ts, 10);
-            assert_eq!(conflict.conflict_commit_ts, 20);
+            let lock_writes = mvcc
+                .get_writes()
+                .iter()
+                .filter(|write| write.commit_ts >= 10 + ts_offset)
+                .collect::<Vec<_>>();
+            assert_eq!(lock_writes.len(), 1, "{:?}", mvcc);
+            assert_eq!(lock_writes[0].get_type(), kvrpcpb::Op::Lock);
+            assert_eq!(lock_writes[0].start_ts, 10 + ts_offset);
+            assert_eq!(lock_writes[0].commit_ts, 20 + ts_offset);
             assert_eq!(
-                conflict.get_reason(),
-                match action {
-                    None => kvrpcpb::WriteConflictReason::Optimistic,
-                    Some(_) => kvrpcpb::WriteConflictReason::NotLockedKeyConflict,
+                client.get_key_version(&key, 30 + ts_offset).unwrap(),
+                initial_value
+            );
+
+            let mut control_req =
+                build_txn_file_prewrite_req(ctx.clone(), key.to_vec(), 15 + ts_offset, vec![]);
+            // Ordinary pessimistic prewrite forbids CheckNotExists; Insert exercises
+            // its equivalent absent-key constraint and EXTRA_CF conflict precedence.
+            let control_mutation = Mutation {
+                op: match op {
+                    kvrpcpb::Op::CheckNotExists => kvrpcpb::Op::Insert,
+                    other => other,
+                },
+                ..mutation
+            };
+            TxnMutations::from_normal(vec![control_mutation]).set_prewrite_req(&mut control_req);
+            let for_update_ts = match action {
+                Some(PrewriteRequestPessimisticAction::DoConstraintCheck) => 25 + ts_offset,
+                Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+                | Some(PrewriteRequestPessimisticAction::DoPessimisticCheck) => 18 + ts_offset,
+                None => 0,
+            };
+            file_req.set_for_update_ts(for_update_ts);
+            control_req.set_for_update_ts(for_update_ts);
+            control_req.set_pessimistic_actions(action.into_iter().collect());
+            assert!(control_req.get_txn_file_chunks().is_empty());
+            let control_resp = kv_client.kv_prewrite(&control_req).unwrap();
+            assert!(!control_resp.has_region_error(), "{:?}", control_resp);
+            assert_eq!(control_resp.get_errors().len(), 1, "{control_resp:?}");
+            let control_error = &control_resp.get_errors()[0];
+            match action {
+                Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+                | Some(PrewriteRequestPessimisticAction::DoPessimisticCheck) => {
+                    assert!(
+                        control_error
+                            .get_abort()
+                            .contains("PessimisticLockNotFound"),
+                        "{:?}",
+                        control_error
+                    );
                 }
+                _ => {
+                    assert!(control_error.has_conflict(), "{:?}", control_error);
+                    let conflict = control_error.get_conflict();
+                    assert_eq!(conflict.get_key(), key.as_ref());
+                    assert_eq!(conflict.get_primary(), key.as_ref());
+                    assert_eq!(conflict.start_ts, 15 + ts_offset);
+                    assert_eq!(conflict.conflict_ts, 10 + ts_offset);
+                    assert_eq!(conflict.conflict_commit_ts, 20 + ts_offset);
+                    assert_eq!(
+                        conflict.get_reason(),
+                        match action {
+                            None => kvrpcpb::WriteConflictReason::Optimistic,
+                            Some(_) => kvrpcpb::WriteConflictReason::NotLockedKeyConflict,
+                        }
+                    );
+                }
+            }
+
+            // When: send exactly one file-backed prewrite after T1 has committed.
+            let file_resp = kv_client.kv_prewrite(&file_req).unwrap();
+            if !file_resp.has_region_error() && file_resp.get_errors().is_empty() {
+                let mut rollback = BatchRollbackRequest::new();
+                rollback.set_context(ctx);
+                rollback.set_start_version(15 + ts_offset);
+                rollback.set_is_txn_file(true);
+                let resp = kv_client.kv_batch_rollback(&rollback).unwrap();
+                assert!(!resp.has_error() && !resp.has_region_error(), "{:?}", resp);
+            }
+            let mvcc = client.kv_get_mvcc_by_key(&key).unwrap().unwrap();
+            assert!(!mvcc.has_lock(), "T2 left a lock: {:?}", mvcc);
+            assert_eq!(
+                client.get_key_version(&key, 30 + ts_offset).unwrap(),
+                initial_value
+            );
+            if mixed_blocks {
+                assert!(
+                    !client
+                        .kv_get_mvcc_by_key(&neighbor_key)
+                        .unwrap()
+                        .unwrap()
+                        .has_lock()
+                );
+                assert_eq!(
+                    client
+                        .get_key_version(&neighbor_key, 30 + ts_offset)
+                        .unwrap(),
+                    None
+                );
+            }
+
+            // Then: compare rejection only after unexpected success has been cleaned up.
+            assert!(!file_resp.has_region_error(), "{:?}", file_resp);
+            assert_eq!(
+                file_resp.get_errors().len(),
+                1,
+                "{}: txn-file prewrite unexpectedly accepted committed Op::Lock conflict: op={:?}, action={:?}, scan_mode={}; ordinary control={:?}; file response={:?}",
+                case_name,
+                op,
+                action,
+                scan_mode,
+                control_resp,
+                file_resp
+            );
+            let file_error = &file_resp.get_errors()[0];
+            assert_eq!(
+                file_error.get_conflict(),
+                control_error.get_conflict(),
+                "{}, {}",
+                case_name,
+                scan_mode
+            );
+            assert_eq!(
+                file_error.get_abort(),
+                control_error.get_abort(),
+                "{}, {}",
+                case_name,
+                scan_mode
             );
         }
-    }
-
-    // When: send exactly one file-backed prewrite after T1 has committed.
-    let file_resp = kv_client.kv_prewrite(&file_req).unwrap();
-    if !file_resp.has_region_error() && file_resp.get_errors().is_empty() {
-        let mut rollback = BatchRollbackRequest::new();
-        rollback.set_context(ctx);
-        rollback.set_start_version(15);
-        rollback.set_is_txn_file(true);
-        let resp = kv_client.kv_batch_rollback(&rollback).unwrap();
-        assert!(!resp.has_error() && !resp.has_region_error(), "{:?}", resp);
-    }
-    let mvcc = client.kv_get_mvcc_by_key(&key).unwrap().unwrap();
-    assert!(!mvcc.has_lock(), "T2 left a lock: {:?}", mvcc);
-    assert_eq!(client.get_key_version(&key, 30).unwrap(), initial_value);
-    if mixed_blocks {
-        assert!(
-            !client
-                .kv_get_mvcc_by_key(&neighbor_key)
-                .unwrap()
-                .unwrap()
-                .has_lock()
-        );
-        assert_eq!(client.get_key_version(&neighbor_key, 30).unwrap(), None);
     }
     cluster.stop();
     oss.shutdown();
+    drop(client);
     drop(cluster);
     drop(oss);
+    let dfs_path = temp_dir.path().to_owned();
     drop(temp_dir);
-
-    // Then: compare rejection only after unexpected success has been cleaned up.
-    assert!(!file_resp.has_region_error(), "{:?}", file_resp);
-    assert_eq!(
-        file_resp.get_errors().len(),
-        1,
-        "txn-file prewrite unexpectedly accepted committed Op::Lock conflict: op={op:?}, action={action:?}, scan_mode={scan_mode}; ordinary control={control_resp:?}; file response={file_resp:?}"
-    );
-    let file_error = &file_resp.get_errors()[0];
-    assert_eq!(file_error.get_conflict(), control_error.get_conflict());
-    assert_eq!(file_error.get_abort(), control_error.get_abort());
+    assert!(!dfs_path.exists());
 }
 
 // Tests for abnormal processes.
