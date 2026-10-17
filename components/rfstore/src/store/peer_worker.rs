@@ -1136,6 +1136,20 @@ impl IoWorker {
                 self.engine.get_engine_id() == 1,
                 |_| {}
             );
+            // Keep append IO running so W can receive the committed ChangeSet;
+            // pause only its metadata batch in persistence-boundary tests.
+            fail_point!(
+                "rfstore_before_save_metadata_on_store_2",
+                self.engine.get_engine_id() == 2
+                    && [
+                        rfengine::KV_ENGINE_META_KEY,
+                        rfengine::KV_ENGINE_META_DIFF_KEY,
+                        rfengine::KV_ENGINE_META_SNAP_DIFF_KEY
+                    ]
+                    .iter()
+                    .any(|key| wb.get_state(2, key).is_some()),
+                |_| {}
+            );
             let write_size = self.engine.persist(wb).unwrap();
             // This is the only raft-side progress signal used to veto fail-fast.
             self.last_raft_append_success_at_millis

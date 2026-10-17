@@ -9,6 +9,7 @@ pub mod config_manager;
 mod disk_probe;
 pub mod engine;
 mod fail_fast;
+pub mod file_refs;
 pub mod ingest;
 pub mod io_limiter;
 pub mod memory;

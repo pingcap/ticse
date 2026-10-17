@@ -452,10 +452,28 @@ Split children inherit `is_witness` from the corresponding parent peer.
 The prototype rejects split, merge, and restore-shard proposals for regions
 that contain a witness until their control-only semantics are implemented.
 
-Never run the full-peer Raft log GC rule on a witness. Truncation needs a
-recoverable snapshot boundary from durable ShardMeta, durable control progress,
-and recovery/parent dependency limits. Until that safe-limit protocol is active,
-retaining witness logs is the fallback.
+Never run the full-peer Raft log GC rule on a witness. A follower W truncates
+at most `min(ShardMeta.data_sequence, control applied_index)` after the metadata
+Ready has persisted. It cannot use the Full-peer empty-memtable shortcut to
+advance `data_sequence`. GC persists ShardMeta, Region state, control cursor and
+truncated index/term in one rfengine batch. Parent/dependent, merge and snapshot
+installation gates still apply. A temporary W leader pins its entire log suffix
+until it steps down, conservatively protecting every active recovery session.
+Pending Full-peer restore truncation cannot bypass these limits.
+
+DFS reference inspection reuses persisted ShardMeta (including metadata diffs
+and parents) and the entire retained suffix, including uncommitted external
+references. `/kvengine/gc_file_refs` adds version and Store/cluster identity and
+merges this inventory with Full-shard pending/live files. An inventory is not a
+reference-publication lease. A sticky store-level rfengine fence is written
+alongside any membership/snapshot state containing W and survives peer removal
+and restart. Legacy `/kvengine/files` refuses collection on fenced stores; the
+new cse-ctl collector aborts before marking/deleting on any fence, missing store,
+identity/version mismatch or collection failure. The prototype deliberately
+suspends destructive DFS GC for these stores; do not clear the fence manually.
+Stop existing DFS GC runs before enabling W and use initially unmarked objects.
+A coordinated mutation/GC protocol and validation/retention of already-marked
+objects are required before allowing destructive DFS GC in witness clusters.
 
 ## Internal data structures and caches
 rfstore maintains several per peer caches for performance.

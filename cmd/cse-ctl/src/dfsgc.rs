@@ -13,7 +13,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Buf;
 use chrono::DateTime;
 use clap::Args;
 use engine_traits::ListObjectContent;
@@ -26,7 +25,8 @@ use native_br::{
     common::{DFS_GC_MIN_START_TIME_SAFE_INTERVAL, create_pd_client},
     error::{Error, Result},
 };
-use pd_client::{RpcClient, util::get_all_stores_except_tiflash};
+use pd_client::{PdClient, RpcClient, util::get_all_stores_except_tiflash};
+use rfstore::store::file_refs::{GC_FILE_REFERENCES_VERSION, GcFileReferences};
 use security::{GetSecurityManager, SecurityConfig, SecurityManager};
 use tikv_util::{box_err, config::ReadableDuration, error, info, warn};
 use tokio::sync::{Mutex, Semaphore, mpsc::Sender};
@@ -330,6 +330,10 @@ impl GcWorker {
         let all_stores = get_all_stores_except_tiflash(self.pd.as_ref())?;
         let start_time = Instant::now();
         let stores_len = all_stores.len();
+        if stores_len == 0 {
+            return Err(box_err!("no stores available for DFS reference collection"));
+        }
+        let cluster_id = self.pd.get_cluster_id()?;
         let (tx, rx) = std::sync::mpsc::sync_channel(stores_len);
         for store in all_stores {
             let tx = tx.clone();
@@ -337,7 +341,7 @@ impl GcWorker {
             self.dfs.get_runtime().spawn(async move {
                 // Send failed when receive error from following `rx.recv()` and close the
                 // channel. So it can be ignored.
-                let _ = tx.send(Self::get_store_files(store, security_mgr).await);
+                let _ = tx.send(Self::get_store_files(store, cluster_id, security_mgr).await);
             });
         }
         let mut valid_files = HashSet::default();
@@ -372,16 +376,33 @@ impl GcWorker {
 
     async fn get_store_files(
         store: Store,
+        cluster_id: u64,
         security_mgr: Arc<SecurityManager>,
     ) -> Result<Vec<(u64, Vec<u64>)>> {
-        let uri = security_mgr.build_uri(format!("{}/kvengine/files", &store.status_address))?;
+        let uri =
+            security_mgr.build_uri(format!("{}/kvengine/gc_file_refs", &store.status_address))?;
         let client = security_mgr.http_client(hyper::Client::builder())?;
         let resp = client
             .get(uri)
             .await
             .map_err(|e| Error::Other(box_err!("get_store_files error {:?}", e)))?;
-        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        Ok(serde_json::from_slice(body.chunk()).unwrap())
+        if !resp.status().is_success() {
+            return Err(box_err!(
+                "DFS reference collection rejected by store {}: {}",
+                store.get_id(),
+                resp.status()
+            ));
+        }
+        let body = hyper::body::to_bytes(resp.into_body())
+            .await
+            .map_err(|err| {
+                Error::Other(box_err!(
+                    "read DFS references for store {}: {}",
+                    store.get_id(),
+                    err
+                ))
+            })?;
+        validate_store_file_references(&body, cluster_id, store.get_id())
     }
 
     async fn remove_garbage_files(
@@ -569,6 +590,43 @@ impl GcWorker {
     }
 }
 
+// Fail closed before any mark/delete task is scheduled. Do not fall back to
+// /kvengine/files on old stores: a missing capability is not an empty
+// inventory.
+fn validate_store_file_references(
+    body: &[u8],
+    cluster_id: u64,
+    store_id: u64,
+) -> Result<Vec<(u64, Vec<u64>)>> {
+    let refs: GcFileReferences = serde_json::from_slice(body).map_err(|err| {
+        Error::Other(box_err!(
+            "invalid DFS references from store {}: {}",
+            store_id,
+            err
+        ))
+    })?;
+    if refs.version != GC_FILE_REFERENCES_VERSION
+        || refs.cluster_id != cluster_id
+        || refs.store_id != store_id
+    {
+        return Err(box_err!(
+            "DFS reference identity/version mismatch for cluster {} store {}: version {}, cluster {}, store {}",
+            cluster_id,
+            store_id,
+            refs.version,
+            refs.cluster_id,
+            refs.store_id
+        ));
+    }
+    if refs.gc_fenced {
+        return Err(box_err!(
+            "DFS GC is fenced by LogOnly peer references on store {}; no objects may be marked or deleted",
+            store_id
+        ));
+    }
+    Ok(refs.files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +652,38 @@ mod tests {
         config.dfs.s3_endpoint = "http://127.0.0.1:9000".to_owned();
 
         validate_config(&config, Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_witness_gc_requires_complete_identity_bound_unfenced_inventory() {
+        let mut refs = GcFileReferences {
+            version: GC_FILE_REFERENCES_VERSION,
+            cluster_id: 123,
+            store_id: 456,
+            gc_fenced: false,
+            files: vec![(1, vec![10, 20])],
+        };
+        let bytes = serde_json::to_vec(&refs).unwrap();
+        assert_eq!(
+            validate_store_file_references(&bytes, 123, 456).unwrap(),
+            refs.files
+        );
+        // Stale identity, unsupported formats and old /files responses must
+        // abort the collection phase rather than authorize an empty mark set.
+        validate_store_file_references(&bytes, 123, 457).unwrap_err();
+        validate_store_file_references(&bytes, 124, 456).unwrap_err();
+        validate_store_file_references(b"[[1,[10]]]", 123, 456).unwrap_err();
+        validate_store_file_references(b"{}", 123, 456).unwrap_err();
+        refs.version += 1;
+        validate_store_file_references(&serde_json::to_vec(&refs).unwrap(), 123, 456).unwrap_err();
+        refs.version = GC_FILE_REFERENCES_VERSION;
+        refs.gc_fenced = true;
+        let error = validate_store_file_references(&serde_json::to_vec(&refs).unwrap(), 123, 456)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no objects may be marked or deleted")
+        );
     }
 }

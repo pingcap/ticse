@@ -3640,6 +3640,12 @@ impl Peer {
         }
 
         let (term, idx) = self.pending_truncate.unwrap();
+        // Restore/topology truncation is a Full-peer path. Never let this
+        // override the witness data/control/recovery limits. The W GC tick
+        // retries from ShardMeta without blocking subsequent control entries.
+        if self.is_witness() {
+            return;
+        }
         if ctx.global.engines.raft.has_dependents(self.region_id) {
             info!(
                 "{} has dependents, skip truncate pending raft log, term {} index {}",

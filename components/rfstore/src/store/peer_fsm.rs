@@ -3693,13 +3693,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn on_raft_log_gc_tick(&mut self) {
         fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
-        // Witness GC needs its own durable control checkpoint and SafeMax
-        // calculation. Keeping the log suffix is safe until that protocol is
-        // available; applying the full-peer GC rule can make recovery
-        // impossible.
-        if self.peer.is_witness() {
-            return;
-        }
         let region_id = self.region_id();
         let engines = &self.ctx.global.engines;
         if !self.peer.is_initialized()
@@ -3707,6 +3700,22 @@ impl<'a> PeerMsgHandler<'a> {
             || engines.raft.has_dependents(region_id)
             || self.peer.pending_merge_state.is_some()
         {
+            return;
+        }
+
+        if self.peer.is_witness() {
+            // A recovering leader may still be serving an older baseline and
+            // log suffix. Pin the whole suffix until it steps down; a follower
+            // can GC independently of a lagging full peer's matched index.
+            if self.peer.is_leader() || self.peer.get_store().parent_id().is_some() {
+                return;
+            }
+            let requested = self.peer.get_store().last_index();
+            let mut raft_wb = std::mem::take(&mut self.ctx.raft_wb);
+            self.peer
+                .mut_store()
+                .truncate_witness_raft_log(&mut raft_wb, requested);
+            self.ctx.raft_wb = raft_wb;
             return;
         }
 

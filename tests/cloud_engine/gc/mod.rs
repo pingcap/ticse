@@ -1047,3 +1047,113 @@ fn test_file_gc_hint_refreshes_on_follower_after_online_config_change() {
     );
     cluster.stop();
 }
+
+#[test]
+fn test_witness_dfs_gc_inventory_fences_concurrent_collection_and_restart() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use pd_client::PdClient;
+    use rfstore::store::file_refs::{GC_FILE_REFERENCES_VERSION, GcFileReferences};
+    use test_pd_client::PdClientExt;
+    use tikv_util::store::new_witness_peer;
+
+    let nodes = crate::alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes.clone(), |_, cfg| {
+        cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
+    });
+    cluster.wait_region_replicated(&[], 3);
+    let pd = cluster.get_pd_client();
+    pd.disable_default_operator();
+    let region = pd.get_region(&[]).unwrap();
+    let witness_node = nodes[2];
+    let store_id = cluster.get_store_id(witness_node);
+    let old_peer = region
+        .get_peers()
+        .iter()
+        .find(|peer| peer.get_store_id() == store_id)
+        .unwrap()
+        .clone();
+    pd.must_remove_peer(region.get_id(), old_peer);
+    let witness = new_witness_peer(store_id, pd.alloc_id().unwrap());
+    pd.must_add_peer(region.get_id(), witness.clone());
+    let mut client = cluster.new_client();
+    client.put_kv(0..10, gen_key, gen_val);
+
+    // A collector polls both the legacy endpoint and the new inventory while
+    // writes and log GC run. No legacy inventory may authorize object marks.
+    let status_addr = cluster.status_addr(witness_node);
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let collector = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let http = hyper::Client::new();
+            let mut observations = 0;
+            let started = std::time::Instant::now();
+            while !stop.load(Ordering::SeqCst) || observations == 0 {
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "GC inventory did not become available"
+                );
+                let response = http
+                    .get(
+                        format!("http://{status_addr}/kvengine/files")
+                            .parse()
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+                let response = http
+                    .get(
+                        format!("http://{status_addr}/kvengine/gc_file_refs")
+                            .parse()
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                if response.status().is_success() {
+                    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                    let refs: GcFileReferences = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(refs.version, GC_FILE_REFERENCES_VERSION);
+                    assert_eq!(refs.store_id, store_id);
+                    assert!(refs.gc_fenced);
+                    assert!(refs.files.iter().any(|(id, _)| *id == region.get_id()));
+                    observations += 1;
+                } else {
+                    assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+            observations
+        })
+    });
+    client.put_kv(10..30, gen_key, gen_val);
+    done.store(true, Ordering::SeqCst);
+    assert!(collector.join().unwrap() > 0);
+
+    // Removing W does not prove old snapshot/reference users are gone. The
+    // store-level fence persists even after peer deletion and engine restart.
+    let region_id = pd.get_region(&[]).unwrap().get_id();
+    pd.must_remove_peer(region_id, witness);
+    cluster.restart_node(witness_node, Duration::from_millis(10), true, |_, _| {});
+    assert!(rfstore::store::file_refs::witness_dfs_gc_fenced(
+        &cluster.get_rfengine(witness_node)
+    ));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let response = runtime
+        .block_on(
+            hyper::Client::new().get(
+                format!(
+                    "http://{}/kvengine/files",
+                    cluster.status_addr(witness_node)
+                )
+                .parse()
+                .unwrap(),
+            ),
+        )
+        .unwrap();
+    assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+}
