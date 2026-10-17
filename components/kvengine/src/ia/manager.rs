@@ -2,17 +2,14 @@
 
 use std::{
     convert::TryFrom,
-    future::Future,
     io::{Read, Write},
     ops,
     ops::Deref,
     path::{Path, PathBuf},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
@@ -28,10 +25,7 @@ use tikv_util::{
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
-use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore},
-    task::{JoinError, JoinHandle},
-};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracker::with_tls_tracker;
 
 pub use super::memory::{PrefetchReservation, PrefetchedSegment};
@@ -75,23 +69,6 @@ const CACHE_CAPACITY_RATIO_SCALE: u128 = 1_000_000_000_000_000;
 pub(crate) const SMALL_QUEUE_MIN_SEGMENT_COUNT: i64 = 64;
 const MAIN_QUEUE_MIN_SEGMENT_COUNT: i64 = 256;
 const REMOTE_READ_MEMORY_BUFFER_SEGMENT_FACTOR: i64 = 2;
-
-/// Requests cancellation on drop. The task owns its resources until it stops.
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl<T> Future for AbortOnDrop<T> {
-    type Output = std::result::Result<T, JoinError>;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.0).poll(cx)
-    }
-}
 
 /// Return the dynamic small-queue capacity floor for the given segment size.
 #[inline]
@@ -894,9 +871,11 @@ impl IaManagerCore {
         } else {
             let dfs = self.fs.clone();
             let runtime = dfs.get_runtime().handle().clone();
-            AbortOnDrop(runtime.spawn(async move { read(dfs.as_ref()).await }))
-                .await
-                .map_err(|err| Error::Other(err.to_string()))?
+            let task = runtime.spawn(async move { read(dfs.as_ref()).await });
+            let abort = task.abort_handle();
+            // The task keeps its reservations until cancellation actually finishes.
+            tikv_util::defer! { abort.abort() }
+            task.await.map_err(|err| Error::Other(err.to_string()))?
         }
     }
 
@@ -1709,6 +1688,7 @@ pub mod tests {
 
     use futures::FutureExt;
     use tikv_util::config::ReadableSize;
+    use tokio::task::JoinHandle;
 
     use super::*;
     use crate::{
@@ -2168,56 +2148,83 @@ pub mod tests {
     }
 
     #[test]
-    fn test_cancelled_memory_waits_release_loading_entries() {
+    fn test_memory_exhaustion_aborts_requests_and_releases_loading_entries() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let mgr = memory_store_manager(&runtime, Arc::new(InMemFs::new()));
+        let fs = Arc::new(InMemFs::new());
+        let mgr = memory_store_manager(&runtime, fs.clone());
         let budget = mgr.opts.memory_limiter.as_ref().unwrap();
-        let occupied = budget.acquire(budget.capacity()).unwrap();
         runtime.block_on(async {
-            for id in 1..=128 {
-                let mut read = ReadAt::new(&mut [], 0, true);
-                tikv_util::deadline::timeout_at(
-                    Deadline::from_now(Duration::from_millis(10)),
-                    mgr.read_segment(
-                        FileSegmentIdent::new(id, 0, 1),
-                        FileType::Sst,
-                        None,
-                        None,
-                        &mut read,
-                        None,
-                        true,
-                    ),
-                )
-                .await
-                .unwrap_err();
-                assert_eq!(budget.used(), budget.capacity());
-                assert_eq!(
-                    mgr.dfs_concurrency.available_permits(),
-                    mgr.opts.dfs_concurrency
-                );
+            for id in 1..=4 {
+                fs.create(id, Bytes::from_static(b"x"), Options::default())
+                    .await
+                    .unwrap();
             }
-            // Snapshot preparation returns an admission error without waiting
-            // for the occupied budget to be released.
-            let result = tokio::time::timeout(
-                Duration::from_secs(1),
+            let pinned_a = read_memory_segment(&mgr, FileSegmentIdent::new(1, 0, 1))
+                .await
+                .unwrap();
+            let pinned_b = read_memory_segment(&mgr, FileSegmentIdent::new(2, 0, 1))
+                .await
+                .unwrap();
+            mgr.fifo.flush_tasks().await.unwrap();
+            let request_a = budget.acquire(7).unwrap();
+            let request_b = budget.acquire(7).unwrap();
+            assert_eq!(budget.used(), budget.capacity());
+
+            // Preparation already fails fast; execution must also release its
+            // snapshot and pinned backing without sending Err into an iterator.
+            assert!(matches!(
                 mgr.get_segment_handle(
-                    FileSegmentIdent::new(129, 0, 1),
+                    FileSegmentIdent::new(3, 0, 1),
                     FileType::Sst,
-                    Some(mgr.fs.as_ref()),
+                    Some(fs.as_ref()),
                     true,
                     false,
-                ),
-            )
+                )
+                .await,
+                Err(Error::MemoryLimitExceeded(_))
+            ));
+            let request = |id, guard, pinned| {
+                let mgr = &mgr;
+                crate::ia::abort_on_memory_limit(async move {
+                    let _guard = guard;
+                    let _pinned = pinned;
+                    // Like the SST iterator, this caller requires a successful
+                    // read. Exhaustion must abort outside this future.
+                    read_memory_segment(mgr, FileSegmentIdent::new(id, 0, 1))
+                        .await
+                        .unwrap()
+                })
+            };
+            let (a, b) = tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::join!(
+                    request(3, request_a, pinned_a),
+                    request(4, request_b, pinned_b)
+                )
+            })
             .await
-            .expect("non-waiting admission must finish while the budget is occupied");
-            assert!(matches!(result, Err(Error::MemoryLimitExceeded(_))));
+            .expect("requests must finish without a deadline releasing their quota");
+            assert!(a.is_err() || b.is_err());
+            drop((a, b));
+            assert_eq!(mgr.loading_segments.len(), 0);
+            assert_eq!(
+                mgr.dfs_concurrency.available_permits(),
+                mgr.opts.dfs_concurrency
+            );
+            for id in 3..=4 {
+                drop(
+                    crate::ia::abort_on_memory_limit(read_memory_segment(
+                        &mgr,
+                        FileSegmentIdent::new(id, 0, 1),
+                    ))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                );
+            }
+            mgr.fifo.flush_tasks().await.unwrap();
+            mgr.reclaim_memory(budget.used()).await.unwrap();
+            assert_eq!(budget.used(), 0);
         });
-        drop(occupied);
-        assert_eq!(
-            mgr.loading_segments.len(),
-            0,
-            "cancelled reads must release per-ident bookkeeping"
-        );
     }
 
     #[test]

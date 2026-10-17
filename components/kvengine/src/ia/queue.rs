@@ -393,7 +393,6 @@ impl S3Fifo {
 
     fn reclaim_memory(&mut self, target: MemoryReclaim, done: &tokio::sync::oneshot::Sender<()>) {
         assert!(self.segment_data_ctx.bounded_memory_store);
-        let mut removals = Vec::new();
         let mut remaining = MEMORY_RECLAIM_MAX_STEPS;
         let mut small_remaining = (remaining / 2).min(self.queue_state.small_queue.items.len());
         while remaining > 0 {
@@ -407,10 +406,7 @@ impl S3Fifo {
             let prefer_small = target
                 .incoming
                 .is_none_or(|ident| !self.queue_state.is_in_ghost(ident));
-            if prefer_small
-                && small_remaining > 0
-                && self.reclaim_small(&mut remaining, &mut removals)
-            {
+            if prefer_small && small_remaining > 0 && self.reclaim_small(&mut remaining) {
                 small_remaining -= 1;
                 continue;
             }
@@ -425,13 +421,12 @@ impl S3Fifo {
                 .pop_with_zero_freq_bounded(&mut main_remaining);
             remaining -= main_budget - main_remaining;
             if let Some((ident, _)) = item {
-                self.evict_item(ident, &mut removals);
-            } else if self.reclaim_small(&mut remaining, &mut removals) {
+                self.segment_data_ctx.remove_segment_data(ident);
+            } else if self.reclaim_small(&mut remaining) {
                 small_remaining = small_remaining.saturating_sub(1);
             } else {
                 break;
             }
-            debug_assert!(removals.is_empty());
         }
         crate::metrics::ENGINE_IA_MEMORY_STORE_MAIN_BYTES
             .set(self.queue_state.main_queue_total_size());
@@ -440,11 +435,7 @@ impl S3Fifo {
     // Use the same small-queue filter under quota pressure and queue overflow.
     // A hot entry stays in small until the bounded main scan makes room,
     // without blocking cold entries behind it.
-    fn reclaim_small(
-        &mut self,
-        remaining: &mut usize,
-        removals: &mut Vec<FileSegmentIdent>,
-    ) -> bool {
+    fn reclaim_small(&mut self, remaining: &mut usize) -> bool {
         if *remaining == 0 {
             return false;
         }
@@ -469,7 +460,9 @@ impl S3Fifo {
             SmallQueueAction::PromoteToMain(ident) => {
                 self.insert_main(ident);
             }
-            SmallQueueAction::Evict(ident) => self.evict_item(ident, removals),
+            SmallQueueAction::Evict(ident) => {
+                self.segment_data_ctx.remove_segment_data(ident);
+            }
         }
         true
     }

@@ -380,11 +380,7 @@ fn start_server_impl(
     let memory_limiter_cap = if ia_enabled {
         memory_upper_threshold
             .saturating_sub(cop_block_cache_size)
-            .saturating_sub(
-                config
-                    .ia_memory_reservation()
-                    .expect("validated IA memory budget"),
-            )
+            .saturating_sub(config.ia_metadata_cache_reservation())
     } else {
         memory_upper_threshold
     };
@@ -1303,7 +1299,10 @@ impl Config {
                     "memory segment store requires enabled IA and static capacities".into(),
                 );
             }
-            let reservation = self.ia_memory_reservation()?;
+            self.ia_manager_options()?
+                .validate_memory_store()
+                .map_err(|err| err.to_string())?;
+            let reservation = self.ia_metadata_cache_reservation();
             let budget = self.memory_upper_threshold.as_memory_size();
             if budget > SysQuota::memory_limit_in_bytes() {
                 return Err("memory-upper-threshold exceeds the process memory limit".into());
@@ -1336,16 +1335,13 @@ impl Config {
         Ok(opts)
     }
 
-    fn ia_memory_reservation(&self) -> Result<u64, String> {
-        if self.ia_segment_store == IaSegmentStore::Disk {
-            return Ok(0);
+    // Payload and request bytes share runtime admission; only metadata is
+    // reserved upfront here, in addition to the block cache.
+    fn ia_metadata_cache_reservation(&self) -> u64 {
+        match self.ia_segment_store {
+            IaSegmentStore::Disk => 0,
+            IaSegmentStore::Memory => self.cop_block_cache_size.0 / 4,
         }
-        let opts = self.ia_manager_options()?;
-        opts.validate_memory_store()
-            .map_err(|err| err.to_string())?;
-        // Payload and request bytes share runtime admission. Only the independent
-        // metadata cache is reserved upfront, in addition to the block cache.
-        Ok(self.cop_block_cache_size.0 / 4)
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {
@@ -1402,7 +1398,7 @@ mod tests {
         config.validate().unwrap();
         // Only the independent metadata cache is reserved upfront.
         assert_eq!(
-            config.ia_memory_reservation().unwrap(),
+            config.ia_metadata_cache_reservation(),
             ReadableSize::mb(1).0
         );
         let serialized = toml::to_string(&config).unwrap();
@@ -1422,7 +1418,7 @@ mod tests {
         drop(manager);
 
         config.ia_segment_store = IaSegmentStore::Disk;
-        assert_eq!(config.ia_memory_reservation().unwrap(), 0);
+        assert_eq!(config.ia_metadata_cache_reservation(), 0);
         let ctx = create_ia_ctx(&config, fs, runtime.handle(), &memory_limiter).unwrap();
         let IaCtx::Enabled(manager, _) = ctx else {
             panic!("IA must be enabled")

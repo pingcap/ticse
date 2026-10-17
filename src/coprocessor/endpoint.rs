@@ -2979,11 +2979,15 @@ async fn handle_remote_cop_handler(
     for_batch: bool,
 ) -> Result<RemoteCopBatchOutput> {
     let deadline = Deadline::from_now(max_handle_duration);
-    let mut output = if for_batch {
-        check_deadline(handler.handle_request_for_batch(), deadline).await??
-    } else {
-        check_deadline(handler.handle_request(), deadline).await??
-    };
+    let mut output = kvengine::ia::abort_on_memory_limit(async {
+        if for_batch {
+            check_deadline(handler.handle_request_for_batch(), deadline).await?
+        } else {
+            check_deadline(handler.handle_request(), deadline).await?
+        }
+    })
+    .await
+    .map_err(|_| Error::MemoryQuotaExceeded)??;
     let response_bytes = output.response.get_data().len() as u64;
     let (details, scan_stats) = remote_cop_exec_details(handler, request_kind, response_bytes);
     output.response.set_exec_details_v2(details);

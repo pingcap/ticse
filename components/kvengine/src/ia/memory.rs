@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{sync::Arc, time::Duration};
+use std::{cell::Cell, future::Future, sync::Arc, task::Poll, time::Duration};
 
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -14,6 +14,38 @@ use crate::{
     ia::{queue::S3FifoHandle, types::FileSegmentIdent},
     table::{Error, Result},
 };
+
+thread_local! {
+    static READ_MEMORY_FAILURE: Cell<Option<std::result::Result<(), u64>>> = const { Cell::new(None) };
+}
+
+/// Abort an async request when an IA read cannot acquire memory after reclaim.
+/// The failing read yields instead of returning an error to infallible
+/// iterators; this boundary drops the execution future and returns the exceeded
+/// byte count. Only inline async reads participate: the context is installed
+/// per poll, before reads spawn IO, and restored before another task can run on
+/// the same thread.
+pub async fn abort_on_memory_limit<F: Future>(future: F) -> std::result::Result<F::Output, u64> {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let previous = READ_MEMORY_FAILURE.replace(Some(Ok(())));
+        tikv_util::defer! { READ_MEMORY_FAILURE.set(previous) }
+        let result = future.as_mut().poll(cx);
+        match READ_MEMORY_FAILURE.get() {
+            Some(Err(exceeded)) => Poll::Ready(Err(exceeded)),
+            _ => result.map(Ok),
+        }
+    })
+    .await
+}
+
+/// A synchronous block_on cannot yield to the enclosing request boundary.
+/// Keep its existing memory-wait behavior instead of stranding a pending read.
+pub(super) fn without_memory_limit_abort<T>(read: impl FnOnce() -> T) -> T {
+    let previous = READ_MEMORY_FAILURE.replace(None);
+    tikv_util::defer! { READ_MEMORY_FAILURE.set(previous) }
+    read()
+}
 
 /// One counter covers requests, downloads and backing through reader release.
 /// Retention uses a lower admission waterline, not a separate quota or pool.
@@ -115,9 +147,9 @@ impl SegmentMemoryBudget {
         self.prefetched.get(&ident).map(|entry| entry.0.clone())
     }
 
-    /// Reclaim before GET; prefetch skips if admission is unavailable. When
-    /// enabled, demand waits without holding IO permits until its caller
-    /// cancels.
+    /// Reclaim before GET; prefetch skips if admission is unavailable. Scoped
+    /// execution retries once after 50 ms before aborting; other demand readers
+    /// may wait without IO permits until their caller cancels.
     pub async fn reserve_read(
         &self,
         ident: FileSegmentIdent,
@@ -145,14 +177,16 @@ impl SegmentMemoryBudget {
             .capacity()
             .min(self.retention_limit.saturating_add(bytes));
         let acquire = || self.shared.acquire_with_limit(bytes * 2, limit);
+        let mut waited_for_memory = false;
         let (memory, cached) = loop {
             let exceeded = match acquire() {
                 Ok(guard) => break (guard, true),
                 Err(exceeded) => exceeded,
             };
-            // Serialize bounded eviction passes, including demand retries.
-            // A cancelled waiter holds no budget or eviction ownership.
-            if let Ok(_reclaim) = self.reclaim.try_lock() {
+            // Finish a bounded eviction pass before rejecting admission.
+            // Waiting for a reclaimer does not depend on readers releasing quota.
+            {
+                let _reclaim = self.reclaim.lock().await;
                 fifo.reclaim_memory(MemoryReclaim {
                     limiter: self.shared.clone(),
                     target_used: limit - bytes * 2,
@@ -171,11 +205,19 @@ impl SegmentMemoryBudget {
                 Err(exceeded) if !wait_for_memory => {
                     return Err(Error::MemoryLimitExceeded(exceeded));
                 }
-                Err(_) => {}
+                Err(exceeded) => {
+                    if waited_for_memory && READ_MEMORY_FAILURE.get().is_some() {
+                        READ_MEMORY_FAILURE.set(Some(Err(exceeded)));
+                        // The enclosing request boundary observes the failure
+                        // in this poll and drops us, releasing loading state.
+                        std::future::pending::<()>().await;
+                    }
+                }
             }
-            // Request guards and pinned readers share this counter. Recheck
-            // after either can release it, even if no cache entry was evictable.
+            // Allow short-lived quota holders to finish before scoped execution
+            // aborts. Other demand readers keep retrying until cancellation.
             sleep_async(Duration::from_millis(50)).await;
+            waited_for_memory = true;
         };
         crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
         Ok(SegmentReadReservation {
@@ -225,14 +267,10 @@ pub struct PrefetchedSegment {
 
 impl Drop for PrefetchedSegment {
     fn drop(&mut self) {
-        if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
-            self.prefetched.entry(self.ident)
-        {
-            entry.get_mut().1 -= 1;
-            if entry.get().1 == 0 {
-                entry.remove();
-            }
-        }
+        self.prefetched.remove_if_mut(&self.ident, |_, entry| {
+            entry.1 -= 1;
+            entry.1 == 0
+        });
     }
 }
 

@@ -1592,10 +1592,12 @@ Why:
   capacity >= twice the static small-queue cap, so any admitted read can fit
   its source and normalized copy. Retention leaves headroom for one configured
   segment, independent of IO concurrency.
-  Prefetch skips under pressure; admitted demand waits for quota until its
-  caller cancels it. Resource rejection must stay outside infallible SST
-  iterators. RSS pressure rejects new worker requests and bypasses retention
-  for completing downloads. Disk-backed managers ignore the RSS flag.
+  Prefetch skips under pressure. Remote Copr async execution retries admission
+  once after 50 ms, then aborts at the handler boundary on exhaustion, releasing
+  request guards and returning a retryable quota error. The read yields to that boundary
+  instead of returning an error into infallible SST iterators. Legacy synchronous
+  reads retain their quota wait. RSS pressure rejects new worker requests and
+  bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
 - SST request prefetch reserves the whole missing batch before IO and keeps
   its backing discoverable through request completion, independently of FIFO
   eviction. The shared counter charges source/copy space and backing as usual;

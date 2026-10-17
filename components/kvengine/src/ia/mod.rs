@@ -19,6 +19,7 @@ pub mod ia_auto_file;
 pub mod ia_file;
 pub mod manager;
 mod memory;
+pub use memory::abort_on_memory_limit;
 mod queue;
 pub mod transition;
 pub mod types;

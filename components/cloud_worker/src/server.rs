@@ -1042,13 +1042,13 @@ async fn handle_remote_coprocessor_internal(
         drop(mem_limiter_guard);
         tikv_util::cooperative_checkpoint().await;
         if let Err(err) = result {
-            // Strict-file-memory-quota wait timeouts surface as
-            // `Error::Other(String)` after passing through the coprocessor /
-            // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
-            // maps it to RemoteServiceUnavailable and retries with backoff.
-            // This is an expected fast-fail path, so log at warn level.
-            if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit";
+            // IA exhaustion aborts execution with MemoryQuotaExceeded; legacy
+            // strict-file-quota errors arrive as Other(String). Both return
+            // HTTP 503 for remote_dispatcher to retry with backoff.
+            if matches!(err, tikv::coprocessor::Error::MemoryQuotaExceeded)
+                || is_strict_file_memory_quota_err(&err)
+            {
+                warn!("remote coprocessor hit memory quota limit";
                     "tag" => &tag,
                     "err" => ?err,
                 );

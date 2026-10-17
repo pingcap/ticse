@@ -296,13 +296,10 @@ impl<K: Eq + Hash, V> Drop for LoadingRegistration<K, V> {
     fn drop(&mut self) {
         // Both registration and removal hold the map entry lock. Waiters count
         // as users even before they acquire the mutex, including during cancel.
-        if let Some(mut entry) = self.core.get_mut(&self.key) {
+        self.core.remove_if_mut(&self.key, |_, entry| {
             entry.users -= 1;
-            if entry.users != 0 {
-                return;
-            }
-        }
-        self.core.remove_if(&self.key, |_, entry| entry.users == 0);
+            entry.users == 0
+        });
     }
 }
 

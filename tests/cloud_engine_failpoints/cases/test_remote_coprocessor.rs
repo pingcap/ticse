@@ -1442,7 +1442,7 @@ fn test_http_worker_cancel_during_ia_read_releases_loading_state() {
 }
 
 #[test]
-fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
+fn test_http_worker_memory_exhaustion_releases_loading_state() {
     for fairness in [false, true] {
         let mut fixture = WorkerHttpFixture::with_execution(
             fairness,
@@ -1454,7 +1454,7 @@ fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
         fixture.requests[0]
             .0
             .mut_context()
-            .set_max_execution_duration_ms(1000);
+            .set_max_execution_duration_ms(30_000);
         // Fill the real shared quota only after snapshot preparation. Analyze
         // reads cold SST blocks during execution, without DAG prefetch.
         let guard = FailpointGuard::new()
@@ -1463,35 +1463,21 @@ fn test_http_worker_deadline_during_ia_read_releases_loading_state() {
                 fail::cfg("ia_memory_reserve_full", "return").unwrap();
             });
         let sync_reads = kvengine::metrics::ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
-        let timeouts = remote_cop_failures("process_timeout");
-        let threshold = fixture
-            .cluster
-            .tikv_worker_configs()
-            .values()
-            .next()
-            .unwrap()
-            .memory_upper_threshold
-            .as_memory_size() as f64
-            / 2.0;
+        let failures = remote_cop_failures("memory_limiter");
         let request = fixture.send(1);
-        must_wait(
-            || worker_gauge("tikv_worker_memory_limiter_current_used") > threshold,
-            5,
-            || "IA execution did not exhaust the shared quota".to_owned(),
-        );
         let (status, body) = fixture.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), request)
                 .await
                 .unwrap()
                 .unwrap()
         });
-        assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(String::from_utf8_lossy(&body).contains("DeadlineExceeded"));
-        assert_eq!(remote_cop_failures("process_timeout"), timeouts + 1.0);
+        assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(String::from_utf8_lossy(&body).contains("exceeding memory quota"));
+        assert_eq!(remote_cop_failures("memory_limiter"), failures + 1.0);
         must_wait(
             || worker_gauge("tikv_worker_memory_limiter_current_used") == 0.0,
             5,
-            || "timed-out memory waiter retained quota".to_owned(),
+            || "failed request retained quota".to_owned(),
         );
         drop(guard);
         fixture.requests[0]

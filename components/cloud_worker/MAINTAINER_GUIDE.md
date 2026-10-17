@@ -428,15 +428,16 @@ Behavior:
 
 ### IA prefetch (when enabled)
 
-If IA is enabled and the request is DAG:
-- The worker prefetches IA segments for the requested key ranges.
-- Cache hit ratios are tracked for observability.
-- If prefetch exceeds the request deadline,
-  the handler returns `503 Service Unavailable`.
+DAG requests discover missing SST/blob segments before execution. Memory stores
+reserve the entire batch before IO, skip it if admission fails, and retain its
+backing through request completion. Protection is capped at half the shared
+budget; it does not reserve that half while idle. RSS pressure skips new prefetch.
+Columnar background prefetch remains opportunistic and does not retain a request
+batch. Dropping either execution mode cancels its outstanding SST prefetch tasks.
 
-Rationale:
-- IA prefetch is helpful when the DFS cache misses.
-- It avoids partially executing large DAG requests.
+Cache-hit ratios are recorded. Prefetch deadline failures follow the error mapping
+below; successful prefetch reduces remote reads during execution but does not
+reserve space for additional cold segments.
 
 ### Error handling
 
