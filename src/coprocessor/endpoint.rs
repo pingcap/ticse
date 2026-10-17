@@ -30,7 +30,7 @@ use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
 };
-use futures_util::future::{join_all, try_join_all};
+use futures_util::future::join_all;
 use kvengine::{
     KvEngineConfig, SnapAccess,
     context::{IaCtx, SnapCtx},
@@ -3037,19 +3037,24 @@ fn remote_cop_exec_details(
     (exec_details_v2, scan_stats)
 }
 
+/// Prefetch missing SST segments and retain the returned guards through request
+/// execution. Memory stores skip the batch when full admission is unavailable.
 pub async fn prefetch_ia_remote_segments(
     tag: &str,
     snap_ctx: &SnapCtx,
     snap_access: &SnapAccess,
     ranges: &[coppb::KeyRange],
     deadline: Deadline,
-) -> Result<Option<f64> /* cache_hit */> {
+) -> Result<(
+    Option<f64>, // cache_hit
+    Vec<kvengine::ia::manager::PrefetchedSegment>,
+)> {
     if snap_access.is_sync() {
-        return Ok(None);
+        return Ok((None, Vec::new()));
     }
     let IaCtx::Enabled(ia_mgr, _) = &snap_ctx.ia_ctx else {
         debug_assert!(false, "IA must be enabled when snap is async");
-        return Ok(None);
+        return Ok((None, Vec::new()));
     };
     fail_point!("prefetch_ia_remote_segments_err", |action| {
         match action.as_deref() {
@@ -3075,18 +3080,27 @@ pub async fn prefetch_ia_remote_segments(
     }
 
     if segments.is_empty() {
-        return Ok(Some(1.0));
+        return Ok((Some(1.0), Vec::new()));
     }
     segments.sort();
     segments.dedup();
+    let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
+        .await
+        .map_err(|_| Error::DeadlineExceeded)?
+        .map_err(|err| -> Error { box_err!("reserve prefetch segments failed: {:?}", err) })?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let mut reservations = reservations.into_iter();
     info!("{} prefetch remote segments", tag; "segments" => ?segments);
 
     let prefetch_segments = segments.len();
     let keyspace_id = snap_access.get_keyspace_id();
     let from_ia_region = snap_access.from_ia_region();
-    let mut tasks = vec![];
+    let mut tasks = tokio::task::JoinSet::new();
     let mut inline_tasks = vec![];
     for (ident, ftype) in segments {
+        let reservation = reservations.next();
         let tag = tag.to_string();
         let mgr = ia_mgr.clone();
         let dfs = snap_ctx.dfs.clone();
@@ -3099,6 +3113,7 @@ pub async fn prefetch_ia_remote_segments(
                 deadline,
                 Some(dfs.deref()),
                 from_ia_region,
+                reservation,
             ).map_err(|err| -> Error {
                 error!("{} prefetch segment failed", tag; "ident" => %ident, "ftype" => ?ftype, "err" => ?err);
                 if let kvengine::table::Error::DeadlineExceeded(_) = err {
@@ -3120,28 +3135,37 @@ pub async fn prefetch_ia_remote_segments(
             });
         } else {
             let _enter = ia_mgr.enter_runtime();
-            tasks.push(tokio::spawn(TrackedFuture::new(task)));
+            tasks.spawn(TrackedFuture::new(task));
         }
     }
 
-    let collect = async {
+    let collect = async move {
         if snap_ctx.prepare_on_caller {
             Ok(join_all(inline_tasks).await)
         } else {
-            // Keep OFF's eager spawn and fail-fast JoinError handling.
-            try_join_all(tasks).await.map_err(|err| -> Error {
-                box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
-            })
+            // Own the spawned tasks so timeout/drop also cancels their reservations.
+            let mut results = Vec::with_capacity(tasks.len());
+            while let Some(result) = tasks.join_next().await {
+                results.push(result.map_err(|err| -> Error {
+                    box_err!("{} prefetch: join tasks failed: {:?}", tag, err)
+                })?);
+            }
+            Ok::<_, Error>(results)
         }
     };
     match timeout_at(deadline, collect).await {
         Ok(res) => {
             let res = res?;
-            res.into_iter().collect::<Result<()>>()?;
+            let retained = res
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             let cache_hit = (total_segments - prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-            Ok(Some(cache_hit))
+            Ok((Some(cache_hit), retained))
         }
         Err(_) => Err(Error::DeadlineExceeded),
     }

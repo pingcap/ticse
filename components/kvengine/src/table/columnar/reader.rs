@@ -1468,8 +1468,17 @@ async fn prefetch_ia_remote_segments_by_idents(
     for ident in idents {
         let mgr = ia_mgr.clone();
         let task = async move {
-            mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None, true)
-                .await
+            mgr.prefetch_segment(
+                ident,
+                FileType::Columnar,
+                keyspace_id,
+                deadline,
+                None,
+                true,
+                None,
+            )
+            .await
+            .map(|_| ())
         };
         tasks.push(tokio::spawn(task));
     }

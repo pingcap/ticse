@@ -948,6 +948,7 @@ async fn handle_remote_coprocessor_internal(
         let _tracker = tracker;
         tikv_util::cooperative_checkpoint().await;
         let prefetch_start = Instant::now_coarse();
+        let mut prefetched_segments = Vec::new();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
             // ON polls the DFS future inline. Dropping prefetch cancels IO
             // together with its permits, so it needs no preparation shield.
@@ -961,7 +962,8 @@ async fn handle_remote_coprocessor_internal(
             )
             .await;
             match prefetch_result {
-                Ok(cache_hit) => {
+                Ok((cache_hit, retained)) => {
+                    prefetched_segments = retained;
                     if let Some(cache_hit) = cache_hit {
                         REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM.observe(cache_hit * 100.0);
                     }
@@ -1036,6 +1038,7 @@ async fn handle_remote_coprocessor_internal(
             snap,
         )
         .await;
+        drop(prefetched_segments);
         drop(mem_limiter_guard);
         tikv_util::cooperative_checkpoint().await;
         if let Err(err) = result {

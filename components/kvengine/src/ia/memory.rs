@@ -1,8 +1,9 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
+use dashmap::DashMap;
 use tikv_util::{
     deadline::Deadline,
     memory::{MemoryLimiter, MemoryLimiterGuard},
@@ -20,6 +21,8 @@ pub struct SegmentMemoryBudget {
     shared: MemoryLimiter,
     retention_limit: u64,
     reclaim: tokio::sync::Mutex<()>,
+    prefetch_limit: MemoryLimiter,
+    prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
 }
 
 impl SegmentMemoryBudget {
@@ -34,6 +37,8 @@ impl SegmentMemoryBudget {
         let headroom = minimum.min(shared.capacity() / 2);
         Self {
             retention_limit: shared.capacity() - headroom,
+            prefetch_limit: MemoryLimiter::new(shared.capacity() / 2, None),
+            prefetched: Default::default(),
             shared,
             reclaim: tokio::sync::Mutex::new(()),
         }
@@ -43,6 +48,71 @@ impl SegmentMemoryBudget {
     /// overcommitted.
     pub fn retention_limit(&self) -> u64 {
         self.retention_limit
+    }
+
+    /// Admit the entire prefetch before IO. Protected backing is capped at half
+    /// the shared budget; source/copy space also uses the shared counter.
+    pub async fn reserve_prefetch(
+        &self,
+        idents: impl Iterator<Item = FileSegmentIdent> + Clone,
+        fifo: &S3FifoHandle,
+    ) -> Result<Option<Vec<PrefetchReservation>>> {
+        let Some(bytes) = idents
+            .clone()
+            .try_fold(0u64, |n, ident| n.checked_add(ident.size()))
+        else {
+            return Ok(None);
+        };
+        let Ok(mut protection) = self.prefetch_limit.acquire(bytes) else {
+            return Ok(None);
+        };
+        let required = bytes * 2;
+        if required > self.retention_limit {
+            return Ok(None);
+        }
+        let acquire = || {
+            self.shared
+                .acquire_with_limit(required, self.retention_limit)
+        };
+        let mut memory = match acquire() {
+            Ok(memory) => memory,
+            Err(_) => {
+                let Ok(_reclaim) = self.reclaim.try_lock() else {
+                    return Ok(None);
+                };
+                fifo.reclaim_memory(MemoryReclaim {
+                    limiter: self.shared.clone(),
+                    target_used: self.retention_limit - required,
+                    incoming: None,
+                })
+                .await?;
+                let Ok(memory) = acquire() else {
+                    return Ok(None);
+                };
+                memory
+            }
+        };
+        Ok(Some(
+            idents
+                .map(|ident| {
+                    let bytes = ident.size();
+                    crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
+                    PrefetchReservation {
+                        read: Some(SegmentReadReservation {
+                            bytes,
+                            memory: memory.split(bytes * 2),
+                            cached: true,
+                        }),
+                        protection: protection.split(bytes),
+                        prefetched: self.prefetched.clone(),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn prefetched(&self, ident: FileSegmentIdent) -> Option<Bytes> {
+        self.prefetched.get(&ident).map(|entry| entry.0.clone())
     }
 
     /// Reclaim before GET; prefetch skips if admission is unavailable. When
@@ -120,6 +190,48 @@ impl SegmentMemoryBudget {
             target_used: self.shared.used().saturating_sub(bytes),
             limiter: self.shared.clone(),
             incoming: None,
+        }
+    }
+}
+
+/// One segment's share of a batch admission. Dropping it refunds unused quota.
+pub struct PrefetchReservation {
+    pub(super) read: Option<SegmentReadReservation>,
+    protection: MemoryLimiterGuard,
+    prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+}
+
+impl PrefetchReservation {
+    pub(super) fn finish(self, ident: FileSegmentIdent, data: &Bytes) -> PrefetchedSegment {
+        self.prefetched
+            .entry(ident)
+            .and_modify(|entry| entry.1 += 1)
+            .or_insert_with(|| (data.clone(), 1));
+        PrefetchedSegment {
+            ident,
+            prefetched: self.prefetched,
+            _protection: self.protection,
+        }
+    }
+}
+
+/// Keeps a prefetched segment discoverable through FIFO eviction until the
+/// request finishes. Concurrent requests share the same backing bytes.
+pub struct PrefetchedSegment {
+    ident: FileSegmentIdent,
+    prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+    _protection: MemoryLimiterGuard,
+}
+
+impl Drop for PrefetchedSegment {
+    fn drop(&mut self) {
+        if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
+            self.prefetched.entry(self.ident)
+        {
+            entry.get_mut().1 -= 1;
+            if entry.get().1 == 0 {
+                entry.remove();
+            }
         }
     }
 }

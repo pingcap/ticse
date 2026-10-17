@@ -1596,6 +1596,12 @@ Why:
   caller cancels it. Resource rejection must stay outside infallible SST
   iterators. RSS pressure rejects new worker requests and bypasses retention
   for completing downloads. Disk-backed managers ignore the RSS flag.
+- SST request prefetch reserves the whole missing batch before IO and keeps
+  its backing discoverable through request completion, independently of FIFO
+  eviction. The shared counter charges source/copy space and backing as usual;
+  a separate admission counter caps protected prefetch at half the shared
+  budget. Insufficient quota skips the batch without waiting. Unused reservations
+  and request protection are released on cancellation as well as completion.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

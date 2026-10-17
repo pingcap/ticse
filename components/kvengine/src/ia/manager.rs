@@ -34,6 +34,7 @@ use tokio::{
 };
 use tracker::with_tls_tracker;
 
+pub use super::memory::{PrefetchReservation, PrefetchedSegment};
 use crate::{
     dfs,
     dfs::{Dfs, FileType},
@@ -127,6 +128,8 @@ pub(crate) struct ReadAt<'a> {
     need_segment_handle: bool,
     wait_for_memory: bool,
     segment_handle: Option<SegmentHandle>,
+    prefetch_reservation: Option<PrefetchReservation>,
+    prefetched_segment: Option<PrefetchedSegment>,
 }
 
 impl<'a> ReadAt<'a> {
@@ -137,6 +140,8 @@ impl<'a> ReadAt<'a> {
             need_segment_handle,
             wait_for_memory: true,
             segment_handle: None,
+            prefetch_reservation: None,
+            prefetched_segment: None,
         }
     }
 
@@ -149,6 +154,9 @@ impl<'a> ReadAt<'a> {
     }
 
     fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, seg_data: &Bytes) {
+        if let Some(reservation) = self.prefetch_reservation.take() {
+            self.prefetched_segment = Some(reservation.finish(ident, seg_data));
+        }
         let (start_off, end_off) = (self.start_off(), self.end_off());
         debug_assert!(
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
@@ -694,7 +702,7 @@ impl IaManagerCore {
         // fetched item against the latest live cap after insertion.
         self.validate_new_segment_size(ident)?;
 
-        let data = {
+        {
             let _loading_guard = self.loading_segments.get_locked(ident).await;
 
             // Check cache again. Another thread may have filled the cache.
@@ -716,6 +724,10 @@ impl IaManagerCore {
                     charge_ia_remote_read,
                     prefetch,
                     read_at.wait_for_memory,
+                    read_at
+                        .prefetch_reservation
+                        .as_mut()
+                        .and_then(|r| r.read.take()),
                 )
                 .await;
             let (data, reservation) = match remote {
@@ -725,7 +737,7 @@ impl IaManagerCore {
                 }
                 result => result?,
             };
-            match reservation {
+            let data = match reservation {
                 RemoteSegmentReservation::Memory(mut reservation) => {
                     if data.len() as u64 != ident.size() {
                         return Err(Error::InvalidFileSize);
@@ -746,10 +758,11 @@ impl IaManagerCore {
                     self.cache_segment(ident, FileSegmentData::in_memory(data.clone(), permit))?;
                     data
                 }
-            }
-        };
-
-        read_at.read_from_segment_bytes(ident, &data);
+            };
+            // Publish request protection before releasing the loading lock,
+            // even if FIFO has already evicted the ordinary cache entry.
+            read_at.read_from_segment_bytes(ident, &data);
+        }
         collect_ia_remote_read_stats.miss();
         Ok(())
     }
@@ -814,13 +827,14 @@ impl IaManagerCore {
         charge_ia_remote_read: bool,
         prefetch: bool,
         wait_for_memory: bool,
+        reserved: Option<SegmentReadReservation>,
     ) -> Result<(Bytes, RemoteSegmentReservation)> {
         if prefetch && self.memory_pressure() {
             return Err(Error::MemoryLimitExceeded(ident.size()));
         }
 
-        // Throttle before reserving remote-read memory so rate-limit waits do
-        // not hold memory admission permits.
+        // Demand reserves after throttling; batch prefetch already holds its
+        // complete admission and refunds it on cancellation or rejection.
         let remote_read_charge = if charge_ia_remote_read {
             let charge = self.io_limiter.throttle_remote_read(ident.size()).await;
             if deadline.is_some_and(|d| d.check().is_err()) {
@@ -835,7 +849,9 @@ impl IaManagerCore {
 
         // Reserve before IO; memory backing retains the charge through reader
         // release, while disk mode transfers its permit to the InMem segment.
-        let reservation = if let Some(budget) = &self.memory_budget {
+        let reservation = if let Some(reserved) = reserved {
+            RemoteSegmentReservation::Memory(reserved)
+        } else if let Some(budget) = &self.memory_budget {
             RemoteSegmentReservation::Memory(
                 budget
                     .reserve_read(ident, prefetch, deadline, &self.fifo, wait_for_memory)
@@ -982,6 +998,15 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
+        if let Some(data) = self
+            .memory_budget
+            .as_ref()
+            .and_then(|b| b.prefetched(ident))
+        {
+            read_at.read_from_segment_bytes(ident, &data);
+            self.fifo.read(ident, false)?;
+            return Ok(Some(()));
+        }
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
@@ -1027,6 +1052,10 @@ impl IaManagerCore {
     // true.
     pub fn is_segment_cached(&self, ident: FileSegmentIdent) -> bool {
         self.segments.get_segment(ident).is_some()
+            || self
+                .memory_budget
+                .as_ref()
+                .is_some_and(|budget| budget.prefetched(ident).is_some())
     }
 
     pub fn segment_cached_position(&self, ident: FileSegmentIdent) -> FileSegmentPosition {
@@ -1037,7 +1066,30 @@ impl IaManagerCore {
         }
     }
 
-    /// Prefetches one segment into the IA cache.
+    /// Reserve a complete request's prefetch before starting any downloads.
+    /// Insufficient memory skips the batch. Disk stores need no reservations.
+    pub async fn reserve_prefetch(
+        &self,
+        segments: &[(FileSegmentIdent, FileType)],
+    ) -> Result<Option<Vec<PrefetchReservation>>> {
+        let Some(budget) = &self.memory_budget else {
+            return Ok(Some(Vec::new()));
+        };
+        if !self.memory_pressure() {
+            if let Some(reservations) = budget
+                .reserve_prefetch(segments.iter().map(|s| s.0), &self.fifo)
+                .await?
+            {
+                return Ok(Some(reservations));
+            }
+        }
+        self.record_prefetch_skipped();
+        Ok(None)
+    }
+
+    /// Prefetches one segment. Retain the returned guard through request
+    /// execution when using a batch reservation, so FIFO eviction cannot cause
+    /// another remote read of this segment.
     ///
     /// When `dfs` is provided, the caller must poll this future on a runtime
     /// supported by that DFS implementation.
@@ -1049,9 +1101,11 @@ impl IaManagerCore {
         deadline: Deadline,
         dfs: Option<&dyn Dfs>,
         charge_ia_remote_read: bool,
-    ) -> Result<()> {
+        reservation: Option<PrefetchReservation>,
+    ) -> Result<Option<PrefetchedSegment>> {
         let mut buf: [u8; 0] = [];
         let mut read_at = ReadAt::new(buf.as_mut_slice(), ident.start_off, false);
+        read_at.prefetch_reservation = reservation;
         self.read_segment(
             ident,
             ftype,
@@ -1061,7 +1115,8 @@ impl IaManagerCore {
             dfs,
             charge_ia_remote_read,
         )
-        .await
+        .await?;
+        Ok(read_at.prefetched_segment)
     }
 
     /// Returns a handle for one cached or remotely loaded segment.
@@ -1722,8 +1777,78 @@ pub mod tests {
             Deadline::from_now(Duration::from_secs(5)),
             None,
             true,
+            None,
         )
         .await
+        .map(|_| ())
+    }
+
+    #[test]
+    fn test_reserved_prefetch_survives_eviction_until_last_request_finishes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let budget = MemoryLimiter::new(16, None);
+        let mgr = memory_store_manager_with_budget(&runtime, fs.clone(), budget.clone());
+        runtime.block_on(async {
+            let ident = FileSegmentIdent::new(1, 0, 1);
+            let segments = [(ident, FileType::Sst)];
+            fs.create(1, Bytes::from_static(b"x"), Options::default())
+                .await
+                .unwrap();
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let reservation = mgr
+                    .reserve_prefetch(&segments)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pop();
+                requests.push(
+                    mgr.prefetch_segment(
+                        ident,
+                        FileType::Sst,
+                        9,
+                        Deadline::from_now(Duration::from_secs(5)),
+                        None,
+                        true,
+                        reservation,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                );
+                mgr.fifo.flush_tasks().await.unwrap();
+                mgr.reclaim_memory(budget.used()).await.unwrap();
+                assert!(!mgr.segments.contains(ident));
+                // Segment discovery must not reserve download space for this hit.
+                assert!(mgr.is_segment_cached(ident));
+                assert_eq!(budget.used(), 1);
+            }
+            drop(requests.pop());
+            // Ordinary SST block reads must still find the protected backing,
+            // even though FIFO and the first request have released it.
+            let mut buf = [0];
+            let mut read = ReadAt::new(&mut buf, 0, false);
+            mgr.read_segment(ident, FileType::Sst, None, None, &mut read, None, true)
+                .await
+                .unwrap();
+            assert_eq!(buf, [b'x']);
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 1);
+            drop(requests);
+            assert_eq!(budget.used(), 0);
+            assert!(!mgr.is_segment_cached(ident));
+
+            // Batch admission fails before GET and refunds both counters.
+            let occupied = budget.acquire(15).unwrap();
+            assert!(mgr.reserve_prefetch(&segments).await.unwrap().is_none());
+            assert_eq!(budget.used(), 15);
+            drop(occupied);
+            let reservation = mgr.reserve_prefetch(&segments).await.unwrap().unwrap();
+            assert_eq!(budget.used(), 2);
+            drop(reservation);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 1);
+        });
     }
 
     #[test]
@@ -2377,6 +2502,14 @@ pub mod tests {
             let mut buf = [0; 64];
             let mut read_at = ReadAt::new(if prefetch { &mut [] } else { &mut buf }, 0, false);
             for cancelled in 0..16 {
+                if prefetch && bounded_memory_store {
+                    read_at.prefetch_reservation = mgr
+                        .reserve_prefetch(&[(ident, FileType::Sst)])
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .pop();
+                }
                 let mut read = Box::pin(mgr.read_segment(
                     ident,
                     FileType::Sst,
@@ -2403,6 +2536,9 @@ pub mod tests {
                 } else {
                     drop(read);
                 }
+                // The real prefetch future owns ReadAt and drops its remaining
+                // protection when cancelled; the DFS task still owns the bytes.
+                drop(read_at.prefetch_reservation.take());
 
                 assert_eq!(mgr.core.dfs_concurrency.available_permits(), 0);
                 assert_eq!(
