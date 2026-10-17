@@ -1134,20 +1134,6 @@ fn test_txn_file_pessimistic_prewrite_do_check_amends_missing_lock(#[case] scan_
 fn test_txn_file_extra_cf_conflict_boundaries(
     #[case] scan_mode: &str,
     #[case] action: Option<PrewriteRequestPessimisticAction>,
-    #[values(
-        "older",
-        "equal",
-        "between",
-        "equal_for_update",
-        "rollback",
-        "greatest",
-        "secondary",
-        "unrelated",
-        "below_region",
-        "at_region_end",
-        "persisted_l0"
-    )]
-    boundary: &str,
 ) {
     let (temp_dir, mut oss, dfs_config) = prepare_dfs("txn-file-extra-cf-boundary");
     let node_ids = alloc_node_id_vec(1);
@@ -1168,196 +1154,253 @@ fn test_txn_file_extra_cf_conflict_boundaries(
     });
     client.split_keyspace(KEYSPACE_ID);
     let gen_key = generate_keyspace_key(KEYSPACE_ID);
-    let bounded = matches!(boundary, "below_region" | "at_region_end");
-    if bounded {
-        client.try_split(&gen_key(2), 5).unwrap();
-        client.try_split(&gen_key(4), 5).unwrap();
-    }
-    let primary = gen_key(2);
-    let (region_id, ctx, kv_client) = prepare_region_ctx(&mut client, &primary);
-    let file_keys = match boundary {
-        "below_region" | "at_region_end" => vec![0, 2, 3, 4, 6],
-        "unrelated" => vec![2, 4],
-        _ => vec![2, 3, 4],
-    };
-    let active_keys = file_keys
-        .iter()
-        .copied()
-        .filter(|index| !bounded || (2..4).contains(index))
-        .collect::<Vec<_>>();
     let check_ts = match action {
         Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck) => 25,
         _ => 15,
     };
-    let (lock_index, lock_start, lock_commit) = match boundary {
-        "older" => (2, 10, check_ts - 1),
-        "equal" => (2, 10, check_ts),
-        "equal_for_update" => (2, 10, 25),
-        "rollback" => (2, 20, 0),
-        "greatest" => (4, 10, 30),
-        "secondary" => (3, 10, 30),
-        "unrelated" => (3, 10, 30),
-        "below_region" => (0, 10, 30),
-        "at_region_end" => (4, 10, 30),
-        "persisted_l0" => (2, 10, 30),
-        "between" => (2, 10, 20),
-        other => panic!("unsupported boundary: {}", other),
-    };
-    let lock_key = gen_key(lock_index);
-    let expect_conflict = lock_commit > check_ts && active_keys.contains(&lock_index);
+    // Boundary, file key indices, lock key index, lock start TS,
+    // lock commit TS (0 = rollback), expected conflict.
+    let cases = [
+        ("older", &[2, 3, 4][..], 2, 10, check_ts - 1, false),
+        ("equal", &[2, 3, 4], 2, 10, check_ts, false),
+        ("between", &[2, 3, 4], 2, 10, 20, check_ts == 15),
+        ("equal_for_update", &[2, 3, 4], 2, 10, 25, check_ts == 15),
+        ("rollback", &[2, 3, 4], 2, 20, 0, false),
+        ("greatest", &[2, 3, 4], 4, 10, 30, true),
+        ("secondary", &[2, 3, 4], 3, 10, 30, true),
+        ("unrelated", &[2, 4], 3, 10, 30, false),
+        ("below_region", &[0, 2, 3, 4, 6], 0, 10, 30, false),
+        ("at_region_end", &[0, 2, 3, 4, 6], 4, 10, 30, false),
+        ("persisted_l0", &[2, 3, 4], 2, 10, 30, true),
+    ];
 
-    // Given a real file, including out-of-region entries for bounded requests,
-    // constructed before the ordinary lock-only transaction finishes.
-    let mutations = block_on(TxnMutations::build(
-        file_keys
-            .iter()
-            .map(|&index| Mutation {
-                op: kvrpcpb::Op::Put,
-                key: Bytes::from(gen_key(index)),
-                value: Bytes::from_static(b"boundary-value"),
-                ..Default::default()
-            })
-            .collect(),
-        vec![
-            action.unwrap_or(PrewriteRequestPessimisticAction::SkipPessimisticCheck);
-            file_keys.len()
-        ],
-        TxnWriteMethod::FileBased,
-        client.txn_file_helper(),
-    ))
-    .unwrap();
-    let mut file_req = build_txn_file_prewrite_req(ctx.clone(), primary.clone(), 15, vec![]);
-    mutations.set_prewrite_req(&mut file_req);
-    file_req.set_for_update_ts(if action.is_some() { 25 } else { 0 });
-    assert!(file_req.get_mutations().is_empty());
-    assert_eq!(file_req.get_txn_file_chunks().len(), 1);
-    let (_, lock_ctx, lock_client) = prepare_region_ctx(&mut client, &lock_key);
-    let mut lock_req =
-        build_txn_file_prewrite_req(lock_ctx.clone(), lock_key.clone(), lock_start, vec![]);
-    TxnMutations::from_normal(vec![Mutation {
-        op: kvrpcpb::Op::Lock,
-        key: Bytes::from(lock_key.clone()),
-        ..Default::default()
-    }])
-    .set_prewrite_req(&mut lock_req);
-    let resp = lock_client.kv_prewrite(&lock_req).unwrap();
-    assert!(
-        !resp.has_region_error() && resp.get_errors().is_empty(),
-        "{:?}",
-        resp
-    );
-    if lock_commit == 0 {
-        let mut req = BatchRollbackRequest::new();
-        req.set_context(lock_ctx);
-        req.set_start_version(lock_start);
-        req.set_keys(vec![lock_key.clone()].into());
-        let resp = lock_client.kv_batch_rollback(&req).unwrap();
-        assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
-    } else {
-        let mut req = CommitRequest::new();
-        req.set_context(lock_ctx);
-        req.set_start_version(lock_start);
-        req.set_commit_version(lock_commit);
-        req.set_keys(vec![lock_key.clone()].into());
-        let resp = lock_client.kv_commit(&req).unwrap();
-        assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
-    }
-    if boundary == "persisted_l0" {
-        cluster.flush_memtable(region_id).unwrap();
-        assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
-    }
-    let mvcc = client.kv_get_mvcc_by_key(&lock_key).unwrap().unwrap();
-    assert!(!mvcc.has_lock(), "{:?}", mvcc);
-    assert_eq!(mvcc.get_writes().len(), 1, "{mvcc:?}");
-    let status = &mvcc.get_writes()[0];
-    assert_eq!(status.start_ts, lock_start);
-    assert_eq!(
-        status.commit_ts,
-        if lock_commit == 0 {
-            lock_start
-        } else {
-            lock_commit
-        }
-    );
-    assert_eq!(
-        status.get_type(),
-        if lock_commit == 0 {
-            kvrpcpb::Op::Rollback
-        } else {
-            kvrpcpb::Op::Lock
-        }
-    );
-    assert_eq!(client.get_key_version(&lock_key, 40).unwrap(), None);
-    let control_abort = if expect_conflict
-        && action == Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+    for (case_index, (boundary, file_keys, lock_index, lock_start, lock_commit, expect_conflict)) in
+        cases.iter().copied().enumerate()
     {
-        let mut control = build_txn_file_prewrite_req(ctx.clone(), primary.clone(), 15, vec![]);
-        control.set_for_update_ts(25);
+        // Use separate keys and transaction timestamps so earlier cases cannot affect
+        // later ones.
+        let gen_case_key = |index| gen_key(case_index * 10 + index);
+        let ts_offset = u64::try_from(case_index).unwrap() * 100;
+        let start_ts = 15 + ts_offset;
+        let lock_start = lock_start + ts_offset;
+        let lock_commit = if lock_commit == 0 {
+            0
+        } else {
+            lock_commit + ts_offset
+        };
+        let bounded = matches!(boundary, "below_region" | "at_region_end");
+        if bounded {
+            client.try_split(&gen_case_key(2), 5).unwrap();
+            client.try_split(&gen_case_key(4), 5).unwrap();
+        }
+        let primary = gen_case_key(2);
+        let (region_id, ctx, kv_client) = prepare_region_ctx(&mut client, &primary);
+        let active_keys = file_keys
+            .iter()
+            .copied()
+            .filter(|index| !bounded || (2..4).contains(index))
+            .collect::<Vec<_>>();
+        let lock_key = gen_case_key(lock_index);
+
+        // Given a real file, including out-of-region entries for bounded requests,
+        // constructed before the ordinary lock-only transaction finishes.
+        let mutations = block_on(TxnMutations::build(
+            file_keys
+                .iter()
+                .map(|&index| Mutation {
+                    op: kvrpcpb::Op::Put,
+                    key: Bytes::from(gen_case_key(index)),
+                    value: Bytes::from_static(b"boundary-value"),
+                    ..Default::default()
+                })
+                .collect(),
+            vec![
+                action.unwrap_or(PrewriteRequestPessimisticAction::SkipPessimisticCheck);
+                file_keys.len()
+            ],
+            TxnWriteMethod::FileBased,
+            client.txn_file_helper(),
+        ))
+        .unwrap();
+        let mut file_req =
+            build_txn_file_prewrite_req(ctx.clone(), primary.clone(), start_ts, vec![]);
+        mutations.set_prewrite_req(&mut file_req);
+        file_req.set_for_update_ts(if action.is_some() { start_ts + 10 } else { 0 });
+        assert!(file_req.get_mutations().is_empty());
+        assert_eq!(file_req.get_txn_file_chunks().len(), 1);
+        let (_, lock_ctx, lock_client) = prepare_region_ctx(&mut client, &lock_key);
+        let mut lock_req =
+            build_txn_file_prewrite_req(lock_ctx.clone(), lock_key.clone(), lock_start, vec![]);
         TxnMutations::from_normal(vec![Mutation {
-            op: kvrpcpb::Op::Put,
+            op: kvrpcpb::Op::Lock,
             key: Bytes::from(lock_key.clone()),
-            value: Bytes::from_static(b"boundary-value"),
             ..Default::default()
         }])
-        .set_prewrite_req(&mut control);
-        control
-            .set_pessimistic_actions(vec![PrewriteRequestPessimisticAction::SkipPessimisticCheck]);
-        let control_resp = kv_client.kv_prewrite(&control).unwrap();
-        assert!(!control_resp.has_region_error(), "{:?}", control_resp);
-        assert_eq!(control_resp.get_errors().len(), 1, "{:?}", control_resp);
-        Some(control_resp.get_errors()[0].get_abort().to_owned())
-    } else {
-        None
-    };
-
-    // When sending one direct file prewrite, never retry its result.
-    let resp = kv_client.kv_prewrite(&file_req).unwrap();
-    assert!(!resp.has_region_error(), "{:?}", resp);
-    let accepted = resp.get_errors().is_empty();
-    if accepted {
-        if expect_conflict {
+        .set_prewrite_req(&mut lock_req);
+        let resp = lock_client.kv_prewrite(&lock_req).unwrap();
+        assert!(
+            !resp.has_region_error() && resp.get_errors().is_empty(),
+            "{:?}",
+            resp
+        );
+        if lock_commit == 0 {
             let mut req = BatchRollbackRequest::new();
-            req.set_context(ctx.clone());
-            req.set_start_version(15);
-            req.set_is_txn_file(true);
-            let cleanup = kv_client.kv_batch_rollback(&req).unwrap();
-            assert!(
-                !cleanup.has_region_error() && !cleanup.has_error(),
-                "{:?}",
-                cleanup
-            );
+            req.set_context(lock_ctx);
+            req.set_start_version(lock_start);
+            req.set_keys(vec![lock_key.clone()].into());
+            let resp = lock_client.kv_batch_rollback(&req).unwrap();
+            assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
         } else {
             let mut req = CommitRequest::new();
-            req.set_context(ctx.clone());
-            req.set_start_version(15);
-            req.set_commit_version(35);
-            req.set_is_txn_file(true);
-            let commit = kv_client.kv_commit(&req).unwrap();
-            assert!(
-                !commit.has_region_error() && !commit.has_error(),
-                "{:?}",
-                commit
-            );
+            req.set_context(lock_ctx);
+            req.set_start_version(lock_start);
+            req.set_commit_version(lock_commit);
+            req.set_keys(vec![lock_key.clone()].into());
+            let resp = lock_client.kv_commit(&req).unwrap();
+            assert!(!resp.has_region_error() && !resp.has_error(), "{:?}", resp);
         }
-    }
-
-    // Then read through the live cluster and check every physical file key,
-    // including excluded entries, before stopping all test-owned resources.
-    assert!(
-        cluster
-            .get_snap(node_ids[0], &primary)
-            .get_lock_txn_file(15)
-            .is_none()
-    );
-    for index in file_keys {
-        let key = gen_key(index);
-        let expected = if accepted && !expect_conflict && active_keys.contains(&index) {
-            Some(b"boundary-value".to_vec())
+        if boundary == "persisted_l0" {
+            cluster.flush_memtable(region_id).unwrap();
+            assert!(cluster.wait_for_memtable_flushed(region_id, Duration::from_secs(10)));
+        }
+        let mvcc = client.kv_get_mvcc_by_key(&lock_key).unwrap().unwrap();
+        assert!(!mvcc.has_lock(), "{:?}", mvcc);
+        assert_eq!(mvcc.get_writes().len(), 1, "{mvcc:?}");
+        let status = &mvcc.get_writes()[0];
+        assert_eq!(status.start_ts, lock_start);
+        assert_eq!(
+            status.commit_ts,
+            if lock_commit == 0 {
+                lock_start
+            } else {
+                lock_commit
+            }
+        );
+        assert_eq!(
+            status.get_type(),
+            if lock_commit == 0 {
+                kvrpcpb::Op::Rollback
+            } else {
+                kvrpcpb::Op::Lock
+            }
+        );
+        assert_eq!(
+            client.get_key_version(&lock_key, start_ts + 25).unwrap(),
+            None
+        );
+        let control_abort = if expect_conflict
+            && action == Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck)
+        {
+            let mut control =
+                build_txn_file_prewrite_req(ctx.clone(), primary.clone(), start_ts, vec![]);
+            control.set_for_update_ts(start_ts + 10);
+            TxnMutations::from_normal(vec![Mutation {
+                op: kvrpcpb::Op::Put,
+                key: Bytes::from(lock_key.clone()),
+                value: Bytes::from_static(b"boundary-value"),
+                ..Default::default()
+            }])
+            .set_prewrite_req(&mut control);
+            control.set_pessimistic_actions(vec![
+                PrewriteRequestPessimisticAction::SkipPessimisticCheck,
+            ]);
+            let control_resp = kv_client.kv_prewrite(&control).unwrap();
+            assert!(!control_resp.has_region_error(), "{:?}", control_resp);
+            assert_eq!(control_resp.get_errors().len(), 1, "{:?}", control_resp);
+            Some(control_resp.get_errors()[0].get_abort().to_owned())
         } else {
             None
         };
-        assert_eq!(client.get_key_version(&key, 40).unwrap(), expected);
-        assert!(!client.kv_get_mvcc_by_key(&key).unwrap().unwrap().has_lock());
+
+        // When sending one direct file prewrite, never retry its result.
+        let resp = kv_client.kv_prewrite(&file_req).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        let accepted = resp.get_errors().is_empty();
+        if accepted {
+            if expect_conflict {
+                let mut req = BatchRollbackRequest::new();
+                req.set_context(ctx.clone());
+                req.set_start_version(start_ts);
+                req.set_is_txn_file(true);
+                let cleanup = kv_client.kv_batch_rollback(&req).unwrap();
+                assert!(
+                    !cleanup.has_region_error() && !cleanup.has_error(),
+                    "{:?}",
+                    cleanup
+                );
+            } else {
+                let mut req = CommitRequest::new();
+                req.set_context(ctx.clone());
+                req.set_start_version(start_ts);
+                req.set_commit_version(start_ts + 20);
+                req.set_is_txn_file(true);
+                let commit = kv_client.kv_commit(&req).unwrap();
+                assert!(
+                    !commit.has_region_error() && !commit.has_error(),
+                    "{:?}",
+                    commit
+                );
+            }
+        }
+
+        // Then read through the live cluster and check every physical file key,
+        // including excluded entries, before stopping all test-owned resources.
+        assert!(
+            cluster
+                .get_snap(node_ids[0], &primary)
+                .get_lock_txn_file(start_ts)
+                .is_none()
+        );
+        for &index in file_keys {
+            let key = gen_case_key(index);
+            let expected = if accepted && !expect_conflict && active_keys.contains(&index) {
+                Some(b"boundary-value".to_vec())
+            } else {
+                None
+            };
+            assert_eq!(
+                client.get_key_version(&key, start_ts + 25).unwrap(),
+                expected,
+                "{boundary}"
+            );
+            assert!(!client.kv_get_mvcc_by_key(&key).unwrap().unwrap().has_lock());
+        }
+        assert_eq!(
+            accepted, !expect_conflict,
+            "{boundary}, {action:?}, {scan_mode}: {resp:?}"
+        );
+        if expect_conflict {
+            assert_eq!(resp.get_errors().len(), 1, "{resp:?}");
+            let error = &resp.get_errors()[0];
+            match action {
+                Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck) => {
+                    assert!(
+                        error.get_abort().contains("PessimisticLockNotFound"),
+                        "{:?}",
+                        error
+                    );
+                    assert_eq!(Some(error.get_abort()), control_abort.as_deref());
+                    assert!(!error.has_conflict(), "{:?}", error);
+                }
+                None | Some(PrewriteRequestPessimisticAction::DoConstraintCheck) => {
+                    assert!(error.has_conflict(), "{:?}", error);
+                    let conflict = error.get_conflict();
+                    assert_eq!(conflict.get_key(), lock_key);
+                    assert_eq!(conflict.get_primary(), primary);
+                    assert_eq!(conflict.start_ts, start_ts);
+                    assert_eq!(conflict.conflict_ts, lock_start);
+                    assert_eq!(conflict.conflict_commit_ts, lock_commit);
+                    assert_eq!(
+                        conflict.get_reason(),
+                        match action {
+                            None => kvrpcpb::WriteConflictReason::Optimistic,
+                            Some(_) => kvrpcpb::WriteConflictReason::NotLockedKeyConflict,
+                        }
+                    );
+                }
+                other => panic!("unsupported boundary action: {:?}", other),
+            }
+        }
     }
     cluster.stop();
     oss.shutdown();
@@ -1367,42 +1410,6 @@ fn test_txn_file_extra_cf_conflict_boundaries(
     let dfs_path = temp_dir.path().to_owned();
     drop(temp_dir);
     assert!(!dfs_path.exists());
-    assert_eq!(
-        accepted, !expect_conflict,
-        "{boundary}, {action:?}, {scan_mode}: {resp:?}"
-    );
-    if expect_conflict {
-        assert_eq!(resp.get_errors().len(), 1, "{resp:?}");
-        let error = &resp.get_errors()[0];
-        match action {
-            Some(PrewriteRequestPessimisticAction::SkipPessimisticCheck) => {
-                assert!(
-                    error.get_abort().contains("PessimisticLockNotFound"),
-                    "{:?}",
-                    error
-                );
-                assert_eq!(Some(error.get_abort()), control_abort.as_deref());
-                assert!(!error.has_conflict(), "{:?}", error);
-            }
-            None | Some(PrewriteRequestPessimisticAction::DoConstraintCheck) => {
-                assert!(error.has_conflict(), "{:?}", error);
-                let conflict = error.get_conflict();
-                assert_eq!(conflict.get_key(), lock_key);
-                assert_eq!(conflict.get_primary(), primary);
-                assert_eq!(conflict.start_ts, 15);
-                assert_eq!(conflict.conflict_ts, lock_start);
-                assert_eq!(conflict.conflict_commit_ts, lock_commit);
-                assert_eq!(
-                    conflict.get_reason(),
-                    match action {
-                        None => kvrpcpb::WriteConflictReason::Optimistic,
-                        Some(_) => kvrpcpb::WriteConflictReason::NotLockedKeyConflict,
-                    }
-                );
-            }
-            other => panic!("unsupported boundary action: {:?}", other),
-        }
-    }
 }
 
 fn check_txn_file_committed_lock_conflict(
