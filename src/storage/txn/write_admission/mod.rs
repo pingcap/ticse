@@ -6,6 +6,7 @@
 pub(super) mod budget;
 pub(super) mod controller;
 mod metrics;
+mod recovery;
 
 use std::{
     sync::{
@@ -296,6 +297,7 @@ impl<T> Admission<T> {
         let before = (controller.state, controller.rate);
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
         let mut pressure = observation.pressure;
+        pressure.store_lsm_ratio = observation.store_lsm_ratio;
         if controller.io_budget.is_some() {
             pressure.lsm.health = match observation.store_lsm_ratio {
                 Some(ratio) if ratio >= 1.0 => Health::Pressured,
@@ -427,6 +429,7 @@ impl Sampler {
         };
         let mut observation = Observation {
             pressure: Pressure {
+                store_lsm_ratio: None,
                 wal: unknown,
                 apply: unknown,
                 lsm: Sample {

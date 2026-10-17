@@ -297,6 +297,16 @@ lazy_static! {
     static ref IO_REASON: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_io_reason", "Most recent Raft IO diagnostic event (one-hot); use io_budget decision_health for current pressure", &["reason"]
     ).unwrap();
+    static ref RECOVERY: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_recovery",
+        "LSM-guarded upward probe validation; cost rates, ratios, seconds and cumulative event gauges by kind",
+        &["kind"]
+    ).unwrap();
+    static ref RECOVERY_BLOCK: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_recovery_blocked",
+        "Current upward recovery gate, one-hot bounded reason",
+        &["reason"]
+    ).unwrap();
     static ref DYNAMIC_FEEDBACK: GaugeVec = register_gauge_vec!(
         "tikv_storage_write_admission_dynamic_feedback", "Unified Store rate feedback: active cut cause and domain health (unknown=-1, healthy=0, hold=0.5, pressured=1)", &["domain", "kind"]
     ).unwrap();
@@ -622,6 +632,22 @@ pub fn record_io<T>(
         IO_REASON
             .with_label_values(&[reason])
             .set(if budget.reason == reason { 1.0 } else { 0.0 });
+    }
+    for (kind, value) in c.recovery.status(now) {
+        RECOVERY.with_label_values(&[kind]).set(value);
+    }
+    let (point, epoch, valid) = c.recovery_history_status();
+    for (kind, value) in [
+        ("historical_rate", point.unwrap_or(f64::NAN)),
+        ("historical_epoch", epoch as f64),
+        ("historical_valid", f64::from(valid)),
+    ] {
+        RECOVERY.with_label_values(&[kind]).set(value);
+    }
+    for block in super::recovery::Block::ALL {
+        RECOVERY_BLOCK
+            .with_label_values(&[block.label()])
+            .set(f64::from(c.recovery.blocked == block));
     }
     let (causes, health) = c.dynamic_feedback_status();
     for (domain, bit, state) in [

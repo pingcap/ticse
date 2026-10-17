@@ -201,12 +201,23 @@ floor without a growing queue must not trigger repeated blind cuts.
 
 IO-origin recovery requires old work retired, fresh low persist/queue/live
 latency for about five seconds, and at least three windows of genuinely
-rate-constrained demand. LSM/apply-only recovery can return toward a previously
-validated healthy work point after fresh relief for about two seconds, retired
-old work, no new IO backlog, and constrained executable demand. It must not
-borrow this faster path past a still-active IO cause. Unused private guarantee
-does not make a saturated elastic lane look idle. The historical work point is
-evidence for recovery, not another budget.
+rate-constrained demand. Apply-only recovery retains the stricter IO health
+checks; its historical work point is a recovery hint, not another budget.
+
+After Store LSM has reduced R, bounded upward probes use the periodic-demand
+and small-queue checks below, independently of request-level tenant activation
+or a missing historical work point. Each increase still requires fresh healthy
+Apply and detailed IO observations and retirement of pre-action grants and Raft
+work. It waits at least 20 seconds and two new LSM epochs after the previous
+rate action. The latest three Store usage/soft-limit ratios, plus positive
+endpoint growth projected over the next 20 seconds, must stay at or below 0.8.
+This conservative headroom allows for collector lag and already-admitted writes;
+it does not convert admission cost into memtable bytes or establish a hard
+memory bound. This slow-source gate remains armed after the cut cause clears.
+Each accepted probe raises R by 5%, then validates the slow source again before
+another increase. A cut or mode switch interrupts outstanding probe validation;
+Off/DryRun time cannot validate a probe. Existing downward votes, thresholds and
+multipliers are unchanged.
 
 A bounded upward probe, including recovery from an IO-only cut, recognizes
 periodic batches whose elastic grants use at least 95% of their available rate
@@ -217,7 +228,7 @@ and five seconds without pressure or stall. Queue growth is treated as a small
 oscillation only while its one-second mean stays within 64 KiB and its live
 size within 256 KiB.
 Every rate change resets the evidence clocks. Raw queue growth still votes for
-pressure cuts, while LSM/apply and mixed-cause recovery keep the stricter
+pressure cuts, while Apply-origin recovery keeps the stricter
 queue-growth and demand checks.
 
 WAL/apply observers are Store-wide and see followers and background work, although

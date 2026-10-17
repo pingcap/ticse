@@ -95,6 +95,8 @@ pub struct Sample {
 /// WAL/apply are live fast observations; LSM comes from the engine collector.
 #[derive(Clone, Copy, Debug)]
 pub struct Pressure {
+    /// Store memtable usage divided by its soft limit, from the LSM epoch.
+    pub store_lsm_ratio: Option<f64>,
     pub wal: Sample,
     pub apply: Sample,
     pub lsm: Sample,
@@ -336,6 +338,7 @@ pub struct Controller<T> {
     token_bound: bool,
     dynamic_causes: u8,
     dynamic_health: [Health; 3],
+    pub recovery: super::recovery::Recovery,
     validated_rate: Option<f64>,
     validated_active_set_epoch: u64,
     bootstrap_completed: bool,
@@ -385,6 +388,7 @@ impl<T> Controller<T> {
             token_bound: false,
             dynamic_causes: 0,
             dynamic_health: [Health::Unknown; 3],
+            recovery: super::recovery::Recovery::new(now),
             validated_rate: None,
             validated_active_set_epoch: 0,
             bootstrap_completed: false,
@@ -464,6 +468,7 @@ impl<T> Controller<T> {
         debug_assert!(self.requests.is_empty() && self.inflight_count == 0);
         self.rate = Some(config.initial_rate);
         self.io_budget = Some(Budget::new(config, now));
+        self.recovery = super::recovery::Recovery::new(now);
         self.validated_rate = None;
         self.validated_active_set_epoch = 0;
         self.state = State::Open;
@@ -594,6 +599,7 @@ impl<T> Controller<T> {
         }
         self.refill(now);
         self.mode = mode;
+        self.recovery.mode_changed(now);
         self.budget_epoch += 1;
         if self.io_budget.is_some() {
             // A mode switch cannot replace a previously reduced finite Store
@@ -638,6 +644,17 @@ impl<T> Controller<T> {
 
     pub fn dynamic_feedback_status(&self) -> (u8, [Health; 3]) {
         (self.dynamic_causes, self.dynamic_health)
+    }
+
+    /// Historical strict-recovery point and its request-activation epoch.
+    /// LSM-guarded probes do not require this frequently invalidated point.
+    pub fn recovery_history_status(&self) -> (Option<f64>, u64, bool) {
+        let valid = self.validated_rate.is_some()
+            && self
+                .io_budget
+                .as_ref()
+                .is_some_and(|budget| budget.active_set_epoch() == self.validated_active_set_epoch);
+        (self.validated_rate, self.validated_active_set_epoch, valid)
     }
 
     /// The currently token-blocked head, if any. Its age measures the
@@ -1360,6 +1377,8 @@ impl<T> Controller<T> {
             return;
         }
 
+        self.recovery
+            .observe(pressure.lsm, pressure.store_lsm_ratio, now);
         let drained = self
             .inflight_grants
             .first()
@@ -1466,6 +1485,7 @@ impl<T> Controller<T> {
                 if causes & IO_CAUSE != 0 {
                     self.validated_rate = None;
                 }
+                self.recovery.cut(safety_causes & LSM_CAUSE != 0, now);
                 self.last_adjust = now;
                 self.healthy_since = None;
                 self.action_grant_watermark = self.next_grant_id;
@@ -1489,9 +1509,22 @@ impl<T> Controller<T> {
         let io_healthy = health[0] == Health::Healthy && !lane_paused;
         let has_io_cause = self.dynamic_causes & IO_CAUSE != 0;
         let exploring = self.dynamic_causes == 0;
-        let probing_io = exploring || self.dynamic_causes == IO_CAUSE;
+        // Once LSM has regulated this Store, bounded IO probes also require
+        // slow-source validation after every increase, even after causes clear.
+        let guarded_recovery = self.recovery.enabled;
+        let probing_io = exploring
+            || self.dynamic_causes == IO_CAUSE
+            || (guarded_recovery && self.dynamic_causes & APPLY_CAUSE == 0);
+        self.recovery.blocked = if self.memory_pressure {
+            super::recovery::Block::Memory
+        } else if health[1] != Health::Healthy {
+            super::recovery::Block::Apply
+        } else {
+            super::recovery::Block::Io
+        };
         let eligible_health = !lane_paused
             && safety_healthy
+            && (!guarded_recovery || detailed_io)
             && if probing_io && detailed_io {
                 // Tiny physical queue oscillations can hold strict recovery
                 // forever under periodic batches. The independent probe gate
@@ -1521,13 +1554,29 @@ impl<T> Controller<T> {
         }
         if now.saturating_duration_since(self.last_adjust) < ADJUST_INTERVAL || !binding || !drained
         {
+            self.recovery.blocked = if !drained {
+                super::recovery::Block::OldGrants
+            } else if !binding {
+                super::recovery::Block::NoDemand
+            } else {
+                super::recovery::Block::Settling
+            };
             return;
+        }
+
+        if guarded_recovery {
+            let gate = self.recovery.gate(now);
+            self.recovery.blocked = gate;
+            if gate != super::recovery::Block::Ready {
+                return;
+            }
         }
 
         let historical = self.validated_rate.filter(|_| {
             self.validated_active_set_epoch == self.io_budget.as_ref().unwrap().active_set_epoch()
         });
-        let safety_recovery = !has_io_cause
+        let safety_recovery = !guarded_recovery
+            && !has_io_cause
             && self.dynamic_causes != 0
             && healthy_for >= HEALTHY_WINDOW
             && io_decision.queue_stable
@@ -1540,6 +1589,7 @@ impl<T> Controller<T> {
         };
         let io_recovery = healthy_for >= Duration::from_secs(5) && io_recovery;
         if !safety_recovery && !io_recovery {
+            self.recovery.blocked = super::recovery::Block::Confirming;
             return;
         }
         let next = (rate * (1.0 + INCREASE)).min((1u64 << 53) as f64);
@@ -1550,6 +1600,10 @@ impl<T> Controller<T> {
         };
         if next <= rate {
             return;
+        }
+        if guarded_recovery {
+            self.recovery.confirm(rate);
+            self.recovery.probe(rate, next, now);
         }
         self.rate = Some(next);
         self.reason = if safety_recovery {
@@ -2024,6 +2078,37 @@ mod tests {
         assert!(!decision.binding);
         assert_eq!(c.rate, Some(1_600.0));
         assert_eq!(c.dynamic_causes, IO_CAUSE | LSM_CAUSE);
+    }
+
+    #[test]
+    fn test_lsm_recovery_probes_with_periodic_demand_and_tenant_churn() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.dynamic_causes = LSM_CAUSE;
+        c.state = State::Regulated;
+        c.rate = Some(1_600.0);
+        c.allocate_io(now);
+        c.recovery.cut(true, now);
+        for second in 1..=45 {
+            // Request-level idle/reactivation must not invalidate recovery.
+            let at = now + Duration::from_secs(second - 1);
+            c.io_budget.as_mut().unwrap().set_active(1, false, at);
+            c.io_budget.as_mut().unwrap().set_active(1, true, at);
+            let queued = if second % 2 == 0 {
+                32 * 1024
+            } else {
+                16 * 1024
+            };
+            feedback_window(&mut c, now, second, 100, queued, 100, 0.99);
+            if second < 20 {
+                assert_eq!(c.rate, Some(1_600.0));
+            }
+        }
+        assert!(c.rate.unwrap() >= 1_680.0);
+        assert!(c.rate.unwrap() <= 1_764.0);
+        assert_eq!(c.recovery.attempts, 2);
+        assert_eq!(c.recovery.confirmed, 1);
+        assert_eq!(c.recovery.interrupted, 0);
     }
 
     #[test]
@@ -2574,6 +2659,7 @@ mod tests {
             health: Health::Healthy,
         };
         Pressure {
+            store_lsm_ratio: Some(if lsm == Health::Pressured { 1.1 } else { 0.5 }),
             wal: sample,
             apply: sample,
             lsm: Sample {
