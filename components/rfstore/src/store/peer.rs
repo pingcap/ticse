@@ -1688,7 +1688,29 @@ impl Peer {
             }
         }
         let pre_commit_index = self.raft_group.raft.raft_log.committed;
+        let snapshot_ack = (self.is_leader()
+            && m.get_msg_type() == MessageType::MsgAppendResponse
+            && !m.get_reject()
+            && m.get_term() == self.term()
+            && self.get_store().engines.kv.get_dfs().immutable_gc_enabled())
+        .then_some((m.get_from(), m.get_index()));
         self.raft_group.step(m)?;
+        if let Some((from, index)) = snapshot_ack {
+            if self
+                .raft_group
+                .raft
+                .prs()
+                .get(from)
+                .is_some_and(|p| p.matched >= index)
+            {
+                super::file_refs::release_recovery_snapshots(
+                    &self.get_store().engines.raft,
+                    self.region_id,
+                    from,
+                    index,
+                )?;
+            }
+        }
         self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
     }
@@ -3309,6 +3331,9 @@ impl PreprocessRef<'_> {
                     PeerState::Normal,
                     None,
                 );
+                if let Some(adoptions) = ctx.dfs_file_adoptions.as_deref_mut() {
+                    adoptions.push(new_meta.to_change_set());
+                }
                 write_engine_meta(ctx.raft_wb, new_peer_id, new_meta);
                 let region_version = new_region.get_region_epoch().get_version();
                 let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
@@ -3353,6 +3378,9 @@ impl PreprocessRef<'_> {
             merge_state,
         );
         // NOTE: We write the whole meta here in case of corner case.
+        if let Some(adoptions) = ctx.dfs_file_adoptions.as_deref_mut() {
+            adoptions.push(new_meta.to_change_set());
+        }
         write_engine_meta(ctx.raft_wb, self.peer_id(), new_meta);
         // The raft state key changed when region version change, we need to set it
         // here. We handle committed entries before update peer storage's raft
@@ -6111,6 +6139,9 @@ pub struct PreprocessContext<'a> {
     pub store_id: u64,
     pub raft: &'a rfengine::RfEngine,
     pub raft_wb: &'a mut rfengine::WriteBatch,
+    /// The online IO worker protects topology references before persisting.
+    /// Offline replay has no online GC participant or IO worker.
+    pub dfs_file_adoptions: Option<&'a mut Vec<kvenginepb::ChangeSet>>,
     pub remove_dependents: &'a mut Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
     pub apply_msgs: &'a mut ApplyMsgs,
     pub cfg: &'a Config,
@@ -6124,6 +6155,7 @@ impl<'a> PreprocessContext<'a> {
             store_id: raft_ctx.store_id(),
             raft: &raft_ctx.global.engines.raft,
             raft_wb: &mut raft_ctx.raft_wb,
+            dfs_file_adoptions: Some(&mut raft_ctx.dfs_file_adoptions),
             remove_dependents: &mut raft_ctx.remove_dependents,
             apply_msgs: &mut raft_ctx.apply_msgs,
             cfg: &raft_ctx.cfg,
@@ -6356,6 +6388,7 @@ mod tests {
             store_id: 1,
             raft: &engines.raft,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,

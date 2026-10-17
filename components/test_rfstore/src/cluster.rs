@@ -232,6 +232,15 @@ impl<T: Simulator> Cluster<T> {
         Ok(())
     }
 
+    /// Installs a shared DFS before the test cluster creates any engines.
+    pub fn set_dfs(&mut self, dfs: Arc<dyn Dfs>) {
+        assert!(
+            self.engines.is_empty(),
+            "DFS must be configured before bootstrap"
+        );
+        self.dfs = dfs;
+    }
+
     fn create_engine(&mut self) -> (Engines, TempDir) {
         let dir = test_util::temp_dir("test_node_", self.cfg.prefer_mem);
         let master_key = self

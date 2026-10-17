@@ -25,10 +25,16 @@ pub const KV_ENGINE_META_SNAP_DIFF_KEY: &[u8] = &[8];
 /// Full peers persist their apply position in kvengine. A witness has no local
 /// data shard, so its control state machine needs an rfengine-owned cursor.
 pub const WITNESS_APPLY_STATE_KEY: &[u8] = &[9];
-/// Sticky store-level fence for destructive DFS GC after hosting a witness
-/// Region. Stored under peer 0; removing a peer must not release old recovery
-/// or snapshot references. A future coordinated GC protocol may retire it.
+/// Sticky fence for legacy DFS reference collectors after hosting a witness
+/// Region. Stored under peer 0 and never cleared on peer removal. The versioned
+/// collector may use the immutable-key protocol without clearing this marker.
 pub const WITNESS_DFS_GC_FENCE_KEY: &[u8] = &[10];
+/// Store-owned outgoing snapshot roots. rfstore appends Region and target IDs
+/// to this prefix under peer 0 and stores their ShardMeta ChangeSets.
+pub const RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX: u8 = 11;
+/// Store-owned, irreversible requirement to resolve immutable DFS recovery
+/// keys.
+pub const IMMUTABLE_DFS_GC_REQUIRED_KEY: &[u8] = &[12];
 
 pub const LAST_WAL_CHUNK_SUFFIX: &str = ".last";
 

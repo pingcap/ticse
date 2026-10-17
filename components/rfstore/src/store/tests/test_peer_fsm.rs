@@ -3523,6 +3523,7 @@ fn test_preprocess_restore_shard_respects_scene() {
             store_id: fsm.peer.peer.get_store_id(),
             raft: &raft,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
@@ -3680,6 +3681,7 @@ fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine()
             store_id,
             raft: &raft,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &cfg,
@@ -4536,7 +4538,7 @@ fn test_witness_gc_recovers_atomic_boundary_after_crash() {
         assert_eq!(raft.get_term(1, expected + 1), Some(6));
         if phase == "after-persist" {
             assert!(raft.get_term(1, 10).is_none());
-            assert!(super::super::file_refs::witness_dfs_gc_fenced(&raft));
+            assert!(super::super::file_refs::legacy_dfs_gc_fenced(&raft));
         }
         raft.close_writer();
         drop(raft);

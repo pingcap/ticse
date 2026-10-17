@@ -7,7 +7,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -320,6 +320,7 @@ impl S3Fs {
     }
 
     pub fn new_from_config(conf: Config) -> Self {
+        let immutable_gc = conf.immutable_gc;
         let core = Arc::new(S3FsCore::new(
             conf.s3_endpoint,
             conf.s3_key_id,
@@ -332,6 +333,11 @@ impl S3Fs {
             conf.read_only,
             conf.max_read_throughput,
         ));
+        assert!(
+            !immutable_gc || !core.is_on_gcs(),
+            "immutable-gc currently requires tag-based S3-compatible storage; GCS is not supported"
+        );
+        core.immutable_gc.store(immutable_gc, Ordering::Relaxed);
         Self { core }
     }
 
@@ -406,6 +412,8 @@ pub struct S3FsCore {
     // Whether to move removed files to STANDARD_IA storage class.
     // If false, removed files will keep their current storage class.
     removed_files_to_ia: AtomicBool,
+    immutable_gc: AtomicBool,
+    recovery_keys: OnceLock<quick_cache::sync::Cache<String, String>>,
 }
 
 impl S3FsCore {
@@ -557,6 +565,8 @@ impl S3FsCore {
             read_speed_limiter: None,
             verifier: OperationVerifier::new(1000),
             removed_files_to_ia: AtomicBool::new(false),
+            immutable_gc: AtomicBool::new(false),
+            recovery_keys: Default::default(),
         }
     }
 
@@ -916,6 +926,159 @@ impl S3FsCore {
         }
     }
 
+    fn recovery_key_cache(&self) -> &quick_cache::sync::Cache<String, String> {
+        // Only a lookup optimization: bounded, lazily allocated, and never a
+        // source of GC roots. Restart/eviction falls back to object listing.
+        self.recovery_keys
+            .get_or_init(|| quick_cache::sync::Cache::new(16_384))
+    }
+
+    fn recovery_prefix(&self, canonical: &str) -> Option<String> {
+        if !self.immutable_gc.load(Ordering::Relaxed) {
+            return None;
+        }
+        let namespace = format!("{}/", self.prefix);
+        let relative = canonical.strip_prefix(&namespace)?;
+        if relative.contains("/recovery/") {
+            return None;
+        }
+        let (id, _) = dfs::try_parse_all_file_id(canonical)?;
+        let (parent, _) = relative.rsplit_once('/')?;
+        // Stay below the canonical file's existing lifecycle prefix.
+        Some(format!("{parent}/recovery/{id:016x}/"))
+    }
+
+    /// Recovery keys are discoverable from the logical file id after a crash.
+    /// Every copy has a fresh random key and is never overwritten or unmarked.
+    /// GC lists candidates before collecting references; consequently a copy
+    /// created by a concurrent reference publisher cannot be an old candidate.
+    async fn protect_recovery_key(&self, canonical: &str) -> crate::dfs::Result<()> {
+        let prefix = self.recovery_prefix(canonical).ok_or_else(|| {
+            Error::Other(format!(
+                "immutable GC is disabled or invalid key: {canonical}"
+            ))
+        })?;
+        let source = self.resolve_recovery_key(canonical).await?;
+        if !self.exist(source.clone(), source.clone()).await? {
+            return Err(Error::NoSuchKey(source));
+        }
+        let namespace = format!("{}/", self.prefix);
+        let relative = canonical.strip_prefix(&namespace).unwrap();
+        let target = format!(
+            "{}/{prefix}{:032x}/{relative}",
+            self.prefix,
+            rand::random::<u128>()
+        );
+        self.copy_object(
+            &source,
+            &target,
+            Some(&Tagging::default()),
+            Some(self.storage_class_str(StorageClass::Default)),
+            GcsCopyOpts::default(),
+        )
+        .await?;
+        self.recovery_key_cache()
+            .insert(canonical.to_owned(), target);
+        Ok(())
+    }
+
+    async fn resolve_recovery_key(&self, canonical: &str) -> crate::dfs::Result<String> {
+        let Some(prefix) = self.recovery_prefix(canonical) else {
+            return Ok(canonical.to_owned());
+        };
+        if let Some(key) = self.recovery_key_cache().get(canonical) {
+            if self.exist(key.clone(), key.clone()).await? && !self.is_removed(&key).await? {
+                return Ok(key);
+            }
+            self.recovery_key_cache().remove(canonical);
+        }
+        let mut cursor = String::new();
+        let mut marked_fallback = None;
+        loop {
+            let (objects, _, next) = self.list(&cursor, Some(&prefix), None).await?;
+            for object in objects {
+                match self.is_removed(&object.key).await {
+                    Ok(false) => {
+                        self.recovery_key_cache()
+                            .insert(canonical.to_owned(), object.key.clone());
+                        return Ok(object.key);
+                    }
+                    Ok(true) => marked_fallback = Some(object.key),
+                    Err(Error::NoSuchKey(_)) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            match next {
+                Some(next) => cursor = next,
+                None => {
+                    if self
+                        .exist(canonical.to_owned(), canonical.to_owned())
+                        .await?
+                    {
+                        return Ok(canonical.to_owned());
+                    }
+                    return Ok(marked_fallback.unwrap_or_else(|| canonical.to_owned()));
+                }
+            }
+        }
+    }
+
+    async fn head_recovery_file(
+        &self,
+        canonical: &str,
+        file_name: &str,
+    ) -> crate::dfs::Result<http::HeaderMap<String>> {
+        for attempt in 0..2 {
+            let key = self.resolve_recovery_key(canonical).await?;
+            let result = self.head_object(key, file_name.to_owned()).await;
+            if attempt == 0
+                && matches!(&result, Err(Error::NoSuchKey(_)))
+                && self.recovery_prefix(canonical).is_some()
+            {
+                self.recovery_key_cache().remove(canonical);
+                continue;
+            }
+            return result;
+        }
+        unreachable!()
+    }
+
+    async fn mark_exact_gc_key(
+        &self,
+        file_key: &str,
+        file_len: Option<u64>,
+    ) -> crate::dfs::Result<()> {
+        // Only AWS / OSS / COS / TOS supports storage class.
+        let target_storage_class = if self.is_on_aws()
+            || self.is_on_aliyun()
+            || self.is_on_tencentcloud()
+            || self.is_on_volcengine()
+        {
+            let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
+            (new_storage_class != self.storage_class_str(StorageClass::Default))
+                .then_some(new_storage_class)
+        } else {
+            None
+        };
+        let target_tagging = Tagging::new_single_deleted();
+        // On GCS this stamp is the whole marker: it is what the lifecycle rule
+        // matches, and what is read back to tell a deleted object from a live
+        // one.
+        let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
+        let gcs = GcsCopyOpts {
+            custom_time: custom_time.as_deref(),
+            ..GcsCopyOpts::default()
+        };
+        self.copy_object(
+            file_key,
+            file_key,
+            Some(&target_tagging),
+            target_storage_class,
+            gcs,
+        )
+        .await
+    }
+
     pub async fn is_removed(&self, file_key: &str) -> Result<bool, dfs::Error> {
         if self.is_on_gcs() {
             let headers = self
@@ -959,6 +1122,9 @@ impl S3FsCore {
                 },
                 Err(e) => e,
             };
+            if self.is_err_not_found(&err) {
+                return Err(Error::NoSuchKey(file_key.to_owned()));
+            }
             if let RusotoError::Service(_) = err {
                 return Err(dfs::Error::S3(format!(
                     "Get file {} tagging fail {:?}",
@@ -1214,6 +1380,9 @@ impl S3FsCore {
         W: ReservableWriter + Send + 'static,
         F: Fn() -> std::io::Result<W> + 'static,
     {
+        let canonical = key;
+        let mut key = self.resolve_recovery_key(&canonical).await?;
+        let mut refreshed = false;
         let mut retry_cnt = 0;
         let file_type = get_file_type_from_key(&key);
         let start_time_with_retry = Instant::now_coarse();
@@ -1271,6 +1440,16 @@ impl S3FsCore {
                 }
             }
             let err = result.unwrap_err();
+            let missing = self.is_err_not_found(&err)
+                || matches!(&err, RusotoError::Service(GetObjectError::NoSuchKey(_)));
+            if missing && !refreshed && self.recovery_prefix(&canonical).is_some() {
+                // A former physical key can expire after resolution/HEAD.
+                // Refresh once to find a concurrent publisher's immutable copy.
+                self.recovery_key_cache().remove(&canonical);
+                key = self.resolve_recovery_key(&canonical).await?;
+                refreshed = true;
+                continue;
+            }
             if let RusotoError::Service(GetObjectError::NoSuchKey(err_msg)) = &err {
                 error!("file {} not exist, err msg {}", &file_name, err_msg);
                 return Err(dfs::Error::NoSuchKey(format!(
@@ -2360,37 +2539,8 @@ impl Dfs for S3Fs {
     /// `deleted=true` tag everywhere except GCS, which has no tags and takes
     /// the custom-time stamp instead. See `DfsGc`.
     async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
-        // Only AWS / OSS / COS / TOS supports storage class.
-        let target_storage_class = if self.is_on_aws()
-            || self.is_on_aliyun()
-            || self.is_on_tencentcloud()
-            || self.is_on_volcengine()
-        {
-            let new_storage_class = self.choose_storage_class_for_removed_files(file_len);
-            (new_storage_class != self.storage_class_str(StorageClass::Default))
-                .then_some(new_storage_class)
-        } else {
-            None
-        };
-        let target_tagging = Tagging::new_single_deleted();
-        let file_key = self.file_key(file_id, opts.file_type);
-        // On GCS this stamp is the whole marker: it is what the lifecycle rule
-        // matches, and what is read back to tell a deleted object from a live
-        // one.
-        let custom_time = self.is_on_gcs().then(gcs_custom_time_now);
-        let gcs = GcsCopyOpts {
-            custom_time: custom_time.as_deref(),
-            ..GcsCopyOpts::default()
-        };
-        let _ = self
-            .copy_object(
-                &file_key,
-                &file_key,
-                Some(&target_tagging),
-                target_storage_class,
-                gcs,
-            )
-            .await;
+        let key = self.file_key(file_id, opts.file_type);
+        let _ = self.mark_exact_gc_key(&key, file_len).await;
     }
 
     /// Permanently remove the file on S3.
@@ -2476,10 +2626,60 @@ impl Dfs for S3Fs {
     }
 
     async fn exist(&self, key: String, file_name: String) -> crate::dfs::Result<bool> {
-        self.core.exist(key, file_name).await
+        if !self.immutable_gc_enabled() {
+            return self.core.exist(key, file_name).await;
+        }
+        match self.head_recovery_file(&key, &file_name).await {
+            Ok(_) => Ok(true),
+            Err(Error::NoSuchKey(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn immutable_gc_enabled(&self) -> bool {
+        self.immutable_gc.load(Ordering::Relaxed)
+    }
+
+    async fn protect_gc_reference(
+        &self,
+        file_id: u64,
+        file_type: FileType,
+    ) -> crate::dfs::Result<()> {
+        self.protect_recovery_key(&self.file_key(file_id, file_type))
+            .await
+    }
+
+    async fn mark_gc_object(&self, key: &str, file_len: u64) -> crate::dfs::Result<()> {
+        self.mark_exact_gc_key(key, Some(file_len)).await
+    }
+
+    async fn permanently_remove_gc_object(&self, key: &str) -> crate::dfs::Result<()> {
+        if self.is_on_aws()
+            || self.is_on_aliyun()
+            || self.is_on_tencentcloud()
+            || self.is_on_volcengine()
+            || self.is_on_gcs()
+        {
+            return Err(Error::Other(
+                "physical GC is forbidden on production providers".to_string(),
+            ));
+        }
+        self.core
+            .delete_object(key.to_owned(), key.to_owned())
+            .await
     }
 
     async fn retain_file(&self, file_key: &str) -> crate::dfs::Result<()> {
+        if self.immutable_gc_enabled() {
+            let (id, kind) = dfs::try_parse_all_file_id(file_key)
+                .ok_or_else(|| Error::Other(format!("invalid recovery key {file_key}")))?;
+            let canonical = self.file_key(id, kind);
+            let resolved = self.resolve_recovery_key(&canonical).await?;
+            if resolved != canonical && !self.is_removed(&resolved).await? {
+                return Ok(());
+            }
+            return self.protect_recovery_key(&canonical).await;
+        }
         self.core.retain_file(file_key).await
     }
 
@@ -2488,7 +2688,14 @@ impl Dfs for S3Fs {
     }
 
     async fn object_size(&self, key: String, file_name: String) -> crate::dfs::Result<u64> {
-        self.core.object_size(key, file_name).await
+        if !self.immutable_gc_enabled() {
+            return self.core.object_size(key, file_name).await;
+        }
+        let headers = self.head_recovery_file(&key, &file_name).await?;
+        headers
+            .get("Content-Length")
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| Error::Other(format!("invalid Content-Length for {key}")))
     }
 
     async fn list_folders(
@@ -2612,8 +2819,18 @@ impl Dfs for S3Fs {
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
+        if self.immutable_gc_enabled() {
+            return Dfs::object_size(
+                self,
+                self.file_key(file_id, opts.file_type),
+                file_id.to_string(),
+            )
+            .await;
+        }
         // Use HEAD to check and get size from Content-Length where possible
-        let key = self.file_key(file_id, opts.file_type);
+        let key = self
+            .resolve_recovery_key(&self.file_key(file_id, opts.file_type))
+            .await?;
         let name = format!("{}.{}", file_id, opts.file_type.suffix());
         let mut retry_cnt = 0;
         let file_type = get_file_type_from_key(&key);

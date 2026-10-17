@@ -1762,7 +1762,7 @@ impl StatusServer {
             // NOTE: Must be the last for /kvengine/files... paths.
             // Legacy collectors cannot understand W references or the new
             // fence. Refuse their collection phase before they mark objects.
-            if rfstore::store::file_refs::witness_dfs_gc_fenced(rfengine) {
+            if rfstore::store::file_refs::legacy_dfs_gc_fenced(rfengine) {
                 return Ok(make_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "DFS GC is fenced by LogOnly peer references; use /kvengine/gc_file_refs for inspection",

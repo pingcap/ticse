@@ -1139,7 +1139,7 @@ fn test_witness_dfs_gc_inventory_fences_concurrent_collection_and_restart() {
     let region_id = pd.get_region(&[]).unwrap().get_id();
     pd.must_remove_peer(region_id, witness);
     cluster.restart_node(witness_node, Duration::from_millis(10), true, |_, _| {});
-    assert!(rfstore::store::file_refs::witness_dfs_gc_fenced(
+    assert!(rfstore::store::file_refs::legacy_dfs_gc_fenced(
         &cluster.get_rfengine(witness_node)
     ));
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -1156,4 +1156,188 @@ fn test_witness_dfs_gc_inventory_fences_concurrent_collection_and_restart() {
         )
         .unwrap();
     assert_eq!(response.status(), hyper::StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[test]
+fn test_immutable_gc_late_mark_cannot_damage_recovery_copy() {
+    use bytes::Bytes;
+    use kvengine::dfs::{Dfs, Options, S3Fs};
+    use test_cloud_server::oss::prepare_dfs;
+
+    let (_dir, oss, mut config) = prepare_dfs("immutable-gc");
+    config.immutable_gc = true;
+    let dfs = std::sync::Arc::new(S3Fs::new_from_config(config.clone()));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let id = 345;
+    let key = dfs.file_key(id, kvengine::dfs::FileType::Sst);
+    runtime
+        .block_on(dfs.create(id, Bytes::from_static(b"baseline"), Options::default()))
+        .unwrap();
+
+    // A GC request is already executing on the object-store server when a
+    // new publisher adopts the file. The copy uses a different physical key.
+    oss.set_put_delay(&key, Duration::from_millis(300));
+    let before = oss.copy_request_count();
+    let gc = dfs.clone();
+    let old_key = key.clone();
+    let marker = std::thread::spawn(move || {
+        gc.get_runtime()
+            .block_on(gc.mark_gc_object(&old_key, 8))
+            .unwrap();
+    });
+    must_wait(
+        || oss.copy_request_count() > before,
+        5,
+        || "GC request never reached object storage".to_string(),
+    );
+    runtime
+        .block_on(dfs.protect_gc_reference(id, kvengine::dfs::FileType::Sst))
+        .unwrap();
+    marker.join().unwrap();
+    assert!(runtime.block_on(dfs.is_removed(&key)).unwrap());
+    runtime
+        .block_on(dfs.permanently_remove_gc_object(&key))
+        .unwrap();
+    drop(dfs);
+
+    // A new DFS instance has no process-local mapping. It discovers the
+    // immutable recovery key even after the canonical object expired.
+    let reopened = S3Fs::new_from_config(config);
+    assert_eq!(
+        runtime
+            .block_on(reopened.read_file(id, Options::default()))
+            .unwrap(),
+        b"baseline"[..]
+    );
+    assert_eq!(
+        runtime
+            .block_on(reopened.size(id, Options::default()))
+            .unwrap(),
+        8
+    );
+    assert!(
+        runtime
+            .block_on(reopened.exists(id, Options::default()))
+            .unwrap()
+    );
+}
+
+#[test]
+fn test_immutable_gc_recovers_already_marked_files_of_all_types() {
+    use bytes::Bytes;
+    use kvengine::dfs::{Dfs, FileType, Options, S3Fs};
+    use test_cloud_server::oss::prepare_dfs;
+
+    let (_dir, _oss, mut config) = prepare_dfs("marked-recovery");
+    config.immutable_gc = true;
+    let dfs = S3Fs::new_from_config(config.clone());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for (offset, kind) in [
+        FileType::Sst,
+        FileType::Blob,
+        FileType::TxnChunk,
+        FileType::Columnar,
+        FileType::Schema,
+        FileType::VectorIndex,
+        FileType::FtsPackedFile,
+        FileType::FtsDedicatedFile,
+        FileType::EncryptionDict,
+    ]
+    .iter()
+    .copied()
+    .enumerate()
+    {
+        let id = 800 + offset as u64;
+        let opts = Options::default().with_type(kind);
+        let key = dfs.file_key(id, kind);
+        runtime
+            .block_on(dfs.create(id, Bytes::from_static(b"retained"), opts))
+            .unwrap();
+        runtime.block_on(dfs.mark_gc_object(&key, 8)).unwrap();
+        runtime
+            .block_on(dfs.protect_gc_reference(id, kind))
+            .unwrap();
+        runtime
+            .block_on(dfs.permanently_remove_gc_object(&key))
+            .unwrap();
+        // Retention must also work when only a marked recovery copy remains.
+        let recovery_key = runtime
+            .block_on(dfs.list("", None, None))
+            .unwrap()
+            .0
+            .into_iter()
+            .find(|object| kvengine::dfs::try_parse_all_file_id(&object.key) == Some((id, kind)))
+            .unwrap()
+            .key;
+        runtime
+            .block_on(dfs.mark_gc_object(&recovery_key, 8))
+            .unwrap();
+        runtime
+            .block_on(Dfs::retain_file(&dfs, &recovery_key))
+            .unwrap();
+        runtime
+            .block_on(dfs.permanently_remove_gc_object(&recovery_key))
+            .unwrap();
+        let reopened = S3Fs::new_from_config(config.clone());
+        assert_eq!(
+            runtime.block_on(reopened.read_file(id, opts)).unwrap(),
+            b"retained"[..]
+        );
+    }
+    // Missing files must fail protection, never authorize Raft persistence.
+    assert!(
+        runtime
+            .block_on(dfs.protect_gc_reference(999, FileType::Sst))
+            .is_err()
+    );
+}
+
+#[test]
+fn test_immutable_gc_read_refreshes_key_expired_after_head() {
+    use bytes::Bytes;
+    use kvengine::dfs::{Dfs, FileType, Options, S3Fs};
+    use test_cloud_server::oss::prepare_dfs;
+
+    let (_dir, oss, mut config) = prepare_dfs("read-recovery-race");
+    config.immutable_gc = true;
+    let reader = std::sync::Arc::new(S3Fs::new_from_config(config.clone()));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let id = 456;
+    runtime
+        .block_on(reader.create(id, Bytes::from_static(b"baseline"), Options::default()))
+        .unwrap();
+    runtime
+        .block_on(reader.protect_gc_reference(id, FileType::Sst))
+        .unwrap();
+    let canonical = reader.file_key(id, FileType::Sst);
+    let objects = runtime.block_on(reader.list("", None, None)).unwrap().0;
+    let old_key = objects
+        .into_iter()
+        .find(|object| object.key != canonical)
+        .unwrap()
+        .key;
+    let publisher = S3Fs::new_from_config(config);
+    runtime
+        .block_on(publisher.protect_gc_reference(id, FileType::Sst))
+        .unwrap();
+
+    // Keep the reader's old cached location. A new publisher already created
+    // a different immutable copy, but GC can still reclaim that old location.
+    oss.set_get_delay(&old_key, Duration::from_millis(300));
+    let before = oss.get_request_count();
+    let reading = std::thread::spawn(move || {
+        reader
+            .get_runtime()
+            .block_on(reader.read_file(id, Options::default()))
+            .unwrap()
+    });
+    must_wait(
+        || oss.get_request_count() > before,
+        5,
+        || "GET never reached object storage".to_owned(),
+    );
+    runtime
+        .block_on(publisher.permanently_remove_gc_object(&old_key))
+        .unwrap();
+    assert_eq!(reading.join().unwrap(), b"baseline"[..]);
 }

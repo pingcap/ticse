@@ -461,19 +461,27 @@ installation gates still apply. A temporary W leader pins its entire log suffix
 until it steps down, conservatively protecting every active recovery session.
 Pending Full-peer restore truncation cannot bypass these limits.
 
-DFS reference inspection reuses persisted ShardMeta (including metadata diffs
-and parents) and the entire retained suffix, including uncommitted external
-references. `/kvengine/gc_file_refs` adds version and Store/cluster identity and
-merges this inventory with Full-shard pending/live files. An inventory is not a
-reference-publication lease. A sticky store-level rfengine fence is written
-alongside any membership/snapshot state containing W and survives peer removal
-and restart. Legacy `/kvengine/files` refuses collection on fenced stores; the
-new cse-ctl collector aborts before marking/deleting on any fence, missing store,
-identity/version mismatch or collection failure. The prototype deliberately
-suspends destructive DFS GC for these stores; do not clear the fence manually.
-Stop existing DFS GC runs before enabling W and use initially unmarked objects.
-A coordinated mutation/GC protocol and validation/retention of already-marked
-objects are required before allowing destructive DFS GC in witness clusters.
+DFS reference inspection combines Full/W ShardMeta, parent chains, the entire
+retained suffix (including uncommitted external references), Full-shard pending
+files, and durable outgoing-snapshot roots. The versioned status endpoint binds
+the inventory to Store/cluster identity. Legacy `/kvengine/files` is fenced
+permanently after using witnesses or immutable recovery copies.
+
+With `dfs.immutable-gc` enabled on every participant, incoming log, snapshot and
+online topology references get fresh immutable physical copies before the IO
+worker persists/acknowledges them. Restart reconstructs protection from ShardMeta
+and retained logs; snapshots wait for metadata persistence. Snapshot roots live
+under store-owned rfengine state and are retired only after a validated durable
+AppendResponse from the target, never by timeout. Lost acknowledgements or
+permanently removed targets conservatively retain their object roots.
+
+GC lists each candidate page before collecting references, then mutates only
+those exact physical keys. A later publisher creates another key, so even an
+old request completing after a crash cannot re-mark its recovery copy. Missing
+participants, capability/mode/identity mismatches and concurrent inventory
+replacement fail closed. Store-owned capability state rejects disabling key
+resolution after restart. See [immutable GC protocol](../../doc/features/witness-immutable-gc.md)
+for rollout, storage costs and the prototype's cleanup limits.
 
 ## Internal data structures and caches
 rfstore maintains several per peer caches for performance.

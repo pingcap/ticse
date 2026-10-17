@@ -460,6 +460,7 @@ impl RaftBatchSystem {
 
         let (mut io_worker, io_sender) = IoWorker::new(
             ctx.engines.raft.clone(),
+            ctx.engines.kv.get_dfs(),
             self.router.clone(),
             ctx.trans.clone(),
             ctx.cfg.value().raft_worker_max_batch_size.0 as usize,
@@ -1544,6 +1545,7 @@ pub(crate) struct RaftContext {
     pub(crate) global: GlobalContext,
     pub(crate) apply_msgs: ApplyMsgs,
     pub(crate) persist_readies: Vec<PersistReady>,
+    pub(crate) dfs_file_adoptions: Vec<kvenginepb::ChangeSet>,
     pub(crate) raft_wb: rfengine::WriteBatch,
     pub(crate) raft_wb_entry_trackers: Vec<Vec<TimeTracker>>,
     pub(crate) remove_dependents: Vec<(u64 /* parent_id */, u64 /* dependent_id */)>,
@@ -1659,6 +1661,7 @@ impl RaftContext {
             global,
             apply_msgs: ApplyMsgs { msgs: vec![] },
             persist_readies: vec![],
+            dfs_file_adoptions: vec![],
             raft_wb: rfengine::WriteBatch::new(),
             raft_wb_entry_trackers: vec![],
             remove_dependents: vec![],

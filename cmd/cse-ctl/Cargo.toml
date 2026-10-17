@@ -71,3 +71,5 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+test_cloud_server = { workspace = true, features = ["testexport"] }
+test_pd_client = { workspace = true }

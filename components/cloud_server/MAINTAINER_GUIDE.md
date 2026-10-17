@@ -1090,9 +1090,11 @@ Storage engine operations.
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps. `/kvengine/gc_file_refs`
   includes identity/version and Full/W references from kvengine and raft db.
-  Its sticky LogOnly GC fence forbids destructive DFS GC even after peer
-  removal or restart. Legacy `/kvengine/files` returns 503 on fenced stores;
-  callers must not interpret errors or unsupported versions as empty lists.
+  It advertises immutable-GC mode and includes durable outgoing-snapshot roots.
+  Upgraded GC tools may collect W namespaces with immutable protection enabled;
+  legacy `/kvengine/files` stays fenced after peer removal or restart. Callers
+  must not interpret failures, unsupported versions or mode mismatches as empty
+  inventories.
 - DFS file read and write helpers.
 - Columnar build and cleanup.
 - Storage-class status counts local replicas whose immediate tier matches the

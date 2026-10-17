@@ -1815,6 +1815,7 @@ impl MergedEngine {
             store_id: self.merged_store_id(),
             raft: &raft_engine,
             raft_wb: &mut raft_wb,
+            dfs_file_adoptions: None,
             remove_dependents: &mut remove_dependents,
             apply_msgs: &mut apply_msgs,
             cfg: &raft_cfg,
