@@ -36,6 +36,7 @@ pub enum Block {
 }
 
 impl Block {
+    /// Complete bounded set of current recovery-gate metric labels.
     pub const ALL: [Self; 13] = [
         Self::Disabled,
         Self::Stale,
@@ -52,6 +53,7 @@ impl Block {
         Self::Ready,
     ];
 
+    /// Stable, low-cardinality label for this gate.
     pub fn label(self) -> &'static str {
         match self {
             Self::Disabled => "disabled",
@@ -91,6 +93,7 @@ pub struct Recovery {
 }
 
 impl Recovery {
+    /// Create an unarmed guard; observing pressure never allocates credit.
     pub fn new(now: Instant) -> Self {
         Self {
             enabled: false,
@@ -172,6 +175,8 @@ impl Recovery {
         }
     }
 
+    /// Recent peak plus positive endpoint growth over the settling horizon,
+    /// in Store memtable usage/soft-limit units. Missing evidence is NaN.
     pub fn projected_ratio(&self) -> f64 {
         let Some(&(last_at, last)) = self.samples.back() else {
             return f64::NAN;
@@ -187,6 +192,8 @@ impl Recovery {
         peak + growth * SETTLE.as_secs_f64()
     }
 
+    /// First slow-source condition preventing another increase. The caller
+    /// must separately validate fresh IO, Apply health and executable demand.
     pub fn gate(&self, now: Instant) -> Block {
         if self
             .samples
@@ -220,6 +227,8 @@ impl Recovery {
         }
     }
 
+    /// Begin validation after one accepted increase. No tokens, grants or
+    /// guarantees are changed here.
     pub fn probe(&mut self, before: f64, after: f64, now: Instant) {
         debug_assert!(!self.pending);
         self.reset_action(now);
@@ -230,6 +239,8 @@ impl Recovery {
         self.blocked = Block::Settling;
     }
 
+    /// Store-level diagnostic gauges: rates use cost/s, ages use seconds,
+    /// ratios are dimensionless, and event counts are cumulative snapshots.
     pub fn status(&self, now: Instant) -> [(&'static str, f64); 14] {
         [
             ("enabled", f64::from(self.enabled)),
