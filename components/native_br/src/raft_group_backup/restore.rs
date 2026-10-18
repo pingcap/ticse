@@ -188,7 +188,7 @@ fn replay_backup(
     )?;
     defer!(engine.close());
     dfs.get_runtime().block_on(async {
-        let downloader = SegmentDownloader::new(dfs.clone(), &backup_meta, reporter)?;
+        let downloader = SegmentDownloader::new(dfs.clone(), &backup_meta, reporter);
         let mut session = ReplaySession::new(
             engine.clone(),
             recovery_concurrency().min(backup_meta.regions.len().max(1)),
@@ -338,7 +338,7 @@ mod tests {
                 cs.mut_snapshot().mut_properties().set_shard_id(id);
                 let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &cs);
                 meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-                snapshot_export(&meta.to_change_set(), 0, *count, 0..=0)
+                snapshot_export(&meta.to_change_set(), 0, *count)
             })
             .collect()
     }
@@ -415,11 +415,15 @@ mod tests {
             let mut block = RaftEntrySegment::default();
             block.version = 1;
             block.cluster_id = cluster_id;
+            let first_index = entries.first().unwrap().index;
+            let last_index = entries.last().unwrap().index;
             block.entries = entries.into();
             let start = data.len();
             rfengine::compress_lz4(&encoded_segment(block), &mut data).unwrap();
             file.region_blocks.push(RaftEntrySegmentRegionBlock {
                 region_id,
+                first_index,
+                last_index,
                 compressed_offset: start as u64,
                 compressed_length: (data.len() - start) as u64,
                 ..Default::default()
@@ -428,12 +432,7 @@ mod tests {
         (data.into(), file)
     }
 
-    fn snapshot_export(
-        cs: &kvenginepb::ChangeSet,
-        index: u64,
-        target: u64,
-        segments: std::ops::RangeInclusive<u64>,
-    ) -> RegionExport {
+    fn snapshot_export(cs: &kvenginepb::ChangeSet, index: u64, target: u64) -> RegionExport {
         let mut region = metapb::Region::default();
         region.id = cs.shard_id;
         region.mut_region_epoch().version = cs.shard_ver;
@@ -448,8 +447,6 @@ mod tests {
         export.end_key = region.end_key.clone();
         let state = export.mut_state();
         state.exported_index = target;
-        state.base_segment_id = *segments.start();
-        state.end_segment_id = *segments.end();
         state.mut_initial_snapshot().index = index;
         state.mut_initial_snapshot().snapshot_data = encode_snap_data(&region, cs).to_vec();
         export
@@ -553,6 +550,7 @@ mod tests {
         id: u64,
         snapshots: &[kvenginepb::ChangeSet],
         entries: Vec<RaftEntryRecord>,
+        upload_data: bool,
     ) {
         use kvengine::dfs::FileType;
 
@@ -580,10 +578,12 @@ mod tests {
             let (data, mut file) = encoded_data_file(1, entries);
             file.id = 100_000 + id * 10 + offset as u64;
             let object = env.dfs.file_key(file.id, FileType::RaftLogSegmentData);
-            env.dfs
-                .get_runtime()
-                .block_on(env.dfs.put_object(object.clone(), data, object))
-                .unwrap();
+            if upload_data {
+                env.dfs
+                    .get_runtime()
+                    .block_on(env.dfs.put_object(object.clone(), data, object))
+                    .unwrap();
+            }
             let mut group = RaftEntrySegmentData::default();
             group.keyspace_id = keyspace;
             group.data_files.push(file);
@@ -629,15 +629,54 @@ mod tests {
                 one_pc_record(701, 6, &key(42, b"a"), b"new a", 30),
                 one_pc_record(907, 6, &key(42, b"n"), b"already complete poison", 94),
             ],
+            true,
         );
-        // Poison values make duplicate and past-target application observable.
+        // Earlier publications can start at later Raft indexes. These duplicate,
+        // historical, and future blocks have no data objects, proving metadata
+        // selection excludes them before any data download.
+        for (segment, indexes) in [(400, 8..=9), (500, 1..=5), (600, 11..=12)] {
+            publish_segment(
+                &env,
+                segment,
+                &snapshots,
+                indexes
+                    .map(|index| {
+                        if index == 8 {
+                            lock_record(701, index, &pending)
+                        } else {
+                            empty_record(701, index)
+                        }
+                    })
+                    .collect(),
+                false,
+            );
+        }
+        // These contained, superseded, or past-target ranges need no data reads.
+        // Once the prefix reaches 7, 8..9 covers the pending 7..8 range as well.
+        for (segment, indexes) in [(440, 9..=9), (450, 7..=8), (470, 8..=8), (3001, 8..=10)] {
+            publish_segment(
+                &env,
+                segment,
+                &snapshots,
+                indexes.map(|index| empty_record(1203, index)).collect(),
+                false,
+            );
+        }
+        publish_segment(
+            &env,
+            460,
+            &snapshots,
+            vec![empty_record(1203, 8), empty_record(1203, 9)],
+            true,
+        );
+        // Committed duplicate entries agree; past-target poison stays unapplied.
         // The other keyspace contains only chunk-backed locks, without SSTs.
         publish_segment(
             &env,
             2003,
             &snapshots,
             vec![
-                one_pc_record(701, 6, &key(42, b"a"), b"duplicate poison", 90),
+                one_pc_record(701, 6, &key(42, b"a"), b"new a", 30),
                 one_pc_record(701, 7, &key(42, b"b"), b"", 32),
                 lock_record(701, 8, &pending),
                 empty_record(701, 9),
@@ -645,6 +684,7 @@ mod tests {
                 txn_file_record(&env, 1203, 6, &chunk_lock),
                 empty_record(1203, 7),
             ],
+            true,
         );
 
         let mut input = CommittedLogBackupMeta::default();
@@ -654,14 +694,45 @@ mod tests {
         // survive, and its archived poison write must remain unapplied.
         input.regions = snapshots
             .iter()
-            .zip([9, 3, 7])
-            .map(|(cs, target)| snapshot_export(cs, 5, target, 1001..=2003))
+            .zip([9, 3, 9])
+            .map(|(cs, target)| snapshot_export(cs, 5, target))
             .collect();
         for concurrency in [1, 3] {
             let snapshots = replay_snapshots(&env, input.clone(), concurrency);
             // Consume the returned snapshots directly after replay's engine closes.
             env.verify_cluster(&snapshots, &expected, &format!("replayed-{concurrency}"));
         }
+
+        env.dfs.get_runtime().block_on(async {
+            use kvengine::dfs::FileType;
+
+            // A later metadata error must not delay the first contiguous input.
+            let invalid = "streaming-probe.invalid".to_owned();
+            env.dfs
+                .put_object(invalid.clone(), Bytes::from_static(b"bad"), invalid.clone())
+                .await
+                .unwrap();
+            let downloader =
+                SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
+            let objects = vec![
+                (1001, env.dfs.file_key(1001, FileType::RaftLogSegment)),
+                (3001, invalid),
+            ];
+            let files = downloader.read_files(objects, 1);
+            futures::pin_mut!(files);
+            let first = files.try_next().await.unwrap().unwrap();
+            let batch = first.await.unwrap();
+            assert_eq!(batch.regions().collect::<Vec<_>>(), vec![701]);
+            let error = files.try_next().await.err().unwrap();
+            assert!(error.to_string().contains("invalid segment"));
+
+            // A deferred block whose prefix never arrives must fail at EOF.
+            let objects = vec![(450, env.dfs.file_key(450, FileType::RaftLogSegment))];
+            let files = downloader.read_files(objects, 1);
+            futures::pin_mut!(files);
+            let error = files.try_next().await.err().unwrap();
+            assert!(error.to_string().contains("index hole: expected 6"));
+        });
     }
 
     #[test]

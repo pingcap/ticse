@@ -2,7 +2,7 @@
 
 //! Peer export policy and post-write batch delivery belong to rfstore.
 
-use std::{collections::HashSet, sync::atomic::Ordering};
+use std::collections::HashSet;
 
 use api_version::ApiV2;
 use kvengine::ShardMeta;
@@ -33,28 +33,13 @@ use crate::{
 
 pub(crate) const RAFT_LOG_EXPORT_STATE_PREFIX: &[u8] = b"RLES\x01";
 
-/// An initial snapshot paired with its publication filter lower bound.
-#[derive(Clone)]
-#[non_exhaustive]
-pub struct Prologue {
-    /// Initial snapshot.
-    pub initial_snapshot: InitialSnapshot,
-    /// Inclusive segment filter lower bound captured with the initial snapshot.
-    pub base_segment_id: u64,
-}
-
-impl Prologue {
-    /// Select metadata together with the Store's publication watermark.
-    pub fn new(region: &Region, meta: &ShardMeta, base_segment_id: u64) -> Self {
-        let mut initial_snapshot = InitialSnapshot::new();
-        initial_snapshot.index = meta.data_sequence;
-        initial_snapshot.snapshot_data = encode_snap_data(region, &meta.to_change_set()).to_vec();
-        crate::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
-        Self {
-            initial_snapshot,
-            base_segment_id,
-        }
-    }
+/// Captures an initial-flushed Region snapshot for committed-log replay.
+pub fn new_initial_snapshot(region: &Region, meta: &ShardMeta) -> InitialSnapshot {
+    let mut snapshot = InitialSnapshot::new();
+    snapshot.index = meta.data_sequence;
+    snapshot.snapshot_data = encode_snap_data(region, &meta.to_change_set()).to_vec();
+    crate::store::metrics::NATIVE_BR_RAFT_LOG_EXPORT_INITIAL_SNAPSHOT_COUNTER.inc();
+    snapshot
 }
 
 /// Peer-local backup targets and a hint to reconsider its durable metadata.
@@ -70,8 +55,9 @@ impl PeerContext {
         self.pending_advance = true;
     }
 
-    /// Join a durable prologue locally. Entry reads belong to publication.
-    fn update_prologue(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
+    /// Join a durable initial snapshot locally. Entry reads belong to
+    /// publication.
+    fn update_initial_snapshot(&mut self, peer: &mut Peer, ctx: &mut RaftContext) {
         if !std::mem::take(&mut self.pending_advance) {
             return;
         }
@@ -109,22 +95,9 @@ impl PeerContext {
             if meta.seq.max(meta.data_sequence) > peer.durable_commit_index {
                 return;
             }
-            let watermark = ctx
-                .global
-                .raft_log_export_last_segment
-                .load(Ordering::Acquire);
-            // Logs beyond this snapshot may already live in older segments.
-            // Advance the scan bound only after the snapshot covers that tail.
-            let base_segment_id = current
-                .as_ref()
-                .filter(|state| state.exported_index > meta.data_sequence)
-                .map_or(watermark, |state| state.base_segment_id);
-            let prologue = Prologue::new(region, meta, base_segment_id);
             let mut state = RegionExportState::new();
-            state.exported_index = prologue.initial_snapshot.index;
-            state.end_segment_id = watermark;
-            state.base_segment_id = prologue.base_segment_id;
-            state.set_initial_snapshot(prologue.initial_snapshot);
+            state.set_initial_snapshot(new_initial_snapshot(region, meta));
+            state.exported_index = state.get_initial_snapshot().index;
             if let Some(current) = current {
                 join_export_state(&mut state, current);
             }
@@ -218,7 +191,6 @@ impl Peer {
         let current = current_export_state(ctx, self.peer_id());
         let mut state = RegionExportState::new();
         state.exported_index = update.exported_index;
-        state.end_segment_id = update.segment_id;
         state.dependency_objects = update.new_file_deps.into();
         if let Some(current) = current {
             let previous = current.clone();
@@ -337,7 +309,7 @@ impl PeerFsm {
     ) {
         self.peer
             .handle_raft_ready(ctx, store_meta, &mut self.export);
-        self.export.update_prologue(&mut self.peer, ctx);
+        self.export.update_initial_snapshot(&mut self.peer, ctx);
     }
 
     pub(crate) fn destroy_export(&mut self, ctx: &mut RaftContext) {
@@ -386,7 +358,7 @@ impl PreprocessContext<'_> {
 
 /// Retain published progress only when it covers the received snapshot.
 /// A snapshot is not evidence that its entries were exported. Otherwise the
-/// exporter must generate a complete prologue from the restored metadata.
+/// exporter must generate an initial snapshot from the restored metadata.
 pub(crate) fn restore_export_state(
     ctx: &mut RaftContext,
     peer_id: u64,
@@ -437,7 +409,7 @@ fn decode_raft_log_export_state(data: &[u8]) -> Option<RegionExportState> {
     let supported = state.version.value() as u64 <= latest
         && state
             .get_unknown_fields()
-            .get(8)
+            .get(4)
             .is_none_or(|values| values.varint.iter().all(|version| *version <= latest));
     supported.then_some(state)
 }
@@ -448,7 +420,7 @@ fn encode_export_state(state: &RegionExportState) -> Vec<u8> {
     if state.version != RegionExportStateVersion::Unspecified
         || state
             .get_unknown_fields()
-            .get(8)
+            .get(4)
             .is_some_and(|values| !values.varint.is_empty())
     {
         return state.write_to_bytes().unwrap();
@@ -460,7 +432,6 @@ fn encode_export_state(state: &RegionExportState) -> Vec<u8> {
 
 /// The incremental contribution of one completed publication.
 pub struct Published {
-    pub segment_id: u64,
     pub exported_index: u64,
     pub new_file_deps: Vec<FileDependency>,
 }
@@ -540,30 +511,22 @@ pub fn load_ready_export_state(
         .filter(|state| state.has_initial_snapshot() && state.exported_index >= min_index)
 }
 
-/// Select the initial_snapshot with its scan start, and retain only later file
-/// references.
+/// Select the latest initial snapshot and retain only later file references.
 fn join_export_state(state: &mut RegionExportState, mut other: RegionExportState) {
-    // Ties choose one complete prologue deterministically, without combining
-    // a snapshot payload with another prologue's segment bound.
     let order = other
         .get_initial_snapshot()
         .index
         .cmp(&state.get_initial_snapshot().index)
-        .then_with(|| state.base_segment_id.cmp(&other.base_segment_id))
         .then_with(|| {
             other
                 .get_initial_snapshot()
                 .snapshot_data
                 .cmp(&state.get_initial_snapshot().snapshot_data)
         });
-    let take_other =
-        other.has_initial_snapshot() && (!state.has_initial_snapshot() || order.is_gt());
-    if take_other {
+    if other.has_initial_snapshot() && (!state.has_initial_snapshot() || order.is_gt()) {
         state.set_initial_snapshot(other.take_initial_snapshot());
-        state.base_segment_id = other.base_segment_id;
     }
     state.exported_index = state.exported_index.max(other.exported_index);
-    state.end_segment_id = state.end_segment_id.max(other.end_segment_id);
     let initial_snapshot_index = state.get_initial_snapshot().index;
     let mut dependencies = std::collections::BTreeMap::<_, FileDependency>::new();
     for dep in state
@@ -626,16 +589,15 @@ mod tests {
     use crate::store::{initial_region, tests::new_test_peer_env};
 
     fn state(
-        snapshot: (u64, u64, &[u8]),
-        progress: (u64, u64),
+        snapshot: (u64, &[u8]),
+        exported_index: u64,
         dependencies: &[(FileType, u64, u64)],
     ) -> RegionExportState {
         let mut state = RegionExportState::new();
         // Join and persistence treat the selected snapshot payload as opaque.
         state.mut_initial_snapshot().index = snapshot.0;
-        state.mut_initial_snapshot().snapshot_data = snapshot.2.to_vec();
-        state.base_segment_id = snapshot.1;
-        (state.exported_index, state.end_segment_id) = progress;
+        state.mut_initial_snapshot().snapshot_data = snapshot.1.to_vec();
+        state.exported_index = exported_index;
         state.dependency_objects = dependencies
             .iter()
             .map(|&(file_type, file_id, index)| FileDependency {
@@ -694,24 +656,20 @@ mod tests {
     fn test_joined_history_retains_replay_tail_after_restart() {
         use FileType::{Blob, Sst, TxnChunk};
 
-        // The newer prologue covers old references, but not the published tail.
+        // The newer snapshot covers old references, but not the published tail.
         // Equal file IDs across file types must remain distinct dependencies.
         let history = [
             state(
-                (10, 500, b"old"),
-                (30, 900),
+                (10, b"old"),
+                30,
                 &[(Sst, 11, 22), (Blob, 11, 23), (Sst, 77, 19)],
             ),
-            state(
-                (20, 700, b"new-z"),
-                (21, 800),
-                &[(Sst, 11, 21), (Blob, 88, 20)],
-            ),
-            state((20, 650, b"new-a"), (25, 850), &[(TxnChunk, 44, 25)]),
+            state((20, b"new-z"), 21, &[(Sst, 11, 21), (Blob, 88, 20)]),
+            state((20, b"new-a"), 25, &[(TxnChunk, 44, 25)]),
         ];
         let mut expected = state(
-            (20, 650, b"new-a"),
-            (30, 900),
+            (20, b"new-z"),
+            30,
             &[(Sst, 11, 22), (Blob, 11, 23), (TxnChunk, 44, 25)],
         );
         let mut joined = history[0].clone();
@@ -739,13 +697,9 @@ mod tests {
             (1, RegionExportStateVersion::V1),
             (127, RegionExportStateVersion::Unspecified),
         ] {
-            let mut input = state(
-                (17, 509, b"snapshot"),
-                (43, 907),
-                &[(FileType::Blob, 811, 39)],
-            );
-            // Independent wire input: protobuf field 8 is the version enum.
-            input.merge_from_bytes(&[0x40, version]).unwrap();
+            let mut input = state((17, b"snapshot"), 43, &[(FileType::Blob, 811, 39)]);
+            // Independent wire input: protobuf field 4 is the version enum.
+            input.merge_from_bytes(&[0x20, version]).unwrap();
             let mut expected = input.clone();
             expected.version = stored_version;
             let mut wb = rfengine::WriteBatch::new();
@@ -781,8 +735,7 @@ mod tests {
         meta.ver = 19;
         let mut published = RegionExportState::new();
         published.exported_index = peer.peer.get_store().commit_index() + 7;
-        published
-            .set_initial_snapshot(Prologue::new(&snapshot_region, &meta, 503).initial_snapshot);
+        published.set_initial_snapshot(new_initial_snapshot(&snapshot_region, &meta));
         write_export_state(&mut ctx.raft_wb, 103, &region, &published);
         export.on_progress(&mut ctx.export_batch, &published);
         assert_eq!(reply.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);

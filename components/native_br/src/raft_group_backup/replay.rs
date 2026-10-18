@@ -11,7 +11,7 @@ use kvengine::ShardMeta;
 use kvproto::metapb;
 use rfenginepb::RegionExport;
 use rfstore::store::{
-    CommittedLogReplayPool, CommittedLogReplayer,
+    Pool, Replayer,
     peer_storage::{decode_snap_data, encode_snap_data},
 };
 
@@ -34,7 +34,7 @@ pub struct RegionProgress {
 }
 
 enum RegionExecution {
-    Ready(CommittedLogReplayer),
+    Ready(Replayer),
     Running,
 }
 
@@ -59,7 +59,7 @@ enum ReplayCompletion {
     Applied {
         region_id: u64,
         batch_id: BatchId,
-        replayer: CommittedLogReplayer,
+        replayer: Replayer,
         result: Result<()>,
     },
 }
@@ -70,7 +70,7 @@ enum ReplayCompletion {
 pub struct ReplaySession {
     // Drop the pool first, joining workers before releasing batch traces or
     // Region state. The engine itself remains owned by the caller.
-    pool: CommittedLogReplayPool,
+    pool: Pool,
     engine: kvengine::Engine,
     // A reserved ID has no Region state until its snapshot load completes.
     regions: HashMap<u64, Option<ReplayRegion>>,
@@ -86,7 +86,7 @@ impl ReplaySession {
     /// Regions and stay open until the session is dropped.
     pub fn new(engine: kvengine::Engine, worker_threads: usize) -> Self {
         Self {
-            pool: CommittedLogReplayPool::new(engine.clone(), worker_threads),
+            pool: Pool::new(engine.clone(), worker_threads),
             engine,
             regions: HashMap::new(),
             tasks: FuturesUnordered::new(),
@@ -140,7 +140,7 @@ impl ReplaySession {
                     // already covers its target and no replay flush occurs.
                     export.mut_state().mut_initial_snapshot().snapshot_data =
                         encode_snap_data(&region, &meta.to_change_set()).to_vec();
-                    let replayer = CommittedLogReplayer::new(
+                    let replayer = Replayer::new(
                         &engine,
                         region,
                         shard,

@@ -1,6 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::NonZeroUsize,
+};
 
 use engine_traits::GetObjectOptions;
 use futures::{StreamExt, stream};
@@ -53,7 +56,7 @@ struct ManifestInventory {
     region_epochs: HashSet<(u64, u64)>,
     initial_snapshots: HashSet<InitialSnapshotIdentity>,
     sst_ids: HashSet<u64>,
-    segment_ranges: Vec<(u64, u64)>,
+    replay_ranges: BTreeMap<u64, Vec<(u64, u64)>>,
 }
 
 impl ManifestInventory {
@@ -82,14 +85,18 @@ impl ManifestInventory {
                         .filter_map(|(id, file)| file.is_sst_file().then_some(*id)),
                 );
             }
-            self.segment_ranges
-                .push((state.base_segment_id, state.end_segment_id));
+            if initial_snapshot.index < state.exported_index {
+                self.replay_ranges
+                    .entry(region.region_id)
+                    .or_default()
+                    .push((initial_snapshot.index + 1, state.exported_index));
+            }
         }
         Ok(())
     }
 }
 
-fn merge_segment_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+fn merge_replay_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for (start, end) in ranges {
@@ -146,10 +153,12 @@ pub async fn collect_committed_log_storage_stats(
         region_epochs,
         initial_snapshots,
         sst_ids,
-        segment_ranges,
+        replay_ranges,
     } = inventory;
-    let segment_ranges = merge_segment_ranges(segment_ranges);
-    let mut range_index = 0;
+    let replay_ranges = replay_ranges
+        .into_iter()
+        .map(|(region, ranges)| (region, merge_replay_ranges(ranges)))
+        .collect::<BTreeMap<_, _>>();
     let mut referenced_data_file_ids = HashSet::new();
     let mut stats = CommittedLogStorageStats {
         committed_log_backup_manifest_count: manifest_count,
@@ -167,50 +176,48 @@ pub async fn collect_committed_log_storage_stats(
                 Some(LIST_PAGE_SIZE),
             )
             .await?;
-        let mut segment_reads = Vec::new();
-        for object in objects {
-            if !object.key.ends_with(&segment_suffix) {
-                continue;
-            }
-            let segment_id = segment_id_from_object_key(&object.key)?;
-            stats.generated_segment_count += 1;
-            while segment_ranges
-                .get(range_index)
-                .is_some_and(|(_, end)| *end < segment_id)
-            {
-                range_index += 1;
-            }
-            let referenced = segment_ranges
-                .get(range_index)
-                .is_some_and(|(start, end)| *start <= segment_id && segment_id <= *end);
-            if referenced {
-                stats.referenced_segment_bytes =
-                    stats.referenced_segment_bytes.saturating_add(object.size);
-            }
-            if referenced {
-                segment_reads.push((segment_id, object.key));
-            }
-        }
-
-        let mut reads = stream::iter(segment_reads)
-            .map(|(segment_id, key)| async move {
-                let data = dfs
-                    .get_object(key.clone(), key, GetObjectOptions::default())
-                    .await?;
-                let segment = decode_segment(&data).map_err(|err| {
-                    committed_log_error(format!("invalid segment {segment_id}: {err}"))
-                })?;
-                Ok::<_, crate::error::Error>(
-                    segment
+        let objects = objects
+            .into_iter()
+            .filter(|object| object.key.ends_with(&segment_suffix))
+            .collect::<Vec<_>>();
+        stats.generated_segment_count += objects.len() as u64;
+        let mut reads = stream::iter(objects)
+            .map(|object| {
+                let replay_ranges = &replay_ranges;
+                async move {
+                    let segment_id = segment_id_from_object_key(&object.key)?;
+                    let data = dfs
+                        .get_object(object.key.clone(), object.key, GetObjectOptions::default())
+                        .await?;
+                    let segment = decode_segment(&data).map_err(|err| {
+                        committed_log_error(format!("invalid segment {segment_id}: {err}"))
+                    })?;
+                    let referenced = segment
                         .segment_data
                         .iter()
-                        .flat_map(|data| data.data_files.iter().map(|file| file.id))
-                        .collect::<Vec<_>>(),
-                )
+                        .flat_map(|data| data.data_files.iter())
+                        .filter(|file| {
+                            file.region_blocks.iter().any(|block| {
+                                replay_ranges.get(&block.region_id).is_some_and(|ranges| {
+                                    ranges.iter().any(|&(start, end)| {
+                                        block.first_index <= end && start <= block.last_index
+                                    })
+                                })
+                            })
+                        })
+                        .map(|file| file.id)
+                        .collect::<Vec<_>>();
+                    Ok::<_, crate::error::Error>((object.size, referenced))
+                }
             })
             .buffer_unordered(concurrency);
         while let Some(result) = reads.next().await {
-            referenced_data_file_ids.extend(result?);
+            let (size, files) = result?;
+            if !files.is_empty() {
+                stats.referenced_segment_bytes =
+                    stats.referenced_segment_bytes.saturating_add(size);
+                referenced_data_file_ids.extend(files);
+            }
         }
 
         let Some(next_start_after) = next_start_after else {
@@ -284,21 +291,19 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_segment_ranges() {
+    fn test_merge_replay_ranges() {
         assert_eq!(
-            merge_segment_ranges(vec![(20, 30), (10, 15), (14, 22), (40, 40)]),
+            merge_replay_ranges(vec![(20, 30), (10, 15), (14, 22), (40, 40)]),
             vec![(10, 30), (40, 40)]
         );
     }
 
     #[test]
     fn test_manifest_inventory_deduplicates_region_epochs_and_initial_snapshots() {
-        let export = |epoch_version, base_segment_id, end_segment_id, sst_ids: &[u64]| {
+        let export = |epoch_version, index, target, sst_ids: &[u64]| {
             let mut state = RegionExportState::new();
-            state.base_segment_id = base_segment_id;
-            state.end_segment_id = end_segment_id;
-            state.exported_index = 5;
-            state.set_initial_snapshot(initial_snapshot(1, epoch_version, 5, sst_ids));
+            state.exported_index = target;
+            state.set_initial_snapshot(initial_snapshot(1, epoch_version, index, sst_ids));
 
             let mut export = RegionExport::new();
             export.region_id = 1;
@@ -324,8 +329,8 @@ mod tests {
         assert_eq!(inventory.initial_snapshots.len(), 2);
         assert_eq!(inventory.sst_ids, HashSet::from([100, 101, 102]));
         assert_eq!(
-            merge_segment_ranges(inventory.segment_ranges),
-            vec![(10, 20), (30, 40)]
+            merge_replay_ranges(inventory.replay_ranges.remove(&1).unwrap()),
+            vec![(11, 20), (31, 40)]
         );
     }
 

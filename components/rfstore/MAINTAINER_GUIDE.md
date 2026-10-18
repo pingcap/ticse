@@ -520,9 +520,6 @@ Per-Region committed-log export ([implementation](src/store/raft_group_backup/mo
   the budget. Snapshot and gossip progress can reduce the actual fetched range;
   historical tails after enable, restart, or leader change join the next
   publication rather than contributing to the new-traffic budget.
-- Segment bounds currently retain the logs needed after the selected snapshot.
-  Remove `base_segment_id` and `end_segment_id` entirely once the segment index
-  provides enough information to select and order the required Region log ranges.
 - Checksum zero-allocation permits allocations whose total size is fixed at
   compile time. If checksum processing requires input-dependent allocations
   before production, replace application checksums with objstorage file-level
@@ -541,12 +538,10 @@ Per-Region committed-log export ([implementation](src/store/raft_group_backup/mo
 - Rfstore retains the existing `RegionExportState` join, gossip, and backup
   contract. Publication gossip carries progress independently of leader transfer.
   A target that missed gossip can re-export under its local GC fence; transfer
-  messages therefore carry no export state. Join selects a complete prologue by
-  initial snapshot index, with deterministic equal-index ties. Exported index and
-  upper segment bound take independent maxima. Dependencies union their highest
-  referencing indexes and prune references covered by the selected snapshot.
-  Bounds are inclusive filters, not object-existence markers; the snapshot payload
-  remains opaque to the join.
+  messages therefore carry no export state. Join selects the latest initial snapshot,
+  with deterministic equal-index ties, and takes the maximum exported index.
+  Dependencies union their highest referencing indexes and prune references
+  covered by the selected snapshot. The snapshot payload remains opaque to the join.
 - Leadership selects automatic work, while followers can export for backup
   requests and install completed progress. A request captures the local commit
   index after `backup_ts`; a farther installed state satisfies it without winning
@@ -561,9 +556,9 @@ Per-Region committed-log export ([implementation](src/store/raft_group_backup/mo
   receiving a snapshot itself never proves that its logs were exported.
 - Admission and recovery integrity remain independent. Stopped Peers reject
   publications and gossip; Running Peers can join an earlier complete state.
-  Installation requires a complete prologue and coverage of current truncation.
+  Installation requires an initial snapshot and coverage of current truncation.
   Publication deltas require an installed complete state. Clear allows received
-  complete progress or a fresh durable prologue to supply the next interval.
+  complete progress or a fresh durable snapshot to supply the next interval.
   Enable/Disable operation tokens and toggle
   counters add no recovery invariant and must not gate progress.
 - Dependencies comprise both incremental entry references and the initial

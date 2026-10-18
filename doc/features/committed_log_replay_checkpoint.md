@@ -44,7 +44,7 @@ Replay 始终细化同一份 backup meta: 保留 `backup_ts`, Region identity �
 - `S = state.initial_snapshot.index`: 已 materialize 的 snapshot 位置, payload 保留完整文件和 transaction state. 每次 checkpoint 可以推进这个位置.
 - `T = state.exported_index`: 选定 backup 时捕获的目标 index. 在这份 backup 的所有 checkpoint 中保持不变.
 
-`S >= T` 时该 Region 的 final restore replay 已完成. `S < T` 时从 `S + 1` replay 到 `T`, 保留覆盖该区间的 segment bounds 和 dependencies. Log hole 和 EOF coverage 校验只作用于实际需要 replay 的区间. 整份 meta 的所有 Region 都满足 `S >= T` 时, 它就是 final output.
+`S >= T` 时该 Region 的 final restore replay 已完成. `S < T` 时从 `S + 1` replay 到 `T`, 通过 segment index 选择覆盖该区间的 Region blocks, 并保留所需 dependencies. Log hole 和 EOF coverage 校验只作用于实际需要 replay 的区间. 整份 meta 的所有 Region 都满足 `S >= T` 时, 它就是 final output.
 
 例如, 同一 backup 中 A 的目标为 100, B 的目标为 70. 以下每一行都是可直接用于恢复的完整 backup meta, `backup_ts` 与两个目标始终不变:
 
@@ -65,13 +65,13 @@ Session 从空状态开始, 持有者可以随时提交新 Region 的 `RegionExp
 按 FIFO 接续已提交的输入. EOF 与最终目标检查属于具体 restore operation.
 未来的 intermediate checkpoint 发布与最终输出继续共用 backup meta 的格式.
 
-每次 Region flush 和最后的 flush 共用 snapshot materialization. 在位置 `C` flush 完成并确认文件持久化后, 用新 snapshot 替换该 Region 的 `initial_snapshot`, 精确记录 consumed index/term, 同时保留 metadata sequence 的独立语义. 其余 Region 保持最近接受的状态. 对尚未完成的 Region, 保留从新 snapshot 到固定目标的有效 segment bounds, 并只保留 index 大于 `C` 的 log dependencies. Snapshot 本身引用的文件及 transaction references 由完整 snapshot payload 描述. 所有引用可持久恢复之后, 才能发布更新后的完整 backup meta.
+每次 Region flush 和最后的 flush 共用 snapshot materialization. 在位置 `C` flush 完成并确认文件持久化后, 用新 snapshot 替换该 Region 的 `initial_snapshot`, 精确记录 consumed index/term, 同时保留 metadata sequence 的独立语义. 其余 Region 保持最近接受的状态. 对尚未完成的 Region, 通过 segment index 选择从新 snapshot 到固定目标的 Region blocks, 并只保留 index 大于 `C` 的 log dependencies. Snapshot 本身引用的文件及 transaction references 由完整 snapshot payload 描述. 所有引用可持久恢复之后, 才能发布更新后的完整 backup meta.
 
-当 snapshot 已覆盖目标时, 该 Region 可直接从 snapshot 加载. Segment bounds 只在存在待 replay 的 tail 时参与文件选择和校验, 已完成的 Region 沿用已有字段编码. Final output 就是所有 Region 均已完成的 checkpoint, 保留 unresolved locks, 原 engine 关闭后仍可加载. Replay 过程中的全局 metadata 无需另设 checkpoint wrapper 或独立的 `required_index`.
+当 snapshot 已覆盖目标时, 该 Region 可直接从 snapshot 加载. 存在待 replay 的 tail 时, 依据 segment index 中的 Region Raft index range 选择文件并校验连续覆盖. Final output 就是所有 Region 均已完成的 checkpoint, 保留 unresolved locks, 原 engine 关闭后仍可加载. Replay 过程中的全局 metadata 无需另设 checkpoint wrapper 或独立的 `required_index`.
 
-Snapshot 替换时保持 payload 与有效 segment lower bound 成对选择, 或保守保留输入中仍能定位剩余 tail 的 lower bound. Source exporter 的 `join_export_state` 用于汇总持续增长的 export progress, 会取更大的 `exported_index`. Backup checkpoint 更新保持已选定的目标, 只接受可用的恢复进度; 两者各自维护对应的语义.
+Source exporter 的 `join_export_state` 用于汇总持续增长的 export progress, 会取更大的 `exported_index`. Backup checkpoint 更新保持已选定的目标, 只接受可用的恢复进度; 两者各自维护对应的语义.
 
-Consumer 的 runtime context 提供 source/target keyspace, restore cutoff, 已在 API 边界验证的 source identity, PD control 和 engine 资源. 当前 keyspace restore 从通用 backup meta 中选择所需 Region, 完成 replay 后由 adapter 解码各 state 的 snapshot 为完整 `ChangeSet`, 再交给 `BackupCluster` 加载并校验该 operation 的 coverage. ExportState 的 log bounds 和 dependencies 留在 backup/replay 层, cluster 只消费 snapshot. Snapshot 本身保留 unresolved locks, 后续沿用 lock resolution 和 restore pipeline.
+Consumer 的 runtime context 提供 source/target keyspace, restore cutoff, 已在 API 边界验证的 source identity, PD control 和 engine 资源. 当前 keyspace restore 从通用 backup meta 中选择所需 Region, 完成 replay 后由 adapter 解码各 state 的 snapshot 为完整 `ChangeSet`, 再交给 `BackupCluster` 加载并校验该 operation 的 coverage. ExportState 的 replay target 和 dependencies 留在 backup/replay 层, cluster 只消费 snapshot. Snapshot 本身保留 unresolved locks, 后续沿用 lock resolution 和 restore pipeline.
 
 `S >= T` 的替代关系要求同一 Region epoch, 并保留 backup cutoff 所需的 MVCC 和 transaction history. 接受更晚的 snapshot 时仍保留原 backup 目标. Split/merge 的 Create 输入要求精确位置, 按下文的 task dependency 约束选择对应 snapshot.
 

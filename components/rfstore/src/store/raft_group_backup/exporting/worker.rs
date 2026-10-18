@@ -45,7 +45,6 @@ pub(crate) struct Target {
 /// One Store publication, carrying only identities and durable upper bounds.
 pub(crate) struct Task {
     pub regions: Vec<Target>,
-    pub last_segment_id: u64,
     pub publication: Weak<()>,
 }
 
@@ -181,7 +180,6 @@ impl Publication {
                     region.region_id,
                     region.peer_id,
                     Published {
-                        segment_id: 0,
                         exported_index: region.committed_index,
                         new_file_deps: to_dependencies(dependencies),
                     },
@@ -234,9 +232,8 @@ impl Publication {
         segment
     }
 
-    fn publish_updates(self, router: &RaftRouter, segment_id: u64) {
-        for (region_id, peer_id, mut update) in self.updates {
-            update.segment_id = segment_id;
+    fn publish_updates(self, router: &RaftRouter) {
+        for (region_id, peer_id, update) in self.updates {
             router.send_casual_msg(
                 region_id,
                 CasualMessage::RaftLogExportState { peer_id, update },
@@ -333,7 +330,7 @@ impl Runner {
         }
     }
 
-    fn publish(&self, regions: Vec<Target>, last_segment_id: u64, publication: Weak<()>) {
+    fn publish(&self, regions: Vec<Target>, publication: Weak<()>) {
         let publication_data = Publication::encode(&self.resources, &self.router, regions);
         let resources = self.resources.clone();
         let router = self.router.clone();
@@ -344,10 +341,10 @@ impl Runner {
             .clone()
             .spawn(async move {
                 while publication.strong_count() != 0 {
-                    match publish_objects(&resources, &publication_data, last_segment_id).await {
-                        Ok(segment_id) => {
-                            publication_data.publish_updates(&router, segment_id);
-                            router.send_store(StoreMsg::RaftLogExportPublished(segment_id));
+                    match publish_objects(&resources, &publication_data).await {
+                        Ok(()) => {
+                            publication_data.publish_updates(&router);
+                            router.send_store(StoreMsg::RaftLogExportPublished);
                             return;
                         }
                         Err(error) => {
@@ -365,7 +362,7 @@ impl Runnable for Runner {
     type Task = Task;
 
     fn run(&mut self, task: Task) {
-        self.publish(task.regions, task.last_segment_id, task.publication);
+        self.publish(task.regions, task.publication);
     }
 
     fn shutdown(&mut self) {
@@ -373,13 +370,9 @@ impl Runnable for Runner {
     }
 }
 
-async fn publish_objects(
-    resources: &Resources,
-    publication: &Publication,
-    last_published_segment_id: u64,
-) -> Result<u64> {
+async fn publish_objects(resources: &Resources, publication: &Publication) -> Result<()> {
     if publication.data_files.is_empty() {
-        return Ok(last_published_segment_id);
+        return Ok(());
     }
     let object_ids = publication
         .object_ids
@@ -405,7 +398,7 @@ async fn publish_objects(
         segment_data,
     )
     .await?;
-    Ok(object_ids.segment_id)
+    Ok(())
 }
 
 async fn publish_object(
@@ -499,18 +492,13 @@ mod tests {
         /// Collect notifications emitted before Store completion. The
         /// synchronous channels contain all Peer messages when this
         /// completion arrives.
-        fn publish(
-            &mut self,
-            regions: Vec<Target>,
-            last_segment_id: u64,
-        ) -> (u64, Updates, BTreeSet<(u64, u64)>) {
+        fn publish(&mut self, regions: Vec<Target>) -> (Updates, BTreeSet<(u64, u64)>) {
             let publication = Arc::new(());
             self.runner.run(Task {
                 regions,
-                last_segment_id,
                 publication: Arc::downgrade(&publication),
             });
-            let StoreMsg::RaftLogExportPublished(segment_id) =
+            let StoreMsg::RaftLogExportPublished =
                 self.store.recv_timeout(Duration::from_secs(3)).unwrap()
             else {
                 panic!("expected publication completion")
@@ -525,7 +513,6 @@ mod tests {
                         failures.insert((region_id, peer_id));
                     }
                     CasualMessage::RaftLogExportState { peer_id, update } => {
-                        assert_eq!(update.segment_id, segment_id);
                         let refs = update
                             .new_file_deps
                             .into_iter()
@@ -536,7 +523,7 @@ mod tests {
                     _ => panic!("unexpected export notification"),
                 }
             }
-            (segment_id, updates, failures)
+            (updates, failures)
         }
     }
 
@@ -659,6 +646,9 @@ mod tests {
         let raft = super::super::open_test_raft(dir.path());
         let dfs = Arc::new(InMemFs::new());
         let pd = Arc::new(TestPdClient::new(907, false));
+        // A future TSO fixture gives archive objects deterministic identities.
+        let segment_id = (1_u64 << 62) + 1;
+        pd.set_tso((segment_id - 1).into());
         let mut exporter = Exporter::new(raft.clone(), dfs.clone(), pd.clone());
         let a = target(301, 501, 17, 15);
         let b = target(307, 503, 17, 22);
@@ -690,7 +680,7 @@ mod tests {
 
         // A bad Region and one allocation failure must not lose healthy histories.
         pd.trigger_tso_failure();
-        let (segment_id, updates, failures) = exporter.publish(vec![c, caught_up, gap, a, b], 401);
+        let (updates, failures) = exporter.publish(vec![c, caught_up, gap, a, b]);
         assert_eq!(
             failures,
             BTreeSet::from([(301, 501), (307, 503), (311, 509), (313, 521)])
@@ -711,8 +701,8 @@ mod tests {
             ])
         );
         assert_eq!(
-            exporter.publish(vec![target(317, 523, 17, 50)], segment_id),
-            (segment_id, BTreeSet::new(), BTreeSet::new())
+            exporter.publish(vec![target(317, 523, 17, 50)]),
+            (BTreeSet::new(), BTreeSet::new())
         );
 
         // Read actual objects after the producer and its source WAL are gone.

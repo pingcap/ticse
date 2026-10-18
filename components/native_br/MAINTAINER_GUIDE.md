@@ -562,37 +562,31 @@ loads the materialized snapshots into the keyspace pipeline
   The snapshot payload remains opaque to the state join. A backup position must
   have an initial_snapshot, validated against the manifest Region before
   streaming any log segments.
-- Restore validates the embedded cluster identity and per-Region block checksums
-  while streaming segments directly into KVEngine recovery. Data files contain
-  independently compressed Region blocks ordered by Region ID. For each data
-  file, the source uses the minimum and maximum selected block offsets to issue
-  one byte-range request, then decodes only selected Regions.
-  For each Region, indexes below the next expected index are duplicate delivery
-  and are skipped, the exact next index is consumed, and a greater selected
-  index fails as a hole. Completion also verifies that every Region reached its
-  exported index.
-- `SegmentDownloader` owns archive addressing, segment range validation, and
-  Region selection independently of Session execution. Download futures borrow
-  this immutable context; the driver owns their execution and shared file window.
-  Apply still resolves table and transaction-file references. Selection spans
-  keyspace groups by Region ID, and complete snapshots require no segment reads.
-- The source lists metadata keys once to establish progress totals, then uses
-  the same list for archive-order downloads. One file window spans download,
-  queued compressed blocks, and Region apply, so a slow Region also bounds
-  prefetch. This is a file-count bound, not a memory limit. Decoding runs on
-  Region workers, with exclusive replayer ownership and per-Region FIFO order.
-  The caller controls admission at batch boundaries. Batches own archive
-  representation and source traces; replay schedules deferred Region inputs
-  and retains each opaque batch through apply and flush. Trace release on
-  cancellation also advances reporting.
-- Manifest construction validates only that the selected Region states form one
-  exact, gap-free tree covering the keyspace. It must not read segments or add
-  per-Region content preflight checks unless a concrete end-to-end failure can
-  violate the export-state contract. Segment content and integrity validation
-  belongs to restore.
-- Recovery applies user writes, transaction-file references, ingest, and
-  property changes. It skips Raft admin and physical layout records and fails
-  closed on unexpected topology or encryption state.
+- Missed export-state gossip across leader changes can very rarely leave peers
+  using different initial snapshots and publish Raft ranges out of order.
+  Restore streams contiguous blocks immediately and retains only metadata beyond
+  an index hole, independently per Region. Filling the missing prefix releases
+  waiting blocks. Replicas export the same committed entries, so contained waiting
+  ranges are redundant and can be discarded before data download. Selection owns
+  target filtering; ordering owns continuity. Unresolved deferred blocks fail at
+  metadata EOF; the restore adapter checks final coverage.
+- `SegmentDownloader` owns archive addressing independently of Session execution.
+  Range requests read only selected compressed blocks. The driver bounds concurrent
+  downloads and replay batches; this count limit does not bound metadata or total
+  process memory. Batches retain their bytes through apply and flush. Complete
+  snapshots require no archive reads. Apply resolves table and transaction-file
+  references.
+- Manifest construction validates only that selected Region states form one
+  exact, gap-free keyspace tree. It must not read segments or add per-Region
+  content preflight checks unless a concrete end-to-end failure can violate the
+  export-state contract. Segment content and integrity validation belong to restore.
+- Recovery applies user writes, transaction-file references, ingest, and property
+  changes. It skips Raft admin and physical layout records and fails closed on
+  unexpected topology or encryption state.
+- Region blocks carry inclusive Raft index ranges alongside their byte offsets.
+  The decoder validates these endpoints against the records and verifies block
+  checksums and cluster identity. Replay skips duplicate prefixes and entries
+  beyond the target, rejects holes, and requires every target to be reached.
 - `BackupCluster::of_snapshots` consumes complete `ChangeSet` snapshots and
   derives synthetic Region metadata for lock resolution. Exported-log state
   stays in the replay adapter. Online snapshots retain their captured Region

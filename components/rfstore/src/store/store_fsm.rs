@@ -310,10 +310,6 @@ impl RaftBatchSystem {
             split_check_scheduler,
             read_scheduler,
             raft_log_export_scheduler,
-            // TODO: Remove base_segment_id and end_segment_id entirely once the
-            // segment index contains enough information to select and order the
-            // required Region log ranges without these bounds.
-            raft_log_export_last_segment: Arc::new(AtomicU64::new(1)),
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -1242,9 +1238,6 @@ pub(crate) struct GlobalContext {
     pub(crate) split_check_scheduler: SplitCheckScheduler,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     pub(crate) raft_log_export_scheduler: exporting::worker::Scheduler,
-    /// StoreFsm is the sole writer. Peers sample this publication watermark
-    /// only when selecting a new initial snapshot and its scan bound.
-    pub(crate) raft_log_export_last_segment: Arc<AtomicU64>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
@@ -1830,10 +1823,6 @@ impl StoreFsm {
         let publication = Arc::new(());
         let task = exporting::worker::Task {
             regions,
-            last_segment_id: ctx
-                .global
-                .raft_log_export_last_segment
-                .load(Ordering::Acquire),
             publication: Arc::downgrade(&publication),
         };
         match ctx.global.raft_log_export_scheduler.schedule_force(task) {
@@ -1869,11 +1858,7 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::RaftLogExportPublished(segment_id) => {
-                self.ctx
-                    .global
-                    .raft_log_export_last_segment
-                    .store(segment_id, Ordering::Release);
+            StoreMsg::RaftLogExportPublished => {
                 self.store.export_publication = None;
             }
             StoreMsg::Start { store } => self.start(store),

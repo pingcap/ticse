@@ -74,11 +74,7 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     crate::store::peer_storage::write_engine_meta(&mut wb, 103, meta);
     let mut published = rfenginepb::RegionExportState::new();
     let meta = fsm.peer.get_store().shard_meta.as_ref().unwrap();
-    published.set_initial_snapshot(
-        exporting::Prologue::new(fsm.peer.region(), meta, 503).initial_snapshot,
-    );
-    published.base_segment_id = 503;
-    published.end_segment_id = 607;
+    published.set_initial_snapshot(exporting::new_initial_snapshot(fsm.peer.region(), meta));
     published.exported_index = 42;
     exporting::write_export_state(&mut wb, 103, fsm.peer.region(), &published);
     ctx.global.engines.raft.write(wb).unwrap();
@@ -91,9 +87,8 @@ fn test_future_export_state_gossip_preserves_published_progress_and_gc_fence() {
     let mut future = published.clone();
     future.mut_initial_snapshot().index = 52;
     future.exported_index = 67;
-    future.end_segment_id = 709;
     // Construct the wire input independently of the export-state sender.
-    future.mut_unknown_fields().add_varint(8, 127);
+    future.mut_unknown_fields().add_varint(4, 127);
     let mut data = exporting::RAFT_LOG_EXPORT_STATE_PREFIX.to_vec();
     data.extend_from_slice(&future.write_to_bytes().unwrap());
     fsm.peer

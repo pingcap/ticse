@@ -233,7 +233,7 @@ impl ApplyMsg {
 pub enum StoreMsg {
     Tick,
     /// Release the Store's publication slot after all objects are durable.
-    RaftLogExportPublished(u64),
+    RaftLogExportPublished,
     Start {
         store: metapb::Store,
     },

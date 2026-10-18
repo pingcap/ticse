@@ -17,8 +17,8 @@ use tikv_util::{
 use trace_event::types::TraceContext;
 
 use crate::store::{
-    Applier, ApplyContext, ApplyLogError, RaftApplyState, TERM_KEY, is_change_set_affect_mem_table,
-    is_property_change_set,
+    Applier as RfApplier, ApplyContext, ApplyLogError, RaftApplyState, TERM_KEY,
+    is_change_set_affect_mem_table, is_property_change_set,
     metrics::{
         NATIVE_BR_COMMITTED_LOG_REGION_ENTRY_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_KV_BYTES,
         NATIVE_BR_COMMITTED_LOG_REGION_KV_COUNT, NATIVE_BR_COMMITTED_LOG_REGION_RAFT_BYTES,
@@ -48,14 +48,14 @@ fn replay_flush_bytes() -> u64 {
 /// Duplicate indexes are skipped, while an index greater than the next
 /// expected index fails as a hole. Every selected index is consumed even when
 /// it has no logical KV mutation.
-pub struct CommittedLogReplayer {
-    region: CommittedLogReplayApplier,
+pub struct Replayer {
+    region: Applier,
     flush_bytes: u64,
     source_region: metapb::Region,
     flushed_snapshot: Option<InitialSnapshot>,
 }
 
-impl CommittedLogReplayer {
+impl Replayer {
     /// Creates a direct replayer for a shard that has already loaded its
     /// committed-log initial_snapshot.
     pub fn new(
@@ -79,7 +79,7 @@ impl CommittedLogReplayer {
         }
         let initial_snapshot_index = shard.get_write_sequence();
         let initial_snapshot_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
-        let sequence = CommittedLogReplaySequence::new(initial_snapshot_index, exported_index);
+        let sequence = Progress::new(initial_snapshot_index, exported_index);
         let stats = CommittedLogReplayStats::new(
             &region,
             store_id,
@@ -99,7 +99,7 @@ impl CommittedLogReplayer {
         peer.set_store_id(store_id);
         region.set_peers(vec![peer].into());
         Ok(Self {
-            region: CommittedLogReplayApplier {
+            region: Applier {
                 shard,
                 meta,
                 region: Some(region),
@@ -199,11 +199,11 @@ fn destroy_replay_context() {
 
 /// Owns workers initialized with the replay engine's apply context. Dropping
 /// the pool cancels queued work and joins workers before replay resources drop.
-pub struct CommittedLogReplayPool {
+pub struct Pool {
     pool: FuturePool,
 }
 
-impl CommittedLogReplayPool {
+impl Pool {
     /// Creates the workers used for snapshot loading, decoding, and replay.
     pub fn new(engine: Engine, concurrency: usize) -> Self {
         let concurrency = concurrency.max(1);
@@ -239,7 +239,7 @@ impl CommittedLogReplayPool {
     }
 }
 
-impl Drop for CommittedLogReplayPool {
+impl Drop for Pool {
     fn drop(&mut self) {
         self.pool.shutdown();
     }
@@ -247,19 +247,19 @@ impl Drop for CommittedLogReplayPool {
 
 /// Owns one Region's logical metadata and synchronous physical flushes while
 /// replay is paused at an entry boundary. Source log sequences stay unchanged.
-struct CommittedLogReplayApplier {
+struct Applier {
     shard: Arc<Shard>,
     meta: ShardMeta,
     region: Option<metapb::Region>,
     store_id: u64,
-    applier: Option<Applier>,
-    sequence: CommittedLogReplaySequence,
+    applier: Option<RfApplier>,
+    sequence: Progress,
     final_term: u64,
     bytes_at_last_flush: u64,
     stats: Option<CommittedLogReplayStats>,
 }
 
-impl CommittedLogReplayApplier {
+impl Applier {
     fn replay_entry(
         &mut self,
         ctx: &mut ApplyContext,
@@ -275,7 +275,7 @@ impl CommittedLogReplayApplier {
         if self.applier.is_none() {
             let snap = self.shard.try_new_snap_access()?;
             let apply_state = RaftApplyState::new(self.sequence.consumed_index, self.final_term);
-            self.applier = Some(Applier::new_for_recover(
+            self.applier = Some(RfApplier::new_for_recover(
                 self.store_id,
                 self.region.take().unwrap(),
                 snap,
@@ -430,12 +430,15 @@ impl CommittedLogReplayApplier {
     }
 }
 
-struct CommittedLogReplaySequence {
+// TODO: CommittedLogReplaySequence is highly misleading, and CommittedLog is a
+// deprecated prefix. Correct the naming completely, leaving no aliases or other
+// remnants of the old names.
+struct Progress {
     consumed_index: u64,
     exported_index: u64,
 }
 
-impl CommittedLogReplaySequence {
+impl Progress {
     fn new(initial_snapshot_index: u64, exported_index: u64) -> Self {
         Self {
             consumed_index: initial_snapshot_index,
@@ -589,9 +592,7 @@ mod tests {
         entry
     }
 
-    fn replay_fixture(
-        exported_index: u64,
-    ) -> (test_engine::TestEngine, CommittedLogReplayer, Arc<Shard>) {
+    fn replay_fixture(exported_index: u64) -> (test_engine::TestEngine, Replayer, Arc<Shard>) {
         let (test_engine, _) = test_engine::new_test_engine();
         let engine = test_engine.engine.clone();
         let shard = engine.get_shard(1).unwrap();
@@ -607,9 +608,7 @@ mod tests {
         region.set_peers(vec![peer].into());
         let mut meta = ShardMeta::new(engine.get_engine_id(), &test_engine::new_initial_cs(false));
         meta.set_property(TERM_KEY, &1_u64.to_le_bytes());
-        let replayer =
-            CommittedLogReplayer::new(&engine, region, shard.clone(), meta, exported_index)
-                .unwrap();
+        let replayer = Replayer::new(&engine, region, shard.clone(), meta, exported_index).unwrap();
         (test_engine, replayer, shard)
     }
 

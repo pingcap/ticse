@@ -12,10 +12,12 @@ use engine_traits::GetObjectOptions;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
 use raft::eraftpb::Entry;
-use rfenginepb::{CommittedLogBackupMeta, RaftEntrySegment, RaftEntrySegmentDataFile};
+use rfenginepb::{
+    CommittedLogBackupMeta, RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
+};
 use rfstore::store::raft_group_backup::format::{
     RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, RaftEntrySegmentBlock, decode_segment,
-    segment_data_file_blocks, segment_data_file_range,
+    segment_data_file_blocks,
 };
 
 use super::{committed_log_error, segment_id_from_object_key, segment_trace::SegmentObjectTrace};
@@ -30,7 +32,7 @@ use crate::{
 pub struct SegmentDownloader {
     dfs: Arc<dyn Dfs>,
     cluster_id: u64,
-    region_segments: BTreeMap<u64, RangeInclusive<u64>>,
+    region_logs: BTreeMap<u64, RangeInclusive<u64>>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 }
 
@@ -86,78 +88,47 @@ impl ReplayInput {
 }
 
 impl SegmentDownloader {
-    /// Validates and captures the manifest's remaining Region segment ranges
-    /// without I/O. Complete snapshots require no segment range.
+    /// Captures each Region's remaining inclusive Raft index range without I/O.
+    /// Complete snapshots require no archive reads.
     pub fn new(
         dfs: Arc<dyn Dfs>,
         meta: &CommittedLogBackupMeta,
         reporter: Arc<dyn ReportRestoreStepTrait>,
-    ) -> Result<Self> {
-        let mut region_segments = BTreeMap::new();
-        for region in &meta.regions {
-            let state = region.get_state();
-            if state.get_initial_snapshot().index >= state.exported_index {
-                continue;
-            }
-            if state.end_segment_id < state.base_segment_id {
-                return Err(committed_log_error(format!(
-                    "region {} has no segment for indexes {} through {}",
-                    region.region_id,
-                    state.get_initial_snapshot().index + 1,
-                    state.exported_index,
-                )));
-            }
-            region_segments.insert(
-                region.region_id,
-                state.base_segment_id..=state.end_segment_id,
-            );
-        }
-        Ok(Self {
+    ) -> Self {
+        let region_logs = meta
+            .regions
+            .iter()
+            .filter_map(|region| {
+                let state = region.get_state();
+                let index = state.get_initial_snapshot().index;
+                (index < state.exported_index)
+                    .then(|| (region.region_id, index + 1..=state.exported_index))
+            })
+            .collect();
+        Self {
             dfs,
             cluster_id: meta.cluster_id,
-            region_segments,
+            region_logs,
             reporter,
-        })
+        }
     }
 
-    /// Lists selected segment metadata keys in archive order without reading
-    /// their contents. Complete initial snapshots require no listing.
+    /// Lists all segment metadata keys. Region selection uses their Raft index
+    /// ranges, independently of publication order. Complete snapshots skip
+    /// listing.
     pub async fn list_segments(&self) -> Result<Vec<(u64, String)>> {
-        let Some(minimum) = self
-            .region_segments
-            .values()
-            .map(|range| *range.start())
-            .min()
-        else {
+        if self.region_logs.is_empty() {
             return Ok(Vec::new());
-        };
-        let maximum = self
-            .region_segments
-            .values()
-            .map(|range| *range.end())
-            .max()
-            .unwrap();
-        let mut start_after = format!("{:016x}.{}", minimum - 1, FileType::RaftLogSegment.suffix());
+        }
+        let mut start_after = String::new();
         let mut selected = Vec::new();
         loop {
-            let (mut objects, _, next) = self
+            let (objects, _, next) = self
                 .dfs
                 .list(&start_after, Some(RAFT_ENTRY_SEGMENT_OBJECT_PREFIX), None)
-                .await
-                .map_err(|err| committed_log_error(format!("failed to list segments: {err}")))?;
-            objects.sort_by(|left, right| left.key.cmp(&right.key));
+                .await?;
             for object in objects {
-                let id = segment_id_from_object_key(&object.key)?;
-                if id < minimum {
-                    continue;
-                }
-                if id > maximum {
-                    return Ok(selected);
-                }
-                selected.push((id, object.key));
-                if id == maximum {
-                    return Ok(selected);
-                }
+                selected.push((segment_id_from_object_key(&object.key)?, object.key));
             }
             let Some(next) = next else {
                 return Ok(selected);
@@ -166,9 +137,8 @@ impl SegmentDownloader {
         }
     }
 
-    /// Selects files in archive order and yields lazy range-download futures.
-    /// Only metadata reads are prefetched here; the caller decides when to poll
-    /// each data-file future. Region workers decode the compressed blocks.
+    /// Selects blocks by Raft index and yields lazy range-download futures.
+    /// The caller controls data download admission.
     pub fn read_files<'a>(
         &'a self,
         objects: Vec<(u64, String)>,
@@ -177,15 +147,24 @@ impl SegmentDownloader {
     {
         self.reporter.start_replay_segments(objects.len() as u64);
         let segments = stream::iter(objects)
-            .map(move |object| self.read_segment(object))
+            .map(|object| self.read_segment(object))
             .buffered(metadata_concurrency.max(1));
         let files = segments
             .map(move |segment| {
                 let files = self.select_files(segment?)?;
-                Ok::<_, Error>(stream::iter(files.map(Ok::<_, Error>)))
+                Ok::<_, Error>(stream::iter(files.into_iter().map(Ok::<_, Error>)))
             })
             .try_flatten();
-        files.map_ok(move |file| async move {
+        // Very rarely, missed export-state gossip across leader changes leaves
+        // peers with different initial snapshots. A backup using snapshot 100
+        // can encounter 121..130 before 101..140 in segment order. Defer only
+        // blocks beyond such a hole instead of collecting and sorting metadata.
+        let orders = self
+            .region_logs
+            .iter()
+            .map(|(&id, range)| (id, RegionReadOrder::new(range.start() - 1)))
+            .collect();
+        order_files(files, orders).map_ok(move |file| async move {
             split_data_file(self.read_data_file(file).await?, self.cluster_id)
         })
     }
@@ -210,52 +189,47 @@ impl SegmentDownloader {
             )));
         }
         Ok(DownloadedSegment {
-            id: segment_id,
             metadata: segment,
             trace,
         })
     }
 
-    /// Selects byte ranges using metadata alone, before any data-file I/O.
-    fn select_files(
-        &self,
-        segment: DownloadedSegment,
-    ) -> Result<impl Iterator<Item = FileRead> + use<>> {
-        let DownloadedSegment {
-            id: segment_id,
-            metadata,
-            trace,
-        } = segment;
-        let region_ids = Arc::new(
-            self.region_segments
-                .iter()
-                .filter_map(|(&id, segments)| segments.contains(&segment_id).then_some(id))
-                .collect::<BTreeSet<_>>(),
-        );
+    /// Selects only compressed blocks overlapping a Region's replay interval.
+    fn select_files(&self, segment: DownloadedSegment) -> Result<Vec<FileRead>> {
+        let DownloadedSegment { metadata, trace } = segment;
         let mut selected = Vec::new();
         for file in metadata
             .segment_data
+            .into_vec()
             .into_iter()
             .flat_map(|data| data.data_files.into_vec())
         {
-            let Some(range) =
-                segment_data_file_range(&file, region_ids.as_ref()).map_err(|err| {
-                    committed_log_error(format!(
-                        "invalid segment data file {} index: {err}",
-                        file.id
-                    ))
-                })?
-            else {
-                continue;
-            };
-            selected.push((file, range));
+            for block in file.region_blocks.into_vec() {
+                let Some(target) = self.region_logs.get(&block.region_id) else {
+                    continue;
+                };
+                if block.first_index > *target.end() || block.last_index < *target.start() {
+                    continue;
+                }
+                let log_range =
+                    block.first_index.max(*target.start())..=block.last_index.min(*target.end());
+                let start = block.compressed_offset;
+                let end = start.checked_add(block.compressed_length).ok_or_else(|| {
+                    committed_log_error(format!("data file {} block range overflows", file.id))
+                })?;
+                let mut selected_file = RaftEntrySegmentDataFile::new();
+                selected_file.id = file.id;
+                selected_file.compression_type = file.compression_type;
+                selected_file.region_blocks.push(block);
+                selected.push(FileRead {
+                    file: selected_file,
+                    range: start..end,
+                    log_range,
+                    trace: trace.clone(),
+                });
+            }
         }
-        Ok(selected.into_iter().map(move |(file, range)| FileRead {
-            file,
-            range,
-            region_ids: region_ids.clone(),
-            trace: trace.clone(),
-        }))
+        Ok(selected)
     }
 
     async fn read_data_file(&self, read: FileRead) -> Result<DownloadedFile> {
@@ -294,17 +268,128 @@ impl SegmentDownloader {
 
 /// Validated segment metadata and its download trace.
 struct DownloadedSegment {
-    id: u64,
     metadata: RaftEntrySegment,
     trace: Arc<SegmentObjectTrace>,
 }
 
-/// One range request and the exact Regions to decode from its envelope.
+/// One selected compressed block and its range request.
 struct FileRead {
     file: RaftEntrySegmentDataFile,
     range: Range<u64>,
-    region_ids: Arc<BTreeSet<u64>>,
+    /// Selected Raft indexes; the compressed block can extend beyond them.
+    log_range: RangeInclusive<u64>,
     trace: Arc<SegmentObjectTrace>,
+}
+
+impl FileRead {
+    fn block(&self) -> &RaftEntrySegmentRegionBlock {
+        &self.file.region_blocks[0]
+    }
+}
+
+/// Tracks contiguous ranges admitted to download for one Region. Only metadata
+/// beyond a missing prefix is retained; replay still validates the entries.
+struct RegionReadOrder {
+    covered_index: u64,
+    // No pending range contains another, so both starts and ends increase.
+    pending: BTreeMap<u64, FileRead>,
+}
+
+impl RegionReadOrder {
+    fn new(covered_index: u64) -> Self {
+        Self {
+            covered_index,
+            pending: BTreeMap::new(),
+        }
+    }
+
+    /// Admits a contiguous block, skips covered input, or defers a gap.
+    fn admit(&mut self, read: FileRead) -> Option<FileRead> {
+        if *read.log_range.end() <= self.covered_index {
+            return None;
+        }
+        if *read.log_range.start() > self.covered_index + 1 {
+            self.defer(read);
+            return None;
+        }
+        self.advance(*read.log_range.end());
+        Some(read)
+    }
+
+    /// Keeps only ranges that extend the pending coverage.
+    fn defer(&mut self, read: FileRead) {
+        let start = *read.log_range.start();
+        let end = *read.log_range.end();
+        if self
+            .pending
+            .range(..=start)
+            .next_back()
+            .is_some_and(|(_, previous)| *previous.log_range.end() >= end)
+        {
+            return;
+        }
+        while let Some((&covered_start, previous)) = self.pending.range(start..).next() {
+            if *previous.log_range.end() > end {
+                break;
+            }
+            self.pending.remove(&covered_start);
+        }
+        self.pending.insert(start, read);
+    }
+
+    /// Chooses the furthest-reaching range whose missing prefix is covered.
+    fn next_pending(&mut self) -> Option<FileRead> {
+        let next_index = self.covered_index.checked_add(1)?;
+        let (&start, _) = self.pending.range(..=next_index).next_back()?;
+        let read = self.pending.remove(&start).unwrap();
+        self.advance(*read.log_range.end());
+        Some(read)
+    }
+
+    /// Extends the contiguous prefix and releases covered waiting ranges.
+    fn advance(&mut self, index: u64) {
+        self.covered_index = index;
+        while let Some(entry) = self.pending.first_entry() {
+            if *entry.get().log_range.end() > index {
+                return;
+            }
+            entry.remove();
+        }
+    }
+
+    /// At metadata EOF, deferred input proves that a prefix is still missing.
+    /// The full restore adapter separately checks for a missing final tail.
+    fn check_pending(&self, region_id: u64) -> Result<()> {
+        let Some((&first_index, _)) = self.pending.first_key_value() else {
+            return Ok(());
+        };
+        Err(committed_log_error(format!(
+            "Region {region_id} has an index hole: expected {}, next block starts at {first_index}",
+            self.covered_index + 1,
+        )))
+    }
+}
+
+/// Streams independent Regions without making a gap in one stall the others.
+fn order_files<'a>(
+    files: impl Stream<Item = Result<FileRead>> + Send + 'a,
+    mut regions: BTreeMap<u64, RegionReadOrder>,
+) -> impl Stream<Item = Result<FileRead>> + Send + 'a {
+    async_stream::try_stream! {
+        futures::pin_mut!(files);
+        while let Some(file) = files.try_next().await? {
+            let order = regions.get_mut(&file.block().region_id).unwrap();
+            if let Some(file) = order.admit(file) {
+                yield file;
+            }
+            while let Some(file) = order.next_pending() {
+                yield file;
+            }
+        }
+        for (region_id, order) in regions {
+            order.check_pending(region_id)?;
+        }
+    }
 }
 
 /// Compressed bytes retain their selection until decoding on the consumer.
@@ -318,16 +403,18 @@ fn split_data_file(download: DownloadedFile, cluster_id: u64) -> Result<ReplayBa
     let FileRead {
         file,
         range,
-        region_ids,
         trace: segment_trace,
+        ..
     } = download.read;
-    let blocks = segment_data_file_blocks(
-        download.data,
-        &file,
-        range.start,
-        region_ids.as_ref(),
-        cluster_id,
-    )
-    .map_err(|err| committed_log_error(format!("invalid segment data file {}: {err}", file.id)))?;
+    let region_ids = file
+        .region_blocks
+        .iter()
+        .map(|block| block.region_id)
+        .collect::<BTreeSet<_>>();
+    let blocks =
+        segment_data_file_blocks(download.data, &file, range.start, &region_ids, cluster_id)
+            .map_err(|err| {
+                committed_log_error(format!("invalid segment data file {}: {err}", file.id))
+            })?;
     Ok(ReplayBatch::new(blocks, download.trace, segment_trace))
 }

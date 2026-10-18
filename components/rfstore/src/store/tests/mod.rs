@@ -243,7 +243,6 @@ pub(crate) fn new_test_raft_ctx(
         split_check_scheduler,
         read_scheduler,
         raft_log_export_scheduler: raft_log_export_worker.scheduler(),
-        raft_log_export_last_segment: Arc::new(AtomicU64::new(1)),
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
         importer,

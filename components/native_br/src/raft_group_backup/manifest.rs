@@ -134,14 +134,10 @@ pub(crate) async fn publish_committed_log_backup_meta(
     let meta = build_committed_log_backup_meta(candidates, cluster_id, backup_ts, keyspace_id)?;
     let first_region = &meta.regions[0];
     let first_state = first_region.get_state();
-    let mut min_base_segment_id = first_state.base_segment_id;
-    let mut max_end_segment_id = first_state.end_segment_id;
     let mut min_exported_index = first_state.exported_index;
     let mut max_exported_index = first_state.exported_index;
     for region in meta.regions.iter().skip(1) {
         let state = region.get_state();
-        min_base_segment_id = min_base_segment_id.min(state.base_segment_id);
-        max_end_segment_id = max_end_segment_id.max(state.end_segment_id);
         min_exported_index = min_exported_index.min(state.exported_index);
         max_exported_index = max_exported_index.max(state.exported_index);
     }
@@ -155,8 +151,6 @@ pub(crate) async fn publish_committed_log_backup_meta(
         "keyspace_id" => keyspace_id,
         "backup_ts" => backup_ts,
         "selected_region_count" => meta.regions.len(),
-        "min_base_segment_id" => min_base_segment_id,
-        "max_end_segment_id" => max_end_segment_id,
         "min_exported_index" => min_exported_index,
         "max_exported_index" => max_exported_index,
         "manifest_size" => manifest_size);
@@ -211,8 +205,6 @@ mod tests {
         exported_index: u64,
     ) -> RegionExport {
         let mut state = RegionExportState::new();
-        state.base_segment_id = region_id;
-        state.end_segment_id = region_id;
         state.exported_index = exported_index;
         let mut initial_snapshot = rfenginepb::InitialSnapshot::new();
         initial_snapshot.index = exported_index;

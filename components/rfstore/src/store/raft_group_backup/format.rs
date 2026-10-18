@@ -3,7 +3,7 @@
 
 //! Immutable committed-log segment encoding and decoding.
 
-use std::{borrow::Cow, collections::BTreeSet, io, ops::Range};
+use std::{borrow::Cow, collections::BTreeSet, io};
 
 use bytes::Bytes;
 use protobuf::{Message, ProtobufEnum};
@@ -60,6 +60,11 @@ pub(super) fn append_segment_region_block(
     cluster_id: u64,
     compression_type: rfengine::CompressionType,
 ) {
+    let first_index = records
+        .first()
+        .expect("exported Region block is nonempty")
+        .index;
+    let last_index = records.last().unwrap().index;
     let mut block_segment = RaftEntrySegment::new();
     block_segment.version = RAFT_ENTRY_SEGMENT_VERSION;
     block_segment.cluster_id = cluster_id;
@@ -67,6 +72,8 @@ pub(super) fn append_segment_region_block(
     let encoded = encode_segment(&mut block_segment);
     let mut region_block = RaftEntrySegmentRegionBlock::new();
     region_block.region_id = region_id;
+    region_block.first_index = first_index;
+    region_block.last_index = last_index;
     region_block.compressed_offset = data.len() as u64;
     match compression_type {
         rfengine::CompressionType::NoCompression => data.extend_from_slice(&encoded),
@@ -77,35 +84,6 @@ pub(super) fn append_segment_region_block(
     }
     region_block.compressed_length = data.len() as u64 - region_block.compressed_offset;
     region_blocks.push(region_block);
-}
-
-/// Selects the single byte range containing every requested Region in a data
-/// file.
-///
-/// The envelope may include unrequested blocks between selected offsets, so
-/// each data file needs at most one object-store range request.
-pub fn segment_data_file_range(
-    file: &RaftEntrySegmentDataFile,
-    region_ids: &BTreeSet<u64>,
-) -> Result<Option<Range<u64>>> {
-    let mut selected_range: Option<Range<u64>> = None;
-    for block in file
-        .region_blocks
-        .iter()
-        .filter(|block| region_ids.contains(&block.region_id))
-    {
-        let block_end = block
-            .compressed_offset
-            .checked_add(block.compressed_length)
-            .ok_or_else(|| -> crate::Error {
-                box_err!("raft entry segment data file {} is too large", file.id)
-            })?;
-        selected_range = Some(match selected_range {
-            Some(range) => range.start.min(block.compressed_offset)..range.end.max(block_end),
-            None => block.compressed_offset..block_end,
-        });
-    }
-    Ok(selected_range)
 }
 
 fn decompress_segment_block(data: &[u8], compression_type: u32) -> Result<Cow<'_, [u8]>> {
@@ -123,6 +101,8 @@ fn decompress_segment_block(data: &[u8], compression_type: u32) -> Result<Cow<'_
 pub struct RaftEntrySegmentBlock {
     pub region_id: u64,
     file_id: u64,
+    first_index: u64,
+    last_index: u64,
     cluster_id: u64,
     compression_type: u32,
     data: Bytes,
@@ -136,7 +116,9 @@ impl RaftEntrySegmentBlock {
             .map_err(|err| -> crate::Error {
                 box_err!("invalid segment data file {}: {err}", self.file_id)
             })?;
-        if segment.cluster_id != self.cluster_id
+        if segment.entries.first().map(|entry| entry.index) != Some(self.first_index)
+            || segment.entries.last().map(|entry| entry.index) != Some(self.last_index)
+            || segment.cluster_id != self.cluster_id
             || segment
                 .entries
                 .iter()
@@ -201,6 +183,8 @@ pub fn segment_data_file_blocks(
         blocks.push(RaftEntrySegmentBlock {
             region_id: block.region_id,
             file_id: file.id,
+            first_index: block.first_index,
+            last_index: block.last_index,
             cluster_id,
             compression_type: file.compression_type,
             data: data.slice(relative_start as usize..relative_end as usize),
@@ -318,10 +302,8 @@ mod tests {
             rfengine::CompressionType::Lz4Compression,
         ] {
             let (data, mut file) = data_file(&histories, compression);
-            let expected_range = file.region_blocks[1].compressed_offset..data.len() as u64;
+            let range = file.region_blocks[1].compressed_offset..data.len() as u64;
             file.region_blocks.reverse();
-            let range = segment_data_file_range(&file, &requested).unwrap().unwrap();
-            assert_eq!(range, expected_range);
             assert_eq!(
                 decode_blocks(
                     data.slice(range.start as usize..range.end as usize),
@@ -334,8 +316,8 @@ mod tests {
                 expected
             );
             assert_eq!(
-                segment_data_file_range(&file, &BTreeSet::from([999])).unwrap(),
-                None
+                decode_blocks(data.clone(), &file, 0, &BTreeSet::from([999]), 907).unwrap(),
+                Vec::new()
             );
         }
     }
@@ -361,6 +343,8 @@ mod tests {
         file.id = 503;
         file.region_blocks.push(RaftEntrySegmentRegionBlock {
             region_id: 211,
+            first_index: 31,
+            last_index: 31,
             compressed_length: data.len() as u64,
             ..Default::default()
         });

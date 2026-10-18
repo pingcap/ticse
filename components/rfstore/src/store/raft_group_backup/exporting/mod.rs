@@ -13,7 +13,7 @@ pub use requests::{
     CommittedLogBackupRegion, CommittedLogBackupRequest, CommittedLogBackupResults,
     CommittedLogControlRequest, collect_committed_log_export_states, set_export_enabled,
 };
-pub use state::{Batch, Prologue, Published, load_ready_export_state};
+pub use state::{Batch, Published, load_ready_export_state, new_initial_snapshot};
 pub(crate) use state::{
     PeerContext, PublicationRequests, RAFT_LOG_EXPORT_STATE_PREFIX, current_export_state,
     load_export_state, restore_export_state, write_export_state,

@@ -126,12 +126,9 @@ enum RegionExportStateVersion {
 // Region identity.
 message RegionExportState {
     InitialSnapshot initial_snapshot = 1;
-    uint64 base_segment_id = 2;
-    uint64 exported_index = 3;
-    repeated FileDependency dependency_objects = 4;
-    uint64 end_segment_id = 5;
-    reserved 6, 7;
-    RegionExportStateVersion version = 8;
+    uint64 exported_index = 2;
+    repeated FileDependency dependency_objects = 3;
+    RegionExportStateVersion version = 4;
 }
 
 // Opaque snapshot selected by its Raft log index.
@@ -162,6 +159,9 @@ message RaftEntrySegmentRegionBlock {
     // Byte range of the independently compressed block in the data object.
     uint64 compressed_offset = 2;
     uint64 compressed_length = 3;
+    // Inclusive Raft index range of this Region block.
+    uint64 first_index = 4;
+    uint64 last_index = 5;
 }
 
 message RaftEntrySegmentData {
