@@ -365,12 +365,11 @@ fn start_server_impl(
     );
 
     // `memory_upper_threshold` represents the total cop-worker memory budget;
-    // subtract `cop_block_cache_size` so the residual MemoryLimiter cap covers
-    // admitted request and memory-store bytes. Otherwise block cache +
-    // MemoryLimiter could sum past pod RSS limit and OOM under cop full-scan /
-    // checksum.
+    // subtract block and metadata caches so the residual MemoryLimiter cap
+    // covers admitted request and memory-store bytes.
     let memory_upper_threshold = config.memory_upper_threshold.as_memory_size();
     let cop_block_cache_size = config.cop_block_cache_size.0;
+    let meta_file_cache_size = config.meta_file_cache_size();
     let ia_enabled = config.is_ia_enabled();
     // Subtract the cop block cache only when IA is enabled: the coprocessor-
     // worker's remote DAG reads actually fill it, so the limiter must leave
@@ -380,7 +379,7 @@ fn start_server_impl(
     let memory_limiter_cap = if ia_enabled {
         memory_upper_threshold
             .saturating_sub(cop_block_cache_size)
-            .saturating_sub(config.ia_metadata_cache_reservation())
+            .saturating_sub(meta_file_cache_size)
     } else {
         memory_upper_threshold
     };
@@ -460,7 +459,6 @@ fn start_server_impl(
         None
     }
     .unzip();
-    let meta_file_cache_size = config.cop_block_cache_size.0 / 4;
     let meta_file_cache = new_meta_file_cache(meta_file_cache_size);
     let http_client = Arc::new(
         security_mgr
@@ -1302,7 +1300,7 @@ impl Config {
             self.ia_manager_options()?
                 .validate_memory_store()
                 .map_err(|err| err.to_string())?;
-            let reservation = self.ia_metadata_cache_reservation();
+            let reservation = self.meta_file_cache_size();
             let budget = self.memory_upper_threshold.as_memory_size();
             if budget > SysQuota::memory_limit_in_bytes() {
                 return Err("memory-upper-threshold exceeds the process memory limit".into());
@@ -1335,13 +1333,9 @@ impl Config {
         Ok(opts)
     }
 
-    // Payload and request bytes share runtime admission; only metadata is
-    // reserved upfront here, in addition to the block cache.
-    fn ia_metadata_cache_reservation(&self) -> u64 {
-        match self.ia_segment_store {
-            IaSegmentStore::Disk => 0,
-            IaSegmentStore::Memory => self.cop_block_cache_size.0 / 4,
-        }
+    // Metadata stays in memory for both disk and memory segment stores.
+    fn meta_file_cache_size(&self) -> u64 {
+        self.cop_block_cache_size.0 / 4
     }
 
     pub fn is_remote_cop_enabled(&self) -> bool {
@@ -1396,11 +1390,7 @@ mod tests {
             ..Default::default()
         };
         config.validate().unwrap();
-        // Only the independent metadata cache is reserved upfront.
-        assert_eq!(
-            config.ia_metadata_cache_reservation(),
-            ReadableSize::mb(1).0
-        );
+        assert_eq!(config.meta_file_cache_size(), ReadableSize::mb(1).0);
         let serialized = toml::to_string(&config).unwrap();
         let decoded: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(decoded.ia_segment_store, IaSegmentStore::Memory);
@@ -1418,7 +1408,7 @@ mod tests {
         drop(manager);
 
         config.ia_segment_store = IaSegmentStore::Disk;
-        assert_eq!(config.ia_metadata_cache_reservation(), 0);
+        assert_eq!(config.meta_file_cache_size(), ReadableSize::mb(1).0);
         let ctx = create_ia_ctx(&config, fs, runtime.handle(), &memory_limiter).unwrap();
         let IaCtx::Enabled(manager, _) = ctx else {
             panic!("IA must be enabled")
