@@ -910,7 +910,9 @@ impl CompactionRequest {
             bt_config.map_or(0, |c| c.max_blob_table_size as u64 + inputs.max_blob_block);
 
         // Inputs not read by segment are downloaded whole: once as the file,
-        // once more in the output builder.
+        // once more in the output builder. Their old blocks are not sized from
+        // `old_kv_size`: they are mostly L0 files, and an L0 holds at most one
+        // mem-table, so its history of a key stays small.
         let whole_read_inputs = 2 * self
             .input_size
             .saturating_sub(self.streamed_input_metas().size());
@@ -943,21 +945,12 @@ impl CompactionRequest {
         let running_uploads =
             max_inflight_upload_size.max(largest_output_sst.max(largest_output_blob_table));
 
-        let estimate = whole_read_inputs
+        whole_read_inputs
             + prefetch_windows
             + output_sst_copies
             + output_sst_filter
             + largest_output_blob_table
-            + running_uploads;
-        // `old_kv_size` counts an old blob ref at the blob's full length, but
-        // L0 and L1Plus keep the ref and never read the blob, so a long blob
-        // history would be reserved for nothing. `input_size` already counts
-        // every input blob table, so its 2x covers the blobs a Major holds.
-        if inputs.has_sst_with_blob_refs {
-            estimate.min(self.input_size * 2)
-        } else {
-            estimate
-        }
+            + running_uploads
     }
 }
 
@@ -9619,6 +9612,7 @@ mod tests {
         metrics::ENGINE_COMPACTION_STREAMING_META_SECONDS,
         table::{
             LZ4_COMPRESSION, NO_COMPRESSION, Value,
+            blobtable::BlobRef,
             fts::{
                 IntPk, new_tracked_index_meta,
                 test_util::{SchemaBuilder, new_schema_file},
@@ -10110,120 +10104,114 @@ mod tests {
         }
     }
 
-    /// `old_kv_size` counts an old blob ref at the blob's full length, which
-    /// only a compaction that reads the blobs back holds. With blob refs in
-    /// the inputs the estimate stops at `input_size * 2`, what every
-    /// compaction reserved before streaming, so no case reserves less than it
-    /// did then. Without blob refs a large old-version block keeps its
-    /// figure (#5205).
-    #[test]
-    fn test_estimated_peak_memory_with_blob_refs_stops_at_double_input() {
-        const MIB: u64 = 1024 * 1024;
-        let cap = DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE;
-        // Every request reads its one input, id 1, by segment, so only the
-        // measured terms can push it past 2x input.
-        let request = |compaction_tp, input_size: u64| {
-            let mut req = l1_plus_request(input_size, true);
-            req.compaction_tp = compaction_tp;
-            req
-        };
-        let l0 = |bt_config| {
-            CompactionType::L0(L0Compaction {
-                multi_cf_l1_tables: vec![vec![1], vec![], vec![]],
-                sst_config: TableBuilderOptions::default(),
-                bt_config,
-                ..Default::default()
-            })
-        };
-        let major = |bt_config| {
-            CompactionType::Major(MajorCompaction {
-                ln_tables: vec![(0, vec![(3, vec![1])])].into_iter().collect(),
-                sst_config: TableBuilderOptions::default(),
-                bt_config,
-                ..Default::default()
-            })
-        };
-        let l1_plus = || l1_plus_request(1, true).compaction_tp;
-        let blob_output = || Some(BlobTableBuildOptions::default());
-        let measured = |old_block_mib: u64, has_sst_with_blob_refs| {
-            let mut inputs = StreamedInputs::unmeasured();
-            inputs.max_sst_block_uncompressed = old_block_mib * MIB;
-            inputs.has_sst_with_blob_refs = has_sst_with_blob_refs;
-            inputs
-        };
-        // (case, request, old-version block in MiB, blob refs, stops at 2x input)
-        let cases = [
-            // 1600 versions of a 1 MiB value kept as blob refs: L0 and L1Plus
-            // never read the blobs, so `old_kv_size` would reserve 1.6 GiB of
-            // nothing.
-            (
-                "l1_plus_long_blob_history",
-                request(l1_plus(), 200 * MIB),
-                1600,
-                true,
-                true,
-            ),
-            (
-                "l0_long_blob_history",
-                request(l0(blob_output()), 200 * MIB),
-                1600,
-                true,
-                true,
-            ),
-            // A Major reads the same history into its blob builder; its input
-            // counts every blob table, so 2x input still covers it twice.
-            (
-                "major_long_blob_history",
-                request(major(blob_output()), 1800 * MIB),
-                1600,
-                true,
-                true,
-            ),
-            // Blob output turned off: the blobs come back inline, as before streaming.
-            (
-                "major_blob_output_off",
-                request(major(None), 1800 * MIB),
-                1600,
-                true,
-                true,
-            ),
-            // Blob refs and a key with many small inline versions in one
-            // input: the same as before streaming.
-            (
-                "blob_refs_beside_a_large_inline_block",
-                request(l1_plus(), 300 * MIB),
-                1536,
-                true,
-                true,
-            ),
-            // No blob refs: a key with many inline versions keeps its old block
-            // uncompressed in the SST builder, which 2x input misses (#5205).
-            (
-                "large_inline_block_without_blob_refs",
-                request(l1_plus(), 300 * MIB),
-                1536,
-                false,
-                false,
-            ),
-        ];
-        for (case, req, old_block_mib, has_blob_refs, stops_at_double_input) in cases {
-            let uncapped = req.estimated_peak_memory(cap, Some(&measured(old_block_mib, false)));
-            assert!(
-                uncapped > req.input_size * 2,
-                "{}: the fixture must exceed 2x input",
-                case
-            );
-            let estimate =
-                req.estimated_peak_memory(cap, Some(&measured(old_block_mib, has_blob_refs)));
-            if stops_at_double_input {
-                assert_eq!(estimate, req.input_size * 2, "{}", case);
-            } else {
-                assert_eq!(estimate, uncapped, "{}", case);
-            }
+    /// One WRITE_CF SST on `fs` holding `versions` versions of a single key
+    /// with `value_len`-byte values, attached to `req` at `level`. With
+    /// `as_blob_refs` every version is a blob ref, so its old region is a blob
+    /// history; otherwise it is an inline history of a compressible value.
+    async fn build_one_key_history_input(
+        req: &mut CompactionRequest,
+        fs: &Arc<dyn dfs::Dfs>,
+        file_id: u64,
+        level: usize,
+        versions: u64,
+        value_len: usize,
+        as_blob_refs: bool,
+    ) {
+        let key = format!("{:08}", file_id);
+        let mut builder = sstable::Builder::new(
+            file_id,
+            4096,
+            LZ4_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        for version in (1..=versions).rev() {
+            let value_buf = Value::encode_buf(0u8, &[0], version, &vec![b'x'; value_len]);
+            let mut value = Value::decode(value_buf.as_slice());
+            let blob_ref = as_blob_refs.then(|| {
+                value.set_blob_ref();
+                BlobRef::new(7, 0, value_len as u32, value_len as u32)
+            });
+            builder
+                .add(InnerKey::from_inner_buf(key.as_bytes()), &value, blob_ref)
+                .unwrap();
         }
-        // A figure already below the cap is left alone.
-        let req = request(l1_plus(), 200 * MIB);
-        assert!(req.estimated_peak_memory(cap, Some(&measured(0, true))) < req.input_size * 2);
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        let data = Bytes::from(buf);
+        req.input_size += data.len() as u64;
+        fs.create(file_id, data, dfs::Options::default())
+            .await
+            .unwrap();
+        req.input_files.insert(
+            file_id,
+            FileMeta {
+                cf: WRITE_CF as i8,
+                level: level as u8,
+                file_type: FileType::Sst,
+                smallest: Bytes::copy_from_slice(&res.smallest),
+                biggest: Bytes::copy_from_slice(&res.biggest),
+                table_meta_off: res.meta_offset,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// With blob on, a large value lives in a blob table, but a hot row of
+    /// small values, such as a counter, stays inline and piles up versions.
+    /// Blob refs of other keys in the request must not cut what that history
+    /// takes: the output builder holds it uncompressed. It compresses far
+    /// below `input_size * 2`, so only its own figure covers it.
+    #[test]
+    fn test_estimated_peak_memory_keeps_an_inline_history_beside_blob_refs() {
+        const BLOB_VERSIONS: u64 = 200;
+        const BLOB_VALUE_LEN: usize = 64 * 1024;
+        const HOT_ROW_VERSIONS: u64 = 50_000;
+        const HOT_ROW_VALUE_LEN: usize = 256;
+        let min_blob_size = BlobTableBuildOptions::default().min_blob_size as usize;
+        assert!(BLOB_VALUE_LEN >= min_blob_size && HOT_ROW_VALUE_LEN < min_blob_size);
+        let _serial = metrics_test_lock();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs: Arc<dyn dfs::Dfs> = Arc::new(InMemFs::new());
+        rt.block_on(async {
+            let mut req = empty_compaction_request();
+            let (blob_versions, blob_len) = (BLOB_VERSIONS, BLOB_VALUE_LEN);
+            build_one_key_history_input(&mut req, &fs, 21, 1, blob_versions, blob_len, true).await;
+            let (hot_versions, hot_len) = (HOT_ROW_VERSIONS, HOT_ROW_VALUE_LEN);
+            build_one_key_history_input(&mut req, &fs, 22, 2, hot_versions, hot_len, false).await;
+            req.compaction_tp = CompactionType::L1Plus(L1PlusCompaction {
+                cf: WRITE_CF as isize,
+                level: 1,
+                gc_safe_point: 0,
+                keep_latest_obsolete_tombstone: false,
+                upper_level: vec![21],
+                lower_level: vec![22],
+                sst_config: TableBuilderOptions::default(),
+                metrics_type: "l1_plus".to_string(),
+                bt_config: None,
+            });
+            let inline_history = (HOT_ROW_VERSIONS - 1) * HOT_ROW_VALUE_LEN as u64;
+            assert!(
+                req.input_size * 2 < inline_history,
+                "the fixture must compress the history below 2x input"
+            );
+
+            let inputs = open_inputs_for_test(&fs, &req).await;
+            let estimate =
+                req.estimated_peak_memory(DEFAULT_MAX_INFLIGHT_UPLOAD_SIZE, Some(&inputs));
+            // The builder's entries and the block built from them.
+            assert!(
+                estimate >= 2 * inline_history,
+                "estimate {} does not cover the inline history {} twice",
+                estimate,
+                inline_history
+            );
+        });
     }
 
     /// Only the levels a compaction reads by segment leave the whole-read term,
@@ -11358,11 +11346,7 @@ mod tests {
             if let CompactionType::Major(c) = &mut req.compaction_tp {
                 c.bt_config = Some(BlobTableBuildOptions::default());
             }
-            let mut inputs = open_inputs_for_test(&fs, &req).await;
-            // The fixture's SSTs hold blob refs; the composition is checked
-            // below the `input_size * 2` cap, which has its own test.
-            assert!(inputs.has_sst_with_blob_refs);
-            inputs.has_sst_with_blob_refs = false;
+            let inputs = open_inputs_for_test(&fs, &req).await;
             assert!(
                 inputs.max_sst_block_uncompressed > 0
                     && inputs.max_blob_block > 0

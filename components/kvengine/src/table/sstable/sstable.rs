@@ -1532,6 +1532,11 @@ pub struct SizingProperties {
     /// The same for the old-version entries. `None` on a file written before
     /// the property existed.
     pub old_kv_size: Option<u64>,
+    /// The blob lengths `old_kv_size` counts for old blob refs. Present
+    /// whenever `old_kv_size` is.
+    pub old_blob_size: u64,
+    /// Old-version entries, each of which a kept blob ref costs one ref.
+    pub old_entries: u32,
     /// Main-region entries, which is what sizes the output's key filter.
     pub entries: u32,
     /// Non-zero when values sit in blob tables, which makes `kv_size`
@@ -1570,6 +1575,10 @@ pub fn read_sizing_properties(
             props.kv_size = parse_u64_property(val)?;
         } else if key == PROP_KEY_OLD_KV_SIZE {
             props.old_kv_size = Some(parse_u64_property(val)?);
+        } else if key == PROP_KEY_OLD_BLOB_SIZE {
+            props.old_blob_size = parse_u64_property(val)?;
+        } else if key == PROP_KEY_OLD_ENTRIES {
+            props.old_entries = parse_u32_property(val)?;
         } else if key == PROP_KEY_ENTRIES {
             props.entries = parse_u32_property(val)?;
         } else if key == PROP_KEY_IN_USE_TOTAL_BLOB_SIZE {

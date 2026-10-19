@@ -28,6 +28,9 @@ pub const PROP_KEY_TOMBS: &[u8] = b"tombs";
 pub const PROP_KEY_KV_SIZE: &[u8] = b"kv_size";
 /// `kv_size` of the old-version entries. Absent on files written before it.
 pub const PROP_KEY_OLD_KV_SIZE: &[u8] = b"old_kv_size";
+/// The blob lengths `old_kv_size` counts for old blob refs. Written whenever
+/// `old_kv_size` is.
+pub const PROP_KEY_OLD_BLOB_SIZE: &[u8] = b"old_blob_size";
 pub const PROP_KEY_IN_USE_TOTAL_BLOB_SIZE: &[u8] = b"in_use_total_blob_size";
 /// The bytes of inline values at least `min_blob_size` long, the bytes a
 /// compaction would separate into blob tables. Written only by builders given
@@ -175,6 +178,9 @@ pub struct Builder {
     /// far better than the main region, so a compaction sizes an old block
     /// from this rather than from `kv_size`.
     old_kv_size: u64,
+    /// The part of `old_kv_size` that is blob refs' `original_len`, so a
+    /// compaction that keeps the refs can size an old block without the blobs.
+    old_blob_size: u64,
     /// The total size of values stored in the blob table that are currently in
     /// use.
     total_blob_size: u64,
@@ -217,6 +223,7 @@ impl Default for Builder {
             tombs: 0,
             kv_size: 0,
             old_kv_size: 0,
+            old_blob_size: 0,
             total_blob_size: 0,
             min_blob_size: None,
             blob_eligible_inline_size: 0,
@@ -284,6 +291,7 @@ impl Builder {
         self.old_entries = 0;
         self.kv_size = 0;
         self.old_kv_size = 0;
+        self.old_blob_size = 0;
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -317,6 +325,7 @@ impl Builder {
                 }
                 self.old_kv_size += (key.len() + val.user_meta_len()) as u64
                     + value_blob_ref.map_or(val.value_len() as u64, |r| r.original_len as u64);
+                self.old_blob_size += value_blob_ref.map_or(0, |r| r.original_len as u64);
                 self.old_entries += 1;
             }
             Some(Ordering::Greater) => {
@@ -518,6 +527,11 @@ impl Builder {
         let write_old_kv_size = true;
         if write_old_kv_size {
             Builder::add_property(buf, PROP_KEY_OLD_KV_SIZE, &self.old_kv_size.to_le_bytes());
+            Builder::add_property(
+                buf,
+                PROP_KEY_OLD_BLOB_SIZE,
+                &self.old_blob_size.to_le_bytes(),
+            );
         }
         Builder::add_property(
             buf,

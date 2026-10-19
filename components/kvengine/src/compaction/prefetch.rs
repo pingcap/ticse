@@ -6,7 +6,7 @@
 //! downloaded at open. One SST level shares one [`PrefetchBuffer`] per region;
 //! each blob table gets its own.
 
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{collections::HashMap, mem::size_of, ops::Range, sync::Arc};
 
 use bytes::Bytes;
 use futures::future::try_join_all;
@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    CompactionRequest, FileMeta,
+    CompactionRequest, CompactionType, FileMeta,
     dfs::{self, Dfs, FileType},
     ia::{
         ia_file::{SegmentOffsets, blob_segment_offsets, sst_segment_offsets},
@@ -27,7 +27,7 @@ use crate::{
     metrics::*,
     table::{
         Error, Result,
-        blobtable::{blobtable::BlobTable, builder::BlobFooter},
+        blobtable::{BlobRef, blobtable::BlobTable, builder::BlobFooter},
         file::{File, FileMmapGuard, InMemFile, MmapData},
         search,
         sstable::{self, SsTable},
@@ -314,8 +314,8 @@ pub struct StreamedInputs {
     /// streams from `max_consecutive_segments_bytes`.
     pub max_prefetched_bytes: u64,
     /// Per level, the most one key's versions can take in the output builder:
-    /// the larger of a file's main-region estimate and its `old_kv_size`, max
-    /// over the level's files, summed over the levels.
+    /// the larger of a file's main-region and old-block estimates from
+    /// `sst_layout`, max over the level's files, summed over the levels.
     pub max_sst_block_uncompressed: u64,
     /// Largest single blob entry per blob table, in on-disk bytes because the
     /// builder takes entries compressed, summed over the tables.
@@ -324,9 +324,6 @@ pub struct StreamedInputs {
     /// bytes they came from, which together give the inputs' entry density.
     pub sst_entries: u64,
     pub sst_data_size: u64,
-    /// Whether any streamed input SST holds blob refs, whose full blob length
-    /// `old_kv_size` counts.
-    pub has_sst_with_blob_refs: bool,
 }
 
 impl StreamedInputs {
@@ -344,7 +341,6 @@ impl StreamedInputs {
             max_blob_block: 0,
             sst_entries: 0,
             sst_data_size: 0,
-            has_sst_with_blob_refs: false,
         }
     }
 
@@ -373,6 +369,12 @@ pub async fn open_inputs(
         warn!("compaction level ids have no input file meta, reading them whole";
             "ids" => ?streamed_metas.ids_without_meta);
     }
+    // Only a Major without blob output reads the blobs back inline, see
+    // `compact_for_cf`; every other compaction keeps an old blob ref a ref.
+    // After `min_blob_size` is raised, a Major with blob output also inlines
+    // the blobs below it, each under `min_blob_size`; those stay uncounted.
+    let blobs_inlined =
+        matches!(&req.compaction_tp, CompactionType::Major(c) if c.bt_config.is_none());
     let mut inputs = StreamedInputs::unmeasured();
     for metas in &streamed_metas.sst_levels {
         let sized = open_sst_level(
@@ -380,6 +382,7 @@ pub async fn open_inputs(
             segment_size,
             read_ahead_segments,
             metas,
+            blobs_inlined,
             opts,
             &mut inputs,
         )
@@ -432,6 +435,7 @@ async fn open_sst_level(
     segment_size: u64,
     read_ahead_segments: usize,
     files: &[(u64, FileMeta)],
+    blobs_inlined: bool,
     opts: dfs::Options,
     inputs: &mut StreamedInputs,
 ) -> Result<bool> {
@@ -445,7 +449,8 @@ async fn open_sst_level(
     let mut max_block = 0;
     for ((file_id, file_meta), meta) in files.iter().zip(metas) {
         let meta_off = file_meta.table_meta_off as u64;
-        let Some(layout) = sst_layout(*file_id, &meta, meta_off, segment_size)? else {
+        let Some(layout) = sst_layout(*file_id, &meta, meta_off, segment_size, blobs_inlined)?
+        else {
             return Ok(false);
         };
         let new_region_end = layout.new_region_end;
@@ -455,7 +460,6 @@ async fn open_sst_level(
         // counts only the main region, so the old region's bytes would dilute it.
         inputs.sst_entries += layout.entries;
         inputs.sst_data_size += new_region_end;
-        inputs.has_sst_with_blob_refs |= layout.has_blob_refs;
         let offsets = &layout.segments.offsets;
         // The two regions are physically disjoint and `footer.data_len()` is
         // an explicit boundary, so the split is exact.
@@ -617,8 +621,6 @@ struct SstLayout {
     max_block_uncompressed: u64,
     /// Its main-region entries.
     entries: u64,
-    /// Whether it holds blob refs (`in_use_total_blob_size > 0`).
-    has_blob_refs: bool,
 }
 
 /// Parses an SST's meta tail into its prefetch layout and its reservation
@@ -629,6 +631,7 @@ fn sst_layout(
     meta: &Bytes,
     meta_off: u64,
     segment_size: u64,
+    blobs_inlined: bool,
 ) -> Result<Option<SstLayout>> {
     let meta_file = InMemFile::new(file_id, meta.clone());
     let footer_data = meta_file.read_footer(SsTable::footer_size())?;
@@ -656,17 +659,23 @@ fn sst_layout(
         return Ok(None);
     };
     let segments = sst_segment_offsets(&meta_file, meta_off, &footer, segment_size)?;
-    // A key's versions share the key as the old block's common prefix, so each
-    // costs 16 bytes of framing there while `old_kv_size` counts the whole key.
-    // The region's total bounds its block for keys of 16+ bytes; every TiDB
-    // key is (a row key is 19).
+    // The old region's total bounds one key's old block: versions share the key
+    // as the block's common prefix, so each one's 16 bytes of framing fit in the
+    // whole key `old_kv_size` counts (every TiDB key is 16+ bytes). A kept blob
+    // ref costs the ref, not the blob `old_kv_size` counts; charging a ref per
+    // old entry, blob or not, keeps this a bound.
+    let old_block = if blobs_inlined {
+        old_kv_size
+    } else {
+        old_kv_size.saturating_sub(props.old_blob_size)
+            + u64::from(props.old_entries) * size_of::<BlobRef>() as u64
+    };
     let main = uncompressed_block_size(segments.max_block_size, &props, footer.data_len() as u64);
     Ok(Some(SstLayout {
-        max_block_uncompressed: main.max(old_kv_size),
+        max_block_uncompressed: main.max(old_block),
         segments,
         new_region_end: footer.data_len() as u64,
         entries: props.entries.into(),
-        has_blob_refs: props.in_use_total_blob_size > 0,
     }))
 }
 
@@ -1165,6 +1174,7 @@ mod tests {
                 SEGMENT_SIZE as u64,
                 2,
                 &[(sst_id, file_meta)],
+                false,
                 dfs::Options::default(),
                 &mut inputs,
             )
@@ -1252,6 +1262,7 @@ mod tests {
                 SEGMENT_SIZE as u64,
                 1,
                 &[(FILE_ID, file_meta.clone())],
+                false,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
             )
@@ -1384,6 +1395,7 @@ mod tests {
                 SEGMENT_SIZE as u64,
                 2,
                 &[(sst_id, file_meta)],
+                false,
                 dfs::Options::default(),
                 &mut StreamedInputs::unmeasured(),
             )
@@ -1439,6 +1451,7 @@ mod tests {
             old_kv_size: None,
             entries: 0,
             in_use_total_blob_size: blob,
+            ..Default::default()
         };
         assert_eq!(
             uncompressed_block_size(1000, &props(10_000, 0), 1_000),
@@ -1555,6 +1568,7 @@ mod tests {
             &data.slice(meta_off as usize..),
             meta_off,
             SEGMENT_SIZE as u64,
+            false,
         )
         .unwrap()
         .unwrap();
@@ -1580,6 +1594,83 @@ mod tests {
             layout.max_block_uncompressed,
             hot_old_block_bytes
         );
-        assert_eq!(layout.has_blob_refs, with_blob_ref);
+    }
+
+    /// `old_kv_size` counts an old blob ref at the blob's full length. A
+    /// compaction that keeps the refs holds only the refs in its old block, so
+    /// a long blob history must not be sized as the blobs; one that reads the
+    /// blobs back inline must be.
+    #[rstest::rstest]
+    #[case::refs_kept(false)]
+    #[case::blobs_inlined(true)]
+    fn test_sst_layout_sizes_an_old_blob_history_as_the_compaction_writes_it(
+        #[case] blobs_inlined: bool,
+    ) {
+        use crate::table::{ChecksumType, LZ4_COMPRESSION, sstable::Builder};
+
+        const VERSIONS: u64 = 100;
+        const BLOB_LEN: u32 = 1 << 20;
+        let sst_id = 62;
+        let key = format!("t{:08}_r{:08}", 1, 0);
+        let mut builder = Builder::new(
+            sst_id,
+            4096,
+            LZ4_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        for version in (1..=VERSIONS).rev() {
+            let value_buf = Value::encode_buf(0u8, &[0], version, &[0; 8]);
+            let mut value = Value::decode(value_buf.as_slice());
+            value.set_blob_ref();
+            let blob_ref = BlobRef::new(7, 0, BLOB_LEN, BLOB_LEN);
+            builder
+                .add(
+                    InnerKey::from_inner_buf(key.as_bytes()),
+                    &value,
+                    Some(blob_ref),
+                )
+                .unwrap();
+        }
+        let mut buf = Vec::with_capacity(builder.estimated_size());
+        let res = builder.finish(0, &mut buf).unwrap();
+        let data = Bytes::from(buf);
+        let meta_off = res.meta_offset as u64;
+        let layout = sst_layout(
+            sst_id,
+            &data.slice(meta_off as usize..),
+            meta_off,
+            SEGMENT_SIZE as u64,
+            blobs_inlined,
+        )
+        .unwrap()
+        .unwrap();
+
+        let old_blobs = (VERSIONS - 1) * u64::from(BLOB_LEN);
+        if blobs_inlined {
+            assert!(
+                layout.max_block_uncompressed >= old_blobs,
+                "estimate {} is below the inlined blobs {}",
+                layout.max_block_uncompressed,
+                old_blobs
+            );
+            return;
+        }
+        // Per old entry: offset 4, key suffix length 2, meta 1, version 8,
+        // user meta length 1, user meta 1, then the ref.
+        let old_block_bytes =
+            (VERSIONS - 1) * (4 + 2 + 1 + 8 + 1 + 1 + size_of::<BlobRef>() as u64);
+        assert!(
+            layout.max_block_uncompressed >= old_block_bytes,
+            "estimate {} is below the old block of refs {}",
+            layout.max_block_uncompressed,
+            old_block_bytes
+        );
+        assert!(
+            layout.max_block_uncompressed < u64::from(BLOB_LEN),
+            "estimate {} sizes the refs as the blobs",
+            layout.max_block_uncompressed
+        );
     }
 }

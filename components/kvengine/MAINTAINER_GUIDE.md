@@ -1057,9 +1057,10 @@ Why:
 - A streaming compaction reserves `estimated_peak_memory`, sized from the inputs'
   meta tails; any other compaction reserves `input_size * 2`. A key's
   old-version block is bounded by the SST property `old_kv_size`, so an input
-  written before it makes the request read whole. With blob refs in the
-  inputs the estimate stops at `input_size * 2`, and above the MemoryLimiter
-  capacity it is clamped so the request runs alone.
+  written before it makes the request read whole. Unless a Major without blob
+  output reads the blobs back inline, `old_blob_size` is taken out of that
+  bound and one ref per old entry is added back. Above the MemoryLimiter
+  capacity the estimate is clamped so the request runs alone.
 - Every compaction keeps at most `max-inflight-upload-size` of uploads in
   flight.
 
@@ -1067,8 +1068,10 @@ Why:
 
 - Memory per compaction follows the read-ahead windows and the output instead
   of the input size.
-- `old_kv_size` counts blob refs at the blob's length, which L0 and L1Plus
-  never read; capping at the pre-streaming figure keeps no case below it.
+- `old_kv_size` counts blob refs at the blob's length, which a compaction
+  that keeps the refs never holds; `old_blob_size` sizes the history without
+  the blobs, per file, so a blob ref in one input does not cut another
+  input's inline history.
 
 ## 17. Columnar Pipeline And Schema Files
 
