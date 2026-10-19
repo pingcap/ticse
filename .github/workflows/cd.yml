@@ -1,176 +1,629 @@
 name: CD
 
 on:
-  push:
-    tags:
-      - 'v*'
-  schedule:
-    # Beijing Time 01:00 (UTC+8) daily
-    - cron: "0 17 * * *"
   workflow_dispatch:
-    inputs:
-      update_daily_run_image:
-        description: "update daily-run image"
-        type: boolean
-        default: false
-      daily_run_image_tag:
-        description: "daily-run image tag"
-        type: string
-        default: "v8.5.3"
+
+permissions:
+  contents: read
 
 concurrency:
-  group: cd-${{ github.sha }}
-  cancel-in-progress: true
+  group: cd-seeded-amd64-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
+  SOURCE_SHA: 36eb7fa860f8999687e92fc35f4607bfc50e4f3a
   TIKV_IMAGE_REPOSITORY: hub.pingcap.net/sunxiaoguang/serverless/tikv
-  TIKV_IMAGE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
+  TIKV_IMAGE_VERSION: 36eb7fa860f8999687e92fc35f4607bfc50e4f3a-seeded-amd64
 
 jobs:
-  # Decide whether to run scheduled CD based on the existence of artifact.
-  check-update:
-    name: Check existing artifact
-    runs-on: [amd64, cd]
-    outputs:
-      run: ${{ steps.decide.outputs.run }}
-    steps:
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: Decide whether to run (skip if artifact exists)
-        id: decide
-        run: |
-          set -euo pipefail
-
-          # Non-scheduled events always run.
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Non-scheduled events always run."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          IMAGE_TAG="${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}"
-          
-          if docker manifest inspect "$IMAGE_TAG" > /dev/null 2>&1; then
-            echo "Image $IMAGE_TAG exists. Skipping build."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Image $IMAGE_TAG does not exist. Running build."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  build-arm64:
-    name: Build ARM64 Image
-    runs-on: arm64
-    timeout-minutes: 120
-    needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    steps:
-      - name: Check out Code
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: Build Image Harbor
-        uses: docker/build-push-action@v6
-        with:
-          platforms: "linux/arm64"
-          push: true
-          # To disable the unnecessary git pull
-          context: .
-          build-args: |
-            GIT_HASH=${{ github.sha }}
-            GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-            GIT_BRANCH=${{ github.ref }}
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          tags: |
-            ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-arm64
   build-amd64:
-    name: Build AMD64 Image
-    runs-on: [amd64, cd]
-    timeout-minutes: 120
-    needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    name: Build validated PR 6297 source with read-only official dependency seeds
+    runs-on: [amd64, ci]
+    timeout-minutes: 90
     steps:
-      - name: Check out Code
+      - name: Check out exact validated source
         uses: actions/checkout@v4
         with:
+          ref: 36eb7fa860f8999687e92fc35f4607bfc50e4f3a
           token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: Build Image Harbor
-        uses: docker/build-push-action@v6
-        with:
-          platforms: "linux/amd64"
-          push: true
-          # To disable the unnecessary git pull
-          context: .
-          build-args: |
-            GIT_HASH=${{ github.sha }}
-            GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-            GIT_BRANCH=${{ github.ref }}
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          tags: |
-            ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-amd64
-  multi-arch:
-    name: Create Multi-Architecture Image
-    runs-on: [amd64, cd]
-    needs: ["build-arm64", "build-amd64"]
-    env:
-      DAILY_RUN_IMAGE_TAG: ${{ inputs.daily_run_image_tag || 'v8.5.3' }}
-    steps:
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: create-manifest-harbor
-        run: |
-          docker manifest create "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}" \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64" \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
-      - name: push-manifest-harbor
-        run: |
-          docker manifest push "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}"
-      - name: Login to Harbor (keyspace)
-        if: ${{ inputs.update_daily_run_image || github.ref == 'refs/heads/cloud-engine' || startsWith(github.ref, 'refs/tags/') }}
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: "robot$keyspace+cdbot"
-          password: ${{ secrets.HARBOR_KEYSPACE_TOKEN }}
-      - name: set-additional-tags
-        if: ${{ inputs.update_daily_run_image || github.ref == 'refs/heads/cloud-engine' || startsWith(github.ref, 'refs/tags/') }}
+          persist-credentials: false
+      - name: Bounded Docker preflight
+        timeout-minutes: 2
+        shell: bash
         run: |
           set -euo pipefail
+          test "${RUNNER_NAME}" != "runner-amd64-cloud-ecosystem-03-cd"
+          test "$(uname -m)" = "x86_64"
+          timeout 20s docker version
+          timeout 20s docker buildx version
+          timeout 20s docker info > /dev/null
+      - name: Validate read-only cache and prepare frozen sources without network
+        id: prepare
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          TASK_SEED_ROOT="${RUNNER_TEMP}/pr6297-seeded-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TASK_SEED_DIR="${TASK_SEED_ROOT}/output"
+          export HOST_CARGO_CACHE="${CARGO_HOME:-${HOME}/.cargo}"
+          export HOST_RUSTUP_ROOT="${RUSTUP_HOME:-${HOME}/.rustup}"
+          export TASK_TRANSFER_CONTAINER="pr6297-seed-transfer-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TASK_INPUT_VOLUME="pr6297-seed-input-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TASK_OUTPUT_VOLUME="pr6297-seed-output-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TASK_OWNER="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          test ! -e "${TASK_SEED_ROOT}"
+          mkdir -p "${TASK_SEED_DIR}"
+          for TASK_VOLUME in "${TASK_INPUT_VOLUME}" "${TASK_OUTPUT_VOLUME}"; do
+            if docker volume inspect "${TASK_VOLUME}" > /dev/null 2>&1; then exit 1; fi
+            docker volume create --label "codex.seed-owner=${TASK_OWNER}" "${TASK_VOLUME}"
+          done
+          docker create --name "${TASK_TRANSFER_CONTAINER}" --label "codex.seed-owner=${TASK_OWNER}"   --network none --read-only   --mount "type=volume,src=${TASK_INPUT_VOLUME},dst=/input"   --mount "type=volume,src=${TASK_OUTPUT_VOLUME},dst=/out"   --entrypoint /bin/true amazonlinux:2023.5.20241001.1
+          mkdir "${TASK_SEED_ROOT}/fixture"
+          printf 'pr6297-approved-volume-fixture' > "${TASK_SEED_ROOT}/fixture/fixture.txt"
+          tar -C "${TASK_SEED_ROOT}/fixture" -cf - fixture.txt | docker cp - "${TASK_TRANSFER_CONTAINER}:/input"
+          docker run --rm --name "pr6297-seed-fixture-${TASK_OWNER}" --label "codex.seed-owner=${TASK_OWNER}"   --network none --read-only --mount "type=volume,src=${TASK_INPUT_VOLUME},dst=/input,readonly"   --mount "type=volume,src=${TASK_OUTPUT_VOLUME},dst=/out"   --env "TASK_UID=$(id -u)" --env "TASK_GID=$(id -g)"   --entrypoint /bin/sh amazonlinux:2023.5.20241001.1 -ec '
+              test "$(cat /input/fixture.txt)" = "pr6297-approved-volume-fixture"
+              if touch /input/must-not-write 2>/dev/null; then exit 1; fi
+              printf "pr6297-output-fixture" > /out/fixture.txt
+              mkdir /out/proof
+              chown "${TASK_UID}:${TASK_GID}" /out /out/proof
+            '
+          docker cp "${TASK_TRANSFER_CONTAINER}:/out/fixture.txt" "${TASK_SEED_ROOT}/fixture/returned.txt"
+          test "$(cat "${TASK_SEED_ROOT}/fixture/returned.txt")" = "pr6297-output-fixture"
+          printf 'job-owned volume fixture: input readable/read-only; output writable and copied back\n'
+          cat > "${TASK_SEED_ROOT}/host-prepare.py" <<'HOST_PY'
+          """Build-only PR6297 seed validation; never updates a host cache."""
+          import hashlib
+          import json
+          import os
+          from pathlib import Path, PurePosixPath
+          import re
+          import stat
+          import subprocess
+          import sys
+          import tarfile
+          from urllib.parse import urlsplit
 
-          # If triggered by a push tag, use the tag name; otherwise use DAILY_RUN_IMAGE_TAG.
-          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-            TARGET_TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TARGET_TAG="${DAILY_RUN_IMAGE_TAG}"
-          fi
+          SOURCE = '36eb7fa860f8999687e92fc35f4607bfc50e4f3a'
+          TREE = 'fbe99847cac7f6a7cd4138ea1909ff831a5882bb'
+          TOOLCHAIN = 'nightly-2025-02-28-x86_64-unknown-linux-gnu'
 
-          echo "Using target tag: ${TARGET_TAG}"
 
-          # Remove the local manifest entry if it exists
-          docker manifest rm hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG} || true
-          
-          docker manifest create hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG} \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64" \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
-          
-          docker manifest push hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG}
+          def require(condition, message):
+              if not condition:
+                  raise RuntimeError(message)
+
+
+          def digest(path):
+              result = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for block in iter(lambda: stream.read(1024 * 1024), b''):
+                      result.update(block)
+              return result.hexdigest()
+
+
+          def git(root, *args):
+              env = dict(os.environ, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                         GIT_OPTIONAL_LOCKS='0', GIT_ALLOW_PROTOCOL='file', GIT_NO_LAZY_FETCH='1')
+              command = ['git', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null',
+                         '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', '-C', str(root), *args]
+              completed = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              require(completed.returncode == 0, 'local-only Git seed operation failed: ' + args[0])
+              return completed.stdout
+
+
+          def inside(path, root):
+              return os.path.commonpath([str(path.resolve(strict=True)), str(root.resolve(strict=True))]) == str(root.resolve(strict=True))
+
+
+          def packages(lock):
+              result = []
+              for block in re.split(r'(?m)^\[\[package\]\]\s*$', lock.read_text())[1:]:
+                  fields = {}
+                  for key in ('name', 'version', 'source', 'checksum'):
+                      match = re.search(r'(?m)^' + key + r' = ("[^\n]*")\s*$', block)
+                      if match:
+                          fields[key] = json.loads(match[1])
+                  require('name' in fields and 'version' in fields, 'unexpected lockfile package syntax')
+                  result.append(fields)
+              return result
+
+
+          def verify_git_tree(root, revision, cache_root, marker=False):
+              require(inside(root, cache_root), 'Git checkout escapes permitted cache')
+              require(git(root, 'rev-parse', 'HEAD').decode().strip() == revision, 'Git HEAD differs from locked revision')
+              metadata = Path(git(root, 'rev-parse', '--absolute-git-dir').decode().strip())
+              require(inside(metadata, cache_root), 'Git metadata escapes permitted cache')
+              entries = {}
+              for row in git(root, 'ls-tree', '-rz', '--full-tree', 'HEAD').split(b'\0'):
+                  if row:
+                      head, name = row.split(b'\t', 1)
+                      mode, kind, value = head.split()
+                      entries[name] = (mode, value)
+              index = {}
+              for row in git(root, 'ls-files', '--stage', '-z').split(b'\0'):
+                  if row:
+                      head, name = row.split(b'\t', 1)
+                      mode, value, stage = head.split()
+                      require(stage == b'0', 'Git index has unresolved entries')
+                      index[name] = (mode, value)
+              require(index == entries, 'Git index differs from locked HEAD tree')
+              extras = set(git(root, 'ls-files', '--others', '-z').split(b'\0')) - {b''}
+              require(extras <= ({b'.cargo-ok'} if marker else set()), 'Git checkout contains additional untracked/ignored files')
+              for name, (mode, expected) in entries.items():
+                  relative = PurePosixPath(os.fsdecode(name))
+                  require(not relative.is_absolute() and '..' not in relative.parts, 'unsafe Git path')
+                  path = root.joinpath(*relative.parts)
+                  if mode == b'160000':
+                      verify_git_tree(path, expected.decode(), cache_root)
+                      continue
+                  value = path.lstat()
+                  if mode == b'120000':
+                      require(stat.S_ISLNK(value.st_mode) and inside(path, root), 'Git symlink escapes checkout')
+                      data = os.fsencode(os.readlink(path))
+                      actual = hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest()
+                  else:
+                      require(mode in (b'100644', b'100755') and stat.S_ISREG(value.st_mode), 'unexpected Git file type')
+                      require(bool(value.st_mode & 0o111) == (mode == b'100755'), 'Git executable mode differs from HEAD')
+                      hasher = hashlib.sha1(b'blob ' + str(value.st_size).encode() + b'\0')
+                      with path.open('rb') as stream:
+                          for block in iter(lambda: stream.read(1024 * 1024), b''):
+                              hasher.update(block)
+                      actual = hasher.hexdigest()
+                  require(actual == expected.decode(), 'Git tracked content differs from locked HEAD')
+
+
+          def cached_metadata(root, revision, cache_root):
+              require(inside(root, cache_root), 'Git object source escapes permitted host cache')
+              metadata = Path(git(root, 'rev-parse', '--absolute-git-dir').decode().strip())
+              require(inside(metadata, cache_root), 'Git object metadata escapes permitted host cache')
+              git(root, 'cat-file', '-e', revision + '^{commit}')
+              # upload-pack may use this local config hook even though no hooks are copied.
+              hooks = git(root, 'config', '--local', '--null', '--list').split(b'\0')
+              keys = [item.split(b'\n', 1)[0].lower() for item in hooks]
+              require(not any(key == b'uploadpack.packobjectshook' or key.startswith((b'include.', b'includeif.')) for key in keys),
+                      'cached Git object source configures a pack-objects hook or external include')
+              return metadata
+
+
+          def clean_checkout(object_source, source_checkout, revision, destination, host_git):
+              """Export only a locked commit and its gitlinks; never copy cached worktree files."""
+              destination.mkdir(parents=True, exist_ok=True)
+              require(not any(destination.iterdir()), 'fresh Git checkout destination is not empty')
+              git(destination, 'init', '--quiet', '--template=')
+              git(destination, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=1',
+                  object_source.as_uri(), revision)
+              git(destination, 'checkout', '--quiet', '--detach', revision)
+              for row in git(destination, 'ls-tree', '-rz', '--full-tree', 'HEAD').split(b'\0'):
+                  if not row:
+                      continue
+                  head, name = row.split(b'\t', 1)
+                  mode, kind, value = head.split()
+                  if mode != b'160000':
+                      continue
+                  relative = PurePosixPath(os.fsdecode(name))
+                  require(not relative.is_absolute() and '..' not in relative.parts, 'unsafe Git submodule path')
+                  old_child = source_checkout.joinpath(*relative.parts)
+                  metadata = cached_metadata(old_child, value.decode(), host_git)
+                  clean_checkout(metadata, old_child, value.decode(), destination.joinpath(*relative.parts), host_git)
+
+
+          def seed_git_checkout(source_checkout, revision, host_git, fresh_git, ident):
+              """Keep Cargo's existing URL ident, with a clean local DB and full-SHA checkout."""
+              old_db = host_git / 'db' / ident
+              metadata = cached_metadata(old_db, revision, host_git)
+              bare = fresh_git / 'db' / ident
+              bare.mkdir(parents=True)
+              git(bare, 'init', '--quiet', '--bare', '--template=')
+              # Cargo 1.87 uses libgit2 object.short_id(), which honors core.abbrev.
+              git(bare, 'config', 'core.abbrev', '40')
+              git(bare, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--depth=1',
+                  metadata.as_uri(), revision + ':refs/heads/seeded')
+              git(bare, 'symbolic-ref', 'HEAD', 'refs/heads/seeded')
+              checkout = fresh_git / 'checkouts' / ident / revision
+              clean_checkout(bare, source_checkout, revision, checkout, host_git)
+              # Fetch metadata can name the old cache; it is not needed by frozen Cargo.
+              for directory, dirs, files in os.walk(fresh_git):
+                  require('alternates' not in files and 'commondir' not in files, 'fresh Git cache has external object/metadata links')
+                  require('.git' not in files, 'fresh Git checkout uses a nonportable gitdir file')
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      if path.is_symlink():
+                          require(not Path(os.readlink(path)).is_absolute() and inside(path, fresh_git),
+                                  'fresh Git cache has a nonportable symlink')
+                  for name in ('FETCH_HEAD',):
+                      path = Path(directory) / name
+                      if path.is_file():
+                          path.unlink()
+              verify_git_tree(checkout, revision, fresh_git)
+              (checkout / '.cargo-ok').write_text('')
+              verify_git_tree(checkout, revision, fresh_git, marker=True)
+              return checkout
+
+
+          def registry_index_files(cache, registry):
+              """Select only public sparse metadata for locked crate names, never index Git/config."""
+              selected, observed = [], set()
+              names = {package['name'] for package in registry}
+              for directory in (cache / 'registry/index').iterdir():
+                  config = directory / 'config.json'
+                  if not directory.is_dir() or directory.is_symlink() or not config.is_file():
+                      continue
+                  require(inside(config, cache / 'registry/index') and not config.is_symlink(), 'unsafe registry index config')
+                  values = json.loads(config.read_text())
+                  require(set(values) <= {'dl', 'api', 'auth-required'} and not values.get('auth-required', False),
+                          'registry index requires credentials or contains unexpected config')
+                  require(isinstance(values.get('dl'), str), 'registry index has no public download URL')
+                  for key in ('dl', 'api'):
+                      if key not in values or values[key] is None:
+                          continue
+                      url = urlsplit(values[key])
+                      require(url.scheme == 'https' and url.hostname in ('static.crates.io', 'crates.io', 'index.crates.io', 'mirrors.aliyun.com')
+                              and not url.username and not url.password and not url.query and not url.fragment,
+                              'registry index metadata is outside approved public URLs')
+                  selected.append((config, 'registry-index/' + directory.name + '/config.json'))
+                  for name in sorted(names):
+                      lower = name.lower()
+                      relative = (str(len(lower)) + '/' + lower if len(lower) < 3 else
+                                  '3/' + lower[0] + '/' + lower if len(lower) == 3 else
+                                  lower[:2] + '/' + lower[2:4] + '/' + lower)
+                      record = directory / '.cache' / relative
+                      if not record.is_file():
+                          continue
+                      require(not record.is_symlink() and inside(record, directory), 'unsafe sparse registry record')
+                      records = [json.loads(item) for item in record.read_bytes().split(b'\0') if item.startswith(b'{')]
+                      require(records and all(item.get('name', '').lower() == lower for item in records), 'unexpected sparse crate metadata')
+                      selected.append((record, 'registry-index/' + directory.name + '/.cache/' + relative))
+                      observed.add(name)
+              require(observed == names, 'public sparse index cache is missing locked crate names')
+              return selected
+
+
+          def export_source(source, context):
+              context.mkdir()
+              archive = subprocess.Popen(['git', '-C', str(source), 'archive', '--format=tar', SOURCE], stdout=subprocess.PIPE)
+              with tarfile.open(fileobj=archive.stdout, mode='r|') as members:
+                  for member in members:
+                      path = PurePosixPath(member.name)
+                      require(not path.is_absolute() and '..' not in path.parts and (member.isfile() or member.isdir()), 'unsafe source archive')
+                      members.extract(member, context)
+              require(archive.wait() == 0, 'source archive failed')
+
+
+          def stream_input(seed, cache, toolchain, fresh_git, registry_archives, index_files):
+              transfer = os.environ['TASK_TRANSFER_CONTAINER']
+              require(re.fullmatch(r'pr6297-seed-transfer-[0-9]+-[0-9]+', transfer), 'unexpected transfer container identity')
+              process = subprocess.Popen(['docker', 'cp', '-', transfer + ':/input'], stdin=subprocess.PIPE,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              try:
+                  with tarfile.open(fileobj=process.stdin, mode='w|') as archive:
+                      for root, name in ((seed / 'source', 'source'), (fresh_git, 'git'), (toolchain, 'toolchain')):
+                          archive.add(root, arcname=name)
+                      for package, paths in registry_archives:
+                          for path in paths:
+                              archive.add(path, arcname='registry-cache/' + path.relative_to(cache / 'registry/cache').as_posix(), recursive=False)
+                      for path, name in index_files:
+                          archive.add(path, arcname=name, recursive=False)
+              finally:
+                  process.stdin.close()
+              require(process.wait() == 0, 'approved input tar stream into job-owned volume failed')
+
+
+          def validate_host(source, seed, rebuild=False):
+              require(git(source, 'rev-parse', 'HEAD').decode().strip() == SOURCE, 'source SHA differs')
+              require(git(source, 'rev-parse', 'HEAD^{tree}').decode().strip() == TREE, 'source tree differs')
+              require(not git(source, 'status', '--porcelain'), 'source checkout is not clean')
+              cache = Path(os.environ['HOST_CARGO_CACHE']).resolve(strict=True)
+              rustup = Path(os.environ['HOST_RUSTUP_ROOT']).resolve(strict=True)
+              toolchain = rustup / 'toolchains' / TOOLCHAIN
+              require(toolchain.is_dir() and not toolchain.is_symlink(), 'exact official toolchain is missing or linked')
+              fresh_git = seed.parent / 'fresh-git'
+              fresh_git.mkdir(exist_ok=True)
+              require(not inside(fresh_git, seed), 'fresh Git cache must not have a writable vendor-output alias')
+              (seed / 'proof').mkdir(exist_ok=True)
+              for directory, dirs, files in os.walk(toolchain, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      require(inside(path, toolchain), 'toolchain contains an escaping/dangling symlink')
+                      require(path.is_dir() or path.is_file(), 'unexpected toolchain file type')
+              version = subprocess.check_output([str(toolchain / 'bin/rustc'), '-vV'], text=True)
+              require('host: x86_64-unknown-linux-gnu' in version and 'nightly' in version, 'wrong official toolchain host/channel')
+              lock_packages = packages(source / 'Cargo.lock')
+              registry = [p for p in lock_packages if p.get('source', '').startswith('registry+')]
+              registry_archives = []
+              # Reject incomplete platform caches before doing expensive source hashing.
+              for package in registry:
+                  require(package['source'] == 'registry+https://github.com/rust-lang/crates.io-index', 'unexpected registry source')
+                  require(re.fullmatch('[0-9a-f]{64}', package.get('checksum', '')), 'missing registry lock checksum')
+                  archives = list((cache / 'registry/cache').glob('*/' + package['name'] + '-' + package['version'] + '.crate'))
+                  require(archives, 'locked registry archive is absent from host cache: ' + package['name'] + '-' + package['version'])
+                  registry_archives.append((package, archives))
+              git_sources = sorted({p['source'] for p in lock_packages if p.get('source', '').startswith('git+')})
+              verified_checkouts = set()
+              git_root = cache / 'git'
+              for entry in git_sources:
+                  origin, revision = entry[4:].rsplit('#', 1)
+                  url = urlsplit(origin)
+                  require(url.scheme == 'https' and url.hostname == 'github.com' and not url.username and not url.password,
+                          'Git lock source is outside approved public URLs')
+                  require(re.fullmatch('[0-9a-f]{40}', revision), 'Git source is not precisely locked')
+                  base = PurePosixPath(url.path).name
+                  base = base[:-4] if base.endswith('.git') else base
+                  matches = []
+                  for folder in (git_root / 'checkouts').glob(base + '-*'):
+                      if not folder.is_dir():
+                          continue
+                      for checkout in folder.iterdir():
+                          if checkout.is_dir() and (checkout / '.git').exists():
+                              if git(checkout, 'rev-parse', 'HEAD').decode().strip() == revision:
+                                  matches.append(checkout)
+                  require(matches, 'locked Git checkout is absent from host cache: ' + base + '@' + revision)
+                  checkout = matches[0]
+                  ident = checkout.parent.name
+                  require((git_root / 'db' / ident).is_dir(), 'Cargo Git DB matching the existing ident is absent')
+                  fresh = fresh_git / 'checkouts' / ident / revision
+                  if fresh not in verified_checkouts:
+                      if rebuild:
+                          seed_git_checkout(checkout, revision, git_root, fresh_git, ident)
+                      verify_git_tree(fresh, revision, fresh_git, marker=True)
+                      require(git(fresh_git / 'db' / ident, 'rev-parse', revision + '^{commit}').decode().strip() == revision,
+                              'fresh Cargo DB is missing the locked commit')
+                      verified_checkouts.add(fresh)
+              for package, archives in registry_archives:
+                  for archive in archives:
+                      require(stat.S_ISREG(archive.lstat().st_mode) and inside(archive, cache / 'registry/cache'), 'unsafe registry archive path')
+                      require(digest(archive) == package['checksum'], 'registry archive differs from original lock checksum')
+              index_files = registry_index_files(cache, registry)
+              proof = {'source_sha': SOURCE, 'source_tree': TREE, 'lock_sha256': digest(source / 'Cargo.lock'),
+                       'rustc_version': version, 'rustc_sha256': digest(toolchain / 'bin/rustc'),
+                       'cargo_sha256': digest(toolchain / 'bin/cargo'), 'locked_git_sources_verified': len(git_sources),
+                       'git_checkouts_verified': len(verified_checkouts), 'registry_archives_verified': len(registry),
+                       'git_source_policy': 'fresh local file-only fetch of locked commits and gitlinks; no cached worktree/config/hooks copied',
+                       'fresh_git_self_contained': True,
+                       'registry_source_policy': 'host registry/src is never mounted; original verified archives are unpacked only in tmpfs'}
+              proof['input_transfer'] = 'job-owned Docker volume via tar/cp; no daemon host paths; vendor input mounted read-only'
+              proof['sparse_index_files_verified'] = len(index_files)
+              (seed / 'proof').mkdir(exist_ok=True)
+              (seed / 'proof/host-source-proof.json').write_text(json.dumps(proof, indent=2) + '\n')
+              if rebuild:
+                  export_source(source, seed / 'source')
+                  stream_input(seed, cache, toolchain, fresh_git, registry_archives, index_files)
+              print(json.dumps({'verified_git_sources': len(git_sources), 'verified_registry_packages': len(registry)}))
+              return lock_packages, toolchain
+
+
+          PUBLIC_CONFIG = chr(10).join(['[source.crates-io]', 'replace-with = "aliyun"', '[source.aliyun]', 'registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"', ''])
+
+          def validate_cache_payload(seed, cache, lock_packages):
+              payload = seed / 'payload'
+              expected = {}
+              fresh_git = seed.parent / 'fresh-git'
+              for directory, dirs, files in os.walk(fresh_git, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      if path.is_symlink() or path.is_file():
+                          expected['git/' + path.relative_to(fresh_git).as_posix()] = path
+              registry = [p for p in lock_packages if p.get('source', '').startswith('registry+')]
+              for package in registry:
+                  for path in (cache / 'registry/cache').glob('*/' + package['name'] + '-' + package['version'] + '.crate'):
+                      expected['registry/cache/' + path.relative_to(cache / 'registry/cache').as_posix()] = path
+              for path, relative in registry_index_files(cache, registry):
+                  expected['registry/index/' + relative.removeprefix('registry-index/')] = path
+              actual = set()
+              for directory, dirs, files in os.walk(payload, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      if path.is_symlink() or path.is_file():
+                          actual.add(path.relative_to(payload).as_posix())
+              require(actual == set(expected) | {'config.toml'}, 'source-cache output has extra or missing files')
+              for relative, original in expected.items():
+                  copied = payload / relative
+                  if original.is_symlink():
+                      require(copied.is_symlink() and os.readlink(copied) == os.readlink(original) and inside(copied, payload),
+                              'source-cache symlink changed or escapes payload')
+                  else:
+                      require(not copied.is_symlink() and inside(copied, payload) and digest(copied) == digest(original),
+                              'source-cache output differs from validated input')
+              require((payload / 'config.toml').read_text() == PUBLIC_CONFIG, 'source-cache config differs from controlled public mirror')
+              return len(expected)
+
+
+          def finish(source, seed, lock_packages):
+              cache = Path(os.environ['HOST_CARGO_CACHE']).resolve(strict=True)
+              count = validate_cache_payload(seed, cache, lock_packages)
+              proof = json.loads((seed / 'proof/host-source-proof.json').read_text())
+              require((seed / 'proof/container-toolchain.txt').read_text() == proof['rustc_version'], 'toolchain cannot run identically inside AmazonLinux')
+              lock_hash = digest(source / 'Cargo.lock')
+              before = (seed / 'proof/container-lock-before.txt').read_text()
+              after = (seed / 'proof/container-lock-after.txt').read_text()
+              require(before == after and before.split()[0] == lock_hash, 'frozen metadata changed Cargo.lock')
+              metadata = json.loads((seed / 'metadata.json').read_text())
+              require(metadata.get('packages') and metadata.get('resolve'), 'frozen metadata graph is incomplete')
+              package_by_id = {p['id']: p for p in metadata['packages'] if 'id' in p}
+              dictionary_inputs = []
+              for node in metadata['resolve'].get('nodes', []):
+                  package = package_by_id[node['id']]
+                  name = package['name']
+                  features = {'lindera-ko-dic': 'ko-dic', 'lindera-unidic': 'unidic', 'lindera-ipadic': 'ipadic',
+                              'lindera-ipadic-neologd': 'ipadic-neologd', 'lindera-cc-cedict': 'cc-cedict'}
+                  if name not in features or features[name] not in node.get('features', []):
+                      continue
+                  roots = list((seed.parent / 'fresh-git/checkouts').glob('lindera-*/25d36a02558ff1a523d2439345d03a28eb9beb3a'))
+                  require(len(roots) == 1, 'locked Lindera source is not unique')
+                  script = roots[0] / name / 'build.rs'
+                  text = chr(10).join(line for line in script.read_text().splitlines() if not line.strip().startswith('//'))
+                  urls = re.findall(r'"(https://[^\"]+)"', text)
+                  expected_md5 = re.search(r'md5_hash:\s*"([0-9a-f]{32})"', text)
+                  require(urls and expected_md5 and all(urlsplit(url).hostname.lower() == 'lindera.dev' for url in urls),
+                          'unexpected upstream dictionary source')
+                  dictionary_inputs.append({'package': name, 'enabled_feature': features[name], 'urls': urls,
+                                            'upstream_md5': expected_md5[1], 'build_rs_sha256': digest(script)})
+              if lock_packages:
+                  require({'lindera-ko-dic', 'lindera-unidic'} <= {p['package'] for p in dictionary_inputs},
+                          'expected enabled Lindera dictionaries are missing from frozen metadata')
+              (seed / 'proof/lindera-upstream-inputs.json').write_text(json.dumps({'locked_source': '25d36a02558ff1a523d2439345d03a28eb9beb3a',
+                  'enabled_dictionaries': dictionary_inputs,
+                  'integrity_boundary': 'unmodified upstream build.rs validates its embedded MD5 after HTTPS download; MD5 is upstream integrity checking, not a new independent signature; no generated dictionary or host target copied',
+                  'success_evidence': 'release must succeed and post-build logs require fresh build-script output plus nonempty generated dict.da/matrix.mtx; raw archive is deleted by upstream after building'}, indent=2) + chr(10))
+              original = (source / 'Dockerfile').read_text()
+              start = original.index('# Install Rustup')
+              end = original.index('# For cargo', start)
+              replacement = """# Reuse only the validated official Rust toolchain and pristine dependency sources.
+          COPY --from=official_toolchain / /opt/rust-toolchain/
+          ENV CARGO_HOME=/opt/pr6297-cargo
+          ENV PATH=/opt/rust-toolchain/bin/:$PATH
+          ENV CARGO_NET_OFFLINE=true
+          COPY --from=validated_dependencies / /opt/pr6297-cargo/
+          WORKDIR /tikv
+          COPY rust-toolchain.toml ./
+
+          """
+              generated = original[:start] + replacement + original[end:]
+              require(generated.splitlines()[0] == '# syntax=docker/dockerfile:1.3', 'unexpected original Dockerfile frontend')
+              generated = generated.replace('# syntax=docker/dockerfile:1.3', '# syntax=docker/dockerfile:1.4', 1)
+              mount_start = original.index('RUN --mount=type=cache,target=/root/.cargo/registry')
+              mount_end = original.index('  make release', mount_start)
+              old_mounts = original[mount_start:mount_end]
+              require(generated.count(old_mounts) == 1, 'unexpected original release cache mounts')
+              generated = generated.replace(old_mounts, 'RUN --mount=type=cache,id=pr6297-seeded-20261019-amd64,target=/tikv/target,sharing=locked ' + chr(92) + chr(10))
+              check = "RUN --network=none test \"$(sha256sum /tikv/Cargo.lock | cut -d' ' -f1)\" = \"" + lock_hash + "\"" + chr(10) * 2
+              generated = generated.replace('# Build binaries now', check + '# Build binaries now')
+              generated = generated.replace('# Export to a clean image', check + '# Export to a clean image')
+              if dictionary_inputs:
+                  proof_command = '''RUN --network=none --mount=type=cache,id=pr6297-seeded-20261019-amd64,target=/tikv/target,sharing=locked \\
+            test -z "${DOCS_RS+x}" && test -z "${LINDERA_CACHE+x}" \\
+            && for dictionary in DICTIONARIES; do \\
+              found=0; \\
+              for output in /tikv/target/release/build/"${dictionary}"-*/output; do \\
+                if test -f "${output}" && test "${output}" -nt /opt/pr6297-cargo/config.toml && grep -q '^cargo:rustc-env=LINDERA_WORKDIR=' "${output}"; then \\
+                  workdir="$(sed -n 's/^cargo:rustc-env=LINDERA_WORKDIR=//p' "${output}")"; \\
+                  case "${workdir}" in /tikv/target/release/build/"${dictionary}"-*/out) ;; *) exit 1 ;; esac; \\
+                  test -s "${workdir}/${dictionary}/dict.da" && test -s "${workdir}/${dictionary}/matrix.mtx" || exit 1; \\
+                  printf 'upstream_dictionary_build_succeeded=%s; original_build_rs_md5_checked; fresh_generated_output\\n' "${dictionary}"; \\
+                  found=1; \\
+                fi; \\
+              done; \\
+              test "${found}" = 1 || exit 1; \\
+            done
+
+          '''.replace('DICTIONARIES', ' '.join(p['package'] for p in dictionary_inputs))
+                  generated = generated.replace('# Export to a clean image', proof_command + '# Export to a clean image')
+              build = original[mount_end:original.index('# Export to a clean image')]
+              require(build in generated, 'original make release/profile/features block changed')
+              require(original[original.index('# Export to a clean image'):] == generated[generated.index('# Export to a clean image'):], 'AmazonLinux runtime changed')
+              (seed / 'Dockerfile.seeded').write_text(generated)
+              import difflib
+              (seed / 'proof/Dockerfile.diff').write_text(''.join(difflib.unified_diff(original.splitlines(True), generated.splitlines(True), 'Dockerfile@' + SOURCE, 'Dockerfile.seeded')))
+              (seed / 'proof/source-cache-proof.json').write_text(json.dumps({'validated_cache_files': count,
+                  'metadata_packages': len(metadata['packages']), 'metadata_lock_sha256': lock_hash,
+                  'seeded_dockerfile_sha256': digest(seed / 'Dockerfile.seeded'),
+                  'make_release_flags_and_runtime': 'identical; isolated image CARGO_HOME; private AMD64 target cache; no Cargo shared mounts; only original release RUN has normal network for upstream hash-checked dictionaries; lock checked before and after release'}, indent=2) + chr(10))
+              (seed / 'metadata.json').unlink()
+              require((seed / 'source').is_dir() and not (seed / 'source/.git').exists(), 'tracked Buildx source export is missing or contains Git auth metadata')
+
+
+          def main():
+              mode, raw_source, raw_seed = sys.argv[1:]
+              source, seed = Path(raw_source), Path(raw_seed)
+              seed.mkdir(exist_ok=True)
+              lock_packages, toolchain = validate_host(source, seed, rebuild=(mode == 'prepare'))
+              if mode == 'finish':
+                  finish(source, seed, lock_packages)
+              else:
+                  require(mode == 'prepare', 'unknown preparation mode')
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+                  output.write('seed_dir=' + str(seed) + '\n')
+                  output.write('toolchain_dir=' + str(toolchain) + '\n')
+
+
+          if __name__ == '__main__':
+              main()
+          HOST_PY
+          python3 "${TASK_SEED_ROOT}/host-prepare.py" prepare "${GITHUB_WORKSPACE}" "${TASK_SEED_DIR}"
+          docker run --rm --interactive --name "pr6297-seed-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --label "codex.seed-owner=${TASK_OWNER}"   --network none --read-only --user "$(id -u):$(id -g)" --memory 16g --cpus 4 --pids-limit 1024   --tmpfs /cargo:rw,mode=1777,size=12g --tmpfs /tmp:rw,mode=1777,size=256m   --mount "type=volume,src=${TASK_INPUT_VOLUME},dst=/input,readonly"   --mount "type=volume,src=${TASK_OUTPUT_VOLUME},dst=/out"   --env CARGO_HOME=/cargo --env RUSTC=/input/toolchain/bin/rustc   --env PATH=/input/toolchain/bin:/usr/bin:/bin --env CARGO_NET_OFFLINE=true   --env GIT_CONFIG_NOSYSTEM=1 --env GIT_CONFIG_GLOBAL=/dev/null --env GIT_OPTIONAL_LOCKS=0   --workdir /input/source --entrypoint /bin/sh amazonlinux:2023.5.20241001.1 -s <<'SEED_SH'
+          set -eu
+          mkdir -p /cargo/registry /out/payload
+          ln -s /input/git /cargo/git
+          ln -s /input/registry-cache /cargo/registry/cache
+          ln -s /input/registry-index /cargo/registry/index
+          cat > /cargo/config.toml <<'CONFIG'
+          [source.crates-io]
+          replace-with = "aliyun"
+          [source.aliyun]
+          registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
+          CONFIG
+          /input/toolchain/bin/rustc -vV > /out/proof/container-toolchain.txt
+          sha256sum /input/source/Cargo.lock > /out/proof/container-lock-before.txt
+          /input/toolchain/bin/cargo metadata --frozen --offline --format-version 1 > /out/metadata.json
+          sha256sum /input/source/Cargo.lock > /out/proof/container-lock-after.txt
+          cp -R /input/git /out/payload/git
+          mkdir /out/payload/registry
+          cp -R /input/registry-cache /out/payload/registry/cache
+          cp -R /input/registry-index /out/payload/registry/index
+          cp /cargo/config.toml /out/payload/config.toml
+          SEED_SH
+          docker cp "${TASK_TRANSFER_CONTAINER}:/out/." "${TASK_SEED_DIR}"
+          python3 "${TASK_SEED_ROOT}/host-prepare.py" finish "${GITHUB_WORKSPACE}" "${TASK_SEED_DIR}"
+      - name: Login to Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: hub.pingcap.net
+          username: ${{ secrets.HARBOR_USER }}
+          password: ${{ secrets.HARBOR_TOKEN }}
+      - name: Build unchanged Rust sources and release flags inside AmazonLinux
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          platforms: linux/amd64
+          push: true
+          context: ${{ steps.prepare.outputs.seed_dir }}/source
+          file: ${{ steps.prepare.outputs.seed_dir }}/Dockerfile.seeded
+          build-contexts: |
+            official_toolchain=${{ steps.prepare.outputs.toolchain_dir }}
+            validated_dependencies=${{ steps.prepare.outputs.seed_dir }}/payload
+          build-args: |
+            GIT_HASH=36eb7fa860f8999687e92fc35f4607bfc50e4f3a
+            GIT_TAG=
+            GIT_BRANCH=refs/heads/codex/adaptive-write-admission-202603
+          tags: ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}
+      - name: Verify published AMD64 binary and record digest
+        timeout-minutes: 5
+        shell: bash
+        env:
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+          TASK_SEED_DIR: ${{ steps.prepare.outputs.seed_dir }}
+        run: |
+          set -euo pipefail
+          test -n "${BUILT_DIGEST}"
+          IMAGE="${TIKV_IMAGE_REPOSITORY}@${BUILT_DIGEST}"
+          docker run --rm --pull always --platform linux/amd64 "${IMAGE}" --version             | tee "${TASK_SEED_DIR}/proof/version.txt"
+          grep -F -- "${SOURCE_SHA}" "${TASK_SEED_DIR}/proof/version.txt"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${IMAGE}")" = "linux/amd64"
+          {
+            printf 'image_tag=%s:%s\n' "${TIKV_IMAGE_REPOSITORY}" "${TIKV_IMAGE_VERSION}"
+            printf 'image_digest=%s\n' "${BUILT_DIGEST}"
+          } | tee "${TASK_SEED_DIR}/proof/image.txt"
+      - name: Remove only this job's labeled preparation containers and volumes
+        if: always()
+        shell: bash
+        run: |
+          TASK_OWNER="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for TASK_PREFIX in pr6297-seed pr6297-seed-fixture pr6297-seed-transfer; do
+            TASK_NAME="${TASK_PREFIX}-${TASK_OWNER}"
+            if test "$(docker container inspect --format '{{ index .Config.Labels "codex.seed-owner" }}' "${TASK_NAME}" 2>/dev/null)" = "${TASK_OWNER}"; then
+              docker rm -f "${TASK_NAME}"
+            fi
+          done
+          for TASK_PREFIX in pr6297-seed-input pr6297-seed-output; do
+            TASK_NAME="${TASK_PREFIX}-${TASK_OWNER}"
+            if test "$(docker volume inspect --format '{{ index .Labels "codex.seed-owner" }}' "${TASK_NAME}" 2>/dev/null)" = "${TASK_OWNER}"; then
+              docker volume rm "${TASK_NAME}"
+            fi
+          done
+      - name: Upload bounded source and recipe proof only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr6297-seeded-source-proof-${{ github.run_id }}
+          path: ${{ runner.temp }}/pr6297-seeded-${{ github.run_id }}-${{ github.run_attempt }}/output/proof/*
+          if-no-files-found: warn
