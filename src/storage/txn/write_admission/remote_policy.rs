@@ -39,7 +39,11 @@ pub(super) fn report_has_recovery_headroom(report: &RemoteMemoryPressure) -> boo
 /// must never be inferred from physical memtable growth.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Input {
+    /// Local ceiling after this feedback pass; recovery must not exceed it.
     pub local_rate: f64,
+    /// Local rate before this pass. Independent pressure candidates use this
+    /// common base, then their final constraints are combined by minimum.
+    pub candidate_base_rate: f64,
     pub nominal_guarantee: f64,
     /// Executable demand that is blocked by admission credit, including the
     /// guarantee-only case where no ordinary elastic grant can complete.
@@ -365,6 +369,8 @@ impl Policy {
                 && sample.hard_limit_bytes > sample.soft_limit_bytes
                 && input.local_rate.is_finite()
                 && input.local_rate > 0.0
+                && input.candidate_base_rate.is_finite()
+                && input.candidate_base_rate > 0.0
                 && input.nominal_guarantee.is_finite()
                 && input.nominal_guarantee >= 0.0
         }) else {
@@ -424,7 +430,7 @@ impl Policy {
             // If danger was the first signal, retain a finite, reduced working
             // point before stopping. Recovery cannot reopen an unlimited cap.
             if self.rate.is_none() {
-                self.rate = Some((input.local_rate * DECREASE).max(1.0));
+                self.rate = Some((input.candidate_base_rate * DECREASE).max(1.0));
             }
             self.enter_stop(now);
             return self.decision("safety_stop");
@@ -504,7 +510,10 @@ impl Policy {
                 self.phase = 4;
                 return self.decision("ineffective_relief");
             }
-            let current = self.rate.unwrap_or(input.local_rate).min(input.local_rate);
+            let current = self
+                .rate
+                .unwrap_or(input.candidate_base_rate)
+                .min(input.candidate_base_rate);
             let below_guarantee_allowed = self.restricted_high_windows >= 2
                 && self.restricted_since.is_some_and(|since| {
                     now.saturating_duration_since(since) >= t.saturating_mul(2)
@@ -650,6 +659,7 @@ mod tests {
                 age: Duration::ZERO,
                 input: Input {
                     local_rate: 100.0,
+                    candidate_base_rate: 100.0,
                     nominal_guarantee: 40.0,
                     demand: true,
                     local_safe: true,
@@ -732,6 +742,7 @@ mod tests {
     fn test_persistent_high_water_reaches_guarantee_without_resetting_high_age() {
         let mut h = Harness::new();
         h.input.local_rate = 45.0;
+        h.input.candidate_base_rate = 45.0;
         h.input.admitted_cost_rate = Some(45.0);
         let first = h.repeat(1100, 5);
         assert_eq!(first.action, "elastic_cut");
@@ -756,6 +767,7 @@ mod tests {
     fn test_rate_already_at_guarantee_still_waits_two_post_restriction_windows() {
         let mut h = Harness::new();
         h.input.local_rate = 40.0;
+        h.input.candidate_base_rate = 40.0;
         h.input.admitted_cost_rate = Some(40.0);
         let first = h.repeat(1100, 5);
         assert_eq!(first.action, "guarantee_observing");
@@ -936,6 +948,7 @@ mod tests {
 
         let mut regulated = Harness::new();
         regulated.input.local_rate = 45.0;
+        regulated.input.candidate_base_rate = 45.0;
         regulated.input.admitted_cost_rate = Some(45.0);
         regulated.repeat(1100, 9);
         assert_eq!(regulated.policy.rate, Some(40.0));
@@ -976,6 +989,60 @@ mod tests {
             .1;
         assert_eq!(stopped_seconds, 0.5);
         assert!(h.policy.stopped_since.is_some());
+    }
+
+    #[test]
+    fn test_independent_pressure_candidates_share_the_pre_feedback_rate() {
+        for (prior_cap, expected_cap, expected_effective) in [
+            (None, 90.0, 80.0),
+            (Some(90.0), 81.0, 80.0),
+            (Some(50.0), 45.0, 45.0),
+        ] {
+            let mut h = Harness::new();
+            h.policy.rate = prior_cap;
+            h.repeat(1100, 4);
+            // Local memory/IO feedback has already reduced its own candidate
+            // from 100 to 80 in this pass. Remote pressure still votes against
+            // the same pre-action rate, rather than multiplying 80 by 0.9.
+            h.input.local_rate = 80.0;
+            let decision = h.step(1100);
+            assert_eq!(decision.rate, Some(expected_cap));
+            assert_eq!(
+                decision.rate.unwrap().min(h.input.local_rate),
+                expected_effective
+            );
+        }
+    }
+
+    #[test]
+    fn test_recovery_uses_current_local_ceiling_not_pre_feedback_candidate_base() {
+        let mut h = Harness::new();
+        h.policy.rate = Some(70.0);
+        h.input.local_rate = 80.0;
+        // This pass's old local candidate was higher, but cannot authorize an
+        // upward source-cap probe beyond the current local ceiling of 80.
+        h.input.candidate_base_rate = 100.0;
+        for _ in 0..60 {
+            let decision = h.step(500);
+            assert!(decision.rate.unwrap() <= 80.0);
+        }
+        assert_eq!(h.policy.rate, Some(80.0));
+        assert_eq!(h.policy.recoveries, 3);
+    }
+
+    #[test]
+    fn test_safety_stop_retains_an_independent_reopen_candidate_without_double_cut() {
+        let mut h = Harness::new();
+        h.input.local_rate = 80.0;
+        h.input.candidate_base_rate = 100.0;
+        let stopped = h.step(2000);
+        assert!(stopped.stop);
+        assert_eq!(stopped.rate, Some(90.0));
+        assert_eq!(stopped.rate.unwrap().min(h.input.local_rate), 80.0);
+        let reopened = h.until_action(500, "safety_reopen", 24);
+        assert!(!reopened.stop);
+        assert_eq!(reopened.rate, Some(90.0));
+        assert_eq!(reopened.rate.unwrap().min(h.input.local_rate), 80.0);
     }
 
     #[test]

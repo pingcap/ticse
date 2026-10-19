@@ -310,7 +310,7 @@ impl<T> Admission<T> {
             };
         }
         controller.update_feedback(pressure, observation.io, now);
-        controller.update_follower_pressure(observation.io, now);
+        controller.update_follower_pressure(observation.io, before.1.unwrap_or(0.0), now);
         let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
         controller.track_budget_backlog(now);
         metrics::record(&controller, pressure, now, detailed);

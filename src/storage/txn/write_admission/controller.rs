@@ -842,6 +842,7 @@ impl<T> Controller<T> {
     pub fn update_follower_pressure(
         &mut self,
         io: Option<kvengine::write_pressure::RaftIoSample>,
+        candidate_base_rate: f64,
         now: Instant,
     ) {
         if !self.remote.is_enabled() {
@@ -872,7 +873,10 @@ impl<T> Controller<T> {
         self.remote.update(
             &demand,
             &self.inflight_regions,
-            self.rate.unwrap_or(0.0),
+            super::remote::LocalRates {
+                current: self.rate.unwrap_or(0.0),
+                candidate_base: candidate_base_rate,
+            },
             local_safe,
             io,
             now,
@@ -3393,6 +3397,31 @@ mod tests {
         epoch: u64,
         now: Instant,
     ) {
+        remote_contract_memory_tick(leader, a, b, memory, now);
+        let sample = Sample {
+            generation: epoch,
+            at: now,
+            health: Health::Healthy,
+        };
+        let pressure = Pressure {
+            store_lsm_ratio: Some(0.5),
+            wal: sample,
+            apply: sample,
+            lsm: sample,
+        };
+        let io = remote_contract_budget::tests::sample(now, epoch, 100);
+        let candidate_base_rate = c.rate.unwrap_or(0.0);
+        c.update_feedback(pressure, Some(io), now);
+        c.update_follower_pressure(Some(io), candidate_base_rate, now);
+    }
+
+    fn remote_contract_memory_tick(
+        leader: &FollowerPressureFeedback,
+        a: &FollowerPressureFeedback,
+        b: &FollowerPressureFeedback,
+        memory: (u64, u64),
+        now: Instant,
+    ) {
         let (bytes_a, bytes_b) = memory;
         for (follower, bytes) in [(a, bytes_a), (b, bytes_b)] {
             follower.record_local(
@@ -3417,20 +3446,34 @@ mod tests {
                 assert!(leader.handle_message(&message, now));
             }
         }
-        let sample = Sample {
-            generation: epoch,
-            at: now,
-            health: Health::Healthy,
-        };
-        let pressure = Pressure {
-            store_lsm_ratio: Some(0.5),
-            wal: sample,
-            apply: sample,
-            lsm: sample,
-        };
-        let io = remote_contract_budget::tests::sample(now, epoch, 100);
-        c.update_feedback(pressure, Some(io), now);
-        c.update_follower_pressure(Some(io), now);
+    }
+
+    #[test]
+    fn test_local_and_follower_pressure_in_one_feedback_pass_combine_by_minimum() {
+        for (cut_tick, expected_cap) in [(4, 18_000.0), (8, 16_200.0)] {
+            let now = Instant::now();
+            let (mut c, leader, a, b, _) = remote_contract_setup(now);
+            remote_contract_enqueue(&mut c, 10, 5, 11, now);
+            remote_contract_enqueue(&mut c, 20, 5, 21, now);
+            for tick in 0..cut_tick {
+                let at = now + Duration::from_millis(tick * 250);
+                remote_contract_feedback_tick(&mut c, &leader, &a, &b, (1100, 500), tick + 1, at);
+            }
+            let at = now + Duration::from_millis(cut_tick * 250);
+            remote_contract_memory_tick(&leader, &a, &b, (1100, 500), at);
+            let io = remote_contract_budget::tests::sample(at, cut_tick + 1, 100);
+            let before = c.rate.unwrap();
+            assert_eq!(before, 20_000.0);
+            c.update_feedback(pressure(at, cut_tick + 1, Health::Pressured), Some(io), at);
+            assert_eq!(c.rate, Some(16_000.0));
+            c.update_follower_pressure(Some(io), before, at);
+            assert_eq!(remote_contract_status(&c, 2, "rate_cap", at), expected_cap);
+            assert_eq!(
+                remote_contract_status(&c, 2, "allocated_rate", at),
+                16_000.0
+            );
+            assert_eq!(remote_contract_status(&c, 3, "ledger_enabled", at), 0.0);
+        }
     }
 
     fn remote_contract_status(c: &Controller<u64>, store: u64, name: &str, now: Instant) -> f64 {

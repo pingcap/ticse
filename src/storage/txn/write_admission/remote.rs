@@ -27,6 +27,14 @@ const MAX_SCOPED_TENANT_RECORDS: usize = 8192 * 3;
 /// None is unknown membership; Some(empty) is a known local-only replica set.
 pub(super) type ReplicaResolver = Arc<dyn Fn(u64) -> Option<Vec<u64>> + Send + Sync>;
 
+/// One feedback pass has a common pre-action base for independent pressure
+/// candidates, and a post-action local ceiling for allocation and recovery.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalRates {
+    pub current: f64,
+    pub candidate_base: f64,
+}
+
 /// One executable pending head. Resource-blocked work must not earn recovery.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct RouteWork {
@@ -326,7 +334,7 @@ impl RemoteConstraints {
         &mut self,
         demand: &[RouteWork],
         inflight: &BTreeMap<(u64, u32), usize>,
-        local_rate: f64,
+        local_rates: LocalRates,
         local_safe: bool,
         io: Option<RaftIoSample>,
         now: Instant,
@@ -450,7 +458,8 @@ impl RemoteConstraints {
             let decision = scope.policy.update(
                 reports.get(store_id).unwrap_or(&unknown),
                 Input {
-                    local_rate,
+                    local_rate: local_rates.current,
+                    candidate_base_rate: local_rates.candidate_base,
                     nominal_guarantee: config.guarantee_rate
                         * scope
                             .budget
@@ -478,7 +487,13 @@ impl RemoteConstraints {
                     if let Some(io) = io {
                         budget.update(io, now);
                     }
-                    budget.allocate(decision.rate.unwrap_or(local_rate).min(local_rate), now);
+                    budget.allocate(
+                        decision
+                            .rate
+                            .unwrap_or(local_rates.current)
+                            .min(local_rates.current),
+                        now,
+                    );
                 } else {
                     budget.pause(now);
                 }
@@ -496,7 +511,7 @@ impl RemoteConstraints {
                 || scope.decision.is_some_and(|decision| {
                     decision.stop
                         || decision.rate.is_some_and(|rate| {
-                            !decision.fresh_safe || rate < local_rate
+                            !decision.fresh_safe || rate < local_rates.current
                         })
                 })
         });
@@ -806,6 +821,13 @@ mod tests {
 
     type Routes = Arc<Mutex<BTreeMap<u64, Vec<u64>>>>;
 
+    fn unchanged_rates(rate: f64) -> LocalRates {
+        LocalRates {
+            current: rate,
+            candidate_base: rate,
+        }
+    }
+
     fn constraints(now: Instant) -> (RemoteConstraints, Routes) {
         let routes = Arc::new(Mutex::new(BTreeMap::from([
             (10, vec![2]),
@@ -896,7 +918,7 @@ mod tests {
         remote.update(
             &[],
             &BTreeMap::from([((10, 1), 1)]),
-            2_000.0,
+            unchanged_rates(2_000.0),
             false,
             None,
             later,
@@ -1004,7 +1026,14 @@ mod tests {
                     assert!(leader.handle_message(&message, at));
                 }
             }
-            remote.update(demand, &BTreeMap::new(), 2_000.0, true, None, at);
+            remote.update(
+                demand,
+                &BTreeMap::new(),
+                unchanged_rates(2_000.0),
+                true,
+                None,
+                at,
+            );
         };
         let recoveries = |remote: &RemoteConstraints, at| {
             remote.scopes[&2]
@@ -1104,20 +1133,41 @@ mod tests {
             }
         };
         deliver(now, 50);
-        remote.update(&work, &BTreeMap::new(), 2_000.0, true, None, now);
+        remote.update(
+            &work,
+            &BTreeMap::new(),
+            unchanged_rates(2_000.0),
+            true,
+            None,
+            now,
+        );
         assert!(remote.scopes[&2].decision.unwrap().rate.is_none());
         remote.mode_changed(false, now);
         for tick in 1..=40 {
             let at = now + Duration::from_millis(250 * tick);
             deliver(at, 150 + tick);
-            remote.update(&work, &BTreeMap::new(), 2_000.0, true, None, at);
+            remote.update(
+                &work,
+                &BTreeMap::new(),
+                unchanged_rates(2_000.0),
+                true,
+                None,
+                at,
+            );
             let decision = remote.scopes[&2].decision.unwrap();
             assert!(decision.rate.is_none());
             assert!(!decision.stop);
         }
         let at = now + Duration::from_secs(10);
         remote.mode_changed(true, at);
-        remote.update(&work, &BTreeMap::new(), 2_000.0, true, None, at);
+        remote.update(
+            &work,
+            &BTreeMap::new(),
+            unchanged_rates(2_000.0),
+            true,
+            None,
+            at,
+        );
         let status = remote.scopes[&2].policy.status(at);
         assert_eq!(
             status
@@ -1184,7 +1234,14 @@ mod tests {
             cost: 5,
             resources: true,
         });
-        remote.update(&demand, &BTreeMap::new(), 2_000.0, false, None, now);
+        remote.update(
+            &demand,
+            &BTreeMap::new(),
+            unchanged_rates(2_000.0),
+            false,
+            None,
+            now,
+        );
         assert_eq!(remote.tenant_records, MAX_SCOPED_TENANT_RECORDS);
         assert_eq!(
             remote
