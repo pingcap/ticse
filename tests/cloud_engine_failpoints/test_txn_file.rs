@@ -4,6 +4,8 @@ use std::{panic::AssertUnwindSafe, thread, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
+use cloud_encryption::EncryptionState;
+use file_system::IoType;
 use futures::executor::block_on;
 use kvengine::{
     EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, encode_extra_txn_status_key,
@@ -20,7 +22,7 @@ use test_cloud_server::{
 };
 use test_pd_client::PdWrapper;
 use tikv_util::time::Instant;
-use txn_types::TimeStamp;
+use txn_types::{Lock, LockType, TimeStamp};
 
 use crate::cases::cfg_notify_once;
 
@@ -127,44 +129,33 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
         let mut outcomes = Vec::new();
         for (index, mode) in ["commit", "resolve_lock"].iter().copied().enumerate() {
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                // Given a rolled-back artifact, reuse only its chunks with a fresh identity.
+                // Build real txn chunks without installing a txn-file lock.
                 let key = txn_file_key(index);
-                let artifact_start_ts = client.get_ts();
-                prewrite_txn_file_put(
-                    &mut client,
-                    key.clone(),
-                    b"prospective-file-value".to_vec(),
-                    artifact_start_ts,
-                );
+                let TxnMutations::Chunks { chunks, .. } = block_on(TxnMutations::build(
+                    vec![Mutation {
+                        key: Bytes::from(key.clone()),
+                        value: Bytes::from_static(b"prospective-file-value"),
+                        op: kvrpcpb::Op::Put,
+                        ..Default::default()
+                    }],
+                    vec![],
+                    TxnWriteMethod::FileBased,
+                    client.txn_file_helper(),
+                ))
+                .unwrap() else {
+                    panic!("file-based mutations must produce chunks");
+                };
                 let region_id = client.get_region_id(&key);
                 let engine = cluster.get_kvengine(node_id);
-                let artifact = engine
-                    .get_snap_access(region_id)
-                    .unwrap()
-                    .get_lock_txn_file(artifact_start_ts.into_inner())
-                    .unwrap();
-                let chunks = TxnFile::merge_chunks(&artifact, &artifact);
-                let context = client.new_rpc_ctx(region_id, &key).unwrap();
-                let rpc = client.get_kv_client(context.get_peer().get_store_id());
-                let mut rollback = kvrpcpb::BatchRollbackRequest::default();
-                rollback.set_context(context.clone());
-                rollback.set_start_version(artifact_start_ts.into_inner());
-                rollback.set_is_txn_file(true);
-                let response = rpc.kv_batch_rollback(&rollback).unwrap();
-                assert!(
-                    !response.has_region_error() && !response.has_error(),
-                    "{:?}",
-                    response
-                );
-                let clean = engine.get_snap_access(region_id).unwrap();
-                assert!(
-                    clean
-                        .get_lock_txn_file(artifact_start_ts.into_inner())
-                        .is_none()
-                );
-                assert!(!clean.get(WRITE_CF, &key, u64::MAX).exists());
-                assert_eq!(clean.get(LOCK_CF, &key, u64::MAX).value_len(), 0);
-                drop(clean);
+                let chunk_manager = engine.get_txn_chunk_manager();
+                let chunks = chunks
+                    .iter()
+                    .map(|chunk| {
+                        chunk_manager
+                            .prepare(chunk.chunk_id, EncryptionState::Disabled, IoType::Other)
+                            .unwrap()
+                    })
+                    .collect();
 
                 let lock_start_ts = client.get_ts();
                 client
@@ -181,31 +172,35 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                     .unwrap();
                 let target_start_ts = client.get_ts();
                 let commit_ts = client.get_ts();
-                assert!(
-                    artifact_start_ts < lock_start_ts
-                        && lock_start_ts < target_start_ts
-                        && target_start_ts < commit_ts
+                assert!(lock_start_ts < target_start_ts && target_start_ts < commit_ts);
+                let snap = engine.get_snap_access(region_id).unwrap();
+                let mut prefix = Lock::new(
+                    LockType::Put,
+                    key.clone(),
+                    target_start_ts,
+                    3000,
+                    None,
+                    TimeStamp::zero(),
+                    1,
+                    target_start_ts.next(),
                 );
-                let mut prefix =
-                    txn_types::parse_non_shared_lock(artifact.get_lock_val_prefix()).unwrap();
-                prefix.ts = target_start_ts;
-                prefix.primary = key.clone();
-                prefix.for_update_ts = TimeStamp::zero();
-                prefix.min_commit_ts = target_start_ts.next();
-                let id = artifact.id();
+                prefix.is_txn_file = true;
                 let prospective = TxnFile::new(
-                    TxnFileId::new(id.shard_id, id.shard_ver, target_start_ts.into_inner()),
+                    TxnFileId::new(
+                        snap.get_id(),
+                        snap.get_version(),
+                        target_start_ts.into_inner(),
+                    ),
                     chunks,
                     TxnCtx::new(
                         Bytes::new(),
                         prefix.to_bytes().into(),
-                        artifact.version(),
-                        artifact.txn_ctx().lower_bound(),
-                        artifact.txn_ctx().upper_bound(),
+                        snap.get_mem_table_snap_version().into_inner(),
+                        snap.get_inner_start(),
+                        snap.get_inner_end(),
                     ),
                 )
                 .unwrap();
-                let snap = engine.get_snap_access(region_id).unwrap();
                 assert!(!prospective.is_empty());
                 assert!(
                     snap.get_lock_txn_file(target_start_ts.into_inner())
@@ -217,7 +212,7 @@ fn test_txn_file_conflict_readers_see_concurrently_committed_extra_cf() {
                 assert_eq!(live_lock.ts, lock_start_ts);
                 assert!(!live_lock.is_txn_file);
                 println!(
-                    "{mode}: artifact_rolled_back=true prospective_uninstalled=true artifact={artifact_start_ts:?} lock={lock_start_ts:?} target={target_start_ts:?} commit={commit_ts:?} live_lock=true held_snapshot=true"
+                    "{mode}: chunks_uploaded=true prospective_uninstalled=true lock={lock_start_ts:?} target={target_start_ts:?} commit={commit_ts:?} live_lock=true held_snapshot=true"
                 );
 
                 // When the normal finalizer has applied but has not returned, read the same
