@@ -6534,6 +6534,10 @@ async fn persist_sst(
         )
     })?;
     *output_compressed_bytes += buf.len() as u64;
+    // The capacity was sized for the last block uncompressed, so a large block
+    // that compresses well leaves most of it unused. The upload holds the whole
+    // allocation while it is charged only `len`; drop the excess first.
+    buf.shrink_to_fit();
     let tbl_create = new_table_create_pb(
         id,
         target_lvl,
