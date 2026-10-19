@@ -439,6 +439,32 @@ jobs:
               require(before == after and before.split()[0] == lock_hash, 'frozen metadata changed Cargo.lock')
               metadata = json.loads((seed / 'metadata.json').read_text())
               require(metadata.get('packages') and metadata.get('resolve'), 'frozen metadata graph is incomplete')
+              package_by_id = {p['id']: p for p in metadata['packages'] if 'id' in p}
+              dictionary_inputs = []
+              for node in metadata['resolve'].get('nodes', []):
+                  package = package_by_id[node['id']]
+                  name = package['name']
+                  features = {'lindera-ko-dic': 'ko-dic', 'lindera-unidic': 'unidic', 'lindera-ipadic': 'ipadic',
+                              'lindera-ipadic-neologd': 'ipadic-neologd', 'lindera-cc-cedict': 'cc-cedict'}
+                  if name not in features or features[name] not in node.get('features', []):
+                      continue
+                  roots = list((seed.parent / 'fresh-git/checkouts').glob('lindera-*/25d36a02558ff1a523d2439345d03a28eb9beb3a'))
+                  require(len(roots) == 1, 'locked Lindera source is not unique')
+                  script = roots[0] / name / 'build.rs'
+                  text = chr(10).join(line for line in script.read_text().splitlines() if not line.strip().startswith('//'))
+                  urls = re.findall(r'"(https://[^\"]+)"', text)
+                  expected_md5 = re.search(r'md5_hash:\s*"([0-9a-f]{32})"', text)
+                  require(urls and expected_md5 and all(urlsplit(url).hostname.lower() == 'lindera.dev' for url in urls),
+                          'unexpected upstream dictionary source')
+                  dictionary_inputs.append({'package': name, 'enabled_feature': features[name], 'urls': urls,
+                                            'upstream_md5': expected_md5[1], 'build_rs_sha256': digest(script)})
+              if lock_packages:
+                  require({'lindera-ko-dic', 'lindera-unidic'} <= {p['package'] for p in dictionary_inputs},
+                          'expected enabled Lindera dictionaries are missing from frozen metadata')
+              (seed / 'proof/lindera-upstream-inputs.json').write_text(json.dumps({'locked_source': '25d36a02558ff1a523d2439345d03a28eb9beb3a',
+                  'enabled_dictionaries': dictionary_inputs,
+                  'integrity_boundary': 'unmodified upstream build.rs validates its embedded MD5 after HTTPS download; MD5 is upstream integrity checking, not a new independent signature; no generated dictionary or host target copied',
+                  'success_evidence': 'release must succeed and post-build logs require fresh build-script output plus nonempty generated dict.da/matrix.mtx; raw archive is deleted by upstream after building'}, indent=2) + chr(10))
               original = (source / 'Dockerfile').read_text()
               start = original.index('# Install Rustup')
               end = original.index('# For cargo', start)
@@ -459,10 +485,29 @@ jobs:
               mount_end = original.index('  make release', mount_start)
               old_mounts = original[mount_start:mount_end]
               require(generated.count(old_mounts) == 1, 'unexpected original release cache mounts')
-              generated = generated.replace(old_mounts, 'RUN --network=none --mount=type=cache,id=pr6297-seeded-20261019-amd64,target=/tikv/target,sharing=locked ' + chr(92) + chr(10))
+              generated = generated.replace(old_mounts, 'RUN --mount=type=cache,id=pr6297-seeded-20261019-amd64,target=/tikv/target,sharing=locked ' + chr(92) + chr(10))
               check = "RUN --network=none test \"$(sha256sum /tikv/Cargo.lock | cut -d' ' -f1)\" = \"" + lock_hash + "\"" + chr(10) * 2
               generated = generated.replace('# Build binaries now', check + '# Build binaries now')
               generated = generated.replace('# Export to a clean image', check + '# Export to a clean image')
+              if dictionary_inputs:
+                  proof_command = '''RUN --network=none --mount=type=cache,id=pr6297-seeded-20261019-amd64,target=/tikv/target,sharing=locked \\
+            test -z "${DOCS_RS+x}" && test -z "${LINDERA_CACHE+x}" \\
+            && for dictionary in DICTIONARIES; do \\
+              found=0; \\
+              for output in /tikv/target/release/build/"${dictionary}"-*/output; do \\
+                if test -f "${output}" && test "${output}" -nt /opt/pr6297-cargo/config.toml && grep -q '^cargo:rustc-env=LINDERA_WORKDIR=' "${output}"; then \\
+                  workdir="$(sed -n 's/^cargo:rustc-env=LINDERA_WORKDIR=//p' "${output}")"; \\
+                  case "${workdir}" in /tikv/target/release/build/"${dictionary}"-*/out) ;; *) exit 1 ;; esac; \\
+                  test -s "${workdir}/${dictionary}/dict.da" && test -s "${workdir}/${dictionary}/matrix.mtx" || exit 1; \\
+                  printf 'upstream_dictionary_build_succeeded=%s; original_build_rs_md5_checked; fresh_generated_output\\n' "${dictionary}"; \\
+                  found=1; \\
+                fi; \\
+              done; \\
+              test "${found}" = 1 || exit 1; \\
+            done
+
+          '''.replace('DICTIONARIES', ' '.join(p['package'] for p in dictionary_inputs))
+                  generated = generated.replace('# Export to a clean image', proof_command + '# Export to a clean image')
               build = original[mount_end:original.index('# Export to a clean image')]
               require(build in generated, 'original make release/profile/features block changed')
               require(original[original.index('# Export to a clean image'):] == generated[generated.index('# Export to a clean image'):], 'AmazonLinux runtime changed')
@@ -472,7 +517,7 @@ jobs:
               (seed / 'proof/source-cache-proof.json').write_text(json.dumps({'validated_cache_files': count,
                   'metadata_packages': len(metadata['packages']), 'metadata_lock_sha256': lock_hash,
                   'seeded_dockerfile_sha256': digest(seed / 'Dockerfile.seeded'),
-                  'make_release_flags_and_runtime': 'identical; isolated image CARGO_HOME; private AMD64 target cache; no Cargo shared mounts; release network none; lock checked before and after release'}, indent=2) + chr(10))
+                  'make_release_flags_and_runtime': 'identical; isolated image CARGO_HOME; private AMD64 target cache; no Cargo shared mounts; only original release RUN has normal network for upstream hash-checked dictionaries; lock checked before and after release'}, indent=2) + chr(10))
               (seed / 'metadata.json').unlink()
               require((seed / 'source').is_dir() and not (seed / 'source/.git').exists(), 'tracked Buildx source export is missing or contains Git auth metadata')
 
