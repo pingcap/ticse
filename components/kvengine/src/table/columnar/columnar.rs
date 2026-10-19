@@ -40,7 +40,7 @@ pub(crate) const PACK_HAS_MULTI_VERSION: u8 = 1 << 1;
 const PACK_MVCC_STATS_VERSION: u8 = 1;
 
 /// Recognizes version read requests without changing the persisted column ID.
-pub(crate) fn is_version_column(col_id: i64) -> bool {
+pub fn is_version_column(col_id: i64) -> bool {
     col_id == VERSION_COL_ID as i64 || col_id == EXTRA_COMMIT_TS_COL_ID
 }
 
