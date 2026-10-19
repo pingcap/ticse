@@ -335,6 +335,9 @@ Key behaviors.
 - If the cluster id in StoreIdent mismatches PD, startup fails.
 - If StoreIdent is missing, a new store id is allocated.
 - The store id is also set on kvengine and rfengine.
+- Explicit Full/LogOnly Store capability is checked before KV recovery and
+  persisted before PD registration. Node generates its reserved capability label
+  from local configuration; a LogOnly Store cannot bootstrap the first data Region.
 
 ### Cluster bootstrap
 If the cluster is not bootstrapped, the first store may bootstrap it.

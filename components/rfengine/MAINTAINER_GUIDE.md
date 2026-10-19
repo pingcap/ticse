@@ -110,6 +110,8 @@ Invariant:
   `IMMUTABLE_DFS_GC_REQUIRED_KEY` also belong to peer 0. Snapshot roots use the
   existing ChangeSets format and outlive source peer removal; the capability
   requirement cannot be cleared on restart or ordinary peer cleanup.
+- `STORE_CAPABILITY_KEY` likewise belongs to peer 0 and persists rfstore's
+  immutable Full/LogOnly Store admission mode across peer removal and restart.
 
 ### Dependents (split safety)
 

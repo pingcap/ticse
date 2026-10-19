@@ -1617,6 +1617,14 @@ impl<'a> PeerMsgHandler<'a> {
             return Ok(());
         }
 
+        self.ctx
+            .cfg
+            .store_capability
+            .check_peer(msg.get_to_peer())?;
+        if msg.get_to_peer().get_is_witness() != self.peer.peer.get_is_witness() {
+            return Err(box_err!("Raft message attempts to switch peer capability"));
+        }
+
         if msg.has_merge_target() {
             fail_point!("on_has_merge_target", |_| Ok(()));
             self.on_stale_merge(
@@ -1881,7 +1889,16 @@ impl<'a> PeerMsgHandler<'a> {
         if !msg.get_message().has_snapshot() {
             return Ok(vec![]);
         }
-        // TODO(x)
+        let (region, ..) = super::decode_snap_data(msg.get_message().get_snapshot().get_data())?;
+        let target = region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() == self.peer.peer_id() && p.get_store_id() == self.ctx.store_id())
+            .ok_or_else(|| crate::Error::Other(box_err!("snapshot does not contain local peer")))?;
+        self.ctx.cfg.store_capability.check_peer(target)?;
+        if target.get_is_witness() != self.peer.peer.get_is_witness() {
+            return Err(box_err!("snapshot attempts to switch peer capability"));
+        }
         Ok(vec![])
     }
 

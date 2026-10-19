@@ -3,6 +3,7 @@
 
 pub mod apply;
 pub mod bootstrap;
+pub mod capability;
 pub mod cmd_resp;
 pub mod config;
 pub mod config_manager;
@@ -41,6 +42,7 @@ pub(crate) static LOAD_SPLIT_METRIC_TEST_MUTEX: std::sync::Mutex<()> = std::sync
 
 pub use apply::*;
 pub use bootstrap::*;
+pub use capability::*;
 pub use config::*;
 pub use engine::*;
 pub use fail_fast::*;

@@ -109,8 +109,9 @@ use crate::{
     store::{
         AutoSplitController, Callback, CasualMessage, ColdRegionPolicy, ColdStoreLiveness,
         Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag, RegionIdVer, RegionMap,
-        SplitSource, SplitValidator, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        encode_split_flag_encryption_metas, raw_end_key, raw_start_key,
+        SplitSource, SplitValidator, StoreCapability, StoreCapabilityCache, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
+        raw_start_key,
         worker::split_controller::{AutoSplitControllerContext, SplitInfo, TOP_N},
     },
 };
@@ -182,6 +183,10 @@ pub enum PdTask {
     },
     ReportBatchSplit {
         regions: Vec<metapb::Region>,
+    },
+    QueryStoreCapability {
+        store_id: u64,
+        cache: Arc<StoreCapabilityCache>,
     },
     ValidatePeer {
         region: metapb::Region,
@@ -643,6 +648,9 @@ impl Display for PdTask {
                 write!(f, "store heartbeat stats: {:?}", stats)
             }
             PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
+            PdTask::QueryStoreCapability { store_id, .. } => {
+                write!(f, "query store {} capability", store_id)
+            }
             PdTask::ValidatePeer {
                 ref region,
                 ref peer,
@@ -3647,6 +3655,22 @@ impl Runnable for PdRunner {
                 send_detailed_report,
             } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
+            PdTask::QueryStoreCapability { store_id, cache } => {
+                let client = self.pd_client.clone();
+                self.remote.spawn(async move {
+                    let capability = match client.get_store_async(store_id).await {
+                        Ok(store) => match StoreCapability::from_store(&store) {
+                            Ok(capability) if store.get_id() == store_id => Some(capability),
+                            _ => None,
+                        },
+                        Err(error) => {
+                            warn!("failed to query store capability"; "store_id" => store_id, "err" => ?error);
+                            None
+                        },
+                    };
+                    cache.finish_query(store_id, capability);
+                });
+            }
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
             PdTask::WriteStats { write_stats } => self.handle_write_stats(write_stats),

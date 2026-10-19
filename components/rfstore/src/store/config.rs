@@ -278,6 +278,9 @@ impl Default for ColdRegionConfig {
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
+    /// Restart-only, persistent admission for heterogeneous Store deployments.
+    #[online_config(skip)]
+    pub store_capability: super::StoreCapability,
     // =====================================================================
     // Deprecated configs (for compatibility with Raftstore)
     // ---------------------------------------------------------------------
@@ -798,6 +801,7 @@ impl Default for Config {
     fn default() -> Config {
         let cpu_quota = SysQuota::cpu_cores_quota();
         Config {
+            store_capability: super::StoreCapability::Legacy,
             // Deprecated configs [for compatibility to Raftstore]
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
             raft_log_gc_threshold: 50,

@@ -949,11 +949,18 @@ impl PeerStorage {
                 self.get_region_id()
             ));
         }
-        let local_is_witness = region
+        let target = region
             .get_peers()
             .iter()
-            .find(|peer| peer.get_id() == self.peer_id)
-            .is_some_and(|peer| peer.get_is_witness());
+            .find(|peer| peer.get_id() == self.peer_id && peer.get_store_id() == self.store_id)
+            .ok_or_else(|| {
+                crate::Error::Other(box_err!(
+                    "snapshot does not contain local peer {}",
+                    self.peer_id
+                ))
+            })?;
+        ctx.cfg.store_capability.check_peer(target)?;
+        let local_is_witness = target.get_is_witness();
         if encoded_mode == SnapshotMode::LogOnly && !local_is_witness {
             return Err(box_err!(
                 "full peer {} can not restore a LogOnly snapshot",

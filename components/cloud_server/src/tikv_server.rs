@@ -1647,6 +1647,10 @@ impl TikvServer {
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
         let rf_engine = Self::init_raft_engine(conf, Some(dfs.clone())).unwrap();
+        conf.raft_store
+            .store_capability
+            .validate_engine(&rf_engine)
+            .unwrap();
         let (black_list_tables, black_list_keyspaces) = Self::escalate_blacklist_level(
             &rf_engine,
             &panic_region_ids,

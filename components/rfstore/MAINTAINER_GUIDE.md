@@ -446,6 +446,17 @@ leader. Existing initial-flush, epoch, request-index and retained-suffix checks
 still apply. Startup recovery must likewise exclude witness ShardMeta from
 KVEngine recovery; metadata remains in rfengine for Raft and control recovery.
 
+Explicit `raftstore.store-capability = "full" | "log-only"` is a Store-owned,
+restart-only admission boundary; the default `legacy` preserves existing mixed
+placement. Peer-0 capability state survives peer removal and forbids changing or
+disabling an explicit mode. Validate it and all active peers before KV recovery,
+then enforce it at peer creation, member proposals and snapshot admission. The
+reserved `cse-store-capability` declaration advertises this local authority to PD;
+ordinary placement labels never authorize a different local mode. Explicit-mode
+leaders query/cache immutable destination declarations before adding/promoting a
+remote peer; unknown targets fail closed without blocking the Raft thread.
+Existing-group recovery and transfer do not consult this PD cache.
+
 Peer capability is immutable within a conf change. Replacing a full peer with a
 witness, or the reverse, requires removing the old peer and adding a new peer.
 Split children inherit `is_witness` from the corresponding parent peer.

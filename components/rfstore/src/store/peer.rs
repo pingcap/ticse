@@ -751,6 +751,7 @@ impl Peer {
         peer: metapb::Peer,
         read_scheduler: Scheduler<crate::store::worker::ReadTask>,
     ) -> Result<Peer> {
+        cfg.store_capability.check_peer(&peer)?;
         let peer_id = peer.get_id();
         if peer_id == raft::INVALID_ID {
             return Err(box_err!("invalid peer id"));
@@ -4303,6 +4304,15 @@ impl Peer {
                 }
             }
 
+            if change_type != ConfChangeType::RemoveNode {
+                if peer.get_store_id() == ctx.store_id() {
+                    ctx.cfg.store_capability.check_peer(peer)?;
+                } else if ctx.cfg.store_capability != super::StoreCapability::Legacy {
+                    ctx.global
+                        .store_capabilities
+                        .check_peer(peer, &ctx.global.pd_scheduler)?;
+                }
+            }
             if switches_witness_capability(self.region(), peer) {
                 return Err(box_err!(
                     "{} invalid conf change request: {:?}, can not switch witness in conf change",
