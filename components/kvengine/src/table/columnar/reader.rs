@@ -5534,6 +5534,7 @@ pub mod tests {
         schema: &Schema,
         sig: tipb::ScalarFuncSig,
         value: u64,
+        version_col_id: i64,
     ) -> FilterOperator {
         let mut col = tipb::Expr::default();
         col.set_tp(tipb::ExprType::ColumnRef);
@@ -5559,15 +5560,16 @@ pub mod tests {
         cond.mut_children().push(literal);
 
         let mut table_scan = tipb::Executor::default();
-        table_scan
-            .mut_tbl_scan()
-            .mut_columns()
-            .push(schema.version_column.clone());
+        let mut version_column = schema.version_column.clone();
+        version_column.set_column_id(version_col_id);
+        table_scan.mut_tbl_scan().mut_columns().push(version_column);
         TableScanCtx::new(table_scan, vec![cond]).to_filter_operator()
     }
 
-    #[test]
-    fn test_commit_ts_min_max_prunes_packs() {
+    #[rstest]
+    #[case(crate::table::columnar::VERSION_COL_ID as i64)]
+    #[case(tidb_query_datatype::codec::table::EXTRA_COMMIT_TS_COL_ID)]
+    fn test_commit_ts_min_max_prunes_packs(#[case] version_col_id: i64) {
         init_log_for_test();
         for common_handle in [false, true] {
             let schema = new_schema(1, common_handle);
@@ -5642,7 +5644,7 @@ pub mod tests {
                 ),
                 (tipb::ScalarFuncSig::LtInt, 1, vec![false; 5]),
             ] {
-                let filter = build_commit_ts_filter(&schema, sig, value);
+                let filter = build_commit_ts_filter(&schema, sig, value, version_col_id);
                 let expected = selected
                     .iter()
                     .map(|&keep| {
@@ -5686,8 +5688,10 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn test_commit_ts_filter_without_min_max_keeps_packs() {
+    #[rstest]
+    #[case(crate::table::columnar::VERSION_COL_ID as i64)]
+    #[case(tidb_query_datatype::codec::table::EXTRA_COMMIT_TS_COL_ID)]
+    fn test_commit_ts_filter_without_min_max_keeps_packs(#[case] version_col_id: i64) {
         init_log_for_test();
         let schema = new_schema(1, false);
         let block = build_clean_block(&schema, 0, 6, 100);
@@ -5698,7 +5702,8 @@ pub mod tests {
                 ColumnarFile::open(file, None, ColumnarMetaCache::default()).unwrap();
             let table_meta = columnar_file.get_table(schema.table_id);
             assert!(table_meta.version_column.min_max.is_none());
-            let filter = build_commit_ts_filter(&schema, tipb::ScalarFuncSig::LtInt, 1);
+            let filter =
+                build_commit_ts_filter(&schema, tipb::ScalarFuncSig::LtInt, 1, version_col_id);
             assert_eq!(
                 filter.rough_check(&table_meta),
                 vec![

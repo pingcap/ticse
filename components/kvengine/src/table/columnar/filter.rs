@@ -7,7 +7,7 @@ use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
 use tipb::ColumnInfo;
 
 use super::TableMeta;
-use crate::table::columnar::{VERSION_COL_ID, is_unsigned};
+use crate::table::columnar::{is_unsigned, is_version_column};
 
 #[derive(Debug, Default, Copy, Clone)]
 pub enum FilterType {
@@ -645,7 +645,7 @@ impl FilterOperator {
             .compare
             .as_ref()
             .expect("operator must have compare data");
-        let col_meta = if compare.col_id == VERSION_COL_ID as i64 {
+        let col_meta = if is_version_column(compare.col_id) {
             &table_meta.version_column
         } else {
             let Some(col_meta) = table_meta.columns.get(&(compare.col_id as i32)) else {

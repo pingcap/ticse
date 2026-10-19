@@ -62,8 +62,8 @@ use crate::{
             ColumnarMvccReader, ColumnarPackCleanReader, ColumnarReader, ColumnarRowTableReader,
             ColumnarRuntimeStats, ColumnarTableReader, GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID,
             HybridBatch, HybridMaterializationPlan, HybridMergeReader, HybridMvccReader,
-            HybridSourceReader, RowMvccReader, VERSION_COL_ID, decode_exclusive_end_int_handle,
-            filter::TableScanCtx,
+            HybridSourceReader, RowMvccReader, decode_exclusive_end_int_handle,
+            filter::TableScanCtx, is_version_column,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache, FtsJoinReader,
@@ -2230,7 +2230,11 @@ impl SnapAccessCore {
         }
         let columns = columns
             .iter()
-            .filter(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64)
+            .filter(|c| {
+                !c.get_pk_handle()
+                    && c.get_column_id() != HANDLE_COL_ID as i64
+                    && !is_version_column(c.get_column_id())
+            })
             .cloned()
             .collect::<Vec<_>>();
         let schema_buf = SchemaBuf::new(
@@ -3670,7 +3674,7 @@ fn columns_allow_pack_clean_read(columns: &[ColumnInfo]) -> bool {
     columns.iter().all(|col| {
         !col.get_pk_handle()
             && col.get_column_id() != HANDLE_COL_ID as i64
-            && col.get_column_id() != VERSION_COL_ID as i64
+            && !is_version_column(col.get_column_id())
     })
 }
 
@@ -4418,7 +4422,7 @@ impl BlockResult {
         if col_id == self.handle_column_id {
             return std::mem::take(&mut self.handle_data);
         }
-        if col_id == self.version_column_id {
+        if col_id == self.version_column_id || is_version_column(col_id) {
             return std::mem::take(&mut self.version_data);
         }
         if let Some(col_info) = self.schema.find_column_by_id(col_id) {
@@ -4623,7 +4627,11 @@ impl CloudColumnarReader {
         let table_schema = schema_file.get_table(table_id).unwrap();
         let lm_columns = columns.to_vec();
         let mut columns = columns.to_vec();
-        columns.retain(|c| !c.get_pk_handle() && c.get_column_id() != HANDLE_COL_ID as i64);
+        columns.retain(|c| {
+            !c.get_pk_handle()
+                && c.get_column_id() != HANDLE_COL_ID as i64
+                && !is_version_column(c.get_column_id())
+        });
         let schema_buf = SchemaBuf::new(
             table_id,
             table_schema.handle_column.clone(),
@@ -4944,10 +4952,10 @@ impl CloudColumnarReader {
             ));
         }
 
-        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
-        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
-            early_column_ids.insert(self.schema.handle_column.get_column_id());
-        }
+        let early_column_ids = early_column_ids
+            .iter()
+            .map(|&id| self.resolve_early_column_id(id))
+            .collect::<HashSet<_>>();
         self.validate_lm_projection(&early_column_ids)?;
         if self.ensure_hybrid_reader(&early_column_ids)? && self.init_hybrid_for_read()? {
             let hybrid = self
@@ -5057,10 +5065,10 @@ impl CloudColumnarReader {
             );
             return Ok(false);
         }
-        let mut early_column_ids = early_column_ids.iter().copied().collect::<HashSet<_>>();
-        if early_column_ids.remove(&(HANDLE_COL_ID as i64)) {
-            early_column_ids.insert(self.schema.handle_column.get_column_id());
-        }
+        let early_column_ids = early_column_ids
+            .iter()
+            .map(|&id| self.resolve_early_column_id(id))
+            .collect::<HashSet<_>>();
         self.validate_lm_projection(&early_column_ids)?;
         self.check_hybrid_lm_eligible(&early_column_ids)
     }
@@ -5091,13 +5099,7 @@ impl CloudColumnarReader {
     }
 
     pub fn ffi_read_early_column(&mut self, batch_id: u64, column_id: i64) -> Result<Vec<u8>> {
-        // TiFlash identifies an integer handle as HANDLE_COL_ID, while CSE's
-        // schema keeps the actual primary-key column ID in the pending projection.
-        let column_id = if column_id == HANDLE_COL_ID as i64 {
-            self.schema.handle_column.get_column_id()
-        } else {
-            column_id
-        };
+        let column_id = self.resolve_early_column_id(column_id);
         let pending = self.pending_lm_batch.as_ref().ok_or_else(|| {
             crate::Error::Other(
                 "no late-materialization batch is pending"
@@ -5389,6 +5391,18 @@ impl CloudColumnarReader {
         Ok(())
     }
 
+    // Pending early projections use schema IDs for both special slots. TiFlash
+    // can request the handle alias or either version alias when reading them.
+    fn resolve_early_column_id(&self, column_id: i64) -> i64 {
+        if column_id == HANDLE_COL_ID as i64 {
+            self.schema.handle_column.get_column_id()
+        } else if is_version_column(column_id) {
+            self.schema.version_column.get_column_id()
+        } else {
+            column_id
+        }
+    }
+
     fn validate_lm_projection(&self, early_column_ids: &HashSet<i64>) -> Result<()> {
         for column_id in early_column_ids {
             if *column_id != self.schema.handle_column.get_column_id()
@@ -5484,7 +5498,11 @@ impl CloudColumnarReader {
         data
     }
 
+    /// Serializes a projected column, accepting both version column IDs.
     pub fn ffi_read_column(&mut self, col_id: i64) -> Vec<u8> {
+        if is_version_column(col_id) {
+            return self.ffi_read_version();
+        }
         let start = Instant::now_coarse();
         let mut data = vec![];
         let col_info = self.schema.find_column_by_id(col_id).unwrap();
