@@ -293,65 +293,67 @@ fn test_version_column_aliases_read_same_values(
             } else {
                 VERSION_COL_ID as i64
             };
-            for dual_alias in [false, true] {
+            // Single aliases need one read order; dual aliases exercise both.
+            for (dual_alias, concurrency, reverse_alias_reads) in [
+                (false, 0, false),
+                (false, 2, false),
+                (true, 0, false),
+                (true, 0, true),
+                (true, 2, false),
+                (true, 2, true),
+            ] {
                 let mut projected_columns = columns.clone();
                 if dual_alias {
                     let mut other_version = new_version_column_info();
                     other_version.set_column_id(other_id);
                     projected_columns.push(other_version);
                 }
-                // Run the same projection serially and through worker aggregation.
-                // Reverse projection and retrieval order independently.
-                for (concurrency, reverse_alias_reads) in
-                    [(0, false), (0, true), (2, false), (2, true)]
-                {
-                    let mut reader = CloudColumnarReaders::new(
-                        runtime.handle().clone(),
-                        snap.clone(),
-                        tables.clone(),
-                        projected_columns.clone(),
-                        scan_ctx.clone(),
-                        None,
-                        None,
-                        IaCtx::disabled(&crate::ia::util::IaConfig::default()),
-                        read_ts,
-                        concurrency,
-                    )
-                    .unwrap();
-                    let mut seen = HashSet::default();
-                    loop {
-                        let rows = reader.ffi_read_block(1).unwrap();
-                        if rows == 0 {
-                            break;
-                        }
-                        let handles = reader.ffi_read_column(1);
-                        assert_eq!(handles.len(), rows * 9);
-                        let batch_versions = handles[rows..]
-                            .chunks_exact(8)
-                            .map(|mut bytes| {
-                                let handle = bytes.get_i64_le() as usize;
-                                assert!(seen.insert(handle));
-                                assert!(versions[handle] <= read_ts);
-                                versions[handle]
-                            })
-                            .collect::<Vec<_>>();
-                        let expected_bytes = version_bytes(&batch_versions);
-                        assert_eq!(expected_bytes.len(), rows * 9);
-                        if dual_alias {
-                            let ids = if reverse_alias_reads {
-                                [other_id, version_id]
-                            } else {
-                                [version_id, other_id]
-                            };
-                            for id in ids {
-                                assert_eq!(reader.ffi_read_column(id), expected_bytes);
-                            }
-                        } else {
-                            assert_eq!(reader.ffi_read_column(version_id), expected_bytes);
-                        }
+                let mut reader = CloudColumnarReaders::new(
+                    runtime.handle().clone(),
+                    snap.clone(),
+                    tables.clone(),
+                    projected_columns.clone(),
+                    scan_ctx.clone(),
+                    None,
+                    None,
+                    IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+                    read_ts,
+                    concurrency,
+                )
+                .unwrap();
+                let mut seen = HashSet::default();
+                loop {
+                    let rows = reader.ffi_read_block(1).unwrap();
+                    if rows == 0 {
+                        break;
                     }
-                    assert_eq!(seen.len(), expected.len());
+                    let handles = reader.ffi_read_column(1);
+                    assert_eq!(handles.len(), rows * 9);
+                    let batch_versions = handles[rows..]
+                        .chunks_exact(8)
+                        .map(|mut bytes| {
+                            let handle = bytes.get_i64_le() as usize;
+                            assert!(seen.insert(handle));
+                            assert!(versions[handle] <= read_ts);
+                            versions[handle]
+                        })
+                        .collect::<Vec<_>>();
+                    let expected_bytes = version_bytes(&batch_versions);
+                    assert_eq!(expected_bytes.len(), rows * 9);
+                    if dual_alias {
+                        let ids = if reverse_alias_reads {
+                            [other_id, version_id]
+                        } else {
+                            [version_id, other_id]
+                        };
+                        for id in ids {
+                            assert_eq!(reader.ffi_read_column(id), expected_bytes);
+                        }
+                    } else {
+                        assert_eq!(reader.ffi_read_column(version_id), expected_bytes);
+                    }
                 }
+                assert_eq!(seen.len(), expected.len());
             }
 
             // Both aliases address the same pending early column, including fallback.
