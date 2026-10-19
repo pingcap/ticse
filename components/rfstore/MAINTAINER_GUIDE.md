@@ -520,20 +520,6 @@ hide a stalled suffix. Keep the original timestamp across pauses and splits so
 pressure remains visible without completions. Only the scheduler consumes these
 observations to throttle new foreground writes; apply and WAL must drain.
 
-Follower Store memory reports are a separate control envelope in the outer
-`RaftMessage.extra_ctx`, consumed by the router before any Peer/Raft state
-machine. Do not reuse internal heartbeat/read-index contexts. The main worker
-samples the O(1) retained-memtable estimate on a 100 ms timer independent of
-Raft's base tick; delayed sampling remains visible through observation age.
-Admission refreshes active destination subscriptions from each pending request's
-current Region replicas. Subscriptions and reports are merged per Store,
-periodically refreshed even without grants, and bounded/expired when idle.
-Producer boot/epoch and echoed subscription epochs reject stale reports;
-retransmission never refreshes producer age, and expiry is Unknown rather than
-healthy. These advisory reports carry no cross-Store quota or lease, never
-gate committed work, and must only constrain admission whose current replicas
-include the reporting Store.
-
 Apply is the state machine execution path for committed entries.
 It runs on an async apply pool to avoid blocking the raft loop.
 

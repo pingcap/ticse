@@ -45,7 +45,7 @@ use crate::{
         file::InMemFile,
         fts::FtsLevels,
         get_local_dir,
-        memtable::{self, CfTable, MemTableImplementation, MemTableMemoryUsage},
+        memtable::{self, CfTable, MemTableImplementation},
         schema_file::SchemaFile,
         search,
         sstable::{L0Table, SsTable},
@@ -316,30 +316,6 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        Self::with_memtable_memory_usage(
-            engine_id,
-            props,
-            ver,
-            range,
-            inner_key_off,
-            opt,
-            master_key,
-            encryption_key_manager,
-            MemTableMemoryUsage::default(),
-        )
-    }
-
-    pub(crate) fn with_memtable_memory_usage(
-        engine_id: u64,
-        props: &pb::Properties,
-        ver: u64,
-        range: ShardRange,
-        inner_key_off: usize,
-        opt: Arc<Options>,
-        master_key: &MasterKey,
-        encryption_key_manager: Arc<EncryptionKeyManager>,
-        memory_usage: MemTableMemoryUsage,
-    ) -> Self {
         let encryption_state = encryption_state_from_shard_properties(
             props,
             encryption_key_manager.clone(),
@@ -362,12 +338,11 @@ impl Shard {
             range: range.clone(),
             parent_id: 0,
             pending_ops: RwLock::new(ShardPendingOperations::new(range.keyspace_id)),
-            data: RwLock::new(ShardData::new_empty_with_memory_usage(
+            data: RwLock::new(ShardData::new_empty(
                 range,
                 inner_key_off,
                 limiter,
                 memtable_implementation,
-                memory_usage,
             )),
             opt,
             active: Default::default(),
@@ -435,27 +410,9 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        Self::new_for_ingest_with_memtable_memory_usage(
-            engine_id,
-            cs,
-            opt,
-            master_key,
-            encryption_key_manager,
-            MemTableMemoryUsage::default(),
-        )
-    }
-
-    pub(crate) fn new_for_ingest_with_memtable_memory_usage(
-        engine_id: u64,
-        cs: &pb::ChangeSet,
-        opt: Arc<Options>,
-        master_key: &MasterKey,
-        encryption_key_manager: Arc<EncryptionKeyManager>,
-        memory_usage: MemTableMemoryUsage,
-    ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
-        let mut shard = Self::with_memtable_memory_usage(
+        let mut shard = Self::new(
             engine_id,
             snap.get_properties(),
             cs.shard_ver,
@@ -464,7 +421,6 @@ impl Shard {
             opt,
             master_key,
             encryption_key_manager,
-            memory_usage,
         );
         if !cs.has_parent() {
             store_bool(&shard.initial_flushed, true);
@@ -3476,36 +3432,16 @@ impl BoundedDataSet for ShardData {
 }
 
 impl ShardData {
-    #[cfg(test)]
     pub(crate) fn new_empty(
         shard_range: ShardRange,
         inner_key_offset: usize,
         limiter: RegionLimiter,
         memtable_implementation: MemTableImplementation,
     ) -> Self {
-        Self::new_empty_with_memory_usage(
-            shard_range,
-            inner_key_offset,
-            limiter,
-            memtable_implementation,
-            MemTableMemoryUsage::default(),
-        )
-    }
-
-    pub(crate) fn new_empty_with_memory_usage(
-        shard_range: ShardRange,
-        inner_key_offset: usize,
-        limiter: RegionLimiter,
-        memtable_implementation: MemTableImplementation,
-        memory_usage: MemTableMemoryUsage,
-    ) -> Self {
         Self::new(
             shard_range,
             inner_key_offset,
-            vec![CfTable::with_memory_usage(
-                memtable_implementation,
-                memory_usage,
-            )],
+            vec![CfTable::with_implementation(memtable_implementation)],
             vec![],
             Arc::new(HashMap::new()),
             [ShardCf::new(0), ShardCf::new(1), ShardCf::new(2)],

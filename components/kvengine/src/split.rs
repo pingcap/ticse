@@ -88,7 +88,7 @@ impl Engine {
                 (ShardRange::new(start_key, end_key), old_data.inner_key_off)
             };
             // Note: properties of new shards are processed in `build_split_pb`.
-            let mut new_shard = Shard::with_memtable_memory_usage(
+            let mut new_shard = Shard::new(
                 self.get_engine_id(),
                 &new_shard_props[i],
                 new_ver,
@@ -97,7 +97,6 @@ impl Engine {
                 self.opts.clone(),
                 &self.master_key,
                 self.encryption_key_manager.clone(),
-                self.memtable_memory_usage.clone(),
             );
             new_shard.parent_id = old_shard.id;
             if new_shard.id == old_shard.id {
@@ -478,12 +477,11 @@ impl Engine {
             let source_sc = get_shard_property(STORAGE_CLASS_KEY, source_snap.get_properties());
             old_shard.set_property(STORAGE_CLASS_KEY, source_sc.as_deref().unwrap_or_default());
             old_shard.set_data_opt(
-                ShardData::new_empty_with_memory_usage(
+                ShardData::new_empty(
                     old_shard.range.clone(),
                     inner_key_off,
                     old_shard.get_data().limiter.clone(),
                     old_shard.get_writable_mem_table().implementation(),
-                    self.memtable_memory_usage.clone(),
                 ),
                 false,
             );
@@ -821,7 +819,7 @@ impl Engine {
     pub(crate) fn new_shard_version(&self, old_shard: &Shard, sequence: u64) -> Shard {
         let engine_id = self.get_engine_id();
         let inner_key_off = old_shard.get_data().inner_key_off;
-        let new_shard = Shard::with_memtable_memory_usage(
+        let new_shard = Shard::new(
             engine_id,
             &old_shard.properties.to_pb(old_shard.id),
             old_shard.ver + 1,
@@ -830,7 +828,6 @@ impl Engine {
             old_shard.opt.clone(),
             &self.master_key,
             self.encryption_key_manager.clone(),
-            self.memtable_memory_usage.clone(),
         );
         new_shard.set_data_opt(old_shard.get_data(), false);
         new_shard.set_active(old_shard.is_active());

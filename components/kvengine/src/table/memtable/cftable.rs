@@ -10,7 +10,7 @@ use std::{
     },
 };
 
-use super::{Arena, MemTableImplementation, MemTableMemoryUsage, SkipList};
+use super::{Arena, MemTableImplementation, SkipList};
 use crate::{
     EXTRA_CF, NUM_CFS, WRITE_CF,
     table::{AtomicSnapVersion, DataBound, SnapVersion, TxnFile, memtable::skl_ext::SkipListExt},
@@ -46,15 +46,8 @@ impl CfTable {
     }
 
     pub(crate) fn with_implementation(implementation: MemTableImplementation) -> Self {
-        Self::with_memory_usage(implementation, MemTableMemoryUsage::default())
-    }
-
-    pub(crate) fn with_memory_usage(
-        implementation: MemTableImplementation,
-        memory_usage: MemTableMemoryUsage,
-    ) -> Self {
         Self {
-            core: Arc::new(CfTableCore::with_memory_usage(implementation, memory_usage)),
+            core: Arc::new(CfTableCore::with_implementation(implementation)),
         }
     }
 
@@ -67,7 +60,7 @@ impl CfTable {
 
     /// Creates an empty successor with the same memtable implementation.
     pub(crate) fn new_empty_like(&self) -> Self {
-        Self::with_memory_usage(self.core.implementation, self.core.memory_usage.clone())
+        Self::with_implementation(self.core.implementation)
     }
 
     pub(crate) fn implementation(&self) -> MemTableImplementation {
@@ -84,7 +77,6 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
-                memory_usage: self.core.memory_usage.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -105,7 +97,6 @@ impl CfTable {
             core: Arc::new(CfTableCore {
                 tbls,
                 implementation: self.core.implementation,
-                memory_usage: self.core.memory_usage.clone(),
                 snap_ver,
                 force_switch,
                 props,
@@ -118,7 +109,6 @@ impl CfTable {
 pub struct CfTableCore {
     tbls: [SkipListExt; NUM_CFS],
     implementation: MemTableImplementation,
-    memory_usage: MemTableMemoryUsage,
     snap_ver: AtomicSnapVersion,
     force_switch: AtomicBool,
     props: Mutex<Option<kvenginepb::Properties>>,
@@ -133,28 +123,19 @@ impl Default for CfTableCore {
 
 impl CfTableCore {
     pub fn new() -> Self {
-        Self::with_memory_usage(
-            MemTableImplementation::Arena,
-            MemTableMemoryUsage::default(),
-        )
+        Self::with_implementation(MemTableImplementation::Arena)
     }
 
-    fn with_memory_usage(
-        implementation: MemTableImplementation,
-        memory_usage: MemTableMemoryUsage,
-    ) -> Self {
-        let arena = (implementation == MemTableImplementation::Arena)
-            .then(|| Arc::new(Arena::with_memory_usage(memory_usage.clone())));
+    fn with_implementation(implementation: MemTableImplementation) -> Self {
+        let arena =
+            (implementation == MemTableImplementation::Arena).then(|| Arc::new(Arena::new()));
         Self {
-            tbls: std::array::from_fn(|_| {
-                SkipListExt::new(SkipList::with_memory_usage(
-                    implementation,
-                    arena.clone(),
-                    memory_usage.clone(),
-                ))
-            }),
+            tbls: [
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena.clone())),
+                SkipListExt::new(SkipList::with_implementation(implementation, arena)),
+            ],
             implementation,
-            memory_usage,
             snap_ver: AtomicSnapVersion::new(SnapVersion::zero()),
             force_switch: AtomicBool::new(false),
             props: Mutex::new(None),
@@ -269,42 +250,6 @@ impl CfTableCore {
 mod tests {
     use super::*;
     use crate::table::{InnerKey, memtable::WriteBatch};
-
-    #[test]
-    fn test_store_memory_tracks_shared_generations_until_last_reader() {
-        for implementation in [
-            MemTableImplementation::Arena,
-            MemTableImplementation::Crossbeam,
-        ] {
-            let store = MemTableMemoryUsage::default();
-            let other_store = MemTableMemoryUsage::default();
-            let table = CfTable::with_memory_usage(implementation, store.clone());
-            let mut batch = WriteBatch::new();
-            batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, &[b'x'; 4096]);
-            table.get_cf(WRITE_CF).put_batch(&mut batch, None, WRITE_CF);
-            let initial = store.bytes();
-            assert!(initial >= 4096);
-            assert_eq!(other_store.bytes(), 0);
-
-            // Split children share backing and do not charge it repeatedly.
-            let split = table.new_split();
-            assert_eq!(store.bytes(), initial);
-            let successor = table.new_empty_like();
-            let mut iter = table.get_cf(WRITE_CF).new_iterator(false);
-            iter.rewind();
-            assert!(iter.valid());
-
-            // Flushing/removing the generation does not release its charge
-            // while an iterator still owns the old backing.
-            drop(table);
-            drop(split);
-            assert!(store.bytes() >= initial);
-            drop(successor);
-            assert_eq!(store.bytes(), initial);
-            drop(iter);
-            assert_eq!(store.bytes(), 0);
-        }
-    }
 
     #[test]
     fn test_memtable_implementation_selection_and_split() {

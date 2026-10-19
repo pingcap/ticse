@@ -3,7 +3,6 @@
 use std::{marker::PhantomData, sync::Arc};
 
 use super::{
-    MemTableMemoryUsage,
     arena::Arena,
     crossbeam_skl,
     skl::{self as arena_skl, Hint, WriteBatch},
@@ -103,19 +102,11 @@ impl SkipList {
         implementation: MemTableImplementation,
         arena: Option<Arc<Arena>>,
     ) -> Self {
-        Self::with_memory_usage(implementation, arena, MemTableMemoryUsage::default())
-    }
-
-    pub(super) fn with_memory_usage(
-        implementation: MemTableImplementation,
-        arena: Option<Arc<Arena>>,
-        memory_usage: MemTableMemoryUsage,
-    ) -> Self {
         let inner = match implementation {
             MemTableImplementation::Arena => SkipListInner::Arena(arena_skl::SkipList::new(arena)),
             MemTableImplementation::Crossbeam => {
                 debug_assert!(arena.is_none());
-                SkipListInner::Crossbeam(crossbeam_skl::SkipList::with_memory_usage(memory_usage))
+                SkipListInner::Crossbeam(crossbeam_skl::SkipList::new())
             }
         };
         Self { inner }

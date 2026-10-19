@@ -7,8 +7,6 @@ pub(super) mod budget;
 pub(super) mod controller;
 mod metrics;
 mod recovery;
-mod remote;
-mod remote_policy;
 
 use std::{
     sync::{
@@ -39,7 +37,6 @@ pub enum Action<T> {
 /// One instance represents one scheduler command, not one SQL transaction.
 #[derive(Clone, Copy, Debug)]
 pub struct Work {
-    pub region: u64,
     pub tenant: u32,
     pub bytes: usize,
     pub keys: usize,
@@ -226,7 +223,6 @@ impl<T> Admission<T> {
                     metrics::record_work(work, metrics::WorkStage::Offered);
                 }
                 let request = Request {
-                    region: work.region,
                     tenant: work.tenant,
                     cost,
                     memory: memory.saturating_add(
@@ -310,7 +306,6 @@ impl<T> Admission<T> {
             };
         }
         controller.update_feedback(pressure, observation.io, now);
-        controller.update_follower_pressure(observation.io, before.1.unwrap_or(0.0), now);
         let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
         controller.track_budget_backlog(now);
         metrics::record(&controller, pressure, now, detailed);
@@ -320,7 +315,6 @@ impl<T> Admission<T> {
             observation.store_lsm_ratio,
             now,
         );
-        metrics::record_follower(&controller, now);
         if detailed {
             self.diagnostics.lock().record(
                 &controller,
@@ -331,23 +325,6 @@ impl<T> Admission<T> {
                 before,
                 now,
             );
-        }
-    }
-
-    /// Connects current Region membership and Store-level feedback without
-    /// retaining the scheduler or creating a queue for every Region.
-    pub fn configure_follower_pressure(
-        &self,
-        feedback: tikv_util::write_pressure::FollowerPressureFeedback,
-        resolver: Arc<dyn Fn(u64) -> Option<Vec<u64>> + Send + Sync>,
-    ) {
-        let mut controller = self.controller.lock();
-        if let Some(config) = controller.io_budget.as_ref().map(|b| b.config.clone()) {
-            controller
-                .remote
-                .configure(config, feedback, resolver, Instant::now());
-            let enforcing = controller.mode == Mode::Auto;
-            controller.remote.mode_changed(enforcing, Instant::now());
         }
     }
 
@@ -526,7 +503,6 @@ mod tests {
 
     fn work() -> Work {
         Work {
-            region: 0,
             tenant: 1,
             bytes: 100,
             keys: 2,
@@ -793,7 +769,6 @@ mod tests {
     fn test_grant_retains_exact_work_until_unstarted_cancellation() {
         let admission = Admission::new(limits(), Mode::Auto, true, CostModel::default(), &[]);
         let work = Work {
-            region: 0,
             tenant: 2,
             bytes: 4096,
             keys: 0,

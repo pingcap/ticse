@@ -1061,7 +1061,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let lock = task.cmd.gen_lock();
                 task.cmd.ctx_mut().set_keyspace_id(lock.keyspace_id);
                 let work = AdmissionWork {
-                    region: task.cmd.ctx().get_region_id(),
                     tenant: lock.keyspace_id,
                     bytes: task.cmd.write_bytes(),
                     keys,
@@ -2808,25 +2807,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     fn spawn_write_admission_loop(&self) {
-        if let (Some(engine), Some(accessor)) = (
-            self.inner.engine.as_ref(),
-            self.inner.region_info_accessor.clone(),
-        ) {
-            let local_store_id = engine.get_engine_id();
-            self.inner.write_admission.configure_follower_pressure(
-                engine.write_pressure.follower.clone(),
-                Arc::new(move |region_id| {
-                    accessor.find_region_by_id(region_id).map(|info| {
-                        info.region
-                            .get_peers()
-                            .iter()
-                            .map(|peer| peer.get_store_id())
-                            .filter(|store_id| *store_id != local_store_id)
-                            .collect()
-                    })
-                }),
-            );
-        }
         let inner = Arc::downgrade(&self.inner);
         let admission = self.inner.write_admission.clone();
         self.inner.background_pool.spawn(async move {

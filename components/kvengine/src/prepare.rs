@@ -159,7 +159,6 @@ impl EngineCore {
             rate_limiter: Arc::new(file_system::IoRateLimiter::new_for_test()),
             store_limiter: Arc::new(limiter::StoreLimiter::dummy()),
             write_pressure: Default::default(),
-            memtable_memory_usage: Default::default(),
             free_tx,
             loaded: std::sync::atomic::AtomicBool::new(false),
             file_locks,

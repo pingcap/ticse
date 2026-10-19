@@ -117,8 +117,7 @@ impl RaftBatchSystem {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
         let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
-        let mut router = RaftRouter::new(peer_sender, store_sender);
-        router.set_follower_pressure(engines.kv.write_pressure.follower.clone());
+        let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
             conf,
@@ -155,7 +154,6 @@ impl RaftBatchSystem {
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
-        engines.kv.write_pressure.follower.initialize_store(meta.id);
         let cfg = self.conf.clone();
 
         let kvdb_dirs = engines.kv.db_dirs();

@@ -51,7 +51,7 @@ use crate::{
         BoundedDataSet, DataBound, InnerKey, SnapVersion, ZSTD_COMPRESSION,
         columnar::ColumnarMetaCache,
         file::FdCache,
-        memtable::{CfTable, CfTableCore, MemTableMemoryUsage},
+        memtable::{CfTable, CfTableCore},
         schema_file::SchemaFile,
         sstable::{BlockCache, MAGIC_NUMBER, parse_file_id},
         tiny_meta::{MetaPackReader, MetaPackScheduler},
@@ -213,7 +213,6 @@ impl Engine {
             rate_limiter,
             store_limiter,
             write_pressure: Default::default(),
-            memtable_memory_usage: Default::default(),
             free_tx,
             loaded: AtomicBool::new(false),
             file_locks,
@@ -478,25 +477,6 @@ impl Engine {
         self.store_limiter.resource_max_limit()
     }
 
-    /// Returns current memtable allocation charges in O(1), including retired
-    /// generations still retained by snapshots or asynchronous reclamation.
-    ///
-    /// Arena charges block capacity; Crossbeam charges estimated live objects.
-    /// This excludes allocator caches, other engine memory, and unapplied
-    /// writes.
-    pub fn memtable_memory_usage_bytes(&self) -> u64 {
-        self.memtable_memory_usage.bytes()
-    }
-
-    /// Returns configured Store memtable soft/hard boundaries even when the
-    /// legacy Store limiter is disabled.
-    pub fn store_memtable_limits(&self) -> (u64, u64) {
-        (
-            self.store_limiter.soft_resource_limit(),
-            self.store_limiter.hard_resource_limit(),
-        )
-    }
-
     /// Tries to reserve DFS memory for an opportunistic cache read.
     ///
     /// The returned guard must outlive every buffer allocated for the read.
@@ -539,7 +519,6 @@ pub struct EngineCore {
     pub(crate) store_limiter: Arc<StoreLimiter>,
     /// Store-local observations shared with foreground write admission.
     pub write_pressure: crate::write_pressure::WritePressure,
-    pub(crate) memtable_memory_usage: MemTableMemoryUsage,
     pub(crate) free_tx: mpsc::Sender<FreeMemMsg>,
     pub(crate) loaded: AtomicBool,
     pub(crate) file_locks: Vec<Mutex<()>>,
@@ -687,13 +666,12 @@ impl EngineCore {
 
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
-        let shard = Shard::new_for_ingest_with_memtable_memory_usage(
+        let shard = Shard::new_for_ingest(
             engine_id,
             &cs,
             self.opts.clone(),
             &self.master_key,
             self.encryption_key_manager.clone(),
-            self.memtable_memory_usage.clone(),
         );
         let data = shard.get_data();
         info!(

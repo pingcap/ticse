@@ -35,7 +35,6 @@ use tikv_util::{
     sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::{Instant, InstantExt, duration_to_sec},
     warn,
-    write_pressure::{MEMORY_SAMPLE_INTERVAL, StoreMemoryPressure},
     yatp_pool::FuturePool,
 };
 
@@ -253,7 +252,6 @@ pub(crate) struct RaftWorker {
     router: RaftRouter,
     io_sender: Sender<Option<IoWorkerTask>>,
     last_tick: StdInstant,
-    last_memory_sample: Option<StdInstant>,
     tick_seg_idx: usize,
     tick_millis: u64,
     store_fsm: StoreFsm,
@@ -308,7 +306,6 @@ impl RaftWorker {
             router,
             io_sender,
             last_tick: StdInstant::now(),
-            last_memory_sample: None,
             tick_seg_idx: 0,
             tick_millis,
             store_fsm,
@@ -359,7 +356,6 @@ impl RaftWorker {
 
             self.maybe_update_cfg();
             self.handle_store_msg();
-            self.maybe_sample_memory_pressure();
             // Using global histograms is OK since this loop is single-threaded.
             // Consider switching to local histograms if parallelized.
             STORE_STORE_MSG_DURATION_HISTOGRAM
@@ -419,34 +415,6 @@ impl RaftWorker {
         self.max_batch_msg_limit = max_batch_msg_limit;
         self.active_aux_count = self.active_aux_count.min(new_cfg.aux_worker_count);
         self.ctx.cfg = new_cfg;
-    }
-
-    fn maybe_sample_memory_pressure(&mut self) {
-        let now = StdInstant::now();
-        if self.last_memory_sample.is_some_and(|previous| {
-            now.saturating_duration_since(previous) < MEMORY_SAMPLE_INTERVAL
-        }) {
-            return;
-        }
-        self.last_memory_sample = Some(now);
-        let engine = &self.ctx.global.engines.kv;
-        let (soft_limit_bytes, hard_limit_bytes) = engine.store_memtable_limits();
-        let feedback = &engine.write_pressure.follower;
-        feedback.record_local(
-            StoreMemoryPressure {
-                memtable_bytes: engine.memtable_memory_usage_bytes(),
-                soft_limit_bytes,
-                hard_limit_bytes,
-                process_memory_pressure: tikv_util::sys::memory_usage_over_throttling_level()
-                    .is_some(),
-            },
-            now,
-        );
-        for message in feedback.messages_to_send(now) {
-            if let Err(error) = self.ctx.global.trans.send(message) {
-                debug!("drop memory pressure control message"; "error" => ?error);
-            }
-        }
     }
 
     fn apply_peer_tick_schedule_updates(&mut self) {
