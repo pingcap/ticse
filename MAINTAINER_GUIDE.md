@@ -533,14 +533,19 @@ Keyspace fairness and admission:
   sustainable refill quantum is based on `refill-interval`. Retry paths must
   use the exhausted bucket's absolute next-refill deadline so waiters on the
   same bucket naturally share a timer boundary.
-- Startup-fixed SQL class policies add a measured-CPU parent/child ledger to
+- Fixed and automatic SQL policies add a measured-CPU parent/child ledger to
   fair read admission. The outer fairness identity remains the keyspace; a
   blocked class must not block eligible siblings or other keyspaces. Class
-  zero charges the parent, and batching must preserve `(keyspace, class)`.
+  zero charges the parent. Automatic discovery retains immutable SQL digests
+  on cold requests and batches by `(keyspace, class, digest)`; detailed digest
+  accounting exists only under tenant CPU pressure. Each static class has at
+  most two queue partitions, rebuilt when the limited digest changes. Parent
+  quotas are charged once even when fixed and automatic policies coexist.
   Policy tenants execute coprocessor work locally until remote workers share
   the budget contract. Expired policy requests bypass CPU gates for cleanup;
   handler futures must check their deadline before every poll. See
-  [SQL class CPU quotas](doc/features/sql-class-cpu-quota.md).
+  [SQL class CPU quotas](doc/features/sql-class-cpu-quota.md) and
+  [automatic discovery](doc/features/auto-sql-cpu-quota.md).
 - `ObserveReadPoolTaskFuture` installs a poll-scoped cooperative-reschedule
   context whenever keyspace fairness is enabled. This rollout policy is kept at
   the read-pool boundary; read-path helpers inspect only whether the context

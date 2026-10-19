@@ -1728,6 +1728,8 @@ impl Drop for CpuTokenHandle {
 pub struct CpuThrottleManager {
     /// Startup-fixed tenant/class budgets used only by fair CPU admission.
     sql_class_cpu_limits: crate::sql_class::SqlClassCpuLimits,
+    /// Pressure-triggered accounting and a temporary dominant-digest cap.
+    auto_sql_cpu_limits: crate::auto_sql::AutoSqlCpuLimits,
     /// Global token bucket
     global_bucket: Arc<CpuTokenBucket>,
     /// Whether the keyspace-fair read pool owns global CPU accounting.
@@ -2090,6 +2092,11 @@ impl CpuThrottleManager {
         .expect("SQL class CPU configuration must be validated before manager construction");
 
         CpuThrottleManager {
+            auto_sql_cpu_limits: crate::auto_sql::AutoSqlCpuLimits::new(
+                config.auto_sql_cpu.clone(),
+                refill_interval_ms,
+                burst_window_ms,
+            ),
             sql_class_cpu_limits,
             global_bucket,
             fair_global_cpu_gate_registered: AtomicBool::new(false),
@@ -2420,14 +2427,39 @@ impl CpuThrottleManager {
         Ok((handle, false))
     }
 
-    /// Whether startup policy defines any SQL class CPU limits.
+    /// Whether fixed or automatic policy requires query-aware CPU admission.
     pub fn has_sql_class_limits(&self) -> bool {
-        !self.sql_class_cpu_limits.is_empty()
+        !self.sql_class_cpu_limits.is_empty() || self.auto_sql_cpu_enabled()
     }
 
-    /// Whether a tenant has startup SQL class policy, including class zero.
+    /// Whether a tenant needs query-aware queues and local execution. Automatic
+    /// policy requires this even while cold, before a digest has been selected.
     pub fn has_sql_class_limits_for_keyspace(&self, keyspace_id: u32) -> bool {
+        self.sql_class_cpu_limits.contains_keyspace(keyspace_id) || self.auto_sql_cpu_enabled()
+    }
+
+    /// Whether the tenant has fixed selectors that require classifying tags.
+    /// Automatic-only tenants extract their digest separately and can skip
+    /// static classification entirely.
+    pub fn has_sql_class_selectors(&self, keyspace_id: u32) -> bool {
         self.sql_class_cpu_limits.contains_keyspace(keyspace_id)
+    }
+
+    /// Whether read requests must retain their upstream SQL digest.
+    pub fn auto_sql_cpu_enabled(&self) -> bool {
+        self.auto_sql_cpu_limits.enabled()
+    }
+
+    /// The current automatic target. Static classes remain independently
+    /// enforceable; the digest identity never replaces their class IDs.
+    pub fn limited_sql_digest(&self, keyspace_id: u32) -> Option<[u8; 32]> {
+        self.auto_sql_cpu_limits.target_digest(keyspace_id)
+    }
+
+    /// Advances observation/cooldown windows and evicts idle automatic state,
+    /// including tenants that stopped submitting requests entirely.
+    pub fn maintain_auto_sql_cpu(&self) {
+        self.auto_sql_cpu_limits.maintain(Instant::now());
     }
 
     /// Enumerates policy tenants so PD can discover their quota before traffic.
@@ -2456,14 +2488,16 @@ impl CpuThrottleManager {
     }
 
     fn synchronize_sql_class_quota(&self, keyspace_id: u32) {
-        if self.sql_class_cpu_limits.is_empty() {
-            return;
-        }
         // Call only after dropping keyspace DashMap guards. Admission takes
         // the ledger lock before reading the quota map, so reversing that
         // order here would deadlock concurrent quota updates and dispatch.
         self.sql_class_cpu_limits
             .synchronize_quota(keyspace_id, || self.sql_class_parent_quota_us(keyspace_id));
+        self.auto_sql_cpu_limits.synchronize_quota(
+            keyspace_id,
+            || self.sql_class_parent_quota_us(keyspace_id),
+            Instant::now(),
+        );
     }
 
     /// Returns the next retry time if a configured tenant or SQL class lacks
@@ -2485,6 +2519,63 @@ impl CpuThrottleManager {
             .consume(keyspace_id, class_id, cpu_us, || {
                 self.sql_class_parent_quota_us(keyspace_id)
             })
+    }
+
+    /// Checks fixed and automatically selected child budgets against one
+    /// tenant parent. An automatic-only tenant gets a measured parent ledger;
+    /// fixed-policy tenants keep their existing parent without double charging.
+    pub fn query_cpu_retry_at(
+        &self,
+        keyspace_id: u32,
+        class_id: u32,
+        sql_digest: Option<&[u8; 32]>,
+    ) -> Option<Instant> {
+        let fixed = self.sql_class_cpu_retry_at(keyspace_id, class_id);
+        if !self.auto_sql_cpu_enabled() {
+            return fixed;
+        }
+        let has_fixed = self.sql_class_cpu_limits.contains_keyspace(keyspace_id);
+        let parent_exhausted = has_fixed && self.sql_class_cpu_retry_at(keyspace_id, 0).is_some();
+        let automatic = self.auto_sql_cpu_limits.retry_at(
+            keyspace_id,
+            sql_digest,
+            !has_fixed,
+            parent_exhausted,
+            || self.sql_class_parent_quota_us(keyspace_id),
+            Instant::now(),
+        );
+        match (fixed, automatic) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Accounts one measured checkpoint/tail exactly once to each applicable
+    /// budget. Automatic discovery includes untagged CPU in the denominator,
+    /// but only valid SQL fingerprints can become a throttling target.
+    pub fn consume_query_cpu(
+        &self,
+        keyspace_id: u32,
+        class_id: u32,
+        sql_digest: Option<&[u8; 32]>,
+        cpu_us: u64,
+    ) -> bool {
+        let fixed = self.consume_sql_class_cpu(keyspace_id, class_id, cpu_us);
+        if !self.auto_sql_cpu_enabled() {
+            return fixed;
+        }
+        let has_fixed = self.sql_class_cpu_limits.contains_keyspace(keyspace_id);
+        let parent_exhausted = has_fixed && self.sql_class_cpu_retry_at(keyspace_id, 0).is_some();
+        let automatic = self.auto_sql_cpu_limits.observe_cpu(
+            keyspace_id,
+            sql_digest,
+            cpu_us,
+            !has_fixed,
+            parent_exhausted,
+            || self.sql_class_parent_quota_us(keyspace_id),
+            Instant::now(),
+        );
+        fixed || automatic
     }
 
     /// Returns the next retry deadline when fair read-pool dispatch is blocked.
@@ -2755,6 +2846,7 @@ impl CpuThrottleManager {
         }
         self.global_bucket.reset_to_capacity();
         self.sql_class_cpu_limits.reset_after_dry_run();
+        self.auto_sql_cpu_limits.reset_after_dry_run();
         update_global_bucket_metrics(&self.global_bucket);
     }
 
@@ -3666,6 +3758,9 @@ impl CpuThrottleManager {
         // legacy keyspace bucket. Reconcile those policy tenants as well,
         // including when disabling the cap leaves their parent unknown.
         for keyspace_id in self.sql_class_cpu_limits.keyspace_ids() {
+            self.synchronize_sql_class_quota(keyspace_id);
+        }
+        for keyspace_id in self.auto_sql_cpu_limits.keyspace_ids() {
             self.synchronize_sql_class_quota(keyspace_id);
         }
     }

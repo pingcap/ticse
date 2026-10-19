@@ -151,6 +151,10 @@ pub struct CpuThrottleConfig {
 
     /// Whether PD values override config quotas when enabled
     pub pd_override_config: bool,
+
+    // TOML serialization requires nested tables after all scalar fields.
+    /// Automatic node-local SQL discovery and fractional tenant CPU caps.
+    pub auto_sql_cpu: crate::AutoSqlCpuSettings,
 }
 
 impl Default for CpuThrottleConfig {
@@ -168,6 +172,7 @@ impl CpuThrottleConfig {
     /// Validates fixed policy and ensures every tenant can obtain a parent
     /// quota.
     pub fn validate_sql_class_limits(&self) -> Result<(), String> {
+        self.auto_sql_cpu.validate()?;
         let keyspaces = crate::sql_class::sql_class_keyspaces(&self.sql_class_cpu_limits)?;
         if self.tenant_max_cpu_ratio == 0.0 {
             let quotas = self.keyspace_cpu_us();

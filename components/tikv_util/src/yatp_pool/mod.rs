@@ -61,6 +61,9 @@ const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
     size_of::<u32>() + size_of::<u8>() + size_of::<u8>() + size_of::<u64>();
 const TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN: usize =
     TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN + size_of::<u32>();
+const TASK_METADATA_WITH_SQL_DIGEST_LEN: usize = TASK_METADATA_WITH_SQL_CLASS_LEN + 32;
+const TASK_METADATA_WITH_SQL_DIGEST_ADMISSION_LEN: usize =
+    TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN + 32;
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +77,9 @@ pub struct TaskMetadata {
     pub keyspace_id: u32,
     /// SQL workload class within the keyspace. Zero is the default class.
     pub sql_class_id: u32,
+    /// Stable SQL fingerprint, retained even before dynamic CPU control starts.
+    /// Missing or invalid request tags have no fingerprint.
+    pub sql_digest: Option<[u8; 32]>,
     pub fair_cpu_admission: Option<FairCpuAdmissionMetadata>,
 }
 
@@ -94,7 +100,12 @@ fn decode_deadline(deadline_ns: u64) -> StdInstant {
 pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
     match meta.fair_cpu_admission {
         Some(fair_cpu_admission) => {
-            let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN);
+            let capacity = if meta.sql_digest.is_some() {
+                TASK_METADATA_WITH_SQL_DIGEST_ADMISSION_LEN
+            } else {
+                TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN
+            };
+            let mut metadata = Vec::with_capacity(capacity);
             metadata.extend_from_slice(&meta.keyspace_id.to_be_bytes());
             let mut flags = TASK_METADATA_FLAG_FAIR_CPU_GATED;
             let deadline_ns = fair_cpu_admission.deadline.map_or(0, |deadline| {
@@ -105,12 +116,18 @@ pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
             metadata.push(fair_cpu_admission.task_type);
             metadata.extend_from_slice(&deadline_ns.to_be_bytes());
             metadata.extend_from_slice(&meta.sql_class_id.to_be_bytes());
+            if let Some(digest) = meta.sql_digest {
+                metadata.extend_from_slice(&digest);
+            }
             extras.set_metadata(metadata);
         }
         None => {
             let mut metadata = meta.keyspace_id.to_be_bytes().to_vec();
-            if meta.sql_class_id != 0 {
+            if meta.sql_class_id != 0 || meta.sql_digest.is_some() {
                 metadata.extend_from_slice(&meta.sql_class_id.to_be_bytes());
+            }
+            if let Some(digest) = meta.sql_digest {
+                metadata.extend_from_slice(&digest);
             }
             extras.set_metadata(metadata);
         }
@@ -122,13 +139,16 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
         || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_LEN
         || metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
         || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN
+        || metadata.len() == TASK_METADATA_WITH_SQL_DIGEST_LEN
+        || metadata.len() == TASK_METADATA_WITH_SQL_DIGEST_ADMISSION_LEN
     {
         u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
     } else {
         DEFAULT_TASK_KEYSPACE_ID
     };
     let has_admission = metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
-        || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN;
+        || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN
+        || metadata.len() == TASK_METADATA_WITH_SQL_DIGEST_ADMISSION_LEN;
     let flags = if has_admission { metadata[4] } else { 0 };
     let is_fair_cpu_gated = flags & TASK_METADATA_FLAG_FAIR_CPU_GATED != 0;
     let has_deadline = flags & TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE != 0;
@@ -152,14 +172,25 @@ fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
         None
     };
     let sql_class_id = match metadata.len() {
-        TASK_METADATA_WITH_SQL_CLASS_LEN | TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN => {
-            u32::from_be_bytes(metadata[metadata.len() - 4..].try_into().unwrap())
+        TASK_METADATA_WITH_SQL_CLASS_LEN | TASK_METADATA_WITH_SQL_DIGEST_LEN => {
+            u32::from_be_bytes(metadata[4..8].try_into().unwrap())
+        }
+        TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN
+        | TASK_METADATA_WITH_SQL_DIGEST_ADMISSION_LEN => {
+            u32::from_be_bytes(metadata[14..18].try_into().unwrap())
         }
         _ => 0,
+    };
+    let sql_digest = match metadata.len() {
+        TASK_METADATA_WITH_SQL_DIGEST_LEN | TASK_METADATA_WITH_SQL_DIGEST_ADMISSION_LEN => {
+            Some(metadata[metadata.len() - 32..].try_into().unwrap())
+        }
+        _ => None,
     };
     TaskMetadata {
         keyspace_id,
         sql_class_id,
+        sql_digest,
         fair_cpu_admission,
     }
 }
@@ -394,16 +425,31 @@ pub enum FairQueueAdmissionResult {
 pub trait FairQueueAdmissionController: Send + Sync + 'static {
     fn precheck(&self) -> FairQueueAdmissionResult;
 
-    /// Whether the keyspace needs SQL class subqueues. This startup-configured
-    /// choice must remain stable for the controller's lifetime.
+    /// Whether the keyspace needs static or dynamic SQL subqueues. This
+    /// startup-configured choice must remain stable for the controller's
+    /// lifetime, including while dynamic SQL accounting is inactive.
     fn has_class_limits(&self, _keyspace_id: u32) -> bool {
         false
+    }
+
+    /// Returns the currently limited SQL fingerprint. The queue keeps its
+    /// pending tasks partitioned by this snapshot, so tasks admitted before
+    /// activation are covered without creating a queue for every fingerprint.
+    fn limited_sql_digest(&self, _keyspace_id: u32) -> Option<[u8; 32]> {
+        None
     }
 
     /// Checks one SQL class without blocking runnable siblings or keyspaces.
     /// This check must not reserve tokens or wait; consumption is recorded by
     /// the permit returned from `admit`.
-    fn precheck_class(&self, _keyspace_id: u32, _sql_class_id: u32) -> FairQueueAdmissionResult {
+    /// `sql_digest` is the limited fingerprint for its partition, or `None`
+    /// for other tasks. Static class and parent checks apply to both.
+    fn precheck_class(
+        &self,
+        _keyspace_id: u32,
+        _sql_class_id: u32,
+        _sql_digest: Option<[u8; 32]>,
+    ) -> FairQueueAdmissionResult {
         FairQueueAdmissionResult::Ready
     }
 
@@ -411,6 +457,7 @@ pub trait FairQueueAdmissionController: Send + Sync + 'static {
         &self,
         keyspace_id: u32,
         sql_class_id: u32,
+        sql_digest: Option<[u8; 32]>,
         task_type: u8,
         deadline: Option<StdInstant>,
     ) -> FairAdmitOutcome;
@@ -886,6 +933,7 @@ impl KeyspaceLevelQueue {
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct SqlClassQueueKey {
     sql_class_id: u32,
+    limited_sql: bool,
     // Ungated cleanup tasks must remain runnable even when their class is
     // exhausted. Separate queues also prevent a gated head from hiding them.
     cpu_gated: bool,
@@ -908,10 +956,47 @@ struct SqlClassQueue {
 
 #[derive(Default)]
 struct SqlClassQueuesState {
-    // Reuse empty queues while their keyspace is active. SQL class IDs come
-    // from bounded configured policies, and keyspace cleanup drops this state.
+    // Each static class has at most two SQL partitions, regardless of the
+    // number of distinct fingerprints seen while accounting is inactive.
     classes: HashMap<SqlClassQueueKey, SqlClassQueue>,
+    limited_sql_digest: Option<[u8; 32]>,
     next_sequence: u64,
+}
+
+impl SqlClassQueuesState {
+    fn push_task(&mut self, metadata: TaskMetadata, task: SqlClassTask) {
+        let key = SqlClassQueueKey {
+            sql_class_id: metadata.sql_class_id,
+            limited_sql: self.limited_sql_digest.is_some()
+                && metadata.sql_digest == self.limited_sql_digest,
+            cpu_gated: metadata.fair_cpu_admission.is_some(),
+        };
+        let class = self.classes.entry(key).or_default();
+        if let Some(deadline) = task.deadline {
+            *class.deadlines.entry(deadline).or_default() += 1;
+        }
+        class.tasks.push_back(task);
+    }
+
+    fn update_limited_sql_digest(&mut self, limited_sql_digest: Option<[u8; 32]>) {
+        if self.limited_sql_digest == limited_sql_digest {
+            return;
+        }
+        self.limited_sql_digest = limited_sql_digest;
+        // Existing queued tasks retain their original identities and sequence.
+        // Repartition only when the limited fingerprint changes, preserving
+        // FIFO across merged partitions and rebuilding their deadline indexes.
+        let mut tasks: Vec<_> = self
+            .classes
+            .drain()
+            .flat_map(|(_, class)| class.tasks)
+            .collect();
+        tasks.sort_unstable_by_key(|task| task.sequence);
+        for mut task in tasks {
+            let metadata = task_metadata(&mut task.task.task_cell);
+            self.push_task(metadata, task);
+        }
+    }
 }
 
 /// One priority level, partitioned by SQL class. Selection preserves enqueue
@@ -928,23 +1013,18 @@ fn record_earliest_retry(earliest: &mut Option<StdInstant>, retry_at: StdInstant
 impl SqlClassTaskQueues {
     fn push(&self, mut task: KeyspaceFairTaskCell) {
         let metadata = task_metadata(&mut task.task_cell);
-        let key = SqlClassQueueKey {
-            sql_class_id: metadata.sql_class_id,
-            cpu_gated: metadata.fair_cpu_admission.is_some(),
-        };
         let deadline = metadata.fair_cpu_admission.and_then(|meta| meta.deadline);
         let mut state = self.state.lock();
         let sequence = state.next_sequence;
         state.next_sequence = state.next_sequence.wrapping_add(1);
-        let class = state.classes.entry(key).or_default();
-        if let Some(deadline) = deadline {
-            *class.deadlines.entry(deadline).or_default() += 1;
-        }
-        class.tasks.push_back(SqlClassTask {
-            task,
-            sequence,
-            deadline,
-        });
+        state.push_task(
+            metadata,
+            SqlClassTask {
+                task,
+                sequence,
+                deadline,
+            },
+        );
     }
 
     fn pop_ready(
@@ -955,6 +1035,9 @@ impl SqlClassTaskQueues {
         earliest_retry: &mut Option<StdInstant>,
     ) -> Option<KeyspaceFairTaskCell> {
         let mut state = self.state.lock();
+        state.update_limited_sql_digest(
+            controller.and_then(|controller| controller.limited_sql_digest(keyspace_id)),
+        );
         let now = StdInstant::now();
         let mut selected: Option<(SqlClassQueueKey, usize, u64)> = None;
         for (key, class) in &state.classes {
@@ -966,7 +1049,12 @@ impl SqlClassTaskQueues {
                     return None;
                 }
                 controller.and_then(|controller| {
-                    match controller.precheck_class(keyspace_id, key.sql_class_id) {
+                    let sql_digest = if key.limited_sql {
+                        state.limited_sql_digest
+                    } else {
+                        None
+                    };
+                    match controller.precheck_class(keyspace_id, key.sql_class_id, sql_digest) {
                         FairQueueAdmissionResult::Pending { retry_at } => Some(retry_at),
                         FairQueueAdmissionResult::Ready | FairQueueAdmissionResult::Bypassed => {
                             None
@@ -1642,6 +1730,7 @@ impl YatpKeyspaceFairQueue {
         match controller.admit(
             metadata.keyspace_id,
             metadata.sql_class_id,
+            metadata.sql_digest,
             task_type,
             deadline,
         ) {
@@ -1776,6 +1865,7 @@ mod tests {
                 &TaskMetadata {
                     keyspace_id,
                     sql_class_id: 0,
+                    sql_digest: None,
                     fair_cpu_admission: None,
                 },
             );
@@ -1809,6 +1899,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id,
                 sql_class_id: 0,
+                sql_digest: None,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type,
                     deadline: Some(StdInstant::now() + Duration::from_secs(5)),
@@ -2023,6 +2114,7 @@ mod tests {
             &self,
             keyspace_id: u32,
             _sql_class_id: u32,
+            _sql_digest: Option<[u8; 32]>,
             task_type: u8,
             _deadline: Option<StdInstant>,
         ) -> FairAdmitOutcome {
@@ -2058,6 +2150,7 @@ mod tests {
             &self,
             _keyspace_id: u32,
             _sql_class_id: u32,
+            _sql_digest: Option<[u8; 32]>,
             _task_type: u8,
             _deadline: Option<StdInstant>,
         ) -> FairAdmitOutcome {
@@ -2217,6 +2310,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id: 42,
                 sql_class_id: 0,
+                sql_digest: None,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 7,
                     deadline: None,
@@ -2234,6 +2328,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id: 42,
                 sql_class_id: 0,
+                sql_digest: None,
                 fair_cpu_admission: None,
             },
         );
@@ -2384,6 +2479,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id: 42,
                 sql_class_id: 0,
+                sql_digest: None,
                 fair_cpu_admission: None,
             },
         );
@@ -2397,6 +2493,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id: 44,
                 sql_class_id: 0,
+                sql_digest: None,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 7,
                     deadline: Some(deadline),
@@ -2420,6 +2517,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id: 45,
                 sql_class_id: 0,
+                sql_digest: None,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 8,
                     deadline: None,
@@ -2451,6 +2549,7 @@ mod tests {
             let expected = TaskMetadata {
                 keyspace_id: 42,
                 sql_class_id: 9,
+                sql_digest: None,
                 fair_cpu_admission: admission,
             };
             set_task_meta(&mut extras, &expected);
@@ -2461,14 +2560,48 @@ mod tests {
         let metadata = task_metadata_from_metadata(legacy);
         assert_eq!(metadata.keyspace_id, 42);
         assert_eq!(metadata.sql_class_id, 0);
+        assert_eq!(metadata.sql_digest, None);
         assert!(metadata.fair_cpu_admission.is_some());
+    }
+
+    #[test]
+    fn test_sql_class_digest_metadata_roundtrip_with_and_without_admission() {
+        let mut extras = Extras::new_multilevel(1, None);
+        for sql_class_id in [0, 7] {
+            for fair_cpu_admission in [
+                None,
+                class_admission(None),
+                class_admission(Some(StdInstant::now() + Duration::from_secs(5))),
+            ] {
+                let metadata = TaskMetadata {
+                    keyspace_id: 42,
+                    sql_class_id,
+                    sql_digest: Some([0xab; 32]),
+                    fair_cpu_admission,
+                };
+                set_task_meta(&mut extras, &metadata);
+                assert_eq!(task_metadata_from_metadata(extras.metadata()), metadata);
+                let legacy_len = if fair_cpu_admission.is_some() {
+                    TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN
+                } else {
+                    TASK_METADATA_WITH_SQL_CLASS_LEN
+                };
+                let legacy = task_metadata_from_metadata(&extras.metadata()[..legacy_len]);
+                assert_eq!(legacy.sql_digest, None);
+                assert_eq!(legacy.sql_class_id, sql_class_id);
+                assert_eq!(legacy.fair_cpu_admission, fair_cpu_admission);
+            }
+        }
     }
 
     #[derive(Default)]
     struct TestClassAdmissionController {
         global_retry_at: Mutex<Option<StdInstant>>,
         blocked: Mutex<HashMap<(u32, u32), StdInstant>>,
+        limited_digests: Mutex<HashMap<u32, [u8; 32]>>,
+        digest_retry_at: Mutex<Option<StdInstant>>,
         admits: Mutex<Vec<(u32, u32)>>,
+        admitted_digests: Mutex<Vec<Option<[u8; 32]>>>,
     }
 
     impl FairQueueAdmissionController for TestClassAdmissionController {
@@ -2483,7 +2616,25 @@ mod tests {
             }
         }
 
-        fn precheck_class(&self, keyspace_id: u32, sql_class_id: u32) -> FairQueueAdmissionResult {
+        fn limited_sql_digest(&self, keyspace_id: u32) -> Option<[u8; 32]> {
+            self.limited_digests
+                .lock()
+                .unwrap()
+                .get(&keyspace_id)
+                .copied()
+        }
+
+        fn precheck_class(
+            &self,
+            keyspace_id: u32,
+            sql_class_id: u32,
+            sql_digest: Option<[u8; 32]>,
+        ) -> FairQueueAdmissionResult {
+            if sql_digest.is_some() && sql_digest == self.limited_sql_digest(keyspace_id) {
+                if let Some(retry_at) = *self.digest_retry_at.lock().unwrap() {
+                    return FairQueueAdmissionResult::Pending { retry_at };
+                }
+            }
             match self
                 .blocked
                 .lock()
@@ -2501,6 +2652,7 @@ mod tests {
             &self,
             keyspace_id: u32,
             sql_class_id: u32,
+            sql_digest: Option<[u8; 32]>,
             _task_type: u8,
             _deadline: Option<StdInstant>,
         ) -> FairAdmitOutcome {
@@ -2508,6 +2660,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((keyspace_id, sql_class_id));
+            self.admitted_digests.lock().unwrap().push(sql_digest);
             FairAdmitOutcome::Bypassed
         }
     }
@@ -2534,6 +2687,7 @@ mod tests {
             &TaskMetadata {
                 keyspace_id,
                 sql_class_id,
+                sql_digest: None,
                 fair_cpu_admission: admission,
             },
         );
@@ -2545,6 +2699,179 @@ mod tests {
             task_type: 1,
             deadline,
         })
+    }
+
+    fn new_digest_task(
+        task_id: u64,
+        keyspace_id: u32,
+        sql_class_id: u32,
+        sql_digest: Option<[u8; 32]>,
+        deadline: Option<StdInstant>,
+    ) -> TaskCell {
+        let mut task = new_class_task_with_fixed_level(
+            task_id,
+            keyspace_id,
+            sql_class_id,
+            class_admission(deadline),
+            Some(0),
+        );
+        let mut metadata = task_metadata(&mut task);
+        metadata.sql_digest = sql_digest;
+        set_task_meta(task.mut_extras(), &metadata);
+        task
+    }
+
+    #[test]
+    fn test_sql_class_dynamic_digest_activation_covers_queued_tasks() {
+        for policy in [KeyspaceQueuePolicy::Fifo, KeyspaceQueuePolicy::Multilevel] {
+            let controller = Arc::new(TestClassAdmissionController::default());
+            let retry_at = StdInstant::now() + Duration::from_secs(60);
+            *controller.digest_retry_at.lock().unwrap() = Some(retry_at);
+            controller.blocked.lock().unwrap().insert((1, 8), retry_at);
+            let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()), policy);
+            // Capture stable identities before dynamic accounting activates.
+            for (task_id, keyspace, class, digest) in [
+                (1, 1, 7, Some([1; 32])),
+                (2, 1, 7, Some([2; 32])),
+                (3, 1, 7, None),
+                (4, 1, 8, Some([1; 32])),
+                (5, 2, 7, Some([1; 32])),
+                (6, 1, 8, Some([2; 32])),
+            ] {
+                queue.push(new_digest_task(task_id, keyspace, class, digest, None));
+            }
+            queue.get_fairness_recorder().increase_vt(2, 10);
+            controller
+                .limited_digests
+                .lock()
+                .unwrap()
+                .insert(1, [1; 32]);
+
+            assert_eq!(pop_task_id(&queue), 2);
+            assert_eq!(pop_task_id(&queue), 3);
+            assert_eq!(pop_task_id(&queue), 5);
+            assert_eq!(
+                controller.admitted_digests.lock().unwrap().as_slice(),
+                &[Some([2; 32]), None, Some([1; 32])]
+            );
+            assert!(
+                matches!(queue.pop(), PopResult::Pending { retry_at: actual } if actual == retry_at)
+            );
+            assert_eq!(queue.inner.len(), 3);
+
+            // An unrelated static class cap remains effective in the default
+            // partition. Removing it releases only its non-target request.
+            controller.blocked.lock().unwrap().clear();
+            assert_eq!(pop_task_id(&queue), 6);
+            assert!(matches!(queue.pop(), PopResult::Pending { .. }));
+            assert_eq!(queue.inner.len(), 2);
+            queue.drain();
+        }
+    }
+
+    #[test]
+    fn test_sql_class_dynamic_digest_switch_and_removal_preserve_fifo() {
+        for policy in [KeyspaceQueuePolicy::Fifo, KeyspaceQueuePolicy::Multilevel] {
+            let controller = Arc::new(TestClassAdmissionController::default());
+            *controller.digest_retry_at.lock().unwrap() =
+                Some(StdInstant::now() + Duration::from_secs(60));
+            controller
+                .limited_digests
+                .lock()
+                .unwrap()
+                .insert(1, [1; 32]);
+            let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()), policy);
+            for (task_id, digest) in [
+                (1, Some([1; 32])),
+                (2, Some([2; 32])),
+                (3, Some([1; 32])),
+                (4, Some([2; 32])),
+                (5, Some([3; 32])),
+                (6, None),
+            ] {
+                queue.push(new_digest_task(task_id, 1, 0, digest, None));
+            }
+            assert_eq!(pop_task_id(&queue), 2);
+            controller
+                .limited_digests
+                .lock()
+                .unwrap()
+                .insert(1, [2; 32]);
+            assert_eq!(pop_task_id(&queue), 1);
+            controller.limited_digests.lock().unwrap().clear();
+            for expected in 3..=6 {
+                assert_eq!(pop_task_id(&queue), expected);
+            }
+            assert!(queue.pop().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_sql_class_dynamic_digest_repartition_preserves_deadline_cleanup() {
+        let controller = Arc::new(TestClassAdmissionController::default());
+        let now = StdInstant::now();
+        let deadline = now + Duration::from_secs(5);
+        *controller.digest_retry_at.lock().unwrap() = Some(now + Duration::from_secs(60));
+        let queue =
+            YatpKeyspaceFairQueue::new(None, Some(controller.clone()), KeyspaceQueuePolicy::Fifo);
+        for (task_id, digest, deadline) in [
+            (1, Some([1; 32]), None),
+            (2, Some([2; 32]), None),
+            (3, Some([1; 32]), Some(now)),
+            (4, Some([1; 32]), Some(deadline)),
+            (5, Some([1; 32]), Some(now)),
+        ] {
+            queue.push(new_digest_task(task_id, 1, 7, digest, deadline));
+        }
+        controller
+            .limited_digests
+            .lock()
+            .unwrap()
+            .insert(1, [1; 32]);
+        for expected in [2, 3, 5] {
+            assert_eq!(pop_task_id(&queue), expected);
+        }
+        assert!(matches!(queue.pop(), PopResult::Pending { retry_at } if retry_at == deadline));
+        controller
+            .limited_digests
+            .lock()
+            .unwrap()
+            .insert(1, [2; 32]);
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(pop_task_id(&queue), 4);
+        assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_sql_class_dynamic_digest_queue_count_is_independent_of_fingerprint_count() {
+        let queue = SqlClassTaskQueues::default();
+        for id in 0..256_u32 {
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&id.to_be_bytes());
+            queue.push(KeyspaceFairTaskCell::new(
+                new_digest_task(u64::from(id), 1, 0, Some(digest), None),
+                0,
+            ));
+        }
+        let mut state = queue.state.lock();
+        assert_eq!(state.classes.len(), 1);
+        for id in 0..256_u32 {
+            let mut digest = [0; 32];
+            digest[..4].copy_from_slice(&id.to_be_bytes());
+            state.update_limited_sql_digest(Some(digest));
+            assert_eq!(state.classes.len(), 2);
+            assert_eq!(
+                state
+                    .classes
+                    .values()
+                    .map(|class| class.tasks.len())
+                    .sum::<usize>(),
+                256
+            );
+        }
+        state.update_limited_sql_digest(None);
+        assert_eq!(state.classes.len(), 1);
+        assert_eq!(state.classes.values().next().unwrap().tasks.len(), 256);
     }
 
     #[test]
@@ -3302,6 +3629,7 @@ mod tests {
                 &TaskMetadata {
                     keyspace_id: KEYSPACE_ID,
                     sql_class_id: 0,
+                    sql_digest: None,
                     fair_cpu_admission: None,
                 },
             );

@@ -8,6 +8,10 @@ classified and unclassified reads together at 4 cores. The remaining 0.8 cores
 are available to other classes; this does not guarantee their latency or reserve
 physical cores for them.
 
+For pressure-triggered discovery without predefined selectors, see
+[automatic SQL CPU quotas](auto-sql-cpu-quota.md). Fixed policies described
+here can coexist with that optional automatic limit.
+
 ## Configuration and classification
 
 ```toml

@@ -1659,6 +1659,31 @@
 ## Default: 2000 microseconds (2 milliseconds)
 # per-allocation-us = 2000
 
+[resource-control.cpu-throttle.auto-sql-cpu]
+## Automatically observe hot tenants and cap a dominant upstream SQL digest.
+## Node-local foreground read CPU only; requires the fair unified YATP pool.
+## All policy settings require restart. Parent quotas can still change online.
+## Digest identity is retained in cold requests, but digest CPU counters exist
+## only during observation/throttling. Same-digest BatchGet/Cop DAG share a cap.
+## Enabling this mode keeps all coprocessor work local (no remote offload).
+# enabled = false
+## Start observation at 90% of the finite tenant quota, or when its parent gate
+## exhausts. Identify a dominant digest over the following observation window.
+# window = "1s"
+# high-watermark = 0.9
+# dominance-ratio = 0.6
+# min-cpu-time = "10ms"
+## Sustainable fraction of the tenant quota for the selected digest.
+# max-ratio = 0.8
+## Stop discovery and remove the automatic cap after sustained low usage with
+## no observed child throttling. Low watermark must be below max-ratio.
+# low-watermark = 0.5
+# cooldown-windows = 5
+## Bounds on discovery state and idle aggregate ledgers.
+# max-digests = 64
+# max-tenants = 1024
+# idle-ttl = "10m"
+
 [import]
 ## Number of threads to handle RPC requests.
 ## When omitted, the default is one thread per two process-visible CPU cores, using floor

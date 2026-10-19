@@ -448,6 +448,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.read_pool.sql_class_id(ctx)
     }
 
+    /// Resolves a stable SQL identity before grouping or scheduling reads.
+    /// Returns `None` for absent or invalid digests, or when automatic SQL CPU
+    /// accounting is disabled.
+    pub fn sql_digest(&self, ctx: &Context) -> Option<[u8; 32]> {
+        self.read_pool.sql_digest(ctx)
+    }
+
     #[inline]
     fn with_tls_engine<R>(f: impl FnOnce(&mut E) -> R) -> R {
         // Safety: the read pools ensure that a TLS engine exists.
@@ -704,6 +711,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         .unwrap_or(task_id);
         let keyspace_id = ctx.get_keyspace_id();
         let sql_class_id = self.sql_class_id(&ctx);
+        let sql_digest = self.sql_digest(&ctx);
         enum GetExecution<E> {
             ReadPool,
             Request {
@@ -922,6 +930,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             task_id,
                             ReadPoolTaskOptions::default()
                                 .with_sql_class(sql_class_id)
+                                .with_sql_digest(sql_digest)
                                 .with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
                         )
                         .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -939,6 +948,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         task_id,
                         ReadPoolTaskOptions::default()
                             .with_sql_class(sql_class_id)
+                            .with_sql_digest(sql_digest)
                             .with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -981,7 +991,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         )
     }
 
-    /// Executes single-key Get requests from one keyspace and SQL class.
+    /// Executes single-key Get requests from one keyspace, SQL class, and
+    /// digest.
     ///
     /// Each request has its own context and `start_ts`. Only writes committed
     /// before that request's `start_ts` are visible, and results are returned
@@ -1000,19 +1011,20 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let first_ctx = requests[0].get_context();
         let priority = first_ctx.get_priority();
         let sql_class_id = self.sql_class_id(first_ctx);
+        let sql_digest = self.sql_digest(first_ctx);
         assert!(
             requests
                 .iter()
                 .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
             "batch_get_command requests must belong to one keyspace"
         );
-        if requests
-            .iter()
-            .any(|req| self.sql_class_id(req.get_context()) != sql_class_id)
-        {
+        if requests.iter().any(|req| {
+            self.sql_class_id(req.get_context()) != sql_class_id
+                || self.sql_digest(req.get_context()) != sql_digest
+        }) {
             return futures::future::Either::Left(futures::future::ready(Err(Error::from(
                 ErrorInner::Other(box_err!(
-                    "batch_get_command requests must belong to one SQL class"
+                    "batch_get_command requests must belong to one SQL class and digest"
                 )),
             ))));
         }
@@ -1223,6 +1235,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             task_id,
             ReadPoolTaskOptions::default()
                 .with_sql_class(sql_class_id)
+                .with_sql_digest(sql_digest)
                 .with_fair_cpu_admission(FairCpuTaskType::KvBatchGetCommand, None),
         );
         futures::future::Either::Right(async move {
@@ -1256,6 +1269,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
         let sql_class_id = self.sql_class_id(&ctx);
+        let sql_digest = self.sql_digest(&ctx);
         let priority_tag = get_priority_tag(priority);
         let raw_key_ranges = keys
             .iter()
@@ -1464,6 +1478,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             task_id,
             ReadPoolTaskOptions::default()
                 .with_sql_class(sql_class_id)
+                .with_sql_digest(sql_digest)
                 .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
         );
 
@@ -1510,6 +1525,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
         let sql_class_id = self.sql_class_id(&ctx);
+        let sql_digest = self.sql_digest(&ctx);
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
@@ -1732,6 +1748,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             thread_rng().next_u64(),
             ReadPoolTaskOptions::default()
                 .with_sql_class(sql_class_id)
+                .with_sql_digest(sql_digest)
                 .with_fair_cpu_admission(FairCpuTaskType::KvScan, None),
         );
 
@@ -1783,6 +1800,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         ctx.set_replica_read(false);
         let keyspace_id = ctx.get_keyspace_id();
         let sql_class_id = self.sql_class_id(&ctx);
+        let sql_digest = self.sql_digest(&ctx);
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -1967,6 +1985,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             task_id,
             ReadPoolTaskOptions::default()
                 .with_sql_class(sql_class_id)
+                .with_sql_digest(sql_digest)
                 .with_fair_cpu_admission(FairCpuTaskType::KvScanLock, None),
         );
         async move {
@@ -3998,6 +4017,7 @@ mod tests {
             &self,
             _keyspace_id: u32,
             _sql_class_id: u32,
+            _sql_digest: Option<[u8; 32]>,
             task_type: u8,
             _deadline: Option<std::time::Instant>,
         ) -> FairAdmitOutcome {
@@ -4488,6 +4508,116 @@ mod tests {
         ))
         .unwrap_err();
         assert!(err.to_string().contains("one SQL class"));
+    }
+
+    #[test]
+    fn test_batch_get_command_preserves_cold_sql_digests_and_disabled_batching() {
+        fn request_with_tag(tag: Vec<u8>) -> GetRequest {
+            let mut request = create_get_request(b"missing", 1);
+            request.mut_context().set_resource_group_tag(tag);
+            request
+                .mut_context()
+                .mut_resource_control_context()
+                .set_resource_group_name("batch".into());
+            request
+        }
+
+        fn digest_tag(digest: Vec<u8>) -> Vec<u8> {
+            let mut tag = tipb::ResourceGroupTag::default();
+            tag.set_sql_digest(digest);
+            tag.write_to_bytes().unwrap()
+        }
+
+        for auto_enabled in [false, true] {
+            let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+                .build()
+                .unwrap();
+            let mut cpu_config = resource_control::CpuThrottleConfig {
+                enabled: true,
+                sql_class_cpu_limits: r#"[{"keyspace_id":0,"class_id":7,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into(),
+                ..Default::default()
+            };
+            cpu_config.auto_sql_cpu.enabled = auto_enabled;
+            let manager = Arc::new(resource_control::CpuThrottleManager::new(
+                cpu_config,
+                1_000_000,
+                [(0, 100_000)].iter().copied().collect(),
+            ));
+            let read_limiter = resource_control::ReadLimiter::new(resource_control::Config {
+                enabled: true,
+                ..Default::default()
+            });
+            read_limiter.set_cpu_throttle_manager(manager);
+            let read_pool = crate::read_pool::build_single_worker_sql_class_test_pool(
+                storage.get_engine(),
+                read_limiter,
+            );
+            storage.read_pool = read_pool.handle();
+            let run_batch = |requests: Vec<GetRequest>| {
+                let count = requests.len();
+                let consumer = GetConsumer::new();
+                block_on(storage.batch_get_command(
+                    0,
+                    requests,
+                    (0..count as u64).collect(),
+                    vec![INVALID_TRACKER_TOKEN; count],
+                    consumer.clone(),
+                    Instant::now(),
+                ))?;
+                consumer.take_data().into_iter().collect::<Result<Vec<_>>>()
+            };
+            let digest_a = request_with_tag(digest_tag(vec![0x11; 32]));
+            let digest_b = request_with_tag(digest_tag(vec![0x22; 32]));
+            assert_eq!(storage.sql_class_id(digest_a.get_context()), 7);
+            assert_eq!(storage.sql_class_id(digest_b.get_context()), 7);
+            assert_eq!(
+                storage.sql_digest(digest_a.get_context()),
+                auto_enabled.then_some([0x11; 32])
+            );
+
+            // Resolve identities before any work executes: a cold tenant must
+            // not merge SQLs that can become hot while the batch is in flight.
+            let mixed = run_batch(vec![digest_a.clone(), digest_b]);
+            if auto_enabled {
+                assert!(
+                    mixed
+                        .unwrap_err()
+                        .to_string()
+                        .contains("one SQL class and digest")
+                );
+            } else {
+                assert_eq!(mixed.unwrap(), vec![None, None]);
+            }
+            let mixed_missing = run_batch(vec![digest_a.clone(), request_with_tag(Vec::new())]);
+            if auto_enabled {
+                assert!(
+                    mixed_missing
+                        .unwrap_err()
+                        .to_string()
+                        .contains("one SQL class and digest")
+                );
+            } else {
+                assert_eq!(mixed_missing.unwrap(), vec![None, None]);
+            }
+            assert_eq!(
+                run_batch(vec![digest_a.clone(), digest_a]).unwrap(),
+                vec![None, None]
+            );
+
+            // Missing, malformed and wrong-length tags all use the same None
+            // identity. They remain batchable without borrowing a valid digest.
+            let unclassified = vec![
+                request_with_tag(Vec::new()),
+                request_with_tag(vec![0xff]),
+                request_with_tag(digest_tag(vec![0x11; 31])),
+                request_with_tag(digest_tag(vec![0x11; 33])),
+            ];
+            for request in &unclassified {
+                assert_eq!(storage.sql_digest(request.get_context()), None);
+                assert_eq!(storage.sql_class_id(request.get_context()), 7);
+            }
+            assert_eq!(run_batch(unclassified).unwrap(), vec![None; 4]);
+        }
     }
 
     #[derive(Clone)]

@@ -1618,10 +1618,11 @@ fn handle_batch_commands_request<L: LockManager, F: KvFormat>(
                     );
                 } else {
                     let sql_class_id = storage.sql_class_id(req.get_context());
+                    let sql_digest = storage.sql_digest(req.get_context());
                     batcher
                         .as_mut()
                         .unwrap()
-                        .add_get_request(req, id, sql_class_id);
+                        .add_get_request(req, id, sql_class_id, sql_digest);
                 }
             } else {
                 let begin_instant = Instant::now();

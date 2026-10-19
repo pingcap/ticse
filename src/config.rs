@@ -2799,13 +2799,12 @@ impl TikvConfig {
     fn validate_sql_class_cpu_limits(&self) -> Result<(), Box<dyn Error>> {
         let cpu_config = self.resource_control.to_cpu_throttle_config();
         cpu_config.validate_sql_class_limits()?;
-        if !cpu_config.has_sql_class_limits()? {
+        if !cpu_config.has_sql_class_limits()? && !cpu_config.auto_sql_cpu.enabled {
             return Ok(());
         }
         if !self.resource_control.enabled || !self.resource_control.cpu_throttle.enabled {
             return Err(
-                "sql-class-cpu-limits requires resource-control.enabled and cpu-throttle.enabled"
-                    .into(),
+                "SQL CPU limits require resource-control.enabled and cpu-throttle.enabled".into(),
             );
         }
         if !self.readpool.unified.keyspace_fairness.enabled
@@ -2813,7 +2812,7 @@ impl TikvConfig {
             || !self.readpool.storage.use_unified_pool()
             || !self.readpool.coprocessor.use_unified_pool()
         {
-            return Err("sql-class-cpu-limits requires the keyspace-fair unified YATP pool for both storage and coprocessor reads".into());
+            return Err("SQL CPU limits require the keyspace-fair unified YATP pool for both storage and coprocessor reads".into());
         }
         Ok(())
     }
@@ -5334,6 +5333,62 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_sql_cpu_settings_roundtrip_through_persisted_toml() {
+        let dir = Builder::new()
+            .prefix("auto_sql_cpu_toml")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("tikv.toml");
+        for enabled in [false, true] {
+            let mut cfg = TikvConfig::default();
+            let cpu = &mut cfg.resource_control.cpu_throttle;
+            cpu.auto_sql_cpu.enabled = enabled;
+            cpu.auto_sql_cpu.max_ratio = 0.7;
+            cpu.tenant_max_cpu_ratio = 0.25;
+            cpu.pd_override_config = false;
+
+            // Exercise the startup persistence path, which writes nested TOML
+            // tables in serde field order even when automatic mode is disabled.
+            cfg.write_to_file(&path).unwrap();
+            let restored = TikvConfig::from_file(&path, None).unwrap();
+            assert_eq!(
+                restored.resource_control.cpu_throttle,
+                cfg.resource_control.cpu_throttle
+            );
+
+            let runtime = cfg.resource_control.to_cpu_throttle_config();
+            let encoded = toml::to_string(&runtime).unwrap();
+            let restored: resource_control::CpuThrottleConfig = toml::from_str(&encoded).unwrap();
+            assert_eq!(restored, runtime);
+        }
+    }
+
+    #[test]
+    fn test_auto_sql_cpu_requires_fair_read_pools_and_startup_policy() {
+        let mut cfg = TikvConfig::default();
+        cfg.resource_control.cpu_throttle.auto_sql_cpu.enabled = true;
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+        cfg.resource_control.enabled = true;
+        cfg.resource_control.cpu_throttle.enabled = true;
+        cfg.readpool.unified.use_tokio = false;
+        cfg.readpool.unified.keyspace_fairness.enabled = true;
+        cfg.readpool.storage.use_unified_pool = Some(true);
+        cfg.readpool.coprocessor.use_unified_pool = Some(true);
+        cfg.validate_sql_class_cpu_limits().unwrap();
+        let valid = cfg.clone();
+        cfg.readpool.storage.use_unified_pool = Some(false);
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+        cfg = valid.clone();
+        cfg.readpool.unified.use_tokio = true;
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+        cfg = valid;
+        cfg.resource_control.cpu_throttle.auto_sql_cpu.max_ratio = 0.7;
+        cfg.validate_sql_class_cpu_limits().unwrap();
+        cfg.resource_control.cpu_throttle.auto_sql_cpu.low_watermark = 0.75;
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+    }
+
+    #[test]
     fn test_sql_class_online_updates_preserve_policy_and_finite_parent() {
         use crossbeam::channel;
 
@@ -5377,6 +5432,11 @@ mod tests {
             ("resource-control.cpu-throttle.keyspace-cpu-quotas", ""),
             ("resource-control.cpu-throttle.keyspace-cpu-quotas", "42:0"),
             ("resource-control.cpu-throttle.sql-class-cpu-limits", "[]"),
+            ("resource-control.cpu-throttle.auto-sql-cpu.enabled", "true"),
+            (
+                "resource-control.cpu-throttle.auto-sql-cpu.max-ratio",
+                "0.7",
+            ),
         ] {
             controller.update_config(name, value).unwrap_err();
             assert_eq!(controller.get_current(), cfg, "{}", name);

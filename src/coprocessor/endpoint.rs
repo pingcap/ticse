@@ -963,8 +963,8 @@ impl<E: Engine> Endpoint<E> {
         self.set_remote_url(kvengine_config);
     }
 
-    /// Keeps policy tenants on the node that owns their CPU budgets until
-    /// remote workers participate in the same accounting protocol.
+    /// Keeps tenants with static or automatic SQL CPU accounting on the node
+    /// that owns their budgets until remote workers share that protocol.
     fn remote_context_for_keyspace(&self, keyspace_id: u32) -> Option<RemoteContext> {
         if self
             .read_pool
@@ -1892,6 +1892,7 @@ impl<E: Engine> Endpoint<E> {
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.get_keyspace_id();
         let sql_class_id = self.read_pool.sql_class_id(&req_ctx.context);
+        let sql_digest = self.read_pool.sql_digest(&req_ctx.context);
         let has_sql_class_limits = self
             .read_pool
             .has_sql_class_limits_for_keyspace(keyspace_id);
@@ -1995,7 +1996,8 @@ impl<E: Engine> Endpoint<E> {
                 .with_fair_cpu_admission(task_type, Some(request_deadline)),
             _ => ReadPoolTaskOptions::default(),
         }
-        .with_sql_class(sql_class_id);
+        .with_sql_class(sql_class_id)
+        .with_sql_digest(sql_digest);
         let read_pool = self.read_pool.clone();
         TrackedFuture::new(async move {
             Self::read_pool_spawn_with_memory_quota_check(
@@ -2354,12 +2356,13 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
-    /// Attaches class accounting to read paths outside legacy unary DAG
-    /// admission. With no class policy, these paths retain their existing
-    /// scheduling.
+    /// Attaches SQL CPU accounting to read paths outside legacy unary DAG
+    /// admission. Without static or automatic SQL limits, these paths retain
+    /// their existing scheduling.
     fn other_read_task_options(&self, req_ctx: &ReqContext) -> ReadPoolTaskOptions {
         let mut options = ReadPoolTaskOptions::default()
-            .with_sql_class(self.read_pool.sql_class_id(&req_ctx.context));
+            .with_sql_class(self.read_pool.sql_class_id(&req_ctx.context))
+            .with_sql_digest(self.read_pool.sql_digest(&req_ctx.context));
         if !self
             .read_pool
             .has_sql_class_limits_for_keyspace(req_ctx.context.get_keyspace_id())
