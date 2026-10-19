@@ -77,6 +77,7 @@ pub mod timer;
 pub mod topn;
 pub mod worker;
 pub mod worker_pool;
+pub mod write_pressure;
 pub mod yatp_pool;
 
 /// Reaches a cooperative scheduling safe point.

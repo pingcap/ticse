@@ -1555,6 +1555,15 @@ Why:
   max Store/region memtable and region L0 occupancy relative to soft limits.
   A missing usable limit means Unknown, not Healthy. Reading a snapshot must
   not refresh its timestamp or epoch; do not add a full shard-stat scan here.
+- `Engine::memtable_memory_usage_bytes` separately reads an O(1), engine-owned
+  allocation-lifetime counter for fast replica-pressure samples. Arena charges
+  allocated block capacity; Crossbeam reuses retained-object estimates until
+  readers and epoch reclamation release them. Immutable generations and flushed
+  backing still pinned by snapshots remain charged; split children share one
+  charge. This excludes allocator caches/RSS, TxnFile payloads, other caches and
+  unapplied writes, so it is an observation rather than a hard allocation quota.
+  Read-only counter access does not create a producer sample or advance its
+  generation/timestamp. Keep the existing low-frequency Region usage scan.
 - `write_pressure::RaftIoFeedback` is an independent, bounded trailing-window
   observer: one physical sample per persist call, channel reception deduplicated
   per envelope, and producer-owned outstanding watermarks. Read-only snapshots

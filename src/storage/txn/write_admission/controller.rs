@@ -112,6 +112,7 @@ pub struct Limits {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Request {
+    pub region: u64,
     pub tenant: u32,
     pub cost: u64,
     pub memory: usize,
@@ -235,6 +236,8 @@ pub enum Rejection {
 /// Accounting follows the reservation until actual scheduler completion.
 #[derive(Debug)]
 pub struct Reservation {
+    region: u64,
+    remote: super::remote::RemoteReservation,
     tenant: u32,
     pub cost: u64,
     memory: usize,
@@ -270,6 +273,9 @@ struct Pending<T> {
 #[derive(Default)]
 struct Tenant {
     pending: BTreeSet<u64>,
+    // Only an index into the existing bounded pending set, not a resident
+    // queue for every Region. It exists only for Regions with waiting work.
+    region_heads: BTreeMap<u64, u64>,
     memory: usize,
     inflight: usize,
     inflight_bytes: usize,
@@ -307,6 +313,8 @@ pub struct Controller<T> {
     pub reason: &'static str,
     pub memory_pressure: bool,
     pub io_budget: Option<Budget>,
+    pub(super) remote: super::remote::RemoteConstraints,
+    inflight_regions: BTreeMap<(u64, u32), usize>,
     limits: Limits,
     requests: BTreeMap<u64, Pending<T>>,
     deadlines: BTreeSet<(Instant, u64)>,
@@ -359,6 +367,8 @@ impl<T> Controller<T> {
             reason: "disabled",
             memory_pressure: false,
             io_budget: None,
+            remote: super::remote::RemoteConstraints::default(),
+            inflight_regions: BTreeMap::new(),
             limits,
             requests: BTreeMap::new(),
             deadlines: BTreeSet::new(),
@@ -416,6 +426,8 @@ impl<T> Controller<T> {
         if self.tokens < 0.0
             || self.ceilings.values().any(|ceiling| ceiling.tokens < 0.0)
             || self.io_budget.as_ref().is_some_and(Budget::has_debt)
+            || self.remote.has_debt()
+            || self.remote.has_safety_stop()
         {
             return Err("wait for write-admission token debt to settle before changing costs");
         }
@@ -429,6 +441,8 @@ impl<T> Controller<T> {
         reset.set_tenant_ceilings(&policies, now);
         if let Some(budget) = &self.io_budget {
             reset.set_io_budget(budget.config.clone(), now);
+            reset.remote = std::mem::take(&mut self.remote);
+            reset.remote.reconfigure_cost(budget.config.clone(), now);
         }
         reset.set_mode(self.mode, now);
         reset.reason = "cost_model_change";
@@ -600,6 +614,7 @@ impl<T> Controller<T> {
         self.refill(now);
         self.mode = mode;
         self.recovery.mode_changed(now);
+        self.remote.mode_changed(mode == Mode::Auto, now);
         self.budget_epoch += 1;
         if self.io_budget.is_some() {
             // A mode switch cannot replace a previously reduced finite Store
@@ -771,6 +786,9 @@ impl<T> Controller<T> {
             self.ready.insert((tenant.service, request.tenant));
         }
         tenant.pending.insert(id);
+        if self.remote.is_enabled() {
+            tenant.region_heads.entry(request.region).or_insert(id);
+        }
         tenant.memory += request.memory;
         if protected {
             tenant.protected_pending_bytes += request.memory;
@@ -785,7 +803,80 @@ impl<T> Controller<T> {
                 protected,
             },
         );
+        self.remote
+            .ensure_route(request.region, request.tenant, now);
         Ok(())
+    }
+
+    /// Inspect only the first request of each Region. A delayed Region must
+    /// not hide a healthy Region of the same tenant or reorder its own work.
+    fn candidate(&self, tenant: u32, allow_probe: bool, now: Instant) -> Option<u64> {
+        let pending = &self.tenants[&tenant].pending;
+        let first = pending.first().copied()?;
+        if !self.remote.is_enabled() {
+            return Some(first);
+        }
+        let eligible = |id: &u64| {
+            let request = self.requests[id].request;
+            self.remote.eligible(
+                request.region,
+                request.tenant,
+                request.cost,
+                allow_probe,
+                now,
+            )
+        };
+        if eligible(&first) {
+            return Some(first);
+        }
+        self.tenants[&tenant]
+            .region_heads
+            .values()
+            .copied()
+            .filter(eligible)
+            .min()
+    }
+
+    /// Refresh only Regions represented by bounded admission ownership. The
+    /// resolver reads current metadata; no full Region scan is performed.
+    pub fn update_follower_pressure(
+        &mut self,
+        io: Option<kvengine::write_pressure::RaftIoSample>,
+        now: Instant,
+    ) {
+        if !self.remote.is_enabled() {
+            return;
+        }
+        let demand: Vec<_> = self
+            .tenants
+            .values()
+            .flat_map(|tenant| tenant.region_heads.values())
+            .map(|id| {
+                let r = self.requests[id].request;
+                super::remote::RouteWork {
+                    region: r.region,
+                    tenant: r.tenant,
+                    cost: r.cost,
+                    resources: self.fits(r),
+                }
+            })
+            .collect();
+        let local_safe = !self.memory_pressure
+            && self.dynamic_health[1] == Health::Healthy
+            && self.dynamic_health[2] == Health::Healthy
+            && self.dynamic_health[0] != Health::Pressured
+            && self.io_budget.as_ref().is_some_and(|budget| {
+                let decision = budget.last_decision(now);
+                !decision.stalled && decision.old_work_retired
+            });
+        self.remote.update(
+            &demand,
+            &self.inflight_regions,
+            self.rate.unwrap_or(0.0),
+            local_safe,
+            io,
+            now,
+        );
     }
 
     /// Cancels a queued request. Already admitted work belongs to its permit.
@@ -804,10 +895,23 @@ impl<T> Controller<T> {
         let r = pending.request;
         self.deadlines.remove(&(r.deadline, id));
         let protected = pending.protected;
+        let requests = &self.requests;
         let tenant = self.tenants.get_mut(&r.tenant).unwrap();
         let was_head = tenant.pending.first().copied() == Some(id);
         self.ready.remove(&(tenant.service, r.tenant));
         tenant.pending.remove(&id);
+        if tenant.region_heads.get(&r.region) == Some(&id) {
+            if let Some(next) = tenant
+                .pending
+                .iter()
+                .copied()
+                .find(|next| requests[next].request.region == r.region)
+            {
+                tenant.region_heads.insert(r.region, next);
+            } else {
+                tenant.region_heads.remove(&r.region);
+            }
+        }
         tenant.memory -= r.memory;
         if protected {
             tenant.protected_pending_bytes -= r.memory;
@@ -1039,13 +1143,14 @@ impl<T> Controller<T> {
             self.reserved_since = None;
         }
         let mut io_charge = None;
+        let mut allow_remote_probe = false;
         let id = if self.io_budget.is_some() {
             let budget = self.io_budget.as_ref().unwrap();
             let private = self
                 .ready
                 .iter()
                 .filter_map(|(_, tenant_id)| {
-                    let id = *self.tenants[tenant_id].pending.first()?;
+                    let id = self.candidate(*tenant_id, false, now)?;
                     let request = self.requests[&id].request;
                     self.fits(request)
                         .then(|| budget.guarantee_candidate(*tenant_id, request.cost))
@@ -1065,12 +1170,19 @@ impl<T> Controller<T> {
                         self.requests.get(id).is_some_and(|pending| {
                             let request = pending.request;
                             self.fits(request)
+                                && self.remote.eligible(
+                                    request.region,
+                                    request.tenant,
+                                    request.cost,
+                                    false,
+                                    now,
+                                )
                                 && budget.normal_envelope_fits(request.tenant, request.cost)
                         })
                     })
                     .or_else(|| {
                         self.ready.iter().find_map(|(_, tenant_id)| {
-                            let id = *self.tenants[tenant_id].pending.first().unwrap();
+                            let id = self.candidate(*tenant_id, false, now)?;
                             let request = self.requests[&id].request;
                             (self.fits(request)
                                 && budget.normal_envelope_fits(request.tenant, request.cost))
@@ -1101,16 +1213,31 @@ impl<T> Controller<T> {
                 // must wait for a bounded probe or recovery, never receive a
                 // permanent size-policy rejection.
                 let private_pending = self.ready.iter().any(|(_, tenant_id)| {
-                    let id = *self.tenants[tenant_id].pending.first().unwrap();
-                    let request = self.requests[&id].request;
-                    (request.cost as f64) <= budget.config.guard_cost
-                        && (!budget.reopening()
-                            || (self.fits(request)
-                                && budget
+                    let private_head = |id: &u64| {
+                        let request = self.requests[id].request;
+                        (request.cost as f64) <= budget.config.guard_cost
+                            && self.fits(request)
+                            && self.remote.route_open(request.region)
+                            && (!budget.reopening()
+                                || budget
                                     .guarantee_candidate(*tenant_id, request.cost)
-                                    .is_some()))
+                                    .is_some())
+                    };
+                    if self.remote.is_enabled() {
+                        self.tenants[tenant_id]
+                            .region_heads
+                            .values()
+                            .any(private_head)
+                    } else {
+                        self.tenants[tenant_id]
+                            .pending
+                            .first()
+                            .is_some_and(private_head)
+                    }
                 });
                 let safe_to_probe = !private_pending
+                    && !budget.probe_outstanding()
+                    && !self.remote.probe_outstanding()
                     && now >= self.next_probe
                     && self.dynamic_health[1] == Health::Healthy
                     && self.dynamic_health[2] == Health::Healthy
@@ -1120,10 +1247,11 @@ impl<T> Controller<T> {
                 let candidate = safe_to_probe
                     .then(|| {
                         self.ready.iter().find_map(|(_, tenant_id)| {
-                            let id = *self.tenants[tenant_id].pending.first().unwrap();
+                            let id = self.candidate(*tenant_id, true, now)?;
                             let request = self.requests[&id].request;
                             (self.fits(request)
-                                && budget.probe_eligible(request.tenant, request.cost, now))
+                                && (budget.normal_envelope_fits(request.tenant, request.cost)
+                                    || budget.probe_eligible(request.tenant, request.cost, now)))
                             .then_some(id)
                         })
                     })
@@ -1136,16 +1264,23 @@ impl<T> Controller<T> {
                     return None;
                 };
                 let request = self.requests[&id].request;
-                io_charge = self.io_budget.as_mut().unwrap().charge_probe(
-                    request.tenant,
-                    request.cost,
-                    now,
-                );
+                let budget = self.io_budget.as_mut().unwrap();
+                io_charge = if !budget.reopening()
+                    && budget.normal_envelope_fits(request.tenant, request.cost)
+                {
+                    // A destination can lack elastic capacity while the local
+                    // Store still has room. Meter that bounded remote probe
+                    // against ordinary local credit as well as its scope debt.
+                    budget.charge(request.tenant, request.cost, false)
+                } else {
+                    budget.charge_probe(request.tenant, request.cost, now)
+                };
                 if io_charge.is_none() {
                     self.token_bound = true;
                     return None;
                 }
                 self.next_probe = now + PROBE_INTERVAL;
+                allow_remote_probe = true;
                 id
             }
         } else {
@@ -1192,6 +1327,23 @@ impl<T> Controller<T> {
             id
         };
         let request = self.requests[&id].request;
+        let Some(remote) = self.remote.charge(
+            request.region,
+            request.tenant,
+            request.cost,
+            allow_remote_probe,
+            now,
+        ) else {
+            if let Some(charge) = io_charge {
+                self.io_budget
+                    .as_mut()
+                    .unwrap()
+                    .refund(request.tenant, charge, true);
+            }
+            self.token_bound = true;
+            return None;
+        };
+        debug_assert!(!remote.has_probe() || allow_remote_probe);
         let protected = self.protected_inflight(request);
         let pending = self.remove(id);
         let tenant = self.tenants.get_mut(&request.tenant).unwrap();
@@ -1227,6 +1379,12 @@ impl<T> Controller<T> {
         };
         self.inflight_count += 1;
         self.inflight_bytes += request.memory;
+        if self.remote.is_enabled() {
+            *self
+                .inflight_regions
+                .entry((request.region, request.tenant))
+                .or_default() += 1;
+        }
         let charged = self.state == State::Regulated && self.io_budget.is_none();
         let ceiling_charged = if self.io_budget.is_some() {
             false
@@ -1246,6 +1404,8 @@ impl<T> Controller<T> {
         Some(Action::Run(
             pending.payload,
             Reservation {
+                region: request.region,
+                remote,
                 tenant: request.tenant,
                 cost: request.cost,
                 memory: request.memory,
@@ -1265,6 +1425,23 @@ impl<T> Controller<T> {
     /// response.
     pub fn complete(&mut self, reservation: Reservation, started: bool, now: Instant) {
         self.refill(now);
+        self.remote.complete(
+            reservation.remote,
+            reservation.tenant,
+            reservation.cost,
+            started,
+            reservation.epoch == self.budget_epoch,
+            now,
+        );
+        if self.remote.is_enabled() {
+            let key = (reservation.region, reservation.tenant);
+            if let Some(count) = self.inflight_regions.get_mut(&key) {
+                *count -= 1;
+                if *count == 0 {
+                    self.inflight_regions.remove(&key);
+                }
+            }
+        }
         if reservation.grant_id != 0 {
             self.inflight_grants.remove(&reservation.grant_id);
         }
@@ -1332,6 +1509,7 @@ impl<T> Controller<T> {
     }
 
     fn refill(&mut self, now: Instant) {
+        self.remote.refill(now);
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
@@ -1786,10 +1964,27 @@ impl<T> Controller<T> {
         if self.mode == Mode::Auto && !self.closed {
             if let Some(budget) = &self.io_budget {
                 for (_, tenant) in &self.ready {
-                    let id = *self.tenants[tenant].pending.first().unwrap();
-                    if let Some(wait) = budget.wait(*tenant, self.requests[&id].request.cost) {
-                        if !wait.is_zero() {
-                            next = next.min(now + wait);
+                    let scoped = self.remote.is_enabled();
+                    let heads = self.tenants[tenant]
+                        .region_heads
+                        .values()
+                        .copied()
+                        .filter(|_| scoped);
+                    let legacy_head = self.tenants[tenant]
+                        .pending
+                        .first()
+                        .copied()
+                        .filter(|_| !scoped);
+                    for id in heads.chain(legacy_head) {
+                        let r = self.requests[&id].request;
+                        // Both constraints must be ready. Wait for the later
+                        // deadline for this head, then take the earliest head.
+                        let local_wait = budget.wait(*tenant, r.cost);
+                        let remote_wait = self.remote.wait(r.region, r.tenant, r.cost, now);
+                        if let Some(wait) = local_wait.into_iter().chain(remote_wait).max() {
+                            if !wait.is_zero() {
+                                next = next.min(now + wait);
+                            }
                         }
                     }
                 }
@@ -2643,6 +2838,7 @@ mod tests {
 
     fn request(tenant: u32, cost: u64, now: Instant) -> Request {
         Request {
+            region: 0,
             tenant,
             cost,
             memory: 10,
@@ -3105,5 +3301,296 @@ mod tests {
         assert_eq!(c.inflight_count, 2);
         c.complete(victim, true, at);
         c.complete(offender, true, at);
+    }
+
+    use std::sync::{Arc as RemoteContractArc, Mutex as RemoteContractMutex};
+
+    use tikv_util::write_pressure::{FollowerPressureFeedback, StoreMemoryPressure};
+
+    use super::super::budget as remote_contract_budget;
+
+    type RemoteContractRoutes = RemoteContractArc<RemoteContractMutex<BTreeMap<u64, Vec<u64>>>>;
+
+    fn remote_contract_setup(
+        now: Instant,
+    ) -> (
+        Controller<u64>,
+        FollowerPressureFeedback,
+        FollowerPressureFeedback,
+        FollowerPressureFeedback,
+        RemoteContractRoutes,
+    ) {
+        let mut c = Controller::new(
+            Limits {
+                pending_bytes: 100_000,
+                tenant_pending_bytes: 30_000,
+                inflight_bytes: 50_000,
+                inflight_count: 8,
+            },
+            now,
+        );
+        let mut config = remote_contract_budget::tests::config();
+        config.initial_rate = 20_000.0;
+        config.guarantee_rate = 1_000.0;
+        config.guard_cost = 100.0;
+        c.set_io_budget(config.clone(), now);
+        let leader = FollowerPressureFeedback::default();
+        leader.initialize_store(1);
+        let follower_a = FollowerPressureFeedback::default();
+        follower_a.initialize_store(2);
+        let follower_b = FollowerPressureFeedback::default();
+        follower_b.initialize_store(3);
+        let routes = RemoteContractArc::new(RemoteContractMutex::new(BTreeMap::from([
+            (10, vec![2]),
+            (20, vec![3]),
+        ])));
+        let resolver = routes.clone();
+        c.remote.configure(
+            config,
+            leader.clone(),
+            RemoteContractArc::new(move |region| resolver.lock().unwrap().get(&region).cloned()),
+            now,
+        );
+        c.set_mode(Mode::Auto, now);
+        (c, leader, follower_a, follower_b, routes)
+    }
+
+    fn remote_contract_enqueue(
+        c: &mut Controller<u64>,
+        region: u64,
+        cost: u64,
+        payload: u64,
+        now: Instant,
+    ) {
+        c.enqueue(
+            Request {
+                region,
+                tenant: 1,
+                cost,
+                memory: 10,
+                deadline: now + Duration::from_secs(30),
+            },
+            payload,
+            now,
+        )
+        .unwrap();
+    }
+
+    #[track_caller]
+    fn remote_contract_run(c: &mut Controller<u64>, now: Instant) -> (u64, Reservation) {
+        match c.poll(now).expect("expected admission") {
+            Action::Run(payload, reservation) => (payload, reservation),
+            Action::Reject(_, reason) => panic!("unexpected rejection {:?}", reason),
+        }
+    }
+
+    fn remote_contract_feedback_tick(
+        c: &mut Controller<u64>,
+        leader: &FollowerPressureFeedback,
+        a: &FollowerPressureFeedback,
+        b: &FollowerPressureFeedback,
+        memory: (u64, u64),
+        epoch: u64,
+        now: Instant,
+    ) {
+        let (bytes_a, bytes_b) = memory;
+        for (follower, bytes) in [(a, bytes_a), (b, bytes_b)] {
+            follower.record_local(
+                StoreMemoryPressure {
+                    memtable_bytes: bytes,
+                    soft_limit_bytes: 1000,
+                    hard_limit_bytes: 2000,
+                    process_memory_pressure: false,
+                },
+                now,
+            );
+        }
+        for message in leader.messages_to_send(now) {
+            match message.get_to_peer().get_store_id() {
+                2 => assert!(a.handle_message(&message, now)),
+                3 => assert!(b.handle_message(&message, now)),
+                store => panic!("unexpected destination {}", store),
+            }
+        }
+        for follower in [a, b] {
+            for message in follower.messages_to_send(now) {
+                assert!(leader.handle_message(&message, now));
+            }
+        }
+        let sample = Sample {
+            generation: epoch,
+            at: now,
+            health: Health::Healthy,
+        };
+        let pressure = Pressure {
+            store_lsm_ratio: Some(0.5),
+            wal: sample,
+            apply: sample,
+            lsm: sample,
+        };
+        let io = remote_contract_budget::tests::sample(now, epoch, 100);
+        c.update_feedback(pressure, Some(io), now);
+        c.update_follower_pressure(Some(io), now);
+    }
+
+    fn remote_contract_status(c: &Controller<u64>, store: u64, name: &str, now: Instant) -> f64 {
+        c.remote
+            .status(now)
+            .into_iter()
+            .find(|status| status.store_id == store)
+            .unwrap()
+            .values
+            .into_iter()
+            .find(|(key, _)| *key == name)
+            .unwrap()
+            .1
+    }
+
+    fn remote_contract_establish_guarantee_only_scopes(
+        c: &mut Controller<u64>,
+        leader: &FollowerPressureFeedback,
+        a: &FollowerPressureFeedback,
+        b: &FollowerPressureFeedback,
+        now: Instant,
+    ) -> Instant {
+        // A small completed grant establishes recent demand before pressure. The
+        // first policy action can then retire unused elastic credit down to N*G.
+        remote_contract_enqueue(c, 10, 1, 1, now);
+        remote_contract_enqueue(c, 20, 1, 2, now);
+        let admitted = now + Duration::from_millis(1);
+        for _ in 0..2 {
+            let (_, reservation) = remote_contract_run(c, admitted);
+            c.complete(reservation, true, admitted);
+        }
+        let mut at = now;
+        for tick in 0..=4 {
+            at = now + Duration::from_millis(10 + tick * 250);
+            // Keep the first Region represented while pressure is observed.
+            c.remote.ensure_route(10, 1, at);
+            c.remote.ensure_route(20, 1, at);
+            remote_contract_enqueue(c, 10, 1, 10_000 + tick, at);
+            remote_contract_enqueue(c, 20, 1, 20_000 + tick, at);
+            remote_contract_feedback_tick(c, leader, a, b, (1100, 1100), tick + 1, at);
+        }
+        assert_eq!(remote_contract_status(c, 2, "rate_cap", at), 1000.0);
+        assert_eq!(remote_contract_status(c, 3, "rate_cap", at), 1000.0);
+        // Discard these ungranted setup requests using the ordinary mode-change
+        // cleanup. Mode changes preserve the finite source caps and token debt.
+        c.set_mode(Mode::Off, at);
+        while let Some(action) = c.poll(at) {
+            assert!(matches!(action, Action::Reject(_, _)));
+        }
+        c.set_mode(Mode::Auto, at);
+        at + Duration::from_millis(200)
+    }
+
+    #[test]
+    fn test_controller_stopped_region_does_not_reorder_itself_or_block_healthy_region() {
+        let now = Instant::now();
+        let (mut c, leader, a, b, _) = remote_contract_setup(now);
+        remote_contract_enqueue(&mut c, 10, 5, 11, now);
+        remote_contract_enqueue(&mut c, 10, 1, 12, now);
+        remote_contract_enqueue(&mut c, 20, 5, 21, now);
+        remote_contract_feedback_tick(&mut c, &leader, &a, &b, (2000, 500), 1, now);
+        let at = now + Duration::from_millis(100);
+        let (payload, reservation) = remote_contract_run(&mut c, at);
+        assert_eq!(payload, 21);
+        c.complete(reservation, true, at);
+        assert!(c.poll(at).is_none());
+        assert_eq!(c.pending_count(), 2);
+        assert_eq!(remote_contract_status(&c, 2, "stops_total", at), 1.0);
+        assert_eq!(remote_contract_status(&c, 3, "owned_permits", at), 0.0);
+
+        // Fresh headroom reopens the existing source cap, then the original Region
+        // head must run before the smaller command queued behind it.
+        let mut at = at;
+        for tick in 1..=20 {
+            at = now + Duration::from_millis(tick * 250);
+            remote_contract_feedback_tick(&mut c, &leader, &a, &b, (500, 500), tick + 1, at);
+        }
+        at += Duration::from_millis(100);
+        let (payload, reservation) = remote_contract_run(&mut c, at);
+        assert_eq!(payload, 11);
+        c.complete(reservation, true, at);
+        let (payload, reservation) = remote_contract_run(&mut c, at + Duration::from_millis(10));
+        assert_eq!(payload, 12);
+        c.complete(reservation, true, at + Duration::from_millis(10));
+        assert_eq!(c.inflight_count, 0);
+        assert_eq!(c.pending_count(), 0);
+    }
+
+    #[test]
+    fn test_controller_uses_earliest_region_remote_credit_deadline() {
+        let now = Instant::now();
+        let (mut c, leader, a, b, _) = remote_contract_setup(now);
+        let at = remote_contract_establish_guarantee_only_scopes(&mut c, &leader, &a, &b, now);
+        let queued = at - Duration::from_millis(200);
+        for (region, cost, payload) in [
+            (10, 80, 80),
+            (20, 2, 2),
+            (10, 100, 11),
+            (10, 5, 12),
+            (20, 100, 21),
+        ] {
+            remote_contract_enqueue(&mut c, region, cost, payload, queued);
+        }
+        for _ in 0..2 {
+            let (_, reservation) = remote_contract_run(&mut c, at);
+            c.complete(reservation, true, at);
+        }
+        assert!(c.poll(at).is_none());
+        let wakeup = c.next_wakeup(at);
+        assert!(
+            wakeup <= at + Duration::from_millis(3),
+            "missed Region B's 2 ms credit refill: {:?}",
+            wakeup.duration_since(at)
+        );
+        let (payload, reservation) = remote_contract_run(&mut c, at + Duration::from_millis(2));
+        assert_eq!(payload, 21);
+        c.complete(reservation, true, at + Duration::from_millis(2));
+        assert!(c.poll(at + Duration::from_millis(3)).is_none());
+        let (payload, reservation) = remote_contract_run(&mut c, at + Duration::from_millis(80));
+        assert_eq!(payload, 11);
+        c.complete(reservation, true, at + Duration::from_millis(80));
+        let (payload, reservation) = remote_contract_run(&mut c, at + Duration::from_millis(85));
+        assert_eq!(payload, 12);
+        c.complete(reservation, true, at + Duration::from_millis(85));
+        assert_eq!(c.inflight_count, 0);
+    }
+
+    #[test]
+    fn test_controller_mode_and_membership_keep_original_refund_owner() {
+        let now = Instant::now();
+        let (mut c, leader, a, b, routes) = remote_contract_setup(now);
+        let at = remote_contract_establish_guarantee_only_scopes(&mut c, &leader, &a, &b, now);
+        let prior_grants = remote_contract_status(&c, 2, "granted_cost", at);
+        let prior_refunds = remote_contract_status(&c, 2, "refunded_cost", at);
+        remote_contract_enqueue(&mut c, 10, 100, 11, at);
+        let (_, reservation) = remote_contract_run(&mut c, at);
+        assert_eq!(c.inflight_count, 1);
+        assert_eq!(remote_contract_status(&c, 2, "owned_permits", at), 1.0);
+        routes.lock().unwrap().insert(10, vec![3]);
+        c.set_mode(Mode::Off, at);
+        let off_at = at + Duration::from_secs(60);
+        remote_contract_feedback_tick(&mut c, &leader, &a, &b, (1100, 500), 100, off_at);
+        c.complete(reservation, false, off_at);
+        assert_eq!(c.inflight_count, 0);
+        assert_eq!(c.inflight_bytes, 0);
+        assert_eq!(remote_contract_status(&c, 2, "owned_permits", off_at), 0.0);
+        assert_eq!(remote_contract_status(&c, 3, "refunded_cost", off_at), 0.0);
+        assert_eq!(
+            remote_contract_status(&c, 2, "granted_cost", off_at) - prior_grants,
+            100.0
+        );
+        assert_eq!(
+            remote_contract_status(&c, 2, "refunded_cost", off_at) - prior_refunds,
+            100.0
+        );
+        assert_eq!(remote_contract_status(&c, 2, "total_tokens", off_at), 0.0);
+        assert_eq!(c.io_budget.as_ref().unwrap().total_tokens(), 0.0);
+        assert!(!c.io_budget.as_ref().unwrap().has_debt());
+        assert!(!c.remote.has_debt());
+        c.set_mode(Mode::Auto, off_at);
+        assert_eq!(c.io_budget.as_ref().unwrap().total_tokens(), 0.0);
     }
 }

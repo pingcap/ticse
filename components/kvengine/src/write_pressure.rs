@@ -208,6 +208,7 @@ pub struct WritePressure {
     pub wal: WorkTracker,
     pub raft_io: RaftIoFeedback,
     pub apply: WorkTracker,
+    pub follower: tikv_util::write_pressure::FollowerPressureFeedback,
     supported: AtomicBool,
     lsm: Mutex<Option<LsmPressure>>,
 }

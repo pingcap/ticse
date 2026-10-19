@@ -15,6 +15,7 @@ use tikv_util::{
     mpsc::{self, Sender},
     time::ThreadReadId,
     warn,
+    write_pressure::FollowerPressureFeedback,
 };
 
 use crate::{
@@ -137,6 +138,7 @@ impl RaftStoreRouter for RaftStoreBlackHole {
 pub struct RaftRouter {
     pub(crate) store_sender: Sender<StoreMsg>,
     pub(crate) peer_sender: Sender<(u64, Box<PeerMsg>)>,
+    follower_pressure: Option<FollowerPressureFeedback>,
 }
 
 impl RaftRouter {
@@ -144,7 +146,13 @@ impl RaftRouter {
         Self {
             store_sender,
             peer_sender,
+            follower_pressure: None,
         }
+    }
+
+    /// Shares the Store's outer-transport observer without entering a Peer FSM.
+    pub(crate) fn set_follower_pressure(&mut self, pressure: FollowerPressureFeedback) {
+        self.follower_pressure = Some(pressure);
     }
 
     pub(crate) fn send(&self, id: u64, msg: PeerMsg) {
@@ -246,6 +254,14 @@ mod tests {
 
 impl RaftStoreRouter for RaftRouter {
     fn send_raft_msg(&self, msg: RaftMessage) {
+        if msg.get_region_id() == 0
+            && self
+                .follower_pressure
+                .as_ref()
+                .is_some_and(|pressure| pressure.handle_message(&msg, std::time::Instant::now()))
+        {
+            return;
+        }
         let region_id = msg.get_region_id();
         let raft_msg = PeerMsg::RaftMessage(msg);
         self.send(region_id, raft_msg);

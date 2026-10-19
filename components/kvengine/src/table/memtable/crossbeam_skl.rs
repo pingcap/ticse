@@ -24,7 +24,7 @@ use arc_swap::{ArcSwap, Guard};
 use bytes::Bytes;
 use crossbeam_skiplist::{SkipMap, map::Entry};
 
-use super::{WriteBatch, WriteBatchEntry};
+use super::{MemTableMemoryUsage, WriteBatch, WriteBatchEntry};
 use crate::{
     SnapAccess,
     table::{
@@ -57,19 +57,24 @@ const MAP_ENTRY_OVERHEAD: usize = AVG_NODE_SIZE + size_of::<Bytes>() + size_of::
 // Shared by the map and value nodes so charges remain valid when readers
 // outlive a removed key. Relaxed atomics suffice because this is accounting,
 // not a publication or lifetime synchronization primitive.
-struct MemoryTracker(AtomicU64);
+struct MemoryTracker {
+    retained: AtomicU64,
+    store: MemTableMemoryUsage,
+}
 
 impl MemoryTracker {
     fn add(&self, size: usize) {
-        self.0.fetch_add(size as u64, Ordering::Relaxed);
+        self.retained.fetch_add(size as u64, Ordering::Relaxed);
+        self.store.add(size as u64);
     }
 
     fn remove(&self, size: usize) {
-        self.0.fetch_sub(size as u64, Ordering::Relaxed);
+        self.retained.fetch_sub(size as u64, Ordering::Relaxed);
+        self.store.remove(size as u64);
     }
 
     fn usage(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.retained.load(Ordering::Relaxed)
     }
 }
 
@@ -293,14 +298,19 @@ impl Deref for SkipList {
 
 impl Default for SkipList {
     fn default() -> Self {
-        Self::new()
+        Self::with_memory_usage(MemTableMemoryUsage::default())
     }
 }
 
 impl SkipList {
+    #[cfg(test)]
     pub fn new() -> Self {
+        Self::with_memory_usage(MemTableMemoryUsage::default())
+    }
+
+    pub(super) fn with_memory_usage(memory_usage: MemTableMemoryUsage) -> Self {
         Self {
-            core: Arc::new(SkipListCore::new()),
+            core: Arc::new(SkipListCore::new(memory_usage)),
         }
     }
 
@@ -342,12 +352,15 @@ pub struct SkipListCore {
 }
 
 impl SkipListCore {
-    fn new() -> Self {
+    fn new(memory_usage: MemTableMemoryUsage) -> Self {
         Self {
             data: SkipMap::new(),
             data_max_ts: AtomicU64::new(0),
             write_lock: Mutex::new(()),
-            memory_tracker: Arc::new(MemoryTracker::default()),
+            memory_tracker: Arc::new(MemoryTracker {
+                retained: AtomicU64::new(0),
+                store: memory_usage,
+            }),
             user_data_size: AtomicU64::new(0),
             user_data_entries: AtomicUsize::new(0),
         }
@@ -973,5 +986,24 @@ mod tests {
         assert!(memory_tracker.usage() > 0);
         drop(value);
         assert_eq!(memory_tracker.usage(), 0);
+    }
+
+    #[test]
+    fn test_store_memory_tracks_values_after_map_entry_is_reclaimed() {
+        let store = MemTableMemoryUsage::default();
+        let memory_tracker = Arc::new(MemoryTracker {
+            retained: AtomicU64::new(0),
+            store: store.clone(),
+        });
+        let mut batch = WriteBatch::new();
+        batch.put(InnerKey::from_inner_buf(b"key"), 0, &[], 1, b"value");
+        let chain = VersionChain::new(&batch, &batch.entries[0], 3, memory_tracker.clone());
+        let value = chain.get(u64::MAX).unwrap();
+        assert_eq!(store.bytes(), memory_tracker.usage());
+        drop(chain);
+        assert_eq!(store.bytes(), memory_tracker.usage());
+        assert!(store.bytes() > 0);
+        drop(value);
+        assert_eq!(store.bytes(), 0);
     }
 }

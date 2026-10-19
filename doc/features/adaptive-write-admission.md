@@ -4,7 +4,20 @@ CSE can bound foreground writes before scheduler latches. With the experimental
 dynamic ceiling enabled, one finite Store admission rate is divided into equal
 nominal guarantees for active keyspaces and a fair elastic remainder. The rate
 responds to Raft IO, Store LSM, and apply pressure. The default is **off**.
-Admission does not coordinate remote voting followers or isolate physical disk IO.
+Voting followers report actual retained memtable pressure over the outer Raft
+transport. Source-local constraints apply only to requests whose current
+replicas include that destination; multiple constraints intersect with the one
+local rate rather than multiply it. Followers do not distribute tenant quotas,
+and this feedback does not provide a hard memory bound or isolate physical IO.
+
+Fast memtable observations count Arena block capacity and estimated retained
+Crossbeam allocations, including tables held by old readers. They differ from
+the existing slow used-byte collector and from RSS. The fixed-kind
+`tikv_storage_write_admission_follower_memory_bytes` metric is available in
+Off and Auto. Source-side `follower_budget{destination_store,kind}` diagnostics
+separate policy caps, actual grant/refund cost, guarantee partitions, observation
+windows and recovery backoff. These are observation and feedback contracts,
+not a replacement for existing Store/Region limiters.
 
 ```toml
 [storage.write-admission]

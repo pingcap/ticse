@@ -1073,6 +1073,20 @@ Experimental foreground scheduler fairness:
 - See [the execution and rollout contract](doc/features/scheduler-keyspace-fairness.md).
 
 Experimental foreground write-admission calibration:
+- Follower memory feedback travels in a versioned outer Raft transport
+  envelope, independently of grants and Raft consensus messages. Admission
+  resolves current replica Stores only for pending/in-flight Regions. A
+  destination cap constrains that routing scope alongside the one local `R`;
+  multiple caps intersect rather than multiply, and unrelated Regions retain
+  their local allocation. These are source-local constraints, not distributed
+  credits or a follower-owned tenant budget. Apply, ACKs and flush stay open.
+  Missing membership is distinct from a known Region with no remote peers.
+- Fast memtable feedback counts retained Arena block capacity and estimated
+  Crossbeam allocations until their last reader drops them. It is independent
+  of the slow used-byte collector and is neither RSS nor a hard allocation
+  quota. Keep pressure epochs, source age, mode changes and scoped permit
+  ownership separate: retransmits do not earn evidence, Off time does not
+  repay debt, and cancellation refunds the original destination ledgers.
 - With `dynamic-ceiling`, the controller owns one finite Store cost rate `R`.
   Raft IO, apply, and Store LSM submit evidence to one action arbiter; the
   same physical WAL work cannot independently reduce two budgets. Equal

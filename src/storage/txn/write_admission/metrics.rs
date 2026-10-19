@@ -280,6 +280,13 @@ pub fn record_lane_cost(id: u32, charge: super::budget::Charge, refund: bool) {
 }
 
 lazy_static! {
+    static ref FOLLOWER_METRIC_IDS: RwLock<BTreeSet<u64>> = RwLock::new(BTreeSet::new());
+    static ref FOLLOWER_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
+    static ref FOLLOWER_BUDGET: GaugeVec = register_gauge_vec!(
+        "tikv_storage_write_admission_follower_budget",
+        "Source-local destination constraints, actual grants and memory recovery; kind determines units, cumulative snapshots are gauges; first 128 destination Stores plus diagnostic summed overflow",
+        &["destination_store", "kind"]
+    ).unwrap();
     static ref TENANT_METRIC_IDS: RwLock<TenantMetricIds> = RwLock::new(TenantMetricIds::default());
     static ref TENANT_CEILING_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
     static ref TENANT_BUDGET_SERIES: RwLock<TenantGaugeSeries> = RwLock::new(TenantGaugeSeries::default());
@@ -408,6 +415,26 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 21).unwrap()
     )
     .unwrap();
+}
+
+/// Destination state is bounded independently of tenant churn. This records
+/// policy caps and actual grant evidence separately from physical throughput.
+pub fn record_follower<T>(controller: &Controller<T>, now: Instant) {
+    let mut values = TenantGaugeValues::new();
+    let mut ids = FOLLOWER_METRIC_IDS.write();
+    for status in controller.remote.status(now) {
+        let label = if ids.contains(&status.store_id) || ids.len() < MAX_METRIC_KEYSPACES {
+            ids.insert(status.store_id);
+            status.store_id.to_string()
+        } else {
+            "overflow".to_owned()
+        };
+        for (kind, value) in status.values {
+            *values.entry((label.clone(), kind)).or_default() += value;
+        }
+    }
+    drop(ids);
+    publish_tenant_gauges(&FOLLOWER_BUDGET, &FOLLOWER_SERIES, values);
 }
 
 pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
@@ -1026,12 +1053,14 @@ mod tests {
     fn test_work_counters_keep_independent_dimensions_and_cancellation() {
         let mut counters = counters();
         let normal = Work {
+            region: 0,
             tenant: 7,
             bytes: 1234,
             keys: 9,
             txn_file: false,
         };
         let file = Work {
+            region: 0,
             tenant: 7,
             bytes: 65536,
             keys: 0,
@@ -1064,6 +1093,7 @@ mod tests {
         for tenant in 0..1000 {
             counters.record_new_keyspace(
                 Work {
+                    region: 0,
                     tenant,
                     bytes: 100,
                     keys: 2,

@@ -490,6 +490,16 @@ impl Budget {
         self.tenants.contains_key(&id) || self.tenants.len() < 8192
     }
 
+    /// Includes inactive debt and idle-grace records retained by this ledger.
+    pub fn tenant_record_count(&self) -> usize {
+        self.tenants.len()
+    }
+
+    /// Whether activating a tenant reuses existing bounded accounting.
+    pub fn contains_tenant(&self, id: u32) -> bool {
+        self.tenants.contains_key(&id)
+    }
+
     pub fn has_debt(&self) -> bool {
         self.normal_total.tokens < 0.0
             || self.elastic.tokens < 0.0
