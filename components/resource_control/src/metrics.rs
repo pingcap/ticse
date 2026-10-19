@@ -23,6 +23,42 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_SQL_CLASS_CPU: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_sql_class_cpu_us_total",
+        "Measured CPU charged to SQL class budgets; class zero is the tenant aggregate",
+        &["keyspace_id", "class_id"]
+    ).unwrap();
+
+    pub static ref CPU_THROTTLE_SQL_CLASS_WAITS: IntCounterVec = register_int_counter_vec!(
+        "tikv_cpu_throttle_sql_class_waits_total",
+        "SQL class budget admission checks that found exhausted tokens",
+        &["keyspace_id", "class_id"]
+    ).unwrap();
+
+    pub static ref CPU_THROTTLE_SQL_CLASS_AVAILABLE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_sql_class_available_us",
+        "Available SQL class CPU budget in microseconds",
+        &["keyspace_id", "class_id"]
+    ).unwrap();
+
+    pub static ref CPU_THROTTLE_SQL_CLASS_DEBT: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_sql_class_debt_us",
+        "SQL class CPU debt in microseconds",
+        &["keyspace_id", "class_id"]
+    ).unwrap();
+
+    pub static ref CPU_THROTTLE_SQL_CLASS_CAPACITY: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_sql_class_capacity_us",
+        "SQL class CPU burst capacity in microseconds",
+        &["keyspace_id", "class_id"]
+    ).unwrap();
+
+    pub static ref CPU_THROTTLE_SQL_CLASS_REFILL_RATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_cpu_throttle_sql_class_refill_rate_us",
+        "SQL class CPU quota in microseconds per refill interval",
+        &["keyspace_id", "class_id"]
+    ).unwrap();
+
     // CPU Throttle Metrics
     pub static ref CPU_THROTTLE_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_allocations_total",

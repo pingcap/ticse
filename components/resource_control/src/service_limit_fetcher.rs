@@ -125,6 +125,13 @@ impl ServiceLimitFetcher {
             fetcher.known_keyspaces.insert(keyspace_id);
         }
 
+        // Policy tenants wait for a finite parent quota before dispatch. Seed
+        // discovery independently of the coprocessor registration path so KV
+        // requests can make progress even when they are the first traffic.
+        for keyspace_id in fetcher.cpu_throttle_manager.sql_class_keyspace_ids() {
+            fetcher.known_keyspaces.insert(keyspace_id);
+        }
+
         let thread_fetcher = fetcher.clone();
         let handle = std::thread::Builder::new()
             .name("pd-service-limit-fetcher".to_string())
@@ -177,6 +184,9 @@ impl ServiceLimitFetcher {
             thread_handle: Mutex::new(None),
         });
         for keyspace_id in fetcher.config_keyspaces.read().unwrap().iter().copied() {
+            fetcher.known_keyspaces.insert(keyspace_id);
+        }
+        for keyspace_id in fetcher.cpu_throttle_manager.sql_class_keyspace_ids() {
             fetcher.known_keyspaces.insert(keyspace_id);
         }
         fetcher
@@ -590,7 +600,14 @@ impl ServiceLimitFetcher {
             "[ServiceLimitFetcher] remove keyspace";
             "keyspace_id" => keyspace_id,
         );
-        self.known_keyspaces.remove(&keyspace_id);
+        // Keep startup policy tenants discoverable after a transient removal;
+        // blocked KV work cannot re-register itself through coprocessor ingress.
+        if !self
+            .cpu_throttle_manager
+            .has_sql_class_limits_for_keyspace(keyspace_id)
+        {
+            self.known_keyspaces.remove(&keyspace_id);
+        }
         self.last_quota_us.remove(&keyspace_id);
         self.last_log_at.remove(&keyspace_id);
         self.apply_quota_log_at.remove(&keyspace_id);
@@ -795,6 +812,33 @@ mod tests {
         let fetcher =
             ServiceLimitFetcher::new_for_test(Arc::new(NoopPdClient), manager.clone(), config);
         (manager, fetcher)
+    }
+
+    #[test]
+    fn test_sql_class_policy_discovers_quota_before_first_request_and_after_removal() {
+        let mut config = service_limit_config();
+        config.sql_class_cpu_limits = r#"[{"keyspace_id":7,"class_id":1,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into();
+        let manager = Arc::new(CpuThrottleManager::new(
+            config.clone(),
+            100_000,
+            HashMap::new(),
+        ));
+        manager.update_pd_service_limit_enabled(true);
+        let fetcher =
+            ServiceLimitFetcher::new_for_test(Arc::new(NoopPdClient), manager.clone(), config);
+
+        // No ingress registration is needed to discover this tenant's quota.
+        assert!(fetcher.known_keyspaces.contains(&7));
+        assert!(manager.sql_class_cpu_retry_at(7, 1).is_some());
+        let generation = fetcher.config_generation();
+        fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
+        assert!(manager.sql_class_cpu_retry_at(7, 1).is_none());
+
+        fetcher.remove_keyspace(7, generation);
+        assert!(fetcher.known_keyspaces.contains(&7));
+        assert!(manager.sql_class_cpu_retry_at(7, 1).is_some());
+        fetcher.apply_quotas(HashMap::from([(7, 100.0)]), generation);
+        assert!(manager.sql_class_cpu_retry_at(7, 1).is_none());
     }
 
     #[test]

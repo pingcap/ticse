@@ -19,6 +19,9 @@ use crate::{ResourceEvent, ResourcePublisher, SeverityThreshold, limiter::MAX_WA
 pub struct CpuThrottleSettings {
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
+    /// Startup-fixed JSON rules for SQL class CPU caps within a tenant quota.
+    #[online_config(skip)]
+    pub sql_class_cpu_limits: String,
     pub tenant_max_cpu_ratio: f64,
     pub tenant_cap_idle_ttl: ReadableDuration,
     pub estimated_cpu_per_request_us: u64,
@@ -66,6 +69,7 @@ impl Default for CpuThrottleSettings {
         CpuThrottleSettings {
             enabled: false,
             keyspace_cpu_quotas: String::new(),
+            sql_class_cpu_limits: "[]".to_owned(),
             tenant_max_cpu_ratio: 0.0,
             tenant_cap_idle_ttl: ReadableDuration::minutes(10),
             estimated_cpu_per_request_us: 1000,
@@ -205,6 +209,7 @@ impl Config {
 
     /// Check whether the configuration is legal.
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.to_cpu_throttle_config().validate_sql_class_limits()?;
         if self.read_enabled && self.cpu_throttle.enabled {
             warn!(
                 "legacy read limiter and CPU throttle are both enabled; requests may be throttled by both mechanisms"
@@ -415,6 +420,7 @@ impl Config {
         crate::CpuThrottleConfig {
             enabled: self.get_cpu_throttle_enabled(),
             keyspace_cpu_quotas: self.cpu_throttle.keyspace_cpu_quotas.clone(),
+            sql_class_cpu_limits: self.cpu_throttle.sql_class_cpu_limits.clone(),
             tenant_max_cpu_ratio: self.cpu_throttle.tenant_max_cpu_ratio,
             tenant_cap_idle_ttl_ms: self.cpu_throttle.tenant_cap_idle_ttl.as_millis(),
             estimated_cpu_per_request_us: self.cpu_throttle.estimated_cpu_per_request_us,
@@ -523,6 +529,52 @@ mod tests {
 
     impl ResourcePublisher for NoopPublisher {
         fn publish(&self, _event: ResourceEvent) {}
+    }
+
+    #[test]
+    fn test_sql_class_stale_online_diffs_cannot_remove_both_parent_sources() {
+        let current = Config {
+            enabled: true,
+            cpu_throttle: CpuThrottleSettings {
+                enabled: true,
+                enable_pd_service_limit: true,
+                keyspace_cpu_quotas: "42:4000".into(),
+                sql_class_cpu_limits: r#"[{"keyspace_id":42,"class_id":1,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        current.validate().unwrap();
+        let mut without_static = current.clone();
+        without_static.cpu_throttle.keyspace_cpu_quotas.clear();
+        let mut without_pd = current.clone();
+        without_pd.cpu_throttle.enable_pd_service_limit = false;
+        without_static.validate().unwrap();
+        without_pd.validate().unwrap();
+
+        // Both updates are legal against the same old snapshot. Dispatch must
+        // validate their combination against its latest committed config,
+        // regardless of which request reaches the manager first.
+        for (first, second) in [
+            (&without_static, &without_pd),
+            (&without_pd, &without_static),
+        ] {
+            let first_diff = current.diff(first);
+            let stale_second_diff = current.diff(second);
+            let mut manager = ConfigManager::new_with_legacy_read_limiter(
+                Arc::new(NoopPublisher),
+                current.clone(),
+                false,
+            );
+            manager.dispatch(first_diff).unwrap();
+            assert_eq!(&manager.current_config, first);
+            let err = manager.dispatch(stale_second_diff).unwrap_err().to_string();
+            assert!(
+                err.contains("SQL class keyspace 42 requires a finite"),
+                "{err}"
+            );
+            assert_eq!(&manager.current_config, first);
+        }
     }
 
     #[test]

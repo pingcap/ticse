@@ -13,6 +13,7 @@ dashmap = { workspace = true }
 fs2 = { workspace = true }
 futures-timer = { workspace = true }
 futures-util = { workspace = true }
+hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 kvengine = { workspace = true }

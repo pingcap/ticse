@@ -4338,6 +4338,7 @@ mod tests {
         fn admit(
             &self,
             _keyspace_id: u32,
+            _sql_class_id: u32,
             _task_type: u8,
             _deadline: Option<std::time::Instant>,
         ) -> FairAdmitOutcome {
@@ -4408,6 +4409,7 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id: 1,
+                sql_class_id: 0,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 1,
                     deadline: None,

@@ -89,9 +89,10 @@ fn now_coarse_seconds() -> u64 {
 /// * Creating or removing groups takes the registry write lock and blocks
 ///   concurrent pushes, pops, and virtual-time updates while the membership
 ///   change is in progress. This is expected to be rare.
-/// * [`pop`] scans all registered groups to find the minimum virtual time. This
-///   is cheap for a small or moderate number of groups, but it is not suitable
-///   for very large group sets or high group churn.
+/// * [`pop`] scans all registered groups to find the minimum virtual time. If
+///   that group cannot return a task, it scans and sorts the remaining
+///   candidates once. This is cheap for a small or moderate number of groups,
+///   but it is not suitable for very large group sets or high group churn.
 ///
 /// This type fits workloads with relatively few long-lived groups, frequent
 /// per-group task operations, and infrequent group joins/removals. For example,
@@ -158,38 +159,45 @@ where
     /// returns, later [`MultiGroupFairQueue::pop`] calls are expected to
     /// observe that task, unless another pop has already taken it.
     pub fn pop(&self) -> Option<T> {
+        self.pop_with(|_, queue| queue.pop())
+    }
+
+    /// Pops from the fairest group whose inner queue can return a ready task.
+    ///
+    /// `pop` may leave a non-empty group unchanged when its tasks are blocked.
+    /// Other groups remain eligible. A successful callback must remove exactly
+    /// one task and update the inner queue's count, just like
+    /// [`GroupInnerQueue::pop`]. The callback runs under the registry read lock
+    /// and must not wait or re-enter this queue.
+    pub fn pop_with(&self, mut pop: impl FnMut(K, &Q) -> Option<T>) -> Option<T> {
         if self.is_empty() {
             return None;
         }
-        // A group can look non-empty but yield no task in this attempt. This
-        // may happen when a concurrent push is between its length increment and
-        // task publication, or when another worker pops the last visible task
-        // after the length snapshot.
-        //
-        // Without remembering skipped groups, the next iteration may choose the
-        // same group again because its virtual time is still the smallest and
-        // its length may still report non-empty. In the worst case, this pop
-        // call busy-waits on that one false-ready group until the racing push
-        // publishes its task, while ready tasks in other groups are not tried.
-        let mut skip_list = vec![];
-        loop {
-            let popped = self.registry.operate_min_vt_entry(
-                |key, g| !g.is_empty() && !skip_list.contains(&key),
-                |key, g| g.pop().ok_or(key),
-            )?;
-            match popped {
-                Ok(task) => {
-                    self.len.fetch_sub(1, Ordering::AcqRel);
-                    return Some(task);
-                }
-                Err(key) => {
-                    // The selected group had no task by the time we popped it.
-                    // It may become visible after a racing push returns, or it
-                    // may have already been taken by another worker.
-                    skip_list.push(key);
-                }
+        let mut try_pop = |key, group: &FairGroup<T, Q>| {
+            group.update_last_access_secs();
+            pop(key, &group.queue)
+        };
+        // Preserve the allocation-free path when the fairest group is ready.
+        let first = self.registry.operate_min_vt_entry(
+            |_, group| !group.is_empty(),
+            |key, group| try_pop(key, group).ok_or(key),
+        )?;
+        let task = match first {
+            Ok(task) => task,
+            Err(skipped_key) => {
+                // Concurrent pushes/pops can produce a false-ready group, and
+                // SQL class throttling makes non-empty blocked groups routine.
+                // Snapshot and sort the remaining candidates once instead of
+                // rescanning the entire registry for every blocked group. Each
+                // group is attempted at most once in this pop call.
+                self.registry.find_map_entries_by_vt(
+                    |key, group| key != skipped_key && !group.is_empty(),
+                    try_pop,
+                )?
             }
-        }
+        };
+        self.len.fetch_sub(1, Ordering::AcqRel);
+        Some(task)
     }
 
     /// Returns the current counted task count.
@@ -536,6 +544,30 @@ where
         })
     }
 
+    /// Tries eligible entries in ascending snapshot virtual-time order until
+    /// an operation succeeds. Used only after the allocation-free selection
+    /// misses. Membership stays locked, but concurrent virtual-time updates
+    /// remain possible, as with `operate_min_vt_entry`.
+    fn find_map_entries_by_vt<R>(
+        &self,
+        cond: impl Fn(K, &V) -> bool,
+        mut operate: impl FnMut(K, &V) -> Option<R>,
+    ) -> Option<R> {
+        let guard = self.entries.read().unwrap();
+        let mut candidates: Vec<_> = guard
+            .values()
+            .filter(|entry| cond(entry.key, &entry.val))
+            // Read each virtual time once so concurrent updates cannot change
+            // the ordering while the sort is running.
+            .map(|entry| (entry.virtual_time(), entry))
+            .collect();
+        candidates.sort_unstable_by_key(|(virtual_time, _)| *virtual_time);
+        candidates.into_iter().find_map(|(_, entry)| {
+            self.ensure_entry_min_vt(entry);
+            operate(entry.key, &entry.val)
+        })
+    }
+
     /// Increases an entry's virtual time.
     ///
     /// The entry is first moved forward to at least `max_vt - max_vt_lag`, then
@@ -771,6 +803,44 @@ mod tests {
         fn len(&self) -> usize {
             self.queue.lock().unwrap().len()
         }
+    }
+
+    struct ScanCountingInnerQueue {
+        inner: TestInnerQueue<u32>,
+        len_checks: Arc<AtomicUsize>,
+    }
+
+    impl GroupInnerQueue<u32> for ScanCountingInnerQueue {
+        fn push(&self, task: u32) {
+            self.inner.push(task);
+        }
+
+        fn pop(&self) -> Option<u32> {
+            self.inner.pop()
+        }
+
+        fn len(&self) -> usize {
+            self.len_checks.fetch_add(1, Ordering::SeqCst);
+            self.inner.len()
+        }
+    }
+
+    fn new_scan_counting_queue(
+        group_count: u32,
+        len_checks: Arc<AtomicUsize>,
+    ) -> MultiGroupFairQueue<u32, u32, ScanCountingInnerQueue> {
+        let queue =
+            MultiGroupFairQueue::new(u64::from(group_count), move |_| ScanCountingInnerQueue {
+                inner: TestInnerQueue::default(),
+                len_checks: len_checks.clone(),
+            });
+        // Distinct virtual times make the attempted order independent of the
+        // registry's hash iteration order. The lag window avoids clamping.
+        for key in 0..group_count {
+            queue.push(key, key);
+            FairnessRecorder::increase_vt(&queue, key, u64::from(key));
+        }
+        queue
     }
 
     struct MaybeFalseReadyInnerQueue<T> {
@@ -1537,6 +1607,95 @@ mod tests {
         assert_contains_each_task_once(popped, total_tasks);
         assert_eq!(queue.len(), 0);
         assert_eq!(queue.pop(), None);
+    }
+
+    #[test]
+    fn test_sql_class_ready_group_keeps_single_scan_fast_path() {
+        const GROUP_COUNT: u32 = 128;
+        let len_checks = Arc::new(AtomicUsize::new(0));
+        let queue = new_scan_counting_queue(GROUP_COUNT, len_checks.clone());
+        len_checks.store(0, Ordering::SeqCst);
+
+        let mut attempts = Vec::new();
+        let task = queue.pop_with(|key, inner| {
+            attempts.push(key);
+            inner.pop()
+        });
+
+        assert_eq!(task, Some(0));
+        assert_eq!(attempts, vec![0]);
+        assert_eq!(len_checks.load(Ordering::SeqCst), GROUP_COUNT as usize);
+        assert_eq!(queue.len(), GROUP_COUNT as usize - 1);
+    }
+
+    #[test]
+    fn test_sql_class_blocked_groups_require_at_most_two_registry_scans() {
+        const GROUP_COUNT: u32 = 128;
+        let len_checks = Arc::new(AtomicUsize::new(0));
+        let queue = new_scan_counting_queue(GROUP_COUNT, len_checks.clone());
+        len_checks.store(0, Ordering::SeqCst);
+
+        let mut attempts = Vec::new();
+        let task = queue.pop_with(|key, _| {
+            attempts.push(key);
+            None
+        });
+
+        assert_eq!(task, None);
+        assert_eq!(attempts, (0..GROUP_COUNT).collect::<Vec<_>>());
+        assert!(len_checks.load(Ordering::SeqCst) <= 2 * GROUP_COUNT as usize);
+        assert_eq!(queue.len(), GROUP_COUNT as usize);
+        // Blocking only affects this selection; the queued tasks are retained.
+        for key in 0..GROUP_COUNT {
+            assert_eq!(queue.pop(), Some(key));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn test_sql_class_last_ready_group_requires_at_most_two_registry_scans() {
+        const GROUP_COUNT: u32 = 128;
+        let len_checks = Arc::new(AtomicUsize::new(0));
+        let queue = new_scan_counting_queue(GROUP_COUNT, len_checks.clone());
+        len_checks.store(0, Ordering::SeqCst);
+
+        let mut attempts = Vec::new();
+        let task = queue.pop_with(|key, inner| {
+            attempts.push(key);
+            if key == GROUP_COUNT - 1 {
+                inner.pop()
+            } else {
+                None
+            }
+        });
+
+        assert_eq!(task, Some(GROUP_COUNT - 1));
+        assert_eq!(attempts, (0..GROUP_COUNT).collect::<Vec<_>>());
+        assert!(len_checks.load(Ordering::SeqCst) <= 2 * GROUP_COUNT as usize);
+        assert_eq!(queue.len(), GROUP_COUNT as usize - 1);
+    }
+
+    #[test]
+    fn test_sql_class_fallback_clamps_only_attempted_groups() {
+        let queue = new_test_fair_queue();
+        for key in 1..=4 {
+            queue.push(key, key);
+            FairnessRecorder::increase_vt(&queue, key, u64::from(key));
+        }
+        FairnessRecorder::increase_vt(&queue, 4, 1_000);
+
+        let mut attempts = Vec::new();
+        let task = queue.pop_with(|key, inner| {
+            attempts.push(key);
+            if key == 2 { inner.pop() } else { None }
+        });
+
+        assert_eq!(task, Some(2));
+        assert_eq!(attempts, vec![1, 2]);
+        assert_eq!(entry_vt(&queue.registry, 1), 904);
+        assert_eq!(entry_vt(&queue.registry, 2), 904);
+        assert_eq!(entry_vt(&queue.registry, 3), 3);
+        assert_eq!(queue.len(), 3);
     }
 
     #[test]

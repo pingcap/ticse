@@ -2796,10 +2796,33 @@ impl TikvConfig {
             .adjust_cpu_limited_worker_counts(cpu_cores_quota);
     }
 
+    fn validate_sql_class_cpu_limits(&self) -> Result<(), Box<dyn Error>> {
+        let cpu_config = self.resource_control.to_cpu_throttle_config();
+        cpu_config.validate_sql_class_limits()?;
+        if !cpu_config.has_sql_class_limits()? {
+            return Ok(());
+        }
+        if !self.resource_control.enabled || !self.resource_control.cpu_throttle.enabled {
+            return Err(
+                "sql-class-cpu-limits requires resource-control.enabled and cpu-throttle.enabled"
+                    .into(),
+            );
+        }
+        if !self.readpool.unified.keyspace_fairness.enabled
+            || self.readpool.unified.use_tokio
+            || !self.readpool.storage.use_unified_pool()
+            || !self.readpool.coprocessor.use_unified_pool()
+        {
+            return Err("sql-class-cpu-limits requires the keyspace-fair unified YATP pool for both storage and coprocessor reads".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&mut self) -> Result<(), Box<dyn Error>> {
         self.log.validate()?;
         self.readpool.validate()?;
         self.storage.validate()?;
+        self.validate_sql_class_cpu_limits()?;
         if self.readpool.unified.keyspace_fairness.enabled
             && !self.storage.use_separated_scheduler_pool
         {
@@ -5268,6 +5291,133 @@ mod tests {
         legacy_gate_cfg.storage.use_separated_scheduler_pool = false;
         let err = legacy_gate_cfg.validate().unwrap_err().to_string();
         assert!(err.contains("scheduler pool is merged with read pool"));
+    }
+
+    #[test]
+    fn test_sql_class_limits_require_all_reads_to_use_fair_cpu_admission() {
+        let mut cfg = TikvConfig::default();
+        cfg.resource_control.cpu_throttle.sql_class_cpu_limits = r#"[
+            {"keyspace_id":42,"class_id":1,"name":"batch","max_ratio":0.8,
+             "resource_groups":["batch"]}
+        ]"#
+        .into();
+        cfg.resource_control.enabled = false;
+        assert!(
+            cfg.validate_sql_class_cpu_limits()
+                .unwrap_err()
+                .to_string()
+                .contains("resource-control.enabled")
+        );
+        cfg.resource_control.enabled = true;
+        cfg.resource_control.cpu_throttle.enabled = true;
+        cfg.readpool.unified.use_tokio = false;
+        cfg.readpool.unified.keyspace_fairness.enabled = true;
+        cfg.readpool.storage.use_unified_pool = Some(true);
+        cfg.readpool.coprocessor.use_unified_pool = Some(true);
+        cfg.validate_sql_class_cpu_limits().unwrap();
+
+        let valid = cfg.clone();
+        cfg.readpool.storage.use_unified_pool = Some(false);
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+        cfg = valid.clone();
+        cfg.readpool.coprocessor.use_unified_pool = Some(false);
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+        cfg = valid.clone();
+        cfg.readpool.unified.keyspace_fairness.enabled = false;
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+        cfg = valid;
+        cfg.readpool.unified.use_tokio = true;
+        assert!(cfg.validate_sql_class_cpu_limits().is_err());
+
+        cfg.resource_control.cpu_throttle.sql_class_cpu_limits = " [ ] ".into();
+        cfg.validate_sql_class_cpu_limits().unwrap();
+    }
+
+    #[test]
+    fn test_sql_class_online_updates_preserve_policy_and_finite_parent() {
+        use crossbeam::channel;
+
+        struct RecordingConfigManager(channel::Sender<ConfigChange>);
+        impl ConfigManager for RecordingConfigManager {
+            fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+                self.0.send(change).unwrap();
+                Ok(())
+            }
+        }
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.resource_control.enabled = true;
+        cfg.resource_control.cpu_throttle.enabled = true;
+        cfg.resource_control.cpu_throttle.enable_pd_service_limit = false;
+        cfg.resource_control.cpu_throttle.keyspace_cpu_quotas = "42:4000".into();
+        cfg.resource_control.cpu_throttle.sql_class_cpu_limits = r#"[
+            {"keyspace_id":42,"class_id":1,"name":"batch","max_ratio":0.8,
+             "resource_groups":["batch"]}
+        ]"#
+        .into();
+        cfg.readpool.unified.use_tokio = false;
+        cfg.readpool.unified.keyspace_fairness.enabled = true;
+        cfg.readpool.storage.use_unified_pool = Some(true);
+        cfg.readpool.coprocessor.use_unified_pool = Some(true);
+        cfg.storage.use_separated_scheduler_pool = true;
+        cfg.adjust_cpu_limited_worker_counts();
+        cfg.validate().unwrap();
+        let controller = ConfigController::new(cfg.clone());
+        let (tx, rx) = channel::unbounded();
+        controller.register(
+            Module::ResourceControl,
+            Box::new(RecordingConfigManager(tx)),
+        );
+
+        // Reject invalid updates before dispatching or persisting any part of
+        // the change, including removing the only finite parent quota.
+        for (name, value) in [
+            ("resource-control.enabled", "false"),
+            ("resource-control.cpu-throttle.enabled", "false"),
+            ("resource-control.cpu-throttle.keyspace-cpu-quotas", ""),
+            ("resource-control.cpu-throttle.keyspace-cpu-quotas", "42:0"),
+            ("resource-control.cpu-throttle.sql-class-cpu-limits", "[]"),
+        ] {
+            controller.update_config(name, value).unwrap_err();
+            assert_eq!(controller.get_current(), cfg, "{}", name);
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                channel::TryRecvError::Empty,
+                "{}",
+                name
+            );
+            assert!(!Path::new(&cfg.cfg_path).exists(), "{}", name);
+        }
+        controller
+            .update(HashMap::from([
+                ("resource-control.enabled".into(), "false".into()),
+                (
+                    "resource-control.cpu-throttle.keyspace-cpu-quotas".into(),
+                    "42:8000".into(),
+                ),
+            ]))
+            .unwrap_err();
+        assert_eq!(controller.get_current(), cfg);
+        assert_eq!(rx.try_recv().unwrap_err(), channel::TryRecvError::Empty);
+        assert!(!Path::new(&cfg.cfg_path).exists());
+
+        // Valid parent expansion and contraction retain the immutable policy
+        // and reach the resource-control subscriber through the online API.
+        for quota in ["42:8000", "42:2000"] {
+            let mut dispatched = cfg.resource_control.clone();
+            controller
+                .update_config("resource-control.cpu-throttle.keyspace-cpu-quotas", quota)
+                .unwrap();
+            cfg.resource_control.cpu_throttle.keyspace_cpu_quotas = quota.into();
+            assert_eq!(controller.get_current(), cfg);
+            dispatched.update(rx.try_recv().unwrap()).unwrap();
+            assert_eq!(dispatched, cfg.resource_control);
+            let persisted = TikvConfig::from_file(Path::new(&cfg.cfg_path), None).unwrap();
+            assert_eq!(
+                persisted.resource_control.cpu_throttle.keyspace_cpu_quotas,
+                quota
+            );
+        }
     }
 
     #[test]

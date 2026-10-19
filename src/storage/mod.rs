@@ -443,6 +443,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         self.read_pool.get_normal_pool_size()
     }
 
+    /// Resolves the configured SQL class before grouping or scheduling reads.
+    pub fn sql_class_id(&self, ctx: &Context) -> u32 {
+        self.read_pool.sql_class_id(ctx)
+    }
+
     #[inline]
     fn with_tls_engine<R>(f: impl FnOnce(&mut E) -> R) -> R {
         // Safety: the read pools ensure that a TLS engine exists.
@@ -698,6 +703,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         )
         .unwrap_or(task_id);
         let keyspace_id = ctx.get_keyspace_id();
+        let sql_class_id = self.sql_class_id(&ctx);
         enum GetExecution<E> {
             ReadPool,
             Request {
@@ -915,6 +921,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                             keyspace_id,
                             task_id,
                             ReadPoolTaskOptions::default()
+                                .with_sql_class(sql_class_id)
                                 .with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
                         )
                         .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -931,6 +938,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         keyspace_id,
                         task_id,
                         ReadPoolTaskOptions::default()
+                            .with_sql_class(sql_class_id)
                             .with_fair_cpu_admission(FairCpuTaskType::KvGet, None),
                     )
                     .map_err(|_| Error::from(ErrorInner::SchedTooBusy))
@@ -973,7 +981,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         )
     }
 
-    /// Executes a batch of single-key Get requests from one keyspace.
+    /// Executes single-key Get requests from one keyspace and SQL class.
     ///
     /// Each request has its own context and `start_ts`. Only writes committed
     /// before that request's `start_ts` are visible, and results are returned
@@ -991,12 +999,23 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let lock_hint_policy = self.runtime_config.lock_hints().snapshot();
         let first_ctx = requests[0].get_context();
         let priority = first_ctx.get_priority();
+        let sql_class_id = self.sql_class_id(first_ctx);
         assert!(
             requests
                 .iter()
                 .all(|req| req.get_context().get_keyspace_id() == keyspace_id),
             "batch_get_command requests must belong to one keyspace"
         );
+        if requests
+            .iter()
+            .any(|req| self.sql_class_id(req.get_context()) != sql_class_id)
+        {
+            return futures::future::Either::Left(futures::future::ready(Err(Error::from(
+                ErrorInner::Other(box_err!(
+                    "batch_get_command requests must belong to one SQL class"
+                )),
+            ))));
+        }
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -1009,9 +1028,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let load_based_split_enabled = is_load_based_split_enabled();
         let runtime_config = self.runtime_config.clone();
 
-        // The resource tags of these batched requests are not the same, and it is quite
-        // expensive to distinguish them, so we can find random one of them as a
-        // representative.
+        // All requests share a scheduling class. Resource tags can still differ
+        // within that class, so retain the existing sampling for metering.
         let rand_index = rand::thread_rng().gen_range(0..requests.len());
         let rand_ctx = requests[rand_index].get_context();
         let raw_key_ranges = if load_based_split_enabled {
@@ -1204,12 +1222,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             keyspace_id,
             task_id,
             ReadPoolTaskOptions::default()
+                .with_sql_class(sql_class_id)
                 .with_fair_cpu_admission(FairCpuTaskType::KvBatchGetCommand, None),
         );
-        async move {
+        futures::future::Either::Right(async move {
             res.map_err(|_| Error::from(ErrorInner::SchedTooBusy))
                 .await?
-        }
+        })
     }
 
     /// Get values of a set of keys in a batch from the snapshot.
@@ -1236,6 +1255,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
+        let sql_class_id = self.sql_class_id(&ctx);
         let priority_tag = get_priority_tag(priority);
         let raw_key_ranges = keys
             .iter()
@@ -1443,6 +1463,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             keyspace_id,
             task_id,
             ReadPoolTaskOptions::default()
+                .with_sql_class(sql_class_id)
                 .with_fair_cpu_admission(FairCpuTaskType::KvBatchGet, None),
         );
 
@@ -1488,6 +1509,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::scan;
         let priority = ctx.get_priority();
         let keyspace_id = ctx.get_keyspace_id();
+        let sql_class_id = self.sql_class_id(&ctx);
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
@@ -1709,6 +1731,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             keyspace_id,
             thread_rng().next_u64(),
             ReadPoolTaskOptions::default()
+                .with_sql_class(sql_class_id)
                 .with_fair_cpu_admission(FairCpuTaskType::KvScan, None),
         );
 
@@ -1759,6 +1782,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // Do not allow replica read for scan_lock.
         ctx.set_replica_read(false);
         let keyspace_id = ctx.get_keyspace_id();
+        let sql_class_id = self.sql_class_id(&ctx);
         let task_id = thread_rng().next_u64();
         #[cfg(feature = "testexport")]
         let task_id = crate::read_pool::test_util::mock_spawn_task_id(
@@ -1942,6 +1966,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             keyspace_id,
             task_id,
             ReadPoolTaskOptions::default()
+                .with_sql_class(sql_class_id)
                 .with_fair_cpu_admission(FairCpuTaskType::KvScanLock, None),
         );
         async move {
@@ -3972,6 +3997,7 @@ mod tests {
         fn admit(
             &self,
             _keyspace_id: u32,
+            _sql_class_id: u32,
             task_type: u8,
             _deadline: Option<std::time::Instant>,
         ) -> FairAdmitOutcome {
@@ -4404,6 +4430,307 @@ mod tests {
             consumer,
             Instant::now(),
         ));
+    }
+
+    #[test]
+    fn test_batch_get_command_rejects_mixed_sql_classes() {
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .build()
+            .unwrap();
+        let cpu_config = resource_control::CpuThrottleConfig {
+            enabled: true,
+            sql_class_cpu_limits: r#"[{"keyspace_id":1,"class_id":7,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into(),
+            ..Default::default()
+        };
+        let manager = Arc::new(resource_control::CpuThrottleManager::new(
+            cpu_config,
+            1_000_000,
+            [(1, 100_000)].iter().copied().collect(),
+        ));
+        let read_limiter = resource_control::ReadLimiter::new(resource_control::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        read_limiter.set_cpu_throttle_manager(manager);
+        let read_pool = crate::read_pool::build_yatp_read_pool(
+            &crate::config::UnifiedReadPoolConfig {
+                min_thread_count: 1,
+                max_thread_count: 1,
+                keyspace_fairness: crate::config::FairnessConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            DummyReporter,
+            storage.get_engine(),
+            Some(read_limiter),
+        );
+        storage.read_pool = read_pool.handle();
+        let mut batch = create_get_request(b"batch", 1);
+        batch.mut_context().set_keyspace_id(1);
+        batch
+            .mut_context()
+            .mut_resource_control_context()
+            .set_resource_group_name("batch".into());
+        let mut interactive = create_get_request(b"interactive", 1);
+        interactive.mut_context().set_keyspace_id(1);
+        assert_eq!(storage.sql_class_id(batch.get_context()), 7);
+        assert_eq!(storage.sql_class_id(interactive.get_context()), 0);
+
+        let err = block_on(storage.batch_get_command(
+            1,
+            vec![batch, interactive],
+            vec![1, 2],
+            vec![INVALID_TRACKER_TOKEN; 2],
+            GetConsumer::new(),
+            Instant::now(),
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("one SQL class"));
+    }
+
+    #[derive(Clone)]
+    struct SqlClassSnapshotRecorderEngine {
+        engine: TestKvEngine,
+        snapshot_groups: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Engine for SqlClassSnapshotRecorderEngine {
+        type Snap = <TestKvEngine as Engine>::Snap;
+        type Local = <TestKvEngine as Engine>::Local;
+        type SnapshotRes = <TestKvEngine as Engine>::SnapshotRes;
+        type WriteRes = <TestKvEngine as Engine>::WriteRes;
+
+        fn kv_engine(&self) -> Option<Self::Local> {
+            self.engine.kv_engine()
+        }
+
+        fn modify_on_kv_engine(
+            &self,
+            region_modifies: HashMap<u64, Vec<Modify>>,
+        ) -> tikv_kv::Result<()> {
+            self.engine.modify_on_kv_engine(region_modifies)
+        }
+
+        fn async_snapshot(&mut self, ctx: SnapContext<'_>) -> Self::SnapshotRes {
+            self.snapshot_groups.lock().push(
+                ctx.pb_ctx
+                    .get_resource_control_context()
+                    .get_resource_group_name()
+                    .to_owned(),
+            );
+            self.engine.async_snapshot(ctx)
+        }
+
+        fn async_write(
+            &self,
+            ctx: &Context,
+            batch: WriteData,
+            subscribed: u8,
+            on_applied: Option<OnAppliedCb>,
+            tracker: Option<TrackerToken>,
+        ) -> Self::WriteRes {
+            self.engine
+                .async_write(ctx, batch, subscribed, on_applied, tracker)
+        }
+    }
+
+    #[test]
+    fn test_sql_class_cpu_admission_covers_all_kv_read_entry_points() {
+        #[derive(Clone, Copy, Debug)]
+        enum ReadKind {
+            Get,
+            BatchGet,
+            Scan,
+            ScanLock,
+            BatchGetCommand,
+        }
+
+        fn request<'a>(
+            storage: &'a Storage<SqlClassSnapshotRecorderEngine, MockLockManager, ApiV2>,
+            kind: ReadKind,
+            group: &str,
+        ) -> futures::future::LocalBoxFuture<'a, Result<()>> {
+            let mut ctx = Context::default();
+            ctx.set_api_version(ApiVersion::V2);
+            ctx.set_keyspace_id(1);
+            // Keep every request at the same fixed queue level so task-ID
+            // history cannot weaken the completion barrier below.
+            ctx.set_priority(CommandPri::High);
+            ctx.mut_resource_control_context()
+                .set_resource_group_name(group.into());
+            let mut start = ApiV2::get_txn_keyspace_prefix(1);
+            start.extend_from_slice(b"a");
+            let mut end = ApiV2::get_txn_keyspace_prefix(1);
+            end.extend_from_slice(b"z");
+            async move {
+                match kind {
+                    ReadKind::Get => {
+                        storage.get(ctx, Key::from_raw(&start), 100.into()).await?;
+                    }
+                    ReadKind::BatchGet => {
+                        let (values, _) = storage
+                            .batch_get(ctx, vec![Key::from_raw(&start)], 100.into())
+                            .await?;
+                        for value in values {
+                            value?;
+                        }
+                    }
+                    ReadKind::Scan => {
+                        let values = storage
+                            .scan(
+                                ctx,
+                                Key::from_raw(&start),
+                                Some(Key::from_raw(&end)),
+                                10,
+                                0,
+                                100.into(),
+                                false,
+                                false,
+                            )
+                            .await?;
+                        for value in values {
+                            value?;
+                        }
+                    }
+                    ReadKind::ScanLock => {
+                        storage
+                            .scan_lock(
+                                ctx,
+                                100.into(),
+                                Some(Key::from_raw(&start)),
+                                Some(Key::from_raw(&end)),
+                                10,
+                            )
+                            .await?;
+                    }
+                    ReadKind::BatchGetCommand => {
+                        let mut get = create_get_request(&start, 100);
+                        get.set_context(ctx);
+                        let consumer = GetConsumer::new();
+                        storage
+                            .batch_get_command(
+                                1,
+                                vec![get],
+                                vec![1],
+                                vec![INVALID_TRACKER_TOKEN],
+                                consumer.clone(),
+                                Instant::now(),
+                            )
+                            .await?;
+                        let results = consumer.take_data();
+                        assert_eq!(results.len(), 1);
+                        for result in results {
+                            result?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            .boxed_local()
+        }
+
+        let snapshot_groups = Arc::new(Mutex::new(Vec::new()));
+        let engine = SqlClassSnapshotRecorderEngine {
+            engine: TestKvEngine::new().unwrap(),
+            snapshot_groups: snapshot_groups.clone(),
+        };
+        let mut storage = TestStorageBuilder::<_, _, ApiV2>::from_engine_and_lock_mgr(
+            engine,
+            MockLockManager::new(),
+        )
+        .build()
+        .unwrap();
+        let manager = Arc::new(resource_control::CpuThrottleManager::new(
+            resource_control::CpuThrottleConfig {
+                enabled: true,
+                refill_interval_ms: 60_000,
+                burst_window_ms: 60_000,
+                sql_class_cpu_limits: r#"[{"keyspace_id":1,"class_id":7,"name":"batch","max_ratio":0.8,"resource_groups":["batch"]}]"#.into(),
+                ..Default::default()
+            },
+            1_000_000_000,
+            [(1, 10_000_000)].iter().copied().collect(),
+        ));
+        let read_limiter = resource_control::ReadLimiter::new(resource_control::Config {
+            enabled: true,
+            ..Default::default()
+        });
+        read_limiter.set_cpu_throttle_manager(manager.clone());
+        let read_pool = crate::read_pool::build_single_worker_sql_class_test_pool(
+            storage.get_engine(),
+            read_limiter,
+        );
+        storage.read_pool = read_pool.handle();
+        let release_manager = manager.clone();
+        let release_pool = storage.read_pool.clone();
+        let release = tikv_util::DeferContext::new(move || {
+            // KV tasks have no deadline. Release and wake them even if an
+            // assertion fails, so the test cannot leave a parked pool behind.
+            release_manager.update_keyspace_quota(1, 100_000_000);
+            let _ = release_pool.spawn(async {}, CommandPri::Normal, 1, 99);
+        });
+        assert!(manager.consume_sql_class_cpu(1, 7, 8_000_001));
+        let kinds = [
+            ReadKind::Get,
+            ReadKind::BatchGet,
+            ReadKind::Scan,
+            ReadKind::ScanLock,
+            ReadKind::BatchGetCommand,
+        ];
+        let mut blocked = Vec::new();
+        let waker = futures::task::noop_waker();
+        let mut context = std::task::Context::from_waker(&waker);
+        for kind in kinds {
+            let mut future = request(&storage, kind, "batch");
+            assert!(
+                future.as_mut().poll(&mut context).is_pending(),
+                "{:?}",
+                kind
+            );
+            blocked.push(future);
+        }
+
+        // Completing every default-class read is a positive scheduling barrier
+        // behind the queued batch reads; no negative sleep assertion is needed.
+        let defaults = futures::future::try_join_all(
+            kinds
+                .iter()
+                .copied()
+                .map(|kind| request(&storage, kind, "")),
+        );
+        match block_on(futures::future::select(
+            defaults,
+            futures_timer::Delay::new(Duration::from_secs(5)),
+        )) {
+            futures::future::Either::Left((result, _)) => {
+                result.unwrap();
+            }
+            futures::future::Either::Right(_) => panic!("default-class reads did not complete"),
+        }
+        assert_eq!(*snapshot_groups.lock(), vec![String::new(); kinds.len()]);
+
+        // A live parent quota increase supplies child budget and all five
+        // original futures must now reach snapshots and finish successfully.
+        drop(release);
+        match block_on(futures::future::select(
+            futures::future::try_join_all(blocked),
+            futures_timer::Delay::new(Duration::from_secs(5)),
+        )) {
+            futures::future::Either::Left((result, _)) => {
+                result.unwrap();
+            }
+            futures::future::Either::Right(_) => {
+                panic!("class reads did not resume after quota update")
+            }
+        }
+        let groups = snapshot_groups.lock();
+        assert_eq!(groups.len(), kinds.len() * 2);
+        assert_eq!(
+            groups.iter().filter(|group| *group == "batch").count(),
+            kinds.len()
+        );
     }
 
     #[test]

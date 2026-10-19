@@ -573,6 +573,9 @@ Where it matters.
   validation instead of being treated as a refill-cadence optimization.
 - `enable-fair-allocation` is a legacy-throttle burst-share guard. It is not the
   read-pool keyspace fairness switch.
+- SQL-class CPU policies keep the configured keyspaces' coprocessor requests
+  local, including their default class. Remote workers do not yet share these
+  node-owned budgets; offloading would bypass their parent and class limits.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
@@ -981,10 +984,10 @@ Heuristics used.
 - Only batch normal priority GETs.
 - Batch size is capped by MAX_BATCH_GET_REQUEST_COUNT.
 - Batching depends on pool size and queue size.
-- Batches are always partitioned by keyspace. While load-based split is
-  enabled, they are also partitioned by Region so one shared read-pool future
-  has one Region CPU owner. The resulting resource tag carries every point key
-  in that Region batch and charges the future CPU once.
+- Batches are always partitioned by keyspace and resolved SQL class. With
+  load-based split enabled, they are also partitioned by Region so one shared
+  read-pool future has one Region CPU owner. The resulting resource tag carries
+  every point key in that Region batch and charges the future CPU once.
 
 Design rationale.
 - Batch GET only helps when enough requests are present.

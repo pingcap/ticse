@@ -8299,6 +8299,7 @@ dependencies = [
  "fs2",
  "futures-timer",
  "futures-util",
+ "hex 0.4.3",
  "http 0.2.9",
  "hyper 0.14.26",
  "kvengine",

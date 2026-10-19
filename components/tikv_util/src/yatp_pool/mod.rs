@@ -11,11 +11,12 @@ mod tokio_pool;
 use std::{
     array,
     cell::RefCell,
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, VecDeque},
+    convert::TryInto,
     mem::size_of,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant as StdInstant,
 };
@@ -53,10 +54,13 @@ use crate::{
 pub(crate) const TICK_INTERVAL: Duration = Duration::from_secs(1);
 const FAIR_CPU_CHECKPOINT_MIN_INTERVAL: Duration = Duration::from_millis(1);
 const TASK_METADATA_KEYSPACE_ID_LEN: usize = size_of::<u32>();
+const TASK_METADATA_WITH_SQL_CLASS_LEN: usize = 2 * size_of::<u32>();
 const TASK_METADATA_FLAG_FAIR_CPU_GATED: u8 = 0b0000_0001;
 const TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE: u8 = 0b0000_0010;
 const TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN: usize =
     size_of::<u32>() + size_of::<u8>() + size_of::<u8>() + size_of::<u64>();
+const TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN: usize =
+    TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN + size_of::<u32>();
 const DEFAULT_TASK_KEYSPACE_ID: u32 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +72,8 @@ pub struct FairCpuAdmissionMetadata {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskMetadata {
     pub keyspace_id: u32,
+    /// SQL workload class within the keyspace. Zero is the default class.
+    pub sql_class_id: u32,
     pub fair_cpu_admission: Option<FairCpuAdmissionMetadata>,
 }
 
@@ -88,7 +94,7 @@ fn decode_deadline(deadline_ns: u64) -> StdInstant {
 pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
     match meta.fair_cpu_admission {
         Some(fair_cpu_admission) => {
-            let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN);
+            let mut metadata = Vec::with_capacity(TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN);
             metadata.extend_from_slice(&meta.keyspace_id.to_be_bytes());
             let mut flags = TASK_METADATA_FLAG_FAIR_CPU_GATED;
             let deadline_ns = fair_cpu_admission.deadline.map_or(0, |deadline| {
@@ -98,49 +104,62 @@ pub fn set_task_meta(extras: &mut Extras, meta: &TaskMetadata) {
             metadata.push(flags);
             metadata.push(fair_cpu_admission.task_type);
             metadata.extend_from_slice(&deadline_ns.to_be_bytes());
+            metadata.extend_from_slice(&meta.sql_class_id.to_be_bytes());
             extras.set_metadata(metadata);
         }
-        None => extras.set_metadata(meta.keyspace_id.to_be_bytes().to_vec()),
+        None => {
+            let mut metadata = meta.keyspace_id.to_be_bytes().to_vec();
+            if meta.sql_class_id != 0 {
+                metadata.extend_from_slice(&meta.sql_class_id.to_be_bytes());
+            }
+            extras.set_metadata(metadata);
+        }
     }
 }
 
 fn task_metadata_from_metadata(metadata: &[u8]) -> TaskMetadata {
     let keyspace_id = if metadata.len() == TASK_METADATA_KEYSPACE_ID_LEN
+        || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_LEN
         || metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
+        || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN
     {
         u32::from_be_bytes([metadata[0], metadata[1], metadata[2], metadata[3]])
     } else {
         DEFAULT_TASK_KEYSPACE_ID
     };
-    let flags = if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN {
-        metadata[4]
-    } else {
-        0
-    };
+    let has_admission = metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN
+        || metadata.len() == TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN;
+    let flags = if has_admission { metadata[4] } else { 0 };
     let is_fair_cpu_gated = flags & TASK_METADATA_FLAG_FAIR_CPU_GATED != 0;
     let has_deadline = flags & TASK_METADATA_FLAG_FAIR_CPU_HAS_DEADLINE != 0;
-    let fair_cpu_admission =
-        if metadata.len() == TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN && is_fair_cpu_gated {
-            Some(FairCpuAdmissionMetadata {
-                task_type: metadata[5],
-                deadline: has_deadline.then(|| {
-                    decode_deadline(u64::from_be_bytes([
-                        metadata[6],
-                        metadata[7],
-                        metadata[8],
-                        metadata[9],
-                        metadata[10],
-                        metadata[11],
-                        metadata[12],
-                        metadata[13],
-                    ]))
-                }),
-            })
-        } else {
-            None
-        };
+    let fair_cpu_admission = if has_admission && is_fair_cpu_gated {
+        Some(FairCpuAdmissionMetadata {
+            task_type: metadata[5],
+            deadline: has_deadline.then(|| {
+                decode_deadline(u64::from_be_bytes([
+                    metadata[6],
+                    metadata[7],
+                    metadata[8],
+                    metadata[9],
+                    metadata[10],
+                    metadata[11],
+                    metadata[12],
+                    metadata[13],
+                ]))
+            }),
+        })
+    } else {
+        None
+    };
+    let sql_class_id = match metadata.len() {
+        TASK_METADATA_WITH_SQL_CLASS_LEN | TASK_METADATA_WITH_SQL_CLASS_ADMISSION_LEN => {
+            u32::from_be_bytes(metadata[metadata.len() - 4..].try_into().unwrap())
+        }
+        _ => 0,
+    };
     TaskMetadata {
         keyspace_id,
+        sql_class_id,
         fair_cpu_admission,
     }
 }
@@ -375,9 +394,23 @@ pub enum FairQueueAdmissionResult {
 pub trait FairQueueAdmissionController: Send + Sync + 'static {
     fn precheck(&self) -> FairQueueAdmissionResult;
 
+    /// Whether the keyspace needs SQL class subqueues. This startup-configured
+    /// choice must remain stable for the controller's lifetime.
+    fn has_class_limits(&self, _keyspace_id: u32) -> bool {
+        false
+    }
+
+    /// Checks one SQL class without blocking runnable siblings or keyspaces.
+    /// This check must not reserve tokens or wait; consumption is recorded by
+    /// the permit returned from `admit`.
+    fn precheck_class(&self, _keyspace_id: u32, _sql_class_id: u32) -> FairQueueAdmissionResult {
+        FairQueueAdmissionResult::Ready
+    }
+
     fn admit(
         &self,
         keyspace_id: u32,
+        sql_class_id: u32,
         task_type: u8,
         deadline: Option<StdInstant>,
     ) -> FairAdmitOutcome;
@@ -752,9 +785,11 @@ impl YatpTaskCell for KeyspaceFairTaskCell {
 ///
 /// The outer [`MultiGroupFairQueue`] decides which keyspace should run next by
 /// virtual time. Once a keyspace is selected, this inner queue chooses a task
-/// inside that keyspace using the configured policy. FIFO uses one queue and
-/// does not track query execution history. Yielded or woken tasks join its
-/// tail.
+/// inside that keyspace using the configured policy. For keyspaces with SQL
+/// class limits, each priority level has class subqueues so a throttled class
+/// does not hide runnable siblings. Other keyspaces retain a lock-free queue.
+/// FIFO selects the oldest eligible task and does not track query execution
+/// history. Yielded or woken tasks join its tail.
 ///
 /// With multilevel scheduling, tasks are assigned to levels by
 /// [`multilevel::TaskLevelManager`], using the same default thresholds as
@@ -762,8 +797,8 @@ impl YatpTaskCell for KeyspaceFairTaskCell {
 /// time, level 2 after 100ms, and a 10s elapsed-map cleanup interval. Pop
 /// selection follows the built-in queue's initial level preference: level 0 is
 /// selected with 80% probability, while the remaining levels are selected with
-/// a 4:1 chance ratio. If the selected level is empty, pop scans the following
-/// levels and returns the first available task.
+/// a 4:1 chance ratio. If the selected level has no eligible task, pop scans
+/// the following levels and returns the first available task.
 ///
 /// This is intentionally a lightweight group-local queue, not a full copy of
 /// YATP's built-in multilevel queue. It has no worker-local queues, and it does
@@ -775,7 +810,8 @@ impl YatpTaskCell for KeyspaceFairTaskCell {
 /// Concurrency follows the [`GroupInnerQueue`] contract: after `push` returns,
 /// the task is counted by `len` until it is popped. The count is used by the
 /// outer fair queue as a readiness hint for this keyspace, so queue operations
-/// should stay short and non-blocking.
+/// must not wait for admission. Each classified priority level serializes its
+/// short push/pop operations with a mutex.
 struct KeyspaceInnerQueue {
     /// Metric handles for the keyspace represented by this inner queue.
     metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
@@ -795,11 +831,197 @@ struct KeyspaceInnerQueue {
 }
 
 enum KeyspaceTaskQueues {
-    Fifo(SegQueue<KeyspaceFairTaskCell>),
+    Fifo(KeyspaceLevelQueue),
     Multilevel {
         level_manager: multilevel::TaskLevelManager,
-        levels: [SegQueue<KeyspaceFairTaskCell>; multilevel::LEVEL_NUM],
+        levels: [KeyspaceLevelQueue; multilevel::LEVEL_NUM],
     },
+}
+
+enum KeyspaceLevelQueue {
+    Legacy(SegQueue<KeyspaceFairTaskCell>),
+    Classified(SqlClassTaskQueues),
+}
+
+impl KeyspaceLevelQueue {
+    fn new(has_class_limits: bool) -> Self {
+        if has_class_limits {
+            Self::Classified(SqlClassTaskQueues::default())
+        } else {
+            Self::Legacy(SegQueue::new())
+        }
+    }
+
+    fn push(&self, task: KeyspaceFairTaskCell) {
+        match self {
+            Self::Legacy(queue) => queue.push(task),
+            Self::Classified(queue) => queue.push(task),
+        }
+    }
+
+    fn pop_ready(
+        &self,
+        keyspace_id: u32,
+        controller: Option<&dyn FairQueueAdmissionController>,
+        global_retry_at: Option<StdInstant>,
+        earliest_retry: &mut Option<StdInstant>,
+    ) -> Option<KeyspaceFairTaskCell> {
+        match self {
+            Self::Legacy(queue) => global_retry_at.is_none().then(|| queue.pop()).flatten(),
+            Self::Classified(queue) => {
+                queue.pop_ready(keyspace_id, controller, global_retry_at, earliest_retry)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Legacy(queue) => queue.is_empty(),
+            Self::Classified(queue) => queue.is_empty(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct SqlClassQueueKey {
+    sql_class_id: u32,
+    // Ungated cleanup tasks must remain runnable even when their class is
+    // exhausted. Separate queues also prevent a gated head from hiding them.
+    cpu_gated: bool,
+}
+
+struct SqlClassTask {
+    task: KeyspaceFairTaskCell,
+    sequence: u64,
+    deadline: Option<StdInstant>,
+}
+
+#[derive(Default)]
+struct SqlClassQueue {
+    tasks: VecDeque<SqlClassTask>,
+    // Only an expired deadline requires scanning past a blocked class head.
+    // Tracking the minimum avoids rescanning a long throttled queue on every
+    // dispatch, and wakes the scheduler even if the bucket refills much later.
+    deadlines: BTreeMap<StdInstant, usize>,
+}
+
+#[derive(Default)]
+struct SqlClassQueuesState {
+    // Reuse empty queues while their keyspace is active. SQL class IDs come
+    // from bounded configured policies, and keyspace cleanup drops this state.
+    classes: HashMap<SqlClassQueueKey, SqlClassQueue>,
+    next_sequence: u64,
+}
+
+/// One priority level, partitioned by SQL class. Selection preserves enqueue
+/// order across eligible classes; classes never gain independent outer shares.
+#[derive(Default)]
+struct SqlClassTaskQueues {
+    state: Mutex<SqlClassQueuesState>,
+}
+
+fn record_earliest_retry(earliest: &mut Option<StdInstant>, retry_at: StdInstant) {
+    *earliest = Some(earliest.map_or(retry_at, |previous| previous.min(retry_at)));
+}
+
+impl SqlClassTaskQueues {
+    fn push(&self, mut task: KeyspaceFairTaskCell) {
+        let metadata = task_metadata(&mut task.task_cell);
+        let key = SqlClassQueueKey {
+            sql_class_id: metadata.sql_class_id,
+            cpu_gated: metadata.fair_cpu_admission.is_some(),
+        };
+        let deadline = metadata.fair_cpu_admission.and_then(|meta| meta.deadline);
+        let mut state = self.state.lock();
+        let sequence = state.next_sequence;
+        state.next_sequence = state.next_sequence.wrapping_add(1);
+        let class = state.classes.entry(key).or_default();
+        if let Some(deadline) = deadline {
+            *class.deadlines.entry(deadline).or_default() += 1;
+        }
+        class.tasks.push_back(SqlClassTask {
+            task,
+            sequence,
+            deadline,
+        });
+    }
+
+    fn pop_ready(
+        &self,
+        keyspace_id: u32,
+        controller: Option<&dyn FairQueueAdmissionController>,
+        global_retry_at: Option<StdInstant>,
+        earliest_retry: &mut Option<StdInstant>,
+    ) -> Option<KeyspaceFairTaskCell> {
+        let mut state = self.state.lock();
+        let now = StdInstant::now();
+        let mut selected: Option<(SqlClassQueueKey, usize, u64)> = None;
+        for (key, class) in &state.classes {
+            if class.tasks.is_empty() {
+                continue;
+            }
+            let pending = global_retry_at.or_else(|| {
+                if !key.cpu_gated {
+                    return None;
+                }
+                controller.and_then(|controller| {
+                    match controller.precheck_class(keyspace_id, key.sql_class_id) {
+                        FairQueueAdmissionResult::Pending { retry_at } => Some(retry_at),
+                        FairQueueAdmissionResult::Ready | FairQueueAdmissionResult::Bypassed => {
+                            None
+                        }
+                    }
+                })
+            });
+            let index = if let Some(retry_at) = pending {
+                let first_deadline = class.deadlines.first_key_value().map(|(time, _)| *time);
+                if first_deadline.is_some_and(|deadline| deadline <= now) {
+                    // A later request can expire before the head. Dispatch it
+                    // once to finish its timeout without waiting for global,
+                    // parent, or child tokens.
+                    class
+                        .tasks
+                        .iter()
+                        .position(|task| task.deadline.is_some_and(|deadline| deadline <= now))
+                } else {
+                    record_earliest_retry(
+                        earliest_retry,
+                        first_deadline.map_or(retry_at, |deadline| deadline.min(retry_at)),
+                    );
+                    None
+                }
+            } else {
+                Some(0)
+            };
+            if let Some(index) = index {
+                let sequence = class.tasks[index].sequence;
+                if selected.is_none_or(|(_, _, previous)| sequence < previous) {
+                    selected = Some((*key, index, sequence));
+                }
+            }
+        }
+        let (key, index, _) = selected?;
+        let class = state.classes.get_mut(&key).unwrap();
+        let task = class.tasks.remove(index).unwrap();
+        if let Some(deadline) = task.deadline {
+            let count = class.deadlines.get_mut(&deadline).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                class.deadlines.remove(&deadline);
+            }
+        }
+        Some(task.task)
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.state
+            .lock()
+            .classes
+            .values()
+            .all(|class| class.tasks.is_empty())
+    }
 }
 
 impl KeyspaceInnerQueue {
@@ -807,6 +1029,7 @@ impl KeyspaceInnerQueue {
         metrics: Option<Arc<KeyspaceInnerMetricsHandle>>,
         fair_queue_popped_task_count: Arc<AtomicU64>,
         policy: KeyspaceQueuePolicy,
+        has_class_limits: bool,
         level_time_threshold: [Duration; multilevel::LEVEL_NUM - 1],
         cleanup_interval: Option<Duration>,
     ) -> Self {
@@ -816,13 +1039,15 @@ impl KeyspaceInnerQueue {
             task_slice_time_origin: StdInstant::now(),
             last_task_slice_pop_time_nanos: AtomicU64::new(0),
             queues: match policy {
-                KeyspaceQueuePolicy::Fifo => KeyspaceTaskQueues::Fifo(SegQueue::new()),
+                KeyspaceQueuePolicy::Fifo => {
+                    KeyspaceTaskQueues::Fifo(KeyspaceLevelQueue::new(has_class_limits))
+                }
                 KeyspaceQueuePolicy::Multilevel => KeyspaceTaskQueues::Multilevel {
                     level_manager: multilevel::TaskLevelManager::new(
                         level_time_threshold,
                         cleanup_interval,
                     ),
-                    levels: array::from_fn(|_| SegQueue::new()),
+                    levels: array::from_fn(|_| KeyspaceLevelQueue::new(has_class_limits)),
                 },
             },
             len: AtomicUsize::new(0),
@@ -853,12 +1078,36 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
     }
 
     fn pop(&self) -> Option<KeyspaceFairTaskCell> {
+        self.pop_ready(0, None, None, &mut None)
+    }
+
+    fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+}
+
+impl KeyspaceInnerQueue {
+    fn pop_ready(
+        &self,
+        keyspace_id: u32,
+        controller: Option<&dyn FairQueueAdmissionController>,
+        global_retry_at: Option<StdInstant>,
+        earliest_retry: &mut Option<StdInstant>,
+    ) -> Option<KeyspaceFairTaskCell> {
         let mut task_cell = match &self.queues {
-            KeyspaceTaskQueues::Fifo(queue) => queue.pop(),
+            KeyspaceTaskQueues::Fifo(queue) => {
+                queue.pop_ready(keyspace_id, controller, global_retry_at, earliest_retry)
+            }
             KeyspaceTaskQueues::Multilevel { levels, .. } => {
                 let expected_level = Self::next_level();
-                (expected_level..expected_level + multilevel::LEVEL_NUM)
-                    .find_map(|level| levels[level % multilevel::LEVEL_NUM].pop())
+                (expected_level..expected_level + multilevel::LEVEL_NUM).find_map(|level| {
+                    levels[level % multilevel::LEVEL_NUM].pop_ready(
+                        keyspace_id,
+                        controller,
+                        global_retry_at,
+                        earliest_retry,
+                    )
+                })
             }
         }?;
         self.len.fetch_sub(1, Ordering::AcqRel);
@@ -879,10 +1128,6 @@ impl GroupInnerQueue<KeyspaceFairTaskCell> for KeyspaceInnerQueue {
             }
         }
         Some(task_cell)
-    }
-
-    fn len(&self) -> usize {
-        self.len.load(Ordering::Acquire)
     }
 }
 
@@ -1240,6 +1485,12 @@ fn now_coarse_secs() -> u64 {
 /// refreshes group-count metrics and removes empty keyspaces that have been
 /// inactive for `MAX_KEYSPACE_INACTIVE_SECS`, with inactive cleanup
 /// additionally throttled by `KEYSPACE_FAIR_INACTIVE_CLEANUP_INTERVAL`.
+///
+/// SQL class queues track request deadlines and allow expired tasks to finish
+/// timeout cleanup even while global, parent, or child CPU admission is
+/// blocked. Callers must check the deadline before doing request work. Legacy
+/// queues do not track deadlines and keep waiting for the global gate to
+/// reopen.
 pub struct YatpKeyspaceFairQueue {
     /// Per-keyspace fair queue. Virtual time is measured in microseconds.
     inner: Arc<MultiGroupFairQueue<u32, KeyspaceFairTaskCell, KeyspaceInnerQueue>>,
@@ -1251,6 +1502,9 @@ pub struct YatpKeyspaceFairQueue {
     /// Last second when periodic queue maintenance was attempted.
     last_maintenance_secs: AtomicU64,
     admission_controller: Option<Arc<dyn FairQueueAdmissionController>>,
+    /// Keeps the global-pending fast path until a policy queue is created.
+    /// Remaining true after inactive cleanup only causes an extra scan.
+    has_created_classified_group: Arc<AtomicBool>,
     /// Last second when inactive-keyspace cleanup was attempted.
     last_inactive_cleanup_secs: AtomicU64,
 }
@@ -1270,6 +1524,9 @@ impl YatpKeyspaceFairQueue {
         let inner_keyspace_metrics = keyspace_metrics.clone();
         let fair_queue_popped_task_count = Arc::new(AtomicU64::new(0));
         let inner_fair_queue_popped_task_count = fair_queue_popped_task_count.clone();
+        let inner_admission_controller = admission_controller.clone();
+        let has_created_classified_group = Arc::new(AtomicBool::new(false));
+        let inner_has_created_classified_group = has_created_classified_group.clone();
         let now_secs = now_coarse_secs();
         Self {
             inner: Arc::new(MultiGroupFairQueue::new(
@@ -1279,10 +1536,17 @@ impl YatpKeyspaceFairQueue {
                     let metrics = inner_keyspace_metrics
                         .as_ref()
                         .map(|metrics| metrics.get_keyspace_metrics(keyspace_id));
+                    let has_class_limits = inner_admission_controller
+                        .as_ref()
+                        .is_some_and(|controller| controller.has_class_limits(keyspace_id));
+                    if has_class_limits {
+                        inner_has_created_classified_group.store(true, Ordering::Release);
+                    }
                     KeyspaceInnerQueue::new_with_config(
                         metrics,
                         inner_fair_queue_popped_task_count.clone(),
                         policy,
+                        has_class_limits,
                         cfg.get_level_time_threshold(),
                         cfg.get_cleanup_interval(),
                     )
@@ -1293,6 +1557,7 @@ impl YatpKeyspaceFairQueue {
             last_maintenance_secs: AtomicU64::new(now_secs),
             last_inactive_cleanup_secs: AtomicU64::new(now_secs),
             admission_controller,
+            has_created_classified_group,
         }
     }
 
@@ -1374,7 +1639,12 @@ impl YatpKeyspaceFairQueue {
         let Some((task_type, deadline)) = fair_cpu_metadata(task_cell) else {
             return;
         };
-        match controller.admit(metadata.keyspace_id, task_type, deadline) {
+        match controller.admit(
+            metadata.keyspace_id,
+            metadata.sql_class_id,
+            task_type,
+            deadline,
+        ) {
             FairAdmitOutcome::Admitted(permit) => install_fair_cpu_permit(permit),
             FairAdmitOutcome::Bypassed => {}
         }
@@ -1395,12 +1665,30 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
         if self.inner.is_empty() {
             return PopResult::Empty;
         }
-        if let Some(controller) = self.admission_controller.as_ref() {
-            if let FairQueueAdmissionResult::Pending { retry_at } = controller.precheck() {
+        let global_retry_at =
+            self.admission_controller
+                .as_ref()
+                .and_then(|controller| match controller.precheck() {
+                    FairQueueAdmissionResult::Pending { retry_at } => Some(retry_at),
+                    FairQueueAdmissionResult::Ready | FairQueueAdmissionResult::Bypassed => None,
+                });
+        if let Some(retry_at) = global_retry_at {
+            if !self.has_created_classified_group.load(Ordering::Acquire) {
                 return PopResult::Pending { retry_at };
             }
         }
-        match self.inner.pop() {
+        // Policy queues must still expose expired tasks and earlier deadlines
+        // while the global gate is closed. Non-expired tasks remain blocked.
+        let mut earliest_retry = global_retry_at;
+        let task = self.inner.pop_with(|keyspace_id, queue| {
+            queue.pop_ready(
+                keyspace_id,
+                self.admission_controller.as_deref(),
+                global_retry_at,
+                &mut earliest_retry,
+            )
+        });
+        match task {
             Some(task) => {
                 YatpDispatchContext::prepare(YatpDispatchPrepareContext {
                     fair_queue_waited_task_slices: task.current_pop_waits,
@@ -1417,7 +1705,10 @@ impl YatpTaskQueue<TaskCell> for YatpKeyspaceFairQueue {
                     from_local: false,
                 })
             }
-            None => PopResult::Empty,
+            None => match earliest_retry {
+                Some(retry_at) => PopResult::Pending { retry_at },
+                None => PopResult::Empty,
+            },
         }
     }
 
@@ -1484,6 +1775,7 @@ mod tests {
                 &mut extras,
                 &TaskMetadata {
                     keyspace_id,
+                    sql_class_id: 0,
                     fair_cpu_admission: None,
                 },
             );
@@ -1516,6 +1808,7 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id,
+                sql_class_id: 0,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type,
                     deadline: Some(StdInstant::now() + Duration::from_secs(5)),
@@ -1574,6 +1867,7 @@ mod tests {
             no_keyspace_inner_metrics(),
             new_test_fair_queue_popped_task_count(),
             KeyspaceQueuePolicy::default(),
+            false,
             cfg.get_level_time_threshold(),
             cfg.get_cleanup_interval(),
         )
@@ -1728,6 +2022,7 @@ mod tests {
         fn admit(
             &self,
             keyspace_id: u32,
+            _sql_class_id: u32,
             task_type: u8,
             _deadline: Option<StdInstant>,
         ) -> FairAdmitOutcome {
@@ -1762,6 +2057,7 @@ mod tests {
         fn admit(
             &self,
             _keyspace_id: u32,
+            _sql_class_id: u32,
             _task_type: u8,
             _deadline: Option<StdInstant>,
         ) -> FairAdmitOutcome {
@@ -1831,6 +2127,44 @@ mod tests {
     }
 
     #[test]
+    fn test_sql_class_cpu_checkpoint_and_tail_do_not_charge_twice() {
+        clear_stale_fair_cpu_permit();
+        let consumed_cpu_us = Arc::new(AtomicU64::new(0));
+        install_fair_cpu_permit(Box::new(TestFairCpuPermit {
+            consumed_cpu_us: consumed_cpu_us.clone(),
+            action: FairCpuBudgetAction::Continue,
+        }));
+        let guard = FairCpuGuard::new();
+
+        // Cross the checkpoint interval using measured CPU, so no wall-clock
+        // sleep or assumption about the thread's scheduling is needed.
+        burn_thread_cpu(Duration::from_millis(2));
+        assert_eq!(
+            fair_cpu_checkpoint(&mut LazyInstant::default()),
+            FairCpuBudgetAction::Continue,
+        );
+        let checkpoint_cpu_us = consumed_cpu_us.load(Ordering::SeqCst);
+        assert!(checkpoint_cpu_us > 0);
+        assert_eq!(
+            checkpoint_cpu_us,
+            FAIR_CPU_DISPATCH.with(|slot| slot.borrow().as_ref().unwrap().consumed_cpu_us),
+        );
+
+        // Tail settlement must add only the CPU since that checkpoint. Compare
+        // against the dispatch's exact sample instead of a timing tolerance.
+        burn_thread_cpu(Duration::from_micros(100));
+        settle_fair_cpu_tail();
+        let total_cpu_us =
+            FAIR_CPU_DISPATCH.with(|slot| slot.borrow().as_ref().unwrap().consumed_cpu_us);
+        assert!(total_cpu_us > checkpoint_cpu_us);
+        assert_eq!(consumed_cpu_us.load(Ordering::SeqCst), total_cpu_us);
+
+        drop(guard);
+        assert!(!has_fair_cpu_permit());
+        assert!(!is_fair_cpu_dispatch_active());
+    }
+
+    #[test]
     fn test_wall_reschedule_reconciles_dispatch_cpu() {
         let first_dispatch_cpu_us = Arc::new(AtomicU64::new(0));
         let controller = Arc::new(TestChargingAdmissionController {
@@ -1882,6 +2216,7 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id: 42,
+                sql_class_id: 0,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 7,
                     deadline: None,
@@ -1898,6 +2233,7 @@ mod tests {
             &mut competitor_extras,
             &TaskMetadata {
                 keyspace_id: 42,
+                sql_class_id: 0,
                 fair_cpu_admission: None,
             },
         );
@@ -2027,6 +2363,7 @@ mod tests {
             no_keyspace_inner_metrics(),
             new_test_fair_queue_popped_task_count(),
             KeyspaceQueuePolicy::default(),
+            false,
             level_time_threshold,
             None,
         ));
@@ -2046,6 +2383,7 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id: 42,
+                sql_class_id: 0,
                 fair_cpu_admission: None,
             },
         );
@@ -2058,6 +2396,7 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id: 44,
+                sql_class_id: 0,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 7,
                     deadline: Some(deadline),
@@ -2080,6 +2419,7 @@ mod tests {
             &mut extras,
             &TaskMetadata {
                 keyspace_id: 45,
+                sql_class_id: 0,
                 fair_cpu_admission: Some(FairCpuAdmissionMetadata {
                     task_type: 8,
                     deadline: None,
@@ -2095,6 +2435,415 @@ mod tests {
                 task_type: 8,
                 deadline: None,
             })
+        );
+    }
+
+    #[test]
+    fn test_sql_class_metadata_roundtrip_preserves_legacy_default() {
+        let mut extras = Extras::new_multilevel(1, None);
+        for admission in [
+            None,
+            Some(FairCpuAdmissionMetadata {
+                task_type: 1,
+                deadline: Some(StdInstant::now() + Duration::from_secs(5)),
+            }),
+        ] {
+            let expected = TaskMetadata {
+                keyspace_id: 42,
+                sql_class_id: 9,
+                fair_cpu_admission: admission,
+            };
+            set_task_meta(&mut extras, &expected);
+            assert_eq!(task_metadata_from_metadata(extras.metadata()), expected);
+        }
+
+        let legacy = &extras.metadata()[..TASK_METADATA_WITH_FAIR_CPU_ADMISSION_LEN];
+        let metadata = task_metadata_from_metadata(legacy);
+        assert_eq!(metadata.keyspace_id, 42);
+        assert_eq!(metadata.sql_class_id, 0);
+        assert!(metadata.fair_cpu_admission.is_some());
+    }
+
+    #[derive(Default)]
+    struct TestClassAdmissionController {
+        global_retry_at: Mutex<Option<StdInstant>>,
+        blocked: Mutex<HashMap<(u32, u32), StdInstant>>,
+        admits: Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl FairQueueAdmissionController for TestClassAdmissionController {
+        fn has_class_limits(&self, keyspace_id: u32) -> bool {
+            matches!(keyspace_id, 1 | 2)
+        }
+
+        fn precheck(&self) -> FairQueueAdmissionResult {
+            match *self.global_retry_at.lock().unwrap() {
+                Some(retry_at) => FairQueueAdmissionResult::Pending { retry_at },
+                None => FairQueueAdmissionResult::Ready,
+            }
+        }
+
+        fn precheck_class(&self, keyspace_id: u32, sql_class_id: u32) -> FairQueueAdmissionResult {
+            match self
+                .blocked
+                .lock()
+                .unwrap()
+                .get(&(keyspace_id, sql_class_id))
+            {
+                Some(retry_at) => FairQueueAdmissionResult::Pending {
+                    retry_at: *retry_at,
+                },
+                None => FairQueueAdmissionResult::Ready,
+            }
+        }
+
+        fn admit(
+            &self,
+            keyspace_id: u32,
+            sql_class_id: u32,
+            _task_type: u8,
+            _deadline: Option<StdInstant>,
+        ) -> FairAdmitOutcome {
+            self.admits
+                .lock()
+                .unwrap()
+                .push((keyspace_id, sql_class_id));
+            FairAdmitOutcome::Bypassed
+        }
+    }
+
+    fn new_class_task(
+        task_id: u64,
+        keyspace_id: u32,
+        sql_class_id: u32,
+        admission: Option<FairCpuAdmissionMetadata>,
+    ) -> TaskCell {
+        new_class_task_with_fixed_level(task_id, keyspace_id, sql_class_id, admission, None)
+    }
+
+    fn new_class_task_with_fixed_level(
+        task_id: u64,
+        keyspace_id: u32,
+        sql_class_id: u32,
+        admission: Option<FairCpuAdmissionMetadata>,
+        fixed_level: Option<u8>,
+    ) -> TaskCell {
+        let mut extras = Extras::new_multilevel(task_id, fixed_level);
+        set_task_meta(
+            &mut extras,
+            &TaskMetadata {
+                keyspace_id,
+                sql_class_id,
+                fair_cpu_admission: admission,
+            },
+        );
+        TaskCell::new(std::future::pending(), extras)
+    }
+
+    fn class_admission(deadline: Option<StdInstant>) -> Option<FairCpuAdmissionMetadata> {
+        Some(FairCpuAdmissionMetadata {
+            task_type: 1,
+            deadline,
+        })
+    }
+
+    #[test]
+    fn test_unconfigured_keyspace_keeps_fifo_without_class_admission() {
+        let controller = Arc::new(TestClassAdmissionController::default());
+        controller
+            .blocked
+            .lock()
+            .unwrap()
+            .insert((3, 7), StdInstant::now() + Duration::from_secs(60));
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller), KeyspaceQueuePolicy::Fifo);
+        queue.push(new_class_task(1, 3, 7, class_admission(None)));
+        queue.push(new_class_task(2, 3, 8, class_admission(None)));
+        assert_eq!(pop_task_id(&queue), 1);
+        assert_eq!(pop_task_id(&queue), 2);
+        assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_exhausted_sql_class_preserves_sibling_and_keyspace_progress() {
+        for policy in [KeyspaceQueuePolicy::Fifo, KeyspaceQueuePolicy::Multilevel] {
+            let controller = Arc::new(TestClassAdmissionController::default());
+            let retry_at = StdInstant::now() + Duration::from_secs(10);
+            controller.blocked.lock().unwrap().insert((1, 7), retry_at);
+            let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()), policy);
+
+            queue.push(new_class_task(1, 1, 7, class_admission(None)));
+            queue.push(new_class_task(2, 1, 8, class_admission(None)));
+            queue.push(new_class_task(3, 2, 7, class_admission(None)));
+            queue.get_fairness_recorder().increase_vt(2, 10);
+
+            assert_eq!(pop_task_id(&queue), 2);
+            assert_eq!(pop_task_id(&queue), 3);
+            assert_eq!(queue.inner.len(), 1);
+            assert!(
+                matches!(queue.pop(), PopResult::Pending { retry_at: actual } if actual == retry_at)
+            );
+            assert_eq!(
+                controller.admits.lock().unwrap().as_slice(),
+                &[(1, 8), (2, 7)]
+            );
+
+            controller.blocked.lock().unwrap().clear();
+            assert_eq!(pop_task_id(&queue), 1);
+            assert!(queue.pop().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_exhausted_sql_class_does_not_block_other_priority_levels() {
+        let controller = Arc::new(TestClassAdmissionController::default());
+        let retry_at = StdInstant::now() + Duration::from_secs(60);
+        controller.blocked.lock().unwrap().insert((1, 7), retry_at);
+        let queue = YatpKeyspaceFairQueue::new(
+            None,
+            Some(controller.clone()),
+            KeyspaceQueuePolicy::Multilevel,
+        );
+
+        // The exhausted class occupies both priority levels. The low-priority
+        // sibling must run regardless of the randomly preferred initial level.
+        for (task_id, class_id, level) in [(1, 7, 0), (2, 7, 2), (3, 8, 2)] {
+            queue.push(new_class_task_with_fixed_level(
+                task_id,
+                1,
+                class_id,
+                class_admission(None),
+                Some(level),
+            ));
+        }
+        assert_eq!(pop_task_id(&queue), 3);
+        assert_eq!(queue.inner.len(), 2);
+        assert!(
+            matches!(queue.pop(), PopResult::Pending { retry_at: actual } if actual == retry_at)
+        );
+
+        controller.blocked.lock().unwrap().clear();
+        let mut remaining = [pop_task_id(&queue), pop_task_id(&queue)];
+        remaining.sort_unstable();
+        assert_eq!(remaining, [1, 2]);
+        assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_sql_classes_preserve_fifo_and_do_not_add_outer_fair_shares() {
+        let queue = YatpKeyspaceFairQueue::new(
+            None,
+            Some(Arc::new(TestClassAdmissionController::default())),
+            KeyspaceQueuePolicy::Fifo,
+        );
+        for (task_id, class_id) in [(1, 7), (2, 8), (3, 7), (4, 0)] {
+            queue.push(new_class_task(task_id, 1, class_id, class_admission(None)));
+        }
+        queue.push(new_class_task(5, 2, 0, None));
+        assert_eq!(queue.inner.group_count(), 2);
+        queue.get_fairness_recorder().increase_vt(1, 10);
+        assert_eq!(pop_task_id(&queue), 5);
+        for expected in 1..=4 {
+            assert_eq!(pop_task_id(&queue), expected);
+        }
+    }
+
+    #[test]
+    fn test_sql_class_pending_returns_earliest_bucket_or_request_deadline() {
+        let controller = Arc::new(TestClassAdmissionController::default());
+        let now = StdInstant::now();
+        let first_refill = now + Duration::from_secs(20);
+        let second_refill = now + Duration::from_secs(10);
+        controller
+            .blocked
+            .lock()
+            .unwrap()
+            .extend([((1, 7), first_refill), ((2, 8), second_refill)]);
+        let queue = YatpKeyspaceFairQueue::new(None, Some(controller), KeyspaceQueuePolicy::Fifo);
+        queue.push(new_class_task(1, 1, 7, class_admission(None)));
+        queue.push(new_class_task(2, 2, 8, class_admission(None)));
+        assert!(
+            matches!(queue.pop(), PopResult::Pending { retry_at } if retry_at == second_refill)
+        );
+
+        let deadline = now + Duration::from_secs(5);
+        queue.push(new_class_task(3, 1, 7, class_admission(Some(deadline))));
+        assert!(matches!(queue.pop(), PopResult::Pending { retry_at } if retry_at == deadline));
+        assert_eq!(queue.inner.len(), 3);
+        queue.drain();
+        assert_eq!(queue.inner.len(), 0);
+        assert!(queue.pop().is_empty());
+    }
+
+    #[test]
+    fn test_sql_class_deadline_cleanup_bypasses_global_parent_and_child_gates() {
+        for policy in [KeyspaceQueuePolicy::Fifo, KeyspaceQueuePolicy::Multilevel] {
+            let controller = Arc::new(TestClassAdmissionController::default());
+            let now = StdInstant::now();
+            let global_retry_at = now + Duration::from_secs(60);
+            let deadline = now + Duration::from_secs(5);
+            *controller.global_retry_at.lock().unwrap() = Some(global_retry_at);
+            controller
+                .blocked
+                .lock()
+                .unwrap()
+                .extend([((1, 0), global_retry_at), ((1, 7), global_retry_at)]);
+            let queue = YatpKeyspaceFairQueue::new(None, Some(controller.clone()), policy);
+
+            // An expired request behind its blocked class head must be picked
+            // even when the parent and the node-global gate also have no CPU.
+            queue.push(new_class_task_with_fixed_level(
+                1,
+                1,
+                7,
+                class_admission(None),
+                Some(0),
+            ));
+            queue.push(new_class_task_with_fixed_level(
+                2,
+                1,
+                7,
+                class_admission(Some(now)),
+                Some(0),
+            ));
+            queue.push(new_class_task_with_fixed_level(
+                3,
+                1,
+                7,
+                class_admission(Some(deadline)),
+                Some(2),
+            ));
+            queue.push(new_class_task(4, 1, 0, class_admission(None)));
+            queue.push(new_class_task(5, 2, 0, class_admission(None)));
+            queue.push(new_class_task(6, 1, 0, None));
+            queue.push(new_class_task(7, 3, 0, class_admission(Some(now))));
+
+            assert_eq!(pop_task_id(&queue), 2);
+            // The lower priority deadline must wake the scheduler before the
+            // global refill. No sibling, ungated, or legacy task may escape it.
+            assert!(matches!(queue.pop(), PopResult::Pending { retry_at } if retry_at == deadline));
+            assert_eq!(controller.admits.lock().unwrap().as_slice(), &[(1, 7)]);
+            assert_eq!(queue.inner.len(), 6);
+            queue.drain();
+            assert!(queue.pop().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_sql_class_global_gate_keeps_legacy_pending_fast_path() {
+        let controller = Arc::new(TestClassAdmissionController::default());
+        let retry_at = StdInstant::now() + Duration::from_secs(60);
+        *controller.global_retry_at.lock().unwrap() = Some(retry_at);
+        let queue =
+            YatpKeyspaceFairQueue::new(None, Some(controller.clone()), KeyspaceQueuePolicy::Fifo);
+        queue.push(new_class_task(
+            1,
+            3,
+            0,
+            class_admission(Some(StdInstant::now())),
+        ));
+
+        assert!(!queue.has_created_classified_group.load(Ordering::Acquire));
+        assert!(
+            matches!(queue.pop(), PopResult::Pending { retry_at: actual } if actual == retry_at)
+        );
+        assert!(controller.admits.lock().unwrap().is_empty());
+        assert_eq!(queue.inner.len(), 1);
+        queue.drain();
+    }
+
+    #[test]
+    fn test_sql_class_limit_does_not_hide_ungated_or_expired_tasks() {
+        for policy in [KeyspaceQueuePolicy::Fifo, KeyspaceQueuePolicy::Multilevel] {
+            let controller = Arc::new(TestClassAdmissionController::default());
+            let now = StdInstant::now();
+            controller
+                .blocked
+                .lock()
+                .unwrap()
+                .insert((1, 0), now + Duration::from_secs(20));
+            let queue = YatpKeyspaceFairQueue::new(None, Some(controller), policy);
+            queue.push(new_class_task(1, 1, 0, class_admission(None)));
+            queue.push(new_class_task(2, 1, 0, None));
+            queue.push(new_class_task(3, 1, 0, class_admission(Some(now))));
+            queue.push(new_class_task(4, 1, 0, class_admission(Some(now))));
+
+            assert_eq!(pop_task_id(&queue), 2);
+            assert_eq!(pop_task_id(&queue), 3);
+            assert_eq!(pop_task_id(&queue), 4);
+            assert_eq!(queue.inner.len(), 1);
+            assert!(matches!(queue.pop(), PopResult::Pending { .. }));
+            queue.drain();
+            assert!(queue.pop().is_empty());
+        }
+    }
+
+    #[test]
+    fn test_sql_class_queue_concurrent_push_pop_preserves_blocked_tasks() {
+        const PRODUCERS: u64 = 4;
+        const TASKS_PER_PRODUCER: u64 = 64;
+        let controller = Arc::new(TestClassAdmissionController::default());
+        controller
+            .blocked
+            .lock()
+            .unwrap()
+            .insert((1, 7), StdInstant::now() + Duration::from_secs(60));
+        let queue = Arc::new(YatpKeyspaceFairQueue::new(
+            None,
+            Some(controller.clone()),
+            KeyspaceQueuePolicy::Fifo,
+        ));
+        let ready_count = Arc::new(AtomicU64::new(0));
+        let popped = Arc::new(Mutex::new(Vec::new()));
+        let mut threads = Vec::new();
+        for producer in 0..PRODUCERS {
+            let queue = queue.clone();
+            threads.push(std::thread::spawn(move || {
+                for index in 0..TASKS_PER_PRODUCER {
+                    let task_id = producer * TASKS_PER_PRODUCER + index;
+                    let class_id = if task_id.is_multiple_of(2) { 7 } else { 8 };
+                    queue.push(new_class_task(task_id, 1, class_id, class_admission(None)));
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let queue = queue.clone();
+            let ready_count = ready_count.clone();
+            let popped = popped.clone();
+            threads.push(std::thread::spawn(move || {
+                let deadline = StdInstant::now() + Duration::from_secs(5);
+                while ready_count.load(Ordering::Acquire) < PRODUCERS * TASKS_PER_PRODUCER / 2 {
+                    assert!(
+                        StdInstant::now() < deadline,
+                        "ready class stopped making progress"
+                    );
+                    match queue.pop() {
+                        PopResult::Ready(mut task) => {
+                            let task_id = task.task_cell.mut_extras().task_id();
+                            assert_eq!(task_id % 2, 1);
+                            popped.lock().unwrap().push(task_id);
+                            ready_count.fetch_add(1, Ordering::AcqRel);
+                        }
+                        PopResult::Empty | PopResult::Pending { .. } => std::thread::yield_now(),
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            queue.inner.len(),
+            (PRODUCERS * TASKS_PER_PRODUCER / 2) as usize
+        );
+        controller.blocked.lock().unwrap().clear();
+        while !queue.inner.is_empty() {
+            popped.lock().unwrap().push(pop_task_id(&queue));
+        }
+        let mut popped = popped.lock().unwrap();
+        popped.sort_unstable();
+        assert_eq!(
+            *popped,
+            (0..PRODUCERS * TASKS_PER_PRODUCER).collect::<Vec<_>>()
         );
     }
 
@@ -2552,6 +3301,7 @@ mod tests {
                 &mut extras,
                 &TaskMetadata {
                     keyspace_id: KEYSPACE_ID,
+                    sql_class_id: 0,
                     fair_cpu_admission: None,
                 },
             );
@@ -2677,6 +3427,7 @@ mod tests {
             None,
             new_test_fair_queue_popped_task_count(),
             KeyspaceQueuePolicy::Fifo,
+            false,
             [Duration::ZERO; 2],
             None,
         );
@@ -2705,6 +3456,7 @@ mod tests {
             None,
             new_test_fair_queue_popped_task_count(),
             KeyspaceQueuePolicy::Fifo,
+            false,
             [Duration::ZERO; 2],
             None,
         ));
