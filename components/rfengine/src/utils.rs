@@ -35,6 +35,8 @@ pub const RECOVERY_SNAPSHOT_ROOT_KEY_PREFIX: u8 = 11;
 /// Store-owned, irreversible requirement to resolve immutable DFS recovery
 /// keys.
 pub const IMMUTABLE_DFS_GC_REQUIRED_KEY: &[u8] = &[12];
+/// Immutable Full/LogOnly Store capability, owned by peer 0.
+pub const STORE_CAPABILITY_KEY: &[u8] = &[13];
 
 pub const LAST_WAL_CHUNK_SUFFIX: &str = ".last";
 

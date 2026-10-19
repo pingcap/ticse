@@ -135,6 +135,11 @@ impl RaftBatchSystem {
         }
     }
 
+    /// Returns the startup-fixed Store capability.
+    pub fn store_capability(&self) -> super::StoreCapability {
+        self.conf.value().store_capability
+    }
+
     pub fn router(&self) -> RaftRouter {
         self.router.clone()
     }
@@ -142,7 +147,7 @@ impl RaftBatchSystem {
     // TODO: reduce arguments
     pub fn spawn(
         &mut self,
-        meta: metapb::Store,
+        mut meta: metapb::Store,
         engines: Engines,
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
@@ -160,6 +165,8 @@ impl RaftBatchSystem {
         collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
+        self.store_capability().persist(&engines.raft)?;
+        self.store_capability().advertise(&mut meta)?;
         let cfg = self.conf.clone();
 
         let kvdb_dirs = engines.kv.db_dirs();
@@ -284,6 +291,7 @@ impl RaftBatchSystem {
             readers: store_meta.lock().unwrap().readers.clone(),
             router: self.router.clone(),
             cold_store_liveness,
+            store_capabilities: Arc::default(),
             trans,
             trans_idle,
             pd_scheduler,
@@ -1210,6 +1218,7 @@ pub(crate) struct GlobalContext {
     pub(crate) readers: Arc<papaya::HashMap<u64, Arc<ReadDelegate>>>,
     pub(crate) router: RaftRouter,
     pub(crate) cold_store_liveness: Arc<ColdStoreLiveness>,
+    pub(crate) store_capabilities: Arc<StoreCapabilityCache>,
     pub(crate) trans: Box<dyn Transport>,
     pub(crate) trans_idle: Box<dyn Transport>,
     pub(crate) pd_scheduler: Scheduler<PdTask>,

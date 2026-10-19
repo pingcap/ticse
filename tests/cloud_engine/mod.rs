@@ -36,6 +36,7 @@ mod ia_file;
 mod ingest;
 mod kvengine_online_config;
 mod load_data;
+mod log_store;
 mod major_compaction;
 mod merge;
 mod merged_engine;
