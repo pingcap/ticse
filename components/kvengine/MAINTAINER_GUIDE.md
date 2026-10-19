@@ -187,10 +187,9 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
+- Extra CF txn-status keys use TiKV-style descending timestamp encoding
   `raw_key + BigEndian(!start_ts)`.
-- Readers remain backward-compatible with the legacy `reverse_bits` format
-  for historical data written before the encoding switch.
+- Point reads use this encoding exclusively; there is no legacy-format fallback.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -265,6 +264,16 @@ Why:
 
 - Makes MVCC consistency independent of read/compaction order;
 - Lets non-managed CF participate in the same LSM structure.
+
+Lock removal order:
+
+- A commit or rollback writes its WRITE_CF or EXTRA_CF record and removes the
+  lock in the same batch. `Engine::write` applies WRITE_CF, then EXTRA_CF, then
+  LOCK_CF to the writable memtable (`MEM_TABLE_APPLY_CF_ORDER`).
+- Invariant: a reader that no longer sees a lock sees the record that resolved
+  it. Snapshots share the writable memtable with apply, so readers must also
+  check a key's lock before positioning or copying its WRITE_CF or EXTRA_CF
+  data (§8.7 capture, §9.4 range reuse).
 
 ### 6.2 Property Updates During Write
 
@@ -425,6 +434,12 @@ Why:
 - `SnapAccess` is the primary read facade for a shard snapshot.
 - Captures memtables, L0 tables, L1+ tables, and schema files.
 - Can be constructed from a ChangeSet (for remote coprocessor usage).
+- `SnapCtx::prepare_on_caller` polls remote file preparation on the caller's
+  scheduler while entering the DFS runtime for each poll. Otherwise preparation
+  runs on DFS tasks. A caller using this mode must drain started preparation
+  before releasing request memory and admission: txn-file loads and IA-meta
+  reads/writes use non-abortable `spawn_blocking` work. Segment prefetch is
+  caller-owned async IO and does not require that cancellation shield.
 
 ### 8.2 Read Timestamp Selection
 
@@ -478,7 +493,9 @@ Why:
 
 - Values may be stored as BlobRef in the main LSM.
 - Resolve BlobRef via (file id, offset).
-- Reads may prefetch blob data to reduce tail latency.
+- Reads may prefetch blob data to reduce tail latency. Prefetching reads
+  synchronously, so it is used only when every blob table is local; a snapshot
+  with async (IA) blob tables is async and resolves blobs with async reads.
 - Metadata-only probes such as `SnapAccess::has_newer` must not resolve BlobRef
   payloads. Coprocessor cache admission only needs to know whether a newer
   version exists and must not add object-store IO or failures for an invisible
@@ -528,6 +545,12 @@ Why:
   separate from memtables, so online snapshot metadata derives `TXN_FILE_REF`
   from the same captured `ShardData` and recovery reloads those lock files
   before lock resolution.
+  Capture copies LOCK_CF before WRITE_CF and EXTRA_CF (§6.1 lock removal
+  order); copying LOCK_CF last can drop both the lock and the record of a
+  commit that lands between the copies. It must not skip a memtable by its
+  length counter either: Crossbeam's counter is `Relaxed`, so a capture can
+  see LOCK_CF emptied by a commit yet a stale empty WRITE_CF. Only skiplist
+  traversal orders the copies.
   Restore insertion must preserve tombstones so an old immutable value cannot
   reappear. Reconstruction uses the default Crossbeam backend for every CF, so
   large captured values remain supported and all CFs retain one backend.
@@ -593,6 +616,23 @@ Why:
   by the number of stable levels plus one, instead of the number of memtables,
   L0s, and stable levels combined.
 
+### 9.4 Range Reuse
+
+- `Iterator::set_range` keeps the current cursor for a monotonic range only
+  when the writable memtable has no key of the iterator's CF in the new range.
+  Otherwise it seeks every source.
+
+Why:
+
+- A snapshot shares its writable memtable with the apply thread. A key inserted
+  behind a source cursor, or after the cursor reached EOF, is invisible to a
+  reused cursor.
+- Scanners validate a new range's locks before positioning WRITE_CF. A lock
+  resolved after the previous range positioned the cursor passes validation,
+  while its committed record can be behind the reused cursor. The record is
+  inserted before the lock is removed (§6.1), so the check sees it.
+- Immutable sources never change, so reusing their cursors stays exact.
+
 ## 10. LSM Layout And File Types
 
 ### 10.1 Levels And CF Layout
@@ -640,19 +680,24 @@ Why:
 
 Approximate range half-split selection uses only current WRITE SST metadata.
 It first chooses the middle distinct SST start key strictly inside the requested
-range. If none exists, it reads the current index of the overlapping loaded SST
-with the largest `kv_size` and chooses the middle block start key in the range.
-The fallback revalidates the cached keyspace ID against both outer range bounds
-before converting an inner candidate back to an outer key; ranges spanning
-multiple keyspaces are skipped because inner keys do not retain their source
-keyspace.
-The index load is cache-neutral on a miss and validates the footer section order
-against the current SST segment before allocating. SST indexes also require
-strictly increasing block keys before binary search. Related unloaded SSTs,
-including multi-CF L0 files whose CF is not recorded separately, index errors,
-or a range without an internal boundary produce no candidate; row data is never
-scanned. Auto-IA validates the same footer bounds before reading a property from
-a standalone SST metadata file.
+range. If none exists, it reads current indexes of overlapping loaded WRITE SSTs
+in descending `kv_size` order and returns the first in-span block start. Bound
+keys are skipped. Index loads are capped at 8 files and 512KiB of current-index
+bytes (footer size, counted before the load; failed loads still consume the
+budget). Exhausting the budget is counted separately from index-load errors and
+returns no in-span key so last-resort bucket fallback can still run. A failed
+index load is counted once per check (`kv_engine_half_split_index_error`),
+logged once, and does not abort the search or last-resort bucket fallback. The path revalidates the cached keyspace
+ID against both outer range bounds before converting an inner candidate back to
+an outer key; ranges spanning multiple keyspaces are skipped because inner keys
+do not retain their source keyspace. Related unloaded WRITE/L0 SSTs make the
+result incomplete, so this returns no key. Row data is never scanned.
+When load split has no usable bucket fallback, it can request a Region-wide
+SST/block key as a last resort. Hot-span keys retain priority. Both ranges use
+one metadata pass and a shared index budget; a loaded index is searched for
+both ranges without reading it twice. A remembered Region SST start avoids
+index reads outside the hot span. Unloaded WRITE/L0 metadata outside the span
+disables only the Region-wide fallback, not the hot-span search.
 
 ### 10.4 File Types
 
@@ -681,14 +726,46 @@ Why:
 
 ### 11.2 Blob Table Build
 
-- Blob tables are created during compaction or flush when values exceed size.
-- L0 and L1+ tables reference blob entries for large values.
-- Blob table size contributes to shard estimated size and GC decisions.
+- Blob storage is enabled per keyspace. Flush never builds blob tables; any
+  compaction writing WRITE_CF L1+ files (L0, L1+, major) separates values of at
+  least `min_blob_size` when its inputs hold at least `target_blob_table_size`
+  of them. Every flush and compaction records that size per WRITE_CF SST as
+  `blob_eligible_inline_size`; the compaction request carries `min_blob_size`
+  because remote compactors do not share the engine config. Tables without the
+  property fall back to a KV-size estimate, which nets small values against
+  large ones.
+- A WRITE_CF-only L0 holding that much large data is compacted instead of moved
+  down, because a move-down keeps its values inline.
+- L0 and L1+ compactions pass existing BlobRefs through; only major compaction
+  rewrites blob tables.
+- SST rotation counts the blob bytes an SST references, because split keys and
+  buckets are sampled at SST boundaries. For the same reason, the "too many
+  small L1 tables" rule of L0 compaction judges tables by that logical size.
+- A blob table can rotate between the versions of a key, unlike an SST, so a
+  key with a long history of large values cannot exceed the 4GiB blob format.
+- Compaction writes blob records with its checksum type; the blob footer records
+  it per file.
+- Every SST records `in_use_total_blob_size`, the stored bytes of all blob
+  references including old versions, for shard-level blob GC accounting.
+- Blob tables follow the shard storage class like L1+ WRITE_CF SSTs, including
+  auto IA by their `max_ts` (the newest value version) and reloads on storage
+  class changes. See [Blob Store](../../doc/features/blob_store.md#storage-class).
 
 Why:
 
 - Large values dominate compaction cost when embedded in SSTs;
 - Blob tables reduce write amplification and support tiering policies.
+
+### 11.3 Blob Table GC
+
+- Blob tables are reclaimed only by major compaction, which copies referenced
+  blobs into new tables, or inlines them when blob storage is disabled for the
+  keyspace (`refresh_shard_states` schedules it then).
+- The GC trigger weighs the blob garbage (stored bytes minus referenced bytes)
+  against the SST plus blob bytes the major rewrites, with an absolute garbage
+  floor, and counts only the shard's part of the SSTs and blob tables shared
+  after a split. It ranks below size-triggered compactions. See
+  [Blob Store](../../doc/features/blob_store.md#gc-blob).
 
 ## 12. ChangeSet: Deterministic Metadata Updates
 
@@ -1126,6 +1203,15 @@ Why:
   - L0 (PackedFile): comes from columnar L0 files → index quickly
   - L1 (PackedFile): merged from multiple FTS L0 files → read fewer files
   - L2 (DedicatedFile): target at single logical partition, optimize for read, use compaction similar as Tantivy (size tiered)
+- DedicatedFile IA sub-file boundaries use raw Tantivy component offsets.
+  `TermInfo` ranges are field-local: postings start after each field's 8-byte
+  header, while positions start at the field slice itself. Recover physical
+  field ranges from Tantivy's `SegmentReader::postings_field_range` and
+  `positions_field_range` before selecting term boundaries; fields without
+  positions contribute no position boundaries.
+  The range conversion and multi-field read-boundary tests in
+  [dedicated_file](src/table/fts/dedicated_file/) must be reviewed together when
+  changing the Tantivy file format.
 - Brute-force is used where index structures are not yet available.
 
 ### 20.2 Tracking And Watermarks
@@ -1303,7 +1389,11 @@ Cleanup rules that matter to correctness:
 - Merged-engine replay may pass a small skip list of child shard IDs whose
   rfstore metadata write was intentionally skipped; kvengine must not
   materialize those stale child shards during `Engine::split`.
-- New shards share parent files until initial flush completes.
+- Split children discard inherited data in metadata and live state only when
+  `is_one_or_multi_whole_keyspace_range` accepts the child range: both bounds
+  are exact transaction-keyspace prefixes with `start_id < end_id`, including
+  keyspace zero. A manual split can thus clear historical residue in one or
+  more whole keyspaces. Partial keys and unbounded ranges retain normal inheritance.
 - Split metadata must stay in exactly one encryption format per request.
   The code intentionally avoids mixing legacy-key and CMEK-metadata split
   payloads instead of building a combined compatibility bundle.
@@ -1379,6 +1469,9 @@ Why:
 - IA files keep only metadata locally; data blocks are fetched on demand.
 - IA files are built for SST, columnar, vector, blob, and FTS file types.
 - Segment offsets are used to align remote fetches to block boundaries.
+- Row-store IA size reports count SST and blob file bytes in the shard range,
+  using the existing half-file estimate for files crossing a boundary.
+  Logical KV bytes remain accounted through SST properties.
 
 Why:
 
@@ -1387,13 +1480,25 @@ Why:
 
 ### 23.3 IaAutoFile And Transitions
 
-- IaAutoFile can transition between storage classes based on rules.
+- IaAutoFile can transition between storage classes based on rules. L1+
+  WRITE_CF SSTs and blob tables are auto IA files.
 - Decision uses timestamps and configured transit rules.
 - Transition logic is designed to be safe for concurrent reads.
 
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
+- A non-zero disk cap enables IA. A zero memory cap bypasses the small queue
+  through the existing main-queue promotion path; remote reads still use the
+  existing temporary-memory admission budget. Small-queue enablement is fixed
+  at startup: online memory-cap updates cannot switch between zero and nonzero;
+  changing this state requires a restart.
+- Remote loads use FIFO admission independently of queue capacity. Refilling a
+  tracked main entry schedules persistence. Ordinary cache hits only update
+  already-tracked entries, even if they arrive before admission or after
+  eviction; admission and startup restoration own queue insertion. This avoids
+  duplicate saves when a hit races the original admission.
+- `IaConfig` defaults to a 90% disk cap; explicit caps remain unchanged.
 - `dynamic-capacity` preserves the original queue-capacity modes. When enabled,
   periodic IA data-size reports derive the main target from data size and
   `cache-cap-to-total-data-size-ratio`, then scale the small target
@@ -1401,26 +1506,28 @@ Why:
   configured memory and disk capacities as the queue targets. Cloud worker does
   not run the reporting task and therefore keeps its fixed startup caps.
 - Online memory cap, disk cap, `cache-cap-to-total-data-size-ratio`, and
-  `cache-capacity-shrink-step` updates publish one immutable desired
-  configuration snapshot. They do not immediately change live queue caps,
-  grow memory admission, schedule a trim, or persist the IA manifest. The
-  periodic data-size reporter loads one complete snapshot and is the sole
-  runtime writer that performs those effects. Multiple updates before a report
-  coalesce into the latest snapshot without a capacity-state mutex.
-- Manager options retain the original `IaCapacity`; creating the manager
-  resolves initial queue capacities and samples percentage disk limits after
-  creating the IA directories. The runtime snapshot retains only the raw disk
-  limit and last accepted physical capacity of the IA segment paths. Each cap
-  calculation resolves the limit from that snapshot, without a stored byte
-  limit to keep in sync. The existing rfstore storage-stats task samples the
-  IA paths and passes their physical total to the manager before reporting IA
-  data size. Online percentage updates use the cached total without filesystem
-  I/O and fail if no sample exists. Refresh and config publication retry against
-  the latest snapshot. Failed validation publishes nothing, and a completed
-  sample cannot restore
-  a replaced percentage setting. Absolute limits stay fixed; refresh still
-  caches their disk total for a later percentage update. Manual and memory-only
-  initialization does not opt into sampling.
+  `cache-capacity-shrink-step` updates write individual atomic fields in
+  `IaManagerOptions`. A report may observe a mixture of old and new fields;
+  subsequent reports pick up the remaining updates. The periodic data-size
+  reporter is the sole runtime writer of live caps, memory admission, trim
+  requests, and the IA manifest.
+- The options builder resolves `IaCapacity` into memory/disk limits and store
+  paths without filesystem IO. Disk percentages remain unresolved in options;
+  online validation does not depend on a disk sample. The existing rfstore
+  storage-stats task passes physical total, available bytes, and IA data size
+  into one reconciliation call. Failed sampling or invalid percentage-budget
+  calculation leaves live capacities unchanged; no old sample is retained.
+- Percentage disk caps initially use `ratio * total`. Queue restoration runs
+  in the background. Only dynamic managers with a restored queue subtract
+  estimated non-IA usage, using
+  `max(0, ratio * total - max(0, total - available - cache))`. Cache size comes
+  from the main queue's shared byte counter. Before restoration, and whenever
+  dynamic capacity is disabled, reports keep using `ratio * total`. Absolute
+  caps remain IA-only byte limits and require no startup disk sample.
+  Asynchronous file IO and gradual shrink make the dynamic percentage limit a
+  best-effort watermark. Zero disk budget preserves the memory queue for remote
+  reads. Promotion skips writes for in-memory segments larger than the live
+  main-queue capacity; already-stored segments still enter the queue for trimming.
 - Capacity growth reaches the latest target in one report. Capacity shrink
   moves the main live cap toward the latest target by at most
   `cache-capacity-shrink-step` per report; the default is `4GiB`. The small
@@ -1433,12 +1540,12 @@ Why:
   Startup and online updates both reject non-finite or negative ratios. Online
   ratio updates are retained but remain inert while `dynamic-capacity` is
   disabled.
-- Online memory-cap updates must be at least `64 * segment-size`, matching the
-  dynamic small-queue floor. Startup keeps the existing behavior, and a
+- Online memory-cap updates must be zero or at least `64 * segment-size`,
+  matching the dynamic small-queue floor. Startup keeps the existing behavior; a
   disk-only update does not revalidate an unchanged memory cap.
 - Online cap updates require IA to be enabled at startup; they cannot enable a
   disabled IA manager.
-- A new remote segment larger than the live small queue is rejected before
+- With the small queue enabled, a larger new remote segment is rejected before
   its remote read starts. A read that already passed this check is allowed to
   finish across an applied online shrink; S3-FIFO then trims it against the new
   live cap. Existing and restart-restored main-store segments remain readable
@@ -1449,7 +1556,13 @@ Why:
   loading and trigger eviction even when the small queue is full. Admission
   grows when the periodic reporter applies a memory-cap increase but remains
   at its high-water mark after decreases; active S3-FIFO trimming enforces the
-  lower live cache cap without revoking in-use permits.
+  lower live cache cap without revoking in-use permits. Pending disk writes
+  retain their memory permits until IO finishes, even after FIFO eviction.
+- Dropping a DFS segment-read waiter requests cancellation of its spawned
+  download. The task owns its concurrency permits, memory reservation and IO
+  charge until it actually stops. Successful reads commit the charge. Failed or
+  cancelled reads refund it. Completed results carry the memory permit with
+  the bytes until cache admission or drop, even if cancellation races completion.
 - IA remote reads and local segment-cache writes have independent byte-rate
   limiters. They protect object storage and local disk without throttling
   non-IA DFS loads. In TiKV server, these two limiter fields are online
@@ -1489,14 +1602,14 @@ Why:
 Why:
 
 - Segment-level caching enables consistent performance without keeping full files locally.
-- Explicit runtime ownership avoids hidden ambient-runtime requirements while
-  keeping caller-side work and existing child-task lifecycle semantics on their
-  intended executors.
+- Explicit runtime ownership keeps caller-side work executor-neutral and puts
+  DFS tasks on the runtime they require.
 
 ### 23.5 Storage Class Updates
 
 - Storage class changes are applied via a ChangeSet with `STORAGE_CLASS_KEY`.
-- ChangeSet can include reloaded L1+ tables with updated storage class.
+- ChangeSet can include reloaded L1+ WRITE_CF tables and blob tables with
+  updated storage class.
 - If the new spec is unspecified, the property is cleared and only reloads
   are applied.
 
@@ -1630,8 +1743,11 @@ Why:
 
 ### 25.3 Low Space Threshold
 
-- Engine tracks available space and can reject operations
-  when below the threshold.
+- Ingest and restore admission require available space below both the configured
+  threshold (default 10%) and `storage.low-space-threshold-max` (default 200 GiB).
+  Local and follower checks share the same strict comparison; percentage
+  thresholds use the latest reported capacity so
+  online disk expansion does not leave a startup-sized threshold behind.
 - Engine also exposes `is_critical_low_space()` for the fixed 5% guard used by
   automatic GC compaction; it reads capacity from `tikv_util::sys::disk` and
   uses the engine's latest available-space snapshot.
@@ -1645,6 +1761,11 @@ Why:
   Quick-cache probes increment lookup once, backing initialization increments
   miss once, and disabled caches increment neither, so interval deltas preserve
   `0 <= miss <= lookup`.
+- Detailed Top SQL I/O metering counts backing data-block, filter, and index
+  loads within resource-tag boundaries. The request-scoped thread-local counter
+  is active only while detailed I/O collection is enabled, includes uncached
+  (`BlockCache::None`) loads, and excludes untagged background I/O. Existing
+  cache lookup/miss metrics keep their Quick-cache-only semantics.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - `kv_engine_dfs_s3_error_total` counts S3 dispatch errors rejected by the

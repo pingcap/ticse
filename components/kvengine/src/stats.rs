@@ -585,10 +585,10 @@ impl super::Engine {
     ) -> crate::Result<Vec<super::ColumnarIndexStats>> {
         let mut res_map = super::ColumnarIndexStatsByTableIndex::default();
         if let Some(shard_ids) = self.get_keyspace_shards(keyspace_id) {
-            for shard_id in shard_ids.iter() {
-                if let Some(shard) = self.get_shard(*shard_id) {
+            for shard_id in shard_ids {
+                if let Some(shard) = self.get_shard(shard_id) {
                     if shard.is_active() {
-                        set_current_region(*shard_id);
+                        set_current_region(shard_id);
                         res_map.merge_from(shard.collect_columnar_index_stats()?);
                     }
                 }
@@ -1094,11 +1094,15 @@ impl super::Shard {
         let pending_ops = self.pending_ops.read().unwrap().clone();
         let shard_bound = self.data_bound();
         for v in data.blob_tbl_map.values() {
-            if shard_bound.contains_bound(v.data_bound()) {
-                blob_table_size += v.size();
+            let size = if shard_bound.contains_bound(v.data_bound()) {
+                v.size()
             } else {
-                blob_table_size += v.size() / 2;
                 shared_blob_tables += 1;
+                v.size() / 2
+            };
+            blob_table_size += size;
+            if v.is_storage_class_ia() && shard_bound.overlap_bound(v.data_bound()) {
+                ia_stats.data_size += size;
             }
         }
         total_blob_size += blob_table_size;

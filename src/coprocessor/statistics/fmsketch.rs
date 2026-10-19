@@ -89,6 +89,26 @@ impl FmSketch {
             self.mask = mask;
         }
     }
+
+    /// Merges `other` into `self` so the result estimates the distinct count
+    /// of the union. `self.max_size` remains the bound; `other` is expected
+    /// to share it.
+    pub fn merge(&mut self, other: &FmSketch) {
+        // A sketch at mask `m` holds exactly the seen hashes with `h & m == 0`,
+        // so the union is representable only at the coarser (larger) mask:
+        // adopt it and drop the hashes it excludes first, then insert the
+        // rest through `insert_hash_value`, which escalates the mask again if
+        // `max_size` is exceeded. Mirrors TiDB's `FMSketch.MergeFMSketch`:
+        // https://github.com/pingcap/tidb/blob/master/pkg/statistics/fmsketch.go
+        if self.mask < other.mask {
+            self.mask = other.mask;
+            let mask = self.mask;
+            self.hash_set.retain(|&x| x & mask == 0);
+        }
+        for hash in &other.hash_set {
+            self.insert_hash_value(*hash);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -185,5 +205,26 @@ mod tests {
         assert_eq!(sketch.hash_set.len(), max_size);
         sketch.insert_hash_value(4);
         assert_eq!(sketch.hash_set.len(), max_size);
+    }
+
+    #[test]
+    fn test_merge_adopts_higher_mask_and_preserves_bounds() {
+        let mut receiver = FmSketch::new(2);
+        receiver.mask = 1;
+        receiver.hash_set.insert(4);
+        let mut source = FmSketch::new(2);
+        source.mask = 3;
+        source.hash_set.extend([8, 12]);
+
+        receiver.merge(&source);
+
+        assert!(receiver.mask >= source.mask);
+        assert!(receiver.hash_set.len() <= receiver.max_size);
+        assert!(
+            receiver
+                .hash_set
+                .iter()
+                .all(|hash| hash & receiver.mask == 0)
+        );
     }
 }

@@ -28,19 +28,6 @@ shared-max-replicas = 64
 shared-scale-up-tasks-per-pod = 16
 shared-max-tasks-per-pod = 24
 shared-idle-pod-expire-sec = 600
-
-[worker-scaler.shared-sts-config]
-# Optional dedicated sts config for ldw-shared.
-# If not set (or invalid), worker-scaler uses built-in shared defaults.
-# request-cpu = 4
-# limit-cpu = 4
-# worker-num = 1
-# storage-size-gb = 64
-# request-memory = 15
-# limit-memory = 15
-# node-group = ""
-# node-selector-key = ""
-# node-selector-value = ""
 ```
 
 - The `run` option runs the Worker-Scaler within a `tikv-worker` process.
@@ -59,7 +46,6 @@ shared-idle-pod-expire-sec = 600
 - The `shared-scale-up-tasks-per-pod` controls when a pod triggers shared pool scale-up.
 - The `shared-max-tasks-per-pod` is the soft cap for concurrently running tasks per shared pod.
 - The `shared-idle-pod-expire-sec` controls how long an idle shared pod must stay idle before it can be scaled down.
-- The `shared-sts-config` provides a dedicated StatefulSet spec for `ldw-shared`; if omitted (or invalid), the scaler falls back to built-in shared defaults (`request-cpu=4`, `limit-cpu=4`, `request-memory=15Gi`, `limit-memory=15Gi`, `storage-size-gb=64`, `worker-num=1`).
 
 ## Implementation
 
@@ -82,6 +68,15 @@ The worker-scaler periodically checks the per-task `load-data-worker` pods, if t
 delete the stateful-set and the pvc. The shared pool is scaled up and down independently based on its aggregated load.
 
 ### Shared pool scaling behavior
+
+The deployment system (aws-shared-cd) must provision the shared StatefulSet
+(`shared-pool-name`) and its headless Service before starting `tikv-api`. It owns
+images, pod resources, placement, environment variables and PVC templates. Import
+existing shared resources into deployment state before upgrading CSE; the scaler
+returns a Kubernetes error if either resource is missing and never creates them.
+`shared-sts-config` is no longer used; configure the shared pod spec in deployment.
+The deployment must leave replicas to the scaler, which writes only the StatefulSet
+`scale` subresource. Dedicated task workers still use `template-sts-name`.
 
 The shared pool is a StatefulSet (`shared-pool-name`) with a headless Service. Each task is pinned to a
 specific shared pod so task state stays consistent across requests.

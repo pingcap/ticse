@@ -1,6 +1,7 @@
 // Copyright 2024 PingCAP, Inc.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     convert::TryFrom,
     fmt, fs,
@@ -28,7 +29,9 @@ use crate::{
             FileSegmentIdent, FileSegmentPosition, SegmentHandle, TABLE_META_LOCAL_FILE_SUFFIX,
         },
     },
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC},
+    metrics::{
+        ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER, ENGINE_IA_SYNC_READ_COUNTER, PREPARE_COUNTER_VEC,
+    },
     new_blob_filename, new_columnar_filename, new_fts_dedicated_filename, new_fts_packed_filename,
     new_sst_filename, new_vector_index_filename,
     table::{
@@ -37,11 +40,25 @@ use crate::{
         columnar::{ColumnarFileFooter, TableMeta, TableOffsets},
         file::{File, FileMmapGuard, InMemFile, MmapData},
         search, sstable,
-        sstable::{Index, SsTable},
+        sstable::SsTable,
         tiny_meta::{SstTinyMeta, TypedTinyMeta},
         vector_index::VectorIndexFileFooter,
     },
 };
+
+thread_local! {
+    static COP_WORKER_KEYSPACE: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// Identifies synchronous IA fallbacks during one cop-worker execution poll.
+/// The context is restored on return or unwind and must not span an await.
+pub fn with_cop_worker_read_context<T>(keyspace_id: u32, poll: impl FnOnce() -> T) -> T {
+    let previous = COP_WORKER_KEYSPACE.replace(Some(keyspace_id));
+    tikv_util::defer! {
+        COP_WORKER_KEYSPACE.set(previous)
+    }
+    poll()
+}
 
 #[derive(Clone)]
 pub struct IaFile {
@@ -431,6 +448,7 @@ impl IaFile {
 
         let meta_size = table_meta_file.size();
         let table_meta_off = footer.index_offset as u64;
+        footer.validate(table_meta_off + meta_size)?;
         let segment_size = mgr.segment_size() as u64;
         let mut f = Self {
             id,
@@ -445,7 +463,7 @@ impl IaFile {
 
         let table_offsets_data = f.read_table_meta(table_meta_off, footer.index_len())?;
         let mut builder = SegmentOffsetsBuilder::new(segment_size);
-        let index = Index::new_for_blob(table_offsets_data)?;
+        let index = BlobTable::parse_index(&footer, table_offsets_data)?;
         for pos in 0..index.num_blocks() {
             builder.push_block_off(index.get_block_addr_for_blob(pos) as u64);
         }
@@ -642,6 +660,17 @@ impl File for IaFile {
     }
 
     fn read(&self, off: u64, length: usize) -> Result<Bytes> {
+        let cop_worker_keyspace = COP_WORKER_KEYSPACE.get();
+        if let Some(keyspace_id) = cop_worker_keyspace {
+            // Count before blocking so a stuck fallback remains observable.
+            // Keep keyspace in the log instead of an unbounded metric label.
+            ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.inc();
+            let bt = backtrace::Backtrace::new();
+            warn!("sync IA read on cop-worker";
+                "keyspace_id" => keyspace_id, "file_id" => self.id,
+                "offset" => off, "length" => length, "bt" => ?bt);
+        }
+        fail::fail_point!("ia_file_sync_read");
         let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
         let this = self.clone();
         let res = tokio::task::block_in_place(move || {
@@ -659,8 +688,10 @@ impl File for IaFile {
         .expect("timeout");
 
         ENGINE_IA_SYNC_READ_COUNTER.inc();
-        let bt = backtrace::Backtrace::new();
-        warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
+        if cop_worker_keyspace.is_none() {
+            let bt = backtrace::Backtrace::new();
+            warn!("sync read IA file"; "id" => self.id(), "off" => off, "len" => length, "bt" => ?bt);
+        }
         res
     }
 
@@ -1045,6 +1076,51 @@ impl IaFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sync_read_counter_only_counts_cop_worker_context() {
+        use crate::{
+            dfs::InMemFs,
+            ia::util::{IaCapacity, IaManagerOptionsBuilder},
+        };
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::MemoryCap(1024.into()))
+            .segment_size(64)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(
+            options,
+            Arc::new(InMemFs::new()),
+            None,
+            runtime.handle().clone().into(),
+        )
+        .unwrap();
+        let file = IaFile {
+            id: 1,
+            size: 4,
+            ftype: FileType::Sst,
+            table_meta_off: 0,
+            segment_offsets: vec![0, 4],
+            table_meta_file: Arc::new(InMemFile::new(1, Bytes::from_static(b"meta"))),
+            mgr,
+            from_ia_region: true,
+        };
+        let before = ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get();
+        with_cop_worker_read_context(42, || {
+            assert_eq!(file.read(0, 4).unwrap().as_ref(), b"meta");
+        });
+        assert_eq!(ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(), before + 1);
+        // A later background or OFF read on the same thread is not attributed
+        // to the fair pool. Returning from the poll must restore its context.
+        assert_eq!(file.read(0, 4).unwrap().as_ref(), b"meta");
+        assert_eq!(ENGINE_IA_COP_WORKER_SYNC_READ_COUNTER.get(), before + 1);
+    }
 
     #[test]
     fn test_align_to_segment() {

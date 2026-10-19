@@ -696,6 +696,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx: IaCtx::Disabled(kvengine.transition_limiter()),
         prepare_type: PrepareType::All,
+        prepare_on_caller: false,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
@@ -1591,6 +1592,7 @@ fn test_columnar_ia_file() {
         txn_chunk_manager: kvengine.get_txn_chunk_manager(),
         ia_ctx,
         prepare_type: PrepareType::All,
+        prepare_on_caller: false,
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
@@ -1753,6 +1755,62 @@ fn test_columnar_destroy_range() {
         },
         10,
         || "failed to clear unconverted l0".to_string(),
+    );
+}
+
+#[test]
+fn test_empty_whole_keyspace_clears_stale_schema_automatic() {
+    let node_id = alloc_node_id();
+    let cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.raft_store.pd_heartbeat_tick_interval = ReadableDuration::secs(2);
+    });
+    let mut client = cluster.new_client();
+    let keyspace_id = 100;
+    let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    client.split(&start);
+    client.split(&end);
+    let shard_id = client.get_region_id(&start);
+    let engine = cluster.get_kvengine(node_id);
+    let dfs = cluster.get_dfs().unwrap();
+    let schema_file_id = 100;
+    let schema_data = build_schema_file(keyspace_id, 10, build_schemas(vec![1]), 0);
+    dfs.get_runtime()
+        .block_on(dfs.create(
+            schema_file_id,
+            schema_data.into(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+
+    // Install stale schema on an empty whole-keyspace shard without deleting data.
+    must_wait(
+        || engine.get_shard(shard_id).unwrap().get_initial_flushed(),
+        10,
+        || "whole-keyspace shard did not finish initial flush".to_string(),
+    );
+    dfs.get_runtime().block_on(send_schema_file_request(
+        &cluster.status_addr(node_id),
+        keyspace_id,
+        schema_file_id,
+    ));
+    must_wait(
+        || {
+            engine
+                .get_shard(shard_id)
+                .unwrap()
+                .get_schema_file()
+                .is_some()
+        },
+        1,
+        || "stale schema was not installed".to_string(),
+    );
+    must_wait(
+        || {
+            let shard = engine.get_shard(shard_id).unwrap();
+            shard.is_empty_whole_keyspace_range() && shard.get_schema_file().is_none()
+        },
+        10,
+        || "periodic cleanup did not clear an empty whole keyspace".to_string(),
     );
 }
 

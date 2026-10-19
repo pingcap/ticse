@@ -30,6 +30,9 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        bypass_resolved,
+        readthrough,
+        readthrough_used,
     }
 
     pub struct GcKeysCounterVec: LocalIntCounter {

@@ -196,6 +196,13 @@ Read pool selection.
   the keyspace fair queue; gRPC request decoding and response encoding remain
   on the gRPC side.
 
+Write scheduler selection.
+- `storage.scheduler-keyspace-fairness.enabled` requires a separated YATP pool.
+  It is startup-only and default off. The server passes the write fairness
+  policy into `SchedPool::new_yatp`; read CPU gates and read-pool task limits
+  are not attached to this pool. See the
+  [write scheduler contract](../../doc/features/scheduler-keyspace-fairness.md).
+
 Design rationale.
 - Keep admin and debug work off the data plane.
 - Avoid blocking gRPC threads with heavy IO.
@@ -376,6 +383,9 @@ Key wiring steps.
 - Create Storage backed by RaftKv and ConcurrencyManager.
 - Register ReplicaReadLockChecker in CoprocessorHost.
 - Create coprocessor Endpoint and configure remote execution settings.
+- Share StorageRuntimeConfig's lock-hint policy with the Endpoint so online
+  origin-policy changes atomically affect both entry points. Filter hints before
+  memory-lock checks and forwarding; retain each request's initial decision.
 - Create Server with gRPC environment, transport, and read pool.
 - Initialize SstImporter and set compression types for CFs.
 - Start Node with transports, store meta, and importer.
@@ -761,12 +771,9 @@ This transport is implemented by `RaftClient` and `ServerTransport`.
 It forwards `send`, `need_flush`, and `flush` to `RaftClient`.
 rfstore owns a boxed Transport and calls these methods.
 
-Two transports are created.
-- `trans` for normal traffic.
-- `trans_idle` for idle or lower priority traffic.
-
-The separation helps rfstore differentiate workloads.
-It also provides independent RaftClient instances for scheduling.
+One transport is shared by the main, auxiliary, and IO workers through
+cloned `ServerTransport` handles. All peers use the same `RaftClient` batching
+and connection management, including Cold heartbeat traffic.
 
 ### Address resolver
 `PdStoreAddrResolver` resolves store ids to addresses using PD.
@@ -1129,6 +1136,12 @@ Cluster and region operations.
 Storage engine operations.
 - `/rfengine/backup` captures a regular lightweight-backup WAL boundary; the
   DFS worker must already be enabled and healthy.
+- `/encryption/sync-latest` structurally validates and resolves the candidate
+  current data key on the handling Region leader before proposing the metadata
+  through Raft. Cloud/KMS request failures return HTTP 503 without proposing a
+  change and receive bounded rollout retries. They also remain in master-key
+  cache backoff so a keyspace can recover without a process restart. An
+  already-synced request remains an idempotent no-op.
 - `/rfengine/track_wal_progress` reports async WAL progress.
 - `GET /rfengine/dfs_worker` reports runtime `enabled`, `running`, and
   `healthy`. Runtime enable and disable use `POST /config` with the
@@ -1257,6 +1270,28 @@ Design note.
 ## Observability and metrics
 Observability is built into each layer.
 cloud_server emits metrics and logs for critical paths.
+
+### Cloud volume capacity observation
+
+The default-on, restart-only observer maps DATA/Raft paths to devices, queries the
+selected cloud provider, and publishes capacity and specification-change facts.
+It has no limiter dependency; instance budgets and cross-volume coordination
+remain outside its scope. See [the observer](src/io_capacity.rs) and
+[provider contracts](../cloud/src/io_capacity.rs).
+Cloud workers reuse this observer for their local `data_dir`, without Raft paths.
+
+- Match volumes through unique stable serials/IDs. Missing or ambiguous mappings
+  prevent snapshot replacement; kernel device names are not authoritative.
+- Normalize kernel-declared partitions to their parent disk before reading serials
+  and merging roles. Keep the original filesystem `st_dev`; do not traverse stacked devices.
+- Modification-query failure preserves newly fetched capacity, clears old
+  transition facts, and publishes modification state as `unknown`. The round
+  stays partial; the last-success timestamp advances only for a complete round.
+- Keep provider semantics: AWS reports original/target capacity; Aliyun reports
+  processing state only. Unknown dimensions stay absent and burst stays separate
+  from sustained capacity.
+- Query stages have bounded timeouts. The observer owns outcome metrics and
+  refresh/backoff scheduling; detailed errors stay in logs.
 
 Key metric groups.
 - Shared `tikv_server_is_busy_total{type}` counts busy responses constructed for clients

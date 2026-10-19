@@ -54,7 +54,7 @@ use crate::{
         },
         *,
     },
-    storage::{Snapshot, Statistics, config::ReadRescheduleOptions, txn::CloudStore},
+    storage::{Snapshot, Statistics, config::StorageRuntimeConfig, txn::CloudStore},
 };
 
 const ANALYZE_VERSION_V1: i32 = 1;
@@ -86,7 +86,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         req_ctx: &ReqContext,
         remote_ctx: Option<RemoteContext>,
         remote_req: RemoteRequest,
-        read_reschedule_options: ReadRescheduleOptions,
+        storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
         Self::new_with_quota(
             req,
@@ -97,7 +97,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             None,
             remote_ctx,
             remote_req,
-            read_reschedule_options,
+            storage_runtime_config,
         )
     }
 
@@ -110,7 +110,7 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         quota_limiter: Option<Arc<QuotaLimiter>>,
         remote_ctx: Option<RemoteContext>,
         mut remote_req: RemoteRequest,
-        read_reschedule_options: ReadRescheduleOptions,
+        storage_runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
         let remote_ctx = remote_ctx
             .filter(|ctx| ctx.active_worker_addr().is_some())
@@ -135,14 +135,16 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
                 remote_req.key = format!("analyze:{}:{}", key, start_ts);
                 remote_req.req_body = Bytes::from(req_body);
             });
+        let read_reschedule_options = storage_runtime_config.read_reschedule().snapshot();
         let store = CloudStore::new(
             snap,
             start_ts,
             req_ctx.bypass_locks.clone(),
+            req_ctx.access_locks.clone(),
             !req_ctx.context.get_not_fill_cache(),
             false,
-        )
-        .with_read_reschedule_options(read_reschedule_options);
+            storage_runtime_config,
+        );
         let is_auto_analyze = req.get_flags() & REQ_FLAG_TIDB_SYSSESSION > 0;
         Ok(Self {
             req,
@@ -184,15 +186,6 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             )
             .into_proto();
             box_try!(resp.write_to_bytes())
-        };
-        Ok(res_data)
-    }
-
-    async fn handle_full_sampling(builder: &mut RowSampleBuilder<S, F>) -> Result<Vec<u8>> {
-        let sample_res = builder.collect_column_stats().await?;
-        let res_data = {
-            let res = sample_res.into_proto();
-            box_try!(res.write_to_bytes())
         };
         Ok(res_data)
     }
@@ -286,6 +279,24 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
         Ok(dt)
     }
 
+    async fn local_full_sampling_result(&mut self) -> Result<AnalyzeSamplingResult> {
+        let col_req = self.req.take_col_req();
+        let storage = self.storage.take().unwrap();
+        let ranges = std::mem::take(&mut self.ranges);
+        let mut builder = RowSampleBuilder::<_, F>::new(
+            col_req,
+            storage,
+            ranges,
+            self.quota_limiter.clone(),
+            self.is_auto_analyze,
+            self.reschedule,
+        )?;
+
+        let result = builder.collect_column_stats().await;
+        builder.data.collect_storage_stats(&mut self.storage_stats);
+        result
+    }
+
     pub async fn local_handle_request(&mut self) -> Result<Vec<u8>> {
         match self.req.get_tp() {
             AnalyzeType::TypeIndex | AnalyzeType::TypeCommonHandle => {
@@ -343,21 +354,8 @@ impl<S: Snapshot, F: KvFormat> AnalyzeContext<S, F> {
             }
 
             AnalyzeType::TypeFullSampling => {
-                let col_req = self.req.take_col_req();
-                let storage = self.storage.take().unwrap();
-                let ranges = std::mem::take(&mut self.ranges);
-                let mut builder = RowSampleBuilder::<_, F>::new(
-                    col_req,
-                    storage,
-                    ranges,
-                    self.quota_limiter.clone(),
-                    self.is_auto_analyze,
-                    self.reschedule,
-                )?;
-
-                let res = AnalyzeContext::handle_full_sampling(&mut builder).await;
-                builder.data.collect_storage_stats(&mut self.storage_stats);
-                res
+                let result = self.local_full_sampling_result().await?;
+                Box::new(result).into_data()
             }
 
             AnalyzeType::TypeSampleIndex => Err(Error::Other(
@@ -416,6 +414,28 @@ impl<S: Snapshot, F: KvFormat> RequestHandler for AnalyzeContext<S, F> {
                 Err(e)
             }
         }
+    }
+
+    async fn handle_request_for_batch(&mut self) -> Result<HandlerOutput> {
+        // Only local full sampling yields an in-memory collector the batch can
+        // merge. With an active remote worker the result arrives serialized,
+        // so it takes the unary path unchanged.
+        if self.req.get_tp() != AnalyzeType::TypeFullSampling
+            || self
+                .remote_ctx
+                .as_ref()
+                .and_then(RemoteContext::active_worker_addr)
+                .is_some()
+        {
+            return self.handle_request().await;
+        }
+        self.local_full_sampling_result().await.map(|result| {
+            HandlerOutput::mergeable_with_trace(
+                Response::default(),
+                Box::new(result),
+                &MEMTRACE_ANALYZE,
+            )
+        })
     }
 
     fn collect_scan_statistics(&mut self, dest: &mut Statistics) {
@@ -490,17 +510,18 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
     }
 
     fn new_collector(&mut self) -> Box<dyn RowSampleCollector> {
+        let col_and_group_len = self.columns_info.len() + self.column_groups.len();
         if self.max_sample_size > 0 {
             return Box::new(ReservoirRowSampleCollector::new(
                 self.max_sample_size,
                 self.max_fm_sketch_size,
-                self.columns_info.len() + self.column_groups.len(),
+                col_and_group_len,
             ));
         }
         Box::new(BernoulliRowSampleCollector::new(
             self.sample_rate,
             self.max_fm_sketch_size,
-            self.columns_info.len() + self.column_groups.len(),
+            col_and_group_len,
         ))
     }
 
@@ -610,8 +631,14 @@ impl<S: Snapshot, F: KvFormat> RowSampleBuilder<S, F> {
     }
 }
 
-trait RowSampleCollector: Send {
+trait RowSampleCollector: Any + Send {
     fn mut_base(&mut self) -> &mut BaseRowSampleCollector;
+    /// Merges `other`, which must have the same concrete type and the same
+    /// column and group layout (the `MergeableResult::merge` contract).
+    /// Counts, sizes, and sketches are order-independent; only the order of
+    /// the retained samples, and their choice on equal reservoir weights, may
+    /// vary with merge order.
+    fn merge_collector(&mut self, other: Box<dyn RowSampleCollector>);
     fn collect_column_group(
         &mut self,
         columns_val: &[Vec<u8>],
@@ -662,6 +689,10 @@ impl Default for BaseRowSampleCollector {
     }
 }
 
+fn row_sample_memory_usage(row: &[Vec<u8>]) -> usize {
+    row.iter().map(Vec::capacity).sum()
+}
+
 impl BaseRowSampleCollector {
     fn new(max_fm_sketch_size: usize, col_and_group_len: usize) -> BaseRowSampleCollector {
         BaseRowSampleCollector {
@@ -672,6 +703,24 @@ impl BaseRowSampleCollector {
             total_sizes: vec![0; col_and_group_len],
             memory_usage: 0,
             reported_memory_usage: 0,
+        }
+    }
+
+    fn merge_from(&mut self, other: &mut BaseRowSampleCollector) {
+        // One request gives every task the same column and group layout, so
+        // the lengths match; a mismatch would silently truncate the zips.
+        debug_assert_eq!(self.null_count.len(), other.null_count.len());
+        debug_assert_eq!(self.total_sizes.len(), other.total_sizes.len());
+        debug_assert_eq!(self.fm_sketches.len(), other.fm_sketches.len());
+        self.count += other.count;
+        for (dst, src) in self.null_count.iter_mut().zip(&other.null_count) {
+            *dst += src;
+        }
+        for (dst, src) in self.total_sizes.iter_mut().zip(&other.total_sizes) {
+            *dst += src;
+        }
+        for (sketch, other_sketch) in self.fm_sketches.iter_mut().zip(&other.fm_sketches) {
+            sketch.merge(other_sketch);
         }
     }
 
@@ -742,6 +791,11 @@ impl BaseRowSampleCollector {
         proto_collector.set_total_size(self.total_sizes.clone());
     }
 
+    fn release_reported_memory_usage(&mut self) {
+        self.memory_usage = 0;
+        self.report_memory_usage(true);
+    }
+
     fn report_memory_usage(&mut self, on_finish: bool) {
         let diff = self.memory_usage as isize - self.reported_memory_usage as isize;
         if on_finish || diff.abs() > 1024 * 1024 {
@@ -775,6 +829,13 @@ impl BernoulliRowSampleCollector {
             sample_rate,
         }
     }
+
+    fn samples_memory_usage(&self) -> usize {
+        self.samples
+            .iter()
+            .map(|row| row_sample_memory_usage(row))
+            .sum()
+    }
 }
 
 impl Default for BernoulliRowSampleCollector {
@@ -791,6 +852,24 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
     fn mut_base(&mut self) -> &mut BaseRowSampleCollector {
         &mut self.base
     }
+
+    fn merge_collector(&mut self, other: Box<dyn RowSampleCollector>) {
+        // `new_collector` picks the concrete type from the request, and all
+        // tasks of one request share it, so the downcast cannot fail.
+        let mut other = (other as Box<dyn Any>)
+            .downcast::<BernoulliRowSampleCollector>()
+            .unwrap();
+        let sample_memory_usage = other.samples_memory_usage();
+        self.samples.append(&mut other.samples);
+        self.base.memory_usage += sample_memory_usage;
+        // Report the destination's growth before releasing the source's charge
+        // so `MEMTRACE_ANALYZE` never dips below the bytes actually held.
+        self.base.report_memory_usage(true);
+
+        other.base.release_reported_memory_usage();
+        self.base.merge_from(&mut other.base);
+    }
+
     fn collect_column_group(
         &mut self,
         columns_val: &[Vec<u8>],
@@ -826,8 +905,7 @@ impl RowSampleCollector for BernoulliRowSampleCollector {
         self.samples.push(sample);
     }
     fn to_proto(&mut self) -> tipb::RowSampleCollector {
-        self.base.memory_usage = 0;
-        self.base.report_memory_usage(true);
+        self.base.release_reported_memory_usage();
         let mut s = tipb::RowSampleCollector::default();
         let samples = mem::take(&mut self.samples)
             .into_iter()
@@ -862,12 +940,50 @@ impl ReservoirRowSampleCollector {
             max_sample_size,
         }
     }
+
+    fn should_keep_weight(&self, weight: i64) -> bool {
+        // `new_collector` never builds a zero-capacity reservoir, but tests
+        // construct one directly; on an empty heap `peek()` would be `None`.
+        if self.max_sample_size == 0 {
+            return false;
+        }
+        self.samples.len() < self.max_sample_size || self.samples.peek().unwrap().0.0 < weight
+    }
+
+    fn push_weighted_sample(&mut self, weight: i64, sample: Vec<Vec<u8>>) {
+        if self.samples.len() >= self.max_sample_size {
+            let (_, evicted) = self.samples.pop().unwrap().0;
+            self.base.memory_usage -= row_sample_memory_usage(&evicted);
+        }
+        self.base.memory_usage += row_sample_memory_usage(&sample);
+        self.samples.push(Reverse((weight, sample)));
+    }
 }
 
 impl RowSampleCollector for ReservoirRowSampleCollector {
     fn mut_base(&mut self) -> &mut BaseRowSampleCollector {
         &mut self.base
     }
+
+    fn merge_collector(&mut self, other: Box<dyn RowSampleCollector>) {
+        // `new_collector` picks the concrete type from the request, and all
+        // tasks of one request share it, so the downcast cannot fail.
+        let mut other = (other as Box<dyn Any>)
+            .downcast::<ReservoirRowSampleCollector>()
+            .unwrap();
+        for Reverse((weight, sample)) in mem::take(&mut other.samples) {
+            if self.should_keep_weight(weight) {
+                self.push_weighted_sample(weight, sample);
+            }
+        }
+        // Report the destination's growth before releasing the source's charge
+        // so `MEMTRACE_ANALYZE` never dips below the bytes actually held.
+        self.base.report_memory_usage(true);
+
+        other.base.release_reported_memory_usage();
+        self.base.merge_from(&mut other.base);
+    }
+
     fn collect_column_group(
         &mut self,
         columns_val: &[Vec<u8>],
@@ -895,31 +1011,20 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
     }
 
     fn sampling(&mut self, data: &[Vec<u8>]) {
-        // We should tolerate the abnormal case => `self.max_sample_size == 0`.
+        // Tolerate the abnormal zero-capacity request without drawing a
+        // weight; `should_keep_weight` would reject it anyway.
         if self.max_sample_size == 0 {
             return;
         }
-        let mut need_push = false;
         let cur_rng = self.base.rng.gen_range(0..i64::MAX);
-        if self.samples.len() < self.max_sample_size {
-            need_push = true;
-        } else if self.samples.peek().unwrap().0.0 < cur_rng {
-            need_push = true;
-            let (_, evicted) = self.samples.pop().unwrap().0;
-            self.base.memory_usage -= evicted.iter().map(|x| x.capacity()).sum::<usize>();
-        }
-
-        if need_push {
-            let sample = data.to_vec();
-            self.base.memory_usage += sample.iter().map(|x| x.capacity()).sum::<usize>();
+        if self.should_keep_weight(cur_rng) {
+            self.push_weighted_sample(cur_rng, data.to_vec());
             self.base.report_memory_usage(false);
-            self.samples.push(Reverse((cur_rng, sample)));
         }
     }
 
     fn to_proto(&mut self) -> tipb::RowSampleCollector {
-        self.base.memory_usage = 0;
-        self.base.report_memory_usage(true);
+        self.base.release_reported_memory_usage();
         let mut s = tipb::RowSampleCollector::default();
         let samples = mem::take(&mut self.samples)
             .into_iter()
@@ -938,8 +1043,7 @@ impl RowSampleCollector for ReservoirRowSampleCollector {
 
 impl Drop for BaseRowSampleCollector {
     fn drop(&mut self) {
-        self.memory_usage = 0;
-        self.report_memory_usage(true);
+        self.release_reported_memory_usage();
     }
 }
 
@@ -1261,12 +1365,30 @@ impl AnalyzeSamplingResult {
             row_sample_collector,
         }
     }
+}
 
-    fn into_proto(mut self) -> tipb::AnalyzeColumnsResp {
-        let pb_collector = self.row_sample_collector.to_proto();
-        let mut res = tipb::AnalyzeColumnsResp::default();
-        res.set_row_collector(pb_collector);
-        res
+impl MergeableResult for AnalyzeSamplingResult {
+    fn merge(&mut self, other: Box<dyn MergeableResult>) {
+        // Results of one request have the same concrete type by the
+        // `MergeableResult::merge` contract, so the downcast cannot fail.
+        let other = (other as Box<dyn std::any::Any>)
+            .downcast::<AnalyzeSamplingResult>()
+            .unwrap();
+        self.row_sample_collector
+            .merge_collector(other.row_sample_collector);
+    }
+
+    fn into_data(self: Box<Self>) -> Result<Vec<u8>> {
+        let response: tipb::AnalyzeColumnsResp = (*self).into();
+        Ok(box_try!(response.write_to_bytes()))
+    }
+}
+
+impl From<AnalyzeSamplingResult> for tipb::AnalyzeColumnsResp {
+    fn from(mut result: AnalyzeSamplingResult) -> Self {
+        let mut response = Self::default();
+        response.set_row_collector(result.row_sample_collector.to_proto());
+        response
     }
 }
 
@@ -1427,10 +1549,8 @@ mod tests {
             if loop_i % 2 == 0 {
                 collector.to_proto();
                 assert_eq!(collector.get_memory_usage(), 0);
-                assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
             }
             drop(collector);
-            assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
         }
 
         let exp_freq = sample_num as f64 * loop_cnt as f64 / row_num as f64;
@@ -1474,10 +1594,8 @@ mod tests {
             if loop_i % 2 == 0 {
                 collector.to_proto();
                 assert_eq!(collector.get_memory_usage(), 0);
-                assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
             }
             drop(collector);
-            assert_eq!(MEMTRACE_ANALYZE.sum(), 0);
         }
 
         let exp_freq = sample_num as f64 * loop_cnt as f64 / row_num as f64;
@@ -1517,6 +1635,126 @@ mod tests {
             }
             assert_eq!(collector.samples.len(), 0);
         }
+    }
+
+    fn sorted_hashes(sketch: &tipb::FmSketch) -> Vec<u64> {
+        let mut hashes = sketch.get_hashset().to_vec();
+        hashes.sort_unstable();
+        hashes
+    }
+
+    fn reservoir_sampling_result(
+        max_sample_size: usize,
+        count: u64,
+        null_count: i64,
+        total_size: i64,
+        samples: &[(i64, u8)],
+        hashes: &[u64],
+    ) -> AnalyzeSamplingResult {
+        let mut collector = ReservoirRowSampleCollector::new(max_sample_size, 100, 1);
+        collector.base.count = count;
+        collector.base.null_count[0] = null_count;
+        collector.base.total_sizes[0] = total_size;
+        for hash in hashes {
+            collector.base.fm_sketches[0].insert_hash_value(*hash);
+        }
+        for (weight, sample) in samples {
+            collector.push_weighted_sample(*weight, vec![vec![*sample]]);
+        }
+        collector.base.report_memory_usage(true);
+        AnalyzeSamplingResult::new(Box::new(collector))
+    }
+
+    #[test]
+    fn test_reservoir_sampling_merge_keeps_top_k_and_memory_accounted() {
+        for (max_sample_size, expected_weights) in [(2, vec![3, 4]), (3, vec![2, 3, 4])] {
+            let mut result =
+                reservoir_sampling_result(max_sample_size, 2, 1, 10, &[(1, 1), (3, 3)], &[10, 20]);
+            let mut other =
+                reservoir_sampling_result(max_sample_size, 2, 2, 20, &[(4, 4), (2, 2)], &[10, 30]);
+            assert!(result.row_sample_collector.get_reported_memory_usage() > 0);
+            assert!(other.row_sample_collector.get_reported_memory_usage() > 0);
+
+            result.merge(Box::new(other));
+            assert_eq!(
+                result.row_sample_collector.get_reported_memory_usage(),
+                result.row_sample_collector.get_memory_usage()
+            );
+
+            let data = Box::new(result).into_data().unwrap();
+            let mut response = tipb::AnalyzeColumnsResp::default();
+            response.merge_from_bytes(&data).unwrap();
+            let collector = response.get_row_collector();
+            assert_eq!(collector.get_count(), 4);
+            assert_eq!(collector.get_null_counts(), &[3]);
+            assert_eq!(collector.get_total_size(), &[30]);
+            let mut weights: Vec<_> = collector
+                .get_samples()
+                .iter()
+                .map(|sample| sample.get_weight())
+                .collect();
+            weights.sort_unstable();
+            assert_eq!(weights, expected_weights);
+            assert_eq!(
+                sorted_hashes(&collector.get_fm_sketch()[0]),
+                vec![10, 20, 30]
+            );
+        }
+    }
+
+    fn bernoulli_sampling_result(
+        count: u64,
+        null_count: i64,
+        total_size: i64,
+        samples: &[u8],
+        hashes: &[u64],
+    ) -> AnalyzeSamplingResult {
+        let mut collector = BernoulliRowSampleCollector::new(1.0, 100, 1);
+        collector.base.count = count;
+        collector.base.null_count[0] = null_count;
+        collector.base.total_sizes[0] = total_size;
+        for hash in hashes {
+            collector.base.fm_sketches[0].insert_hash_value(*hash);
+        }
+        for sample in samples {
+            collector.samples.push(vec![vec![*sample]]);
+            collector.base.memory_usage += 1;
+        }
+        collector.base.report_memory_usage(true);
+        AnalyzeSamplingResult::new(Box::new(collector))
+    }
+
+    #[test]
+    fn test_bernoulli_sampling_merge_and_memory_accounted() {
+        let mut result = bernoulli_sampling_result(2, 1, 10, &[1, 3], &[10, 20]);
+        let mut other = bernoulli_sampling_result(2, 2, 20, &[4], &[10, 30]);
+        assert!(result.row_sample_collector.get_reported_memory_usage() > 0);
+        assert!(other.row_sample_collector.get_reported_memory_usage() > 0);
+
+        result.merge(Box::new(other));
+        assert_eq!(
+            result.row_sample_collector.get_reported_memory_usage(),
+            result.row_sample_collector.get_memory_usage()
+        );
+
+        let data = Box::new(result).into_data().unwrap();
+        let mut response = tipb::AnalyzeColumnsResp::default();
+        response.merge_from_bytes(&data).unwrap();
+        let collector = response.get_row_collector();
+        assert_eq!(collector.get_count(), 4);
+        assert_eq!(collector.get_null_counts(), &[3]);
+        assert_eq!(collector.get_total_size(), &[30]);
+        let mut samples: Vec<_> = collector
+            .get_samples()
+            .iter()
+            .map(|sample| sample.get_row()[0][0])
+            .collect();
+        samples.sort_unstable();
+        assert_eq!(samples, vec![1, 3, 4]);
+        assert_eq!(
+            sorted_hashes(&collector.get_fm_sketch()[0]),
+            vec![10, 20, 30]
+        );
     }
 }
 

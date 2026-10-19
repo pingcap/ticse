@@ -1,6 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod test_blob_store;
 mod test_columnar;
 mod test_fts;
 mod test_gc_lock_extra_cf;
@@ -1652,6 +1653,36 @@ fn new_approx_split_test_shard(engine: &TestEngine) -> (Shard, ShardRange) {
     (shard, range)
 }
 
+fn sst_with_indexed_keys(
+    engine: &TestEngine,
+    id: u64,
+    keys: &[usize],
+    value_pad: usize,
+) -> SsTable {
+    let mut builder = table::sstable::builder::Builder::new(
+        id,
+        engine.opts.table_builder_options.block_size,
+        engine.opts.table_builder_options.compression_tps[0],
+        engine.opts.table_builder_options.compression_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    let pad = vec![b'v'; value_pad];
+    for (version, i) in keys.iter().enumerate() {
+        let key = engine.key_builder.i_to_inner_key(*i);
+        let value = table::Value::new_with_meta_version(0, version as u64 + 1, 0, &pad);
+        builder.add(key.as_ref(), &value, None).unwrap();
+    }
+    let mut data = Vec::new();
+    builder.finish(0, &mut data).unwrap();
+    SsTable::new(
+        Arc::new(InMemFile::new(id, Bytes::from(data))),
+        BlockCache::None,
+        EncryptionState::Disabled,
+    )
+    .unwrap()
+}
+
 fn new_table_with_inner_keys(engine: &TestEngine, id: u64, keys: &[&[u8]]) -> SsTable {
     let mut builder = table::sstable::builder::Builder::new(
         id,
@@ -1867,6 +1898,272 @@ fn test_approx_split_prefers_sst_start_then_uses_largest_table_blocks(
             .approx_split(&outer_key(100), &outer_key(500))
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn test_approx_split_does_not_return_range_start() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(
+        new_table(&engine, 41, 100, 400, 141, false, &mut saved_vals),
+        1,
+    );
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    let start = outer_key(100);
+    match shard.approx_split(&start, &outer_key(120)).unwrap() {
+        None => {}
+        Some(ApproxSplitKey::Sst(key) | ApproxSplitKey::Block(key)) => {
+            assert_ne!(key.to_raw().unwrap(), start);
+        }
+    }
+}
+
+#[test]
+fn test_approx_split_checks_smaller_sst_when_largest_has_no_in_span_block() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let large = sst_with_indexed_keys(&engine, 51, &[20, 400], 4096);
+    let small = sst_with_indexed_keys(&engine, 52, &[50, 150, 180], 512);
+    assert!(large.kv_size > small.kv_size);
+
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(large, 1);
+    write_cf.add_table(small, 2);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    match shard
+        .approx_split(&outer_key(100), &outer_key(200))
+        .unwrap()
+        .unwrap()
+    {
+        ApproxSplitKey::Block(key) => {
+            let encoded = key.into_encoded();
+            assert!(
+                encoded == txn_types::Key::from_raw(&outer_key(150)).into_encoded()
+                    || encoded == txn_types::Key::from_raw(&outer_key(180)).into_encoded(),
+                "expected an in-span key from the smaller SST, got {:?}",
+                encoded
+            );
+        }
+        ApproxSplitKey::Sst(_) => panic!("SST starts are outside the hot span"),
+    }
+}
+
+// Ok(None) is what lets split_check take the last-resort Region bucket key.
+#[test]
+fn test_approx_split_returns_none_when_no_in_span_block() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let table = sst_with_indexed_keys(&engine, 53, &[20, 400], 512);
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(table, 1);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+
+    assert!(
+        shard
+            .approx_split(&outer_key(100), &outer_key(200))
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn approx_split_two_write_ssts(large_keys: &[usize], small_keys: &[usize]) -> (TestEngine, Shard) {
+    let (engine, _) = new_test_engine_opt(false, 256, "");
+    let (shard, range) = new_approx_split_test_shard(&engine);
+    let large = sst_with_indexed_keys(&engine, 51, large_keys, 4096);
+    let small = sst_with_indexed_keys(&engine, 52, small_keys, 512);
+    assert!(large.kv_size > small.kv_size);
+    let mut write_cf = ShardCfBuilder::new(WRITE_CF);
+    write_cf.add_table(large, 1);
+    write_cf.add_table(small, 2);
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([
+        write_cf.build(),
+        ShardCf::new(LOCK_CF),
+        ShardCf::new(EXTRA_CF),
+    ]);
+    shard.set_data_opt(builder.build(), false);
+    (engine, shard)
+}
+
+#[test]
+fn test_approx_split_finds_smaller_sst_within_index_budget() {
+    ::test_util::init_log_for_test();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let key = shard
+        .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 2, u64::MAX)
+        .unwrap()
+        .expect("smaller SST should still be tried within budget");
+    match key {
+        ApproxSplitKey::Block(_) => {}
+        ApproxSplitKey::Sst(_) => panic!("SST starts are outside the hot span"),
+    }
+}
+
+#[test]
+fn test_approx_split_oversized_sst_does_not_consume_file_budget() {
+    ::test_util::init_log_for_test();
+    let (engine, shard) = approx_split_two_write_ssts(
+        &[
+            20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 400,
+        ],
+        &[50, 150, 180],
+    );
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let mut tables: Vec<_> = shard
+        .get_data()
+        .get_cf(WRITE_CF)
+        .levels
+        .iter()
+        .flat_map(|level| level.tables.iter().cloned())
+        .collect();
+    tables.sort_unstable_by(|a, b| b.kv_size.cmp(&a.kv_size));
+    assert_eq!(tables.len(), 2);
+    let large = &tables[0];
+    let small = &tables[1];
+    assert!(large.kv_size > small.kv_size);
+    assert!(
+        large.current_index_size() > small.current_index_size(),
+        "large index {}, small index {}",
+        large.current_index_size(),
+        small.current_index_size()
+    );
+    let key = shard
+        .approx_split_with_index_budget_for_test(
+            &outer_key(100),
+            &outer_key(200),
+            1,
+            small.current_index_size(),
+        )
+        .unwrap()
+        .expect("oversized SST must not consume the only file-load slot");
+    match key {
+        ApproxSplitKey::Block(_) => {}
+        ApproxSplitKey::Sst(_) => panic!("SST starts are outside the hot span"),
+    }
+}
+
+#[test]
+fn test_approx_split_region_fallback_prefers_hot_block_over_cold_sst_start() {
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let Some(ApproxSplitKey::Block(key)) = shard
+        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
+        .unwrap()
+    else {
+        panic!("hot-span block must take priority over the Region SST start");
+    };
+    let raw = key.to_raw().unwrap();
+    assert!(raw > outer_key(100) && raw < outer_key(200));
+}
+
+#[test]
+fn test_approx_split_region_fallback_reuses_loaded_indexes() {
+    let _guard = crate::shard::HalfSplitIndexTestGuard::track();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[20, 450]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let Some(ApproxSplitKey::Block(key)) = shard
+        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
+        .unwrap()
+    else {
+        panic!("a block outside the hot span should keep the Region splitable");
+    };
+    assert_eq!(key.to_raw().unwrap(), outer_key(400));
+    assert_eq!(
+        crate::shard::HalfSplitIndexTestGuard::loaded_tables(),
+        vec![51, 52]
+    );
+}
+
+#[test]
+fn test_approx_split_region_fallback_uses_cold_sst_without_index_io() {
+    let _guard = crate::shard::HalfSplitIndexTestGuard::track();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 50], &[300, 400]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    let Some(ApproxSplitKey::Sst(key)) = shard
+        .approx_split_with_region_fallback(&outer_key(100), &outer_key(200))
+        .unwrap()
+    else {
+        panic!("Region SST metadata should provide the last-resort key");
+    };
+    assert_eq!(key.to_raw().unwrap(), outer_key(300));
+    assert!(crate::shard::HalfSplitIndexTestGuard::loaded_tables().is_empty());
+
+    // An obsolete request outside the current Region must not trigger fallback.
+    assert!(
+        shard
+            .approx_split_with_region_fallback(&outer_key(700), &outer_key(800))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn test_approx_split_does_not_read_index_beyond_file_budget() {
+    ::test_util::init_log_for_test();
+    let _guard = crate::shard::HalfSplitIndexTestGuard::track();
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    assert!(
+        shard
+            .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        crate::shard::HalfSplitIndexTestGuard::loaded_tables(),
+        vec![51]
+    );
+}
+
+#[test]
+fn test_approx_split_failed_index_load_consumes_budget() {
+    ::test_util::init_log_for_test();
+    let _guard = crate::shard::HalfSplitIndexTestGuard::fail_table(51);
+    let (engine, shard) = approx_split_two_write_ssts(&[20, 400], &[50, 150, 180]);
+    let outer_key = |i| engine.key_builder.i_to_outer_key(i);
+    assert!(
+        shard
+            .approx_split_with_index_budget_for_test(&outer_key(100), &outer_key(200), 1, u64::MAX)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        crate::shard::HalfSplitIndexTestGuard::loaded_tables(),
+        vec![51]
     );
 }
 

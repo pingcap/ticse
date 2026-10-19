@@ -1212,8 +1212,35 @@ impl Default for FairnessConfig {
     }
 }
 
+impl FairnessConfig {
+    /// Validates scheduling ranges without imposing a pool sizing or CPU gate
+    /// policy.
+    pub fn validate_scheduling(&self, prefix: &str) -> Result<(), Box<dyn Error>> {
+        if self.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
+            return Err(format!(
+                "{prefix}.slice-precharge-us should be <= {}",
+                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
+            )
+            .into());
+        }
+        if self.max_tasks_per_keyspace <= 1 {
+            return Err(format!("{prefix}.max-tasks-per-keyspace should be > 1").into());
+        }
+        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
+            .contains(&self.max_time_slice_us)
+        {
+            return Err(format!(
+                "{prefix}.max-time-slice-us should be between {} and {}",
+                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
 const MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US: u64 = 1_000_000;
-const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 2048;
+const DEFAULT_KEYSPACE_FAIRNESS_MAX_TASKS_PER_KEYSPACE: usize = 65536;
 const MIN_KEYSPACE_FAIRNESS_MAX_READ_CPU_RATIO: f64 = 0.01;
 const MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100;
 const MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US: u64 = 100_000;
@@ -1299,27 +1326,8 @@ impl UnifiedReadPoolConfig {
             )
             .into());
         }
-        if self.keyspace_fairness.slice_precharge_us > MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US {
-            return Err(format!(
-                "readpool.unified.keyspace-fairness.slice-precharge-us should be <= {}",
-                MAX_KEYSPACE_FAIRNESS_SLICE_PRECHARGE_US
-            )
-            .into());
-        }
-        if self.keyspace_fairness.max_tasks_per_keyspace <= 1 {
-            return Err(
-                "readpool.unified.keyspace-fairness.max-tasks-per-keyspace should be > 1".into(),
-            );
-        }
-        if !(MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US..=MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US)
-            .contains(&self.keyspace_fairness.max_time_slice_us)
-        {
-            return Err(format!(
-                "readpool.unified.keyspace-fairness.max-time-slice-us should be between {} and {}",
-                MIN_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US, MAX_KEYSPACE_FAIRNESS_MAX_TIME_SLICE_US
-            )
-            .into());
-        }
+        self.keyspace_fairness
+            .validate_scheduling("readpool.unified.keyspace-fairness")?;
         Ok(())
     }
 }
@@ -3985,7 +3993,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::server::config::ServerConfigManager;
+    use crate::server::config::{ServerConfigManager, TxnProtocolAdmissionConfig};
 
     #[test]
     fn test_case_macro() {
@@ -4383,6 +4391,10 @@ mod tests {
                 "100".to_owned(),
             ),
             ("raftstore.prevote".to_owned(), "false".to_owned()),
+            (
+                "raftstore.enable-cmek-auto-rotation".to_owned(),
+                "true".to_owned(),
+            ),
         ];
         for (name, value) in cases {
             let mut change = HashMap::new();
@@ -4856,11 +4868,14 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
         cfg_controller.register(
             Module::Server,
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                txn_protocol_admission.clone(),
                 Box::new(DummyCfgMgr),
             )),
         );
@@ -4890,6 +4905,13 @@ mod tests {
         check_cfg(&cfg);
 
         cfg_controller
+            .update_config("server.enable-txn-protocol-admission", "false")
+            .unwrap();
+        cfg.server.enable_txn_protocol_admission = false;
+        assert!(!txn_protocol_admission.is_enabled());
+        check_cfg(&cfg);
+
+        cfg_controller
             .update_config("server.dfs-file-read-concurrency", "0")
             .unwrap_err();
         check_cfg(&cfg);
@@ -4911,6 +4933,8 @@ mod tests {
         cfg.validate().unwrap();
         let cfg_controller = ConfigController::new(cfg.clone());
         let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+        let txn_protocol_admission =
+            TxnProtocolAdmissionConfig::new(cfg.server.enable_txn_protocol_admission);
 
         let (cop_tx, cop_rx) = channel::unbounded();
         let cop_manager = TestConfigManager(cop_tx);
@@ -4919,6 +4943,7 @@ mod tests {
             Box::new(ServerConfigManager::new(
                 version_tracker.clone(),
                 ResourceQuota::new(None),
+                txn_protocol_admission,
                 Box::new(cop_manager),
             )),
         );
@@ -5164,6 +5189,8 @@ mod tests {
                     num_threads = 4
                     [gcc]
                     batch-keys = 1024
+                    [kvengine.ia]
+                    disk-caap = "90%"
                     [[security.encryption.master-keys]]
                     type = "file"
                 "#,
@@ -5181,6 +5208,7 @@ mod tests {
                 "readpool.unified.min-threads-count".to_owned(),
                 "import.num_threads".to_owned(),
                 "gcc".to_owned(),
+                "kvengine.ia.disk-caap".to_owned(),
                 "security.encryption.master-keys".to_owned(),
             ],
         );
@@ -5433,6 +5461,65 @@ mod tests {
             ),
             RAFTDB_DEFAULT_BACKGROUND_JOB_LIMITS,
         );
+    }
+
+    #[test]
+    fn test_ia_config_missing_and_partial_tables_preserve_defaults() {
+        let default_ia = TikvConfig::default().kvengine.ia;
+        assert_eq!(
+            default_ia.mem_cap,
+            config::AbsoluteOrPercentSize::Percent(15.0)
+        );
+        assert_eq!(
+            default_ia.disk_cap,
+            config::AbsoluteOrPercentSize::Percent(90.0)
+        );
+        assert!(!default_ia.dynamic_capacity);
+
+        for content in ["", "[kvengine]", "[kvengine.ia]"] {
+            let cfg: TikvConfig = toml::from_str(content).unwrap();
+            assert_eq!(cfg.kvengine.ia, default_ia, "{content}");
+        }
+
+        let cfg: TikvConfig = toml::from_str(
+            r#"
+            [kvengine.ia]
+            cache-cap-to-total-data-size-ratio = 0.1
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.kvengine.ia,
+            kvengine::ia::util::IaConfig {
+                cache_cap_to_total_data_size_ratio: 0.1,
+                ..default_ia
+            }
+        );
+    }
+
+    #[test]
+    fn test_ia_config_explicit_overrides_are_preserved() {
+        for (mem_cap, disk_cap) in [
+            ("0B", "0B"),
+            ("10%", "70%"),
+            ("10%", "80%"),
+            ("1GB", "10GB"),
+        ] {
+            for dynamic_capacity in [false, true] {
+                let content = format!(
+                    r#"
+                [kvengine.ia]
+                mem-cap = "{mem_cap}"
+                disk-cap = "{disk_cap}"
+                dynamic-capacity = {dynamic_capacity}
+                "#,
+                );
+                let cfg: TikvConfig = toml::from_str(&content).unwrap();
+                assert_eq!(cfg.kvengine.ia.mem_cap, mem_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.disk_cap, disk_cap.parse().unwrap());
+                assert_eq!(cfg.kvengine.ia.dynamic_capacity, dynamic_capacity);
+            }
+        }
     }
 
     #[test]

@@ -13,3 +13,8 @@ mod util;
 pub use util::{
     ActiveRefreshingProvider, DefaultCredentialsProvider, new_credentials_provider_rusoto_wrapper,
 };
+
+#[cfg(feature = "io-capacity")]
+mod io_capacity;
+#[cfg(feature = "io-capacity")]
+pub use io_capacity::AwsIoCapacityProvider;

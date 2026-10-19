@@ -206,6 +206,8 @@ pub enum ErrorInner {
     #[error("check_txn_status sent to secondary lock, current lock: {0:?}")]
     PrimaryMismatch(kvproto::kvrpcpb::LockInfo),
     #[error("{0:?}")]
+    IncompatibleRequest(crate::storage::txn_protocol::IncompatibleRequest),
+    #[error("{0:?}")]
     Other(#[from] Box<dyn error::Error + Sync + Send>),
 }
 
@@ -357,6 +359,9 @@ impl ErrorInner {
                 reason: *reason,
             }),
             ErrorInner::PrimaryMismatch(l) => Some(ErrorInner::PrimaryMismatch(l.clone())),
+            ErrorInner::IncompatibleRequest(err) => {
+                Some(ErrorInner::IncompatibleRequest(err.clone()))
+            }
             ErrorInner::Io(_) | ErrorInner::Other(_) => None,
         }
     }
@@ -473,6 +478,7 @@ impl ErrorCodeExt for Error {
             ErrorInner::InvalidMaxTsUpdate(_) => error_code::storage::INVALID_MAX_TS_UPDATE,
             ErrorInner::SharedLocksNeedShrink { .. } => error_code::storage::UNKNOWN,
             ErrorInner::PrimaryMismatch(_) => error_code::storage::PRIMARY_MISMATCH,
+            ErrorInner::IncompatibleRequest(_) => error_code::storage::TXN_PROTOCOL_INCOMPATIBLE,
             ErrorInner::Other(_) => error_code::storage::UNKNOWN,
         }
     }
@@ -502,8 +508,6 @@ pub fn default_not_found_error(key: Vec<u8>, hint: &str) -> Error {
 }
 
 pub mod tests {
-    use std::borrow::Cow;
-
     use engine_traits::CF_WRITE;
     use kvproto::kvrpcpb::Context;
     use txn_types::Key;
@@ -585,11 +589,13 @@ pub mod tests {
         ts: TimeStamp,
     ) -> Result<()> {
         if let Some(lock) = reader.load_lock(key)? {
-            if let Err(e) = txn_types::check_ts_conflict(
-                Cow::Owned(lock),
+            if let Err(e) = txn_types::check_lock_for_read(
+                lock.into(),
                 key,
                 ts,
                 &Default::default(),
+                &Default::default(),
+                false,
                 IsolationLevel::Si,
             ) {
                 return Err(e.into());

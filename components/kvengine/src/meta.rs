@@ -10,7 +10,7 @@ use std::{
 
 use api_version::{
     ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
+    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use bytes::{Buf, Bytes};
 use fail::fail_point;
@@ -1294,7 +1294,8 @@ impl ShardMeta {
                 meta.data_sequence = initial_seq;
                 meta.seq = initial_seq;
             }
-            if is_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end) {
+            if is_one_or_multi_whole_keyspace_range(&meta.range.outer_start, &meta.range.outer_end)
+            {
                 new_shards.push(meta);
                 continue;
             }
@@ -1315,7 +1316,10 @@ impl ShardMeta {
             new_shards.push(meta);
         }
         for new_shard in &mut new_shards {
-            if is_whole_keyspace_range(&new_shard.range.outer_start, &new_shard.range.outer_end) {
+            if is_one_or_multi_whole_keyspace_range(
+                &new_shard.range.outer_start,
+                &new_shard.range.outer_end,
+            ) {
                 continue;
             }
             let has_columnar_tables = !new_shard.columnar_table_ids.is_empty();
@@ -1726,14 +1730,44 @@ impl ShardMeta {
     }
 
     pub fn to_change_set(&self) -> pb::ChangeSet {
+        self.build_change_set(None)
+    }
+
+    /// Converts this metadata into a change set while retaining only SSTs
+    /// overlapping the half-open outer-key range hint. Other file types are
+    /// retained unchanged, and SSTs without complete bounds are retained
+    /// conservatively.
+    pub fn to_change_set_with_sst_range_hint(
+        &self,
+        outer_start: &[u8],
+        outer_end: &[u8],
+    ) -> pb::ChangeSet {
+        let range_hint = DataBound::new(
+            InnerKey::from_outer_key(outer_start),
+            InnerKey::from_outer_end_key(outer_end),
+            false,
+        );
+        self.build_change_set(Some(range_hint))
+    }
+
+    fn build_change_set(&self, sst_range_hint: Option<DataBound<'_>>) -> pb::ChangeSet {
         let mut cs = new_change_set(self.id, self.ver);
         cs.set_sequence(self.seq);
         let mut snap = self.new_snapshop_pb();
+        let mut retained_l0s = sst_range_hint.map(|_| HashSet::new());
         for (&k, v) in self.files.iter() {
             match v.file_type {
                 FileType::Sst => {
+                    if let Some(range_hint) = sst_range_hint {
+                        if !range_hint.overlap_bound(v.data_bound()) {
+                            continue;
+                        }
+                    }
                     if v.get_level() == 0 {
                         snap.mut_l0_creates().push(v.to_l0_create(k));
+                        if let Some(retained_l0s) = &mut retained_l0s {
+                            retained_l0s.insert(k);
+                        }
                     } else {
                         snap.mut_table_creates().push(v.to_table_create(k));
                     }
@@ -1751,6 +1785,10 @@ impl ShardMeta {
                 FileType::EncryptionDict => {}
             }
         }
+        if let Some(retained_l0s) = retained_l0s {
+            snap.mut_unconverted_l0s()
+                .retain(|id| retained_l0s.contains(id));
+        }
         // Put schema file to the changeset to trigger load schema file.
         if self.schema.file_id() > 0 {
             let mut schema_meta = SchemaMeta::new();
@@ -1761,7 +1799,7 @@ impl ShardMeta {
         }
         cs.set_snapshot(snap);
         if let Some(parent) = &self.parent {
-            cs.set_parent(parent.to_change_set());
+            cs.set_parent(parent.build_change_set(sst_range_hint));
         }
         cs
     }
@@ -2168,9 +2206,11 @@ impl ShardMeta {
             if v.file_type == FileType::Sst && v.get_level() > 0 && v.get_cf() as usize == WRITE_CF
             {
                 snap.mut_table_creates().push(v.to_table_create(k));
+            } else if v.file_type == FileType::Blob {
+                snap.mut_blob_creates().push(v.to_blob_create(k));
             }
         }
-        if snap.table_creates.is_empty() {
+        if snap.table_creates.is_empty() && snap.blob_creates.is_empty() {
             return None;
         }
         Some(snap)
@@ -2468,6 +2508,7 @@ impl FileMeta {
         blob_create.set_id(id);
         blob_create.set_smallest(self.smallest.to_vec());
         blob_create.set_biggest(self.biggest.to_vec());
+        blob_create.set_meta_offset(self.table_meta_off);
         blob_create
     }
 }
@@ -3308,6 +3349,31 @@ mod tests {
     }
 
     #[test]
+    fn test_blob_meta_offset_survives_change_set_round_trip() {
+        // IA opens a blob file by reading its table meta at `meta_offset`, so the
+        // offset must survive every metadata round trip (raft snapshot, split,
+        // restart recovery).
+        let mut blob_create = kvenginepb::BlobCreate::new();
+        blob_create.set_id(7);
+        blob_create.set_smallest(b"a".to_vec());
+        blob_create.set_biggest(b"z".to_vec());
+        blob_create.set_meta_offset(4096);
+        let mut meta = ShardMeta::default();
+        meta.add_file(7, FileMeta::from_blob_table(&blob_create));
+
+        let snap_blobs = meta
+            .to_change_set()
+            .get_snapshot()
+            .get_blob_creates()
+            .to_vec();
+
+        assert_eq!(snap_blobs.len(), 1);
+        assert_eq!(snap_blobs[0].get_meta_offset(), 4096);
+        let recovered = FileMeta::from_blob_table(&snap_blobs[0]);
+        assert_eq!(recovered.table_meta_off, 4096);
+    }
+
+    #[test]
     fn test_dedup_ingest_files() {
         let make_ingest_files = |l0: &[u64], ln: &[u64], blob: &[u64]| -> pb::IngestFiles {
             let mut ingest_files = pb::IngestFiles::default();
@@ -3767,6 +3833,40 @@ mod tests {
             "L2 files belonging to other tables should be removed"
         );
         assert_eq!(target.fts_l0_snap_version, source.fts_l0_snap_version);
+    }
+
+    #[test]
+    fn test_split_cross_keyspace_children_discard_file_metadata() {
+        let mut parent = new_shard_meta_for_range(42, 70, 0, 100, 20);
+        parent.range = ShardRange::new(
+            &ApiV2::get_txn_keyspace_prefix(42),
+            &ApiV2::get_txn_keyspace_prefix(46),
+        );
+        let mut l0 = kvenginepb::L0Create::new();
+        l0.set_id(100);
+        l0.set_smallest(b"a".to_vec());
+        l0.set_biggest(b"z".to_vec());
+        l0.set_size(1024);
+        parent.add_file(l0.id, FileMeta::from_l0_table(&l0));
+        parent.unconverted_l0s.push(l0.id);
+        parent.fts_indexes.insert((70, 1));
+
+        let mut split = kvenginepb::Split::new();
+        split.mut_keys().push(ApiV2::get_txn_keyspace_prefix(44));
+        for id in [parent.id + 1, parent.id] {
+            let mut props = kvenginepb::Properties::new();
+            props.set_shard_id(id);
+            split.mut_new_shards().push(props);
+        }
+
+        // Check preprocessing directly, before initial flush can replace the
+        // child metadata with a snapshot generated by the live engine.
+        for child in parent.apply_split(&split, 500, 400) {
+            assert!(child.files.is_empty());
+            assert!(child.unconverted_l0s.is_empty());
+            assert!(child.columnar_table_ids.is_empty());
+            assert!(child.fts_indexes.is_empty());
+        }
     }
 
     #[test]
