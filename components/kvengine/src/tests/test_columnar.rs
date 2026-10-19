@@ -266,7 +266,7 @@ fn test_version_column_aliases_read_same_values(
             }
             assert_eq!(offset, expected.len());
 
-            // Concurrent result buffers must resolve the alias after worker serialization.
+            // Check both ownership modes, including simultaneous aliases in each batch.
             let split_row_key = if common_handle {
                 tidb_query_datatype::codec::table::encode_common_handle_row_key(
                     table_id,
@@ -287,42 +287,72 @@ fn test_version_column_aliases_read_same_values(
                     table_id,
                     ranges: vec![range],
                 })
-                .collect();
-            let mut concurrent = CloudColumnarReaders::new(
-                runtime.handle().clone(),
-                snap.clone(),
-                tables,
-                columns.clone(),
-                scan_ctx.clone(),
-                None,
-                None,
-                IaCtx::disabled(&crate::ia::util::IaConfig::default()),
-                read_ts,
-                2,
-            )
-            .unwrap();
-            let mut seen = HashSet::default();
-            loop {
-                let rows = concurrent.ffi_read_block(10).unwrap();
-                if rows == 0 {
-                    break;
+                .collect::<Vec<_>>();
+            let other_id = if version_id == VERSION_COL_ID as i64 {
+                EXTRA_COMMIT_TS_COL_ID
+            } else {
+                VERSION_COL_ID as i64
+            };
+            for dual_alias in [false, true] {
+                let mut projected_columns = columns.clone();
+                if dual_alias {
+                    let mut other_version = new_version_column_info();
+                    other_version.set_column_id(other_id);
+                    projected_columns.push(other_version);
                 }
-                let handles = concurrent.ffi_read_column(1);
-                let batch_versions = handles[rows..]
-                    .chunks_exact(8)
-                    .map(|mut bytes| {
-                        let handle = bytes.get_i64_le() as usize;
-                        assert!(seen.insert(handle));
-                        assert!(versions[handle] <= read_ts);
-                        versions[handle]
-                    })
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    concurrent.ffi_read_column(version_id),
-                    version_bytes(&batch_versions)
-                );
+                // Run the same projection serially and through worker aggregation.
+                // Reverse projection and retrieval order independently.
+                for (concurrency, reverse_alias_reads) in
+                    [(0, false), (0, true), (2, false), (2, true)]
+                {
+                    let mut reader = CloudColumnarReaders::new(
+                        runtime.handle().clone(),
+                        snap.clone(),
+                        tables.clone(),
+                        projected_columns.clone(),
+                        scan_ctx.clone(),
+                        None,
+                        None,
+                        IaCtx::disabled(&crate::ia::util::IaConfig::default()),
+                        read_ts,
+                        concurrency,
+                    )
+                    .unwrap();
+                    let mut seen = HashSet::default();
+                    loop {
+                        let rows = reader.ffi_read_block(1).unwrap();
+                        if rows == 0 {
+                            break;
+                        }
+                        let handles = reader.ffi_read_column(1);
+                        assert_eq!(handles.len(), rows * 9);
+                        let batch_versions = handles[rows..]
+                            .chunks_exact(8)
+                            .map(|mut bytes| {
+                                let handle = bytes.get_i64_le() as usize;
+                                assert!(seen.insert(handle));
+                                assert!(versions[handle] <= read_ts);
+                                versions[handle]
+                            })
+                            .collect::<Vec<_>>();
+                        let expected_bytes = version_bytes(&batch_versions);
+                        assert_eq!(expected_bytes.len(), rows * 9);
+                        if dual_alias {
+                            let ids = if reverse_alias_reads {
+                                [other_id, version_id]
+                            } else {
+                                [version_id, other_id]
+                            };
+                            for id in ids {
+                                assert_eq!(reader.ffi_read_column(id), expected_bytes);
+                            }
+                        } else {
+                            assert_eq!(reader.ffi_read_column(version_id), expected_bytes);
+                        }
+                    }
+                    assert_eq!(seen.len(), expected.len());
+                }
             }
-            assert_eq!(seen.len(), expected.len());
 
             // Both aliases address the same pending early column, including fallback.
             let early_ids = [HANDLE_COL_ID as i64, version_id, 1];
@@ -360,7 +390,12 @@ fn test_version_column_aliases_read_same_values(
                     .ffi_discard_late_materialization_batch(batch_id)
                     .unwrap();
                 if level != Some(2) {
-                    // The legacy fallback cannot re-enter the early-read API after init.
+                    // This baseline fallback delivers the first batch only; re-entry
+                    // returns the initialized legacy-reader guard for either alias.
+                    let error = lm_reader.ffi_read_early_block(10, &early_ids).unwrap_err();
+                    assert!(error.to_string().contains(
+                        "cannot switch an initialized legacy reader to late materialization"
+                    ));
                     break;
                 }
             }

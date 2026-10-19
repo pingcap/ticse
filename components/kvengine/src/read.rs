@@ -4393,6 +4393,15 @@ impl BlockResult {
         // only enabled when the projection excludes handle/pk_handle/version.
         let handle_data = reader.ffi_read_handle();
         let version_data = reader.ffi_read_version();
+        // Only distinct projected aliases need separate ownership. Single-alias
+        // requests keep moving the existing buffer without a copy.
+        let mut version_ids = reader
+            .lm_columns
+            .iter()
+            .map(|column| column.get_column_id())
+            .filter(|&id| is_version_column(id));
+        let first_version_id = version_ids.next();
+        let second_version_id = version_ids.find(|id| Some(*id) != first_version_id);
         let mut columns = HashMap::with_capacity(schema.columns.len());
         for col_info in &schema.columns {
             let col_id = col_info.get_column_id();
@@ -4400,6 +4409,9 @@ impl BlockResult {
                 continue;
             }
             columns.insert(col_id, reader.ffi_read_column(col_id));
+        }
+        if let Some(second_version_id) = second_version_id {
+            columns.insert(second_version_id, version_data.clone());
         }
         let handle_column_id = schema.handle_column.get_column_id();
         let version_column_id = schema.version_column.get_column_id();
@@ -4423,7 +4435,10 @@ impl BlockResult {
             return std::mem::take(&mut self.handle_data);
         }
         if col_id == self.version_column_id || is_version_column(col_id) {
-            return std::mem::take(&mut self.version_data);
+            return self
+                .columns
+                .remove(&col_id)
+                .unwrap_or_else(|| std::mem::take(&mut self.version_data));
         }
         if let Some(col_info) = self.schema.find_column_by_id(col_id) {
             if col_info.get_pk_handle() {
