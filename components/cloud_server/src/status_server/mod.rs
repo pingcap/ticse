@@ -67,7 +67,9 @@ use rfstore::{
     store::{
         Callback, CasualMessage, RAFT_INIT_LOG_INDEX, RAFT_INIT_LOG_TERM, RegionSnapshot, StoreMsg,
         TERM_KEY,
-        peer_storage::{collect_prefix_regions, load_raft_engine_meta, load_region_state},
+        peer_storage::{
+            collect_prefix_regions, load_last_peer_state, load_raft_engine_meta, load_region_state,
+        },
         state::RaftState,
         write_engine_meta_bytes, write_peer_state,
     },
@@ -2235,6 +2237,30 @@ impl StatusServer {
         } else {
             return Ok(bad_request_resp("query parameters invalid"));
         };
+
+        // A live LogOnly peer normally has no KV Shard; that is not evidence
+        // that it is blacklisted. This Full-only recovery protocol cannot reset
+        // a witness's control cursor or coordinate its retained recovery suffix.
+        // Preflight the entire selection before constructing any recovery batch.
+        for &(peer_id, region_id, ..) in &target_regions {
+            let Some(state) = load_last_peer_state(rf, peer_id) else {
+                return Ok(bad_request_resp(&format!(
+                    "region {} peer {} local state not exists",
+                    region_id, peer_id
+                )));
+            };
+            if state
+                .get_region()
+                .get_peers()
+                .iter()
+                .any(|peer| peer.get_is_witness())
+            {
+                return Ok(bad_request_resp(&format!(
+                    "unsafe recovery is not supported for region {} containing LogOnly peers",
+                    region_id
+                )));
+            }
+        }
 
         let target_regions_len = target_regions.len();
         let mut wb = WriteBatch::new();
