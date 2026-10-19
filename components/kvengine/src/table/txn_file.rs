@@ -401,9 +401,7 @@ impl TxnFile {
             if bound.less_than_key(chunk.index.smallest()) {
                 break;
             }
-            if (!checker.check_unconstrained_entries() && !chunk.has_constraint())
-                || chunk.data_bound().less_than_key(bound.lower_bound)
-            {
+            if !chunk.has_constraint() || chunk.data_bound().less_than_key(bound.lower_bound) {
                 continue;
             }
             if !chunk
@@ -445,13 +443,6 @@ impl Deref for TxnFile {
 
 #[maybe_async::async_trait]
 pub trait EntryChecker {
-    /// Visit chunks and blocks without constraint metadata, for checks such as
-    /// pessimistic lock validation that also apply to Put/Delete SkipCheck
-    /// entries.
-    fn check_unconstrained_entries(&self) -> bool {
-        false
-    }
-
     fn should_check(&self, _op: u8, _action: u8) -> bool {
         true
     }
@@ -609,9 +600,7 @@ impl TxnChunk {
             0
         };
         for block_pos in start_block..self.index.num_blocks {
-            if !checker.check_unconstrained_entries()
-                && !self.check_constraint_blocks.get(block_pos)
-            {
+            if !self.check_constraint_blocks.get(block_pos) {
                 continue;
             }
 
@@ -3064,177 +3053,6 @@ mod tests {
         pub fn is_empty(&self) -> bool {
             self.slice.is_empty()
         }
-    }
-
-    #[derive(Default)]
-    struct EntryVisitChecker {
-        entries: Vec<Vec<u8>>,
-        skip_op: Option<u8>,
-        stop_after: Option<usize>,
-    }
-
-    #[maybe_async::async_trait]
-    impl EntryChecker for EntryVisitChecker {
-        fn should_check(&self, op: u8, _action: u8) -> bool {
-            self.skip_op != Some(op)
-        }
-
-        #[maybe_async]
-        async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
-            self.entries.push(key.to_vec());
-            self.stop_after != Some(self.entries.len())
-        }
-    }
-
-    #[derive(Default)]
-    struct UnconstrainedEntryChecker(EntryVisitChecker);
-
-    #[maybe_async::async_trait]
-    impl EntryChecker for UnconstrainedEntryChecker {
-        fn check_unconstrained_entries(&self) -> bool {
-            true
-        }
-
-        fn should_check(&self, op: u8, action: u8) -> bool {
-            self.0.should_check(op, action)
-        }
-
-        #[maybe_async]
-        async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool {
-            self.0.check(op, action, key).await
-        }
-    }
-
-    fn entry_checker_txn_file() -> TxnFile {
-        let chunks = vec![
-            build_txn_chunk_ext(
-                0,
-                6,
-                1,
-                |key| if key == 2 { OP_DELETE } else { OP_PUT },
-                None,
-                1,
-            ),
-            build_txn_chunk_ext(
-                6,
-                12,
-                2,
-                |key| if key == 6 { OP_INSERT } else { OP_PUT },
-                None,
-                1,
-            ),
-        ];
-        assert!(!chunks[0].has_constraint());
-        assert!(chunks[1].has_constraint());
-        for (chunk_pos, chunk) in chunks.iter().enumerate() {
-            assert_eq!(chunk.index.num_blocks, 3);
-            for block_pos in 0..3 {
-                assert_eq!(
-                    chunk.check_constraint_blocks.get(block_pos),
-                    chunk_pos == 1 && block_pos == 0
-                );
-            }
-        }
-        let kb = new_key_builder();
-        let ctx = TxnCtx::new(
-            UserMeta::new(3, 5).to_array().to_vec().into(),
-            Default::default(),
-            3,
-            kb.i_to_inner_key(0).as_ref(),
-            kb.i_to_inner_key(12).as_ref(),
-        );
-        TxnFile::new(TxnFileId::new(10, 1, 3), chunks, ctx).unwrap()
-    }
-
-    #[test]
-    fn test_txn_file_entry_checker_visits_unconstrained_chunks_and_blocks() {
-        let txn_file = entry_checker_txn_file();
-        let mut checker = UnconstrainedEntryChecker::default();
-        txn_file.iter_check_entries(
-            DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false),
-            &mut checker,
-        );
-        let kb = new_key_builder();
-        let expected: Vec<_> = (0..12)
-            .step_by(2)
-            .map(|key| kb.i_to_inner_key(key).to_vec())
-            .collect();
-        assert_eq!(checker.0.entries, expected);
-    }
-
-    #[test]
-    fn test_txn_file_entry_checker_default_skips_unconstrained_chunks_and_blocks() {
-        let txn_file = entry_checker_txn_file();
-        let mut checker = EntryVisitChecker::default();
-        txn_file.iter_check_entries(
-            DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false),
-            &mut checker,
-        );
-        assert_eq!(
-            checker.entries,
-            vec![new_key_builder().i_to_inner_key(6).to_vec()]
-        );
-    }
-
-    #[rstest]
-    #[case::exclusive(false, vec![4, 6])]
-    #[case::inclusive(true, vec![4, 6, 8])]
-    fn test_txn_file_entry_checker_preserves_range(
-        #[case] inclusive: bool,
-        #[case] expected_keys: Vec<usize>,
-    ) {
-        let txn_file = entry_checker_txn_file();
-        let kb = new_key_builder();
-        let lower = kb.i_to_inner_key(3);
-        let upper = kb.i_to_inner_key(8);
-        let bound = DataBound::new(lower.as_ref(), upper.as_ref(), inclusive);
-        let mut checker = UnconstrainedEntryChecker::default();
-        txn_file.iter_check_entries(bound, &mut checker);
-        let expected: Vec<_> = expected_keys
-            .into_iter()
-            .map(|key| kb.i_to_inner_key(key).to_vec())
-            .collect();
-        assert_eq!(checker.0.entries, expected);
-    }
-
-    #[test]
-    fn test_txn_file_entry_checker_preserves_should_check() {
-        let txn_file = entry_checker_txn_file();
-        let mut checker = UnconstrainedEntryChecker(EntryVisitChecker {
-            skip_op: Some(OP_PUT),
-            ..Default::default()
-        });
-        txn_file.iter_check_entries(
-            DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false),
-            &mut checker,
-        );
-        let kb = new_key_builder();
-        assert_eq!(
-            checker.0.entries,
-            vec![kb.i_to_inner_key(2).to_vec(), kb.i_to_inner_key(6).to_vec()]
-        );
-    }
-
-    #[rstest]
-    #[case::within_chunk(1)]
-    #[case::across_chunks(4)]
-    fn test_txn_file_entry_checker_stops_on_error(#[case] stop_after: usize) {
-        let txn_file = entry_checker_txn_file();
-        let mut checker = UnconstrainedEntryChecker(EntryVisitChecker {
-            stop_after: Some(stop_after),
-            ..Default::default()
-        });
-        txn_file.iter_check_entries(
-            DataBound::new(txn_file.lower_bound(), txn_file.upper_bound(), false),
-            &mut checker,
-        );
-        let kb = new_key_builder();
-        let expected: Vec<_> = (0..12)
-            .step_by(2)
-            .take(stop_after)
-            .map(|key| kb.i_to_inner_key(key).to_vec())
-            .collect();
-        assert_eq!(checker.0.entries, expected);
     }
 
     #[derive(Default)]
