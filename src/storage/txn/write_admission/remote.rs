@@ -88,6 +88,7 @@ impl GrantRate {
 
 struct Scope {
     policy: Policy,
+    recovery_seed: u64,
     decision: Option<Decision>,
     budget: Option<Budget>,
     active: BTreeSet<u32>,
@@ -100,9 +101,10 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, recovery_seed: u64) -> Self {
         Self {
-            policy: Policy::new(now),
+            policy: Policy::with_recovery_phase(now, recovery_seed),
+            recovery_seed,
             decision: None,
             budget: None,
             active: BTreeSet::new(),
@@ -178,6 +180,7 @@ pub(super) struct RemoteConstraints {
     enforcing: bool,
     tenant_records: usize,
     metadata_limit_hits: u64,
+    recovery_source_seed: u64,
 }
 
 impl RemoteConstraints {
@@ -194,6 +197,7 @@ impl RemoteConstraints {
                 budget.reset_positive(now);
             }
         }
+        self.recovery_source_seed = feedback.snapshot(now).local.boot_generation;
         self.config = Some(config);
         self.feedback = Some(feedback);
         self.resolver = Some(resolver);
@@ -222,7 +226,7 @@ impl RemoteConstraints {
         assert!(!self.enforcing && !self.has_debt() && !self.has_safety_stop());
         for scope in self.scopes.values_mut() {
             assert!(scope.owned.is_empty());
-            scope.policy = Policy::new(now);
+            scope.policy = Policy::with_recovery_phase(now, scope.recovery_seed);
             scope.decision = None;
             scope.budget = None;
             scope.active.clear();
@@ -301,7 +305,8 @@ impl RemoteConstraints {
             if let Some(scope) = self.scopes.get_mut(store_id) {
                 scope.last_interest = now;
             } else if self.scopes.len() < MAX_DESTINATIONS {
-                self.scopes.insert(*store_id, Scope::new(now));
+                let seed = self.recovery_source_seed ^ store_id.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                self.scopes.insert(*store_id, Scope::new(now, seed));
             } else {
                 overflow = true;
             }
@@ -352,16 +357,6 @@ impl RemoteConstraints {
                 }
             }
         }
-        for work in demand.iter().filter(|work| work.resources) {
-            if let Some(route) = self.routes.get(&work.region) {
-                if route.unknown || route.overflow {
-                    continue;
-                }
-                for store in &route.stores {
-                    executable.entry(*store).or_default().push(*work);
-                }
-            }
-        }
         let reports: BTreeMap<_, _> = self
             .feedback
             .as_ref()
@@ -371,6 +366,28 @@ impl RemoteConstraints {
             .into_iter()
             .map(|report| (report.store_id, report))
             .collect();
+        for work in demand.iter().filter(|work| work.resources) {
+            if let Some(route) = self.routes.get(&work.region) {
+                if route.unknown || route.overflow {
+                    continue;
+                }
+                // Demand blocked by another destination's safety state cannot
+                // justify raising this cap. Credit alone must not block this
+                // test: guarantee-only workloads still need bounded recovery.
+                let safe = route.stores.iter().all(|store| {
+                    self.scopes.get(store).is_some_and(|scope| !scope.stopped())
+                        && reports
+                            .get(store)
+                            .is_some_and(super::remote_policy::report_has_recovery_headroom)
+                });
+                if !safe {
+                    continue;
+                }
+                for store in &route.stores {
+                    executable.entry(*store).or_default().push(*work);
+                }
+            }
+        }
         for (store_id, scope) in &mut self.scopes {
             let stopped = scope.stopped();
             let mut desired = active.remove(store_id).unwrap_or_default();
@@ -826,6 +843,29 @@ mod tests {
     }
 
     #[test]
+    fn test_destination_recovery_phase_survives_cost_unit_reset() {
+        let now = Instant::now();
+        let (mut remote, _) = constraints(now);
+        remote.recovery_source_seed = 123;
+        remote.ensure_route(10, 1, now);
+        remote.ensure_route(20, 1, now);
+        let phase = |scope: &Scope| {
+            scope
+                .policy
+                .status(now)
+                .into_iter()
+                .find(|(name, _)| *name == "recovery_phase_fraction")
+                .unwrap()
+                .1
+        };
+        let before = phase(&remote.scopes[&2]);
+        assert_ne!(before, phase(&remote.scopes[&3]));
+        remote.mode_changed(false, now);
+        remote.reconfigure_cost(remote.config.clone().unwrap(), now);
+        assert_eq!(before, phase(&remote.scopes[&2]));
+    }
+
+    #[test]
     fn test_remote_pressure_preserves_unrelated_region_and_private_share() {
         let now = Instant::now();
         let (mut remote, _) = constraints(now);
@@ -920,6 +960,85 @@ mod tests {
         assert_eq!(remote.scopes[&2].grants.granted, 800.0);
         assert_eq!(remote.scopes[&2].grants.refunded, 800.0);
         assert!(remote.scopes[&2].budget.is_none());
+    }
+
+    #[test]
+    fn test_recovery_demand_requires_all_route_destinations_safe() {
+        let now = Instant::now();
+        let (mut remote, routes) = constraints(now);
+        routes.lock().unwrap().insert(10, vec![2, 3]);
+        routes.lock().unwrap().insert(20, vec![2]);
+        remote.ensure_route(10, 1, now);
+        let leader = remote.feedback.as_ref().unwrap().clone();
+        let a = FollowerPressureFeedback::default();
+        a.initialize_store(2);
+        let b = FollowerPressureFeedback::default();
+        b.initialize_store(3);
+        let blocked = [RouteWork {
+            region: 10,
+            tenant: 1,
+            cost: 800,
+            resources: true,
+        }];
+        let tick = |remote: &mut RemoteConstraints, at: Instant, bytes_a, demand: &[RouteWork]| {
+            for (follower, bytes) in [(&a, bytes_a), (&b, 200)] {
+                follower.record_local(
+                    tikv_util::write_pressure::StoreMemoryPressure {
+                        memtable_bytes: bytes,
+                        soft_limit_bytes: 100,
+                        hard_limit_bytes: 200,
+                        process_memory_pressure: false,
+                    },
+                    at,
+                );
+            }
+            for message in leader.messages_to_send(at) {
+                if message.get_to_peer().get_store_id() == 2 {
+                    assert!(a.handle_message(&message, at));
+                } else {
+                    assert!(b.handle_message(&message, at));
+                }
+            }
+            for follower in [&a, &b] {
+                for message in follower.messages_to_send(at) {
+                    assert!(leader.handle_message(&message, at));
+                }
+            }
+            remote.update(demand, &BTreeMap::new(), 2_000.0, true, None, at);
+        };
+        let recoveries = |remote: &RemoteConstraints, at| {
+            remote.scopes[&2]
+                .policy
+                .status(at)
+                .into_iter()
+                .find(|(name, _)| *name == "recoveries_total")
+                .unwrap()
+                .1
+        };
+
+        // Establish A's cap while B is stopped. A's later low water cannot
+        // make the same blocked Region executable recovery demand.
+        for i in 0..=64 {
+            let at = now + Duration::from_millis(i * 250);
+            tick(&mut remote, at, if i <= 12 { 110 } else { 50 }, &blocked);
+        }
+        let at = now + Duration::from_secs(16);
+        assert!(remote.scopes[&3].stopped());
+        assert!(remote.scopes[&2].decision.unwrap().rate.is_some());
+        assert_eq!(recoveries(&remote, at), 0.0);
+
+        // Another Region using only A can earn recovery; B must not freeze
+        // all traffic to an otherwise healthy destination.
+        let unrelated = [RouteWork {
+            region: 20,
+            ..blocked[0]
+        }];
+        for i in 65..=112 {
+            let at = now + Duration::from_millis(i * 250);
+            tick(&mut remote, at, 50, &unrelated);
+        }
+        assert!(recoveries(&remote, now + Duration::from_secs(28)) > 0.0);
+        assert!(remote.scopes[&3].stopped());
     }
 
     #[test]

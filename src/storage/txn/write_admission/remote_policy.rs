@@ -19,6 +19,21 @@ const INCREASE: f64 = 1.05;
 const INITIAL_BACKOFF_WINDOWS: u32 = 3;
 const MAX_BACKOFF_WINDOWS: u32 = 24;
 
+/// Whether a current destination report leaves the shared recovery headroom.
+/// This is request-route eligibility evidence, not proof of spare cost rate.
+pub(super) fn report_has_recovery_headroom(report: &RemoteMemoryPressure) -> bool {
+    report.store_id != 0
+        && report.boot_generation != 0
+        && report.epoch != 0
+        && report.age <= MAX_SAMPLE_AGE
+        && report.sample.is_some_and(|sample| {
+            sample.soft_limit_bytes > 0
+                && sample.hard_limit_bytes > sample.soft_limit_bytes
+                && !sample.process_memory_pressure
+                && sample.memtable_bytes as f64 / sample.soft_limit_bytes as f64 <= RECOVERY_RATIO
+        })
+}
+
 /// Current source-local accounting for requests routed to one destination.
 /// `nominal_guarantee` is the aggregate N*G, not one tenant's G. Cost rates
 /// must never be inferred from physical memtable growth.
@@ -110,6 +125,7 @@ pub(super) struct Policy {
     healthy_since: Option<Instant>,
     last_action: Instant,
     backoff_windows: u32,
+    recovery_phase_fraction: f64,
     probe: Option<RecoveryProbe>,
     failed_rate: Option<f64>,
     relief: Option<ReliefBaseline>,
@@ -145,6 +161,7 @@ impl Policy {
             healthy_since: None,
             last_action: now,
             backoff_windows: INITIAL_BACKOFF_WINDOWS,
+            recovery_phase_fraction: 0.0,
             probe: None,
             failed_rate: None,
             relief: None,
@@ -160,6 +177,83 @@ impl Policy {
             boot_changes: 0,
             phase: 0,
         }
+    }
+
+    /// Adds a process-stable recovery phase without synchronized clocks. The
+    /// caller combines its producer boot identity with the destination Store.
+    /// Only upward rate probes wait longer; safety reopening keeps its 3T gate.
+    pub(super) fn with_recovery_phase(now: Instant, seed: u64) -> Self {
+        let mut policy = Self::new(now);
+        // SplitMix64 spreads adjacent Store/boot identities across the full
+        // phase range. The resulting [0,1) fraction remains fixed across pauses
+        // and failed probes; it grants no credit or remote capacity.
+        let mut mixed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        mixed ^= mixed >> 31;
+        policy.recovery_phase_fraction = (mixed >> 11) as f64 / (1u64 << 53) as f64;
+        policy
+    }
+
+    fn recovery_wait(&self) -> Duration {
+        let t = self.observation_window;
+        t.saturating_mul(self.backoff_windows)
+            .saturating_add(Duration::from_secs_f64(
+                t.as_secs_f64() * self.recovery_phase_fraction,
+            ))
+    }
+
+    // Recovery may be checked at every fresh producer epoch. Restricting it to
+    // whole control windows would round different phases to the same next T.
+    // The caller has already required a known window with at least 3 samples.
+    fn try_recover(&mut self, input: Input, now: Instant) -> Option<Decision> {
+        if !self.fresh_safe {
+            return None;
+        }
+        let t = self.observation_window;
+        let healthy = self
+            .healthy_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        if healthy >= t.saturating_mul(INITIAL_BACKOFF_WINDOWS) {
+            // Reopening keeps the old cap/debt. Earning a larger cap is a
+            // separate action, so absence of traffic does not invent rate.
+            if self.stopped_since.is_some() {
+                self.leave_stop(now);
+                self.last_action = now;
+                self.healthy_since = Some(now);
+                self.phase = 1;
+                return Some(self.decision("safety_reopen"));
+            }
+            if self.probe.is_some_and(|probe| {
+                now.saturating_duration_since(probe.since)
+                    >= t.saturating_mul(INITIAL_BACKOFF_WINDOWS)
+            }) {
+                self.probe = None;
+                self.backoff_windows = (self.backoff_windows / 2).max(INITIAL_BACKOFF_WINDOWS);
+            }
+        }
+        let recovery_wait = self.recovery_wait();
+        if healthy >= recovery_wait
+            && now.saturating_duration_since(self.last_action) >= recovery_wait
+            && input.demand
+        {
+            let previous_rate = self.rate?;
+            let next = (previous_rate * INCREASE).min(input.local_rate);
+            if next > previous_rate {
+                self.rate = Some(next);
+                self.probe = Some(RecoveryProbe {
+                    since: now,
+                    previous_rate,
+                    attempted_rate: next,
+                });
+                self.last_action = now;
+                self.healthy_since = Some(now);
+                self.recoveries += 1;
+                self.phase = 1;
+                return Some(self.decision("recover"));
+            }
+        }
+        None
     }
 
     fn decision(&self, action: &'static str) -> Decision {
@@ -345,14 +439,17 @@ impl Policy {
         if ratio < EARLY_RATIO {
             self.restricted_since = None;
         }
-        if ratio <= RECOVERY_RATIO && input.local_safe && !rising {
+        let recovery_headroom = report_has_recovery_headroom(report) && input.local_safe;
+        if recovery_headroom {
             self.healthy_since.get_or_insert(now);
         } else {
             self.healthy_since = None;
         }
-        self.fresh_safe = self.known && ratio <= RECOVERY_RATIO && input.local_safe && !rising;
+        self.fresh_safe = self.known && recovery_headroom;
         if !ready {
-            return self.decision("observing");
+            return self
+                .try_recover(input, now)
+                .unwrap_or_else(|| self.decision("observing"));
         }
         self.window = Some(Window::new(now, bytes, report.age));
         if self.stopped_since.is_some() && !self.fresh_safe {
@@ -458,51 +555,8 @@ impl Policy {
             self.ineffective_relief = false;
         }
         self.phase = 1;
-        if self.fresh_safe {
-            let healthy = self
-                .healthy_since
-                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
-            if healthy >= t.saturating_mul(INITIAL_BACKOFF_WINDOWS) {
-                // Reopening keeps the old cap/debt. Earning a larger cap is a
-                // separate action, so absence of traffic does not invent rate.
-                if self.stopped_since.is_some() {
-                    self.leave_stop(now);
-                    self.last_action = now;
-                    self.healthy_since = Some(now);
-                    return self.decision("safety_reopen");
-                }
-                if self.probe.is_some_and(|probe| {
-                    now.saturating_duration_since(probe.since)
-                        >= t.saturating_mul(INITIAL_BACKOFF_WINDOWS)
-                }) {
-                    self.probe = None;
-                    self.backoff_windows = (self.backoff_windows / 2).max(INITIAL_BACKOFF_WINDOWS);
-                }
-            }
-            let recovery_wait = t.saturating_mul(self.backoff_windows);
-            if healthy >= recovery_wait
-                && now.saturating_duration_since(self.last_action) >= recovery_wait
-                && input.demand
-            {
-                let Some(previous_rate) = self.rate else {
-                    return self.decision("hold");
-                };
-                let next = (previous_rate * INCREASE).min(input.local_rate);
-                if next > previous_rate {
-                    self.rate = Some(next);
-                    self.probe = Some(RecoveryProbe {
-                        since: now,
-                        previous_rate,
-                        attempted_rate: next,
-                    });
-                    self.last_action = now;
-                    self.healthy_since = Some(now);
-                    self.recoveries += 1;
-                    return self.decision("recover");
-                }
-            }
-        }
-        self.decision(if falling { "falling_hold" } else { "hold" })
+        self.try_recover(input, now)
+            .unwrap_or_else(|| self.decision(if falling { "falling_hold" } else { "hold" }))
     }
 
     /// Bounded diagnostic values; the caller supplies destination labels and
@@ -548,6 +602,11 @@ impl Policy {
                 self.restricted_high_windows as f64,
             ),
             ("backoff_windows", self.backoff_windows as f64),
+            ("recovery_phase_fraction", self.recovery_phase_fraction),
+            (
+                "recovery_interval_seconds",
+                self.recovery_wait().as_secs_f64(),
+            ),
             ("failed_rate", self.failed_rate.unwrap_or(0.0)),
             (
                 "ineffective_relief",
@@ -917,6 +976,106 @@ mod tests {
             .1;
         assert_eq!(stopped_seconds, 0.5);
         assert!(h.policy.stopped_since.is_some());
+    }
+
+    #[test]
+    fn test_source_recovery_phases_change_actual_fresh_epoch_probe_times() {
+        let mut recovered_at = Vec::new();
+        for seed in [1, 3] {
+            let mut h = Harness::new();
+            h.policy = Policy::with_recovery_phase(h.start, seed);
+            h.repeat(1100, 5);
+            let healthy_since = h.now();
+            h.until_action(500, "recover", 32);
+            let action_at = h.now() - Duration::from_millis(250);
+            assert!(action_at.duration_since(healthy_since) >= Duration::from_secs(3));
+            assert!(action_at.duration_since(healthy_since) < Duration::from_secs(4));
+            recovered_at.push(action_at.duration_since(healthy_since));
+        }
+        // Exercise the controller rather than merely comparing deadlines:
+        // distinct phases must not all round to the same complete-T boundary.
+        assert_ne!(recovered_at[0], recovered_at[1]);
+    }
+
+    #[test]
+    fn test_recovery_phase_keeps_minimum_backoff_and_survives_pause_or_failure() {
+        let now = Instant::now();
+        assert_eq!(Policy::new(now).recovery_phase_fraction, 0.0);
+        let mut policy = Policy::with_recovery_phase(now, 1);
+        let phase = policy.recovery_phase_fraction;
+        assert!((0.0..1.0).contains(&phase));
+        for windows in [3, 6, 12, 24] {
+            policy.backoff_windows = windows;
+            let wait = policy.recovery_wait();
+            assert!(wait >= MIN_WINDOW * windows);
+            assert!(wait < MIN_WINDOW * (windows + 1));
+        }
+        policy.probe = Some(RecoveryProbe {
+            since: now,
+            previous_rate: 90.0,
+            attempted_rate: 94.5,
+        });
+        policy.rate = Some(94.5);
+        assert!(policy.fail_probe());
+        policy.pause(now + Duration::from_secs(100));
+        assert_eq!(policy.recovery_phase_fraction, phase);
+        assert_eq!(policy.rate, Some(90.0));
+
+        // Emergency reopening keeps the original 3T confirmation and is not
+        // delayed by the independent upward-probe phase.
+        let mut h = Harness::new();
+        h.policy = Policy::with_recovery_phase(h.start, 1);
+        h.step(2000);
+        let healthy_since = h.now();
+        h.until_action(500, "safety_reopen", 24);
+        let action_at = h.now() - Duration::from_millis(250);
+        assert_eq!(
+            action_at.duration_since(healthy_since),
+            Duration::from_secs(3)
+        );
+    }
+
+    #[test]
+    fn test_low_water_normal_growth_can_recover_without_waiting_for_a_flush() {
+        let mut h = Harness::new();
+        h.repeat(1100, 5);
+        let retained = h.policy.rate.unwrap();
+        let mut recovered = false;
+        for tick in 0..20 {
+            let bytes = 500 + tick * 10;
+            let decision = h.step(bytes);
+            assert!(bytes <= 800);
+            assert!(!decision.stop);
+            if decision.action == "recover" {
+                assert_eq!(decision.rate, Some(retained * INCREASE));
+                recovered = true;
+                break;
+            }
+        }
+        assert!(
+            recovered,
+            "safe low-water growth must not reset every healthy sample"
+        );
+        assert_eq!(h.policy.cuts, 1);
+    }
+
+    #[test]
+    fn test_recovery_headroom_rejects_unknown_stale_or_unsafe_reports() {
+        let mut h = Harness::new();
+        h.epoch = 1;
+        let mut report = h.report(800);
+        assert!(report_has_recovery_headroom(&report));
+        report.sample.as_mut().unwrap().memtable_bytes = 801;
+        assert!(!report_has_recovery_headroom(&report));
+        report.sample.as_mut().unwrap().memtable_bytes = 500;
+        report.sample.as_mut().unwrap().process_memory_pressure = true;
+        assert!(!report_has_recovery_headroom(&report));
+        report.sample.as_mut().unwrap().process_memory_pressure = false;
+        report.age = MAX_SAMPLE_AGE + Duration::from_nanos(1);
+        assert!(!report_has_recovery_headroom(&report));
+        report.age = Duration::ZERO;
+        report.epoch = 0;
+        assert!(!report_has_recovery_headroom(&report));
     }
 
     #[test]
