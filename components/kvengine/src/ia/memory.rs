@@ -1,9 +1,12 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{cell::Cell, future::Future, sync::Arc, task::Poll, time::Duration};
+use std::{
+    cell::Cell, collections::BTreeSet, future::Future, sync::Arc, task::Poll, time::Duration,
+};
 
 use bytes::Bytes;
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use tikv_util::{
     deadline::Deadline,
     memory::{MemoryLimiter, MemoryLimiterGuard},
@@ -55,6 +58,7 @@ pub struct SegmentMemoryBudget {
     reclaim: tokio::sync::Mutex<()>,
     prefetch_limit: MemoryLimiter,
     prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+    active_reads: Arc<Mutex<ActiveReads>>,
 }
 
 impl SegmentMemoryBudget {
@@ -71,6 +75,7 @@ impl SegmentMemoryBudget {
             retention_limit: shared.capacity() - headroom,
             prefetch_limit: MemoryLimiter::new(shared.capacity() / 2, None),
             prefetched: Default::default(),
+            active_reads: Default::default(),
             shared,
             reclaim: tokio::sync::Mutex::new(()),
         }
@@ -134,6 +139,7 @@ impl SegmentMemoryBudget {
                             bytes,
                             memory: memory.split(bytes * 2),
                             cached: true,
+                            active_read: None,
                         }),
                         protection: protection.split(bytes),
                         prefetched: self.prefetched.clone(),
@@ -148,8 +154,8 @@ impl SegmentMemoryBudget {
     }
 
     /// Reclaim before GET; prefetch skips if admission is unavailable. Scoped
-    /// execution retries once after 50 ms before aborting; other demand readers
-    /// may wait without IO permits until their caller cancels.
+    /// execution retries while its initial batch of active reads can release
+    /// quota; other demand readers may wait until their caller cancels.
     pub async fn reserve_read(
         &self,
         ident: FileSegmentIdent,
@@ -177,8 +183,14 @@ impl SegmentMemoryBudget {
             .capacity()
             .min(self.retention_limit.saturating_add(bytes));
         let acquire = || self.shared.acquire_with_limit(bytes * 2, limit);
-        let mut waited_for_memory = false;
+        let mut wait_through = None;
         let (memory, cached) = loop {
+            // Check before acquiring/reclaiming so a finishing read's released
+            // quota gets one final admission attempt before we abort.
+            let batch_finished = wait_through.is_some_and(|last_id| {
+                let active = self.active_reads.lock();
+                active.ids.first().is_none_or(|id| *id > last_id)
+            });
             let exceeded = match acquire() {
                 Ok(guard) => break (guard, true),
                 Err(exceeded) => exceeded,
@@ -206,7 +218,7 @@ impl SegmentMemoryBudget {
                     return Err(Error::MemoryLimitExceeded(exceeded));
                 }
                 Err(exceeded) => {
-                    if waited_for_memory && READ_MEMORY_FAILURE.get().is_some() {
+                    if batch_finished && READ_MEMORY_FAILURE.get().is_some() {
                         READ_MEMORY_FAILURE.set(Some(Err(exceeded)));
                         // The enclosing request boundary observes the failure
                         // in this poll and drops us, releasing loading state.
@@ -214,17 +226,31 @@ impl SegmentMemoryBudget {
                     }
                 }
             }
-            // Allow short-lived quota holders to finish before scoped execution
-            // aborts. Other demand readers keep retrying until cancellation.
+            // Freeze the batch once: later reads cannot prolong this wait.
+            // Even an empty batch gets one retry for short-lived quota holders.
+            wait_through.get_or_insert_with(|| self.active_reads.lock().last_id);
             sleep_async(Duration::from_millis(50)).await;
-            waited_for_memory = true;
         };
         crate::metrics::ENGINE_IA_MEMORY_STORE_READ_RESERVED_BYTES.add(bytes as i64);
         Ok(SegmentReadReservation {
             bytes,
             memory,
             cached,
+            active_read: None,
         })
+    }
+
+    /// Track a fully reserved read after acquiring its loading lock. Prefetch
+    /// waiting for that lock must not prolong a quota-blocked reader's wait.
+    pub fn track_read(&self, reservation: &mut SegmentReadReservation) {
+        let mut active = self.active_reads.lock();
+        active.last_id += 1;
+        let id = active.last_id;
+        active.ids.insert(id);
+        reservation.active_read = Some(ActiveRead {
+            id,
+            reads: self.active_reads.clone(),
+        });
     }
 
     pub fn reclaim_shared(&self, bytes: u64) -> MemoryReclaim {
@@ -233,6 +259,23 @@ impl SegmentMemoryBudget {
             limiter: self.shared.clone(),
             incoming: None,
         }
+    }
+}
+
+#[derive(Default)]
+struct ActiveReads {
+    last_id: u64,
+    ids: BTreeSet<u64>,
+}
+
+struct ActiveRead {
+    id: u64,
+    reads: Arc<Mutex<ActiveReads>>,
+}
+
+impl Drop for ActiveRead {
+    fn drop(&mut self) {
+        self.reads.lock().ids.remove(&self.id);
     }
 }
 
@@ -296,6 +339,8 @@ pub struct SegmentReadReservation {
     bytes: u64,
     memory: MemoryLimiterGuard,
     pub cached: bool,
+    // Drop after memory: completion must mean the temporary quota is released.
+    active_read: Option<ActiveRead>,
 }
 
 impl SegmentReadReservation {

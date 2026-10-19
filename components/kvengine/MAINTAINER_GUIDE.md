@@ -1592,9 +1592,10 @@ Why:
   capacity >= twice the static small-queue cap, so any admitted read can fit
   its source and normalized copy. Retention leaves headroom for one configured
   segment, independent of IO concurrency.
-  Prefetch skips under pressure. Remote Copr async execution retries admission
-  once after 50 ms, then aborts at the handler boundary on exhaustion, releasing
-  request guards and returning a retryable quota error. The read yields to that boundary
+  Prefetch skips under pressure. Remote Copr async execution retries every 50 ms
+  while reads already holding loading locks and full quota finish; later reads
+  do not extend that batch. After a final reclaim, exhaustion aborts at the handler
+  boundary, releasing request guards and returning a retryable quota error
   instead of returning an error into infallible SST iterators. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.

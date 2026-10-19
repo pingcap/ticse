@@ -826,7 +826,7 @@ impl IaManagerCore {
 
         // Reserve before IO; memory backing retains the charge through reader
         // release, while disk mode transfers its permit to the InMem segment.
-        let reservation = if let Some(reserved) = reserved {
+        let mut reservation = if let Some(reserved) = reserved {
             RemoteSegmentReservation::Memory(reserved)
         } else if let Some(budget) = &self.memory_budget {
             RemoteSegmentReservation::Memory(
@@ -841,6 +841,9 @@ impl IaManagerCore {
             return Err(Error::DeadlineExceeded(format!(
                 "acquire remote read memory timeout: {ident}"
             )));
+        }
+        if let RemoteSegmentReservation::Memory(reservation) = &mut reservation {
+            self.memory_budget.as_ref().unwrap().track_read(reservation);
         }
         let permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
@@ -2291,7 +2294,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_admitted_memory_prefetch_finishes_under_request_pressure() {
+    fn test_admitted_memory_prefetch_unblocks_execution_under_request_pressure() {
         let (mgr, fs, mut reads) = gated_read_manager_with_backend(true);
         let _release_on_failure = ReleaseGatedReads(fs.clone());
         let budget = mgr.opts.memory_limiter.as_ref().unwrap().clone();
@@ -2311,21 +2314,24 @@ pub mod tests {
                 Some(1)
             );
             let request = budget.acquire(budget.capacity() - 128).unwrap();
+            let mut read = Box::pin(crate::ia::abort_on_memory_limit(read_memory_segment(
+                &mgr,
+                FileSegmentIdent::new(99, 0, 64),
+            )));
+            // Execution waits beyond one retry for the admitted download.
+            let waiting = tokio::time::timeout(Duration::from_millis(150), &mut read).await;
+            waiting.expect_err("execution must wait for the admitted download");
             fs.gate.add_permits(1);
             prefetch.await.unwrap();
             assert!(mgr.segments.contains(ident));
             assert_eq!(budget.used(), budget.capacity() - 64);
+
+            // Execution can now issue its GET; failure refunds the reservation.
+            fs.gate.add_permits(1);
+            let result = tokio::time::timeout(Duration::from_secs(5), read).await;
+            result.unwrap().unwrap().unwrap_err();
             drop(request);
             mgr.reclaim_memory(64).await.unwrap();
-            assert_eq!(budget.used(), 0);
-
-            // A failed GET releases the combined source and backing reservation.
-            fs.gate.add_permits(1);
-            assert!(
-                prefetch_memory_segment(&mgr, FileSegmentIdent::new(99, 0, 64))
-                    .await
-                    .is_err()
-            );
             assert_eq!(budget.used(), 0);
             assert_eq!(mgr.loading_segments.len(), 0);
         });
@@ -2627,22 +2633,12 @@ pub mod tests {
     }
 
     #[test]
-    fn test_memory_store_cancellation_retains_admission_until_download_stops() {
-        for prefetch in [false, true] {
+    fn test_cancelled_remote_read_retains_admission_until_download_stops() {
+        for (memory_store, prefetch) in [(false, false), (true, false), (true, true)] {
             for timeout in [false, true] {
-                check_cancelled_remote_read_admission(timeout, true, prefetch);
+                check_cancelled_remote_read_admission(timeout, memory_store, prefetch);
             }
         }
-    }
-
-    #[test]
-    fn test_cancelled_remote_read_aborts_download_before_releasing_admission() {
-        check_cancelled_remote_read_admission(false, false, false);
-    }
-
-    #[test]
-    fn test_timed_out_remote_read_aborts_download_before_releasing_admission() {
-        check_cancelled_remote_read_admission(true, false, false);
     }
 
     #[test]
