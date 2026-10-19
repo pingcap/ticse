@@ -95,3 +95,10 @@ The existing `witness` integration tests separately cover retained-log repair an
 truncated-log snapshot recovery with PD scheduling, metadata and TSO unavailable.
 Neither recovery nor typed leader transfer requires PD to convert W or degrade
 the Raft configuration. TSO-dependent SQL transactions still require PD.
+
+The legacy `/unsafe_recover/clear` protocol rejects any selection containing a
+witness Region before writing a recovery batch. A missing user Shard is normal
+for W and must not be interpreted as evidence of isolation. PD's old unsafe
+recovery is also unsupported for dedicated Log Store deployments. Ordinary
+PD-free recovery of an existing group is separate from those destructive APIs;
+new process startup still performs the normal PD Store registration.

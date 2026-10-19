@@ -126,6 +126,143 @@ fn test_unsafe_recover(#[case] encryption_mode: TestEncryptionMode) {
     cluster.stop();
 }
 
+/// The ordinary lack of a W Shard must never authorize the Full-only unsafe
+/// clear path, whether selection is by peer or by keyspace on another Full.
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_unsafe_recover_rejects_witness_without_modifying_state(#[case] fixed_stores: bool) {
+    use hyper::StatusCode;
+    use rfstore::store::{
+        StoreCapability, load_last_raft_state, load_raft_truncated_state, load_witness_apply_state,
+    };
+    use security::SecurityConfig;
+    use test_cloud_server::{ServerClusterBuilder, try_wait};
+    use test_pd_client::PdWrapper;
+    use tikv_util::{
+        config::ReadableDuration,
+        store::{new_peer, new_witness_peer},
+    };
+
+    let nodes = alloc_node_id_vec(3);
+    let log_node = nodes[2];
+    let pd = PdWrapper::new_test(0, &SecurityConfig::default(), None);
+    let client = pd.test_client().unwrap();
+    client.disable_default_operator();
+    let mut cluster = ServerClusterBuilder::new(nodes.clone(), |node, cfg| {
+        cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::secs(600);
+        cfg.raft_store.split_region_check_tick_interval = ReadableDuration::secs(600);
+        if fixed_stores {
+            cfg.raft_store.store_capability = if node == log_node {
+                StoreCapability::LogOnly
+            } else {
+                StoreCapability::Full
+            };
+        }
+    })
+    .pd(pd)
+    .build_ext();
+
+    // Establish the keyspace before adding W; witness topology changes are
+    // deliberately unsupported by this prototype.
+    let keyspace_id = 42;
+    let mut data = cluster.new_client();
+    data.split_keyspaces([keyspace_id]);
+    let i_to_key = generate_keyspace_key(keyspace_id);
+    let region = client.get_region(&encode_bytes(&i_to_key(0))).unwrap();
+    let region_id = region.get_id();
+    client.must_add_peer(
+        region_id,
+        new_peer(cluster.get_store_id(nodes[1]), client.alloc_id().unwrap()),
+    );
+    let witness = new_witness_peer(cluster.get_store_id(log_node), client.alloc_id().unwrap());
+    client.must_add_peer(region_id, witness.clone());
+    data.put_kv(0..4, &i_to_key, crate::i_to_val);
+    data.verify_data_with_ref_store();
+    let raft = cluster.get_rfengine(log_node);
+    let (_, leader) = block_on(client.get_region_leader_by_id(region_id))
+        .unwrap()
+        .unwrap();
+    let leader_node = cluster.get_server_node_id(leader.get_store_id()).unwrap();
+    let committed = load_last_raft_state(&cluster.get_rfengine(leader_node), leader.get_id())
+        .unwrap()
+        .get_commit();
+    assert!(try_wait(
+        || load_witness_apply_state(&raft, witness.get_id())
+            .unwrap()
+            .is_some_and(|state| state.get_applied_index() >= committed),
+        10
+    ));
+    assert!(
+        cluster
+            .get_kvengine(log_node)
+            .get_shard(region_id)
+            .is_none()
+    );
+    let truncated = load_raft_truncated_state(&raft, witness.get_id())
+        .map(|state| (state.get_index(), state.get_term()));
+    let cursor = load_witness_apply_state(&raft, witness.get_id()).unwrap();
+
+    {
+        let dfs = cluster.get_dfs().unwrap();
+        let _enter = dfs.get_runtime().enter();
+        let cluster_id = client.get_cluster_id().unwrap();
+        for (node, selector) in [
+            (log_node, format!("region_id={region_id}")),
+            (log_node, format!("keyspace_id={keyspace_id}")),
+            (nodes[1], format!("keyspace_id={keyspace_id}")),
+        ] {
+            let url = format!(
+                "http://{}/unsafe_recover/clear?cluster_id={cluster_id}&{selector}",
+                cluster.status_addr(node)
+            );
+            let req = Request::post(url).body(Body::empty()).unwrap();
+            let response = block_on(hyper::Client::new().request(req)).unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = block_on(hyper::body::to_bytes(response.into_body())).unwrap();
+            assert!(String::from_utf8_lossy(&body).contains("containing LogOnly peers"));
+        }
+    }
+    assert_eq!(
+        load_raft_truncated_state(&raft, witness.get_id())
+            .map(|state| (state.get_index(), state.get_term())),
+        truncated
+    );
+    // Regular replication may advance the cursor during the HTTP requests.
+    // Rejecting unsafe recovery must not reset it or move the truncation floor.
+    let current = load_witness_apply_state(&raft, witness.get_id())
+        .unwrap()
+        .unwrap();
+    assert!(current.get_applied_index() >= cursor.unwrap().get_applied_index());
+
+    // Reopening W must see the original checkpoint/log boundary and still
+    // support the acknowledged data on the Full voters.
+    cluster.restart_node(log_node, Duration::ZERO, true, |_, _| {});
+    assert!(
+        cluster
+            .get_kvengine(log_node)
+            .get_shard(region_id)
+            .is_none()
+    );
+    data.put_kv(4..8, &i_to_key, crate::i_to_val);
+    data.verify_data_with_ref_store();
+    let (_, leader) = block_on(client.get_region_leader_by_id(region_id))
+        .unwrap()
+        .unwrap();
+    let leader_node = cluster.get_server_node_id(leader.get_store_id()).unwrap();
+    let committed = load_last_raft_state(&cluster.get_rfengine(leader_node), leader.get_id())
+        .unwrap()
+        .get_commit();
+    let raft = cluster.get_rfengine(log_node);
+    assert!(try_wait(
+        || load_witness_apply_state(&raft, witness.get_id())
+            .unwrap()
+            .is_some_and(|state| state.get_applied_index() >= committed),
+        10
+    ));
+    cluster.stop();
+}
+
 fn request_unsafe_recover(cluster: &ServerCluster, node_id: u16, region_id: u64) {
     let _enter = cluster.get_dfs().unwrap().get_runtime().enter();
     let cluster_id = cluster.get_pd_client().get_cluster_id().unwrap();

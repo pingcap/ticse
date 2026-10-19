@@ -345,6 +345,9 @@ Key behaviors.
 - Explicit Full/LogOnly Store capability is checked before KV recovery and
   persisted before PD registration. Node generates its reserved capability label
   from local configuration; a LogOnly Store cannot bootstrap the first data Region.
+- The Full-only `/unsafe_recover/clear` protocol preflights every selected Region
+  and rejects any containing LogOnly peers. Absence of a KV Shard does not mean a
+  live witness is blacklisted; resetting its log without its control cursor is unsafe.
 
 ### Cluster bootstrap
 If the cluster is not bootstrapped, the first store may bootstrap it.

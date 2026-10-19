@@ -177,6 +177,48 @@ fn test_server_pd_transfer_leader_multi_target() {
 /// routing. In particular, no leader lookup or operator can fall back to PD.
 #[test]
 fn test_witness_recovers_lagging_full_voter_without_pd() {
+    recover_lagging_full_voter_without_pd(false);
+}
+
+#[test]
+fn test_log_store_recovers_lagging_full_voter_without_pd() {
+    recover_lagging_full_voter_without_pd(true);
+}
+
+/// Boots each dedicated Store with its actual immutable capability. The shared
+/// cluster configuration is restored after startup so later Full restarts keep
+/// their mode; a W restart explicitly restores LogOnly below.
+fn start_recovery_cluster(cluster: &mut Cluster<NodeCluster>, fixed_stores: bool) -> u64 {
+    use rfstore::store::StoreCapability;
+
+    if !fixed_stores {
+        return cluster.run_conf_change();
+    }
+    let engines = cluster.create_engines();
+    let region_id = cluster.bootstrap_conf_change(engines);
+    for node_id in 1..=3 {
+        cluster.cfg.raft_store.store_capability = if node_id == 2 {
+            StoreCapability::LogOnly
+        } else {
+            StoreCapability::Full
+        };
+        cluster.run_node(node_id).unwrap();
+    }
+    cluster.cfg.raft_store.store_capability = StoreCapability::Full;
+    region_id
+}
+
+fn restart_recovery_witness(cluster: &mut Cluster<NodeCluster>, fixed_stores: bool) {
+    let configured = cluster.cfg.raft_store.store_capability;
+    if fixed_stores {
+        cluster.cfg.raft_store.store_capability = rfstore::store::StoreCapability::LogOnly;
+    }
+    cluster.stop_node(2);
+    cluster.run_node(2).unwrap();
+    cluster.cfg.raft_store.store_capability = configured;
+}
+
+fn recover_lagging_full_voter_without_pd(fixed_stores: bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
@@ -196,7 +238,7 @@ fn test_witness_recovers_lagging_full_voter_without_pd() {
     cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
     let pd = cluster.pd_client.clone();
     pd.disable_default_operator();
-    let region_id = cluster.run_conf_change();
+    let region_id = start_recovery_cluster(&mut cluster, fixed_stores);
     pd.must_add_peer(region_id, new_peer(3, 3));
     pd.must_add_peer(region_id, new_witness_peer(2, 2));
     cluster.must_put(b"baseline", b"before-failure");
@@ -234,6 +276,12 @@ fn test_witness_recovers_lagging_full_voter_without_pd() {
         sleep_ms(10);
     }
     assert!(cluster.raft_state(3, 3).unwrap().get_last_index() < committed);
+    if fixed_stores {
+        // Recreate W's GlobalContext, including an empty remote capability
+        // cache, before PD goes down. Recovery must use only existing members.
+        restart_recovery_witness(&mut cluster, true);
+        shard_must_not_exist(&cluster.get_engine(2), region_id);
+    }
 
     // Drop the first TimeoutNow to exercise autonomous retry after raft-rs'
     // transfer timeout, while observing that W really performs the handoff.
@@ -257,6 +305,7 @@ fn test_witness_recovers_lagging_full_voter_without_pd() {
     pd.set_available(false);
     block_on(pd.get_region_by_id(region_id)).unwrap_err();
     block_on(pd.get_tso()).unwrap_err();
+    block_on(pd.get_store_async(2)).unwrap_err();
     cluster.stop_node(1);
 
     let local_leader = |store_id| {
@@ -340,6 +389,15 @@ fn test_witness_recovers_lagging_full_voter_without_pd() {
 /// from shared DFS and the retained suffix without PD.
 #[test]
 fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
+    recover_full_voter_from_snapshot_without_pd(false);
+}
+
+#[test]
+fn test_log_store_recovers_full_voter_from_snapshot_without_pd() {
+    recover_full_voter_from_snapshot_without_pd(true);
+}
+
+fn recover_full_voter_from_snapshot_without_pd(fixed_stores: bool) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::executor::block_on;
@@ -367,7 +425,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     cluster.cfg.raft_store.cold_region.policy = ColdRegionPolicy::Enabled;
     let pd = cluster.pd_client.clone();
     pd.disable_default_operator();
-    let region_id = cluster.run_conf_change();
+    let region_id = start_recovery_cluster(&mut cluster, fixed_stores);
     pd.must_add_peer(region_id, new_peer(3, 3));
     pd.must_add_peer(region_id, new_witness_peer(2, 2));
     cluster.must_put(b"baseline", b"before-failure");
@@ -449,8 +507,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
                 .unwrap();
         }
     }
-    cluster.stop_node(2);
-    cluster.run_node(2).unwrap();
+    restart_recovery_witness(&mut cluster, fixed_stores);
     assert_eq!(
         cluster.truncated_state(2, 2).unwrap().get_index(),
         snapshot_index
@@ -518,6 +575,7 @@ fn test_witness_recovers_full_voter_from_snapshot_without_pd() {
     pd.set_available(false);
     block_on(pd.get_region_by_id(region_id)).unwrap_err();
     block_on(pd.get_tso()).unwrap_err();
+    block_on(pd.get_store_async(2)).unwrap_err();
     cluster.stop_node(1);
     let local_leader = |store_id| {
         let req = new_status_request(region_id, new_peer(store_id, 0), new_region_leader_cmd());
