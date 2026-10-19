@@ -1030,7 +1030,10 @@ Why:
 - Columnar file properties persist `origin_fid`, the file ID used to derive
   encrypted pack IVs. Readers fall back to the current physical file ID for
   legacy files that predate this property.
-- Special columns exist for handle and MVCC version.
+- Special columns exist for handle and MVCC version. Version metadata and
+  buffers retain ID `-1024`; read projections, predicates and FFI also accept
+  TiDB's commit timestamp ID `-5`. Both IDs resolve to the dedicated version
+  slot, never a regular/default-valued column, and disable pack clean read.
 - L2 pack min-max indexes include the unsigned MVCC commit timestamp column,
   excluding deleted rows as for regular columns. Missing indexes in older files
   conservatively retain packs during predicate filtering.
