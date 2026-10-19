@@ -1,176 +1,94 @@
 name: CD
 
 on:
-  push:
-    tags:
-      - 'v*'
-  schedule:
-    # Beijing Time 01:00 (UTC+8) daily
-    - cron: "0 17 * * *"
   workflow_dispatch:
-    inputs:
-      update_daily_run_image:
-        description: "update daily-run image"
-        type: boolean
-        default: false
-      daily_run_image_tag:
-        description: "daily-run image tag"
-        type: string
-        default: "v8.5.3"
+
+permissions:
+  contents: read
 
 concurrency:
-  group: cd-${{ github.sha }}
-  cancel-in-progress: true
+  group: cd-fallback-amd64-${{ github.run_id }}
+  cancel-in-progress: false
 
 env:
+  SOURCE_SHA: 2f15bda321761ec47d45d19d88fe32f375588ab5
   TIKV_IMAGE_REPOSITORY: hub.pingcap.net/sunxiaoguang/serverless/tikv
-  TIKV_IMAGE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || github.sha }}
+  TIKV_IMAGE_VERSION: 2f15bda321761ec47d45d19d88fe32f375588ab5-fallback-amd64
 
 jobs:
-  # Decide whether to run scheduled CD based on the existence of artifact.
-  check-update:
-    name: Check existing artifact
-    runs-on: [amd64, cd]
-    outputs:
-      run: ${{ steps.decide.outputs.run }}
-    steps:
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: Decide whether to run (skip if artifact exists)
-        id: decide
-        run: |
-          set -euo pipefail
-
-          # Non-scheduled events always run.
-          if [ "${{ github.event_name }}" != "schedule" ]; then
-            echo "Non-scheduled events always run."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          IMAGE_TAG="${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}"
-          
-          if docker manifest inspect "$IMAGE_TAG" > /dev/null 2>&1; then
-            echo "Image $IMAGE_TAG exists. Skipping build."
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "Image $IMAGE_TAG does not exist. Running build."
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  build-arm64:
-    name: Build ARM64 Image
-    runs-on: arm64
-    timeout-minutes: 120
-    needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
-    steps:
-      - name: Check out Code
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: Build Image Harbor
-        uses: docker/build-push-action@v6
-        with:
-          platforms: "linux/arm64"
-          push: true
-          # To disable the unnecessary git pull
-          context: .
-          build-args: |
-            GIT_HASH=${{ github.sha }}
-            GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-            GIT_BRANCH=${{ github.ref }}
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          tags: |
-            ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-arm64
   build-amd64:
-    name: Build AMD64 Image
-    runs-on: [amd64, cd]
-    timeout-minutes: 120
-    needs: [check-update]
-    if: ${{ github.event_name != 'schedule' || needs.check-update.outputs.run == 'true' }}
+    name: Build exact PR 6297 source on alternate AMD64 runner
+    runs-on: [amd64, ci]
+    timeout-minutes: 90
     steps:
-      - name: Check out Code
+      - name: Check out exact validated source
         uses: actions/checkout@v4
         with:
+          ref: 2f15bda321761ec47d45d19d88fe32f375588ab5
           token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: Build Image Harbor
-        uses: docker/build-push-action@v6
-        with:
-          platforms: "linux/amd64"
-          push: true
-          # To disable the unnecessary git pull
-          context: .
-          build-args: |
-            GIT_HASH=${{ github.sha }}
-            GIT_TAG=${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-            GIT_BRANCH=${{ github.ref }}
-            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
-          tags: |
-            ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}-amd64
-  multi-arch:
-    name: Create Multi-Architecture Image
-    runs-on: [amd64, cd]
-    needs: ["build-arm64", "build-amd64"]
-    env:
-      DAILY_RUN_IMAGE_TAG: ${{ inputs.daily_run_image_tag || 'v8.5.3' }}
-    steps:
-      - name: Login to Harbor
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: ${{ secrets.HARBOR_USER }}
-          password: ${{ secrets.HARBOR_TOKEN }}
-      - name: create-manifest-harbor
-        run: |
-          docker manifest create "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}" \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64" \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
-      - name: push-manifest-harbor
-        run: |
-          docker manifest push "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}"
-      - name: Login to Harbor (keyspace)
-        if: ${{ inputs.update_daily_run_image || github.ref == 'refs/heads/cloud-engine' || startsWith(github.ref, 'refs/tags/') }}
-        uses: docker/login-action@v3
-        with:
-          registry: hub.pingcap.net
-          username: "robot$keyspace+cdbot"
-          password: ${{ secrets.HARBOR_KEYSPACE_TOKEN }}
-      - name: set-additional-tags
-        if: ${{ inputs.update_daily_run_image || github.ref == 'refs/heads/cloud-engine' || startsWith(github.ref, 'refs/tags/') }}
+          persist-credentials: false
+      - name: Verify source and bounded Docker/network preflight
+        timeout-minutes: 2
+        shell: bash
         run: |
           set -euo pipefail
-
-          # If triggered by a push tag, use the tag name; otherwise use DAILY_RUN_IMAGE_TAG.
-          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-            TARGET_TAG="${GITHUB_REF#refs/tags/}"
-          else
-            TARGET_TAG="${DAILY_RUN_IMAGE_TAG}"
-          fi
-
-          echo "Using target tag: ${TARGET_TAG}"
-
-          # Remove the local manifest entry if it exists
-          docker manifest rm hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG} || true
-          
-          docker manifest create hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG} \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-amd64" \
-          --amend "${TIKV_IMAGE_REPOSITORY}:${TIKV_IMAGE_VERSION}-arm64"
-          
-          docker manifest push hub.pingcap.net/keyspace/tikv-cse:${TARGET_TAG}
+          test "${RUNNER_NAME}" != "runner-amd64-cloud-ecosystem-03-cd"
+          test "$(uname -m)" = "x86_64"
+          test "$(git rev-parse HEAD)" = "${SOURCE_SHA}"
+          test -z "$(git status --porcelain)"
+          mkdir -p "${RUNNER_TEMP}/pr6297-fallback-proof"
+          {
+            printf 'source_sha=%s\n' "${SOURCE_SHA}"
+            printf 'source_tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'workflow_sha=%s\n' "${GITHUB_SHA}"
+            printf 'runner_name=%s\n' "${RUNNER_NAME}"
+            sha256sum Dockerfile Cargo.lock rust-toolchain.toml
+          } | tee "${RUNNER_TEMP}/pr6297-fallback-proof/source.txt"
+          timeout 20s docker version
+          timeout 20s docker buildx version
+          timeout 20s docker info > /dev/null
+          GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null timeout 45s git ls-remote --exit-code \
+            https://github.com/breezewish/lindera refs/heads/v0.43.1-tokio-1.24 > /dev/null
+      - name: Login to Harbor
+        uses: docker/login-action@v3
+        with:
+          registry: hub.pingcap.net
+          username: ${{ secrets.HARBOR_USER }}
+          password: ${{ secrets.HARBOR_TOKEN }}
+      - name: Build unchanged source Dockerfile to isolated fallback tag
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          platforms: linux/amd64
+          push: true
+          context: .
+          build-args: |
+            GIT_HASH=2f15bda321761ec47d45d19d88fe32f375588ab5
+            GIT_TAG=
+            GIT_BRANCH=refs/heads/codex/adaptive-write-admission-202603
+            GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+          tags: ${{ env.TIKV_IMAGE_REPOSITORY }}:${{ env.TIKV_IMAGE_VERSION }}
+      - name: Verify published AMD64 binary and record digest
+        timeout-minutes: 5
+        shell: bash
+        env:
+          BUILT_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -n "${BUILT_DIGEST}"
+          IMAGE="${TIKV_IMAGE_REPOSITORY}@${BUILT_DIGEST}"
+          docker run --rm --pull always --platform linux/amd64 "${IMAGE}" --version \
+            | tee "${RUNNER_TEMP}/pr6297-fallback-proof/version.txt"
+          grep -F -- "${SOURCE_SHA}" "${RUNNER_TEMP}/pr6297-fallback-proof/version.txt"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "${IMAGE}")" = "linux/amd64"
+          {
+            printf 'image_tag=%s:%s\n' "${TIKV_IMAGE_REPOSITORY}" "${TIKV_IMAGE_VERSION}"
+            printf 'image_digest=%s\n' "${BUILT_DIGEST}"
+          } | tee "${RUNNER_TEMP}/pr6297-fallback-proof/image.txt"
+      - name: Upload bounded source and image proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pr6297-fallback-source-proof-${{ github.run_id }}
+          path: ${{ runner.temp }}/pr6297-fallback-proof/*.txt
+          if-no-files-found: warn
