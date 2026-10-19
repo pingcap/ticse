@@ -61,7 +61,6 @@ make_auto_flush_static_metric! {
         bypass_resolved,
         readthrough,
         readthrough_used,
-        readthrough_reread,
     }
 
     pub label_enum WaitType {
@@ -311,7 +310,6 @@ impl From<GcKeysDetail> for ScanKind {
             GcKeysDetail::bypass_resolved => ScanKind::bypass_resolved,
             GcKeysDetail::readthrough => ScanKind::readthrough,
             GcKeysDetail::readthrough_used => ScanKind::readthrough_used,
-            GcKeysDetail::readthrough_reread => ScanKind::readthrough_reread,
         }
     }
 }

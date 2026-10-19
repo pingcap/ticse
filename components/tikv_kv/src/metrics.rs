@@ -33,7 +33,6 @@ make_auto_flush_static_metric! {
         bypass_resolved,
         readthrough,
         readthrough_used,
-        readthrough_reread,
     }
 
     pub struct GcKeysCounterVec: LocalIntCounter {
