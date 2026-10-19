@@ -15,7 +15,7 @@ use txn_types::{
 
 use crate::storage::{
     REQUEST_EXCEED_BOUND,
-    config::ReadRescheduleOptions,
+    config::StorageRuntimeConfig,
     mvcc,
     mvcc::NewerTsCheckState,
     txn::{Error, ErrorInner, Result, TxnEntry, TxnEntryStore},
@@ -69,7 +69,7 @@ pub struct CloudStore<S: Snapshot> {
     stats: Statistics,
     incremental_get_met_newer_ts_data: NewerTsCheckState,
     check_has_newer_ts_data: bool,
-    read_reschedule_options: ReadRescheduleOptions,
+    runtime_config: StorageRuntimeConfig,
 }
 
 #[maybe_async::async_trait]
@@ -229,12 +229,12 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
         statistics: &mut Vec<Statistics>,
     ) -> Result<Vec<Result<Option<Value>>>> {
         self.trace_batch_get_entry(keys);
+        let read_reschedule_options = self.runtime_config.read_reschedule().snapshot();
         let res_vec = super::store::batch_get_with_reschedule(
             self,
             keys,
             statistics,
-            self.read_reschedule_options
-                .batch_get_fairness_checkpoint_keys,
+            read_reschedule_options.batch_get_fairness_checkpoint_keys,
         )
         .await?;
         self.trace_batch_get_result(keys, &res_vec);
@@ -302,6 +302,8 @@ impl<S: Snapshot> CloudStore<S> {
     /// whose conflicting Put or Delete locks can be read through. Each read
     /// operation decides whether it can honor the hints. Reads that require an
     /// exact commit timestamp cannot because the hint contains only start_ts.
+    /// Each operation snapshots the settings it needs from `runtime_config` so
+    /// an online update cannot change that operation while it is running.
     pub fn new(
         snapshot: S,
         start_ts: u64,
@@ -309,7 +311,7 @@ impl<S: Snapshot> CloudStore<S> {
         access_locks: TsSet,
         fill_cache: bool,
         check_has_newer_ts_data: bool,
-        read_reschedule_options: ReadRescheduleOptions,
+        runtime_config: StorageRuntimeConfig,
     ) -> Self {
         Self {
             marker: PhantomData,
@@ -326,7 +328,7 @@ impl<S: Snapshot> CloudStore<S> {
                 NewerTsCheckState::Unknown
             },
             check_has_newer_ts_data,
-            read_reschedule_options,
+            runtime_config,
         }
     }
 
@@ -572,8 +574,7 @@ impl<S: Snapshot> CloudStore<S> {
             output_delete,
             check_has_newer_ts_data,
             load_commit_ts,
-            self.read_reschedule_options
-                .cloud_store_fair_cpu_checkpoint_entries,
+            self.runtime_config.clone(),
         )
         .await
     }
@@ -624,7 +625,6 @@ pub fn check_locks(
             stats,
             met_newer_ts_data,
             read_through_require_commit_ts,
-            true,
         )?;
         lock_iter.next();
         stats.lock.next_tombstone += lock_iter.take_skipped_tombstones();
@@ -647,7 +647,6 @@ fn check_current_lock(
     stats: &mut Statistics,
     met_newer_ts_data: &mut NewerTsCheckState,
     read_through_require_commit_ts: bool,
-    count_lock_hints: bool,
 ) -> mvcc::Result<ReadLockAction> {
     let raw_key = lock_iter.key();
     let key = Key::from_raw(raw_key);
@@ -671,14 +670,12 @@ fn check_current_lock(
         read_through_require_commit_ts,
         IsolationLevel::Si,
     )?;
-    if count_lock_hints {
-        match &action {
-            ReadLockAction::ReadThrough(_) => stats.lock.readthrough += 1,
-            ReadLockAction::Bypass(bypass) if bypass.by_resolved => {
-                stats.lock.bypass_resolved += 1;
-            }
-            ReadLockAction::Bypass(_) => {}
+    match &action {
+        ReadLockAction::ReadThrough(_) => stats.lock.readthrough += 1,
+        ReadLockAction::Bypass(bypass) if bypass.by_resolved => {
+            stats.lock.bypass_resolved += 1;
         }
+        ReadLockAction::Bypass(_) => {}
     }
     Ok(action)
 }
@@ -1113,8 +1110,21 @@ impl IterRescheduler {
     }
 }
 
-const MAX_READ_THROUGH_LOCK_CACHE_BYTES: usize = 1024 * 1024;
-const MAX_CACHED_READ_THROUGH_VALUE_BYTES: usize = 128 * 1024;
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanTestEvent {
+    BeforeLockRange,
+    BeforeLockKey,
+    AfterLockCached,
+    AfterLockRange,
+    AfterWriteRange,
+    BeforeWriteNext,
+}
+
+// Instance-local callbacks let unit tests interleave real writes with reads
+// without global failpoints or scheduler-dependent timing.
+#[cfg(test)]
+type ScanTestHook = std::sync::Arc<dyn Fn(ScanTestEvent, &read::Iterator) + Send + Sync>;
 
 /// Iterates over the locks whose values a snapshot read may read through.
 ///
@@ -1135,10 +1145,9 @@ struct LockReadThroughIter {
     start_ts: u64,
     load_commit_ts: bool,
     current_value: Option<ValueEntry>,
-    // LockScanner sets this while revisiting an already checked suffix. Only
-    // hint counts are suppressed; physical read statistics still accumulate.
-    is_revisit: bool,
     rescheduler: IterRescheduler,
+    #[cfg(test)]
+    test_hook: Option<ScanTestHook>,
 }
 
 impl LockReadThroughIter {
@@ -1158,8 +1167,9 @@ impl LockReadThroughIter {
             start_ts,
             load_commit_ts: false,
             current_value: None,
-            is_revisit: false,
             rescheduler,
+            #[cfg(test)]
+            test_hook: None,
         }
     }
 
@@ -1171,6 +1181,27 @@ impl LockReadThroughIter {
     #[inline]
     pub fn key(&self) -> &[u8] {
         if self.valid() { self.iter.key() } else { &[] }
+    }
+
+    #[inline]
+    pub fn value_entry(&self) -> mvcc::Result<&ValueEntry> {
+        self.current_value.as_ref().ok_or_else(|| {
+            mvcc::ErrorInner::Other(box_err!(
+                "LockReadThroughIter.value_entry called when not valid"
+            ))
+            .into()
+        })
+    }
+
+    #[inline]
+    pub fn current_lock(&mut self) -> mvcc::Result<txn_types::LockWithValueRef<'_>> {
+        if !self.valid() {
+            return Err(mvcc::ErrorInner::Other(box_err!(
+                "LockReadThroughIter.current_lock called when not valid"
+            ))
+            .into());
+        }
+        txn_types::LockWithValueRef::parse(self.iter.val()).map_err(mvcc::Error::from)
     }
 
     /// Ends the current scan without closing the reusable engine iterator.
@@ -1194,6 +1225,11 @@ impl LockReadThroughIter {
     ) -> mvcc::Result<()> {
         self.stop();
         self.load_commit_ts = load_commit_ts;
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(ScanTestEvent::BeforeLockRange, &self.iter);
+        }
+        fail::fail_point!("cloud_store_before_lock_scan");
         if self.iter.set_range(lower_bound, upper_bound).await {
             statistics.lock.seek += 1;
         }
@@ -1222,6 +1258,7 @@ impl LockReadThroughIter {
         Ok(entry)
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn is_reverse(&self) -> bool {
         self.iter.is_reverse()
@@ -1252,6 +1289,10 @@ impl LockReadThroughIter {
     ) -> mvcc::Result<()> {
         self.current_value = None;
         while self.iter.valid() {
+            #[cfg(test)]
+            if let Some(hook) = &self.test_hook {
+                hook(ScanTestEvent::BeforeLockKey, &self.iter);
+            }
             self.rescheduler.may_yield(self.scanned_entries()).await;
             let action = check_current_lock(
                 &mut self.iter,
@@ -1261,7 +1302,6 @@ impl LockReadThroughIter {
                 statistics,
                 met_newer_ts_data,
                 self.load_commit_ts,
-                !self.is_revisit,
             )?;
             if let ReadLockAction::ReadThrough(value) = action {
                 self.current_value = Some(value);
@@ -1277,26 +1317,19 @@ impl LockReadThroughIter {
 /// Supplies committed-lock values to `CloudStoreScanner` in scan order.
 ///
 /// Call `begin_scan` before reading. It checks the entire lock range for
-/// conflicts while caching read-through entries up to a soft byte limit. An
-/// entry larger than the per-value limit keeps only its key and is loaded from
-/// the same snapshot when consumed. Once the total cache limit is exceeded, the
-/// iterator is positioned on the uncached suffix only when its first entry is
-/// consumed. `stop` clears this state; a later `begin_scan` may start a
-/// different range.
+/// conflicts and caches every accepted read-through key and value before the
+/// Write CF iterator is positioned. The cache limit is hard: a committed lock
+/// that would exceed it is returned as `KeyIsLocked`, allowing the client to
+/// resolve and retry without mixing Lock and Write CF states from different
+/// times. `stop` clears this state; a later `begin_scan` may start a different
+/// range.
 struct LockScanner {
-    snap: SnapAccess,
-    // Limits are fields so tests can exercise cache boundaries with small values.
+    // The limit is a field so tests can exercise cache boundaries with small values.
     max_read_through_lock_cache_bytes: usize,
-    max_cached_read_through_value_bytes: usize,
-    // A cached prefix in scan order. `None` retains only the key for an
-    // oversized value; `Some` may contain an empty value for a committed Delete.
-    cached_read_through_locks: VecDeque<(Vec<u8>, Option<ValueEntry>)>,
-    // First and last uncached read-through keys in scan order. The first key
-    // participates in merging before the suffix iterator is positioned.
-    pending_uncached_range: Option<(Vec<u8>, Vec<u8>)>,
-    // Invalid after validation. Positioned lazily when the first uncached
-    // entry is consumed, then reused for the rest of the suffix.
-    remain_read_through_locks: LockReadThroughIter,
+    cached_read_through_locks: VecDeque<(Vec<u8>, ValueEntry)>,
+    // This iterator is exhausted after a successful `begin_scan`; it is never
+    // repositioned while cached entries are consumed.
+    read_through_iter: LockReadThroughIter,
 }
 
 // Interface used by `CloudStoreScanner`.
@@ -1310,15 +1343,13 @@ impl LockScanner {
         bypass_locks: TsSet,
         access_locks: TsSet,
         start_ts: u64,
+        max_read_through_lock_cache_bytes: usize,
         rescheduler: IterRescheduler,
     ) -> Self {
         Self {
-            snap: snap.clone(),
-            max_read_through_lock_cache_bytes: MAX_READ_THROUGH_LOCK_CACHE_BYTES,
-            max_cached_read_through_value_bytes: MAX_CACHED_READ_THROUGH_VALUE_BYTES,
+            max_read_through_lock_cache_bytes,
             cached_read_through_locks: VecDeque::new(),
-            pending_uncached_range: None,
-            remain_read_through_locks: LockReadThroughIter::new(
+            read_through_iter: LockReadThroughIter::new(
                 snap,
                 desc,
                 fill_cache,
@@ -1342,8 +1373,12 @@ impl LockScanner {
         met_newer_ts_data: &mut NewerTsCheckState,
     ) -> Result<()> {
         self.stop();
-        let iter = &mut self.remain_read_through_locks;
-        iter.is_revisit = false;
+        let iter = &mut self.read_through_iter;
+
+        // Publish the cache only after the entire range has been validated. An
+        // error must not expose a partially collected read-through prefix.
+        let mut cached_read_through_locks = VecDeque::new();
+        let mut total_cached_size: usize = 0;
         iter.begin_scan(
             load_commit_ts,
             lower_bound,
@@ -1353,53 +1388,41 @@ impl LockScanner {
         )
         .await?;
 
-        // Publish the cache only after the entire range has been validated. An
-        // error must not expose a partially collected read-through prefix.
-        let mut cached_read_through_locks = VecDeque::new();
-        let mut total_cached_size: usize = 0;
-        // First and last uncached read-through keys in scan order.
-        let mut uncached_range: Option<(Vec<u8>, Vec<u8>)> = None;
         while iter.valid() {
-            let cache_key = if let Some((_, last_key)) = &mut uncached_range {
-                last_key.clear();
-                last_key.extend_from_slice(iter.key());
-                None
-            } else {
-                Some(iter.key().to_vec())
-            };
+            let raw_key_ref = iter.key();
+            let value_entry_ref = iter.value_entry()?;
+            let next_cached_size = total_cached_size
+                .saturating_add(raw_key_ref.len())
+                .saturating_add(value_entry_ref.value.len());
+            if next_cached_size > self.max_read_through_lock_cache_bytes {
+                let raw_key = raw_key_ref.to_vec();
+                let lock = iter.current_lock()?;
+                let err =
+                    mvcc::Error::from(mvcc::ErrorInner::KeyIsLocked(lock.into_lock_info(raw_key)));
+                iter.stop();
+                return Err(err.into());
+            }
 
+            let raw_key = raw_key_ref.to_vec();
             let entry = iter
                 .next_with_take_current_value(statistics, met_newer_ts_data)
                 .await?;
-
-            let Some(raw_key) = cache_key else {
-                continue;
-            };
-
-            let cached_entry =
-                (entry.value.len() <= self.max_cached_read_through_value_bytes).then_some(entry);
-            total_cached_size +=
-                raw_key.len() + cached_entry.as_ref().map_or(0, |entry| entry.value.len());
-            cached_read_through_locks.push_back((raw_key, cached_entry));
-            // Keep the entry that crosses the soft limit. The next entry starts
-            // the uncached suffix, which is revisited only when consumed.
-            if iter.valid() && total_cached_size > self.max_read_through_lock_cache_bytes {
-                let key = iter.key().to_vec();
-                uncached_range = Some((key.clone(), key));
+            total_cached_size = next_cached_size;
+            cached_read_through_locks.push_back((raw_key, entry));
+            #[cfg(test)]
+            if let Some(hook) = &iter.test_hook {
+                hook(ScanTestEvent::AfterLockCached, &iter.iter);
             }
         }
 
-        self.pending_uncached_range = uncached_range;
         self.cached_read_through_locks = cached_read_through_locks;
         Ok(())
     }
 
-    /// Whether a cached or uncached read-through entry is available.
+    /// Whether a cached read-through entry is available.
     #[inline]
     pub fn valid(&self) -> bool {
         !self.cached_read_through_locks.is_empty()
-            || self.pending_uncached_range.is_some()
-            || self.remain_read_through_locks.valid()
     }
 
     /// Returns the current key, or an empty slice when invalid.
@@ -1407,115 +1430,23 @@ impl LockScanner {
     pub fn key(&self) -> &[u8] {
         if let Some((key, _)) = self.cached_read_through_locks.front() {
             key
-        } else if let Some((first_key, _)) = &self.pending_uncached_range {
-            first_key
         } else {
-            self.remain_read_through_locks.key()
+            &[]
         }
     }
 
     /// Consumes and returns the current entry, then advances to the next one.
-    /// Oversized cached values are loaded from the same snapshot on demand.
-    /// The uncached suffix is positioned only when its first entry is consumed.
-    #[maybe_async::both]
-    pub async fn next_read_through_with_take_current(
+    pub fn next_read_through_with_take_current(
         &mut self,
         statistics: &mut Statistics,
-        met_newer_ts_data: &mut NewerTsCheckState,
     ) -> mvcc::Result<(Vec<u8>, ValueEntry)> {
-        if let Some((key, entry)) = self.cached_read_through_locks.pop_front() {
-            let entry = match entry {
-                Some(entry) => entry,
-                None => {
-                    let entry = self.read_through_from_snapshot(&key, statistics).await?;
-                    statistics.lock.readthrough_reread += 1;
-                    entry
-                }
-            };
-            statistics.lock.readthrough_used += 1;
-            return Ok((key, entry));
-        }
-
-        if let Some((mut first_key, mut last_key)) = self.pending_uncached_range.take() {
-            let iter = &mut self.remain_read_through_locks;
-            let (lower, upper) = if iter.is_reverse() {
-                // The upper bound is exclusive; appending 0x00 includes `first_key`.
-                first_key.push(0);
-                (Bytes::from(last_key), Bytes::from(first_key))
-            } else {
-                // The upper bound is exclusive; appending 0x00 includes `last_key`.
-                last_key.push(0);
-                (Bytes::from(first_key), Bytes::from(last_key))
-            };
-            iter.is_revisit = true;
-            iter.begin_scan(
-                iter.load_commit_ts,
-                lower,
-                upper,
-                statistics,
-                met_newer_ts_data,
-            )
-            .await?;
-        }
-
-        let key = self.remain_read_through_locks.key().to_vec();
-        let entry = self
-            .remain_read_through_locks
-            .next_with_take_current_value(statistics, met_newer_ts_data)
-            .await?;
-        // Count only the consumed entry, not the next lock read ahead by the
-        // iterator or the initial suffix positioning.
+        let entry = self.cached_read_through_locks.pop_front().ok_or_else(|| {
+            mvcc::ErrorInner::Other(box_err!(
+                "LockScanner.next_read_through_with_take_current called when not valid"
+            ))
+        })?;
         statistics.lock.readthrough_used += 1;
-        statistics.lock.readthrough_reread += 1;
-        Ok((key, entry))
-    }
-
-    #[maybe_async::both]
-    async fn read_through_from_snapshot(
-        &mut self,
-        raw_key: &[u8],
-        statistics: &mut Statistics,
-    ) -> mvcc::Result<ValueEntry> {
-        let item = self
-            .snap
-            .get(
-                LOCK_CF,
-                raw_key,
-                self.snap.get_mem_table_snap_version().into_inner(),
-            )
-            .await;
-        statistics.lock.get += 1;
-        statistics.lock.flow_stats.read_keys += 1;
-        statistics.lock.flow_stats.read_bytes += raw_key.len() + item.value_len();
-        statistics.lock.processed_keys += 1;
-        statistics.total_size += raw_key.len() + item.value_len();
-        if item.value_len() == 0 {
-            return Err(mvcc::ErrorInner::Other(box_err!(
-                "cached read-through lock is missing from the snapshot"
-            ))
-            .into());
-        }
-
-        // The initial scan validated this lock in the same snapshot. Only its
-        // value needs to be decoded again when the cached key is consumed.
-        let lock = txn_types::parse_non_shared_lock(item.get_value())?;
-        match lock.lock_type {
-            LockType::Put => {
-                let Some(value) = lock.short_value else {
-                    return Err(mvcc::ErrorInner::Other(box_err!(
-                        "cached read-through Put lock is missing its value"
-                    ))
-                    .into());
-                };
-                Ok(ValueEntry::from_value(value))
-            }
-            LockType::Delete => Ok(ValueEntry::from_value(Vec::new())),
-            lock_type => Err(mvcc::ErrorInner::Other(box_err!(
-                "cached read-through lock has unexpected type {:?}",
-                lock_type
-            ))
-            .into()),
-        }
+        Ok(entry)
     }
 
     /// Ends the current scan and discards cached entries. Call `begin_scan`
@@ -1523,26 +1454,25 @@ impl LockScanner {
     #[inline]
     pub fn stop(&mut self) {
         self.cached_read_through_locks.clear();
-        self.pending_uncached_range = None;
-        self.remain_read_through_locks.stop();
+        self.read_through_iter.stop();
     }
 
     /// Returns the underlying lock iterator's visited-key count.
     #[inline]
     pub fn scanned_entries(&self) -> usize {
-        self.remain_read_through_locks.scanned_entries()
+        self.read_through_iter.scanned_entries()
     }
 
     /// Drains iterator statistics and rebases its reschedule checkpoint.
     #[inline]
     pub fn take_iter_stats(&mut self) -> (usize, usize) {
-        self.remain_read_through_locks.take_iter_stats()
+        self.read_through_iter.take_iter_stats()
     }
 
     /// Returns the underlying lock iterator's visited byte count.
     #[inline]
     pub fn iter_total_size(&self) -> usize {
-        self.remain_read_through_locks.iter_total_size()
+        self.read_through_iter.iter_total_size()
     }
 }
 
@@ -1574,6 +1504,8 @@ pub struct CloudStoreScanner {
     met_newer_ts_data: NewerTsCheckState,
     load_commit_ts: bool,
     rescheduler: IterRescheduler,
+    #[cfg(test)]
+    test_hook: Option<ScanTestHook>,
 }
 
 impl CloudStoreScanner {
@@ -1583,15 +1515,19 @@ impl CloudStoreScanner {
         desc: bool,
         fill_cache: bool,
         bypass_locks: TsSet,
-        _access_locks: TsSet,
+        access_locks: TsSet,
         start_ts: u64,
         lower_bound: Option<Key>,
         upper_bound: Option<Key>,
         output_delete: bool,
         check_has_newer_ts_data: bool,
         load_commit_ts: bool,
-        fair_cpu_checkpoint_entries: usize,
+        runtime_config: StorageRuntimeConfig,
     ) -> Result<Self> {
+        let read_reschedule_options = runtime_config.read_reschedule().snapshot();
+        let read_through_lock_cache_bytes = runtime_config.read_through_lock_cache_bytes();
+        let fair_cpu_checkpoint_entries =
+            read_reschedule_options.cloud_store_fair_cpu_checkpoint_entries;
         let stats = Statistics::default();
         let iter = snap
             .new_iterator(WRITE_CF, desc, false, Some(start_ts), fill_cache)
@@ -1602,13 +1538,9 @@ impl CloudStoreScanner {
             desc,
             fill_cache,
             bypass_locks,
-            // Temporary workaround for https://github.com/tidbcloud/cloud-storage-engine/issues/6439:
-            // a mutable memtable-backed Lock CF suffix iterator can become
-            // inconsistent with the already-positioned Write CF iterator.
-            // NOTICE: keep `TsSet::Empty` here until #6439 is fixed; only then should
-            // this be changed back to the `access_locks` parameter.
-            TsSet::Empty,
+            access_locks,
             start_ts,
+            read_through_lock_cache_bytes,
             IterRescheduler::new(fair_cpu_checkpoint_entries),
         );
         Ok(Self {
@@ -1629,6 +1561,8 @@ impl CloudStoreScanner {
             },
             load_commit_ts,
             rescheduler: IterRescheduler::new(fair_cpu_checkpoint_entries),
+            #[cfg(test)]
+            test_hook: None,
         })
     }
 
@@ -1645,12 +1579,26 @@ impl CloudStoreScanner {
                 &mut self.met_newer_ts_data,
             )
             .await?;
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(
+                ScanTestEvent::AfterLockRange,
+                &self.lock_scanner.read_through_iter.iter,
+            );
+        }
+        fail::fail_point!("cloud_store_after_lock_scan");
         if self
             .iter
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())
             .await
         {
             self.stats.write.seek += 1;
+        } else {
+            fail::fail_point!("cloud_store_write_cursor_reused");
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(ScanTestEvent::AfterWriteRange, &self.iter);
         }
         // Positioning can discover a newer version before the first next().
         if self.iter.met_newer_ts() {
@@ -1661,6 +1609,11 @@ impl CloudStoreScanner {
 
     #[maybe_async::both]
     async fn write_iter_next(&mut self) {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_hook {
+            hook(ScanTestEvent::BeforeWriteNext, &self.iter);
+        }
+        fail::fail_point!("cloud_store_before_write_iter_next");
         self.iter.next().await;
         // Advancing may find newer data even if it leaves the iterator invalid.
         if self.iter.met_newer_ts() {
@@ -1685,6 +1638,7 @@ impl CloudStoreScanner {
 
         loop {
             if !self.iter.valid() && !self.lock_scanner.valid() {
+                self.rescheduler.may_yield(self.scanned_entries()).await;
                 return Ok(None);
             }
 
@@ -1699,7 +1653,7 @@ impl CloudStoreScanner {
             if self.lock_scanner.valid() {
                 // Merge the current lock and write keys in scan order. A lock
                 // at the same key takes precedence over the write version.
-                match self.try_read_through_from_lock().await? {
+                match self.try_read_through_from_lock()? {
                     Some((_, val)) if val.value.is_empty() && !self.output_delete => {
                         // The matching write, if any, will be skipped at the
                         // start of the next iteration, before comparing keys.
@@ -1744,8 +1698,7 @@ impl CloudStoreScanner {
         }
     }
 
-    #[maybe_async::both]
-    async fn try_read_through_from_lock(&mut self) -> Result<Option<(Vec<u8>, ValueEntry)>> {
+    fn try_read_through_from_lock(&mut self) -> Result<Option<(Vec<u8>, ValueEntry)>> {
         if !self.lock_scanner.valid() {
             return Ok(None);
         }
@@ -1780,8 +1733,7 @@ impl CloudStoreScanner {
 
         Ok(Some(
             self.lock_scanner
-                .next_read_through_with_take_current(&mut self.stats, &mut self.met_newer_ts_data)
-                .await?,
+                .next_read_through_with_take_current(&mut self.stats)?,
         ))
     }
 
@@ -2004,9 +1956,11 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        config::DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+        config::{Config, DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE},
         txn::{Scanner as TxnScanner, Store as TxnStore, TxnEntryScanner, nextgen_scanned_bytes},
     };
+
+    mod scan_with_concurrent_resolves;
 
     #[test]
     fn test_nextgen_scanned_bytes_uses_total_versions_size() {
@@ -2153,6 +2107,7 @@ mod tests {
             bypass_locks,
             access_locks,
             20,
+            DEFAULT_READ_THROUGH_LOCK_CACHE_SIZE.0 as usize,
             rescheduler,
         )
     }
@@ -2669,7 +2624,7 @@ mod tests {
             assert_eq!(scanner.key(), b"");
             assert_invalid_lock_read(
                 scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
+                    .next_read_through_with_take_current(&mut stats)
                     .unwrap_err(),
             );
 
@@ -2705,26 +2660,23 @@ mod tests {
                 .unwrap();
             assert_eq!(scanner.key(), delete_key);
             let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
+                .next_read_through_with_take_current(&mut stats)
                 .unwrap();
             assert_eq!(key, delete_key);
             assert!(entry.value.is_empty());
             assert!(!scanner.valid());
 
-            scanner.max_read_through_lock_cache_bytes = 0;
             scanner
                 .begin_scan(false, lower, upper, &mut stats, &mut newer)
                 .unwrap();
             assert!(scanner.valid());
-            assert!(scanner.pending_uncached_range.is_some());
             scanner.stop();
             assert!(!scanner.valid());
             assert_eq!(scanner.key(), b"");
             assert!(scanner.cached_read_through_locks.is_empty());
-            assert!(scanner.pending_uncached_range.is_none());
             assert_invalid_lock_read(
                 scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
+                    .next_read_through_with_take_current(&mut stats)
                     .unwrap_err(),
             );
         }
@@ -2775,7 +2727,7 @@ mod tests {
             assert_eq!(stats.lock.processed_keys, if desc { 2 } else { 3 });
             assert_invalid_lock_read(
                 scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
+                    .next_read_through_with_take_current(&mut stats)
                     .unwrap_err(),
             );
 
@@ -2837,7 +2789,7 @@ mod tests {
         assert_eq!(stats.lock.flow_stats.read_keys, 4);
         assert_eq!(newer, NewerTsCheckState::Met);
         let (key, entry) = scanner
-            .next_read_through_with_take_current(&mut stats, &mut newer)
+            .next_read_through_with_take_current(&mut stats)
             .unwrap();
         assert_eq!(key, keys[3]);
         assert_eq!(entry.value, b"value");
@@ -2858,395 +2810,35 @@ mod tests {
     }
 
     #[test]
-    fn test_lock_scanner_cache_limit_keeps_crossing_entry_and_revisits_suffix() {
+    fn test_lock_scanner_enforces_total_cache_limit() {
         let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
-        let keys = (190..197)
+        let keys = (190..193)
             .map(|index| kb.i_to_outer_key(index))
             .collect::<Vec<_>>();
-        // Keep a resolved lock inside the revisited suffix in either direction.
-        let locks = (190..197)
-            .map(|index| {
-                (
-                    index,
-                    lock_bytes(&keys[index - 190], if index == 193 { 11 } else { 10 }),
-                )
-            })
-            .collect::<Vec<_>>();
-        install_lock_cf_test_table(&engine, 1000, &locks);
-
-        for desc in [false, true] {
-            let mut scanner = lock_scanner(
-                &engine,
-                desc,
-                TsSet::from_u64s(vec![11]),
-                TsSet::from_u64s(vec![10]),
-                IterRescheduler::new(0),
-            );
-            let mut stats = Statistics::default();
-            let mut newer = NewerTsCheckState::NotMetYet;
-            let (lower, upper) = lock_range(&engine, 190, 197);
-            scanner.max_read_through_lock_cache_bytes = keys[0].len() + b"value".len();
-            scanner
-                .begin_scan(false, lower.clone(), upper.clone(), &mut stats, &mut newer)
-                .unwrap();
-            assert_eq!(scanner.cached_read_through_locks.len(), 2);
-            assert!(scanner.pending_uncached_range.is_some());
-            assert!(!scanner.remain_read_through_locks.valid());
-            assert_eq!(stats.lock.processed_keys, 7);
-            // Hint counts cover the entire initial check, even before any row
-            // is consumed, but must exclude internal rechecks.
-            assert_eq!(stats.lock.readthrough, 6);
-            assert_eq!(stats.lock.bypass_resolved, 1);
-            assert_eq!(stats.lock.readthrough_used, 0);
-            assert_eq!(stats.lock.readthrough_reread, 0);
-            assert_eq!(newer, NewerTsCheckState::Met);
-            // Only the full initial pass has run; the suffix is not positioned.
-            assert_eq!(scanner.scanned_entries(), 7);
-            let size = scanner.iter_total_size();
-            assert!(size > 0);
-            assert_eq!(scanner.take_iter_stats(), (7, size));
-            assert_eq!(scanner.scanned_entries(), 0);
-            assert_eq!(scanner.iter_total_size(), 0);
-            assert!(scanner.valid());
-
-            let mut first_stats = std::mem::take(&mut stats);
-            let expected = if desc {
-                keys.iter().rev().collect::<Vec<_>>()
-            } else {
-                keys.iter().collect::<Vec<_>>()
-            };
-            for (index, expected_key) in expected
-                .into_iter()
-                .filter(|key| *key != &keys[3])
-                .enumerate()
-            {
-                assert_eq!(scanner.key(), expected_key);
-                let (key, entry) = scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
-                    .unwrap();
-                assert_eq!(&key, expected_key);
-                assert_eq!(entry.value, b"value");
-                // The first two values are reused; the suffix is reread only
-                // as it is consumed, even though the iterator reads ahead.
-                assert_eq!(stats.lock.readthrough_used, index + 1);
-                assert_eq!(stats.lock.readthrough_reread, (index + 1).saturating_sub(2));
-                if index < 2 {
-                    // Even returning the last cached entry must not seek the suffix.
-                    assert!(scanner.pending_uncached_range.is_some());
-                    assert!(!scanner.remain_read_through_locks.valid());
-                    assert_eq!(stats.lock.processed_keys, 0);
-                    assert_eq!(stats.lock.seek, 0);
-                    assert_eq!(scanner.scanned_entries(), 0);
-                    assert_eq!(scanner.iter_total_size(), 0);
-                } else {
-                    assert!(scanner.pending_uncached_range.is_none());
-                }
-            }
-            assert!(!scanner.valid());
-            assert_eq!(scanner.key(), b"");
-            assert_eq!(stats.lock.processed_keys, 5);
-            assert_eq!(stats.lock.readthrough, 0);
-            assert_eq!(stats.lock.bypass_resolved, 0);
-            first_stats.add(&stats);
-            stats = first_stats;
-            assert_eq!(stats.lock.processed_keys, 12);
-            assert_eq!(stats.lock.readthrough, 6);
-            assert_eq!(stats.lock.bypass_resolved, 1);
-            assert_eq!(stats.lock.readthrough_used, 6);
-            assert_eq!(stats.lock.readthrough_reread, 4);
-            assert_eq!(scanner.scanned_entries(), 5);
-            assert_eq!(newer, NewerTsCheckState::Met);
-
-            scanner.max_read_through_lock_cache_bytes = usize::MAX;
-            scanner
-                .begin_scan(false, lower, upper, &mut stats, &mut newer)
-                .unwrap();
-            assert_eq!(scanner.cached_read_through_locks.len(), 6);
-            assert!(scanner.pending_uncached_range.is_none());
-            assert!(!scanner.remain_read_through_locks.valid());
-            // Starting another scan must re-enable hint counting.
-            assert_eq!(stats.lock.readthrough, 12);
-            assert_eq!(stats.lock.bypass_resolved, 2);
-            assert_eq!(stats.lock.readthrough_used, 6);
-            assert_eq!(stats.lock.readthrough_reread, 4);
-        }
-    }
-
-    #[test]
-    fn test_lock_scanner_revisits_single_uncached_lock_in_both_directions() {
-        for desc in [false, true] {
-            let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-            let kb = engine.key_builder();
-            let keys = [kb.i_to_outer_key(195), kb.i_to_outer_key(196)];
-            install_lock_cf_test_table(
-                &engine,
-                1000,
-                &[
-                    (195, lock_bytes(&keys[0], 10)),
-                    (196, lock_bytes(&keys[1], 10)),
-                ],
-            );
-
-            let uncached_key = if desc { &keys[0] } else { &keys[1] };
-            let mut exclusive_upper = uncached_key.clone();
-            exclusive_upper.push(0);
-            let mut wb = WriteBatch::default();
-            wb.reset(1);
-            wb.put(
-                LOCK_CF,
-                &exclusive_upper,
-                &lock_bytes_with_type(&exclusive_upper, 10, LockType::Lock),
-                0,
-                &[],
-                0,
-            );
-            write_data(wb, &applier_tx);
-
-            let mut scanner = lock_scanner(
-                &engine,
-                desc,
-                TsSet::Empty,
-                TsSet::from_u64s(vec![10]),
-                IterRescheduler::new(0),
-            );
-            scanner.max_read_through_lock_cache_bytes = 0;
-            let mut stats = Statistics::default();
-            let mut newer = NewerTsCheckState::NotMetYet;
-            let (lower, upper) = lock_range(&engine, 195, 197);
-            scanner
-                .begin_scan(false, lower, upper, &mut stats, &mut newer)
-                .unwrap();
-
-            // The uncached range is [key, key + 0x00) in either direction.
-            // The extra Lock at its exclusive end is checked only in the
-            // initial pass, not in the iterator's second pass.
-            assert_eq!(scanner.cached_read_through_locks.len(), 1);
-            assert!(scanner.pending_uncached_range.is_some());
-            assert!(!scanner.remain_read_through_locks.valid());
-            assert_eq!(stats.lock.processed_keys, 3);
-            assert_eq!(newer, NewerTsCheckState::Met);
-
-            let cached_key = if desc { &keys[1] } else { &keys[0] };
-            assert_eq!(scanner.key(), cached_key);
-            let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
-                .unwrap();
-            assert_eq!(&key, cached_key);
-            assert_eq!(entry.value, b"value");
-            assert_eq!(scanner.key(), uncached_key);
-            assert!(scanner.valid());
-            assert!(!scanner.remain_read_through_locks.valid());
-            assert_eq!(stats.lock.processed_keys, 3);
-            let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
-                .unwrap();
-            assert_eq!(&key, uncached_key);
-            assert_eq!(entry.value, b"value");
-            assert!(!scanner.valid());
-            assert_eq!(scanner.key(), b"");
-            assert_eq!(stats.lock.processed_keys, 4);
-            assert_eq!(stats.lock.get, 0);
-        }
-    }
-
-    #[test]
-    fn test_lock_scanner_revisited_range_respects_exclusive_bounds_in_both_directions() {
-        for desc in [false, true] {
-            let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-            let kb = engine.key_builder();
-            let keys = (200..203)
-                .map(|index| kb.i_to_outer_key(index))
-                .collect::<Vec<_>>();
-            let locks = (200..203)
-                .map(|index| (index, lock_bytes(&keys[index - 200], 10)))
-                .collect::<Vec<_>>();
-            install_lock_cf_test_table(&engine, 1000, &locks);
-
-            let mut upper_bound = keys[2].clone();
-            upper_bound.push(0);
-            let mut wb = WriteBatch::default();
-            wb.reset(1);
-            // A conflicting lock at the original exclusive upper bound must
-            // not be visited by either the initial scan or the second scan.
-            wb.put(
-                LOCK_CF,
-                &upper_bound,
-                &lock_bytes(&upper_bound, 11),
-                0,
-                &[],
-                0,
-            );
-            if desc {
-                // Reverse scanning revisits a suffix with an exclusive upper
-                // bound of first_uncached_key + 0x00. This skipped lock is
-                // exactly at that bound and must not be visited twice.
-                let mut inner_upper_bound = keys[1].clone();
-                inner_upper_bound.push(0);
-                wb.put(
-                    LOCK_CF,
-                    &inner_upper_bound,
-                    &lock_bytes_with_type(&inner_upper_bound, 10, LockType::Lock),
-                    0,
-                    &[],
-                    0,
-                );
-            }
-            write_data(wb, &applier_tx);
-
-            let mut scanner = lock_scanner(
-                &engine,
-                desc,
-                TsSet::Empty,
-                TsSet::from_u64s(vec![10]),
-                IterRescheduler::new(0),
-            );
-            scanner.max_read_through_lock_cache_bytes = 0;
-            let mut stats = Statistics::default();
-            let mut newer = NewerTsCheckState::NotMetYet;
-            scanner
-                .begin_scan(
-                    false,
-                    Bytes::from(keys[0].clone()),
-                    Bytes::from(upper_bound),
-                    &mut stats,
-                    &mut newer,
-                )
-                .unwrap();
-            assert_eq!(scanner.cached_read_through_locks.len(), 1);
-            assert!(scanner.pending_uncached_range.is_some());
-            assert!(!scanner.remain_read_through_locks.valid());
-            assert_eq!(newer, NewerTsCheckState::Met);
-
-            let expected = if desc {
-                keys.iter().rev().collect::<Vec<_>>()
-            } else {
-                keys.iter().collect::<Vec<_>>()
-            };
-            for expected_key in expected {
-                assert_eq!(scanner.key(), expected_key);
-                let (key, entry) = scanner
-                    .next_read_through_with_take_current(&mut stats, &mut newer)
-                    .unwrap();
-                assert_eq!(&key, expected_key);
-                assert_eq!(entry.value, b"value");
-            }
-            assert!(!scanner.valid());
-            assert_eq!(scanner.key(), b"");
-            assert_eq!(stats.lock.processed_keys, if desc { 6 } else { 5 });
-        }
-    }
-
-    #[test]
-    fn test_lock_scanner_oversized_value_keeps_key_and_updates_point_get_statistics() {
-        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-        let kb = engine.key_builder();
-        let keys = (210..213)
-            .map(|index| kb.i_to_outer_key(index))
-            .collect::<Vec<_>>();
-        let oversized_lock = Lock::new(
+        let large_value = vec![b'x'; 256 * 1024];
+        let large_lock = Lock::new(
             LockType::Put,
             keys[1].clone(),
             TimeStamp::new(10),
             3000,
-            Some(b"123456".to_vec()),
+            Some(large_value.clone()),
             TimeStamp::zero(),
             1,
             TimeStamp::zero(),
         )
         .to_bytes();
-        let mut wb = WriteBatch::default();
-        wb.reset(1);
-        wb.put(LOCK_CF, &keys[0], &lock_bytes(&keys[0], 10), 0, &[], 0);
-        wb.put(LOCK_CF, &keys[1], &oversized_lock, 0, &[], 0);
-        wb.put(
-            LOCK_CF,
-            &keys[2],
-            &lock_bytes_with_type(&keys[2], 10, LockType::Delete),
-            0,
-            &[],
-            0,
-        );
-        write_data(wb, &applier_tx);
-
-        let mut scanner = lock_scanner(
-            &engine,
-            false,
-            TsSet::Empty,
-            TsSet::from_u64s(vec![10]),
-            IterRescheduler::new(0),
-        );
-        scanner.max_cached_read_through_value_bytes = 5;
-        let mut stats = Statistics::default();
-        let mut newer = NewerTsCheckState::NotMetYet;
-        let (lower, upper) = lock_range(&engine, 210, 213);
-        scanner
-            .begin_scan(false, lower, upper, &mut stats, &mut newer)
-            .unwrap();
-        assert_eq!(scanner.cached_read_through_locks.len(), 3);
-        assert!(scanner.cached_read_through_locks[0].1.is_some());
-        assert!(scanner.cached_read_through_locks[1].1.is_none());
-        assert!(scanner.cached_read_through_locks[2].1.is_some());
-        assert!(!scanner.remain_read_through_locks.valid());
-        assert_eq!(stats.lock.processed_keys, 3);
-        assert_eq!(stats.lock.get, 0);
-        assert_eq!(stats.lock.readthrough, 3);
-        assert_eq!(stats.total_size, 0);
-        assert_eq!(stats.lock.readthrough_used, 0);
-        assert_eq!(stats.lock.readthrough_reread, 0);
-        assert_eq!(newer, NewerTsCheckState::Met);
-
-        let (_, small) = scanner
-            .next_read_through_with_take_current(&mut stats, &mut newer)
-            .unwrap();
-        assert_eq!(small.value, b"value");
-        assert_eq!(stats.lock.get, 0);
-        assert_eq!(stats.lock.readthrough_used, 1);
-        assert_eq!(stats.lock.readthrough_reread, 0);
-        let (key, large) = scanner
-            .next_read_through_with_take_current(&mut stats, &mut newer)
-            .unwrap();
-        assert_eq!(key, keys[1]);
-        assert_eq!(large.value, b"123456");
-        assert_eq!(stats.lock.readthrough_used, 2);
-        assert_eq!(stats.lock.readthrough_reread, 1);
-        assert_eq!(stats.lock.get, 1);
-        assert_eq!(stats.lock.processed_keys, 4);
-        assert_eq!(stats.lock.flow_stats.read_keys, 4);
-        assert_eq!(stats.total_size, keys[1].len() + oversized_lock.len());
-        // The fallback only reloads the value; it does not check the hint again.
-        assert_eq!(stats.lock.readthrough, 3);
-        let (_, deleted) = scanner
-            .next_read_through_with_take_current(&mut stats, &mut newer)
-            .unwrap();
-        assert!(deleted.value.is_empty());
-        assert_eq!(stats.lock.get, 1);
-        assert_eq!(stats.lock.readthrough_used, 3);
-        assert_eq!(stats.lock.readthrough_reread, 1);
-        assert!(!scanner.valid());
-        assert_eq!(newer, NewerTsCheckState::Met);
-    }
-
-    #[test]
-    fn test_lock_scanner_oversized_cached_value_keeps_suffix_unpositioned() {
-        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-        let kb = engine.key_builder();
-        let keys = [kb.i_to_outer_key(213), kb.i_to_outer_key(214)];
         install_lock_cf_test_table(
             &engine,
             1000,
             &[
-                (213, lock_bytes(&keys[0], 10)),
-                (214, lock_bytes(&keys[1], 10)),
+                (190, lock_bytes(&keys[0], 10)),
+                (191, large_lock),
+                (192, lock_bytes(&keys[2], 10)),
             ],
         );
 
         for desc in [false, true] {
-            let (cached_key, uncached_key) = if desc {
-                (&keys[1], &keys[0])
-            } else {
-                (&keys[0], &keys[1])
-            };
             let mut scanner = lock_scanner(
                 &engine,
                 desc,
@@ -3254,114 +2846,74 @@ mod tests {
                 TsSet::from_u64s(vec![10]),
                 IterRescheduler::new(0),
             );
-            scanner.max_cached_read_through_value_bytes = b"value".len() - 1;
-            scanner.max_read_through_lock_cache_bytes = 0;
+
+            // A single value has no separate size limit when its complete
+            // key/value pair fits within the total cache limit.
+            scanner.max_read_through_lock_cache_bytes = keys[1].len() + large_value.len();
             let mut stats = Statistics::default();
             let mut newer = NewerTsCheckState::NotMetYet;
-            let (lower, upper) = lock_range(&engine, 213, 215);
+            let (single_lower, single_upper) = lock_range(&engine, 191, 192);
+            scanner
+                .begin_scan(false, single_lower, single_upper, &mut stats, &mut newer)
+                .unwrap();
+            let (key, entry) = scanner
+                .next_read_through_with_take_current(&mut stats)
+                .unwrap();
+            assert_eq!(key, keys[1]);
+            assert_eq!(entry.value, large_value);
+            assert_eq!(stats.lock.get, 0);
+            assert_eq!(stats.lock.readthrough, 1);
+            assert_eq!(stats.lock.readthrough_used, 1);
+
+            // The first entry fits, but the large middle entry crosses the
+            // total limit in either direction. No partial cache is published.
+            scanner.max_read_through_lock_cache_bytes = keys[0].len() + b"value".len();
+            let mut stats = Statistics::default();
+            let mut newer = NewerTsCheckState::NotMetYet;
+            let (lower, upper) = lock_range(&engine, 190, 193);
+            let err = scanner
+                .begin_scan(false, lower.clone(), upper.clone(), &mut stats, &mut newer)
+                .unwrap_err();
+            assert_scan_key_is_locked(err, &keys[1], 10);
+            assert!(!scanner.valid());
+            assert_eq!(scanner.key(), b"");
+            assert!(scanner.cached_read_through_locks.is_empty());
+            assert_eq!(stats.lock.readthrough, 2);
+            assert_eq!(stats.lock.readthrough_used, 0);
+
+            // Equality with the total limit succeeds and preserves scan order.
+            scanner.max_read_through_lock_cache_bytes =
+                keys.iter().map(Vec::len).sum::<usize>() + large_value.len() + 2 * b"value".len();
+            let mut stats = Statistics::default();
+            let mut newer = NewerTsCheckState::NotMetYet;
             scanner
                 .begin_scan(false, lower, upper, &mut stats, &mut newer)
                 .unwrap();
-            assert_eq!(scanner.cached_read_through_locks.len(), 1);
-            assert!(scanner.cached_read_through_locks[0].1.is_none());
-            assert!(scanner.pending_uncached_range.is_some());
-            assert_eq!(stats.lock.processed_keys, 2);
-            let initial_seeks = stats.lock.seek;
-
-            // Reload the oversized cached value without seeking the suffix.
-            let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
-                .unwrap();
-            assert_eq!(&key, cached_key);
-            assert_eq!(entry.value, b"value");
-            assert!(scanner.cached_read_through_locks.is_empty());
-            assert!(scanner.valid());
-            assert_eq!(scanner.key(), uncached_key);
-            assert!(scanner.pending_uncached_range.is_some());
-            assert!(!scanner.remain_read_through_locks.valid());
-            assert_eq!(scanner.scanned_entries(), 2);
-            assert_eq!(stats.lock.seek, initial_seeks);
-            assert_eq!(stats.lock.get, 1);
-            assert_eq!(stats.lock.processed_keys, 3);
-            assert_eq!(stats.lock.readthrough, 2);
-            assert_eq!(stats.lock.readthrough_used, 1);
-            assert_eq!(stats.lock.readthrough_reread, 1);
-
-            // Only consuming the next entry positions and rereads the suffix.
-            let (key, entry) = scanner
-                .next_read_through_with_take_current(&mut stats, &mut newer)
-                .unwrap();
-            assert_eq!(&key, uncached_key);
-            assert_eq!(entry.value, b"value");
-            assert!(!scanner.valid());
-            assert!(scanner.pending_uncached_range.is_none());
-            assert_eq!(stats.lock.get, 1);
-            assert_eq!(stats.lock.processed_keys, 4);
-            assert_eq!(stats.lock.readthrough, 2);
-            assert_eq!(stats.lock.readthrough_used, 2);
-            assert_eq!(stats.lock.readthrough_reread, 2);
+            let mut actual = Vec::new();
+            while scanner.valid() {
+                actual.push(
+                    scanner
+                        .next_read_through_with_take_current(&mut stats)
+                        .unwrap(),
+                );
+            }
+            let mut expected = vec![
+                (keys[0].clone(), b"value".to_vec()),
+                (keys[1].clone(), large_value.clone()),
+                (keys[2].clone(), b"value".to_vec()),
+            ];
+            if desc {
+                expected.reverse();
+            }
+            let actual = actual
+                .into_iter()
+                .map(|(key, entry)| (key, entry.value))
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected);
+            assert_eq!(stats.lock.get, 0);
+            assert_eq!(stats.lock.readthrough, 3);
+            assert_eq!(stats.lock.readthrough_used, 3);
         }
-    }
-
-    #[test]
-    fn test_lock_scanner_reschedules_after_cache_overflow_and_stat_reset() {
-        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-        let kb = engine.key_builder();
-        let locks = (220..232)
-            .map(|index| {
-                let key = kb.i_to_outer_key(index);
-                (index, lock_bytes(&key, 10))
-            })
-            .collect::<Vec<_>>();
-        install_lock_cf_test_table(&engine, 1000, &locks);
-
-        let checkpoint_counter = Arc::new(AtomicUsize::new(0));
-        let mut rescheduler = IterRescheduler::new(2);
-        rescheduler.checkpoint_counter = Some(checkpoint_counter.clone());
-        let mut scanner = lock_scanner(
-            &engine,
-            false,
-            TsSet::Empty,
-            TsSet::from_u64s(vec![10]),
-            rescheduler,
-        );
-        scanner.max_read_through_lock_cache_bytes = 0;
-        let mut stats = Statistics::default();
-        let mut newer = NewerTsCheckState::NotMetYet;
-        let (lower, upper) = lock_range(&engine, 220, 232);
-        block_on(scanner.begin_scan_async(false, lower, upper, &mut stats, &mut newer)).unwrap();
-        assert_eq!(stats.lock.readthrough, 12);
-        let first_checkpoints = checkpoint_counter.load(Ordering::SeqCst);
-        assert_eq!(stats.lock.readthrough_used, 0);
-        assert_eq!(stats.lock.readthrough_reread, 0);
-        assert!(first_checkpoints > 0);
-        let scanned = scanner.scanned_entries();
-        let next_check = scanner
-            .remain_read_through_locks
-            .rescheduler
-            .next_check_reschedule;
-        assert_eq!(scanner.take_iter_stats().0, scanned);
-        assert_eq!(scanner.scanned_entries(), 0);
-        assert_eq!(
-            scanner
-                .remain_read_through_locks
-                .rescheduler
-                .next_check_reschedule,
-            next_check.saturating_sub(scanned)
-        );
-        while scanner.valid() {
-            block_on(scanner.next_read_through_with_take_current_async(&mut stats, &mut newer))
-                .unwrap();
-        }
-        assert_eq!(stats.lock.processed_keys, 23);
-        assert_eq!(stats.lock.readthrough, 12);
-        assert_eq!(stats.lock.readthrough_used, 12);
-        assert_eq!(stats.lock.readthrough_reread, 11);
-        assert_eq!(newer, NewerTsCheckState::Met);
-        assert!(
-            checkpoint_counter.load(Ordering::SeqCst) > first_checkpoints,
-            "taking iterator stats must not suppress later checkpoints"
-        );
     }
 
     #[test]
@@ -3540,8 +3092,14 @@ mod tests {
             TsSet::Empty,
             false,
             check_has_newer_ts_data,
-            ReadRescheduleOptions::default(),
+            StorageRuntimeConfig::default(),
         )
+    }
+
+    fn runtime_config_with_fair_cpu_checkpoint_entries(entries: usize) -> StorageRuntimeConfig {
+        let mut config = Config::default();
+        config.cloud_store_fair_cpu_checkpoint_entries = entries;
+        StorageRuntimeConfig::new(&config)
     }
 
     fn cloud_store(engine: &TestEngine, start_ts: u64) -> CloudStore<RegionSnapshot> {
@@ -3569,13 +3127,12 @@ mod tests {
             false,
             check_has_newer_ts_data,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap()
     }
 
     #[test]
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_committed_locks_overlay_consecutive_write_keys() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -3623,7 +3180,7 @@ mod tests {
                     output_delete,
                     true,
                     false,
-                    0,
+                    runtime_config_with_fair_cpu_checkpoint_entries(0),
                 )
                 .unwrap();
                 let mut actual = Vec::new();
@@ -3658,162 +3215,6 @@ mod tests {
                 assert_eq!(stats.write.flow_stats.read_keys, 5);
                 assert_eq!(stats.write.next_tombstone, 1);
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
-    fn test_cloud_store_scanner_defers_uncached_suffix_until_consumed() {
-        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-        let kb = engine.key_builder();
-        let keys = (420..425)
-            .map(|index| kb.i_to_outer_key(index))
-            .collect::<Vec<_>>();
-        for (index, key) in keys.iter().enumerate() {
-            let value = if index % 2 == 0 {
-                b"old".as_slice()
-            } else {
-                b"write"
-            };
-            write_value(&applier_tx, key, value, 4, 5);
-        }
-        let mut wb = WriteBatch::default();
-        wb.reset(1);
-        for (index, lock_type) in [
-            (0, LockType::Put),
-            (2, LockType::Delete),
-            (4, LockType::Put),
-        ] {
-            wb.put(
-                LOCK_CF,
-                &keys[index],
-                &lock_bytes_with_type(&keys[index], 10, lock_type),
-                0,
-                &[],
-                0,
-            );
-        }
-        write_data(wb, &applier_tx);
-
-        for desc in [false, true] {
-            for output_delete in [false, true] {
-                let snap = engine.get_shard(1).unwrap().new_snap_access();
-                let mut scanner = CloudStoreScanner::new(
-                    snap,
-                    desc,
-                    false,
-                    TsSet::Empty,
-                    TsSet::from_u64s(vec![10]),
-                    20,
-                    Some(Key::from_raw(&keys[0])),
-                    Some(Key::from_raw(&kb.i_to_outer_key(425))),
-                    output_delete,
-                    true,
-                    false,
-                    0,
-                )
-                .unwrap();
-                scanner.lock_scanner.max_read_through_lock_cache_bytes = 0;
-                let order = if desc {
-                    [4, 3, 2, 1, 0]
-                } else {
-                    [0, 1, 2, 3, 4]
-                };
-
-                // LIMIT may stop at the last cached lock or the write before
-                // the uncached Delete. Neither needs to position the suffix.
-                for (index, expected_value) in [(order[0], b"value"), (order[1], b"write")] {
-                    let (key, value) = scanner.next().unwrap().unwrap();
-                    assert_eq!(key.into_raw().unwrap(), keys[index]);
-                    assert_eq!(value, expected_value);
-                    assert_eq!(scanner.stats.lock.processed_keys, 3);
-                    assert_eq!(scanner.stats.lock.readthrough, 3);
-                    assert_eq!(scanner.stats.lock.readthrough_used, 1);
-                    assert_eq!(scanner.stats.lock.readthrough_reread, 0);
-                    assert!(scanner.lock_scanner.valid());
-                    assert_eq!(scanner.lock_scanner.key(), keys[2]);
-                    assert!(scanner.lock_scanner.pending_uncached_range.is_some());
-                    assert!(!scanner.lock_scanner.remain_read_through_locks.valid());
-                }
-
-                // Consuming the suffix must still hide the Delete's old write
-                // and merge the remaining write and lock in scan order.
-                let mut actual = Vec::new();
-                while let Some((key, value)) = scanner.next().unwrap() {
-                    actual.push((key.into_raw().unwrap(), value));
-                }
-                let mut expected = Vec::new();
-                if output_delete {
-                    expected.push((keys[2].clone(), Vec::new()));
-                }
-                expected.push((keys[order[3]].clone(), b"write".to_vec()));
-                expected.push((keys[order[4]].clone(), b"value".to_vec()));
-                assert_eq!(
-                    actual, expected,
-                    "desc={desc}, output_delete={output_delete}"
-                );
-                assert!(scanner.lock_scanner.pending_uncached_range.is_none());
-                assert!(!scanner.lock_scanner.valid());
-                assert_eq!(scanner.stats.lock.processed_keys, 5);
-                assert_eq!(scanner.stats.lock.readthrough, 3);
-                assert_eq!(scanner.stats.lock.readthrough_used, 3);
-                assert_eq!(scanner.stats.lock.readthrough_reread, 2);
-            }
-        }
-    }
-
-    #[test]
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
-    fn test_cloud_store_scanner_cache_overflow_still_reports_later_conflict() {
-        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-        let kb = engine.key_builder();
-        let keys = (430..435)
-            .map(|index| kb.i_to_outer_key(index))
-            .collect::<Vec<_>>();
-        write_value(&applier_tx, &keys[1], b"old", 4, 5);
-        write_value(&applier_tx, &keys[3], b"old", 4, 5);
-        let mut wb = WriteBatch::default();
-        wb.reset(1);
-        for (index, key) in keys.iter().enumerate() {
-            let start_ts = if index == 0 || index == 4 { 11 } else { 10 };
-            wb.put(LOCK_CF, key, &lock_bytes(key, start_ts), 0, &[], 0);
-        }
-        write_data(wb, &applier_tx);
-
-        for desc in [false, true] {
-            // Each range has three readable locks before its last, conflicting
-            // lock. The cache overflows before validation reaches the conflict.
-            let (lower, upper, conflict_index) = if desc { (430, 434, 0) } else { (431, 435, 4) };
-            let snap = engine.get_shard(1).unwrap().new_snap_access();
-            let mut scanner = CloudStoreScanner::new(
-                snap,
-                desc,
-                false,
-                TsSet::Empty,
-                TsSet::from_u64s(vec![10]),
-                20,
-                Some(Key::from_raw(&kb.i_to_outer_key(lower))),
-                Some(Key::from_raw(&kb.i_to_outer_key(upper))),
-                false,
-                true,
-                false,
-                0,
-            )
-            .unwrap();
-            scanner.lock_scanner.max_read_through_lock_cache_bytes = 0;
-
-            // Even a caller requesting only the first row must see the error.
-            let err = scanner.next().unwrap_err();
-            assert_scan_key_is_locked(err, &keys[conflict_index], 11);
-            assert!(!scanner.lock_scanner.valid());
-            assert!(scanner.lock_scanner.cached_read_through_locks.is_empty());
-            assert!(scanner.lock_scanner.pending_uncached_range.is_none());
-            assert_eq!(scanner.lock_scanner.key(), b"");
-            assert_eq!(scanner.stats.lock.processed_keys, 4);
-            assert_eq!(scanner.stats.lock.readthrough, 3);
-            assert_eq!(scanner.stats.lock.readthrough_used, 0);
-            assert_eq!(scanner.stats.lock.readthrough_reread, 0);
-            assert_eq!(scanner.stats.write.flow_stats.read_keys, 0);
         }
     }
 
@@ -3886,7 +3287,6 @@ mod tests {
                     );
                     assert_eq!(stats.lock.readthrough, usize::from(access && !bypass));
                     assert_eq!(stats.lock.readthrough_used, usize::from(access && !bypass));
-                    assert_eq!(stats.lock.readthrough_reread, 0);
                     if !bypass && !access {
                         let Err(err) = result else {
                             panic!("expected a lock conflict without hints");
@@ -3908,7 +3308,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_commit_ts_and_bypass_lock_matrix() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -3952,7 +3351,7 @@ mod tests {
                 true,
                 true,
                 load_commit_ts,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
             .unwrap()
         };
@@ -4056,43 +3455,7 @@ mod tests {
         }
     }
 
-    // TODO: remove this test after #6439 fixed
     #[test]
-    fn test_cloud_store_scanner_temporarily_rejects_committed_lock_readthrough() {
-        // Temporary regression guard for #6439. Remove this test when the
-        // scanner can safely restore committed-lock read-through.
-        let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
-        let key = engine.key_builder().i_to_outer_key(420);
-        let mut wb = WriteBatch::default();
-        wb.reset(1);
-        wb.put(LOCK_CF, &key, &lock_bytes(&key, 10), 0, &[], 0);
-        write_data(wb, &applier_tx);
-
-        let snap = engine.get_shard(1).unwrap().new_snap_access();
-        let mut upper = key.clone();
-        upper.push(0);
-        let mut scanner = CloudStoreScanner::new(
-            snap,
-            false,
-            false,
-            TsSet::Empty,
-            TsSet::from_u64s(vec![10]),
-            20,
-            Some(Key::from_raw(&key)),
-            Some(Key::from_raw(&upper)),
-            false,
-            false,
-            false,
-            0,
-        )
-        .unwrap();
-
-        let error = scanner.next().unwrap_err();
-        assert_scan_key_is_locked(error, &key, 10);
-    }
-
-    #[test]
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_reset_range_discards_read_through_cache() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -4122,17 +3485,16 @@ mod tests {
                 false,
                 true,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
             .unwrap();
-            scanner.lock_scanner.max_read_through_lock_cache_bytes = 0;
             let (key, value) = scanner.next().unwrap().unwrap();
             assert_eq!(key.into_raw().unwrap(), keys[if desc { 3 } else { 0 }]);
             assert_eq!(value, if desc { b"value".as_slice() } else { b"first" });
-            assert!(scanner.lock_scanner.pending_uncached_range.is_some());
+            assert!(scanner.lock_scanner.valid());
 
-            // Reset with a pending suffix and a cached lock or deferred write.
-            // The old range's entries must not leak into the new range.
+            // Reset with cached locks or a deferred write. The old range's
+            // entries must not leak into the new range.
             assert!(
                 TxnScanner::reset_range(
                     &mut scanner,
@@ -4143,7 +3505,6 @@ mod tests {
                 )
                 .unwrap()
             );
-            assert!(scanner.lock_scanner.pending_uncached_range.is_none());
             let mut actual = Vec::new();
             while let Some((key, value)) = scanner.next().unwrap() {
                 actual.push((key.into_raw().unwrap(), value));
@@ -4188,6 +3549,109 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_cloud_store_scanner_cache_limit_resets_and_recovers_from_overflow() {
+        for desc in [false, true] {
+            let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+            let kb = engine.key_builder();
+            let keys = (600..608)
+                .map(|index| kb.i_to_outer_key(index))
+                .collect::<Vec<_>>();
+            write_value(&applier_tx, &keys[0], b"old", 4, 5);
+            write_value(&applier_tx, &keys[6], b"old", 4, 5);
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            for index in [1, 2, 4, 5] {
+                wb.put(
+                    LOCK_CF,
+                    &keys[index],
+                    &lock_bytes(&keys[index], 10),
+                    0,
+                    &[],
+                    0,
+                );
+            }
+            write_data(wb, &applier_tx);
+
+            // Each small range exactly fills the same scanner's cache budget.
+            let mut config = Config::default();
+            config.read_through_lock_cache_size =
+                tikv_util::config::ReadableSize((2 * (keys[1].len() + b"value".len())) as u64);
+            let ranges = if desc {
+                [(4, 7), (0, 3)]
+            } else {
+                [(0, 3), (4, 7)]
+            };
+            let mut scanner = CloudStoreScanner::new(
+                engine.get_shard(1).unwrap().new_snap_access(),
+                desc,
+                false,
+                TsSet::Empty,
+                TsSet::from_u64s(vec![10]),
+                20,
+                Some(Key::from_raw(&keys[ranges[0].0])),
+                Some(Key::from_raw(&keys[ranges[0].1])),
+                false,
+                false,
+                false,
+                StorageRuntimeConfig::new(&config),
+            )
+            .unwrap();
+            for (lower, upper) in ranges {
+                assert!(
+                    TxnScanner::reset_range(
+                        &mut scanner,
+                        desc,
+                        false,
+                        Some(Key::from_raw(&keys[lower])),
+                        Some(Key::from_raw(&keys[upper])),
+                    )
+                    .unwrap()
+                );
+                let mut actual = Vec::new();
+                while let Some(row) = next_reused_range_row(&mut scanner, false) {
+                    actual.push(row);
+                }
+                let mut expected = (lower..upper)
+                    .map(|index| {
+                        let value = if index == 0 || index == 6 {
+                            b"old".as_slice()
+                        } else {
+                            b"value"
+                        };
+                        (keys[index].clone(), value.to_vec())
+                    })
+                    .collect::<Vec<_>>();
+                if desc {
+                    expected.reverse();
+                }
+                assert_eq!(actual, expected, "desc={desc}");
+            }
+
+            // Even with a write row first in scan order, overflow must fail
+            // before returning any row or publishing a partial lock cache.
+            reset_reused_range(&engine, &mut scanner, desc, 600, 607);
+            TxnScanner::take_statistics(&mut scanner);
+            let err = scanner.next().unwrap_err();
+            assert_scan_key_is_locked(err, &keys[if desc { 2 } else { 4 }], 10);
+            assert!(!scanner.is_started);
+            assert!(scanner.lock_scanner.cached_read_through_locks.is_empty());
+            assert!(!scanner.lock_scanner.read_through_iter.valid());
+            let stats = TxnScanner::take_statistics(&mut scanner);
+            assert_eq!(stats.write.flow_stats.read_keys, 0);
+            assert_eq!(stats.lock.readthrough_used, 0);
+
+            // Recovery keeps the original limit and must expose only the new
+            // smaller range, with none of the discarded prefix left behind.
+            reset_reused_range(&engine, &mut scanner, desc, 604, 605);
+            assert_eq!(
+                next_reused_range_row(&mut scanner, false),
+                Some((keys[4].clone(), b"value".to_vec()))
+            );
+            assert_eq!(next_reused_range_row(&mut scanner, false), None);
+        }
+    }
+
     /// Creates a scanner at read ts 20 for `[lower, upper)` in `kb` index form.
     fn new_reused_range_scanner(
         engine: &TestEngine,
@@ -4213,7 +3677,7 @@ mod tests {
                 false,
                 false,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             ))
         } else {
             CloudStoreScanner::new(
@@ -4228,7 +3692,7 @@ mod tests {
                 false,
                 false,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
         };
         scanner.unwrap()
@@ -4455,7 +3919,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "committed-lock scan read-through is disabled by the temporary #6439 workaround"]
     fn test_cloud_store_scanner_statistics_can_be_taken_mid_scan() {
         let (engine, applier_tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
         let kb = engine.key_builder();
@@ -4485,7 +3948,7 @@ mod tests {
                 false,
                 true,
                 false,
-                0,
+                runtime_config_with_fair_cpu_checkpoint_entries(0),
             )
             .unwrap()
         };
@@ -4498,7 +3961,6 @@ mod tests {
         let baseline_stats = TxnScanner::take_statistics(&mut baseline);
         assert_eq!(baseline_stats.lock.readthrough, 2);
         assert_eq!(baseline_stats.lock.readthrough_used, 2);
-        assert_eq!(baseline_stats.lock.readthrough_reread, 0);
 
         let mut scanner = new_scanner();
         let (key, value) = scanner.next().unwrap().unwrap();
@@ -4522,7 +3984,6 @@ mod tests {
         // Stopping after this first write row (LIMIT 1) must not count the
         // read-through locks that were only encountered by the pre-scan.
         assert_eq!(first_stats.lock.readthrough_used, 0);
-        assert_eq!(first_stats.lock.readthrough_reread, 0);
         assert_eq!(first_stats.write.processed_keys, 1);
         let cleared = TxnScanner::statistics(&scanner);
         assert_eq!(cleared.total_size, 0);
@@ -4530,7 +3991,6 @@ mod tests {
         assert_eq!(cleared.lock.processed_keys, 0);
         assert_eq!(cleared.lock.readthrough, 0);
         assert_eq!(cleared.lock.readthrough_used, 0);
-        assert_eq!(cleared.lock.readthrough_reread, 0);
         assert_eq!(cleared.write.processed_keys, 0);
 
         while let Some((key, value)) = scanner.next().unwrap() {
@@ -4540,7 +4000,6 @@ mod tests {
         let second_stats = TxnScanner::take_statistics(&mut scanner);
         assert_eq!(second_stats.lock.processed_keys, 0);
         assert_eq!(second_stats.lock.readthrough_used, 2);
-        assert_eq!(second_stats.lock.readthrough_reread, 0);
         assert_eq!(second_stats.write.processed_keys, 1);
         first_stats.add(&second_stats);
         assert_eq!(first_stats.details(), baseline_stats.details());
@@ -4623,7 +4082,7 @@ mod tests {
                     false,
                     false,
                     false,
-                    CHECKPOINT_ENTRIES,
+                    runtime_config_with_fair_cpu_checkpoint_entries(CHECKPOINT_ENTRIES),
                 ))
                 .unwrap();
                 let checkpoint_counter = Arc::new(AtomicUsize::new(0));
@@ -4919,7 +4378,7 @@ mod tests {
             false,
             false,
             false,
-            CHECKPOINT_ENTRIES,
+            runtime_config_with_fair_cpu_checkpoint_entries(CHECKPOINT_ENTRIES),
         ))
         .unwrap();
 
@@ -5046,7 +4505,7 @@ mod tests {
             false,
             false,
             false,
-            DEFAULT_CLOUD_STORE_FAIR_CPU_CHECKPOINT_ENTRIES,
+            StorageRuntimeConfig::default(),
         )
         .unwrap();
         assert!(scanner.next().unwrap().is_none());
