@@ -392,82 +392,89 @@ jobs:
               return lock_packages, toolchain
 
 
-          def finish(source, seed, lock_packages):
+          PUBLIC_CONFIG = chr(10).join(['[source.crates-io]', 'replace-with = "aliyun"', '[source.aliyun]', 'registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"', ''])
+
+          def validate_cache_payload(seed, cache, lock_packages):
               payload = seed / 'payload'
-              registry = {p['name'] + '-' + p['version']: p['checksum'] for p in lock_packages if p.get('source', '').startswith('registry+')}
-              git_packages = {p['name'] + '-' + p['version'] for p in lock_packages if p.get('source', '').startswith('git+')}
-              vendor = payload / 'vendor'
-              require(vendor.is_dir(), 'vendor output missing')
-              count = 0
-              for package in vendor.iterdir():
-                  require(package.is_dir() and not package.is_symlink(), 'unexpected vendor output entry')
-                  checksum = json.loads((package / '.cargo-checksum.json').read_text())
-                  if checksum['package'] is None:
-                      require(package.name in git_packages, 'unknown Git vendor package')
+              expected = {}
+              fresh_git = seed.parent / 'fresh-git'
+              for directory, dirs, files in os.walk(fresh_git, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      if path.is_symlink() or path.is_file():
+                          expected['git/' + path.relative_to(fresh_git).as_posix()] = path
+              registry = [p for p in lock_packages if p.get('source', '').startswith('registry+')]
+              for package in registry:
+                  for path in (cache / 'registry/cache').glob('*/' + package['name'] + '-' + package['version'] + '.crate'):
+                      expected['registry/cache/' + path.relative_to(cache / 'registry/cache').as_posix()] = path
+              for path, relative in registry_index_files(cache, registry):
+                  expected['registry/index/' + relative.removeprefix('registry-index/')] = path
+              actual = set()
+              for directory, dirs, files in os.walk(payload, followlinks=False):
+                  for name in dirs + files:
+                      path = Path(directory) / name
+                      if path.is_symlink() or path.is_file():
+                          actual.add(path.relative_to(payload).as_posix())
+              require(actual == set(expected) | {'config.toml'}, 'source-cache output has extra or missing files')
+              for relative, original in expected.items():
+                  copied = payload / relative
+                  if original.is_symlink():
+                      require(copied.is_symlink() and os.readlink(copied) == os.readlink(original) and inside(copied, payload),
+                              'source-cache symlink changed or escapes payload')
                   else:
-                      require(registry.get(package.name) == checksum['package'], 'vendor changed original registry package checksum')
-                  actual_files = set()
-                  for directory, dirs, files in os.walk(package, followlinks=False):
-                      for name in dirs + files:
-                          require(not (Path(directory) / name).is_symlink(), 'unexpected vendor symlink')
-                      actual_files.update((Path(directory) / name).relative_to(package).as_posix() for name in files)
-                  require(actual_files == set(checksum['files']) | {'.cargo-checksum.json'}, 'additional/untracked vendor files')
-                  for relative, expected in checksum['files'].items():
-                      path = PurePosixPath(relative)
-                      require(not path.is_absolute() and '..' not in path.parts and '.git' not in path.parts, 'unsafe vendor file')
-                      file = package.joinpath(*path.parts)
-                      require(not file.is_symlink() and inside(file, package) and digest(file) == expected, 'invalid vendor source checksum')
-                  count += 1
-              config = (seed / 'vendor-config.original.toml').read_text()
-              allowed_git = {p['source'][4:].split('#')[0].split('?')[0] for p in lock_packages if p.get('source', '').startswith('git+')}
-              for line in config.splitlines():
-                  line = line.strip()
-                  if not line or line.startswith('[source.'):
-                      continue
-                  key, separator, raw = line.partition(' = ')
-                  require(separator and key in ('git', 'branch', 'tag', 'rev', 'registry', 'replace-with', 'directory'), 'unexpected vendor configuration')
-                  value = json.loads(raw)
-                  if key == 'git':
-                      require(value in allowed_git, 'unapproved Git source in generated vendor config')
-                  if key == 'registry':
-                      require(value == 'https://github.com/rust-lang/crates.io-index', 'unapproved registry config')
-                  if key == 'replace-with':
-                      require(value == 'vendored-sources', 'unexpected source replacement')
-                  if key == 'directory':
-                      require(value == '/out/payload/vendor', 'unexpected vendor output directory')
-              old = 'directory = "/out/payload/vendor"'
-              require(config.count(old) == 1, 'vendor directory mapping is not unique')
-              (payload / 'config.toml').write_text(config.replace(old, 'directory = "/opt/vendor"'))
+                      require(not copied.is_symlink() and inside(copied, payload) and digest(copied) == digest(original),
+                              'source-cache output differs from validated input')
+              require((payload / 'config.toml').read_text() == PUBLIC_CONFIG, 'source-cache config differs from controlled public mirror')
+              return len(expected)
+
+
+          def finish(source, seed, lock_packages):
+              cache = Path(os.environ['HOST_CARGO_CACHE']).resolve(strict=True)
+              count = validate_cache_payload(seed, cache, lock_packages)
               proof = json.loads((seed / 'proof/host-source-proof.json').read_text())
               require((seed / 'proof/container-toolchain.txt').read_text() == proof['rustc_version'], 'toolchain cannot run identically inside AmazonLinux')
+              lock_hash = digest(source / 'Cargo.lock')
+              before = (seed / 'proof/container-lock-before.txt').read_text()
+              after = (seed / 'proof/container-lock-after.txt').read_text()
+              require(before == after and before.split()[0] == lock_hash, 'frozen metadata changed Cargo.lock')
+              metadata = json.loads((seed / 'metadata.json').read_text())
+              require(metadata.get('packages') and metadata.get('resolve'), 'frozen metadata graph is incomplete')
               original = (source / 'Dockerfile').read_text()
-              start = original.index('# Install Rustup\n')
-              end = original.index('# For cargo\n', start)
-              replacement = '''# Reuse only the validated official Rust toolchain and frozen vendored sources.
+              start = original.index('# Install Rustup')
+              end = original.index('# For cargo', start)
+              replacement = """# Reuse only the validated official Rust toolchain and pristine dependency sources.
           COPY --from=official_toolchain / /opt/rust-toolchain/
-          ENV CARGO_HOME=/root/.cargo
+          ENV CARGO_HOME=/opt/pr6297-cargo
           ENV PATH=/opt/rust-toolchain/bin/:$PATH
           ENV CARGO_NET_OFFLINE=true
+          COPY --from=validated_dependencies / /opt/pr6297-cargo/
           WORKDIR /tikv
           COPY rust-toolchain.toml ./
-          COPY --from=vendored_sources /vendor/ /opt/vendor/
-          COPY --from=vendored_sources /config.toml /root/.cargo/config.toml
 
-          '''
+          """
               generated = original[:start] + replacement + original[end:]
-              require(generated.startswith('# syntax=docker/dockerfile:1.3\n'), 'unexpected original Dockerfile frontend')
-              generated = generated.replace('# syntax=docker/dockerfile:1.3\n', '# syntax=docker/dockerfile:1.4\n', 1)
-              network = 'RUN --mount=type=cache,target=/root/.cargo/registry \\\n'
-              require(generated.count(network) == 1, 'unexpected original release RUN')
-              generated = generated.replace(network, 'RUN --network=none --mount=type=cache,target=/root/.cargo/registry \\\n')
-              require(original[original.index('  make release \\\n'):] == generated[generated.index('  make release \\\n'):], 'release command/flags or runtime changed')
+              require(generated.splitlines()[0] == '# syntax=docker/dockerfile:1.3', 'unexpected original Dockerfile frontend')
+              generated = generated.replace('# syntax=docker/dockerfile:1.3', '# syntax=docker/dockerfile:1.4', 1)
+              mount_start = original.index('RUN --mount=type=cache,target=/root/.cargo/registry')
+              mount_end = original.index('  make release', mount_start)
+              old_mounts = original[mount_start:mount_end]
+              require(generated.count(old_mounts) == 1, 'unexpected original release cache mounts')
+              generated = generated.replace(old_mounts, 'RUN --network=none --mount=type=cache,id=pr6297-seeded-20261019-amd64,target=/tikv/target,sharing=locked ' + chr(92) + chr(10))
+              check = "RUN --network=none test \"$(sha256sum /tikv/Cargo.lock | cut -d' ' -f1)\" = \"" + lock_hash + "\"" + chr(10) * 2
+              generated = generated.replace('# Build binaries now', check + '# Build binaries now')
+              generated = generated.replace('# Export to a clean image', check + '# Export to a clean image')
+              build = original[mount_end:original.index('# Export to a clean image')]
+              require(build in generated, 'original make release/profile/features block changed')
+              require(original[original.index('# Export to a clean image'):] == generated[generated.index('# Export to a clean image'):], 'AmazonLinux runtime changed')
               (seed / 'Dockerfile.seeded').write_text(generated)
               import difflib
               (seed / 'proof/Dockerfile.diff').write_text(''.join(difflib.unified_diff(original.splitlines(True), generated.splitlines(True), 'Dockerfile@' + SOURCE, 'Dockerfile.seeded')))
-              (seed / 'proof/vendor-proof.json').write_text(json.dumps({'vendor_packages': count, 'generated_config_sha256': digest(payload / 'config.toml'),
-                  'seeded_dockerfile_sha256': digest(seed / 'Dockerfile.seeded'), 'make_release_flags_and_runtime': 'identical; final release RUN has no network'}, indent=2) + '\n')
-              if not (seed / 'source').exists():
-                  export_source(source, seed / 'source')
+              (seed / 'proof/source-cache-proof.json').write_text(json.dumps({'validated_cache_files': count,
+                  'metadata_packages': len(metadata['packages']), 'metadata_lock_sha256': lock_hash,
+                  'seeded_dockerfile_sha256': digest(seed / 'Dockerfile.seeded'),
+                  'make_release_flags_and_runtime': 'identical; isolated image CARGO_HOME; private AMD64 target cache; no Cargo shared mounts; release network none; lock checked before and after release'}, indent=2) + chr(10))
+              (seed / 'metadata.json').unlink()
+              require((seed / 'source').is_dir() and not (seed / 'source/.git').exists(), 'tracked Buildx source export is missing or contains Git auth metadata')
 
 
           def main():
@@ -501,7 +508,14 @@ jobs:
           registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
           CONFIG
           /input/toolchain/bin/rustc -vV > /out/proof/container-toolchain.txt
-          /input/toolchain/bin/cargo vendor --frozen --respect-source-config --versioned-dirs /out/payload/vendor > /out/vendor-config.original.toml
+          sha256sum /input/source/Cargo.lock > /out/proof/container-lock-before.txt
+          /input/toolchain/bin/cargo metadata --frozen --offline --format-version 1 > /out/metadata.json
+          sha256sum /input/source/Cargo.lock > /out/proof/container-lock-after.txt
+          cp -R /input/git /out/payload/git
+          mkdir /out/payload/registry
+          cp -R /input/registry-cache /out/payload/registry/cache
+          cp -R /input/registry-index /out/payload/registry/index
+          cp /cargo/config.toml /out/payload/config.toml
           SEED_SH
           docker cp "${TASK_TRANSFER_CONTAINER}:/out/." "${TASK_SEED_DIR}"
           python3 "${TASK_SEED_ROOT}/host-prepare.py" finish "${GITHUB_WORKSPACE}" "${TASK_SEED_DIR}"
@@ -521,7 +535,7 @@ jobs:
           file: ${{ steps.prepare.outputs.seed_dir }}/Dockerfile.seeded
           build-contexts: |
             official_toolchain=${{ steps.prepare.outputs.toolchain_dir }}
-            vendored_sources=${{ steps.prepare.outputs.seed_dir }}/payload
+            validated_dependencies=${{ steps.prepare.outputs.seed_dir }}/payload
           build-args: |
             GIT_HASH=2f15bda321761ec47d45d19d88fe32f375588ab5
             GIT_TAG=
