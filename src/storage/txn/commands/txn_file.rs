@@ -1670,46 +1670,20 @@ impl TxnFilePessimisticActionChecker {
                 WriteConflictReason::SelfRolledBack,
             );
         }
-        let (check_ts, conflict_reason) = if action == PessimisticAction::DoConstraintCheck {
-            (
-                self.start_ts,
-                Some(WriteConflictReason::NotLockedKeyConflict),
-            )
-        } else {
-            (self.for_update_ts, None)
-        };
-        if let Some(user_meta) = self.reader.find_extra_cf_conflict_record_with_raw_key(
-            &self.current_raw_key,
-            self.start_ts,
-            check_ts,
-        )? {
-            let (conflict_commit_ts, reason) = if user_meta.is_rollback() {
-                (
-                    user_meta.start_ts.into(),
-                    WriteConflictReason::SelfRolledBack,
-                )
-            } else if let Some(reason) = conflict_reason {
-                (user_meta.commit_ts.into(), reason)
-            } else {
-                return Err(ErrorInner::PessimisticLockNotFound {
-                    start_ts: self.start_ts,
-                    key: self.current_raw_key.clone(),
-                }
-                .into());
-            };
-            return Err(ErrorInner::WriteConflict {
-                start_ts: self.start_ts,
-                conflict_start_ts: user_meta.start_ts.into(),
-                conflict_commit_ts,
-                key: self.current_raw_key.clone(),
-                primary: self.primary_key.clone(),
-                reason,
-            }
-            .into());
-        }
+        // TODO(#6549): Check other transactions' committed EXTRA_CF lock records for
+        // pessimistic txn-file prewrite, including unconstrained SkipCheck entries.
         let should_not_exist = matches!(op, OP_INSERT | OP_CHECK_NOT_EXIST);
         // new version should not exist for insert.
         if !should_not_exist {
+            // DoConstraintCheck: For keys that do not acquire pessimistic locks
+            let (check_ts, conflict_reason) = if action == PessimisticAction::DoConstraintCheck {
+                (
+                    self.start_ts,
+                    Some(WriteConflictReason::NotLockedKeyConflict),
+                )
+            } else {
+                (self.for_update_ts, None)
+            };
             if let Some((commit_ts, write)) = self
                 .reader
                 .get_newer_with_raw_key(&self.current_raw_key, check_ts)
@@ -1889,10 +1863,6 @@ impl TxnFilePessimisticActionChecker {
 
 #[maybe_async::async_trait]
 impl kvengine::table::txn_file::EntryChecker for TxnFilePessimisticActionChecker {
-    fn check_unconstrained_entries(&self) -> bool {
-        true
-    }
-
     #[maybe_async]
     async fn check(&mut self, op: u8, action: u8, key: InnerKey<'_>) -> bool {
         self.set_current_inner_key(key);
