@@ -130,7 +130,12 @@ impl<'a> ReadAt<'a> {
         self.offset + self.buf.len() as u64
     }
 
-    fn read_from_segment_bytes(&mut self, ident: FileSegmentIdent, seg_data: &Bytes) {
+    fn read_from_segment_bytes(
+        &mut self,
+        ident: FileSegmentIdent,
+        seg_data: &Bytes,
+        memory_budget: Option<&SegmentMemoryBudget>,
+    ) {
         if let Some(reservation) = self.prefetch_reservation.take() {
             self.prefetched_segment = Some(reservation.finish(ident, seg_data));
         }
@@ -139,7 +144,11 @@ impl<'a> ReadAt<'a> {
             start_off <= end_off && ident.start_off <= start_off && end_off <= ident.end_off
         );
         if self.need_segment_handle {
-            let handle = SegmentHandle::from_bytes(ident.file_id, seg_data.clone());
+            let data = match memory_budget {
+                Some(budget) => budget.retain(ident, seg_data),
+                None => seg_data.clone(),
+            };
+            let handle = SegmentHandle::from_bytes(ident.file_id, data);
             self.set_handle(handle);
         }
         if !self.buf.is_empty() {
@@ -243,6 +252,7 @@ pub struct IaManagerOptions {
     /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AtomicCell<i64>,
     /// Raw disk limit, resolved against each fresh filesystem sample.
+    /// Memory stores clamp this main-queue limit to the retention budget.
     pub disk_cap: AtomicCell<AbsoluteOrPercentSize>,
     pub main_store_paths: Vec<PathBuf>,
     /// Bound shared payload backing when main_store_paths is empty.
@@ -267,7 +277,7 @@ pub struct IaManagerOptions {
 
     /// Whether periodic IA data-size reports dynamically adjust queue
     /// capacities. When disabled, the configured memory and disk capacities
-    /// are the queue-capacity targets.
+    /// are the queue-capacity targets, bounded by retention in memory stores.
     pub dynamic_capacity: bool,
 
     /// The ratio of cache capacity to total data size.
@@ -411,6 +421,14 @@ impl IaManager {
                 .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
         };
         let main_queue_max_cap = opts.main_queue_max_cap(total, available, None)?;
+        let main_queue_max_cap = match &memory_budget {
+            Some(budget) => (main_queue_max_cap as u64).min(
+                budget
+                    .retention_limit()
+                    .saturating_sub(small_queue_max_cap as u64),
+            ) as i64,
+            None => main_queue_max_cap,
+        };
 
         info!("create IA manager"; "opts" => ?opts);
         let io_limiter = IaIoRateLimiter::new(
@@ -738,7 +756,7 @@ impl IaManagerCore {
             };
             // Publish request protection before releasing the loading lock,
             // even if FIFO has already evicted the ordinary cache entry.
-            read_at.read_from_segment_bytes(ident, &data);
+            read_at.read_from_segment_bytes(ident, &data, self.memory_budget.as_ref());
         }
         collect_ia_remote_read_stats.miss();
         Ok(())
@@ -980,19 +998,21 @@ impl IaManagerCore {
         ident: FileSegmentIdent,
         read_at: &mut ReadAt<'_>,
     ) -> Result<Option<()>> {
-        if let Some(data) = self
-            .memory_budget
-            .as_ref()
-            .and_then(|b| b.prefetched(ident))
-        {
-            read_at.read_from_segment_bytes(ident, &data);
+        if let Some(data) = self.memory_budget.as_ref().and_then(|b| b.retained(ident)) {
+            if !self.memory_pressure()
+                && self.memory_budget.as_ref().unwrap().can_retain()
+                && !self.segments.contains(ident)
+            {
+                self.cache_segment(ident, FileSegmentData::accounted_memory(data.clone()))?;
+            }
+            read_at.read_from_segment_bytes(ident, &data, self.memory_budget.as_ref());
             self.fifo.read(ident, false)?;
             return Ok(Some(()));
         }
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                read_at.read_from_segment_bytes(ident, data.bytes());
+                read_at.read_from_segment_bytes(ident, data.bytes(), self.memory_budget.as_ref());
                 Some(())
             }
             FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at)?,
@@ -1037,7 +1057,7 @@ impl IaManagerCore {
             || self
                 .memory_budget
                 .as_ref()
-                .is_some_and(|budget| budget.prefetched(ident).is_some())
+                .is_some_and(|budget| budget.retained(ident).is_some())
     }
 
     pub fn segment_cached_position(&self, ident: FileSegmentIdent) -> FileSegmentPosition {
@@ -1209,15 +1229,19 @@ impl IaManagerCore {
 
     /// Reconcile live queue capacities using one fresh filesystem sample and
     /// the current IA data size. Dynamic managers subtract non-IA usage only
-    /// after queue restoration. Fixed-capacity managers use the raw disk limit
-    /// and ignore the data size and cache ratio. Invalid samples leave live
-    /// capacities unchanged.
+    /// after queue restoration. Fixed-capacity disk managers use the raw disk
+    /// limit and ignore the data size and cache ratio. Invalid samples
+    /// leave live capacities unchanged. Memory-store capacities remain
+    /// fixed at startup.
     pub fn notify_total_data_size(
         &self,
         total_data_size: u64,
         total: u64,
         available: u64,
     ) -> Result<()> {
+        if self.memory_budget.is_some() {
+            return Ok(());
+        }
         let cache_size = if self.opts.dynamic_capacity {
             self.fifo.main_queue_size()
         } else {
@@ -1817,7 +1841,15 @@ pub mod tests {
                 .unwrap();
             assert_eq!(buf, [b'x']);
             assert_eq!(mgr.remote_read_total_bytes_consumed(), 1);
+            let reader = read_memory_segment(&mgr, ident).await.unwrap();
             drop(requests);
+            // A handle keeps discovery alive after prefetch protection ends.
+            drop(read_memory_segment(&mgr, ident).await.unwrap());
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), 1);
+            assert_eq!(budget.used(), 1);
+            drop(reader);
+            mgr.fifo.flush_tasks().await.unwrap();
+            mgr.reclaim_memory(1).await.unwrap();
             assert_eq!(budget.used(), 0);
             assert!(!mgr.is_segment_cached(ident));
 
@@ -1887,7 +1919,9 @@ pub mod tests {
             );
             assert_eq!(budget.used(), 1198);
             for id in [1101, 1103, 1104] {
-                assert!(!mgr.is_segment_cached(FileSegmentIdent::new(id, 0, 1)));
+                let ident = FileSegmentIdent::new(id, 0, 1);
+                assert!(!mgr.segments.contains(ident));
+                assert_eq!(mgr.is_segment_cached(ident), id == 1101);
             }
             assert!(mgr.is_segment_cached(FileSegmentIdent::new(1102, 0, 1)));
             assert!(mgr.is_segment_cached(FileSegmentIdent::new(1, 0, 1)));
@@ -2030,7 +2064,7 @@ pub mod tests {
         let mgr = memory_store_manager(&runtime, fs.clone());
         let budget = mgr.opts.memory_limiter.as_ref().unwrap().clone();
         let hot = FileSegmentIdent::new(1, 0, 1);
-        let (pinned, mmap) = runtime.block_on(async {
+        let (pinned, mmap, guard) = runtime.block_on(async {
             let mut pinned = None;
             let mut mmap = None;
             for id in 1..=24 {
@@ -2087,12 +2121,36 @@ pub mod tests {
             let (data, guard) = mmap.unwrap();
             assert!(!guard.is_valid());
             assert_eq!(&data[..], b"x");
-            (pinned.unwrap(), data)
+            (pinned.unwrap(), data, guard)
         });
         assert!(budget.used() > 0);
-        drop(mgr);
-        assert_eq!(budget.used(), 1);
         drop(pinned);
+        // The mmap slice alone keeps the evicted backing discoverable.
+        let consumed = mgr.remote_read_total_bytes_consumed();
+        // Pressure gates retention; recovery restores mmap cache validity
+        // using the same backing and quota, without another GET.
+        for (pressure, reserve) in [
+            (true, 0),
+            (false, budget.capacity() - budget.used()),
+            (false, 0),
+        ] {
+            mgr.set_memory_pressure(pressure);
+            let _occupied = budget.acquire(reserve).unwrap();
+            let used = budget.used();
+            let reused = runtime
+                .block_on(read_memory_segment(&mgr, hot))
+                .unwrap()
+                .into_inner()
+                .mmap2()
+                .unwrap();
+            assert_eq!(mgr.remote_read_total_bytes_consumed(), consumed);
+            assert_eq!(reused.as_ptr(), mmap.as_ptr());
+            assert_eq!(budget.used(), used);
+            assert_eq!(guard.is_valid(), !pressure && reserve == 0);
+        }
+        runtime.block_on(mgr.reclaim_memory(budget.used())).unwrap();
+        assert!(!guard.is_valid());
+        drop(mgr);
         assert_eq!(budget.used(), 1);
         drop(mmap);
         assert_eq!(budget.used(), 0);

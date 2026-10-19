@@ -57,7 +57,7 @@ pub struct SegmentMemoryBudget {
     retention_limit: u64,
     reclaim: tokio::sync::Mutex<()>,
     prefetch_limit: MemoryLimiter,
-    prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+    retained: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
     active_reads: Arc<Mutex<ActiveReads>>,
 }
 
@@ -74,7 +74,7 @@ impl SegmentMemoryBudget {
         Self {
             retention_limit: shared.capacity() - headroom,
             prefetch_limit: MemoryLimiter::new(shared.capacity() / 2, None),
-            prefetched: Default::default(),
+            retained: Default::default(),
             active_reads: Default::default(),
             shared,
             reclaim: tokio::sync::Mutex::new(()),
@@ -85,6 +85,11 @@ impl SegmentMemoryBudget {
     /// overcommitted.
     pub fn retention_limit(&self) -> u64 {
         self.retention_limit
+    }
+
+    /// Re-admit already charged backing only below the retention waterline.
+    pub fn can_retain(&self) -> bool {
+        self.shared.used() <= self.retention_limit
     }
 
     /// Admit the entire prefetch before IO. Protected backing is capped at half
@@ -142,15 +147,22 @@ impl SegmentMemoryBudget {
                             active_read: None,
                         }),
                         protection: protection.split(bytes),
-                        prefetched: self.prefetched.clone(),
+                        retained: self.retained.clone(),
                     }
                 })
                 .collect(),
         ))
     }
 
-    pub fn prefetched(&self, ident: FileSegmentIdent) -> Option<Bytes> {
-        self.prefetched.get(&ident).map(|entry| entry.0.clone())
+    /// Find backing still held by a request, handle or mmap after FIFO
+    /// eviction.
+    pub fn retained(&self, ident: FileSegmentIdent) -> Option<Bytes> {
+        self.retained.get(&ident).map(|entry| entry.0.clone())
+    }
+
+    /// Keep discovery alive through the last clone or slice of these bytes.
+    pub fn retain(&self, ident: FileSegmentIdent, data: &Bytes) -> Bytes {
+        Bytes::from_owner(RetainedSegment::new(ident, data, self.retained.clone()))
     }
 
     /// Reclaim before GET; prefetch skips if admission is unavailable. Scoped
@@ -283,18 +295,13 @@ impl Drop for ActiveRead {
 pub struct PrefetchReservation {
     pub(super) read: Option<SegmentReadReservation>,
     protection: MemoryLimiterGuard,
-    prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+    retained: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
 }
 
 impl PrefetchReservation {
     pub(super) fn finish(self, ident: FileSegmentIdent, data: &Bytes) -> PrefetchedSegment {
-        self.prefetched
-            .entry(ident)
-            .and_modify(|entry| entry.1 += 1)
-            .or_insert_with(|| (data.clone(), 1));
         PrefetchedSegment {
-            ident,
-            prefetched: self.prefetched,
+            _segment: RetainedSegment::new(ident, data, self.retained),
             _protection: self.protection,
         }
     }
@@ -303,14 +310,46 @@ impl PrefetchReservation {
 /// Keeps a prefetched segment discoverable through FIFO eviction until the
 /// request finishes. Concurrent requests share the same backing bytes.
 pub struct PrefetchedSegment {
-    ident: FileSegmentIdent,
-    prefetched: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+    _segment: RetainedSegment,
     _protection: MemoryLimiterGuard,
 }
 
-impl Drop for PrefetchedSegment {
+struct RetainedSegment {
+    ident: FileSegmentIdent,
+    data: Bytes,
+    retained: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+}
+
+impl RetainedSegment {
+    fn new(
+        ident: FileSegmentIdent,
+        data: &Bytes,
+        retained: Arc<DashMap<FileSegmentIdent, (Bytes, usize)>>,
+    ) -> Self {
+        // Store only the original backing, never the Bytes owning this guard:
+        // otherwise the registry would keep its own registration alive.
+        let data = {
+            let mut entry = retained.entry(ident).or_insert_with(|| (data.clone(), 0));
+            entry.1 += 1;
+            entry.0.clone()
+        };
+        Self {
+            ident,
+            data,
+            retained,
+        }
+    }
+}
+
+impl AsRef<[u8]> for RetainedSegment {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for RetainedSegment {
     fn drop(&mut self) {
-        self.prefetched.remove_if_mut(&self.ident, |_, entry| {
+        self.retained.remove_if_mut(&self.ident, |_, entry| {
             entry.1 -= 1;
             entry.1 == 0
         });

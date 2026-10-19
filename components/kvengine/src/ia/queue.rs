@@ -46,8 +46,8 @@ pub(crate) struct S3FifoHandle {
 
 impl S3FifoHandle {
     /// `small_cap` can be `0` to disable the small queue.
-    /// `memory_capacity` bounds eager metadata for an overcommitted memory
-    /// store.
+    /// `memory_capacity` bounds eager metadata relative to the memory-store
+    /// retention budget.
     pub(crate) fn new(
         small_cap: Arc<AtomicI64>,
         main_cap: Arc<AtomicI64>,
@@ -787,10 +787,10 @@ impl QueueState {
         assert!(avg_item_size > 0, "avg_item_size must be positive");
         let small_entries = (small_cap.load(Ordering::Relaxed) / avg_item_size) as usize;
         let main_entries = (main_cap.load(Ordering::Relaxed) / avg_item_size) as usize;
-        // Memory-mode targets may greatly exceed the usable payload capacity.
-        // Grow live queues only as entries arrive; bound eagerly initialized
-        // ghost history to 1/64 of the effective cache budget. This keeps normal
-        // segment-sized history while limiting overhead for tiny segments.
+        // Grow live memory-mode queues only as entries arrive; bound eagerly
+        // initialized ghost history to 1/64 of the effective cache budget. This
+        // keeps normal segment-sized history while limiting overhead for tiny
+        // segments.
         let (small_initial, main_initial, ghost_entries) = match memory_capacity {
             Some(capacity) => (
                 0,

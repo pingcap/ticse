@@ -1590,8 +1590,11 @@ Why:
 - Memory segments share the worker's usage counter through the last reader's
   release; FIFO eviction alone may not free quota. Startup requires shared
   capacity >= twice the static small-queue cap, so any admitted read can fit
-  its source and normalized copy. Retention leaves headroom for one configured
-  segment, independent of IO concurrency.
+  its source and normalized copy. Retention leaves two configured segment sizes
+  of download headroom, capped at half the shared budget. The fixed main-queue
+  cap is `min(disk-cap, retention_limit - mem-cap)`. Cacheable reads also enforce
+  the retention waterline against shared usage, including requests and pinned
+  backing. Demand may use the remaining shared budget with caching bypassed.
   Prefetch skips under pressure. Remote Copr async execution retries every 50 ms
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler
@@ -1599,12 +1602,12 @@ Why:
   instead of returning an error into infallible SST iterators. Legacy synchronous
   reads retain their quota wait. RSS pressure rejects new worker requests and
   bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
-- SST request prefetch reserves the whole missing batch before IO and keeps
-  its backing discoverable through request completion, independently of FIFO
-  eviction. The shared counter charges source/copy space and backing as usual;
-  a separate admission counter caps protected prefetch at half the shared
-  budget. Insufficient quota skips the batch without waiting. Unused reservations
-  and request protection are released on cancellation as well as completion.
+- SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
+  and mmap slices keep backing discoverable until release, despite FIFO eviction.
+  Eviction still invalidates mmap cache guards. Source/copy space and backing use the
+  shared counter; protected prefetch is capped at half its capacity by a separate
+  counter. Insufficient quota skips without waiting; cancellation and completion
+  release unused reservations and protection.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the
