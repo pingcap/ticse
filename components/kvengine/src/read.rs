@@ -2095,7 +2095,7 @@ impl SnapAccessCore {
         let mut outer_val_buf = vec![];
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
-                return None;
+                break;
             }
             let write_iter_val = write_iter.value();
             if !write_iter_val.is_deleted()
@@ -2118,6 +2118,72 @@ impl SnapAccessCore {
                 }
             }
             next!(write_iter).await;
+        }
+        self.get_txn_file_extra_cf_conflict_write(txn_file).await
+    }
+
+    #[maybe_async::both]
+    async fn get_txn_file_extra_cf_conflict_write(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, UserMeta)> {
+        self.check_sync(EXTRA_CF).await;
+        let mut stats = TsFilterStats::default();
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                txn_file.start_ts(),
+                None,
+                true,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                &mut stats,
+            )
+            .into_iters();
+        let mut iter = AsyncMergeIterator::new(iters, false, false);
+        let lower_bound = txn_file
+            .smallest()
+            .max(txn_file.lower_bound())
+            .max(self.data.inner_start());
+        let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
+        iter.seek(lower_bound).await;
+        while iter.valid() {
+            let status_key = iter.key();
+            let value = iter.value();
+            if value.is_deleted() {
+                next!(iter).await;
+                continue;
+            }
+            if status_key.len() < U64_SIZE {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let (raw_key, mut start_ts_suffix) = status_key.split_at(status_key.len() - U64_SIZE);
+            let meta = value.user_meta();
+            if meta.len() != USER_META_SIZE || meta[0] != USER_META_FORMAT_V1 {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let user_meta = UserMeta::from_slice(meta);
+            if user_meta.start_ts != !start_ts_suffix.get_u64() {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let raw_key = InnerKey::from_inner_buf(raw_key);
+            if raw_key >= upper_bound || raw_key > txn_file.biggest() {
+                break;
+            }
+            if raw_key >= lower_bound
+                && user_meta.commit_ts > txn_file.start_ts()
+                && txn_file.contains_key(raw_key)
+            {
+                let mut outer_key = self.data.keyspace_prefix().to_vec();
+                outer_key.extend_from_slice(raw_key.as_ref());
+                return Some((outer_key, user_meta));
+            }
+            next!(iter).await;
         }
         None
     }
@@ -3461,16 +3527,19 @@ impl Iterator {
     ) -> bool {
         // Restrict the iterator range to the snapshot bounds, it's important to
         // ensure the iterator is within the snapshot range.
-        let snapshot_lower_bound = self.data.outer_start.clone();
-        let snapshot_upper_bound = self.data.outer_end.clone();
-        let inner_lower_bound = std::cmp::max(
-            InnerKey::from_outer_key(&snapshot_lower_bound),
-            InnerKey::from_outer_key(&outer_lower_bound_include),
+        // Own the clamped bounds before mutating the iterator, avoiding reference
+        // count contention on the snapshot's shared outer bounds.
+        let range = (
+            OwnedInnerKey::from(std::cmp::max(
+                self.data.inner_start(),
+                InnerKey::from_outer_key(&outer_lower_bound_include),
+            )),
+            OwnedInnerKey::from(std::cmp::min(
+                self.data.inner_end(),
+                InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
+            )),
         );
-        let inner_upper_bound = std::cmp::min(
-            InnerKey::from_outer_end_key(&snapshot_upper_bound),
-            InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
-        );
+        let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
         let mut seeked = false;
         // reset monotonic range can be optimized to avoid seek, unless the writable
         // memtable has data in the new range. See `can_reuse_cursor_for_range`.
@@ -3517,7 +3586,7 @@ impl Iterator {
             }
             seeked = true;
         }
-        self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
+        self.range = Some(range);
         self.parse_item().await;
         seeked
     }
@@ -3547,10 +3616,11 @@ impl Iterator {
     ) -> bool {
         // Transaction files of the writable memtable are immutable, so only its
         // skiplist needs to be checked.
-        let skl = self.data.get_writable_mem_table().get_cf(self.cf).get_skl();
-        let mut iter = skl.new_iterator(false);
-        iter.seek(inner_lower_bound);
-        !(iter.valid() && iter.key() < inner_upper_bound)
+        !self
+            .data
+            .get_writable_mem_table()
+            .get_cf(self.cf)
+            .has_skl_key_in_range(inner_lower_bound, inner_upper_bound)
     }
 
     fn is_reset_monotonic_range(
