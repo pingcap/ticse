@@ -559,10 +559,6 @@ impl<T> Controller<T> {
             .collect()
     }
 
-    pub fn has_elastic_backlog(&self) -> bool {
-        self.budget_backlog().0
-    }
-
     fn budget_backlog(&self) -> (bool, bool, bool) {
         let Some(budget) = &self.io_budget else {
             return (false, false, false);
@@ -2041,7 +2037,7 @@ mod tests {
             assert!(c.healthy_since.is_none());
         }
         assert!(c.io_budget.as_ref().unwrap().reopening());
-        assert!(c.has_elastic_backlog());
+        assert!(c.budget_backlog().0);
     }
 
     fn feedback_window(
