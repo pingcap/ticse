@@ -920,6 +920,28 @@ fn test_iterator_range_clamped_to_snapshot_bounds() {
     assert_eq!(keys, vec![key2, key3]);
 }
 
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn test_iterator_range_preserves_x_prefixed_inner_bound(#[case] crossbeam: bool) {
+    let (engine, applier_tx) =
+        new_test_engine_opt_with_custom_options(true, DEF_BLOCK_SIZE, "", |opts| {
+            opts.enable_crossbeam_memtable = crossbeam;
+        });
+    let row = engine.key_builder.gen_row_outer_key(1, 1);
+    let outer = |key: &[u8]| Bytes::from([&row[..4], key].concat());
+    let mut wb = WriteBatch::new(1);
+    wb.put(WRITE_CF, &row, b"value", 0, &[], 1);
+    write_data(wb, &applier_tx);
+
+    let shard = engine.get_shard(1).unwrap();
+    let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_iterator(WRITE_CF, false, false, Some(u64::MAX), true);
+    // The t-prefixed row is below xabc0; stripping xabc would admit it.
+    iter.set_range(outer(b"xabc0"), outer(b"z"));
+    assert!(!iter.valid());
+}
+
 #[test]
 fn test_iterator_range_outside_snapshot_upper_should_not_leak() {
     ::test_util::init_log_for_test();
