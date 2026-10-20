@@ -2649,6 +2649,51 @@ fn test_txn_file_extra_cf_status_semantics(
 static TXN_FILE_EXTRA_CF_METRIC_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[rstest]
+#[case::current_memtable(false)]
+#[case::flushed_l0(true)]
+fn test_txn_file_extra_cf_conflicts_with_legacy_committed_lock(#[case] persisted: bool) {
+    ::test_util::init_log_for_test();
+    let (engine, tx) = new_test_engine_api_v2();
+    let txn_file = txn_file_extra_cf_fixture(&engine, 10..14);
+    let key = engine.key_builder().i_to_outer_key(13);
+
+    // Given a lock-only commit written before the EXTRA_CF encoding switch.
+    let mut wb = WriteBatch::new(1);
+    wb.put(
+        EXTRA_CF,
+        &encode_extra_txn_status_key_revbits(&key, 10),
+        &[0],
+        0,
+        &UserMeta::new(10, 20).to_array(),
+        20,
+    );
+    write_data(wb, &tx);
+    if persisted {
+        switch_mem_table(&tx);
+        assert!(try_wait(
+            || engine.get_shard_stat(1).mem_table_count == 1,
+            10
+        ));
+        assert!(!engine.get_shard(1).unwrap().get_data().l0_tbls.is_empty());
+    }
+
+    // When a newer optimistic txn-file checks for conflicting writes.
+    let guard = TXN_FILE_EXTRA_CF_METRIC_TEST_LOCK.lock().unwrap();
+    let counter = &crate::metrics::ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER;
+    let before = counter.get();
+    let snap = engine.get_snap_access(1).unwrap();
+    let conflict = snap
+        .get_txn_file_conflict_write(&txn_file)
+        .map(|(key, meta)| (key, meta.start_ts, meta.commit_ts));
+    let unexpected_entries = counter.get() - before;
+    drop(guard);
+
+    // Then the legacy record conflicts without being classified as side data.
+    assert_eq!(conflict, Some((key, 10, 20)));
+    assert_eq!(unexpected_entries, 0);
+}
+
+#[rstest]
 #[case::same_memtable(false)]
 #[case::over_persisted_status(true)]
 fn test_txn_file_extra_cf_tombstone_hides_old_status(

@@ -2199,7 +2199,11 @@ impl SnapAccessCore {
                 continue;
             }
             let user_meta = UserMeta::from_slice(meta);
-            if user_meta.start_ts != !start_ts_suffix.get_u64() {
+            let encoded_start_ts = start_ts_suffix.get_u64();
+            // This release still reads historical reverse-bit status keys.
+            if user_meta.start_ts != !encoded_start_ts
+                && user_meta.start_ts != encoded_start_ts.reverse_bits()
+            {
                 ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
                 next!(iter).await;
                 continue;
