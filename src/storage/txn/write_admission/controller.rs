@@ -281,6 +281,46 @@ struct Tenant {
     service: u128,
 }
 
+/// Diagnostic reason for a tenant head; never used for admission decisions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TenantBlock {
+    None,
+    ProcessMemory,
+    StoreMemory,
+    InflightCount,
+    InflightBytes,
+    Ready,
+    TenantCredit,
+    ElasticCredit,
+}
+
+impl TenantBlock {
+    /// The bounded labels exported together as a one-hot tenant snapshot.
+    pub const ALL: [Self; 8] = [
+        Self::None,
+        Self::ProcessMemory,
+        Self::StoreMemory,
+        Self::InflightCount,
+        Self::InflightBytes,
+        Self::Ready,
+        Self::TenantCredit,
+        Self::ElasticCredit,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ProcessMemory => "process_memory",
+            Self::StoreMemory => "store_memory",
+            Self::InflightCount => "inflight_count",
+            Self::InflightBytes => "inflight_bytes",
+            Self::Ready => "ready",
+            Self::TenantCredit => "tenant_credit",
+            Self::ElasticCredit => "elastic_credit",
+        }
+    }
+}
+
 /// Bounded policy-tenant accounting, including private-resource occupancy.
 pub struct TenantResources {
     pub tenant: u32,
@@ -293,7 +333,7 @@ pub struct TenantResources {
     pub protected_pending_bytes: usize,
     pub protected_inflight_bytes: usize,
     pub protected_inflight_count: usize,
-    pub block: &'static str,
+    pub block: TenantBlock,
 }
 
 pub struct Controller<T> {
@@ -531,16 +571,16 @@ impl<T> Controller<T> {
                     .map(|id| self.requests[id].request.cost as u128)
                     .sum();
                 let head = tenant.pending.first().map(|id| self.requests[id].request);
-                let reason = head.map_or("none", |r| {
+                let reason = head.map_or(TenantBlock::None, |r| {
                     let (reserved_bytes, reserved_slots) = self.inflight_reserve(r);
                     if self.memory_pressure {
-                        "process_memory"
+                        TenantBlock::ProcessMemory
                     } else if self.memory.guard.paused {
-                        "store_memory"
+                        TenantBlock::StoreMemory
                     } else if self.inflight_count
                         >= self.limits.inflight_count.saturating_sub(reserved_slots)
                     {
-                        "inflight_count"
+                        TenantBlock::InflightCount
                     } else if r.memory
                         > self
                             .limits
@@ -548,13 +588,13 @@ impl<T> Controller<T> {
                             .saturating_sub(self.inflight_bytes)
                             .saturating_sub(reserved_bytes)
                     {
-                        "inflight_bytes"
+                        TenantBlock::InflightBytes
                     } else if budget.guarantee_candidate(r.tenant, r.cost).is_some() {
-                        "ready"
+                        TenantBlock::Ready
                     } else if !budget.elastic_eligible(r.tenant, r.cost) {
-                        "tenant_credit"
+                        TenantBlock::TenantCredit
                     } else {
-                        "elastic_credit"
+                        TenantBlock::ElasticCredit
                     }
                 });
                 TenantResources {
@@ -3296,6 +3336,35 @@ mod tests {
 
         assert_eq!(c.cancel(second), Some(2));
         assert_eq!(c.tenants[&3].protected_pending_bytes, 0);
+    }
+
+    #[test]
+    fn test_tenant_diagnostics_distinguish_resource_gates_from_available_credit() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.limits.inflight_count = 1;
+        c.enqueue(request(3, 10, now), 1, now).unwrap();
+        let at = now + Duration::from_millis(100);
+        let (_, permit) = run(&mut c, at);
+        c.enqueue(request(3, 10, now), 2, at).unwrap();
+        let block = |c: &Controller<u64>| c.tenant_resources()[0].block;
+
+        // Private credit is available, but the previous command still owns
+        // the only inflight permit. It must not be reported as token waiting.
+        assert_eq!(block(&c), TenantBlock::InflightCount);
+        c.limits.inflight_count = 2;
+        c.limits.inflight_bytes = 0;
+        assert_eq!(block(&c), TenantBlock::InflightBytes);
+        c.memory.guard.paused = true;
+        assert_eq!(block(&c), TenantBlock::StoreMemory);
+        c.memory_pressure = true;
+        assert_eq!(block(&c), TenantBlock::ProcessMemory);
+
+        c.memory_pressure = false;
+        c.memory.guard.paused = false;
+        c.limits.inflight_bytes = 50_000;
+        c.complete(permit, true, at);
+        assert_eq!(block(&c), TenantBlock::Ready);
     }
 
     #[test]
