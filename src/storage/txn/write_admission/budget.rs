@@ -172,6 +172,9 @@ pub struct IoDecision {
     pub probe_binding: bool,
     /// A one-shot upward exploration proposal after sustained safe demand.
     pub probe_ready: bool,
+    /// One-shot fast exploration proposal; the controller also requires low
+    /// memory.
+    pub exploration_ready: bool,
     /// Sustained runnable demand blocked by either private or elastic credit.
     /// Callers with independent memory protection may use this alternative
     /// demand gate; it does not relax IO health or old-work retirement.
@@ -198,6 +201,7 @@ impl Default for IoDecision {
             probe_safe: false,
             probe_binding: false,
             probe_ready: false,
+            exploration_ready: false,
             partition_binding: false,
             partition_probe_ready: false,
             guarantee_overload: false,
@@ -400,6 +404,7 @@ pub struct Budget {
     ineffective: bool,
     floor_action: bool,
     floor_evidence_generation: u64,
+    exploration: super::probe::Exploration,
     last_decision: IoDecision,
     last_decision_at: Option<Instant>,
 }
@@ -498,6 +503,7 @@ impl Budget {
             ineffective: false,
             floor_action: false,
             floor_evidence_generation: 0,
+            exploration: super::probe::Exploration::default(),
             last_decision: IoDecision::default(),
             last_decision_at: None,
         }
@@ -519,6 +525,7 @@ impl Budget {
 
     pub fn reset_positive(&mut self, now: Instant) {
         self.pause(now);
+        self.exploration.clear();
         self.normal_total.tokens = self.normal_total.tokens.min(0.0);
         self.elastic.tokens = self.elastic.tokens.min(0.0);
         for tenant in self.tenants.values_mut() {
@@ -1089,6 +1096,7 @@ impl Budget {
     /// decision; continuously busy stores need not become completely idle.
     pub fn record_action(&mut self, sample: Option<RaftIoSample>, now: Instant) {
         self.changes += 1;
+        self.exploration.clear();
         self.action_at = now;
         self.action_watermark = sample
             .map(|sample| sample.submitted_through)
@@ -1128,6 +1136,7 @@ impl Budget {
             cut: false,
             recover: false,
             probe_ready: false,
+            exploration_ready: false,
             partition_probe_ready: false,
             ..self.last_decision
         }
@@ -1312,6 +1321,7 @@ impl Budget {
             .last_decision_at
             .is_some_and(|at| now.saturating_duration_since(at) > FRESHNESS)
         {
+            self.exploration.clear();
             self.probe_healthy_since = None;
             self.demand_windows = 0;
             self.probe_demand_windows = 0;
@@ -1400,6 +1410,7 @@ impl Budget {
             decision.cut = false;
             decision.recover = false;
             decision.probe_ready = false;
+            decision.exploration_ready = false;
             decision.partition_probe_ready = false;
             decision.stalled = self.stalled;
             decision.old_work_retired = old_work_retired;
@@ -1420,6 +1431,14 @@ impl Budget {
                 }
                 self.healthy_since = None;
                 self.demand_windows = 0;
+            }
+            if !fresh
+                || live_stall
+                || !old_work_retired
+                || !lane_was_open
+                || (live_queue_growth && !probe_queue_safe)
+            {
+                self.exploration.clear();
             }
             if !fresh {
                 decision.health = Health::Unknown;
@@ -1522,6 +1541,7 @@ impl Budget {
         self.decision_pending = sample.pending.quantile(0.99).map_or(f64::NAN, |v| v / 1e6);
         self.previous_batch = sample.bytes.quantile(0.99);
         if !usable {
+            self.exploration.clear();
             self.decision_persist_pressure_signal = f64::NAN;
             self.decision_queue_pressure_signal = f64::NAN;
             self.decision_health = Health::Unknown;
@@ -1713,6 +1733,18 @@ impl Budget {
             && self
                 .probe_healthy_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY);
+        if !lane_was_open
+            || self.stalled
+            || self.reopening
+            || !old_work_retired
+            || live_stall
+            || !fresh
+        {
+            self.exploration.clear();
+        } else {
+            self.exploration.observe(now, probe_safe, probe_binding);
+        }
+        let exploration_ready = probe_safe && cooled && self.exploration.ready(now);
         let probe_ready = probe_health_ready && self.probe_demand_windows >= 3;
         let partition_probe_ready = probe_health_ready && self.partition_demand_windows >= 3;
         self.last_decision = IoDecision {
@@ -1725,6 +1757,7 @@ impl Budget {
             probe_safe,
             probe_binding,
             probe_ready,
+            exploration_ready,
             partition_binding,
             partition_probe_ready,
             guarantee_overload,
@@ -1752,9 +1785,25 @@ impl Budget {
             })
     }
 
+    /// Safety-domain changes discard exploration evidence without touching
+    /// credit.
+    pub fn reset_exploration(&mut self) {
+        self.exploration.clear();
+    }
+
     /// Current control evidence and settings, using the same internal window.
     pub fn feedback_status(&self, now: Instant) -> Vec<(&'static str, f64)> {
         let mut status = vec![
+            ("exploration_windows", self.exploration.len() as f64),
+            (
+                "exploration_healthy_windows",
+                self.exploration.healthy() as f64,
+            ),
+            (
+                "exploration_demand_windows",
+                self.exploration.demand() as f64,
+            ),
+            ("exploration_ready", f64::from(self.exploration.ready(now))),
             ("store_total_rate", self.total_rate),
             ("store_total_tokens", self.normal_total.tokens),
             ("guarantee_pool_rate", self.guaranteed_rate),
@@ -2118,6 +2167,22 @@ pub(super) mod tests {
             decision = budget.update(periodic_sample(at, (second - 1) * 10 + tick, second), at);
         }
         decision
+    }
+
+    #[test]
+    fn test_stale_subwindow_discards_exploration_history() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=4 {
+            periodic_window(&mut budget, now, second, 0.99);
+        }
+        assert_eq!(budget.exploration.len(), 4);
+        let at = now + Duration::from_millis(4100);
+        let mut stale = sample(at, 41, 100);
+        stale.observed_at = at - Duration::from_secs(1);
+        assert!(!budget.update(stale, at).exploration_ready);
+        assert_eq!(budget.exploration.len(), 0);
     }
 
     #[test]

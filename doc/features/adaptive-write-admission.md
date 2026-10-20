@@ -386,3 +386,17 @@ notify branch resumes, including work before the loop awaits; it is not a
 per-request runnable delay. The existing timer lateness remains a different
 boundary. Detailed tenant block gauges distinguish memory and in-flight resource
 gates, but periodic gauges cannot establish historical blocking durations.
+
+Fast exploration is available only before any memory-regulation history, with
+fresh projected allocation below `soft - (hard - soft)/4`, healthy apply/LSM,
+retired old work, and `R >= N*G`. Five disjoint IO windows must contain four
+healthy windows, including the last two, and at least three with executable
+credit-bound demand. One isolated Hold does not erase all evidence. Such a probe
+raises R by 10%, at least five seconds after the previous action. Every action,
+mode reset, unknown source, or safety-domain interruption discards this history;
+old evidence cannot fund consecutive increases. It seeds no tokens and changes
+only elastic allocation. Existing 5% probes, memory recovery/backoff, cuts,
+private guarantees, and emergency/stall gates keep their original rules.
+After a confirmed rate cut, fast exploration additionally waits at least 20
+seconds before collecting a new five-window history. The ordinary recovery path
+is unchanged; a short spike alone does not trigger this backoff or a rollback.

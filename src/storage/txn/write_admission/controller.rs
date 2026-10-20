@@ -327,6 +327,7 @@ pub struct Controller<T> {
     stall_grant_watermark: Option<u64>,
     last_refill: Instant,
     last_adjust: Instant,
+    exploration_not_before: Instant,
     last_admitted: Instant,
     next_probe: Instant,
     healthy_since: Option<Instant>,
@@ -378,6 +379,7 @@ impl<T> Controller<T> {
             stall_grant_watermark: None,
             last_refill: now,
             last_adjust: now,
+            exploration_not_before: now,
             last_admitted: now,
             next_probe: now,
             healthy_since: None,
@@ -1517,6 +1519,10 @@ impl<T> Controller<T> {
             let next = memory_candidate.map_or(next, |candidate| next.min(candidate));
             if next.is_normal() && next < rate {
                 self.rate = Some(next);
+                // Failed exploration must not immediately resume the faster
+                // path after an ordinary recovery clears its cause. This does
+                // not alter the existing cut or 5% recovery decisions.
+                self.exploration_not_before = now + Duration::from_secs(20);
                 self.state = State::Regulated;
                 self.dynamic_causes |= causes;
                 self.reason = if causes & LSM_CAUSE != 0 {
@@ -1553,6 +1559,17 @@ impl<T> Controller<T> {
 
         let safety_healthy =
             health[1] == Health::Healthy && health[2] == Health::Healthy && !self.memory_pressure;
+        let exploration_safe = safety_healthy
+            && self.dynamic_causes == 0
+            && self.memory.exploration_safe(now)
+            && now >= self.exploration_not_before
+            && rate >= nominal;
+        if !exploration_safe {
+            self.io_budget.as_mut().unwrap().reset_exploration();
+        }
+        let fast_probe = exploration_safe
+            && io_decision.exploration_ready
+            && now.saturating_duration_since(self.last_adjust) >= Duration::from_secs(5);
         let lane_paused = io_decision.stalled || self.io_budget.as_ref().unwrap().reopening();
         let io_healthy = health[0] == Health::Healthy && !lane_paused;
         let has_io_cause = self.dynamic_causes & IO_CAUSE != 0;
@@ -1646,11 +1663,12 @@ impl<T> Controller<T> {
             io_healthy && (io_decision.recover || (coarse_io && drained))
         };
         let io_recovery = healthy_for >= Duration::from_secs(5) && io_recovery;
-        if !safety_recovery && !io_recovery {
+        if !safety_recovery && !io_recovery && !fast_probe {
             self.recovery.blocked = super::recovery::Block::Confirming;
             return;
         }
-        let next = (rate * (1.0 + INCREASE)).min((1u64 << 53) as f64);
+        let increase = if fast_probe { 0.10 } else { INCREASE };
+        let next = (rate * (1.0 + increase)).min((1u64 << 53) as f64);
         let next = if safety_recovery {
             next.min(historical.unwrap())
         } else {
@@ -1667,6 +1685,8 @@ impl<T> Controller<T> {
         self.rate = Some(next);
         self.reason = if safety_recovery {
             "safety_recovery"
+        } else if fast_probe {
+            "healthy_fast_probe"
         } else {
             "healthy_probe"
         };
@@ -2075,6 +2095,80 @@ mod tests {
             io.completed_through = completed_through;
             c.update_feedback(pressure(at, generation, Health::Healthy), Some(io), at);
         }
+    }
+
+    fn low_memory(c: &mut Controller<u64>, now: Instant, second: u64, bytes: u64) {
+        c.memory.observe(
+            Some(kvengine::limiter::store_guard::MemorySample {
+                at: now + Duration::from_secs(second - 1),
+                bytes,
+                soft: 100_000,
+                hard: 200_000,
+                enabled: true,
+            }),
+            false,
+            now + Duration::from_secs(second - 1),
+        );
+    }
+
+    #[test]
+    fn test_low_memory_exploration_tolerates_one_hold_without_reusing_windows() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        for second in 1..=5 {
+            low_memory(&mut c, now, second, 100);
+            feedback_window(
+                &mut c,
+                now,
+                second,
+                if second == 3 { 700 } else { 100 },
+                0,
+                100,
+                0.99,
+            );
+        }
+        assert_eq!(c.rate, Some(2_200.0));
+        assert_eq!(c.reason, "healthy_fast_probe");
+        for second in 6..=9 {
+            low_memory(&mut c, now, second, 100);
+            feedback_window(&mut c, now, second, 100, 0, 100, 0.99);
+        }
+        assert_eq!(c.rate, Some(2_200.0));
+    }
+
+    #[test]
+    fn test_near_soft_memory_cannot_use_accelerated_exploration() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        for second in 1..=5 {
+            low_memory(&mut c, now, second, 80_000);
+            feedback_window(
+                &mut c,
+                now,
+                second,
+                if second == 3 { 700 } else { 100 },
+                0,
+                100,
+                0.99,
+            );
+        }
+        assert_eq!(c.rate, Some(2_000.0));
+    }
+
+    #[test]
+    fn test_fast_exploration_keeps_sustained_io_cut_unchanged() {
+        let now = Instant::now();
+        let mut c = dynamic_controller(now);
+        c.io_budget.as_mut().unwrap().set_active(1, true, now);
+        for second in 1..=3 {
+            low_memory(&mut c, now, second, 100);
+            feedback_window(&mut c, now, second, 2_000, 0, 100, 0.99);
+        }
+        assert_eq!(c.rate, Some(1_600.0));
+        assert_eq!(c.reason, "raft_io");
+        assert!(c.exploration_not_before >= now + Duration::from_secs(23));
     }
 
     #[test]

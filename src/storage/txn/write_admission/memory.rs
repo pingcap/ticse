@@ -151,6 +151,20 @@ impl MemoryPolicy {
         }
     }
 
+    /// Fast exploration is restricted to a fresh low-water source with no
+    /// memory-regulation history. This does not relax the existing 20–80s
+    /// recovery path or estimate unobserved follower/in-flight memory.
+    pub fn exploration_safe(&self, now: Instant) -> bool {
+        self.active()
+            && !self.regulated
+            && !self.guard.blocked(now)
+            && self.guard.fresh(now)
+            && self.guard.sample.is_some_and(|sample| {
+                let low = sample.soft.saturating_sub((sample.hard - sample.soft) / 4);
+                self.guard.projected(now) < low as f64
+            })
+    }
+
     /// No refillable memory budget: this returns only a candidate for R.
     pub fn candidate(
         &mut self,
