@@ -1072,6 +1072,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     keys,
                     txn_file: matches!(&task.cmd, Command::TxnFile(_)),
                 };
+                if self.inner.write_admission.detailed_diagnostics_enabled() {
+                    if let Some(metrics) = &task.write_path {
+                        metrics
+                            .observe(tracker::write_path::Stage::AdmissionPrepare, now.elapsed());
+                    }
+                }
                 if self.inner.write_admission.observe_if_unenforced(work) {
                     self.schedule_task(task, callback, Some(lock), None);
                     return;
@@ -2799,6 +2805,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn dispatch_admission(&self, action: AdmissionAction<PendingCommand>) {
         match action {
             AdmissionAction::Run(mut pending, permit) => {
+                let detailed = self.inner.write_admission.detailed_diagnostics_enabled();
+                let dispatch_started = detailed.then(std::time::Instant::now);
+                let write_path = pending
+                    .task
+                    .as_ref()
+                    .and_then(|(task, ..)| task.write_path.clone());
+                if let (Some(permit), Some(metrics)) = (&permit, &write_path) {
+                    permit.observe_dispatch(metrics);
+                }
                 if permit.is_some() {
                     pending.record_admission(
                         "admitted",
@@ -2816,6 +2831,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 set_tls_tracker_token(task.tracker);
                 set_tls_trace_ctx(task.trace_ctx.clone());
                 self.schedule_task(task, callback, Some(lock), permit);
+                if let Some(started) = dispatch_started {
+                    let elapsed = started.elapsed();
+                    write_admission::diagnostics::record(
+                        write_admission::diagnostics::Phase::Dispatch,
+                        elapsed.as_secs_f64(),
+                    );
+                    if let Some(metrics) = write_path {
+                        metrics.observe(tracker::write_path::Stage::AdmissionSchedule, elapsed);
+                    }
+                }
                 // The caller may have submitted a different tenant's request;
                 // dispatching an older queued head must not replace its TLS.
                 set_tls_tracker_token(previous_tracker);
@@ -2843,13 +2868,24 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 };
                 let now = std::time::Instant::now();
                 if now >= next_sample {
-                    admission.update_pressure(sampler.sample(inner.engine.as_ref()));
+                    let sample = {
+                        let _timer = write_admission::diagnostics::Timer::new(
+                            write_admission::diagnostics::Phase::Sample,
+                            admission.detailed_diagnostics_enabled(),
+                        );
+                        sampler.sample(inner.engine.as_ref())
+                    };
+                    admission.update_pressure(sample);
                     next_sample = now + SAMPLE_INTERVAL;
                 }
                 let scheduler = Scheduler::<E, L> {
                     inner,
                     _engine: PhantomData,
                 };
+                let drain_timer = write_admission::diagnostics::Timer::new(
+                    write_admission::diagnostics::Phase::Drain,
+                    admission.detailed_diagnostics_enabled(),
+                );
                 let mut dispatched = 0;
                 while dispatched < 64 {
                     let Some(action) = admission.poll() else {
@@ -2858,6 +2894,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     scheduler.dispatch_admission(action);
                     dispatched += 1;
                 }
+                drop(drain_timer);
                 drop(scheduler); // never retain the scheduler across a wait
                 if dispatched == 64 {
                     tokio::task::yield_now().await;
@@ -2866,7 +2903,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 let (wakeup, measured_backlog) = admission.next_wakeup();
                 let wakeup = wakeup.min(next_sample);
                 tokio::select! {
-                    _ = admission.notify.notified() => {},
+                    _ = admission.notify.notified() => { admission.record_notify_wakeup(); },
                     _ = tokio::time::sleep_until(wakeup.into()) => {
                         if measured_backlog {
                             write_admission::record_timer_wakeup(wakeup.elapsed());

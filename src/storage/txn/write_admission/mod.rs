@@ -5,6 +5,7 @@
 
 pub(super) mod budget;
 pub(super) mod controller;
+pub mod diagnostics;
 mod memory;
 mod metrics;
 mod recovery;
@@ -58,6 +59,7 @@ struct Measured<T> {
     // Identify the submitting call without assuming that its poll selects the
     // request it just enqueued. Unmeasured requests do not consume an ID.
     submission: u64,
+    enqueued_at: Option<Instant>,
 }
 
 /// Shared state of one scheduler. Pending payloads must not own this scheduler.
@@ -67,6 +69,8 @@ pub struct Admission<T> {
     detailed_diagnostics: AtomicBool,
     next_submission: AtomicU64,
     mode: AtomicU8,
+    clock_origin: Instant,
+    notified_at: AtomicU64,
     pub notify: Notify,
 }
 
@@ -74,7 +78,7 @@ impl<T> Admission<T> {
     /// Refresh only the independent memory producer, including before a mode
     /// handoff. Never sample the single-consumer WAL/apply observers here.
     pub fn observe_store_memory(&self, sample: kvengine::limiter::store_guard::MemorySample) {
-        let mut controller = self.controller.lock();
+        let mut controller = self.lock_controller(diagnostics::Operation::Memory);
         let process = tikv_util::sys::memory_usage_over_throttling_level().is_some();
         controller
             .memory
@@ -122,22 +126,62 @@ impl<T> Admission<T> {
             detailed_diagnostics: AtomicBool::new(detailed_diagnostics),
             next_submission: AtomicU64::new(0),
             mode: AtomicU8::new(mode as u8),
+            clock_origin: Instant::now(),
+            notified_at: AtomicU64::new(u64::MAX),
             notify: Notify::new(),
         })
+    }
+
+    fn lock_controller(
+        &self,
+        operation: diagnostics::Operation,
+    ) -> diagnostics::Guard<'_, Controller<Measured<T>>> {
+        diagnostics::lock(
+            &self.controller,
+            operation,
+            self.detailed_diagnostics_enabled(),
+        )
+    }
+
+    fn wake(&self) {
+        if self.detailed_diagnostics_enabled() {
+            let elapsed = self
+                .clock_origin
+                .elapsed()
+                .as_nanos()
+                .min((u64::MAX - 1) as u128) as u64;
+            let _ = self.notified_at.compare_exchange(
+                u64::MAX,
+                elapsed,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        self.notify.notify_one();
+    }
+
+    /// Observe the earliest coalesced notification when the notify branch
+    /// resumes.
+    pub fn record_notify_wakeup(&self) {
+        let notified = self.notified_at.swap(u64::MAX, Ordering::Relaxed);
+        if notified != u64::MAX && self.detailed_diagnostics_enabled() {
+            let elapsed = self.clock_origin.elapsed().as_secs_f64() - notified as f64 / 1e9;
+            diagnostics::record(diagnostics::Phase::Notify, elapsed.max(0.0));
+        }
     }
 
     pub fn is_off(&self) -> bool {
         self.mode.load(Ordering::Acquire) == Mode::Off as u8
     }
 
-    #[cfg(test)]
     pub fn detailed_diagnostics_enabled(&self) -> bool {
         self.detailed_diagnostics.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
     pub fn cost_model(&self) -> CostModel {
-        self.controller.lock().cost_model
+        self.lock_controller(diagnostics::Operation::Config)
+            .cost_model
     }
 
     /// Apply one online update atomically with submission. Cost overrides are
@@ -150,7 +194,7 @@ impl<T> Admission<T> {
         request_cost: Option<u64>,
         detailed_diagnostics: Option<bool>,
     ) -> Result<(), &'static str> {
-        let mut controller = self.controller.lock();
+        let mut controller = self.lock_controller(diagnostics::Operation::Config);
         let cost_model = CostModel {
             key_cost: key_cost.unwrap_or(controller.cost_model.key_cost),
             request_cost: request_cost.unwrap_or(controller.cost_model.request_cost),
@@ -168,14 +212,14 @@ impl<T> Admission<T> {
         // must not leave Off visible after a newer Auto update has completed.
         self.mode.store(controller.mode as u8, Ordering::Release);
         drop(controller);
-        self.notify.notify_one();
+        self.wake();
         Ok(())
     }
 
     /// DryRun never rejects even an invalid estimate. Return false if Auto won
     /// the mode-change race, so the caller proceeds with real queue admission.
     pub fn observe_if_unenforced(&self, work: Work) -> bool {
-        let mut controller = self.controller.lock();
+        let mut controller = self.lock_controller(diagnostics::Operation::Observe);
         if controller.mode == Mode::Auto {
             return false;
         }
@@ -205,7 +249,7 @@ impl<T> Admission<T> {
         payload: T,
     ) -> Option<Action<T>> {
         let now = Instant::now();
-        let mut controller = self.controller.lock();
+        let mut controller = self.lock_controller(diagnostics::Operation::Submit);
         let diagnostic_work = self
             .detailed_diagnostics
             .load(Ordering::Relaxed)
@@ -245,6 +289,7 @@ impl<T> Admission<T> {
                     tikv_util::sys::memory_usage_over_throttling_level().is_some();
                 let measured = Measured {
                     payload,
+                    enqueued_at: diagnostic_work.map(|_| Instant::now()),
                     diagnostic_work,
                     submission: diagnostic_work
                         .map_or(0, |_| self.next_submission.fetch_add(1, Ordering::Relaxed)),
@@ -259,7 +304,7 @@ impl<T> Admission<T> {
             }
         };
         drop(controller);
-        self.notify.notify_one();
+        self.wake();
         action
     }
 
@@ -270,6 +315,7 @@ impl<T> Admission<T> {
     ) -> Action<T> {
         match decision {
             Decision::Run(measured, reservation) => {
+                let granted_at = measured.enqueued_at.map(|_| Instant::now());
                 metrics::ADMITTED_COST.inc_by(reservation.cost);
                 if let Some(charge) = reservation.io_charge() {
                     metrics::record_lane_cost(reservation.tenant(), charge, false);
@@ -285,6 +331,11 @@ impl<T> Admission<T> {
                         reservation: Some(reservation),
                         diagnostic_work: measured.diagnostic_work,
                         started: false,
+                        queue_duration: measured
+                            .enqueued_at
+                            .zip(granted_at)
+                            .map(|(a, b)| b.duration_since(a)),
+                        granted_at,
                     }),
                 )
             }
@@ -294,7 +345,7 @@ impl<T> Admission<T> {
 
     pub fn poll(self: &Arc<Self>) -> Option<Action<T>> {
         let decision = {
-            let mut controller = self.controller.lock();
+            let mut controller = self.lock_controller(diagnostics::Operation::Poll);
             controller.memory_pressure =
                 tikv_util::sys::memory_usage_over_throttling_level().is_some();
             controller.poll(Instant::now())
@@ -303,7 +354,7 @@ impl<T> Admission<T> {
     }
 
     pub fn update_pressure(&self, observation: Observation) {
-        let mut controller = self.controller.lock();
+        let mut controller = self.lock_controller(diagnostics::Operation::Pressure);
         let now = Instant::now();
         let before = (controller.state, controller.rate);
         controller.memory_pressure = tikv_util::sys::memory_usage_over_throttling_level().is_some();
@@ -334,8 +385,11 @@ impl<T> Admission<T> {
                 Health::Healthy
             };
         }
+        let detailed = self.detailed_diagnostics_enabled();
+        let feedback_started = detailed.then(Instant::now);
         controller.update_feedback(pressure, observation.io, now);
-        let detailed = self.detailed_diagnostics.load(Ordering::Relaxed);
+        let feedback_elapsed = feedback_started.map(|started| started.elapsed());
+        let metrics_started = detailed.then(Instant::now);
         controller.track_budget_backlog(now);
         metrics::record(&controller, pressure, now, detailed);
         metrics::record_io(&controller, observation.io, pressure.store_lsm_ratio, now);
@@ -356,24 +410,30 @@ impl<T> Admission<T> {
                 now,
             );
         }
+        let metrics_elapsed = metrics_started.map(|started| started.elapsed());
+        drop(controller);
+        if let (Some(feedback), Some(metrics)) = (feedback_elapsed, metrics_elapsed) {
+            diagnostics::record(diagnostics::Phase::Feedback, feedback.as_secs_f64());
+            diagnostics::record(diagnostics::Phase::Metrics, metrics.as_secs_f64());
+        }
     }
 
     /// Return the controller deadline and whether this wait has a measured
     /// backlog. Idle sample timers must not dilute queue wakeup diagnostics.
     pub fn next_wakeup(&self) -> (Instant, bool) {
-        let controller = self.controller.lock();
+        let controller = self.lock_controller(diagnostics::Operation::Wakeup);
         let measured_backlog =
             controller.pending_count() > 0 && self.detailed_diagnostics.load(Ordering::Relaxed);
         (controller.next_wakeup(Instant::now()), measured_backlog)
     }
 
     pub fn close(&self) {
-        self.controller.lock().close();
+        self.lock_controller(diagnostics::Operation::Close).close();
     }
 
     #[cfg(test)]
     pub fn usage(&self) -> (usize, usize, usize) {
-        let c = self.controller.lock();
+        let c = self.lock_controller(diagnostics::Operation::Config);
         (c.pending_count(), c.inflight_count, c.active_tenants())
     }
 }
@@ -386,6 +446,8 @@ pub struct Permit<T> {
     reservation: Option<Reservation>,
     diagnostic_work: Option<Work>,
     started: bool,
+    queue_duration: Option<Duration>,
+    granted_at: Option<Instant>,
 }
 
 impl<T> Permit<T> {
@@ -394,6 +456,21 @@ impl<T> Permit<T> {
     pub fn owns_store_limiter(&self) -> bool {
         self.reservation.as_ref().unwrap().store_admitted
     }
+    /// Queue timing begins after acquiring submit's controller lock; grant is
+    /// observed immediately after the controller returns its decision. Neither
+    /// interval is a pure token-wait or per-request runnable-time measurement.
+    pub fn observe_dispatch(&self, metrics: &tracker::write_path::WritePathMetrics) {
+        if let Some(duration) = self.queue_duration {
+            metrics.observe(tracker::write_path::Stage::AdmissionQueue, duration);
+        }
+        if let Some(granted) = self.granted_at {
+            metrics.observe(
+                tracker::write_path::Stage::AdmissionDispatch,
+                granted.elapsed(),
+            );
+        }
+    }
+
     pub fn mark_started(&mut self) {
         self.started = true;
     }
@@ -412,12 +489,14 @@ impl<T> Drop for Permit<T> {
                 metrics::record_lane_cost(reservation.tenant(), charge, true);
             }
         }
-        self.admission.controller.lock().complete(
-            self.reservation.take().unwrap(),
-            self.started,
-            Instant::now(),
-        );
-        self.admission.notify.notify_one();
+        self.admission
+            .lock_controller(diagnostics::Operation::Complete)
+            .complete(
+                self.reservation.take().unwrap(),
+                self.started,
+                Instant::now(),
+            );
+        self.admission.wake();
     }
 }
 
