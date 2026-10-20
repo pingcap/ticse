@@ -13,6 +13,7 @@ use kvengine::limiter::store_guard::{MemorySample, StoreMemoryGuard};
 const CONFIRM: Duration = Duration::from_secs(3);
 const CUT_INTERVAL: Duration = Duration::from_secs(5);
 const RECOVER_INTERVAL: Duration = Duration::from_secs(20);
+const MAX_RECOVERY_DELAY: Duration = Duration::from_secs(80);
 
 /// Memory candidates and validation history for the one Store rate. Only the
 /// enclosing arbiter applies candidates; the guard never owns a token bucket.
@@ -25,12 +26,13 @@ pub struct MemoryPolicy {
     pub probes: u64,
     pub rollbacks: u64,
     pub recovery_delay: Duration,
+    pub guarantee_risk: bool,
     grants: f64,
     grant_start: Instant,
     windows: VecDeque<(Duration, f64)>,
     last_sample: Option<Instant>,
     pressured_since: Option<Instant>,
-    elastic_only_since: Option<Instant>,
+    guarantee_pressure_since: Option<Instant>,
     healthy_since: Option<Instant>,
     last_cut: Option<Instant>,
     last_probe: Option<(Instant, f64)>,
@@ -55,12 +57,13 @@ impl MemoryPolicy {
             probes: 0,
             rollbacks: 0,
             recovery_delay: RECOVER_INTERVAL,
+            guarantee_risk: false,
             grants: 0.0,
             grant_start: now,
             windows: VecDeque::new(),
             last_sample: None,
             pressured_since: None,
-            elastic_only_since: None,
+            guarantee_pressure_since: None,
             healthy_since: None,
             last_cut: None,
             last_probe: None,
@@ -81,6 +84,7 @@ impl MemoryPolicy {
         self.windows.clear();
         self.grant_rate = None;
         self.healthy_since = None;
+        self.guarantee_pressure_since = None;
         // Changing modes cannot forgive a failed probe or reopen the guard.
     }
 
@@ -114,22 +118,31 @@ impl MemoryPolicy {
         self.grants = 0.0;
         self.grant_start = now;
         if !self.active() {
+            self.guarantee_risk = false;
+            self.guarantee_pressure_since = None;
             return;
         }
         let pressured = self.guard.projected(now) >= s.soft as f64;
-        if self.guard.growth == 0.0 {
-            self.elastic_only_since = None;
+        // A nearly flat plateau above soft is not evidence that guarantees
+        // overload flush. Add the longest recovery window to the guard's
+        // projection, leaving time for proportional guarantee cuts.
+        let guard_watermark = s.hard - (s.hard - s.soft) / 4;
+        self.guarantee_risk = self.guard.growth > 0.0
+            && self.guard.projected(now) + self.guard.growth * MAX_RECOVERY_DELAY.as_secs_f64()
+                >= guard_watermark as f64;
+        if !self.guarantee_risk {
+            self.guarantee_pressure_since = None;
         }
         if pressured {
             self.pressured_since.get_or_insert(now);
             self.healthy_since = None;
             if let Some((_, before)) = self.last_probe.take() {
                 self.pending_rollback = Some(before);
-                self.recovery_delay = (self.recovery_delay * 2).min(Duration::from_secs(80));
+                self.recovery_delay = (self.recovery_delay * 2).min(MAX_RECOVERY_DELAY);
             }
         } else {
             self.pressured_since = None;
-            self.elastic_only_since = None;
+            self.guarantee_pressure_since = None;
             if self.guard.fresh(now) && !self.guard.paused && !process {
                 self.healthy_since.get_or_insert(now);
             } else {
@@ -158,8 +171,18 @@ impl MemoryPolicy {
             // Reopen at a conservative value, never at accumulated old credit.
             return Some(0.5 * rate.min(self.grant_rate.filter(|r| *r > 0.0).unwrap_or(rate)));
         }
-        if self.guard.blocked(now) || !self.guard.fresh(now) || !demand {
+        if !demand {
+            self.guarantee_pressure_since = None;
             return None;
+        }
+        if self.guard.blocked(now) || !self.guard.fresh(now) {
+            return None;
+        }
+        let only = rate <= nominal;
+        if only && self.guarantee_risk {
+            self.guarantee_pressure_since.get_or_insert(now);
+        } else {
+            self.guarantee_pressure_since = None;
         }
         let since = self.pressured_since?;
         if now.saturating_duration_since(since) < CONFIRM
@@ -169,28 +192,23 @@ impl MemoryPolicy {
         {
             return None;
         }
-        let s = self.guard.sample.unwrap();
-        let guarantee_pressure =
-            self.guard.projected(now) >= (s.soft + (s.hard - s.soft) / 2) as f64;
-        let floor = rate.min(nominal);
-        let only = rate <= nominal;
-        if only && self.guard.growth > 0.0 {
-            self.elastic_only_since.get_or_insert(now);
-        }
         let guarantee_confirmed = only
+            && self.guarantee_risk
             && self
-                .elastic_only_since
+                .guarantee_pressure_since
                 .is_some_and(|at| now.saturating_duration_since(at) >= CUT_INTERVAL * 2);
+        if only {
+            // Actual grants exclude unused private guarantees. Anchoring a
+            // guarantee cut to that sum would repeatedly halve R even when
+            // memory has stopped growing. Shrink the allocation itself once,
+            // then require a new confirmation window.
+            return guarantee_confirmed.then_some(0.8 * rate);
+        }
         let effective = self
             .grant_rate
             .filter(|r| *r > 0.0)
             .map_or(rate, |r| rate.min(r));
-        let next = 0.8 * effective;
-        Some(if guarantee_pressure || guarantee_confirmed {
-            next
-        } else {
-            next.max(floor)
-        })
+        Some((0.8 * effective).max(nominal))
     }
 
     /// Record a memory candidate accepted by the shared action arbiter.
@@ -199,6 +217,7 @@ impl MemoryPolicy {
         self.cuts += 1;
         self.last_cut = Some(now);
         self.healthy_since = None;
+        self.guarantee_pressure_since = None;
     }
 
     /// Memory-only upward gate; callers still check IO, apply, old work and
@@ -256,7 +275,7 @@ mod tests {
         let now = at + Duration::from_secs(5);
         let next = policy.candidate(200.0, 40.0, true, now).unwrap();
         assert!((next - 72.0).abs() < 1e-6);
-        assert_eq!(policy.candidate(40.0, 40.0, true, now), Some(40.0));
+        assert_eq!(policy.candidate(40.0, 40.0, true, now), None);
     }
 
     #[test]
@@ -280,16 +299,17 @@ mod tests {
     }
 
     #[test]
-    fn test_guarantee_shrinks_only_after_elastic_only_pressure_persists() {
+    fn test_guarantee_cut_is_proportional_and_requires_renewed_growth_confirmation() {
         let at = Instant::now();
         let mut policy = MemoryPolicy::new(at);
         for i in 0..=15 {
             let now = at + Duration::from_secs(i);
-            policy.admitted(40);
+            // Half the private capacity is unused; it is not a new R anchor.
+            policy.admitted(20);
             policy.observe(
                 Some(MemorySample {
                     at: now,
-                    bytes: 650 + i,
+                    bytes: 650 + 4 * i,
                     soft: 600,
                     hard: 1000,
                     enabled: true,
@@ -298,13 +318,65 @@ mod tests {
                 now,
             );
             if i == 5 {
-                assert_eq!(policy.candidate(40.0, 40.0, true, now), Some(40.0));
+                assert_eq!(policy.candidate(40.0, 40.0, true, now), None);
             }
         }
         assert_eq!(
             policy.candidate(40.0, 40.0, true, at + Duration::from_secs(15)),
             Some(32.0)
         );
+        policy.cut(at + Duration::from_secs(15));
+        for i in 16..=26 {
+            let now = at + Duration::from_secs(i);
+            policy.admitted(16);
+            policy.observe(
+                Some(MemorySample {
+                    at: now,
+                    bytes: 650 + 4 * i,
+                    soft: 600,
+                    hard: 1000,
+                    enabled: true,
+                }),
+                false,
+                now,
+            );
+            assert_eq!(
+                policy.candidate(32.0, 40.0, true, now),
+                (i == 26).then_some(25.6)
+            );
+        }
+    }
+
+    #[test]
+    fn test_small_growth_above_soft_does_not_collapse_private_guarantees() {
+        let at = Instant::now();
+        let mib = 1024 * 1024;
+        // Also cover a plateau beyond the old midpoint trigger, but with ample
+        // headroom and negligible net growth rather than a flush overload.
+        for baseline_mib in [610, 810] {
+            let mut policy = MemoryPolicy::new(at);
+            for i in 0..=300 {
+                let now = at + Duration::from_secs(i);
+                policy.admitted(20 * mib);
+                policy.observe(
+                    Some(MemorySample {
+                        at: now,
+                        bytes: baseline_mib * mib + i * 32 * 1024,
+                        soft: 600 * mib,
+                        hard: 1000 * mib,
+                        enabled: true,
+                    }),
+                    false,
+                    now,
+                );
+                assert!(!policy.guarantee_risk);
+                assert!(!policy.guard.blocked(now));
+                assert_eq!(
+                    policy.candidate((40 * mib) as f64, (40 * mib) as f64, true, now),
+                    None
+                );
+            }
+        }
     }
 
     #[test]
