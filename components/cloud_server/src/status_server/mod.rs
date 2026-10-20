@@ -1593,6 +1593,7 @@ impl StatusServer {
                 };
                 let region_snapshot =
                     RegionSnapshot::from_snapshot(snap_access.clone(), None, None);
+                fail::fail_point!("snapshot_cache_before_check_locks");
                 let cloud_store = CloudStore::new(
                     region_snapshot,
                     start_ts,
@@ -1625,8 +1626,12 @@ impl StatusServer {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();
 
+                        // Read the live start watermark after checking locks.
+                        // The snapshot's completed sequence can predate a
+                        // resolve that has already removed its lock.
                         if client_meta_seq == server_meta_seq
                             && client_write_seq == server_write_seq
+                            && !snap_access.has_memtable_write_started_after_snapshot()
                         {
                             debug!(
                                 "cache hit for shard {} with meta_seq={}, write_seq={}",
