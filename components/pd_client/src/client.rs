@@ -1774,13 +1774,6 @@ impl PdClient for RpcClient {
         }
     }
 
-    fn load_keyspace_meta_by_id(
-        &self,
-        keyspace_id: u32,
-    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
-        self.load_ready_keyspace_by_id(keyspace_id)
-    }
-
     fn get_all_keyspaces(
         &self,
         start_id: Option<u32>,

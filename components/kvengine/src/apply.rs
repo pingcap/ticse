@@ -13,7 +13,7 @@ use bytes::Buf;
 use cloud_encryption::EncryptionState;
 use kvenginepb as pb;
 use schema::schema::StorageClassSpec;
-use tikv_util::{box_err, defer};
+use tikv_util::defer;
 
 use crate::{
     context::PrepareType,
@@ -1180,21 +1180,11 @@ impl EngineCore {
     fn apply_restore_shard(&self, old_shard: &Shard, cs: &ChangeSet) -> Result<()> {
         debug_assert!(cs.has_restore_shard());
         debug_assert!(cs.get_restore_version() > 0);
+        // TODO: skip duplicated.
 
         let snap = cs.get_restore_shard();
-
-        if snap.get_keyspace_reset() {
-            self.validate_keyspace_reset(cs)?;
-            if old_shard.get_write_sequence() != snap.get_expected_write_sequence() {
-                return Err(Error::Other(tikv_util::box_err!(
-                    "{} reclamation write sequence changed",
-                    old_shard.tag()
-                )));
-            }
-        } else {
-            assert_eq!(old_shard.outer_start, snap.outer_start);
-            assert_eq!(old_shard.outer_end, snap.outer_end);
-        }
+        assert_eq!(old_shard.outer_start, snap.outer_start);
+        assert_eq!(old_shard.outer_end, snap.outer_end);
 
         self.send_flush_msg(FlushMsg::Clear(old_shard.id));
         self.send_compact_msg(CompactMsg::Clear(IdVer::new(old_shard.id, old_shard.ver)));

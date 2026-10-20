@@ -25,7 +25,7 @@ use file_system::WithIoType;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use schema::schema::StorageClassSpec;
-use tikv_util::{box_err, memory::MemoryLimiterGuard, mpsc::Receiver, time::Instant};
+use tikv_util::{memory::MemoryLimiterGuard, mpsc::Receiver, time::Instant};
 use txn_types::TimeStamp;
 
 use crate::{
@@ -82,96 +82,7 @@ impl Default for PrepareOpts<'_> {
     }
 }
 
-/// Checks the contents of a reclaim Restore without inspecting engine progress.
-/// Raft preprocessing may be ahead of the engine, so use this with its own
-/// durable range/epoch metadata; prepare/apply validate their local target.
-pub fn validate_keyspace_reset_snapshot(cs: &kvenginepb::ChangeSet) -> Result<()> {
-    let snap = cs.get_restore_shard();
-    if snap.get_max_ts() != 0
-        || snap.get_columnar_l2_snap_version() != 0
-        || snap.get_fts_l0_snap_version() != 0
-        || !snap.get_l0_creates().is_empty()
-        || !snap.get_table_creates().is_empty()
-        || !snap.get_blob_creates().is_empty()
-        || !snap.get_columnar_creates().is_empty()
-        || !snap.get_unconverted_l0s().is_empty()
-        || !snap.get_vector_indexes().is_empty()
-        || !snap.get_columnar_table_ids().is_empty()
-        || !snap.get_fts_indexes().is_empty()
-        || !snap.get_fts_pending_l0_ids().is_empty()
-        || !snap.get_fts_index_metas().is_empty()
-        || !snap.get_fts_l0_files().is_empty()
-        || !snap.get_fts_l1_files().is_empty()
-        || !snap.get_fts_l2_files().is_empty()
-        || snap.get_schema_meta().get_file_id() != 0
-        || snap.get_schema_meta().get_version() != 0
-    {
-        return Err(Error::Other(box_err!(
-            "{} keyspace reset must contain no user or schema data",
-            cs.get_shard_id()
-        )));
-    }
-
-    let properties = snap.get_properties();
-    if properties.get_shard_id() != cs.get_shard_id() {
-        return Err(Error::Other(box_err!(
-            "{} keyspace reset property shard ID does not match its target",
-            cs.get_shard_id()
-        )));
-    }
-    if properties.get_keys().len() != properties.get_values().len() {
-        return Err(Error::Other(box_err!(
-            "{} keyspace reset has mismatched property keys and values",
-            cs.get_shard_id()
-        )));
-    }
-    let mut seen = std::collections::HashSet::new();
-    for (key, value) in properties.get_keys().iter().zip(properties.get_values()) {
-        if !seen.insert(key)
-            || (key != TERM_KEY && key != ENCRYPTION_KEY)
-            || (key == TERM_KEY && value.len() != 8)
-            || (key == ENCRYPTION_KEY && value.is_empty())
-        {
-            return Err(Error::Other(box_err!("invalid keyspace reset property")));
-        }
-    }
-    Ok(())
-}
-
 impl EngineCore {
-    /// Validates a keyspace reset against the currently installed shard.
-    ///
-    /// Run before preparing or applying. Raft preprocessing validates its own
-    /// durable metadata instead, because the engine may still be catching up.
-    pub fn validate_keyspace_reset(&self, cs: &kvenginepb::ChangeSet) -> Result<()> {
-        if !cs.has_restore_shard() || !cs.get_restore_shard().get_keyspace_reset() {
-            return Ok(());
-        }
-
-        let snap = cs.get_restore_shard();
-        let shard = self.get_shard(cs.get_shard_id()).ok_or_else(|| {
-            Error::Other(box_err!(
-                "keyspace reset shard {} is not installed",
-                cs.get_shard_id()
-            ))
-        })?;
-        if shard.ver != cs.get_shard_ver()
-            || shard.outer_start != snap.get_outer_start()
-            || shard.outer_end != snap.get_outer_end()
-            || shard.get_data().inner_key_off != snap.get_inner_key_off() as usize
-            || !api_version::api_v2::is_whole_keyspace_range(&shard.outer_start, &shard.outer_end)
-            || snap.get_schema_meta().get_keyspace_id() != shard.range.keyspace_id
-            || snap.get_schema_meta().get_restore_version() <= shard.restore_version()
-        {
-            return Err(Error::Other(box_err!(
-                "{} stale or invalid reclamation target",
-                shard.tag()
-            )));
-        }
-        validate_keyspace_reset_snapshot(cs)?;
-        Ok(())
-    }
-
     #[cfg(test)]
     #[allow(unused)]
     #[allow(deprecated)]
@@ -308,7 +219,6 @@ impl EngineCore {
         cs: kvenginepb::ChangeSet,
         opts: PrepareOpts<'_>,
     ) -> Result<ChangeSet> {
-        self.validate_keyspace_reset(&cs)?;
         let PrepareOpts {
             use_direct_io,
             io_type,

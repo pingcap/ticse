@@ -219,12 +219,11 @@ pub struct PropertiesHelper {
 
 impl PropertiesHelper {
     pub fn new_from_shard_meta(meta: &ShardMeta) -> Self {
-        let helper = Self::new(
+        Self::new(
             meta.get_property(DEL_PREFIXES_KEY),
             meta.range.keyspace_id,
             meta.range.keyspace_prefix().to_owned(),
-        );
-        helper
+        )
     }
 
     fn new(del_prefixes_bytes: Option<Bytes>, keyspace_id: u32, range_prefix: Vec<u8>) -> Self {

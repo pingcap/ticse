@@ -143,12 +143,8 @@ Rules of thumb:
 - Cross-keyspace merge clears obsolete tenant schema/properties in live data
   and durable metadata, including recovery parents. It must not merge discarded
   source columnar IDs back into the new metadata. Same-keyspace merge preserves them.
-- `Shard::reclaim_ready` describes applied resident state; it performs no file scan.
-  Reuse without split installs a fixed PD TSO through an empty RestoreShard while
-  the keyspace is DISABLED. It replaces tenant properties and can install a fresh
-  legacy encryption key in the same operation. Prepare/propose/preprocess/apply
-  retain range, version, membership and captured-write-sequence fences. Repeated
-  hints for an already applied target report its actual version without another reset.
+- Reused keyspaces use the normal split path only. Cross-keyspace merge and
+  split must leave fresh tenant metadata; an exact isolated range is not reusable.
 - Encryption properties are single-mode today:
   - legacy regions use `ENCRYPTION_KEY`
   - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`

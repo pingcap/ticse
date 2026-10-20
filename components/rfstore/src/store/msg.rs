@@ -791,9 +791,6 @@ pub enum CasualMessage {
     },
     ClearFtsIndex,
     TriggerRefreshShardStates,
-    /// Report current applied storage state without waiting for the periodic
-    /// tick.
-    ReportRegionState,
     ForceSwitchMemTable {
         current_size: u64,
         callback: Callback,
@@ -864,7 +861,6 @@ impl fmt::Debug for CasualMessage {
             CasualMessage::TriggerRefreshShardStates => {
                 write!(fmt, "trigger refresh shard states")
             }
-            CasualMessage::ReportRegionState => write!(fmt, "report region state"),
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
             }

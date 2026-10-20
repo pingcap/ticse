@@ -17,7 +17,7 @@ use std::{
 use anyhow::Context;
 use api_version::{
     ApiV2,
-    api_v2::{KEYSPACE_PREFIX_LEN, is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
+    api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
 use cloud_encryption::{
     EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig,
@@ -45,7 +45,7 @@ use kvengine::{
 };
 use kvenginepb::EncryptionMeta;
 use kvproto::{
-    keyspacepb, metapb,
+    metapb,
     metapb::Region,
     pdpb,
     pdpb::{DfsStatItem, SplitReason},
@@ -1199,7 +1199,6 @@ pub struct PdRunner {
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
     background_worker_remote: Remote<yatp::task::future::TaskCell>,
-    region_update_reports: Arc<Mutex<HashSet<u64>>>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
     transfer_leader_limiter: TransferLeaderLimiter,
@@ -1214,8 +1213,7 @@ pub struct PdRunner {
     // Store label strings instead of keyspace IDs so stale series can be removed
     // with the exact label value that was used when the series was created.
     last_reported_gc_safe_point_keyspace_labels: Arc<Mutex<HashSet<String>>>,
-    // Task-scoped status targets requested by PD. This set is bounded by the
-    // protocol and avoids scanning every local Region on store heartbeat.
+
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
     _health_controller: HealthController,
@@ -1543,7 +1541,6 @@ impl PdRunner {
             concurrency_manager,
             remote,
             background_worker_remote,
-            region_update_reports: Arc::new(Mutex::new(HashSet::default())),
             kv,
             raft_cpu_collector,
             transfer_leader_limiter,
@@ -1997,20 +1994,14 @@ impl PdRunner {
             .with_label_values(&["kv", "wal_file_bytes"])
             .inc_by(region_stat.written_bytes);
 
-        if self
-            .region_update_reports
-            .lock()
-            .unwrap()
-            .remove(&region.get_id())
-        {
-            if let Some(shard) = self.kv.get_shard(region.get_id()) {
-                if shard.ver == region.get_region_epoch().get_version() {
+        // Report only applied encryption state. PD uses this to verify normal
+        // split initialization before enabling a reused keyspace.
+        if let Some(shard) = self.kv.get_shard(region.get_id()) {
+            if shard.ver == region.get_region_epoch().get_version() {
+                if let Ok(key) = shard.try_get_encryption_key() {
                     let mut state = pdpb::RegionStorageState::default();
-                    if let Ok(key) = shard.try_get_encryption_key() {
-                        state.set_restore_version(shard.restore_version());
-                        state.set_encrypted(key.is_some());
-                        region_stat.storage_state = Some(state);
-                    }
+                    state.set_encrypted(key.is_some());
+                    region_stat.storage_state = Some(state);
                 }
             }
         }
@@ -2366,7 +2357,7 @@ impl PdRunner {
             .filter(|(_, score)| *score != 1)
             .collect();
         stats.set_network_slow_scores(network_scores);
-        stats.set_keyspace_id_reuse_protocol_version(4);
+        stats.set_keyspace_id_reuse_protocol_version(5);
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
@@ -2562,11 +2553,6 @@ impl PdRunner {
 
     fn schedule_heartbeat_receiver(&mut self) {
         let router = self.router.clone();
-        let pd_client = self.pd_client.clone();
-        let kv = self.kv.clone();
-        let remote = self.background_worker_remote.clone();
-        let update_reports = self.region_update_reports.clone();
-        let keyspace_update_inflight = Arc::new(Mutex::new(HashSet::default()));
         let store_id = self.store_id;
         let transfer_leader_limiter = self.transfer_leader_limiter.clone();
         let split_validator = self.split_validator.clone();
@@ -2586,57 +2572,6 @@ impl PdRunner {
                     }
                 }
 
-                if resp.get_region_requires_update() {
-                    if let Some(shard) = kv.get_shard(region_id) {
-                        let keyspace_id = shard.range.keyspace_id;
-                        if keyspace_id != 0
-                            && is_whole_keyspace_range(&shard.outer_start, &shard.outer_end)
-                            && keyspace_update_inflight.lock().unwrap().insert(region_id)
-                        {
-                            let pd_client = pd_client.clone();
-                            let kv = kv.clone();
-                            let router = router.clone();
-                            let inflight = keyspace_update_inflight.clone();
-                            let expected_epoch = epoch.clone();
-                            let update_reports = update_reports.clone();
-                            remote.spawn(async move {
-                                let result = prepare_region_update(
-                                    &pd_client, &kv, region_id, &expected_epoch
-                                ).await;
-                                match result {
-                                    Ok(RegionUpdateAction::Restore(cs)) => {
-                                        let callback_inflight = inflight.clone();
-                                        let callback_router = router.clone();
-                                        let callback_reports = update_reports.clone();
-                                        let callback = Callback::write(Box::new(move |response| {
-                                            if response.response.get_header().has_error() {
-                                                warn!("region update failed"; "region_id"=>region_id,
-                                                    "error"=>?response.response.get_header().get_error());
-                                            }
-                                            callback_inflight.lock().unwrap().remove(&region_id);
-                                            callback_reports.lock().unwrap().insert(region_id);
-                                            callback_router.send(region_id, PeerMsg::CasualMessage(CasualMessage::ReportRegionState));
-                                        }));
-                                        router.send(region_id, PeerMsg::CasualMessage(CasualMessage::RestoreShard {
-                                            cs, expected_conf_ver: Some(expected_epoch.get_conf_ver()), callback,
-                                        }));
-                                    }
-                                    Ok(RegionUpdateAction::ReportOnly) => {
-                                        update_reports.lock().unwrap().insert(region_id);
-                                        router.send(region_id, PeerMsg::CasualMessage(CasualMessage::ReportRegionState));
-                                        let _ = GLOBAL_TIMER_HANDLE.delay(Instant::now() + Duration::from_secs(1)).compat().await;
-                                        inflight.lock().unwrap().remove(&region_id);
-                                    }
-                                    Err(err) => {
-                                        warn!("region update canceled"; "region_id"=>region_id, "err"=>?err);
-                                        let _ = GLOBAL_TIMER_HANDLE.delay(Instant::now() + Duration::from_secs(1)).compat().await;
-                                        inflight.lock().unwrap().remove(&region_id);
-                                    }
-                                }
-                            });
-                        }
-                    }
-                }
                 if resp.has_change_peer() {
                     PD_HEARTBEAT_COUNTER_VEC
                         .with_label_values(&["change peer"])
@@ -4055,78 +3990,6 @@ pub async fn prepare_and_persist_encryption_metas(
     }
 
     Ok(encryption_metas)
-}
-
-enum RegionUpdateAction {
-    Restore(kvenginepb::ChangeSet),
-    ReportOnly,
-}
-
-/// Prepare one reset for a DISABLED reused ID. The PD target is stable across
-/// retries; the local range/version/write sequence is captured before querying
-/// PD and is checked again by prepare, proposal and apply.
-async fn prepare_region_update(
-    pd: &Arc<dyn PdClient>,
-    kv: &kvengine::Engine,
-    region_id: u64,
-    epoch: &metapb::RegionEpoch,
-) -> anyhow::Result<RegionUpdateAction> {
-    let shard = kv.get_shard(region_id).context("Region no longer exists")?;
-    anyhow::ensure!(shard.ver == epoch.get_version(), "Region epoch changed");
-    let write_sequence = shard.get_write_sequence();
-    let keyspace_id = shard.range.keyspace_id;
-    let (start, end) = ApiV2::get_txn_keyspace_range(keyspace_id);
-    anyhow::ensure!(
-        shard.outer_start.as_ref() == start && shard.outer_end.as_ref() == end,
-        "update requires one complete transactional keyspace"
-    );
-    let meta = pd.load_keyspace_meta_by_id(keyspace_id)?;
-    let target = meta.get_pending_reset_version();
-    if meta.get_state() != keyspacepb::KeyspaceState::Disabled
-        || target == 0
-        || shard.restore_version() == target
-    {
-        return Ok(RegionUpdateAction::ReportOnly);
-    }
-    anyhow::ensure!(
-        target > shard.restore_version(),
-        "reset target is older than the applied restore version"
-    );
-    let mut cs = kvengine::new_change_set(region_id, shard.ver);
-    let snap = cs.mut_restore_shard();
-    snap.set_keyspace_reset(true);
-    snap.set_expected_write_sequence(write_sequence);
-    snap.set_outer_start(start);
-    snap.set_outer_end(end);
-    snap.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
-    snap.mut_properties().set_shard_id(region_id);
-    snap.mut_schema_meta().set_keyspace_id(keyspace_id);
-    snap.mut_schema_meta().set_restore_version(target);
-    if let Some(value) = meta.get_config().get("encryption") {
-        let config = KeyspaceEncryptionConfig::from_pd_config_value(value)?;
-        let method = resolve_encryption_method(
-            keyspace_id,
-            &config,
-            kv.get_encryption_key_manager().current_mode(),
-            &kv.get_master_key(),
-        )
-        .map_err(anyhow::Error::msg)?;
-        anyhow::ensure!(
-            method != Some(EncryptionMethod::Metadata),
-            "ID reuse supports legacy encryption only"
-        );
-        if method == Some(EncryptionMethod::Legacy) {
-            let key = kv.get_master_key().generate_encryption_key();
-            let props = snap.mut_properties();
-            props.mut_keys().push(kvengine::ENCRYPTION_KEY.to_owned());
-            props.mut_values().push(key.export());
-        }
-    }
-    anyhow::ensure!(
-        pd.load_keyspace_meta_by_id(keyspace_id)? == meta,
-        "creation state/config changed during reset preparation"
-    );
-    Ok(RegionUpdateAction::Restore(cs))
 }
 
 pub async fn build_encryption_meta(

@@ -3952,6 +3952,56 @@ mod tests {
     }
 
     #[test]
+    fn test_split_merged_keyspace_boundaries_in_either_order() {
+        for boundaries in [[43, 44], [44, 43]] {
+            let mut merged = new_shard_meta_for_range(42, 70, 0, 100, 20);
+            merged.range = ShardRange::new(
+                &ApiV2::get_txn_keyspace_prefix(42),
+                &ApiV2::get_txn_keyspace_prefix(46),
+            );
+            merged.columnar_table_ids.clear();
+            // The merged range has no tenant metadata. PD may establish the
+            // two boundaries in separate splits and in either order.
+            let mut regions = vec![merged];
+            for (step, boundary) in boundaries.iter().copied().enumerate() {
+                let key = ApiV2::get_txn_keyspace_prefix(boundary);
+                let index = regions
+                    .iter()
+                    .position(|r| {
+                        r.range.outer_start.as_ref() < key.as_slice()
+                            && key.as_slice() < r.range.outer_end.as_ref()
+                    })
+                    .unwrap();
+                let parent = regions.remove(index);
+                let mut split = kvenginepb::Split::new();
+                split.mut_keys().push(key);
+                for id in [100 + step as u64, parent.id] {
+                    let mut props = kvenginepb::Properties::new();
+                    props.set_shard_id(id);
+                    split.mut_new_shards().push(props);
+                }
+                for child in parent.apply_split(&split, 500 + step as u64, 400) {
+                    // Check the durable metadata path as well as the split result.
+                    let recovered = ShardMeta::new(0, &child.to_change_set());
+                    for meta in [&child, &recovered] {
+                        assert!(meta.files.is_empty());
+                        assert_eq!(meta.schema.file_id(), 0);
+                        assert_eq!(meta.schema.file_ver(), 0);
+                        assert_eq!(meta.schema.restore_ver(), 0);
+                        assert!(meta.columnar_table_ids.is_empty());
+                        assert!(meta.vector_indexes.is_empty());
+                        assert!(meta.fts_indexes.is_empty());
+                    }
+                    regions.push(recovered);
+                }
+            }
+            assert!(regions.iter().any(|r| r.range.outer_start.as_ref()
+                == ApiV2::get_txn_keyspace_prefix(43)
+                && r.range.outer_end.as_ref() == ApiV2::get_txn_keyspace_prefix(44)));
+        }
+    }
+
+    #[test]
     fn test_fts_meta_split() {
         ::test_util::init_log_for_test();
 

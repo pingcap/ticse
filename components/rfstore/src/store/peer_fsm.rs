@@ -885,11 +885,6 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::ClearFtsIndex => self.on_clear_fts_index(),
             CasualMessage::TriggerRefreshShardStates => self.on_trigger_refresh_shard_states(),
-            CasualMessage::ReportRegionState => {
-                if self.fsm.peer.is_leader() {
-                    self.fsm.peer.heartbeat_pd(self.ctx, true);
-                }
-            }
             CasualMessage::ForceSwitchMemTable {
                 current_size,
                 callback,
@@ -4339,21 +4334,6 @@ impl<'a> PeerMsgHandler<'a> {
             }
             Some(shard) => shard,
         };
-
-        if cs.get_restore_shard().get_keyspace_reset() {
-            // Do not rebase asynchronous cleanup onto later writes or unapplied
-            // proposals. A completed Restore changes the epoch, fencing duplicates.
-            if shard.get_write_sequence() != cs.get_restore_shard().get_expected_write_sequence()
-                || self.peer.get_store().applied_index()
-                    != self.peer.raft_group.raft.raft_log.last_index()
-                || self.peer.pending_merge_state.is_some()
-            {
-                callback.invoke_with_response(message_error(
-                    "reclamation target or applied progress changed",
-                ));
-                return;
-            }
-        }
 
         debug!("{} on_restore_shard, original changeset: {:?}", tag, cs);
 

@@ -1469,17 +1469,6 @@ impl Shard {
         self.properties.get(key)
     }
 
-    /// Returns the durable restore version currently installed in the shard.
-    pub fn restore_version(&self) -> u64 {
-        self.get_data().restore_version
-    }
-
-    /// Returns whether an unencrypted shard needs no key, or an encrypted
-    /// shard can currently resolve its key through KMS.
-    pub fn encryption_key_ready(&self) -> bool {
-        self.try_get_encryption_key().is_ok()
-    }
-
     pub fn set_property(&self, key: &str, val: &[u8]) {
         // TODO: remove property if available.
         self.properties.set(key, val);
@@ -3444,42 +3433,6 @@ impl Shard {
                 .all(|cf| cf.levels.iter().all(|level| level.tables.is_empty()))
             && data.unloaded_tbls.is_empty()
             && !data.has_txn_file_locks()
-    }
-
-    /// Cheap, conservative check of locally applied data and tenant metadata.
-    /// This is not a check of pending Raft work; callers must pair it with
-    /// their currently applied Region epoch.
-    pub fn reclaim_ready(&self) -> bool {
-        let data = self.get_data();
-        self.is_empty_whole_keyspace_range()
-            && data.blob_tbl_map.is_empty()
-            && data
-                .col_levels
-                .levels
-                .iter()
-                .all(|level| level.files.is_empty())
-            && data.col_levels.unconverted_l0s.is_empty()
-            && data.vector_indexes.get_all().is_empty()
-            && data.fts_levels.l0().is_empty()
-            && data.fts_levels.l1().is_empty()
-            && data.fts_levels.l2().is_empty()
-            && data.fts_levels.tracked_indexes_ref().is_empty()
-            && data.fts_levels.pending_columnar_l0_ids().is_empty()
-            && data.schema_file.is_none()
-            && data.schema_version == 0
-            && data.columnar_table_ids.is_empty()
-            && self
-                .properties
-                .m
-                .read()
-                .unwrap()
-                .iter()
-                .all(|(key, value)| {
-                    key == TERM_KEY
-                        // Existing merge paths can leave neutral empty properties.
-                        || (matches!(key.as_str(), DEL_PREFIXES_KEY | STORAGE_CLASS_KEY)
-                            && value.is_empty())
-                })
     }
 
     pub(crate) fn clear_finished_txn_file_refs(&self, version: SnapVersion) {
