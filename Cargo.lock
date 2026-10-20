@@ -6481,7 +6481,7 @@ dependencies = [
 [[package]]
 name = "nom"
 version = "2.2.1"
-source = "git+https://github.com/hujiatao0/nom.git?rev=88033a73af19c6d1cd92b45b5d6effb38b7b764b#88033a73af19c6d1cd92b45b5d6effb38b7b764b"
+source = "git+https://github.com/hujiatao0/nom.git?rev=da678b928780f8e520f7816703f42317e5682286#da678b928780f8e520f7816703f42317e5682286"
 
 [[package]]
 name = "nom"
