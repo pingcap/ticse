@@ -67,7 +67,8 @@ impl StoreMemoryGuard {
     fn update_growth(&mut self) {
         let &(at, bytes) = self.history.back().unwrap();
         self.growth = [Duration::from_secs(3), Duration::from_secs(10)]
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|window| {
                 let &(before, old) = self
                     .history

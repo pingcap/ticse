@@ -459,6 +459,7 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
             }),
         ),
         ("growth_bytes_per_second", guard.growth),
+        ("source_generation", memory.samples as f64),
         ("projected_bytes", guard.projected(now)),
         (
             "paused",

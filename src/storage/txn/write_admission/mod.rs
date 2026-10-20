@@ -324,6 +324,7 @@ impl<T> Admission<T> {
             let sample = guard.sample.unwrap();
             pressure.store_lsm_ratio = Some(sample.bytes as f64 / sample.soft as f64);
             pressure.lsm.at = sample.at;
+            pressure.lsm.generation = controller.memory.samples;
             pressure.lsm.health = if !guard.fresh(now) {
                 Health::Unknown
             } else if guard.projected(now) >= sample.soft as f64 {
@@ -342,6 +343,12 @@ impl<T> Admission<T> {
                 &controller,
                 Observation {
                     pressure,
+                    lsm_ratio: if controller.memory.active() && controller.io_budget.is_some() {
+                        pressure.store_lsm_ratio
+                    } else {
+                        observation.lsm_ratio
+                    },
+                    store_lsm_ratio: pressure.store_lsm_ratio,
                     ..observation
                 },
                 before,
