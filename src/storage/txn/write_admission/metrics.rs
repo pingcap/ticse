@@ -20,7 +20,10 @@ use prometheus::{
 
 use super::{
     Observation, Work,
-    controller::{Controller, Health, LSM_MAX_AGE, Mode, Pressure, SAMPLE_INTERVAL, Sample, State},
+    controller::{
+        Controller, Health, LSM_MAX_AGE, Mode, Pressure, SAMPLE_INTERVAL, Sample, State,
+        TenantBlock,
+    },
 };
 
 // A lifetime bound, not an active-keyspace bound: tenant churn must not grow
@@ -931,16 +934,10 @@ pub fn record_io<T>(
             ],
         );
         let id = tenant_metric_label(tenant.tenant);
-        for reason in [
-            "none",
-            "memory",
-            "resources",
-            "ready",
-            "tenant_credit",
-            "elastic_credit",
-        ] {
-            *block_values.entry((id.clone(), reason)).or_insert(0.0) +=
-                f64::from(reason == tenant.block);
+        for reason in TenantBlock::ALL {
+            *block_values
+                .entry((id.clone(), reason.label()))
+                .or_insert(0.0) += f64::from(reason == tenant.block);
         }
     }
     publish_tenant_gauges(&TENANT_BUDGET, &TENANT_BUDGET_SERIES, tenant_values);
