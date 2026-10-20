@@ -28,6 +28,115 @@ use crate::{
 };
 
 #[test]
+fn test_columnar_scan_with_newer_version_is_not_cacheable() {
+    let node_id = alloc_node_id();
+    let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
+        conf.kvengine.build_columnar = true;
+        conf.kvengine.read_columnar = true;
+    });
+    let dfs = cluster.get_dfs().unwrap();
+    let (keyspace_id, table_ids) = dfs
+        .get_runtime()
+        .block_on(create_keyspace_and_split_tables(&mut cluster));
+    let table_id = table_ids[0];
+    let schema = test_cloud_server::copr::build_schema(&format!(
+        "create table t{table_id} (c1 int, c2 int, pk(c1))"
+    ));
+
+    // Install the schema so the table scan can use the columnar scanner.
+    let schema_file_id = 100;
+    let schema_file_data = build_schema_file(keyspace_id, 10, vec![schema.clone()], 0);
+    dfs.get_runtime()
+        .block_on(dfs.create(
+            schema_file_id,
+            schema_file_data.into(),
+            dfs::Options::default().with_type(FileType::Schema),
+        ))
+        .unwrap();
+    let status_addr = cluster.status_addr(node_id);
+    let kvengine = cluster.get_kvengine(node_id);
+    must_wait(
+        || {
+            dfs.get_runtime().block_on(send_schema_file_request(
+                &status_addr,
+                keyspace_id,
+                schema_file_id,
+            ));
+            kvengine.get_all_shard_id_vers().iter().any(|id_ver| {
+                kvengine
+                    .get_shard(id_ver.id)
+                    .unwrap()
+                    .get_schema_file()
+                    .is_some()
+            })
+        },
+        10,
+        || "failed to wait schema file".to_string(),
+    );
+
+    // Commit an update after the old read timestamp, before either scan runs.
+    let mut client = cluster.new_client();
+    let ctx = Mutex::new(EvalContext::default());
+    client.put_kv(
+        1..2,
+        |_| build_row_key(keyspace_id, &schema, &mut ctx.lock().unwrap(), 1),
+        |i| build_row_val(&schema, &mut ctx.lock().unwrap(), i),
+    );
+    let old_read_ts = client.get_ts().into_inner();
+    client.put_kv(
+        2..3,
+        |_| build_row_key(keyspace_id, &schema, &mut ctx.lock().unwrap(), 1),
+        |i| build_row_val(&schema, &mut ctx.lock().unwrap(), i),
+    );
+    let new_read_ts = client.get_ts().into_inner();
+
+    let dag = build_dag(&format!("select c1, c2 from t{table_id}"), &schema);
+    let mut req = kvproto::coprocessor::Request::new();
+    req.set_tp(REQ_TYPE_DAG);
+    req.set_is_cache_enabled(true);
+    req.set_data(dag.write_to_bytes().unwrap());
+    let mut range = KeyRange::new();
+    let prefix = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    range.set_start([prefix.as_slice(), &encode_row_key(table_id, 0)].concat());
+    range.set_end([prefix.as_slice(), &encode_row_key(table_id, i64::MAX)].concat());
+    req.set_ranges(vec![range].into());
+
+    for use_row_scanner in [false, true] {
+        // Byte-budget paging selects the row scanner for this plain table scan.
+        req.set_paging_size_bytes(if use_row_scanner { u64::MAX } else { 0 });
+        let mut data_version = None;
+        for (read_ts, expected_value) in [(old_read_ts, 1), (new_read_ts, 2)] {
+            req.set_start_ts(read_ts);
+            let cop_resp = client.simple_cop_request(req.clone());
+            assert!(!cop_resp.has_region_error(), "{:?}", cop_resp);
+            assert!(cop_resp.get_other_error().is_empty(), "{:?}", cop_resp);
+            assert!(!cop_resp.get_is_cache_hit());
+            let version = cop_resp.get_cache_last_version();
+            assert_eq!(*data_version.get_or_insert(version), version);
+
+            let mut resp = tipb::SelectResponse::default();
+            resp.merge_from_bytes(cop_resp.get_data()).unwrap();
+            assert!(
+                !resp.has_error(),
+                "use_row_scanner: {}, read_ts: {}, response: {:?}",
+                use_row_scanner,
+                read_ts,
+                resp
+            );
+            let rows: Vec<_> = DagChunkSpliter::new(resp.take_chunks().into(), 2).collect();
+            assert_eq!(rows, vec![vec![Datum::I64(1), Datum::I64(expected_value)]]);
+            assert_eq!(
+                cop_resp.get_can_be_cached(),
+                use_row_scanner && read_ts == new_read_ts,
+                "use_row_scanner: {}, read_ts: {}",
+                use_row_scanner,
+                read_ts
+            );
+        }
+    }
+}
+
+#[test]
 fn test_coprocessor() {
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {

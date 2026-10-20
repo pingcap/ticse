@@ -295,6 +295,8 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> BatchExecutor for ScanExecuto
 
     #[inline]
     fn can_be_cached(&self) -> bool {
-        self.scanner.can_be_cached()
+        // Columnar scans do not track uncacheable locks or newer MVCC versions.
+        // The unused row scanner cannot provide that evidence for them.
+        self.columnar_scanner.is_none() && self.scanner.can_be_cached()
     }
 }
