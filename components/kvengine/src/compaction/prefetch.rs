@@ -36,8 +36,26 @@ use crate::{
 
 enum Slot {
     Empty,
-    InFlight(JoinHandle<Result<Bytes>>),
-    Ready(Bytes),
+    InFlight(JoinHandle<Result<ResidentSegment>>),
+    Ready(ResidentSegment),
+}
+
+/// A downloaded segment, counted in the resident-bytes gauge from the moment
+/// its download finishes until it is dropped, read or not. Dropping a finished
+/// `JoinHandle` drops its output too, so every release path gives it back.
+struct ResidentSegment(Bytes);
+
+impl ResidentSegment {
+    fn new(data: Bytes) -> Self {
+        ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(data.len() as i64);
+        Self(data)
+    }
+}
+
+impl Drop for ResidentSegment {
+    fn drop(&mut self) {
+        ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.sub(self.0.len() as i64);
+    }
 }
 
 /// Reads compaction input segments straight from DFS. One per worker, shared by
@@ -93,18 +111,16 @@ struct PrefetchBuffer {
     segment_fetcher: SegmentFetcher,
 }
 
-/// Empties a slot and undoes its share of both gauges. All paths that clear a
-/// slot go through here so the two gauges cannot drift apart.
+/// Empties a slot and undoes its share of the in-flight gauge; its segment, if
+/// any, gives back its resident bytes when dropped. All paths that clear a slot
+/// go through here so the gauge cannot drift.
 fn clear_slot(slot: &mut Slot) {
     match std::mem::replace(slot, Slot::Empty) {
         Slot::InFlight(handle) => {
             handle.abort();
             ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
         }
-        Slot::Ready(data) => {
-            ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec();
-            ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.sub(data.len() as i64);
-        }
+        Slot::Ready(_) => ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.dec(),
         Slot::Empty => {}
     }
 }
@@ -156,9 +172,10 @@ impl PrefetchBuffer {
         // compaction runtime's threads busy, and the fetch should not queue
         // behind it.
         let runtime = self.segment_fetcher.dfs.get_runtime();
-        self.window[slot] = Slot::InFlight(
-            runtime.spawn(async move { segment_fetcher.fetch_segment(ident, ftype).await }),
-        );
+        self.window[slot] = Slot::InFlight(runtime.spawn(async move {
+            let data = segment_fetcher.fetch_segment(ident, ftype).await?;
+            Ok(ResidentSegment::new(data))
+        }));
         ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
     }
 
@@ -239,11 +256,19 @@ impl PrefetchBuffer {
         let window_end = (cursor_index + window_len).min(self.segments.len());
         let released_end = target_index.min(window_end);
         for passed_index in cursor_index..released_end {
-            if passed_index > cursor_index {
+            let slot = &mut self.window[passed_index % window_len];
+            // Only a finished download is waste; one still waiting for a
+            // permit fetched nothing.
+            let fetched = match slot {
+                Slot::Ready(_) => true,
+                Slot::InFlight(handle) => handle.is_finished(),
+                Slot::Empty => false,
+            };
+            if passed_index > cursor_index && fetched {
                 ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL
                     .inc_by(self.segments[passed_index].size());
             }
-            clear_slot(&mut self.window[passed_index % window_len]);
+            clear_slot(slot);
         }
         // Top the window back up to [target_index, target_index + window_len).
         // Slots for [target_index, window_end) keep their segments, and
@@ -262,8 +287,8 @@ impl PrefetchBuffer {
         if let Slot::Empty = self.window[slot] {
             self.spawn_fetch(index);
         }
-        if let Slot::Ready(data) = &self.window[slot] {
-            return Ok(data.clone());
+        if let Slot::Ready(segment) = &self.window[slot] {
+            return Ok(segment.0.clone());
         }
         let ident = self.segments[index];
         // A finished handle just has not been consumed yet; only an unfinished
@@ -281,8 +306,8 @@ impl PrefetchBuffer {
             };
             handle.await
         };
-        let data = match fetch_result {
-            Ok(Ok(data)) => data,
+        let segment = match fetch_result {
+            Ok(Ok(segment)) => segment,
             Ok(Err(err)) => {
                 clear_slot(&mut self.window[slot]);
                 return Err(Error::CompactionStreaming(format!(
@@ -300,8 +325,8 @@ impl PrefetchBuffer {
             ENGINE_COMPACTION_STREAMING_WAIT_SECONDS
                 .observe(wait_start.saturating_elapsed().as_secs_f64());
         }
-        ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.add(data.len() as i64);
-        self.window[slot] = Slot::Ready(data.clone());
+        let data = segment.0.clone();
+        self.window[slot] = Slot::Ready(segment);
         Ok(data)
     }
 }
@@ -915,6 +940,17 @@ mod tests {
         Bytes::from((0u8..64).collect::<Vec<u8>>())
     }
 
+    /// Yields until segment `index` has finished downloading, read or not.
+    async fn wait_until_fetched(buffer: &PrefetchBuffer, index: usize) {
+        loop {
+            match &buffer.window[index % buffer.window.len()] {
+                Slot::Ready(_) => return,
+                Slot::InFlight(handle) if handle.is_finished() => return,
+                _ => tokio::task::yield_now().await,
+            }
+        }
+    }
+
     fn occupied_slot_count(buffer: &PrefetchBuffer) -> usize {
         buffer
             .window
@@ -1059,6 +1095,7 @@ mod tests {
             );
             // Jump from segment 1 over segment 2 (in the window) to segment 3:
             // only segment 2 was fetched and then skipped.
+            wait_until_fetched(&buffer, 2).await;
             let before = ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get();
             buffer.read(FILE_ID, 48, 4).await.unwrap();
             assert_eq!(
@@ -1077,6 +1114,64 @@ mod tests {
                 ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get(),
                 before,
                 "segments that were never fetched are not waste"
+            );
+        });
+    }
+
+    /// A skipped segment still waiting for a DFS permit downloaded nothing, so
+    /// skipping it wastes nothing.
+    #[test]
+    fn test_wasted_bytes_skip_a_segment_still_waiting_for_a_permit() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fetcher = fetcher_over(&runtime, test_data());
+        runtime.block_on(async {
+            let all_permits = fetcher.dfs_concurrency.available_permits() as u32;
+            let held = fetcher
+                .dfs_concurrency
+                .clone()
+                .acquire_many_owned(all_permits)
+                .await
+                .unwrap();
+            let mut buffer = buffer_with(1, fetcher.clone());
+            buffer.cursor = Some(0);
+            buffer.spawn_fetch(1);
+            let before = ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get();
+            buffer.skip_forward(0, 3);
+            assert_eq!(
+                ENGINE_COMPACTION_STREAMING_WASTED_BYTES_TOTAL.get(),
+                before,
+                "a segment that never got a permit is not waste"
+            );
+            drop(buffer);
+            drop(held);
+        });
+    }
+
+    /// A read-ahead segment holds its bytes from the moment it arrives, read
+    /// or not, and gives them back however its slot is released.
+    #[test]
+    fn test_resident_bytes_count_finished_read_ahead_segments() {
+        let _serial = metrics_test_lock();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fetcher = fetcher_over(&runtime, test_data());
+        runtime.block_on(async {
+            let before = ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.get();
+            // Ring of 3: reading segment 0 prefetches segments 1 and 2.
+            let mut buffer = buffer_with(2, fetcher.clone());
+            buffer.read(FILE_ID, 0, 4).await.unwrap();
+            wait_until_fetched(&buffer, 1).await;
+            wait_until_fetched(&buffer, 2).await;
+            assert_eq!(
+                ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.get() - before,
+                3 * SEGMENT_SIZE,
+                "one read segment and two fetched but unread ones are resident"
+            );
+            drop(buffer);
+            assert_eq!(
+                ENGINE_COMPACTION_STREAMING_RESIDENT_BYTES.get(),
+                before,
+                "dropping the buffer gives back every resident byte"
             );
         });
     }
@@ -1223,7 +1318,7 @@ mod tests {
             buffer.cursor = Some(0);
             // Plant a fetch that never finishes: a real one can complete before
             // `abort()` lands, which would make this test race.
-            let handle = tokio::spawn(std::future::pending::<Result<Bytes>>());
+            let handle = tokio::spawn(std::future::pending::<Result<ResidentSegment>>());
             handle.abort();
             ENGINE_COMPACTION_STREAMING_INFLIGHT_SEGMENTS.inc();
             buffer.window[0] = Slot::InFlight(handle);
