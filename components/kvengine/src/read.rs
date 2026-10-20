@@ -2167,6 +2167,7 @@ impl SnapAccessCore {
                 txn_file.start_ts(),
                 None,
                 true,
+                EmptyWritableMemtablePolicy::Include,
                 |skl: &SkipListExt, _| skl.new_iterator(false),
                 &mut stats,
             )
