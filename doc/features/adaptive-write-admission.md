@@ -58,6 +58,12 @@ blocks apply/flush and cannot retract old writes. Low-water confirmation and
 small, backed-off probes reopen the same R without minting credit. This is not
 an absolute memory bound or follower fan-in coordination.
 
+Actual grants can anchor the elastic allocation; they must not turn unused
+private guarantees into a lower capacity estimate. Equal guarantees shrink
+proportionally only when sustained growth forecasts approach the guard's
+headroom, with renewed confirmation after each cut. A nearly flat plateau above
+soft must not keep shrinking the partition.
+
 A permit records Store ownership at grant. Owned requests skip only the later
 Store byte consume/refund, preserving RegionLimiter. Off/DryRun and unowned
 requests keep the legacy path; handoff refreshes its curve before publishing
