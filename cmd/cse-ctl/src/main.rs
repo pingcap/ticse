@@ -48,7 +48,7 @@ use crate::{
     check_columnar::{CheckColumnarArgs, execute_check_columnar},
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
-    committed_log_stats::{CommittedLogStatsArgs, execute_committed_log_stats},
+    committed_log_stats::{RaftGroupBackupStatsArgs, execute_committed_log_stats},
     dfsgc::{DfsGcArgs, execute_dfsgc},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
@@ -255,7 +255,7 @@ pub enum Commands {
     /// Stats s3 objects.
     Stats(StatsArgs),
     /// Report committed-log backup and export segment storage statistics.
-    CommittedLogStats(CommittedLogStatsArgs),
+    CommittedLogStats(RaftGroupBackupStatsArgs),
     /// Resolve lock
     ResolveLock(ResolveLockArgs),
     /// CheckTable check data consistency on each table.

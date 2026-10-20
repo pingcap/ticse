@@ -26,7 +26,7 @@ const LIST_PAGE_SIZE: u32 = 1_000;
 
 /// Storage inventory derived from committed-log manifests and export segments.
 #[derive(Debug, Default, Eq, PartialEq, Serialize)]
-pub struct CommittedLogStorageStats {
+pub struct StorageStats {
     /// Number of immutable export segment objects currently present.
     pub generated_segment_count: u64,
     /// Number of committed-log backup manifest objects currently present.
@@ -60,7 +60,7 @@ struct ManifestInventory {
 }
 
 impl ManifestInventory {
-    fn add_manifest(&mut self, meta: &rfenginepb::CommittedLogBackupMeta) -> Result<()> {
+    fn add_manifest(&mut self, meta: &rfenginepb::RaftGroupBackupMeta) -> Result<()> {
         self.manifest_count += 1;
         for region in &meta.regions {
             self.region_epochs
@@ -116,7 +116,7 @@ fn merge_replay_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
 pub async fn collect_committed_log_storage_stats(
     dfs: &dyn Dfs,
     concurrency: NonZeroUsize,
-) -> Result<CommittedLogStorageStats> {
+) -> Result<StorageStats> {
     let concurrency = concurrency.get();
     let manifest_prefix = format!("{COMMITTED_LOG_BACKUP_DIR}/");
     let mut inventory = ManifestInventory::default();
@@ -160,7 +160,7 @@ pub async fn collect_committed_log_storage_stats(
         .map(|(region, ranges)| (region, merge_replay_ranges(ranges)))
         .collect::<BTreeMap<_, _>>();
     let mut referenced_data_file_ids = HashSet::new();
-    let mut stats = CommittedLogStorageStats {
+    let mut stats = StorageStats {
         committed_log_backup_manifest_count: manifest_count,
         distinct_region_epoch_count: region_epochs.len() as u64,
         ..Default::default()
@@ -316,7 +316,7 @@ mod tests {
         let first = export(2, 10, 20, &[100, 101]);
         let second_epoch = export(3, 30, 40, &[101, 102]);
 
-        let mut meta = rfenginepb::CommittedLogBackupMeta::new();
+        let mut meta = rfenginepb::RaftGroupBackupMeta::new();
         meta.regions.push(first.clone());
         meta.regions.push(first);
         meta.regions.push(second_epoch);
@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_stats_json_schema() {
-        let stats = CommittedLogStorageStats {
+        let stats = StorageStats {
             generated_segment_count: 1,
             committed_log_backup_manifest_count: 2,
             referenced_initial_snapshot_count: 3,

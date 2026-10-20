@@ -766,7 +766,7 @@ pub enum CasualMessage {
         callback: Callback,
     },
     ExportCommittedLogs {
-        requested: exporting::CommittedLogBackupRegion,
+        requested: exporting::BackupRegion,
         callback: tikv_util::callback::Callback<crate::Result<rfenginepb::RegionExport>>,
     },
     RaftLogExportState {

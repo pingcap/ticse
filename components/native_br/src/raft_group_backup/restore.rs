@@ -15,7 +15,7 @@ use futures::{
 };
 use kvengine::{dfs::Dfs, limiter::StoreLimiter};
 use pd_client::{PdClient, pd_control::PdControl};
-use rfenginepb::CommittedLogBackupMeta;
+use rfenginepb::RaftGroupBackupMeta;
 use tempfile::Builder as TempDirBuilder;
 use tikv::config::TikvConfig;
 use tikv_util::defer;
@@ -40,7 +40,7 @@ use crate::{
 };
 
 /// Shared infrastructure required to restore a committed-log backup.
-pub struct CommittedLogRestoreContext {
+pub struct RestoreContext {
     pub dfs: Arc<dyn Dfs>,
     pub config: RestoreConfig,
     pub pd_client: Arc<dyn PdClient>,
@@ -59,7 +59,7 @@ pub fn restore_keyspace_from_committed_log(
     target_keyspace_id: u32,
     backup_name: &str,
     working_path: Option<PathBuf>,
-    context: CommittedLogRestoreContext,
+    context: RestoreContext,
     runtime: &Runtime,
     reporter: Arc<dyn ReportRestoreStepTrait>,
 ) -> Result<RestoredKeyspace> {
@@ -158,14 +158,14 @@ pub fn restore_keyspace_from_committed_log(
 /// engine. The caller's restore policy requires every flushed snapshot to cover
 /// its target; the session itself only executes explicitly submitted batches.
 fn replay_backup(
-    mut backup_meta: CommittedLogBackupMeta,
+    mut backup_meta: RaftGroupBackupMeta,
     config: &TikvConfig,
     pd_client: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
     master_key: MasterKey,
     file_concurrency: usize,
     reporter: Arc<dyn ReportRestoreStepTrait>,
-) -> Result<CommittedLogBackupMeta> {
+) -> Result<RaftGroupBackupMeta> {
     let mut meta_iter = MetaIterator::new(
         COMMITTED_LOG_SHARD_META_ENGINE_ID,
         Vec::new(),
@@ -515,7 +515,7 @@ mod tests {
     // and DFS survive the call; no replay engine is available to the oracle.
     fn replay_snapshots(
         env: &SnapshotTestEnv,
-        input: CommittedLogBackupMeta,
+        input: RaftGroupBackupMeta,
         concurrency: usize,
     ) -> Vec<kvenginepb::ChangeSet> {
         let config = crate::restore_keyspace::replay_engine_config(
@@ -687,7 +687,7 @@ mod tests {
             true,
         );
 
-        let mut input = CommittedLogBackupMeta::default();
+        let mut input = RaftGroupBackupMeta::default();
         input.cluster_id = 1;
         input.backup_ts = 100;
         // The middle shard is already past its target. Its initial data must

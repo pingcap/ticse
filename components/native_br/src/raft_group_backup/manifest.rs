@@ -10,7 +10,7 @@ use engine_traits::GetObjectOptions;
 use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use protobuf::Message;
-use rfenginepb::{CommittedLogBackupMeta, RegionExport};
+use rfenginepb::{RaftGroupBackupMeta, RegionExport};
 use slog_global::info;
 
 use super::{COMMITTED_LOG_BACKUP_DIR, committed_log_error};
@@ -105,7 +105,7 @@ pub(crate) fn build_committed_log_backup_meta(
     cluster_id: u64,
     backup_ts: u64,
     keyspace_id: u32,
-) -> Result<CommittedLogBackupMeta> {
+) -> Result<RaftGroupBackupMeta> {
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let selected =
         select_region_tree(candidates, &keyspace_start, &keyspace_end).ok_or_else(|| {
@@ -114,7 +114,7 @@ pub(crate) fn build_committed_log_backup_meta(
             ))
         })?;
 
-    let mut meta = CommittedLogBackupMeta::new();
+    let mut meta = RaftGroupBackupMeta::new();
     meta.cluster_id = cluster_id;
     meta.backup_ts = backup_ts;
     for export in selected {
@@ -161,7 +161,7 @@ pub(crate) async fn publish_committed_log_backup_meta(
 pub fn load_committed_log_backup_meta(
     dfs: &dyn Dfs,
     backup_name: &str,
-) -> Result<CommittedLogBackupMeta> {
+) -> Result<RaftGroupBackupMeta> {
     let key = committed_log_backup_file_full_path(dfs.get_prefix(), backup_name.to_owned());
     let data = dfs.get_runtime().block_on(dfs.get_object(
         key.clone(),
@@ -172,8 +172,8 @@ pub fn load_committed_log_backup_meta(
 }
 
 /// Decodes the manifest shared by restore and storage inventory.
-pub(super) fn decode_committed_log_backup_meta(data: &[u8]) -> Result<CommittedLogBackupMeta> {
-    let mut meta = CommittedLogBackupMeta::new();
+pub(super) fn decode_committed_log_backup_meta(data: &[u8]) -> Result<RaftGroupBackupMeta> {
+    let mut meta = RaftGroupBackupMeta::new();
     meta.merge_from_bytes(data)
         .map_err(|err| committed_log_error(format!("invalid manifest: {err}")))?;
     Ok(meta)

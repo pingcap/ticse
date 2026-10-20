@@ -35,7 +35,7 @@ Backup 和 replay 的设计输入是任意 Region 集合, 可以跨 keyspace, �
 
 Cluster identity 由最上层 API 使用已有 backup metadata 验证. Replay task 与 snapshot 的 wire representation 只携带执行所需的状态. Source cluster identity 如参与 in-place restore 或 encryption policy, 由 API 通过可信的 runtime context 提供.
 
-已有的 `CommittedLogBackupMeta` 本身就是 checkpoint. 原始 backup meta, intermediate checkpoint, resumed input 和 final output 使用这个完整对象. 其中 `RegionExport` 提供 Region identity, `RegionExportState` 同时记录 snapshot 和待 replay 的 log tail. Backup operation 负责选定 backup timestamp, Region 集合及各 Region 的目标 index.
+已有的 `RaftGroupBackupMeta` 本身就是 checkpoint. 原始 backup meta, intermediate checkpoint, resumed input 和 final output 使用这个完整对象. 其中 `RegionExport` 提供 Region identity, `RegionExportState` 同时记录 snapshot 和待 replay 的 log tail. Backup operation 负责选定 backup timestamp, Region 集合及各 Region 的目标 index.
 
 Replay 始终细化同一份 backup meta: 保留 `backup_ts`, Region identity 和各 `state.exported_index`, 只推进已持久化的 snapshot 及其恢复引用. 已完成与尚未完成的 Region 可以共存于同一份 checkpoint, 无需等待所有 Region 一起 flush.
 

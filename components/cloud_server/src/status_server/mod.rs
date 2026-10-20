@@ -66,7 +66,7 @@ use rfengine::{
     Error, RAFT_TRUNCATED_STATE_KEY, RfEngine, WriteBatch, load_store_ident, raft_state_key,
 };
 use rfenginepb::{
-    CommittedLogBackupResponse, RegionExportResult, RegionExportResult_oneof_result as ExportResult,
+    RaftGroupBackupResponse, RegionExportResult, RegionExportResult_oneof_result as ExportResult,
 };
 use rfstore::{
     RaftRouter, RaftStoreRouter,
@@ -3448,11 +3448,10 @@ impl StatusServer {
         ctx: StatusContext,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let backup_request: exporting::CommittedLogBackupRequest =
-            match serde_json::from_slice(&body) {
-                Ok(backup_request) => backup_request,
-                Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
-            };
+        let backup_request: exporting::BackupRequest = match serde_json::from_slice(&body) {
+            Ok(backup_request) => backup_request,
+            Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
+        };
         let store_id =
             match Self::validate_backup_cluster_id(&ctx.rfengine, backup_request.cluster_id) {
                 Ok(store_id) => store_id,
@@ -3466,7 +3465,7 @@ impl StatusServer {
             .await
             {
                 Ok(results) => {
-                    let mut response = CommittedLogBackupResponse::new();
+                    let mut response = RaftGroupBackupResponse::new();
                     for (region_id, result) in results {
                         let mut region_result = RegionExportResult::new();
                         region_result.region_id = region_id;
@@ -3503,7 +3502,7 @@ impl StatusServer {
         enabled: bool,
     ) -> hyper::Result<Response<Body>> {
         let body = hyper::body::to_bytes(req.into_body()).await?;
-        let request: exporting::CommittedLogControlRequest = match serde_json::from_slice(&body) {
+        let request: exporting::ControlRequest = match serde_json::from_slice(&body) {
             Ok(request) => request,
             Err(_) => return Ok(make_response(StatusCode::BAD_REQUEST, "Bad request body")),
         };

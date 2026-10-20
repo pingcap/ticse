@@ -178,14 +178,14 @@ message RaftEntrySegment {
     repeated RaftEntrySegmentData segment_data = 6;
 }
 
-message CommittedLogBackupMeta {
+message RaftGroupBackupMeta {
     uint64 cluster_id = 1;
     uint64 backup_ts = 2;
     repeated RegionExport regions = 3;
 }
 
 // Store RPC response. Every requested Region has a result, including failures.
-message CommittedLogBackupResponse {
+message RaftGroupBackupResponse {
     repeated RegionExportResult results = 1;
 }
 

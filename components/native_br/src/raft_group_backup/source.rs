@@ -13,7 +13,7 @@ use futures::{Stream, StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
 use raft::eraftpb::Entry;
 use rfenginepb::{
-    CommittedLogBackupMeta, RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock,
+    RaftEntrySegment, RaftEntrySegmentDataFile, RaftEntrySegmentRegionBlock, RaftGroupBackupMeta,
 };
 use rfstore::store::raft_group_backup::format::{
     RAFT_ENTRY_SEGMENT_OBJECT_PREFIX, RaftEntrySegmentBlock, decode_segment,
@@ -92,7 +92,7 @@ impl SegmentDownloader {
     /// Complete snapshots require no archive reads.
     pub fn new(
         dfs: Arc<dyn Dfs>,
-        meta: &CommittedLogBackupMeta,
+        meta: &RaftGroupBackupMeta,
         reporter: Arc<dyn ReportRestoreStepTrait>,
     ) -> Self {
         let region_logs = meta

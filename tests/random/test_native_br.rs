@@ -31,7 +31,7 @@ use native_br::{
 use pd_client::{PdClient, pd_control::PdControl, util::get_all_stores_except_tiflash_async};
 use rand::{Rng, seq::IteratorRandom};
 use rfengine::service_worker::DfsWorkerStatus;
-use rfenginepb::CommittedLogBackupMeta;
+use rfenginepb::RaftGroupBackupMeta;
 use security::{GetSecurityManager, HttpClient, SecurityManager};
 use test_cloud_server::{
     client::ClusterClient,
@@ -95,7 +95,7 @@ pub(crate) fn create_periodic_committed_log_backups(
     keyspace_id: u32,
     min_backup_count: usize,
     timeout: Duration,
-) -> Vec<(String, CommittedLogBackupMeta)> {
+) -> Vec<(String, RaftGroupBackupMeta)> {
     let start = Instant::now();
     let (keyspace_start, _) = ApiV2::get_keyspace_range_by_id(keyspace_id);
     let keyspace_start = Key::from_raw_maybe_unbounded(&keyspace_start)
@@ -327,7 +327,7 @@ pub(crate) fn spawn_committed_log_restore(
                 target_keyspace_id,
                 &backup_name,
                 None,
-                raft_group_backup::CommittedLogRestoreContext {
+                raft_group_backup::RestoreContext {
                     dfs: dfs.clone(),
                     config: restore_config.clone(),
                     pd_client: pd_client.clone(),

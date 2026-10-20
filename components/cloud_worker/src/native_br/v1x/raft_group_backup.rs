@@ -58,7 +58,7 @@ pub(super) async fn run_restore(br: Arc<NativeBrManager>, req: CreateRestoreComm
                 target_keyspace_id,
                 &backup_name,
                 Some(working_path),
-                archive::CommittedLogRestoreContext {
+                archive::RestoreContext {
                     dfs,
                     config: restore_cfg,
                     pd_client: pd_cli,

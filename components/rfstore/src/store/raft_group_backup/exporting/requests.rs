@@ -13,14 +13,14 @@ use crate::{
 /// One Region and range version requested by a committed-log backup
 /// coordinator.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct CommittedLogBackupRegion {
+pub struct BackupRegion {
     /// Region ID assigned by PD.
     pub region_id: u64,
     /// Range version from the Region epoch.
     pub epoch_version: u64,
 }
 
-impl CommittedLogBackupRegion {
+impl BackupRegion {
     /// Captures the Region identity and range version used by a backup request.
     pub fn from_region(region: &metapb::Region) -> Self {
         Self {
@@ -39,29 +39,29 @@ impl CommittedLogBackupRegion {
 
 /// Request for the durable committed-log positions of specific Regions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CommittedLogBackupRequest {
+pub struct BackupRequest {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
     /// Regions whose committed logs must be exported.
-    pub regions: Vec<CommittedLogBackupRegion>,
+    pub regions: Vec<BackupRegion>,
 }
 
 /// Request to change committed-log export for specific Regions.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CommittedLogControlRequest {
+pub struct ControlRequest {
     /// PD cluster ID expected by the Store.
     pub cluster_id: u64,
     /// Regions whose committed-log export mode must change.
-    pub regions: Vec<CommittedLogBackupRegion>,
+    pub regions: Vec<BackupRegion>,
 }
 
 /// Published Region states or per-Region request-resolution failures.
-pub type CommittedLogBackupResults = Vec<(u64, Result<rfenginepb::RegionExport>)>;
+pub type BackupResults = Vec<(u64, Result<rfenginepb::RegionExport>)>;
 
 pub(super) fn matching_peer(
     raft: &rfengine::RfEngine,
     region_peers: &std::collections::HashMap<u64, u64>,
-    requested: &CommittedLogBackupRegion,
+    requested: &BackupRegion,
 ) -> Result<(u64, RegionLocalState)> {
     let peer_id = *region_peers
         .get(&requested.region_id)
@@ -92,8 +92,8 @@ pub(super) fn matching_peer(
 /// to rfstore; the export worker has no backup request state.
 pub async fn collect_committed_log_export_states(
     router: RaftRouter,
-    requested_regions: Vec<CommittedLogBackupRegion>,
-) -> Result<CommittedLogBackupResults> {
+    requested_regions: Vec<BackupRegion>,
+) -> Result<BackupResults> {
     Ok(
         futures::future::join_all(requested_regions.into_iter().map(|requested| {
             let router = router.clone();
@@ -126,7 +126,7 @@ pub async fn collect_committed_log_export_states(
 pub async fn set_export_enabled(
     raft: &rfengine::RfEngine,
     router: RaftRouter,
-    regions: &[CommittedLogBackupRegion],
+    regions: &[BackupRegion],
     enabled: bool,
 ) -> Vec<(u64, std::result::Result<(), errorpb::Error>)> {
     let region_peers = raft.get_region_peer_map();

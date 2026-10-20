@@ -15,7 +15,7 @@ use kvproto::{
 use pd_client::PdClient;
 use protobuf::Message;
 use rfenginepb::{
-    CommittedLogBackupResponse, RegionExport, RegionExportResult_oneof_result as ExportResult,
+    RaftGroupBackupResponse, RegionExport, RegionExportResult_oneof_result as ExportResult,
 };
 use rfstore::store::raft_group_backup::exporting;
 use slog_global::{info, warn};
@@ -88,7 +88,7 @@ impl RangeOperation for BackupOperation {
                 &backup_request(context, regions),
             )
             .await?;
-            let mut response = CommittedLogBackupResponse::new();
+            let mut response = RaftGroupBackupResponse::new();
             response
                 .merge_from_bytes(&body)
                 .map_err(|err| Error::RangeRequestFailed(err.to_string()))?;
@@ -224,12 +224,12 @@ pub async fn set_export_enabled(
 fn control_request(
     context: &RequestContext,
     regions: &[metapb::Region],
-) -> exporting::CommittedLogControlRequest {
-    exporting::CommittedLogControlRequest {
+) -> exporting::ControlRequest {
+    exporting::ControlRequest {
         cluster_id: context.cluster_id,
         regions: regions
             .iter()
-            .map(exporting::CommittedLogBackupRegion::from_region)
+            .map(exporting::BackupRegion::from_region)
             .collect(),
     }
 }
@@ -237,12 +237,12 @@ fn control_request(
 fn backup_request(
     context: &RequestContext,
     regions: &[metapb::Region],
-) -> exporting::CommittedLogBackupRequest {
-    exporting::CommittedLogBackupRequest {
+) -> exporting::BackupRequest {
+    exporting::BackupRequest {
         cluster_id: context.cluster_id,
         regions: regions
             .iter()
-            .map(exporting::CommittedLogBackupRegion::from_region)
+            .map(exporting::BackupRegion::from_region)
             .collect(),
     }
 }

@@ -80,7 +80,7 @@ impl Replayer {
         let initial_snapshot_index = shard.get_write_sequence();
         let initial_snapshot_term = shard.get_property(TERM_KEY).unwrap().get_u64_le();
         let sequence = Progress::new(initial_snapshot_index, exported_index);
-        let stats = CommittedLogReplayStats::new(
+        let stats = ReplayStats::new(
             &region,
             store_id,
             initial_snapshot_index,
@@ -256,7 +256,7 @@ struct Applier {
     sequence: Progress,
     final_term: u64,
     bytes_at_last_flush: u64,
-    stats: Option<CommittedLogReplayStats>,
+    stats: Option<ReplayStats>,
 }
 
 impl Applier {
@@ -430,9 +430,6 @@ impl Applier {
     }
 }
 
-// TODO: CommittedLogReplaySequence is highly misleading, and CommittedLog is a
-// deprecated prefix. Correct the naming completely, leaving no aliases or other
-// remnants of the old names.
 struct Progress {
     consumed_index: u64,
     exported_index: u64,
@@ -501,7 +498,7 @@ fn should_replay_logical_change_set(change_set: &ChangeSet) -> kvengine::Result<
     Ok(false)
 }
 
-struct CommittedLogReplayStats {
+struct ReplayStats {
     span_id: u64,
     start: Instant,
     entry_count: usize,
@@ -509,7 +506,7 @@ struct CommittedLogReplayStats {
     completed: bool,
 }
 
-impl CommittedLogReplayStats {
+impl ReplayStats {
     fn new(
         region: &metapb::Region,
         store_id: u64,
@@ -557,7 +554,7 @@ impl CommittedLogReplayStats {
     }
 }
 
-impl Drop for CommittedLogReplayStats {
+impl Drop for ReplayStats {
     fn drop(&mut self) {
         if self.completed {
             return;

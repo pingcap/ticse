@@ -1119,8 +1119,8 @@ Recover handler overview.
   decrypted because of an encryption error, startup recovery defers the
   remaining work to live apply so the process can start and the affected region
   can enter encryption apply pause.
-- `CommittedLogReplayer` is a separate fail-closed path for native BR. It
-  accepts finite entry batches after initial_snapshot shards are loaded into
+- `raft_group_backup::replay::Replayer` is a separate fail-closed path for native
+  BR. It accepts finite entry batches after initial_snapshot shards are loaded into
   KVEngine, enforces gap-free per-Region index order, replays only logical
   changes, and owns the replay-side shard metadata. At entry boundaries it
   flushes each 256 MiB of applied KV writes and each completed Region's tail,
@@ -1131,8 +1131,9 @@ Recover handler overview.
   snapshot before later entries mutate metadata. Source Region identity stays
   in this snapshot while apply uses synthetic peers. The native BR session owns
   each replayer exclusively, transferring it to a finite worker job and back.
-  `CommittedLogReplayPool` reuses one scratch `ApplyContext` per worker and joins
-  workers on drop; the session's caller owns admission and completion policy.
+  `raft_group_backup::replay::Pool` reuses one scratch `ApplyContext` per worker
+  and joins workers on drop; the session's caller owns admission and completion
+  policy.
 
 Blacklist handling.
 - `BlackList` can filter keyspaces, tables, or region ids.

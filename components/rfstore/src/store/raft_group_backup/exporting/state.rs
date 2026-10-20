@@ -14,7 +14,7 @@ use protobuf::{Message, ProtobufEnum};
 use rfenginepb::{FileDependency, InitialSnapshot, RegionExportState, RegionExportStateVersion};
 use tikv_util::{callback::Callback, error};
 
-use super::{CommittedLogBackupRegion, Control};
+use super::{BackupRegion, Control};
 use crate::{
     Result,
     store::{
@@ -114,7 +114,7 @@ impl PeerContext {
         &mut self,
         peer: &Peer,
         ctx: &mut RaftContext,
-        requested: CommittedLogBackupRegion,
+        requested: BackupRegion,
         callback: Callback<Result<rfenginepb::RegionExport>>,
     ) {
         let raft = ctx.global.engines.raft.clone();
@@ -623,7 +623,7 @@ mod tests {
         peer: &Peer,
         ctx: &mut RaftContext,
         export: &mut PeerContext,
-        requested: CommittedLogBackupRegion,
+        requested: BackupRegion,
     ) -> mpsc::Receiver<Result<rfenginepb::RegionExport>> {
         let (tx, rx) = mpsc::channel();
         export.request_log_export(
@@ -725,7 +725,7 @@ mod tests {
         region.end_key = tikv_util::codec::bytes::encode_bytes(b"snapshot-z");
         let (peer, mut ctx, _dir) = new_test_peer_env(&region, None);
         let mut export = PeerContext::default();
-        let requested = CommittedLogBackupRegion::from_region(&region);
+        let requested = BackupRegion::from_region(&region);
         let reply = request_export(&peer.peer, &mut ctx, &mut export, requested.clone());
 
         // The reply's identity comes from the selected snapshot, not the live Peer.

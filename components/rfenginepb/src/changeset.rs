@@ -6006,7 +6006,7 @@ impl ::protobuf::reflect::ProtobufValue for RaftEntrySegment {
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct CommittedLogBackupMeta {
+pub struct RaftGroupBackupMeta {
     // message fields
     pub cluster_id: u64,
     pub backup_ts: u64,
@@ -6016,14 +6016,14 @@ pub struct CommittedLogBackupMeta {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a CommittedLogBackupMeta {
-    fn default() -> &'a CommittedLogBackupMeta {
-        <CommittedLogBackupMeta as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftGroupBackupMeta {
+    fn default() -> &'a RaftGroupBackupMeta {
+        <RaftGroupBackupMeta as ::protobuf::Message>::default_instance()
     }
 }
 
-impl CommittedLogBackupMeta {
-    pub fn new() -> CommittedLogBackupMeta {
+impl RaftGroupBackupMeta {
+    pub fn new() -> RaftGroupBackupMeta {
         ::std::default::Default::default()
     }
 
@@ -6083,7 +6083,7 @@ impl CommittedLogBackupMeta {
     }
 }
 
-impl ::protobuf::Message for CommittedLogBackupMeta {
+impl ::protobuf::Message for RaftGroupBackupMeta {
     fn is_initialized(&self) -> bool {
         for v in &self.regions {
             if !v.is_initialized() {
@@ -6183,8 +6183,8 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
         Self::descriptor_static()
     }
 
-    fn new() -> CommittedLogBackupMeta {
-        CommittedLogBackupMeta::new()
+    fn new() -> RaftGroupBackupMeta {
+        RaftGroupBackupMeta::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -6197,21 +6197,21 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "cluster_id",
-                    |m: &CommittedLogBackupMeta| { &m.cluster_id },
-                    |m: &mut CommittedLogBackupMeta| { &mut m.cluster_id },
+                    |m: &RaftGroupBackupMeta| { &m.cluster_id },
+                    |m: &mut RaftGroupBackupMeta| { &mut m.cluster_id },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_simple_field_accessor::<_, ::protobuf::types::ProtobufTypeUint64>(
                     "backup_ts",
-                    |m: &CommittedLogBackupMeta| { &m.backup_ts },
-                    |m: &mut CommittedLogBackupMeta| { &mut m.backup_ts },
+                    |m: &RaftGroupBackupMeta| { &m.backup_ts },
+                    |m: &mut RaftGroupBackupMeta| { &mut m.backup_ts },
                 ));
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExport>>(
                     "regions",
-                    |m: &CommittedLogBackupMeta| { &m.regions },
-                    |m: &mut CommittedLogBackupMeta| { &mut m.regions },
+                    |m: &RaftGroupBackupMeta| { &m.regions },
+                    |m: &mut RaftGroupBackupMeta| { &mut m.regions },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<CommittedLogBackupMeta>(
-                    "CommittedLogBackupMeta",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftGroupBackupMeta>(
+                    "RaftGroupBackupMeta",
                     fields,
                     file_descriptor_proto()
                 )
@@ -6219,18 +6219,18 @@ impl ::protobuf::Message for CommittedLogBackupMeta {
         }
     }
 
-    fn default_instance() -> &'static CommittedLogBackupMeta {
-        static mut instance: ::protobuf::lazy::Lazy<CommittedLogBackupMeta> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftGroupBackupMeta {
+        static mut instance: ::protobuf::lazy::Lazy<RaftGroupBackupMeta> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const CommittedLogBackupMeta,
+            ptr: 0 as *const RaftGroupBackupMeta,
         };
         unsafe {
-            instance.get(CommittedLogBackupMeta::new)
+            instance.get(RaftGroupBackupMeta::new)
         }
     }
 }
 
-impl ::protobuf::Clear for CommittedLogBackupMeta {
+impl ::protobuf::Clear for RaftGroupBackupMeta {
     fn clear(&mut self) {
         self.cluster_id = 0;
         self.backup_ts = 0;
@@ -6239,7 +6239,7 @@ impl ::protobuf::Clear for CommittedLogBackupMeta {
     }
 }
 
-impl ::protobuf::PbPrint for CommittedLogBackupMeta {
+impl ::protobuf::PbPrint for RaftGroupBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -6253,7 +6253,7 @@ impl ::protobuf::PbPrint for CommittedLogBackupMeta {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for CommittedLogBackupMeta {
+impl ::std::fmt::Debug for RaftGroupBackupMeta {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -6264,14 +6264,14 @@ impl ::std::fmt::Debug for CommittedLogBackupMeta {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for CommittedLogBackupMeta {
+impl ::protobuf::reflect::ProtobufValue for RaftGroupBackupMeta {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
 }
 
 #[derive(PartialEq,Clone,Default)]
-pub struct CommittedLogBackupResponse {
+pub struct RaftGroupBackupResponse {
     // message fields
     pub results: ::protobuf::RepeatedField<RegionExportResult>,
     // special fields
@@ -6279,14 +6279,14 @@ pub struct CommittedLogBackupResponse {
     pub cached_size: ::protobuf::CachedSize,
 }
 
-impl<'a> ::std::default::Default for &'a CommittedLogBackupResponse {
-    fn default() -> &'a CommittedLogBackupResponse {
-        <CommittedLogBackupResponse as ::protobuf::Message>::default_instance()
+impl<'a> ::std::default::Default for &'a RaftGroupBackupResponse {
+    fn default() -> &'a RaftGroupBackupResponse {
+        <RaftGroupBackupResponse as ::protobuf::Message>::default_instance()
     }
 }
 
-impl CommittedLogBackupResponse {
-    pub fn new() -> CommittedLogBackupResponse {
+impl RaftGroupBackupResponse {
+    pub fn new() -> RaftGroupBackupResponse {
         ::std::default::Default::default()
     }
 
@@ -6316,7 +6316,7 @@ impl CommittedLogBackupResponse {
     }
 }
 
-impl ::protobuf::Message for CommittedLogBackupResponse {
+impl ::protobuf::Message for RaftGroupBackupResponse {
     fn is_initialized(&self) -> bool {
         for v in &self.results {
             if !v.is_initialized() {
@@ -6390,8 +6390,8 @@ impl ::protobuf::Message for CommittedLogBackupResponse {
         Self::descriptor_static()
     }
 
-    fn new() -> CommittedLogBackupResponse {
-        CommittedLogBackupResponse::new()
+    fn new() -> RaftGroupBackupResponse {
+        RaftGroupBackupResponse::new()
     }
 
     fn descriptor_static() -> &'static ::protobuf::reflect::MessageDescriptor {
@@ -6404,11 +6404,11 @@ impl ::protobuf::Message for CommittedLogBackupResponse {
                 let mut fields = ::std::vec::Vec::new();
                 fields.push(::protobuf::reflect::accessor::make_repeated_field_accessor::<_, ::protobuf::types::ProtobufTypeMessage<RegionExportResult>>(
                     "results",
-                    |m: &CommittedLogBackupResponse| { &m.results },
-                    |m: &mut CommittedLogBackupResponse| { &mut m.results },
+                    |m: &RaftGroupBackupResponse| { &m.results },
+                    |m: &mut RaftGroupBackupResponse| { &mut m.results },
                 ));
-                ::protobuf::reflect::MessageDescriptor::new::<CommittedLogBackupResponse>(
-                    "CommittedLogBackupResponse",
+                ::protobuf::reflect::MessageDescriptor::new::<RaftGroupBackupResponse>(
+                    "RaftGroupBackupResponse",
                     fields,
                     file_descriptor_proto()
                 )
@@ -6416,25 +6416,25 @@ impl ::protobuf::Message for CommittedLogBackupResponse {
         }
     }
 
-    fn default_instance() -> &'static CommittedLogBackupResponse {
-        static mut instance: ::protobuf::lazy::Lazy<CommittedLogBackupResponse> = ::protobuf::lazy::Lazy {
+    fn default_instance() -> &'static RaftGroupBackupResponse {
+        static mut instance: ::protobuf::lazy::Lazy<RaftGroupBackupResponse> = ::protobuf::lazy::Lazy {
             lock: ::protobuf::lazy::ONCE_INIT,
-            ptr: 0 as *const CommittedLogBackupResponse,
+            ptr: 0 as *const RaftGroupBackupResponse,
         };
         unsafe {
-            instance.get(CommittedLogBackupResponse::new)
+            instance.get(RaftGroupBackupResponse::new)
         }
     }
 }
 
-impl ::protobuf::Clear for CommittedLogBackupResponse {
+impl ::protobuf::Clear for RaftGroupBackupResponse {
     fn clear(&mut self) {
         self.results.clear();
         self.unknown_fields.clear();
     }
 }
 
-impl ::protobuf::PbPrint for CommittedLogBackupResponse {
+impl ::protobuf::PbPrint for RaftGroupBackupResponse {
     #[allow(unused_variables)]
     fn fmt(&self, name: &str, buf: &mut ::std::string::String) {
         ::protobuf::push_message_start(name, buf);
@@ -6446,7 +6446,7 @@ impl ::protobuf::PbPrint for CommittedLogBackupResponse {
         buf.push('}');
     }
 }
-impl ::std::fmt::Debug for CommittedLogBackupResponse {
+impl ::std::fmt::Debug for RaftGroupBackupResponse {
     #[allow(unused_variables)]
     fn fmt(&self, f: &mut ::std::fmt::Formatter) -> ::std::fmt::Result {
         let mut s = ::std::string::String::new();
@@ -6455,7 +6455,7 @@ impl ::std::fmt::Debug for CommittedLogBackupResponse {
     }
 }
 
-impl ::protobuf::reflect::ProtobufValue for CommittedLogBackupResponse {
+impl ::protobuf::reflect::ProtobufValue for RaftGroupBackupResponse {
     fn as_ref(&self) -> ::protobuf::reflect::ProtobufValueRef<'_> {
         ::protobuf::reflect::ProtobufValueRef::Message(self)
     }
@@ -7307,19 +7307,19 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \x12(\n\x07entries\x18\x03\x20\x03(\x0b2\x15.rfpb.RaftEntryRecordB\0\x12\
     \x12\n\x08checksum\x18\x04\x20\x01(\rB\0\x12\x14\n\ncluster_id\x18\x05\
     \x20\x01(\x04B\0\x122\n\x0csegment_data\x18\x06\x20\x03(\x0b2\x1a.rfpb.R\
-    aftEntrySegmentDataB\0:\0\"l\n\x16CommittedLogBackupMeta\x12\x14\n\nclus\
-    ter_id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04\
-    B\0\x12%\n\x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.RegionExportB\0:\0\
-    \"K\n\x1aCommittedLogBackupResponse\x12+\n\x07results\x18\x01\x20\x03(\
-    \x0b2\x18.rfpb.RegionExportResultB\0:\0\"p\n\x12RegionExportResult\x12\
-    \x13\n\tregion_id\x18\x01\x20\x01(\x04B\0\x12&\n\x06export\x18\x02\x20\
-    \x01(\x0b2\x12.rfpb.RegionExportH\0B\0\x12\x11\n\x05error\x18\x05\x20\
-    \x01(\x0cH\0B\0B\x08\n\x06result:\0\"\x90\x01\n\x0cRegionExport\x12\x13\
-    \n\tregion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\
-    \x20\x01(\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\
-    \x07end_key\x18\x04\x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\x20\x01(\x0b\
-    2\x17.rfpb.RegionExportStateB\0:\0*5\n\x18RegionExportStateVersion\x12\
-    \x0f\n\x0bUnspecified\x10\0\x12\x06\n\x02V1\x10\x01\x1a\0B\0b\x06proto3\
+    aftEntrySegmentDataB\0:\0\"i\n\x13RaftGroupBackupMeta\x12\x14\n\ncluster\
+    _id\x18\x01\x20\x01(\x04B\0\x12\x13\n\tbackup_ts\x18\x02\x20\x01(\x04B\0\
+    \x12%\n\x07regions\x18\x03\x20\x03(\x0b2\x12.rfpb.RegionExportB\0:\0\"H\
+    \n\x17RaftGroupBackupResponse\x12+\n\x07results\x18\x01\x20\x03(\x0b2\
+    \x18.rfpb.RegionExportResultB\0:\0\"p\n\x12RegionExportResult\x12\x13\n\
+    \tregion_id\x18\x01\x20\x01(\x04B\0\x12&\n\x06export\x18\x02\x20\x01(\
+    \x0b2\x12.rfpb.RegionExportH\0B\0\x12\x11\n\x05error\x18\x05\x20\x01(\
+    \x0cH\0B\0B\x08\n\x06result:\0\"\x90\x01\n\x0cRegionExport\x12\x13\n\tre\
+    gion_id\x18\x01\x20\x01(\x04B\0\x12\x17\n\repoch_version\x18\x02\x20\x01\
+    (\x04B\0\x12\x13\n\tstart_key\x18\x03\x20\x01(\x0cB\0\x12\x11\n\x07end_k\
+    ey\x18\x04\x20\x01(\x0cB\0\x12(\n\x05state\x18\x05\x20\x01(\x0b2\x17.rfp\
+    b.RegionExportStateB\0:\0*5\n\x18RegionExportStateVersion\x12\x0f\n\x0bU\
+    nspecified\x10\0\x12\x06\n\x02V1\x10\x01\x1a\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {

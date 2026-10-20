@@ -44,14 +44,14 @@ pub struct InstantBackupResult {
 }
 
 #[derive(Debug)]
-pub struct CommittedLogBackupResult {
+pub struct RaftGroupBackupResult {
     pub backup_name: String,
 }
 
 #[derive(Clone)]
 enum BackupOutput {
     Normal(Arc<InstantBackupResult>),
-    CommittedLog(Arc<CommittedLogBackupResult>),
+    CommittedLog(Arc<RaftGroupBackupResult>),
 }
 
 impl BackupOutput {
@@ -62,7 +62,7 @@ impl BackupOutput {
         }
     }
 
-    fn into_committed_log(self) -> Arc<CommittedLogBackupResult> {
+    fn into_committed_log(self) -> Arc<RaftGroupBackupResult> {
         match self {
             Self::CommittedLog(result) => result,
             Self::Normal(_) => unreachable!("normal result for committed-log backup"),
@@ -197,7 +197,7 @@ impl BackupWorker {
     pub async fn instant_committed_log_backup(
         &self,
         keyspace_id: u32,
-    ) -> Result<Arc<CommittedLogBackupResult>> {
+    ) -> Result<Arc<RaftGroupBackupResult>> {
         self.request_backup(InstantBackupType::CommittedLog { keyspace_id })
             .await
             .map(BackupOutput::into_committed_log)
@@ -236,7 +236,7 @@ impl BackupWorker {
         &self,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> Result<Arc<CommittedLogBackupResult>> {
+    ) -> Result<Arc<RaftGroupBackupResult>> {
         self.backup_with_retry(InstantBackupType::CommittedLog { keyspace_id }, timeout)
             .await
             .map(BackupOutput::into_committed_log)
@@ -551,7 +551,7 @@ impl BackupRunner {
                     CompletedBackup::CommittedLog { path, keyspace_id } => {
                         info!("committed-log backup succeeded"; "path" => ?path);
                         self.last_committed_log_backup_ts = backup_ts;
-                        BackupOutput::CommittedLog(Arc::new(CommittedLogBackupResult {
+                        BackupOutput::CommittedLog(Arc::new(RaftGroupBackupResult {
                             backup_name: raft_group_backup::backup_name(backup_ts, keyspace_id),
                         }))
                     }
