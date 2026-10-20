@@ -33,6 +33,31 @@ const LARGE_BODY_SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PENDING_BATCH_RESPONSES: usize = 16;
 const MAX_PENDING_BATCH_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
+// Bind every logical response to the outer send/admission span. The grpcio
+// encode span is nested inside the synchronous send call on the same thread.
+fn trace_batch_response(
+    response: &BatchCommandsResponse,
+    begin: &'static str,
+    end: &'static str,
+    binding: &'static str,
+) -> Option<grpcio::diagnostics::Span> {
+    if !grpcio::diagnostics::enabled() {
+        return None;
+    }
+    let diagnostic = grpcio::diagnostics::Request::current();
+    let mut span = grpcio::diagnostics::Span::new(begin, end, diagnostic.call);
+    span.set_value(response.get_request_ids().len() as u64);
+    for id in response.get_request_ids() {
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            call: diagnostic.call,
+            request: *id,
+            operation: span.operation_id(),
+            ..grpcio::diagnostics::Event::new(binding)
+        });
+    }
+    Some(span)
+}
+
 /// Holds large-body admission through send completion, with a bounded wait.
 struct PendingSend {
     _permit: RpcSerdePermit,
@@ -95,7 +120,15 @@ impl<T: Message> LimitedUnarySink<T> {
                 let size = u64::from(response.compute_size());
                 limiter.observe_body_size(size, self.keyspace_id, RpcBodyKind::GrpcResponse);
                 if self.limit_response {
-                    limiter.acquire(size, self.keyspace_id).await
+                    let mut span = grpcio::diagnostics::Span::new(
+                        "rpc_response_admission_begin",
+                        "rpc_response_admission_end",
+                        grpcio::diagnostics::Request::current().call,
+                    );
+                    span.set_value(size);
+                    let permit = limiter.acquire(size, self.keyspace_id).await;
+                    drop(span);
+                    permit
                 } else {
                     None
                 }
@@ -132,6 +165,7 @@ pub(super) struct LimitedBatchSink {
     pending: Option<(BatchCommandsResponse, WriteFlags)>,
     acquire: Option<BoxFuture<'static, Option<RpcSerdePermit>>>,
     sending: Option<PendingSend>,
+    send_trace: Option<grpcio::diagnostics::Span>,
 }
 
 impl LimitedBatchSink {
@@ -154,6 +188,7 @@ impl LimitedBatchSink {
             pending: None,
             acquire: None,
             sending: None,
+            send_trace: None,
         }
     }
 
@@ -225,11 +260,18 @@ impl LimitedBatchSink {
                 return Ok(());
             };
             self.sending = permit.map(PendingSend::new);
+            self.send_trace = trace_batch_response(
+                &response,
+                "rpc_response_send_begin",
+                "rpc_response_send_end",
+                "rpc_response_send_bind",
+            );
             if let Err(err) = self
                 .sink
                 .start_send_unpin((response, WriteFlags::default().buffer_hint(false)))
             {
                 self.sending = None;
+                self.send_trace = None;
                 return Err(err);
             }
             // No other task writes this sink. Flushing also holds admission
@@ -253,9 +295,20 @@ impl LimitedBatchSink {
             return None;
         }
         let limiter = limiter.clone();
+        let span = trace_batch_response(
+            response,
+            "rpc_response_admission_begin",
+            "rpc_response_admission_end",
+            "rpc_response_admission_bind",
+        );
         Some((
             size,
-            async move { limiter.acquire(size, keyspace_id).await }.boxed(),
+            async move {
+                let permit = limiter.acquire(size, keyspace_id).await;
+                drop(span);
+                permit
+            }
+            .boxed(),
         ))
     }
 
@@ -273,6 +326,9 @@ impl LimitedBatchSink {
             }
         };
         self.sending = None;
+        if result.is_err() {
+            self.send_trace = None;
+        }
         Poll::Ready(result)
     }
 
@@ -289,6 +345,12 @@ impl LimitedBatchSink {
         };
         self.acquire = None;
         let mut item = self.pending.take().unwrap();
+        self.send_trace = trace_batch_response(
+            &item.0,
+            "rpc_response_send_begin",
+            "rpc_response_send_end",
+            "rpc_response_send_bind",
+        );
         if let Some(permit) = permit {
             // Flush every admitted message, including under enhanced batching,
             // so a buffered message cannot hold the last permit indefinitely.
@@ -297,6 +359,7 @@ impl LimitedBatchSink {
         }
         if let Err(err) = Pin::new(&mut self.sink).start_send(item) {
             self.sending = None;
+            self.send_trace = None;
             return Poll::Ready(Err(err));
         }
         self.poll_sending(cx)
@@ -323,7 +386,9 @@ impl Sink<(BatchCommandsResponse, WriteFlags)> for LimitedBatchSink {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {
         ready!(self.poll_pending(cx))?;
-        Pin::new(&mut self.sink).poll_flush(cx)
+        let result = ready!(Pin::new(&mut self.sink).poll_flush(cx));
+        self.send_trace = None;
+        Poll::Ready(result)
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<grpcio::Result<()>> {

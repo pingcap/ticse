@@ -786,6 +786,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            value: get_tls_tracker_token().diagnostic_id(),
+            value2: cmd.ts().into_inner(),
+            ..grpcio::diagnostics::Event::new("scheduler_received")
+        });
         txn_debug!(
             trace_event::types::Category::ReqResp,
             "Scheduler::run_cmd";
@@ -892,7 +897,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .inner
             .latches
             .release(&lock, cid, keep_latches_for_next_cmd);
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            value: cid,
+            value2: wakeup_list.len() as u64,
+            ..grpcio::diagnostics::Event::new("scheduler_latches_released")
+        });
         for w in wakeup_list {
+            grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                value: cid,
+                value2: w.cid,
+                ..grpcio::diagnostics::Event::new("scheduler_latch_wake")
+            });
             if w.in_waiting_list {
                 self.try_to_wake_up(w.cid);
             } else {
@@ -945,6 +960,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         tctx.lock.set_region_id_start_ts(region_id, ts);
 
         if self.inner.latches.acquire(&mut tctx.lock, cid) {
+            grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                value: tracker.diagnostic_id(),
+                value2: cid,
+                ..grpcio::diagnostics::Event::new("scheduler_latches_acquired")
+            });
             fail_point!("txn_scheduler_acquire_success");
             tctx.on_schedule();
             let task = tctx.task.take().unwrap();
@@ -953,6 +973,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
         let task = tctx.task.as_ref().unwrap();
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            value: tracker.diagnostic_id(),
+            value2: cid,
+            ..grpcio::diagnostics::Event::new("scheduler_latch_wait")
+        });
         let deadline = task.cmd.deadline();
         let cmd_ctx = task.cmd.ctx().clone();
         self.fail_fast_or_check_deadline(cid, tag, cmd_ctx, deadline);
@@ -1020,6 +1045,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn try_to_wake_up(&self, cid: u64) {
         match self.inner.acquire_lock_on_wakeup(cid) {
             Ok(Some(task)) => {
+                grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                    value: task.tracker.diagnostic_id(),
+                    value2: cid,
+                    ..grpcio::diagnostics::Event::new("scheduler_latches_acquired")
+                });
                 fail_point!("txn_scheduler_try_to_wake_up");
                 self.execute(task);
             }
@@ -1122,6 +1152,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     /// Executes the task in the sched pool.
     fn execute(&self, mut task: Task) {
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            value: task.tracker.diagnostic_id(),
+            value2: task.cid,
+            ..grpcio::diagnostics::Event::new("scheduler_enqueued")
+        });
         set_tls_tracker_token(task.tracker);
         set_tls_trace_ctx(task.trace_ctx.clone());
         txn_debug!(
@@ -1136,6 +1171,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let tag = task.cmd.tag();
         self.try_spawn(TrackedFuture::new(
             async move {
+                grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                    value: task.tracker.diagnostic_id(),
+                    value2: task.cid,
+                    ..grpcio::diagnostics::Event::new("scheduler_started")
+                });
                 fail_point!("scheduler_start_execute");
                 if sched.check_task_deadline_exceeded(&task) {
                     return;
@@ -1162,6 +1202,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     .await
                 {
                     Ok(snapshot) => {
+                        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                            value: task.tracker.diagnostic_id(),
+                            value2: task.cid,
+                            ..grpcio::diagnostics::Event::new("scheduler_snapshot_ready")
+                        });
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
                         let term = snapshot.ext().get_term();
                         let extra_op = snapshot.ext().get_txn_extra_op();
@@ -2184,6 +2229,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
                 WriteEvent::Proposed => {
+                    grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                        value: cid,
+                        ..grpcio::diagnostics::Event::new("scheduler_write_proposed")
+                    });
                     let early_return = (|| {
                         fail_point!("before_pipelined_write_finish", |_| false);
                         true
@@ -2210,6 +2259,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     }
                 }
                 WriteEvent::Finished(res) => {
+                    grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                        value: cid,
+                        value2: u64::from(res.is_ok()),
+                        ..grpcio::diagnostics::Event::new("scheduler_write_finished")
+                    });
                     fail_point!("scheduler_async_write_finish");
                     let ok = res.is_ok();
 

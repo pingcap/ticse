@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, Wake, Waker},
     time::{Duration, Instant},
 };
 
@@ -133,6 +133,11 @@ impl FairRpcPool {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let trace = RpcTaskTrace {
+            request: grpcio::diagnostics::Request::current(),
+            task_id,
+            keyspace_id,
+        };
         self.queue.maintain_queue_if_needed();
         self.metrics.clear_inactive_keyspace_metrics_if_needed();
         let metrics = KeyspaceTaskObserver::new(self.metrics.get_keyspace_metrics(keyspace_id));
@@ -157,7 +162,9 @@ impl FairRpcPool {
             future,
             recorder,
             metrics,
+            trace,
         };
+        trace.record("rpc_fair_enqueued", 0);
         match &self.executor {
             FairRpcExecutor::Independent(pool) => {
                 pool.spawn_with_extras(future, extras).unwrap();
@@ -178,6 +185,45 @@ struct FairRpcFuture<F> {
     future: F,
     recorder: KeyspaceFairnessRecorder,
     metrics: KeyspaceTaskObserver,
+    trace: RpcTaskTrace,
+}
+
+#[derive(Clone, Copy)]
+struct RpcTaskTrace {
+    request: grpcio::diagnostics::Request,
+    task_id: u64,
+    keyspace_id: u32,
+}
+
+impl RpcTaskTrace {
+    fn record(self, event: &'static str, value2: u64) {
+        grpcio::diagnostics::record(grpcio::diagnostics::Event {
+            call: self.request.call,
+            request: self.request.request,
+            operation: self.task_id,
+            value: u64::from(self.keyspace_id),
+            value2,
+            ..grpcio::diagnostics::Event::new(event)
+        });
+    }
+}
+
+// Observe readiness before forwarding the original executor's notification.
+// This wrapper neither polls nor reschedules the delegate.
+struct RpcTraceWake {
+    parent: Waker,
+    trace: RpcTaskTrace,
+}
+
+impl Wake for RpcTraceWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.trace.record("rpc_fair_wake", 0);
+        self.parent.wake_by_ref();
+    }
 }
 
 impl<F: Future> Future for FairRpcFuture<F> {
@@ -185,16 +231,29 @@ impl<F: Future> Future for FairRpcFuture<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
+        let _diagnostic_scope = this.trace.request.enter();
+        this.trace.record("rpc_fair_poll_begin", 0);
         let cpu_start = ThreadTime::now();
         let wall_start = Instant::now();
         this.metrics.on_poll_start();
         this.recorder.precharge();
-        let result = this.future.poll(cx);
+        let traced_waker = grpcio::diagnostics::enabled().then(|| {
+            Waker::from(Arc::new(RpcTraceWake {
+                parent: cx.waker().clone(),
+                trace: *this.trace,
+            }))
+        });
+        let result = match &traced_waker {
+            Some(waker) => this.future.poll(&mut Context::from_waker(waker)),
+            None => this.future.poll(cx),
+        };
         let cpu_time = cpu_start.elapsed();
         let wall_time = wall_start.elapsed();
         this.recorder.observe_poll(cpu_time, wall_time);
         this.metrics
             .on_poll_end(cpu_time, wall_time, result.is_ready());
+        this.trace
+            .record("rpc_fair_poll_end", u64::from(result.is_ready()));
         result
     }
 }
@@ -202,6 +261,7 @@ impl<F: Future> Future for FairRpcFuture<F> {
 /// The owned subset of gRPC context needed after moving a handler to YATP.
 #[derive(Clone)]
 pub(super) struct FairRpcContext {
+    diagnostic_call: u64,
     peer: String,
     forward_address: String,
     keyspace_id: u32,
@@ -224,6 +284,7 @@ impl FairRpcContext {
         response_use_fairness_pool: bool,
     ) -> Self {
         Self {
+            diagnostic_call: ctx.diagnostic_id(),
             peer: peer.to_owned(),
             forward_address: tikv::server::get_target_address(ctx).to_owned(),
             keyspace_id,
@@ -237,6 +298,11 @@ impl FairRpcContext {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let _scope = grpcio::diagnostics::Request {
+            call: self.diagnostic_call,
+            request: 0,
+        }
+        .enter();
         match &self.response_grpc {
             Some(executor) => executor.spawn(future),
             None => self.pool.spawn(self.response_keyspace_id, future),
@@ -247,6 +313,11 @@ impl FairRpcContext {
     where
         F: Future<Output = ()> + Send + 'static,
     {
+        let _scope = grpcio::diagnostics::Request {
+            call: self.diagnostic_call,
+            request: 0,
+        }
+        .enter();
         self.pool.spawn(self.keyspace_id, future);
     }
 
@@ -257,6 +328,11 @@ impl FairRpcContext {
         prepare: impl Future<Output = P> + Send + 'static,
         handler: impl FnOnce(&mut S, Self, P) + Send + 'static,
     ) {
+        let _scope = grpcio::diagnostics::Request {
+            call: self.diagnostic_call,
+            request: 0,
+        }
+        .enter();
         let pool = self.pool.clone();
         pool.spawn(self.keyspace_id, async move {
             let prepared = prepare.await;
@@ -296,6 +372,7 @@ impl BatchKeyspace {
 /// The pool is initialized lazily, including when an existing stream enables
 /// fairness after starting with both switches off.
 pub(super) struct BatchRpcContext {
+    diagnostic_call: u64,
     config: Arc<VersionTrack<Config>>,
     pool: Arc<dyn Fn() -> Arc<FairRpcPool> + Send + Sync>,
     request_keyspace: Arc<dyn Fn() -> Option<u32> + Send + Sync>,
@@ -313,6 +390,7 @@ impl BatchRpcContext {
         response_keyspace: Arc<BatchKeyspace>,
     ) -> Self {
         Self {
+            diagnostic_call: ctx.diagnostic_id(),
             config,
             pool,
             request_keyspace,
@@ -353,6 +431,11 @@ impl BatchRpcContext {
         future: BoxFuture<'static, ()>,
         task_id: u64,
     ) {
+        let _scope = grpcio::diagnostics::Request {
+            call: self.diagnostic_call,
+            request: 0,
+        }
+        .enter();
         let tracker = self
             .config
             .clone()
@@ -409,6 +492,11 @@ impl Future for BatchRpcTask {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
+        let _scope = grpcio::diagnostics::Request {
+            call: this.context.diagnostic_call,
+            request: 0,
+        }
+        .enter();
         if let Some(config) = this.tracker.any_new() {
             this.enabled = this.kind.enabled(&config);
         }
@@ -458,6 +546,29 @@ pub(super) enum RpcContext<'a> {
 }
 
 impl RpcContext<'_> {
+    /// Process-local call identity, preserved across the selected RPC executor.
+    pub fn diagnostic_id(&self) -> u64 {
+        match self {
+            Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) | Self::Batch(ctx, _) => {
+                ctx.diagnostic_id()
+            }
+            Self::Fair(ctx) => ctx.diagnostic_call,
+        }
+    }
+
+    /// Client-assigned stream identity used by the diagnostic TiDB image.
+    pub fn diagnostic_stream_id(&self) -> u64 {
+        let ctx = match self {
+            Self::Grpc(ctx) | Self::GrpcFairResponse(ctx, _) | Self::Batch(ctx, _) => ctx,
+            Self::Fair(_) => return 0,
+        };
+        ctx.request_headers()
+            .iter()
+            .find(|(key, _)| *key == "x-cq-trace-stream")
+            .and_then(|(_, value)| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
+    }
     /// Response fairness uses the decoded request's tenant rather than the
     /// peer cache used to dispatch decoding.
     pub fn with_response_keyspace(self, keyspace_id: u32, pool: Arc<FairRpcPool>) -> Self {
@@ -584,5 +695,76 @@ impl ForwardExecutor {
             Some(ctx) => ctx.spawn(future),
             None => client.spawn(future),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc as std_mpsc, time::Duration};
+
+    use futures::channel::oneshot;
+
+    use super::*;
+
+    #[test]
+    fn test_fair_rpc_preserves_call_identity_across_wakeup() {
+        let original = grpcio::diagnostics::Request::current();
+        let pool = FairRpcPool::new(1, &());
+        let (observed, observations) = std_mpsc::channel();
+        let (resume, suspended) = oneshot::channel();
+        {
+            let _scope = grpcio::diagnostics::Request {
+                call: 11,
+                request: 22,
+            }
+            .enter();
+            pool.spawn(3, async move {
+                observed
+                    .send(grpcio::diagnostics::Request::current())
+                    .unwrap();
+                suspended.await.unwrap();
+                observed
+                    .send(grpcio::diagnostics::Request::current())
+                    .unwrap();
+            });
+        }
+        let before = observations.recv_timeout(Duration::from_secs(5)).unwrap();
+        resume.send(()).unwrap();
+        let after = observations.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((before.call, before.request), (11, 22));
+        assert_eq!((after.call, after.request), (11, 22));
+        let restored = grpcio::diagnostics::Request::current();
+        assert_eq!(
+            (restored.call, restored.request),
+            (original.call, original.request)
+        );
+    }
+
+    #[test]
+    fn test_diagnostic_waker_forwards_each_notification() {
+        struct Parent(AtomicU64);
+        impl Wake for Parent {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let parent = Arc::new(Parent(AtomicU64::new(0)));
+        let waker = Waker::from(Arc::new(RpcTraceWake {
+            parent: Waker::from(parent.clone()),
+            trace: RpcTaskTrace {
+                request: grpcio::diagnostics::Request {
+                    call: 11,
+                    request: 22,
+                },
+                task_id: 33,
+                keyspace_id: 44,
+            },
+        }));
+        waker.wake_by_ref();
+        waker.wake();
+        assert_eq!(parent.0.load(Ordering::Relaxed), 2);
     }
 }

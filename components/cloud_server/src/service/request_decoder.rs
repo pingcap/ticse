@@ -127,10 +127,22 @@ fn batch_request_keyspace_id(request: &batch_commands_request::Request) -> u32 {
 /// Decode a request on the calling thread using the same protobuf reader as
 /// grpcio.
 fn deserialize_request<T: Message>(mut reader: MessageReader) -> grpcio::Result<T> {
-    let mut input = CodedInputStream::from_buffered_reader(&mut reader);
-    let mut request = T::new();
-    request.merge_from(&mut input)?;
-    Ok(request)
+    let mut event = grpcio::diagnostics::Event {
+        operation: reader.diagnostic_operation(),
+        value: reader.len() as u64,
+        ..grpcio::diagnostics::Event::new("rpc_decode_begin")
+    };
+    grpcio::diagnostics::record(event);
+    let result = (|| {
+        let mut input = CodedInputStream::from_buffered_reader(&mut reader);
+        let mut request = T::new();
+        request.merge_from(&mut input)?;
+        Ok(request)
+    })();
+    event.event = "rpc_decode_end";
+    event.value2 = u64::from(result.is_ok());
+    grpcio::diagnostics::record(event);
+    result
 }
 
 /// Hold admission only around protobuf decoding, including decode errors.
@@ -139,10 +151,19 @@ async fn deserialize_limited_request<T: Message>(
     limiter: Option<&Arc<RpcSerdeLimiter>>,
     keyspace_id: u32,
 ) -> grpcio::Result<T> {
+    let mut admission = grpcio::diagnostics::Event {
+        operation: reader.diagnostic_operation(),
+        value: reader.len() as u64,
+        value2: u64::from(keyspace_id),
+        ..grpcio::diagnostics::Event::new("rpc_request_admission_begin")
+    };
+    grpcio::diagnostics::record(admission);
     let permit = match limiter {
         Some(limiter) => limiter.acquire(reader.len() as u64, keyspace_id).await,
         None => None,
     };
+    admission.event = "rpc_request_admission_end";
+    grpcio::diagnostics::record(admission);
     let request = deserialize_request::<T>(reader);
     drop(permit);
     request
@@ -186,6 +207,11 @@ fn dispatch<S, H, Req>(
     Req: Message + Send + 'static,
     H: for<'a> FnOnce(&mut S, RpcContext<'a>, grpcio::Result<Req>) + Send + 'static,
 {
+    let _diagnostic_scope = grpcio::diagnostics::Request {
+        call: ctx.diagnostic_id(),
+        request: 0,
+    }
+    .enter();
     match fair_ctx {
         Some(ctx) => {
             let keyspace_id = ctx.keyspace_id();
@@ -625,6 +651,7 @@ where
                 async move {
                     let reader = reader?;
                     let size = reader.len() as u64;
+                    let operation = reader.diagnostic_operation();
                     // Match the tenant hint used by request scheduling. The
                     // first message may not have a known tenant yet.
                     let decode_keyspace_id = if request_use_fairness_pool {
@@ -646,6 +673,16 @@ where
                         .unwrap_or(0);
                     limiter.observe_body_size(size, id, RpcBodyKind::GrpcRequest);
                     let request = request?;
+                    if grpcio::diagnostics::enabled() {
+                        for id in request.get_request_ids() {
+                            grpcio::diagnostics::record(grpcio::diagnostics::Event {
+                                request: *id,
+                                operation,
+                                value: request.get_request_ids().len() as u64,
+                                ..grpcio::diagnostics::Event::new("rpc_decode_bind")
+                            });
+                        }
+                    }
                     keyspace.set(id);
                     if request_use_fairness_pool {
                         let previous = client_keyspaces.get(&peer);

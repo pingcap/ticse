@@ -111,6 +111,11 @@ impl ReqBatcher {
             RequestType::KvBatchGetCommand,
             req.get_version(),
         )));
+        grpcio::diagnostics::Request {
+            request: id,
+            ..grpcio::diagnostics::Request::current()
+        }
+        .record("tracker_bind", tracker.diagnostic_id(), 0);
         let key = GetBatchKey::new(&req, self.partition_by_region);
         let batch_size = self.batch_size;
         let batch = self
@@ -210,6 +215,7 @@ impl BatcherBuilder {
 
 pub struct GetCommandResponseConsumer {
     tx: Sender<MeasuredSingleResponse>,
+    diagnostic_call: u64,
 }
 
 impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponseConsumer {
@@ -220,6 +226,11 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
         begin: Instant,
         request_source: String,
     ) {
+        let diagnostic = grpcio::diagnostics::Request {
+            call: self.diagnostic_call,
+            request: id,
+        };
+        diagnostic.record("storage_ready", 0, 0);
         let mut resp = GetResponse::default();
         if let Some(err) = extract_region_error(&res) {
             resp.set_region_error(err);
@@ -251,6 +262,7 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
         let mesure =
             GrpcRequestDuration::new(begin, GrpcTypeKind::kv_batch_get_command, request_source);
         let task = MeasuredSingleResponse::new(id, res, mesure);
+        diagnostic.record("response_enqueue", 0, 0);
         if self.tx.send_with(task, WakePolicy::Immediately).is_err() {
             error!("KvService response batch commands fail");
         }
@@ -265,6 +277,11 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
         begin: Instant,
         request_source: String,
     ) {
+        let diagnostic = grpcio::diagnostics::Request {
+            call: self.diagnostic_call,
+            request: id,
+        };
+        diagnostic.record("storage_ready", 0, 0);
         let mut resp = RawGetResponse::default();
         if let Some(err) = extract_region_error(&res) {
             resp.set_region_error(err);
@@ -282,6 +299,7 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
         let mesure =
             GrpcRequestDuration::new(begin, GrpcTypeKind::raw_batch_get_command, request_source);
         let task = MeasuredSingleResponse::new(id, res, mesure);
+        diagnostic.record("response_enqueue", 0, 0);
         if self.tx.send_with(task, WakePolicy::Immediately).is_err() {
             error!("KvService response batch commands fail");
         }
@@ -297,6 +315,14 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     tx: Sender<MeasuredSingleResponse>,
     begin_instant: tikv_util::time::Instant,
 ) {
+    let diagnostic_call = grpcio::diagnostics::Request::current().call;
+    for id in &requests {
+        grpcio::diagnostics::Request {
+            call: diagnostic_call,
+            request: *id,
+        }
+        .record("storage_submit", 0, 0);
+    }
     REQUEST_BATCH_SIZE_HISTOGRAM_VEC
         .kv_get
         .observe(gets.len() as f64);
@@ -310,7 +336,10 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         gets,
         requests,
         trackers.clone(),
-        GetCommandResponseConsumer { tx: tx.clone() },
+        GetCommandResponseConsumer {
+            tx: tx.clone(),
+            diagnostic_call,
+        },
         begin_instant,
     );
     let f = async move {
