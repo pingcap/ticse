@@ -340,6 +340,7 @@ impl Runner {
             .handle()
             .clone()
             .spawn(async move {
+                // TODO: 这里处理好了并发吗？无论如何看起来有点怪。
                 while publication.strong_count() != 0 {
                     match publish_objects(&resources, &publication_data).await {
                         Ok(()) => {

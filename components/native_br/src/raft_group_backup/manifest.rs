@@ -13,10 +13,10 @@ use protobuf::Message;
 use rfenginepb::{RaftGroupBackupMeta, RegionExport};
 use slog_global::info;
 
-use super::{COMMITTED_LOG_BACKUP_DIR, committed_log_error};
+use super::COMMITTED_LOG_BACKUP_DIR;
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path_in},
-    error::{Error, Result},
+    error::{RaftGroupBackupError, Result},
     region_scan::keyspace_region_range,
 };
 
@@ -109,8 +109,8 @@ pub(crate) fn build_committed_log_backup_meta(
     let (keyspace_start, keyspace_end) = keyspace_region_range(keyspace_id);
     let selected =
         select_region_tree(candidates, &keyspace_start, &keyspace_end).ok_or_else(|| {
-            Error::BackupError(format!(
-                "committed raft log candidates do not completely cover keyspace {keyspace_id}"
+            RaftGroupBackupError::IncompleteBackup(format!(
+                "candidates do not completely cover keyspace {keyspace_id}"
             ))
         })?;
 
@@ -175,7 +175,10 @@ pub fn load_committed_log_backup_meta(
 pub(super) fn decode_committed_log_backup_meta(data: &[u8]) -> Result<RaftGroupBackupMeta> {
     let mut meta = RaftGroupBackupMeta::new();
     meta.merge_from_bytes(data)
-        .map_err(|err| committed_log_error(format!("invalid manifest: {err}")))?;
+        .map_err(|source| RaftGroupBackupError::Decode {
+            context: "manifest".to_owned(),
+            source: Box::new(source),
+        })?;
     Ok(meta)
 }
 

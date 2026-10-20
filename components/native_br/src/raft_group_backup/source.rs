@@ -20,9 +20,9 @@ use rfstore::store::raft_group_backup::format::{
     segment_data_file_blocks,
 };
 
-use super::{committed_log_error, segment_id_from_object_key, segment_trace::SegmentObjectTrace};
+use super::{decode_error_source, segment_id_from_object_key, segment_trace::SegmentObjectTrace};
 use crate::{
-    error::{Error, Result},
+    error::{Error, RaftGroupBackupError, Result},
     metrics::NATIVE_BR_COMMITTED_LOG_SEGMENT_PHYSICAL_BYTES,
     restore_keyspace::ReportRestoreStepTrait,
 };
@@ -80,10 +80,15 @@ pub(super) struct ReplayInput(RaftEntrySegmentBlock);
 
 impl ReplayInput {
     /// Materializes Raft entries on the replay worker.
-    pub(super) fn decode(self) -> kvengine::Result<Vec<Entry>> {
-        self.0
-            .decode()
-            .map_err(|err| kvengine::Error::ErrOpen(err.to_string()))
+    pub(super) fn decode(self) -> Result<Vec<Entry>> {
+        let region_id = self.0.region_id;
+        self.0.decode().map_err(|source| {
+            RaftGroupBackupError::Decode {
+                context: format!("segment data for region {region_id}"),
+                source: decode_error_source(source),
+            }
+            .into()
+        })
     }
 }
 
@@ -165,7 +170,10 @@ impl SegmentDownloader {
             .map(|(&id, range)| (id, RegionReadOrder::new(range.start() - 1)))
             .collect();
         order_files(files, orders).map_ok(move |file| async move {
-            split_data_file(self.read_data_file(file).await?, self.cluster_id)
+            Ok(split_data_file(
+                self.read_data_file(file).await?,
+                self.cluster_id,
+            ))
         })
     }
 
@@ -180,13 +188,16 @@ impl SegmentDownloader {
         ));
         let data = self.read_object(key, GetObjectOptions::default()).await?;
         trace.download_finished(data.len());
-        let segment = decode_segment(&data)
-            .map_err(|err| committed_log_error(format!("invalid segment: {err}")))?;
+        let segment = decode_segment(&data).map_err(|source| RaftGroupBackupError::Decode {
+            context: format!("segment {segment_id}"),
+            source: decode_error_source(source),
+        })?;
         if segment.cluster_id != self.cluster_id {
-            return Err(committed_log_error(format!(
+            return Err(RaftGroupBackupError::InvalidArchive(format!(
                 "segment {segment_id} belongs to cluster {}, expected {}",
-                segment.cluster_id, self.cluster_id
-            )));
+                segment.cluster_id, self.cluster_id,
+            ))
+            .into());
         }
         Ok(DownloadedSegment {
             metadata: segment,
@@ -215,7 +226,10 @@ impl SegmentDownloader {
                     block.first_index.max(*target.start())..=block.last_index.min(*target.end());
                 let start = block.compressed_offset;
                 let end = start.checked_add(block.compressed_length).ok_or_else(|| {
-                    committed_log_error(format!("data file {} block range overflows", file.id))
+                    RaftGroupBackupError::InvalidArchive(format!(
+                        "data file {} block range overflows: offset {start}, length {}",
+                        file.id, block.compressed_length,
+                    ))
                 })?;
                 let mut selected_file = RaftEntrySegmentDataFile::new();
                 selected_file.id = file.id;
@@ -248,12 +262,12 @@ impl SegmentDownloader {
             .await?;
         let expected_length = read.range.end - read.range.start;
         if data.len() as u64 != expected_length {
-            return Err(committed_log_error(format!(
-                "segment data file {} range length mismatch: expected {}, got {}",
+            return Err(RaftGroupBackupError::InvalidArchive(format!(
+                "segment data file {} range length mismatch: expected {expected_length}, got {}",
                 read.file.id,
-                expected_length,
-                data.len()
-            )));
+                data.len(),
+            ))
+            .into());
         }
         trace.download_finished(data.len());
         Ok(DownloadedFile { read, data, trace })
@@ -363,10 +377,11 @@ impl RegionReadOrder {
         let Some((&first_index, _)) = self.pending.first_key_value() else {
             return Ok(());
         };
-        Err(committed_log_error(format!(
+        Err(RaftGroupBackupError::IncompleteBackup(format!(
             "Region {region_id} has an index hole: expected {}, next block starts at {first_index}",
             self.covered_index + 1,
-        )))
+        ))
+        .into())
     }
 }
 
@@ -399,7 +414,7 @@ struct DownloadedFile {
     trace: SegmentObjectTrace,
 }
 
-fn split_data_file(download: DownloadedFile, cluster_id: u64) -> Result<ReplayBatch> {
+fn split_data_file(download: DownloadedFile, cluster_id: u64) -> ReplayBatch {
     let FileRead {
         file,
         range,
@@ -411,10 +426,9 @@ fn split_data_file(download: DownloadedFile, cluster_id: u64) -> Result<ReplayBa
         .iter()
         .map(|block| block.region_id)
         .collect::<BTreeSet<_>>();
-    let blocks =
-        segment_data_file_blocks(download.data, &file, range.start, &region_ids, cluster_id)
-            .map_err(|err| {
-                committed_log_error(format!("invalid segment data file {}: {err}", file.id))
-            })?;
-    Ok(ReplayBatch::new(blocks, download.trace, segment_trace))
+    let blocks = segment_data_file_blocks(download.data, &file, range.start, &region_ids, cluster_id)
+            // Selection retains exactly one block, checks its offset addition,
+            // and verifies that the download has exactly that block's length.
+            .expect("selected block must fit its validated range download");
+    ReplayBatch::new(blocks, download.trace, segment_trace)
 }

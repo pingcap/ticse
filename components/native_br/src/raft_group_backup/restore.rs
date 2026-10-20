@@ -22,13 +22,13 @@ use tikv_util::defer;
 use tokio::runtime::Runtime;
 
 use super::{
-    COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
+    COMMITTED_LOG_SHARD_META_ENGINE_ID,
     manifest::load_committed_log_backup_meta,
     replay::ReplaySession,
     source::{ReplayBatch, SegmentDownloader},
 };
 use crate::{
-    error::{Error, Result},
+    error::{Error, RaftGroupBackupError, Result},
     limiter::ThroughputLimiter,
     region_scan::keyspace_region_range,
     restore::RestoreConfig,
@@ -120,13 +120,14 @@ pub fn restore_keyspace_from_committed_log(
         .iter()
         .map(|region| {
             rfstore::store::peer_storage::decode_snap_data(
-                // TODO: 这一步必须检查确认所有的 snapshot data 都已经到 exprted_index。
                 &region.get_state().get_initial_snapshot().snapshot_data,
             )
-            .map(|(_, snapshot)| snapshot)
-            .map_err(|err| committed_log_error(format!("invalid replay snapshot: {err}")))
+            // The session validates loaded snapshots and encodes every replay
+            // flush itself. replay_backup also checks final target coverage.
+            .expect("replay snapshot must retain a valid encoding")
+            .1
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     reporter.report_step(RestoreStep::ExtractBackupShards);
     let mut cluster = BackupCluster::of_snapshots(
         source_cluster_id,
@@ -201,12 +202,13 @@ fn replay_backup(
         for progress in session.regions() {
             let state = progress.export.get_state();
             if state.get_initial_snapshot().index < state.exported_index {
-                return Err(committed_log_error(format!(
-                    "Region {} is incomplete: expected index {}, exported index {}",
+                return Err(RaftGroupBackupError::IncompleteBackup(format!(
+                    "Region {} is incomplete: consumed index {}, snapshot index {}, exported index {}",
                     progress.export.region_id,
-                    progress.consumed_index + 1,
+                    progress.consumed_index,
+                    state.get_initial_snapshot().index,
                     state.exported_index,
-                )));
+                )).into());
             }
         }
         for export in backup_meta.regions.iter_mut() {
@@ -724,14 +726,20 @@ mod tests {
             let batch = first.await.unwrap();
             assert_eq!(batch.regions().collect::<Vec<_>>(), vec![701]);
             let error = files.try_next().await.err().unwrap();
-            assert!(error.to_string().contains("invalid segment"));
+            assert!(matches!(
+                error,
+                Error::RaftGroupBackup(RaftGroupBackupError::Decode { .. })
+            ));
 
             // A deferred block whose prefix never arrives must fail at EOF.
             let objects = vec![(450, env.dfs.file_key(450, FileType::RaftLogSegment))];
             let files = downloader.read_files(objects, 1);
             futures::pin_mut!(files);
             let error = files.try_next().await.err().unwrap();
-            assert!(error.to_string().contains("index hole: expected 6"));
+            assert!(matches!(
+                error,
+                Error::RaftGroupBackup(RaftGroupBackupError::IncompleteBackup(_))
+            ));
         });
     }
 
@@ -765,6 +773,9 @@ mod tests {
             panic!("replay waited for source after a worker failure");
         };
         let error = replay_test_regions(&[1], batches).unwrap_err();
-        assert!(error.to_string().contains("invalid segment data file 42"));
+        assert!(matches!(
+            error,
+            Error::RaftGroupBackup(RaftGroupBackupError::Decode { .. })
+        ));
     }
 }

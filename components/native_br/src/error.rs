@@ -42,6 +42,28 @@ impl PdMetaWatchCacheError {
     }
 }
 
+/// Raft-group backup failures classified by archive integrity, decoding, backup
+/// completeness, and replay API state. Messages retain diagnostic context;
+/// decode failures also retain the underlying source.
+#[derive(Debug, thiserror::Error)]
+pub enum RaftGroupBackupError {
+    /// Archive names, identities, metadata, or byte ranges violate the format.
+    #[error("invalid archive: {0}")]
+    InvalidArchive(String),
+    /// An archive decoder failed to parse or verify its input.
+    #[error("failed to decode {context}: {source}")]
+    Decode {
+        context: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    /// Region coverage or archived log coverage cannot satisfy the backup.
+    #[error("incomplete backup: {0}")]
+    IncompleteBackup(String),
+    /// A replay operation is incompatible with the session or Region state.
+    #[error("invalid replay state: {0}")]
+    InvalidReplayState(String),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Range request failed: {0}")]
@@ -116,6 +138,8 @@ pub enum Error {
     MvccError(#[from] tikv::storage::mvcc::Error),
     #[error("Backup error {0}")]
     BackupError(String),
+    #[error("raft group backup: {0}")]
+    RaftGroupBackup(#[from] RaftGroupBackupError),
     #[error("Backup error on stores {0:?}")]
     BackupErrorOnStores(Vec<Error>, Vec<kvproto::metapb::Store>),
     #[error("No snapshot available error {0}")]

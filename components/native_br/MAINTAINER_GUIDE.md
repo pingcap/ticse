@@ -583,10 +583,12 @@ loads the materialized snapshots into the keyspace pipeline
 - Recovery applies user writes, transaction-file references, ingest, and property
   changes. It skips Raft admin and physical layout records and fails closed on
   unexpected topology or encryption state.
-- Region blocks carry inclusive Raft index ranges alongside their byte offsets.
-  The decoder validates these endpoints against the records and verifies block
-  checksums and cluster identity. Replay skips duplicate prefixes and entries
-  beyond the target, rejects holes, and requires every target to be reached.
+- [`RaftGroupBackupError`](src/error.rs) variants must describe reusable failure
+  classes or a specific condition that a caller explicitly needs to identify.
+  Preserve diagnostic context and decode causes within those classes. Validation
+  and internal encoding establish invariants; restore still requires complete,
+  contiguous logs through each Region's target, allowing duplicate prefixes and
+  past-target data.
 - `BackupCluster::of_snapshots` consumes complete `ChangeSet` snapshots and
   derives synthetic Region metadata for lock resolution. Exported-log state
   stays in the replay adapter. Online snapshots retain their captured Region

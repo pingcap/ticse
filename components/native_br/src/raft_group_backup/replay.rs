@@ -16,11 +16,14 @@ use rfstore::store::{
 };
 
 use super::{
-    COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
+    COMMITTED_LOG_SHARD_META_ENGINE_ID, decode_error_source,
     manifest::region_export_matches_region,
     source::{ReplayBatch, ReplayInput},
 };
-use crate::{error::Result, restore_keyspace::SnapshotNoopRecovery};
+use crate::{
+    error::{Error, RaftGroupBackupError, Result},
+    restore_keyspace::SnapshotNoopRecovery,
+};
 
 /// Identifies one submission within a replay session.
 pub type BatchId = u64;
@@ -107,7 +110,10 @@ impl ReplaySession {
         for export in &exports {
             let id = export.region_id;
             if self.regions.contains_key(&id) || !region_ids.insert(id) {
-                return Err(committed_log_error(format!("duplicate region {id}")));
+                return Err(RaftGroupBackupError::InvalidReplayState(format!(
+                    "duplicate region {id}"
+                ))
+                .into());
             }
         }
         let batch_id = self.next_batch_id;
@@ -181,9 +187,10 @@ impl ReplaySession {
         self.ensure_healthy()?;
         for region_id in batch.regions() {
             if self.region(region_id).is_none() {
-                return Err(committed_log_error(format!(
-                    "batch contains unloaded region {region_id}",
-                )));
+                return Err(RaftGroupBackupError::InvalidReplayState(format!(
+                    "batch contains unloaded region {region_id}"
+                ))
+                .into());
             }
         }
         let batch_id = self.next_batch_id;
@@ -217,6 +224,9 @@ impl ReplaySession {
     /// immediately, even while other Regions or downloads remain pending.
     /// Cancelling this wait preserves all work and progress in the session.
     /// Call only when `pending_batches()` is nonzero.
+    ///
+    /// # Panics
+    /// Panics if a healthy session has no pending batches.
     pub async fn next_completed(&mut self) -> Result<BatchId> {
         self.ensure_healthy()?;
         loop {
@@ -224,9 +234,11 @@ impl ReplaySession {
                 self.batches.remove(&batch_id).unwrap();
                 return Ok(batch_id);
             }
-            let Some(completion) = self.tasks.next().await else {
-                return Err(committed_log_error("no replay batch awaiting completion"));
-            };
+            let completion = self
+                .tasks
+                .next()
+                .await
+                .expect("pending replay batch must have a task or a queued completion");
             let completion = match completion {
                 Ok(completion) => completion,
                 Err(err) => {
@@ -299,7 +311,10 @@ impl ReplaySession {
 
     fn ensure_healthy(&self) -> Result<()> {
         if self.failed {
-            return Err(committed_log_error("replay session has failed"));
+            return Err(RaftGroupBackupError::InvalidReplayState(
+                "replay session has failed".to_owned(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -318,8 +333,7 @@ impl ReplaySession {
         self.spawn(async move {
             let result = input
                 .decode()
-                .and_then(|entries| replayer.replay_entries(entries))
-                .map_err(crate::error::Error::from);
+                .and_then(|entries| replayer.replay_entries(entries).map_err(Error::from));
             Ok(ReplayCompletion::Applied {
                 region_id,
                 batch_id,
@@ -347,31 +361,34 @@ impl ReplaySession {
 
 fn validate_export(export: &RegionExport) -> Result<(metapb::Region, ShardMeta)> {
     let region_id = export.region_id;
-    if !export.has_state() {
-        return Err(committed_log_error(format!(
-            "region {region_id} has no export state"
-        )));
-    }
     let state = export.get_state();
     if !state.has_initial_snapshot() {
-        return Err(committed_log_error(format!(
+        return Err(RaftGroupBackupError::InvalidArchive(format!(
             "region {region_id} has no initial_snapshot"
-        )));
+        ))
+        .into());
     }
     let initial_snapshot = state.get_initial_snapshot();
-    let (region, change_set) = decode_snap_data(&initial_snapshot.snapshot_data)
-        .map_err(|err| committed_log_error(format!("invalid initial_snapshot: {err}")))?;
+    let (region, change_set) =
+        decode_snap_data(&initial_snapshot.snapshot_data).map_err(|source| {
+            RaftGroupBackupError::Decode {
+                context: format!("initial_snapshot for region {region_id}"),
+                source: decode_error_source(source),
+            }
+        })?;
     let mut meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
     if meta.data_sequence > initial_snapshot.index {
-        return Err(committed_log_error(format!(
-            "region {} snapshot index {} precedes data sequence {}",
-            region.id, initial_snapshot.index, meta.data_sequence,
-        )));
+        return Err(RaftGroupBackupError::InvalidArchive(format!(
+            "region {region_id} snapshot index {} precedes data sequence {}",
+            initial_snapshot.index, meta.data_sequence,
+        ))
+        .into());
     }
     if !region_export_matches_region(export, &region) {
-        return Err(committed_log_error(format!(
+        return Err(RaftGroupBackupError::InvalidArchive(format!(
             "region {region_id} has mismatched backup metadata"
-        )));
+        ))
+        .into());
     }
     // Initial snapshots are self-contained. Their source lineage is only needed
     // to reconstruct unflushed children and is outside this restore's input.

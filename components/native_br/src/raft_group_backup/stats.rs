@@ -17,10 +17,10 @@ use rfstore::store::{
 };
 
 use super::{
-    COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_SHARD_META_ENGINE_ID, committed_log_error,
+    COMMITTED_LOG_BACKUP_DIR, COMMITTED_LOG_SHARD_META_ENGINE_ID, decode_error_source,
     manifest::decode_committed_log_backup_meta, segment_id_from_object_key,
 };
-use crate::error::Result;
+use crate::error::{RaftGroupBackupError, Result};
 
 const LIST_PAGE_SIZE: u32 = 1_000;
 
@@ -74,8 +74,11 @@ impl ManifestInventory {
             };
             if self.initial_snapshots.insert(identity) {
                 let (_, change_set) =
-                    decode_snap_data(&initial_snapshot.snapshot_data).map_err(|err| {
-                        committed_log_error(format!("invalid initial_snapshot: {err}"))
+                    decode_snap_data(&initial_snapshot.snapshot_data).map_err(|source| {
+                        RaftGroupBackupError::Decode {
+                            context: format!("initial_snapshot for region {}", region.region_id),
+                            source: decode_error_source(source),
+                        }
                     })?;
                 let shard_meta = ShardMeta::new(COMMITTED_LOG_SHARD_META_ENGINE_ID, &change_set);
                 self.sst_ids.extend(
@@ -189,9 +192,11 @@ pub async fn collect_committed_log_storage_stats(
                     let data = dfs
                         .get_object(object.key.clone(), object.key, GetObjectOptions::default())
                         .await?;
-                    let segment = decode_segment(&data).map_err(|err| {
-                        committed_log_error(format!("invalid segment {segment_id}: {err}"))
-                    })?;
+                    let segment =
+                        decode_segment(&data).map_err(|source| RaftGroupBackupError::Decode {
+                            context: format!("segment {segment_id}"),
+                            source: decode_error_source(source),
+                        })?;
                     let referenced = segment
                         .segment_data
                         .iter()
