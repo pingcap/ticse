@@ -48,7 +48,10 @@ use super::filter::{FilterOpResult, FilterOpResults, FilterOperator};
 use crate::{
     WRITE_CF,
     dfs::FileType,
-    ia::{manager::IaManager, types::FileSegmentIdent},
+    ia::{
+        manager::{IaManager, PrefetchedSegment},
+        types::FileSegmentIdent,
+    },
     next_async, next_version_async,
     table::{
         self, InnerKey,
@@ -68,6 +71,8 @@ use crate::{
 
 pub const GLOBAL_COMMON_HANDLE_END: &[u8] = &[255];
 const PACK_CACHE_THRESHOLD: usize = 256 * 1024; // 256KB
+
+pub type ColumnarPrefetchResult = crate::table::Result<(Option<f64>, Vec<PrefetchedSegment>)>;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColumnarRuntimeStats {
@@ -1304,8 +1309,8 @@ pub trait ColumnarFilterReader: Send {
         _ia_mgr: &IaManager,
         _keyspace_id: u32,
         _timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
-        Ok(None)
+    ) -> ColumnarPrefetchResult {
+        Ok((None, Vec::new()))
     }
 
     // Try read block, return the number of rows read and whether the reader is
@@ -1455,20 +1460,37 @@ async fn prefetch_ia_remote_segments_by_idents(
     timeout: Duration,
     idents: Vec<FileSegmentIdent>,
     total_segments: usize,
-) -> crate::table::Result<Option<f64>> {
+) -> ColumnarPrefetchResult {
     if idents.is_empty() || total_segments == 0 {
         // No need to prefetch, return 1.0 cache hit.
-        return Ok(Some(1.0));
+        return Ok((Some(1.0), Vec::new()));
     }
 
+    let deadline = Deadline::from_now(timeout);
+    let mut segments = idents
+        .into_iter()
+        .map(|ident| (ident, FileType::Columnar))
+        .collect::<Vec<_>>();
+    segments.sort_unstable();
+    segments.dedup();
+    let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
+        .await
+        .map_err(|_| {
+            crate::table::Error::DeadlineExceeded(format!("{} reserve prefetch timeout", tag))
+        })?
+        .map_err(|err| crate::table::Error::Other(format!("reserve prefetch failed: {err:?}")))?
+    else {
+        return Ok((None, Vec::new()));
+    };
+    let mut reservations = reservations.into_iter();
     let _enter = ia_mgr.enter_runtime();
     let mut tasks = vec![];
-    let deadline = Deadline::from_now(timeout);
-    let prefetch_segments = idents.len();
-    for ident in idents {
+    let prefetch_segments = segments.len();
+    for (ident, ftype) in segments {
         let mgr = ia_mgr.clone();
+        let reservation = reservations.next();
         let task = async move {
-            mgr.prefetch_segment(ident, FileType::Columnar, keyspace_id, deadline, None, true)
+            mgr.prefetch_segment(ident, ftype, keyspace_id, deadline, None, true, reservation)
                 .await
         };
         tasks.push(tokio::spawn(task));
@@ -1480,12 +1502,17 @@ async fn prefetch_ia_remote_segments_by_idents(
             let res = res.map_err(|err| -> crate::table::Error {
                 crate::table::Error::Other(format!("{} prefetch segment failed: {:?}", tag, err))
             })?;
-            res.into_iter().collect::<crate::table::Result<()>>()?;
+            let retained = res
+                .into_iter()
+                .collect::<crate::table::Result<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             let cache_hit =
                 total_segments.saturating_sub(prefetch_segments) as f64 / total_segments as f64;
             info!("{} prefetch ia remote segments", tag;
                 "prefetch_segments" => prefetch_segments, "cache_hit" => cache_hit);
-            Ok(Some(cache_hit))
+            Ok((Some(cache_hit), retained))
         }
         Err(_) => Err(crate::table::Error::DeadlineExceeded(format!(
             "{} prefetch ia remote segments timeout",
@@ -1643,7 +1670,7 @@ impl ColumnarFilterReader for ColumnarMvccReader {
         ia_mgr: &IaManager,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> ColumnarPrefetchResult {
         let (idents, total_segments) = self.src.get_remote_segments()?;
         prefetch_ia_remote_segments_by_idents(
             tag,
@@ -4294,7 +4321,7 @@ impl ColumnarFilterReader for ColumnarPackCleanReader {
         ia_mgr: &IaManager,
         keyspace_id: u32,
         timeout: Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> ColumnarPrefetchResult {
         let (idents, total_segments) = self.get_remote_segments()?;
         prefetch_ia_remote_segments_by_idents(
             tag,

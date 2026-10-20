@@ -1492,13 +1492,13 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- A non-zero disk cap enables IA. A zero memory cap bypasses the small queue
-  through the existing main-queue promotion path; remote reads still use the
+- For disk stores, a non-zero disk cap enables IA. A zero memory cap bypasses
+  the small queue through main-queue promotion; remote reads still use the
   existing temporary-memory admission budget. Small-queue enablement is fixed
   at startup: online memory-cap updates cannot switch between zero and nonzero;
   changing this state requires a restart.
 - Remote loads use FIFO admission independently of queue capacity. Refilling a
-  tracked main entry schedules persistence. Ordinary cache hits only update
+  tracked disk-store main entry schedules persistence. Cache hits only update
   already-tracked entries, even if they arrive before admission or after
   eviction; admission and startup restoration own queue insertion. This avoids
   duplicate saves when a hit races the original admission.
@@ -1591,6 +1591,30 @@ Why:
   size before the full-file read starts. If the size lookup fails, the
   transition falls back to unbounded loading for that file instead of failing the
   whole reload.
+- Memory segments share the worker's usage counter through the last reader's
+  release; FIFO eviction alone may not free quota. Startup requires shared
+  capacity >= twice the static small-queue cap, so any admitted read can fit
+  its source and normalized copy. Retention leaves two configured segment sizes
+  of download headroom, capped at half the shared budget. In memory mode,
+  `memory-main-queue-cap` is first resolved against the process/container
+  memory limit and then clamped to
+  `min(configured-cap, retention_limit - mem-cap)`. Cacheable reads also
+  enforce the retention waterline against shared usage, including requests and
+  pinned backing. Demand may use the remaining shared budget with caching
+  bypassed.
+  Prefetch skips under pressure. Remote Copr async execution retries every 50 ms
+  while reads already holding loading locks and full quota finish; later reads
+  do not extend that batch. After a final reclaim, exhaustion aborts at the handler
+  boundary, releasing request guards and returning a retryable quota error
+  instead of returning an error into infallible SST iterators. Legacy synchronous
+  reads retain their quota wait. RSS pressure rejects new worker requests and
+  bypasses retention for downloads. Disk-backed managers ignore the RSS flag.
+- SST request prefetch reserves the whole missing batch before IO. Prefetch, handles
+  and mmap slices keep backing discoverable until release, despite FIFO eviction.
+  Eviction still invalidates mmap cache guards. Source/copy space and backing use the
+  shared counter; protected prefetch is capped at half its capacity by a separate
+  counter. Insufficient quota skips without waiting; cancellation and completion
+  release unused reservations and protection.
 - Stores a local "meta file" for quick access to table metadata.
 - IA futures polled directly by TiKV read or scheduler pools must remain
   executor-neutral because those pools can use either Tokio or Yatp. Use the

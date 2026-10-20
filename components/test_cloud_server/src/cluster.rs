@@ -1056,11 +1056,15 @@ impl ServerCluster {
                     restore_timeout_pd_control: ReadableDuration(opts.restore_timeout_pd_control),
                     ..Default::default()
                 },
+                ia_segment_store: opts.ia_segment_store,
                 ia: IaConfig {
                     segment_size: opts.ia_segment_size,
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
+                    // Test options predate the separate memory-mode cap; use
+                    // the legacy value for the selected backend.
+                    memory_main_queue_cap: opts.ia_disk_cap.into(),
                     table_meta_mtime_interval: ReadableDuration::secs(10),
                     ..Default::default()
                 },
@@ -1790,6 +1794,7 @@ pub struct TikvWorkerOptions {
     pub cop_block_cache_size: ReadableSize,
     pub register: bool,
 
+    pub ia_segment_store: cloud_worker::IaSegmentStore,
     pub ia_segment_size: i64,
     pub ia_freq_update_interval: Duration,
     pub ia_mem_cap: u64,
@@ -1817,6 +1822,7 @@ impl Default for TikvWorkerOptions {
             kv_target_file_size: ReadableSize::kb(16),
             cop_block_cache_size: ReadableSize::mb(8),
             register: true,
+            ia_segment_store: cloud_worker::IaSegmentStore::Disk,
             ia_segment_size: IA_SEGMENT_SIZE_DEF,
             ia_freq_update_interval: IA_FREQ_UPDATE_INTERVAL_DEF,
             ia_mem_cap: IA_MEM_CAP_DEF,

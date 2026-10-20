@@ -507,7 +507,7 @@ impl IaFile {
 
     async fn get_segment_handle(&self, ident: FileSegmentIdent) -> Result<SegmentHandle> {
         self.mgr
-            .get_segment_handle(ident, self.ftype, None, self.from_ia_region)
+            .get_segment_handle(ident, self.ftype, None, self.from_ia_region, true)
             .await
     }
 
@@ -673,17 +673,19 @@ impl File for IaFile {
         fail::fail_point!("ia_file_sync_read");
         let (_guard, timeout): (Arc<()>, _) = self.mgr.acquire_sync_read().expect("acquire");
         let this = self.clone();
-        let res = tokio::task::block_in_place(move || {
-            let task = async move {
-                let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
-                drop(_guard);
-                res
-            };
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.block_on(task)
-            } else {
-                self.mgr.runtime_handle().block_on(task)
-            }
+        let res = super::memory::without_memory_limit_abort(|| {
+            tokio::task::block_in_place(move || {
+                let task = async move {
+                    let res = tokio::time::timeout(timeout, this.read_async(off, length)).await;
+                    drop(_guard);
+                    res
+                };
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.block_on(task)
+                } else {
+                    self.mgr.runtime_handle().block_on(task)
+                }
+            })
         })
         .expect("timeout");
 

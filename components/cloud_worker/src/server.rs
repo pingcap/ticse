@@ -128,6 +128,10 @@ pub(crate) struct Context {
 }
 
 impl Context {
+    fn memory_pressure(&self) -> bool {
+        matches!(&self.ia_ctx, IaCtx::Enabled(manager, _) if manager.memory_pressure())
+    }
+
     pub(crate) fn get_snap_ctx(&self, dfs_remote_cache_addr: Option<&str>) -> SnapCtx {
         let dfs: Arc<dyn dfs::Dfs> = if let Some(dfs_cache_addr) = dfs_remote_cache_addr {
             Arc::new(dfs::RemoteCachedDfs::new(
@@ -496,11 +500,23 @@ async fn execute_remote_compaction(
     }
 }
 
+fn memory_pressure_response() -> hyper::Response<hyper::Body> {
+    crate::common::make_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "worker memory usage reached high water",
+    )
+}
+
 async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     let (parts, body) = req.into_parts();
+    // Reject new requests before allocating their buffered body.
+    if ctx.memory_pressure() {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        return Ok(memory_pressure_response());
+    }
     let body = hyper::body::to_bytes(body).await?;
     let cancellation = CancellationToken::new();
     let cancel_on_disconnect = cancellation.clone();
@@ -862,6 +878,12 @@ async fn handle_remote_coprocessor_internal(
     tracker: Option<RemoteCopTracker>,
     control: Option<ExecutionControl>,
 ) -> Result<hyper::Response<hyper::Body>, ExecutionError> {
+    // Queued requests retain their body. Recheck before snapshot construction
+    // allocates decoded snapshot data and memtables, with or without a fair pool.
+    if ctx.memory_pressure() {
+        outcome.record_failure(RemoteCopFailureType::memory_limiter);
+        return Ok(memory_pressure_response());
+    }
     // Snapshot construction awaits non-abortable blocking file operations
     // (txn files and IA metadata). Keep their resource owners until it drains.
     if let Some(control) = &control {
@@ -926,6 +948,7 @@ async fn handle_remote_coprocessor_internal(
         let _tracker = tracker;
         tikv_util::cooperative_checkpoint().await;
         let prefetch_start = Instant::now_coarse();
+        let mut prefetched_segments = Vec::new();
         if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
             // ON polls the DFS future inline. Dropping prefetch cancels IO
             // together with its permits, so it needs no preparation shield.
@@ -939,7 +962,8 @@ async fn handle_remote_coprocessor_internal(
             )
             .await;
             match prefetch_result {
-                Ok(cache_hit) => {
+                Ok((cache_hit, retained)) => {
+                    prefetched_segments = retained;
                     if let Some(cache_hit) = cache_hit {
                         REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM.observe(cache_hit * 100.0);
                     }
@@ -1014,16 +1038,17 @@ async fn handle_remote_coprocessor_internal(
             snap,
         )
         .await;
+        drop(prefetched_segments);
         drop(mem_limiter_guard);
         tikv_util::cooperative_checkpoint().await;
         if let Err(err) = result {
-            // Strict-file-memory-quota wait timeouts surface as
-            // `Error::Other(String)` after passing through the coprocessor /
-            // iterator layers. Return HTTP 503 so TiKV's remote_dispatcher
-            // maps it to RemoteServiceUnavailable and retries with backoff.
-            // This is an expected fast-fail path, so log at warn level.
-            if is_strict_file_memory_quota_err(&err) {
-                warn!("remote coprocessor hit strict file memory quota limit";
+            // IA exhaustion aborts execution with MemoryQuotaExceeded; legacy
+            // strict-file-quota errors arrive as Other(String). Both return
+            // HTTP 503 for remote_dispatcher to retry with backoff.
+            if matches!(err, tikv::coprocessor::Error::MemoryQuotaExceeded)
+                || is_strict_file_memory_quota_err(&err)
+            {
+                warn!("remote coprocessor hit memory quota limit";
                     "tag" => &tag,
                     "err" => ?err,
                 );
