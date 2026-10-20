@@ -6502,6 +6502,7 @@ def IA() -> RowPanel:
         [
             graph_panel(
                 title="IA Segment Memory Cache",
+                description="Resident segment map bytes: small queue and pending disk writes in disk mode; small and main queues in memory mode. The small queue target is not a total memory limit.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -6514,25 +6515,32 @@ def IA() -> RowPanel:
                         expr=expr_max(
                             "kv_engine_ia_small_queue_capacity",
                         ),
-                        legend_format="cap-{{instance}}",
+                        legend_format="small-target-{{instance}}",
                     ),
                 ],
             ),
             graph_panel(
                 title="IA Segment Disk Cache",
+                description="Logical main queue bytes for disk or memory segment storage, compared with the configured target. Memory backing retained by readers after eviction is shown separately under Cloud Worker Service.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
-                        expr=expr_max(
-                            "kv_engine_ia_manager_segments_disk_size",
+                        expr=expr_max("kv_engine_ia_memory_store_main_bytes"),
+                        legend_format="used-memfs-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_max("kv_engine_ia_manager_segments_disk_size"),
+                            "unless",
+                            expr_max("kv_engine_ia_memory_store_main_bytes"),
                         ),
-                        legend_format="used-{{instance}}",
+                        legend_format="used-disk-{{instance}}",
                     ),
                     target(
                         expr=expr_max(
                             "kv_engine_ia_main_queue_capacity",
                         ),
-                        legend_format="cap-{{instance}}",
+                        legend_format="target-{{instance}}",
                     ),
                 ],
             ),
@@ -7695,7 +7703,7 @@ def CloudWorkerService(
             ),
             graph_panel(
                 title="Memory Limiter Usage",
-                description="Number of bytes are currently being used by requests limited by memory limiter",
+                description="Shared worker admission usage: request estimates plus IA memory-mode download, normalization and live backing reservations. Not process RSS.",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
@@ -7704,6 +7712,50 @@ def CloudWorkerService(
                             label_selectors=['instance=~"$worker_instance"'],
                         ),
                         additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA Memory Backing and Read Reservations",
+                description="Live payload backing includes readers after eviction. Cache/transient identify cache admission versus bypass. Read reservations show expected source bytes until consumption or cancellation; normalization space is also charged to the shared worker limiter. These series are not total memory usage or RSS.",
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
+                targets=[
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_memory_store_backing_bytes",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["instance", "pool"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="backing-{{pool}}-{{instance}}",
+                    ),
+                    target(
+                        expr=expr_max(
+                            "kv_engine_ia_memory_store_read_reserved_bytes",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="read-reserved-{{instance}}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="IA Memory Admission Outcomes",
+                description="Demand reads that bypass cache retention and speculative prefetches skipped by memory admission. Does not count every successful admission or failed demand read.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_memory_store_admission_total",
+                            label_selectors=['instance=~"$worker_instance"'],
+                            by_labels=["instance", "outcome"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{outcome}}-{{instance}}",
                     ),
                 ],
             ),

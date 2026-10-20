@@ -273,7 +273,7 @@ impl<R: ColumnarFilterReader> ColumnarFilterReader for FtsBruteForceReader<R> {
         ia_mgr: &crate::ia::manager::IaManager,
         keyspace_id: u32,
         timeout: std::time::Duration,
-    ) -> crate::table::Result<Option<f64>> {
+    ) -> crate::table::columnar::ColumnarPrefetchResult {
         self.inner_reader
             .prefetch_ia_remote_segments(tag, ia_mgr, keyspace_id, timeout)
             .await
