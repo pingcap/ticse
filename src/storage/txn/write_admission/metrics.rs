@@ -597,6 +597,10 @@ fn record_with_memory_source<T>(
         ("growth_bytes_per_second", guard.growth),
         ("source_generation", memory.samples as f64),
         ("guarantee_shrink_risk", f64::from(memory.guarantee_risk)),
+        (
+            "exploration_memory_safe",
+            f64::from(memory.exploration_safe(now)),
+        ),
         ("projected_bytes", guard.projected(now)),
         (
             "paused",

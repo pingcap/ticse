@@ -8,6 +8,7 @@ pub(super) mod controller;
 pub mod diagnostics;
 mod memory;
 mod metrics;
+mod probe;
 mod recovery;
 
 use std::{
