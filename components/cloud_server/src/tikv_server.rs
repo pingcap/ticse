@@ -159,50 +159,30 @@ const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 struct StorageLeaderTransferAdmission {
     scheduler: PendingWriteCapacity,
     read_pool: tikv::read_pool::ReadPoolHandle,
-    state: Mutex<LeaderTransferAdmissionState>,
+    transfer_limiter: TransferLeaderLimiter,
 }
 
-#[derive(Default)]
-struct LeaderTransferAdmissionState {
-    last_completed: Option<u64>,
-}
-
-impl LeaderTransferAdmissionState {
-    /// Permit one probe when latch pressure starts, then at most one attempt
-    /// per observed advance in successful queued writes. Coalesce progress:
-    /// unused completions must not become a bank of future transfer credits.
-    /// This is a progress gate, not a time-based rate or capacity estimate.
-    fn reject_reason(
-        &mut self,
-        pending: bool,
-        completed: u64,
-        read_pool_full: bool,
-    ) -> Option<&'static str> {
-        if read_pool_full {
-            // Write completions cannot establish spare read-pool capacity.
-            self.last_completed = Some(completed);
-            return Some("unified read pool full");
-        }
-        if !pending {
-            self.last_completed = None;
-            return None;
-        }
-        let previous = self.last_completed.replace(completed);
-        (previous == Some(completed)).then_some("queued writes have not completed")
-    }
+fn leader_transfer_is_pressured(scheduler_pressure: bool, read_pool_pressure: bool) -> bool {
+    scheduler_pressure || read_pool_pressure
 }
 
 impl LeaderTransferAdmission for StorageLeaderTransferAdmission {
     fn reject_reason(&self) -> Option<&'static str> {
-        // Serialize sampling as well as the decision across Region workers.
-        // Sampling before locking could move the progress baseline backwards.
-        let mut state = self.state.lock().unwrap();
-        let completed = self.scheduler.completed_pending_writes();
-        state.reject_reason(
-            self.scheduler.has_pending_commands(),
-            completed,
-            self.read_pool.is_full(),
-        )
+        let scheduler_pressure = self.scheduler.has_pending_commands();
+        let read_pool_pressure = self.read_pool.is_full();
+        if !leader_transfer_is_pressured(scheduler_pressure, read_pool_pressure) {
+            return None;
+        }
+
+        if self.transfer_limiter.allow_when_pressured() {
+            None
+        } else {
+            Some(if read_pool_pressure {
+                "leader transfer paced by unified read pool pressure"
+            } else {
+                "leader transfer paced by scheduler pressure"
+            })
+        }
     }
 }
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
@@ -884,6 +864,11 @@ impl TikvServer {
     ) -> Arc<VersionTrack<ServerConfig>> {
         info!("init servers");
 
+        let resource_control_config = self.config.resource_control.clone();
+        let transfer_limiter = self
+            .resource_controller
+            .get_transfer_leader_limiter()
+            .unwrap_or_else(|| TransferLeaderLimiter::new(resource_control_config));
         let cfg_controller = self.cfg_controller.as_mut().unwrap();
 
         if let Some(manager) = self.legacy_admission.quota_config_manager() {
@@ -1119,7 +1104,7 @@ impl TikvServer {
         let leader_transfer_admission = Arc::new(StorageLeaderTransferAdmission {
             scheduler: storage.get_scheduler().pending_write_capacity(),
             read_pool: unified_read_pool.handle(),
-            state: Mutex::default(),
+            transfer_limiter,
         });
 
         ReplicaReadLockChecker::new(self.concurrency_manager.clone())
@@ -2392,68 +2377,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_admission_coalesces_progress_without_banked_credits() {
-        let mut state = LeaderTransferAdmissionState::default();
-        assert_eq!(state.reject_reason(true, 100, false), None);
-        assert!(state.reject_reason(true, 100, false).is_some());
-        assert_eq!(state.reject_reason(true, 10_100, false), None);
-        for _ in 0..100 {
-            assert!(state.reject_reason(true, 10_100, false).is_some());
-        }
-        assert_eq!(state.reject_reason(true, 10_101, false), None);
-    }
-
-    #[test]
-    fn test_admission_rejects_full_read_pool_despite_write_progress() {
-        let mut state = LeaderTransferAdmissionState::default();
-        for completed in 0..100 {
-            assert_eq!(
-                state.reject_reason(true, completed, true),
-                Some("unified read pool full")
-            );
-        }
-        // The completions observed while full are not saved for later probes.
-        assert!(state.reject_reason(true, 99, false).is_some());
-        assert_eq!(state.reject_reason(true, 100, false), None);
-    }
-
-    #[test]
-    fn test_admission_recovers_when_pressure_clears_without_write_progress() {
-        let mut state = LeaderTransferAdmissionState::default();
-        assert!(state.reject_reason(false, 0, true).is_some());
-        assert_eq!(state.reject_reason(false, 0, false), None);
-        assert_eq!(state.reject_reason(true, 0, false), None);
-        assert!(state.reject_reason(true, 0, false).is_some());
-        assert_eq!(state.reject_reason(false, 0, false), None);
-        assert_eq!(state.reject_reason(true, 0, false), None);
-    }
-
-    #[test]
-    fn test_admission_shares_one_progress_probe_across_concurrent_regions() {
-        use std::sync::Barrier;
-
-        let state = Arc::new(Mutex::new(LeaderTransferAdmissionState::default()));
-        assert_eq!(state.lock().unwrap().reject_reason(true, 0, false), None);
-        let barrier = Arc::new(Barrier::new(8));
-        let workers: Vec<_> = (0..8)
-            .map(|_| {
-                let state = state.clone();
-                let barrier = barrier.clone();
-                thread::spawn(move || {
-                    barrier.wait();
-                    state
-                        .lock()
-                        .unwrap()
-                        .reject_reason(true, 1, false)
-                        .is_none()
-                })
-            })
-            .collect();
-        let accepted = workers
-            .into_iter()
-            .map(|worker| usize::from(worker.join().unwrap()))
-            .sum::<usize>();
-        assert_eq!(accepted, 1);
+    fn test_admission_pressure_uses_store_level_inputs() {
+        assert!(!leader_transfer_is_pressured(false, false));
+        assert!(leader_transfer_is_pressured(true, false));
+        assert!(leader_transfer_is_pressured(false, true));
+        assert!(leader_transfer_is_pressured(true, true));
     }
     #[test]
     fn test_legacy_admission_runtime_available_without_fairness() {

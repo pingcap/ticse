@@ -790,6 +790,16 @@ impl TransferLeaderLimiter {
         allow
     }
 
+    /// Paces a target-side transfer probe while the target Store is pressured.
+    ///
+    /// Target admission must keep making bounded progress even when the
+    /// resource-control subscriber is disabled. The rate is still the existing
+    /// transfer-leader rate; this method only bypasses the feature switch for
+    /// that target-side pressure path.
+    pub fn allow_when_pressured(&self) -> bool {
+        self.rate_limiter.allow(1)
+    }
+
     fn update_statistics(&self) {
         let last_time = self.last_time.load();
         let dur = last_time.elapsed();

@@ -248,7 +248,6 @@ struct TaskContext {
     keyspace_id: u32,
     tag: CommandKind,
     waiting_for_latch: bool,
-    waited_for_latch: bool,
     // How long it waits on latches.
     // latch_timer: Option<Instant>,
     latch_timer: Instant,
@@ -290,7 +289,6 @@ impl TaskContext {
             keyspace_id,
             tag,
             waiting_for_latch: false,
-            waited_for_latch: false,
             latch_timer: Instant::now(),
             _cmd_timer: CmdTimer {
                 tag,
@@ -377,7 +375,6 @@ struct SchedulerInner<L: LockManager> {
     // used to control write flow
     running_write_bytes: Arc<CachePadded<AtomicUsize>>,
     pending_commands: Arc<AtomicUsize>,
-    completed_pending_writes: Arc<AtomicU64>,
     running_write_bytes_by_keyspace: PapayaHashMap<u32, CachePadded<AtomicUsize>>,
 
     flow_controller: Arc<FlowController>,
@@ -636,7 +633,6 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 /// Read-only view of the scheduler's Store-wide pending write commands.
 pub struct PendingWriteCapacity {
     pending_commands: Arc<AtomicUsize>,
-    completed_pending_writes: Arc<AtomicU64>,
 }
 
 impl PendingWriteCapacity {
@@ -646,14 +642,6 @@ impl PendingWriteCapacity {
     /// workloads with different request sizes.
     pub fn has_pending_commands(&self) -> bool {
         self.pending_commands.load(Ordering::Acquire) != 0
-    }
-
-    /// Returns successful write-stage completions of commands that waited for
-    /// a latch, including no-op and in-memory writes. Acquiring a latch or
-    /// cleaning up a failed command does not increment this counter. It does
-    /// not estimate spare Store capacity or transaction success.
-    pub fn completed_pending_writes(&self) -> u64 {
-        self.completed_pending_writes.load(Ordering::Acquire)
     }
 }
 
@@ -665,7 +653,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     pub fn pending_write_capacity(&self) -> PendingWriteCapacity {
         PendingWriteCapacity {
             pending_commands: self.inner.pending_commands.clone(),
-            completed_pending_writes: self.inner.completed_pending_writes.clone(),
         }
     }
 
@@ -740,7 +727,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             engine: engine.get_kvengine(),
             running_write_bytes: Arc::new(AtomicUsize::new(0).into()),
             pending_commands: Arc::new(AtomicUsize::new(0)),
-            completed_pending_writes: Arc::new(AtomicU64::new(0)),
             running_write_bytes_by_keyspace: PapayaHashMap::new(),
             sched_pending_write_threshold,
             sched_pending_write_threshold_per_keyspace,
@@ -1001,7 +987,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let task = tctx.task.as_ref().unwrap();
         if !tctx.waiting_for_latch {
             tctx.waiting_for_latch = true;
-            tctx.waited_for_latch = true;
             self.inner.pending_commands.fetch_add(1, Ordering::AcqRel);
         }
         let deadline = task.cmd.deadline();
@@ -1416,11 +1401,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let tctx = self.inner.dequeue_task_context(cid);
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
-        if result.is_ok() && tctx.waited_for_latch {
-            self.inner
-                .completed_pending_writes
-                .fetch_add(1, Ordering::Release);
-        }
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
         // guaranteed that the proposed or committed callback is surely invoked, which
         // takes and invokes `tctx.cb(tctx.pr)`.
@@ -2989,71 +2969,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pending_write_capacity_counts_successful_queued_writes() {
-        test_util::init_log_for_test();
-        let (scheduler, _engine, _read_pool) =
-            new_test_scheduler_with_pending_write_threshold(100 * 1024 * 1024, 1);
-        let capacity = scheduler.pending_write_capacity();
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
-        let cid = scheduler.inner.gen_id();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
-
-        // Keep this test focused on the scheduler write lifecycle, independent
-        // of MVCC request semantics.
-        let mut ctx = Context::default();
-        ctx.max_execution_duration_ms = 10000;
-        let cmd = commands::Pause::new(vec![Key::from_raw(b"b")], 0, ctx);
-        let (cb, future) = paired_future_callback();
-        scheduler.run_cmd(cmd.into(), StorageCallback::Boolean(cb));
-        assert!(capacity.has_pending_commands());
-        assert_eq!(capacity.completed_pending_writes(), 0);
-
-        // Acquiring the latch alone must not count as a completed write.
-        let wakeups = scheduler.inner.latches.release(&lock, cid, None);
-        assert_eq!(wakeups.len(), 1);
-        let task = scheduler
-            .inner
-            .acquire_lock_on_wakeup(wakeups[0].cid)
-            .unwrap()
-            .unwrap();
-        assert!(!capacity.has_pending_commands());
-        assert_eq!(capacity.completed_pending_writes(), 0);
-        scheduler.execute(task);
-        block_on(future).unwrap().unwrap();
-        assert!(!capacity.has_pending_commands());
-        assert_eq!(capacity.completed_pending_writes(), 1);
-    }
-
-    #[test]
-    fn test_pending_write_capacity_does_not_count_failed_queued_writes() {
-        let (scheduler, engine, _read_pool) =
-            new_test_scheduler_with_pending_write_threshold(100 * 1024 * 1024, 1);
-        let capacity = scheduler.pending_write_capacity();
-        let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
-        let cid = scheduler.inner.gen_id();
-        assert!(scheduler.inner.latches.acquire(&mut lock, cid));
-        let mut req = BatchRollbackRequest::default();
-        req.mut_context().max_execution_duration_ms = 10000;
-        req.set_keys(vec![b"b".to_vec()].into());
-        let cmd: TypedCommand<()> = req.into();
-        let (cb, future) = paired_future_callback();
-        scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
-        assert!(capacity.has_pending_commands());
-
-        engine.trigger_not_leader();
-        scheduler.release_latches(lock, cid, None);
-        let error = block_on(future).unwrap().unwrap_err();
-        assert!(matches!(
-            error,
-            StorageError(box StorageErrorInner::Kv(KvError(
-                box KvErrorInner::Request(ref e),
-            ))) if e.has_not_leader()
-        ));
-        assert!(!capacity.has_pending_commands());
-        assert_eq!(capacity.completed_pending_writes(), 0);
-    }
-
-    #[test]
     fn test_pending_write_capacity_ignores_expired_waiters() {
         let engine = TestEngineBuilder::new().build().unwrap();
         let config = Config {
@@ -3112,7 +3027,6 @@ mod tests {
         ));
         scheduler.release_latches(lock, cid, None);
         assert!(!capacity.has_pending_commands());
-        assert_eq!(capacity.completed_pending_writes(), 0);
 
         // A new request should not be blocked.
         let mut ctx = Context::default();

@@ -576,14 +576,15 @@ Where it matters.
 
 ### Leader-transfer admission
 
-Leader-transfer admission is Store-global and serializes sampling with its
-decision across Region workers. A full read pool rejects new attempts; otherwise
-latch pressure permits an initial probe, then one attempt per observed advance
-in completed queued write stages. Progress is coalesced, never banked. This is
-not a time-based rate limit or a capacity estimate, and sustained read-pool
-saturation can still block incoming transfers. Snapshot/sender validation runs
-before admission; an admitted lock-persistence fence does not consume another
-probe at its ACK. See `StorageLeaderTransferAdmission` in `tikv_server.rs`.
+Leader-transfer admission is Store-global. Snapshot/sender validation runs
+before the overload check. When the scheduler has latch waiters or the normal
+read pool is full, valid pre-transfer attempts use the existing
+`TransferLeaderLimiter` rate as a shared target-side probe pace; pressure does
+not become a permanent veto. With no such pressure, the attempt is allowed
+directly. The limiter is deliberately time-based rather than derived from
+request completions or a workload-specific baseline. An admitted
+lock-persistence fence does not consume another probe at its ACK. See
+`StorageLeaderTransferAdmission` in `tikv_server.rs`.
 
 ### Coprocessor concurrency compatibility
 `server.end-point-max-concurrency` retains the pre-fairness concurrency bound
