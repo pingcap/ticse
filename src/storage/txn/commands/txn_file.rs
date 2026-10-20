@@ -554,7 +554,7 @@ impl TxnFileCommand {
                     conflict_commit_ts: conflict_um.commit_ts.into(),
                     key,
                     primary: lock_prefix.primary.clone(),
-                    reason: Default::default(),
+                    reason: WriteConflictReason::Optimistic,
                 }
                 .into());
             }
@@ -1670,6 +1670,8 @@ impl TxnFilePessimisticActionChecker {
                 WriteConflictReason::SelfRolledBack,
             );
         }
+        // TODO(#6549): Check other transactions' committed EXTRA_CF lock records for
+        // pessimistic txn-file prewrite, including unconstrained SkipCheck entries.
         let should_not_exist = matches!(op, OP_INSERT | OP_CHECK_NOT_EXIST);
         // new version should not exist for insert.
         if !should_not_exist {
