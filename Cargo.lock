@@ -6481,8 +6481,7 @@ dependencies = [
 [[package]]
 name = "nom"
 version = "2.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf51a729ecf40266a2368ad335a5fdde43471f545a967109cd62146ecf8b66ff"
+source = "git+https://github.com/hujiatao0/nom.git?rev=88033a73af19c6d1cd92b45b5d6effb38b7b764b#88033a73af19c6d1cd92b45b5d6effb38b7b764b"
 
 [[package]]
 name = "nom"
