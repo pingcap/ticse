@@ -1476,10 +1476,7 @@ async fn prefetch_ia_remote_segments_by_idents(
     let Some(reservations) = timeout_at(deadline, ia_mgr.reserve_prefetch(&segments))
         .await
         .map_err(|_| {
-            crate::table::Error::DeadlineExceeded(format!(
-                "{} reserve prefetch timeout",
-                tag
-            ))
+            crate::table::Error::DeadlineExceeded(format!("{} reserve prefetch timeout", tag))
         })?
         .map_err(|err| crate::table::Error::Other(format!("reserve prefetch failed: {err:?}")))?
     else {
