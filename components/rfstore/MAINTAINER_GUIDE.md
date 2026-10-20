@@ -197,6 +197,9 @@ IO worker thread.
 PD worker thread.
 - `PdRunner` handles store and region heartbeats, split scheduling, and stats.
 - It is wired by `RaftBatchSystem::spawn` and receives `PdTask` from store and peers.
+- Reused-keyspace initialization uses the existing split protocol: load the new
+  encryption configuration after `AskBatchSplit` grants child IDs, and report
+  those IDs through `ReportBatchSplit` only after the engine applies the split.
 
 GC worker thread.
 - `GcRunner` periodically removes unused local files.

@@ -2941,8 +2941,8 @@ impl<'a> StoreMsgHandler<'a> {
                 "peer_id" => peer_fsm.peer_id(),
                 "split_count" => regions.len(),
             );
-            // Now pd only uses ReportBatchSplit for history operation show,
-            // so we send it independently here.
+            // Report the applied split independently of heartbeat updates. PD
+            // also matches its allocated child IDs to finish reused-keyspace Create.
             let task = PdTask::ReportBatchSplit {
                 regions: regions.to_vec(),
             };

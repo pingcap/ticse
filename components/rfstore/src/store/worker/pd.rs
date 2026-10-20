@@ -1668,107 +1668,6 @@ impl PdRunner {
             Self::record_load_split_failed(is_load_split);
             return;
         }
-        let master_key = kv.get_master_key();
-        let dfs = kv.get_dfs();
-        let mut encryption_keys = vec![];
-        let mut encryption_cfgs = vec![];
-        for i in 0..=split_keys.len() {
-            let raw_start = if i == 0 {
-                raw_start_key(&region)
-            } else {
-                Key::from_encoded_slice(&split_keys[i - 1])
-                    .into_raw()
-                    .unwrap_or_default()
-            };
-            let raw_end = if i == split_keys.len() {
-                raw_end_key(&region)
-            } else {
-                Key::from_encoded_slice(&split_keys[i])
-                    .into_raw()
-                    .unwrap_or_default()
-            };
-            if is_whole_keyspace_range(&raw_start, &raw_end) {
-                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-                match pd_client.get_keyspace_encryption(keyspace_id) {
-                    Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
-                        warn!(
-                            "get_keyspace_encryption is unimplemented, skip encryption";
-                            "region" => tag,
-                            "err" => ?e,
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "get keyspace encryption config failed";
-                            "region" => tag,
-                            "err" => ?e,
-                        );
-                        Self::record_load_split_failed(is_load_split);
-                        return;
-                    }
-                    Ok(cfg) => {
-                        let current_encryption_mode =
-                            kv.get_encryption_key_manager().current_mode();
-                        let encryption_mode = match resolve_encryption_method(
-                            keyspace_id,
-                            &cfg,
-                            current_encryption_mode,
-                            &master_key,
-                        ) {
-                            Ok(mode) => mode,
-                            Err(err) => {
-                                error!(
-                                    "split rejected due to encryption intent mismatch";
-                                    "region" => tag,
-                                    "keyspace_id" => keyspace_id,
-                                    "err" => %err,
-                                    "config" => ?cfg,
-                                    "current_encryption_mode" => ?current_encryption_mode,
-                                );
-                                Self::record_load_split_failed(is_load_split);
-                                return;
-                            }
-                        };
-                        match encryption_mode {
-                            Some(EncryptionMethod::Metadata) => {
-                                info!(
-                                    "CMEK config found during keyspace split";
-                                    "keyspace_id" => keyspace_id,
-                                    "config" => format!("{:?}", cfg),
-                                );
-                                encryption_cfgs.push((keyspace_id, cfg));
-                            }
-                            Some(EncryptionMethod::Legacy) => {
-                                let encryption_key = master_key.generate_encryption_key().export();
-                                info!(
-                                    "legacy encryption enabled during keyspace split";
-                                    "keyspace_id" => keyspace_id,
-                                );
-                                encryption_keys.push((keyspace_id, encryption_key));
-                            }
-                            None => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        // CRITICAL: mixed encryption intents in one batch split can silently drop
-        // encryption info, because flag_data can only carry one payload kind
-        // (legacy keys OR metadata metas).
-        if let Some((legacy_keyspaces, meta_keyspaces)) =
-            mixed_batch_split_encryption_intents(&encryption_keys, &encryption_cfgs)
-        {
-            error!(
-                "reject batch split carrying mixed encryption intents";
-                "region" => tag,
-                "legacy_keyspaces" => ?legacy_keyspaces,
-                "meta_keyspaces" => ?meta_keyspaces,
-            );
-            Self::record_load_split_failed(is_load_split);
-            return;
-        }
-
         let callback = if is_load_split {
             Self::load_base_split_callback(callback)
         } else {
@@ -1778,6 +1677,112 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
+                    // PD grants split IDs after persisting a reused keyspace's
+                    // configuration. Load that configuration only after the grant,
+                    // so the applied split can initialize the new tenant correctly.
+                    let master_key = kv.get_master_key();
+                    let dfs = kv.get_dfs();
+                    let mut encryption_keys = vec![];
+                    let mut encryption_cfgs = vec![];
+                    for i in 0..=split_keys.len() {
+                        let raw_start = if i == 0 {
+                            raw_start_key(&region)
+                        } else {
+                            Key::from_encoded_slice(&split_keys[i - 1])
+                                .into_raw()
+                                .unwrap_or_default()
+                        };
+                        let raw_end = if i == split_keys.len() {
+                            raw_end_key(&region)
+                        } else {
+                            Key::from_encoded_slice(&split_keys[i])
+                                .into_raw()
+                                .unwrap_or_default()
+                        };
+                        if is_whole_keyspace_range(&raw_start, &raw_end) {
+                            let keyspace_id =
+                                ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
+                            match pd_client.get_keyspace_encryption(keyspace_id) {
+                                Err(e) if pd_client::grpc_error_is_unimplemented(&e) => {
+                                    warn!(
+                                        "get_keyspace_encryption is unimplemented, skip encryption";
+                                        "region" => tag,
+                                        "err" => ?e,
+                                    );
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "get keyspace encryption config failed";
+                                        "region" => tag,
+                                        "err" => ?e,
+                                    );
+                                    Self::record_load_split_failed(is_load_split);
+                                    return;
+                                }
+                                Ok(cfg) => {
+                                    let current_encryption_mode =
+                                        kv.get_encryption_key_manager().current_mode();
+                                    let encryption_mode = match resolve_encryption_method(
+                                        keyspace_id,
+                                        &cfg,
+                                        current_encryption_mode,
+                                        &master_key,
+                                    ) {
+                                        Ok(mode) => mode,
+                                        Err(err) => {
+                                            error!(
+                                                "split rejected due to encryption intent mismatch";
+                                                "region" => tag,
+                                                "keyspace_id" => keyspace_id,
+                                                "err" => %err,
+                                                "config" => ?cfg,
+                                                "current_encryption_mode" => ?current_encryption_mode,
+                                            );
+                                            Self::record_load_split_failed(is_load_split);
+                                            return;
+                                        }
+                                    };
+                                    match encryption_mode {
+                                        Some(EncryptionMethod::Metadata) => {
+                                            info!(
+                                                "CMEK config found during keyspace split";
+                                                "keyspace_id" => keyspace_id,
+                                                "config" => format!("{:?}", cfg),
+                                            );
+                                            encryption_cfgs.push((keyspace_id, cfg));
+                                        }
+                                        Some(EncryptionMethod::Legacy) => {
+                                            let encryption_key =
+                                                master_key.generate_encryption_key().export();
+                                            info!(
+                                                "legacy encryption enabled during keyspace split";
+                                                "keyspace_id" => keyspace_id,
+                                            );
+                                            encryption_keys.push((keyspace_id, encryption_key));
+                                        }
+                                        None => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // CRITICAL: mixed encryption intents in one batch split can silently drop
+                    // encryption info, because flag_data can only carry one payload kind
+                    // (legacy keys OR metadata metas).
+                    if let Some((legacy_keyspaces, meta_keyspaces)) =
+                        mixed_batch_split_encryption_intents(&encryption_keys, &encryption_cfgs)
+                    {
+                        error!(
+                            "reject batch split carrying mixed encryption intents";
+                            "region" => tag,
+                            "legacy_keyspaces" => ?legacy_keyspaces,
+                            "meta_keyspaces" => ?meta_keyspaces,
+                        );
+                        Self::record_load_split_failed(is_load_split);
+                        return;
+                    }
+
                     // No-op when no keyspace in this split batch needs new CMEK
                     // metadata.
                     let encryption_metas = match prepare_and_persist_encryption_metas(
@@ -1861,7 +1866,7 @@ impl PdRunner {
         term: u64,
         region: metapb::Region,
         peer: metapb::Peer,
-        mut region_stat: RegionStat,
+        region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
         skip_storage_size_metric: bool,
         bucket_meta: Option<metapb::BucketMeta>,
@@ -1994,17 +1999,6 @@ impl PdRunner {
             .with_label_values(&["kv", "wal_file_bytes"])
             .inc_by(region_stat.written_bytes);
 
-        // Report only applied encryption state. PD uses this to verify normal
-        // split initialization before enabling a reused keyspace.
-        if let Some(shard) = self.kv.get_shard(region.get_id()) {
-            if shard.ver == region.get_region_epoch().get_version() {
-                if let Ok(key) = shard.try_get_encryption_key() {
-                    let mut state = pdpb::RegionStorageState::default();
-                    state.set_encrypted(key.is_some());
-                    region_stat.storage_state = Some(state);
-                }
-            }
-        }
         let resp = self.pd_client.region_heartbeat(
             term,
             region.clone(),
@@ -2357,7 +2351,7 @@ impl PdRunner {
             .filter(|(_, score)| *score != 1)
             .collect();
         stats.set_network_slow_scores(network_scores);
-        stats.set_keyspace_id_reuse_protocol_version(5);
+        stats.set_keyspace_id_reuse_protocol_version(6);
 
         debug!("Sending store heartbeat."; "stats" => ?stats);
         let optional_report = None;
@@ -3574,7 +3568,6 @@ impl Runnable for PdRunner {
                     hb_task.region,
                     hb_task.peer,
                     RegionStat {
-                        storage_state: None,
                         down_peers: hb_task.down_peers,
                         pending_peers: hb_task.pending_peers,
                         written_bytes: written_bytes_delta,
@@ -4074,6 +4067,89 @@ mod tests {
     use tikv_util::config::VersionTrack;
 
     use super::*;
+
+    #[test]
+    fn test_split_loads_encryption_after_pd_grants_ids() {
+        struct SplitOrderClient {
+            grant_rx: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+            granted: Arc<AtomicBool>,
+            lookup_tx: mpsc::Sender<bool>,
+        }
+
+        impl security::GetSecurityManager for SplitOrderClient {}
+
+        impl PdClient for SplitOrderClient {
+            fn ask_batch_split(
+                &self,
+                _region: metapb::Region,
+                _count: usize,
+                _reason: SplitReason,
+            ) -> pd_client::PdFuture<pdpb::AskBatchSplitResponse> {
+                let grant_rx = self.grant_rx.lock().unwrap().take().unwrap();
+                let granted = self.granted.clone();
+                Box::pin(async move {
+                    grant_rx.await.unwrap();
+                    granted.store(true, AtomicOrdering::SeqCst);
+                    Ok(pdpb::AskBatchSplitResponse::default())
+                })
+            }
+
+            fn get_keyspace_encryption(
+                &self,
+                _keyspace_id: u32,
+            ) -> pd_client::Result<KeyspaceEncryptionConfig> {
+                self.lookup_tx
+                    .send(self.granted.load(AtomicOrdering::SeqCst))
+                    .unwrap();
+                // Stop before proposal: this test exercises the ordering of the
+                // real split preparation path, not the Raft machinery.
+                Err(pd_client::Error::Incompatible)
+            }
+        }
+
+        let (grant_tx, grant_rx) = futures::channel::oneshot::channel();
+        let (lookup_tx, lookup_rx) = mpsc::channel();
+        let pd = Arc::new(SplitOrderClient {
+            grant_rx: Mutex::new(Some(grant_rx)),
+            granted: Arc::new(AtomicBool::new(false)),
+            lookup_tx,
+        });
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine_api_v2();
+        let (peer_tx, _peer_rx) = crate::raft_router_peer_channel(8);
+        let (store_tx, _store_rx) = tikv_util::mpsc::unbounded();
+        let router = RaftRouter::new(peer_tx, store_tx);
+        let worker = tikv_util::worker::LazyWorker::<PdTask>::new("split-order");
+        let pool = yatp::Builder::new("split-order")
+            .max_thread_count(1)
+            .build_future_pool();
+        let mut region = metapb::Region::default();
+        region.set_id(1);
+        region.set_start_key(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(1)).into_encoded());
+        region.set_end_key(Key::from_raw(&ApiV2::get_txn_keyspace_prefix(3)).into_encoded());
+        let split_key = Key::from_raw(&ApiV2::get_txn_keyspace_prefix(2)).into_encoded();
+        PdRunner::handle_ask_batch_split(
+            PeerTag::new(1, RegionIdVer::from_region(&region)),
+            router,
+            worker.scheduler(),
+            pd,
+            SplitValidator::new(),
+            region,
+            vec![split_key],
+            metapb::Peer::default(),
+            true,
+            Callback::None,
+            "test split encryption ordering".to_owned(),
+            SplitReason::Admin,
+            pool.remote().clone(),
+            engine.engine.clone(),
+        );
+        assert!(matches!(
+            lookup_rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        grant_tx.send(()).unwrap();
+        assert!(lookup_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
 
     #[derive(Clone, Default)]
     struct TestStatsReporter {

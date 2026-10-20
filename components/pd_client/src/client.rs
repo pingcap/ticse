@@ -582,10 +582,7 @@ impl fmt::Debug for RpcClient {
     }
 }
 
-fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, mut region_stat: RegionStat) {
-    if let Some(state) = region_stat.storage_state.take() {
-        req.set_storage_state(state);
-    }
+fn set_region_heartbeat_stats(req: &mut pdpb::RegionHeartbeatRequest, region_stat: RegionStat) {
     req.set_down_peers(region_stat.down_peers.into());
     req.set_pending_peers(region_stat.pending_peers.into());
     req.set_bytes_written(region_stat.written_bytes);

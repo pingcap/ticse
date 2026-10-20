@@ -57,7 +57,6 @@ pub type PdFuture<T> = BoxFuture<'static, Result<T>>;
 
 #[derive(Default, Clone)]
 pub struct RegionStat {
-    pub storage_state: Option<pdpb::RegionStorageState>,
     pub down_peers: Vec<pdpb::PeerStats>,
     pub pending_peers: Vec<metapb::Peer>,
     pub written_bytes: u64,
