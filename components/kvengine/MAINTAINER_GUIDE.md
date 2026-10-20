@@ -1591,10 +1591,13 @@ Why:
   release; FIFO eviction alone may not free quota. Startup requires shared
   capacity >= twice the static small-queue cap, so any admitted read can fit
   its source and normalized copy. Retention leaves two configured segment sizes
-  of download headroom, capped at half the shared budget. The fixed main-queue
-  cap is `min(disk-cap, retention_limit - mem-cap)`. Cacheable reads also enforce
-  the retention waterline against shared usage, including requests and pinned
-  backing. Demand may use the remaining shared budget with caching bypassed.
+  of download headroom, capped at half the shared budget. In memory mode,
+  `memory-main-queue-cap` is first resolved against the process/container
+  memory limit and then clamped to
+  `min(configured-cap, retention_limit - mem-cap)`. Cacheable reads also
+  enforce the retention waterline against shared usage, including requests and
+  pinned backing. Demand may use the remaining shared budget with caching
+  bypassed.
   Prefetch skips under pressure. Remote Copr async execution retries every 50 ms
   while reads already holding loading locks and full quota finish; later reads
   do not extend that batch. After a final reclaim, exhaustion aborts at the handler

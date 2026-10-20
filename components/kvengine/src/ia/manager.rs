@@ -251,8 +251,9 @@ pub struct IaManagerOptions {
     /// Desired memory queue capacity; online updates apply on the next report.
     /// Switching between zero and nonzero requires a restart.
     pub mem_cap: AtomicCell<i64>,
-    /// Raw disk limit, resolved against each fresh filesystem sample.
-    /// Memory stores clamp this main-queue limit to the retention budget.
+    /// Main-queue capacity target. Disk stores resolve percentages against a
+    /// fresh filesystem sample; bounded memory stores resolve them against the
+    /// process/container memory limit and clamp the result to retention.
     pub disk_cap: AtomicCell<AbsoluteOrPercentSize>,
     pub main_store_paths: Vec<PathBuf>,
     /// Bound shared payload backing when main_store_paths is empty.
@@ -276,8 +277,8 @@ pub struct IaManagerOptions {
     pub table_meta_mtime_interval: Duration,
 
     /// Whether periodic IA data-size reports dynamically adjust queue
-    /// capacities. When disabled, the configured memory and disk capacities
-    /// are the queue-capacity targets, bounded by retention in memory stores.
+    /// capacities. When disabled, the configured small and main capacities are
+    /// the queue-capacity targets, bounded by retention in memory stores.
     pub dynamic_capacity: bool,
 
     /// The ratio of cache capacity to total data size.
@@ -305,16 +306,10 @@ pub struct IaManagerOptions {
 impl IaManagerOptions {
     /// Validate queue targets without treating their sum as reserved memory.
     pub fn validate_memory_store(&self) -> Result<()> {
-        let AbsoluteOrPercentSize::Abs(main) = self.disk_cap.load() else {
-            return Err(Error::IaMgr(
-                "memory store requires an absolute ia.disk-cap".into(),
-            ));
-        };
         let small = self.mem_cap.load();
         if !self.main_store_paths.is_empty()
             || self.dynamic_capacity
             || small <= 0
-            || main.0 == 0
             || self.segment_size <= 0
             || self.segment_size > small
             || self.dfs_concurrency == 0
@@ -322,10 +317,31 @@ impl IaManagerOptions {
         {
             return Err(Error::IaMgr("memory store requires empty paths, positive static capacities/concurrency and segment-size <= mem-cap".into()));
         }
-        if main.0 > i64::MAX as u64 {
-            return Err(Error::IaMgr("memory store capacity out of range".into()));
-        }
+        self.memory_main_queue_max_cap()?;
         Ok(())
+    }
+
+    fn memory_main_queue_max_cap(&self) -> Result<i64> {
+        let main = self.disk_cap.load();
+        let bytes = main.as_memory_size();
+        let valid = match main {
+            AbsoluteOrPercentSize::Abs(size) => {
+                size.0 > 0 && size.0 <= i64::MAX as u64 && bytes > 0
+            }
+            AbsoluteOrPercentSize::Percent(percent) => {
+                percent.is_finite() && percent > 0.0 && bytes > 0
+            }
+        };
+        if !valid {
+            return Err(Error::IaMgr(format!(
+                "invalid memory main-queue capacity: {main:?}"
+            )));
+        }
+        i64::try_from(bytes).map_err(|_| {
+            Error::IaMgr(format!(
+                "memory main-queue capacity exceeds i64::MAX: {bytes}"
+            ))
+        })
     }
 
     fn main_queue_max_cap(
@@ -415,12 +431,16 @@ impl IaManager {
             }
         }
         let small_queue_max_cap = opts.mem_cap.load();
-        let (total, available) = match opts.disk_cap.load() {
-            AbsoluteOrPercentSize::Abs(_) => (0, 0),
-            AbsoluteOrPercentSize::Percent(_) => disk::get_disks_stats(&opts.main_store_paths)
-                .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
+        let main_queue_max_cap = if memory_budget.is_some() {
+            opts.memory_main_queue_max_cap()?
+        } else {
+            let (total, available) = match opts.disk_cap.load() {
+                AbsoluteOrPercentSize::Abs(_) => (0, 0),
+                AbsoluteOrPercentSize::Percent(_) => disk::get_disks_stats(&opts.main_store_paths)
+                    .map_err(|err| Error::Io(format!("get disks capacity failed: {err:?}")))?,
+            };
+            opts.main_queue_max_cap(total, available, None)?
         };
-        let main_queue_max_cap = opts.main_queue_max_cap(total, available, None)?;
         let main_queue_max_cap = match &memory_budget {
             Some(budget) => (main_queue_max_cap as u64).min(
                 budget
@@ -3812,7 +3832,7 @@ pub mod tests {
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
 
         // Fixed-capacity mode ignores the reported IA data size and applies
-        // the latest configured memory and disk capacities.
+        // the latest configured small and main queue capacities.
         mgr.core.notify_total_data_size(10 * GIB, 0, 0).unwrap();
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 60);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 600);

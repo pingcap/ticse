@@ -1062,6 +1062,9 @@ impl ServerCluster {
                     freq_update_interval: ReadableDuration(opts.ia_freq_update_interval),
                     mem_cap: opts.ia_mem_cap.into(),
                     disk_cap: opts.ia_disk_cap.into(),
+                    // Test options predate the separate memory-mode cap; use
+                    // the legacy value for the selected backend.
+                    memory_main_queue_cap: opts.ia_disk_cap.into(),
                     table_meta_mtime_interval: ReadableDuration::secs(10),
                     ..Default::default()
                 },

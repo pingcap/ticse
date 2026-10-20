@@ -1097,6 +1097,11 @@ pub struct Config {
     /// Enable columnar reader. Default is false.
     pub read_columnar: bool,
 
+    /// Worker process/container memory budget. In memory IA mode, block-cache
+    /// and metadata-cache reservations are deducted before the remaining
+    /// shared budget is used by requests, downloads, backing, and both IA
+    /// queues; the configured main-queue target is clamped again by that
+    /// remaining budget.
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
     /// Hard upper bound on heap-resident SST `Bytes` flowing through the
@@ -1153,8 +1158,10 @@ pub struct Config {
     pub schema_manager: SchemaManagerConfig,
     pub txn_chunk_manager: TxnChunkManagerConfig,
 
-    /// Enable IA for remote cop with a nonempty `data_dir` and `ia.disk_cap >
-    /// 0`. Set `ia.mem_cap` to 0 to disable only the small queue.
+    /// Enable IA for remote cop with a nonempty `data_dir` and a non-zero
+    /// main-queue cap. Disk mode uses `ia.disk-cap`; memory mode uses
+    /// `ia.memory-main-queue-cap`. Set `ia.mem-cap` to 0 to disable only the
+    /// small queue in disk mode.
     pub ia: IaConfig,
 
     pub local_gc: LocalGcConfig,
@@ -1326,7 +1333,7 @@ impl Config {
         };
         let mut opts = self
             .ia
-            .to_manager_options(paths)
+            .to_manager_options_with_main_queue_cap(paths, self.active_main_queue_cap())
             .map_err(|err| err.to_string())?;
         opts.dynamic_capacity = false;
         opts.bounded_memory_store = self.ia_segment_store == IaSegmentStore::Memory;
@@ -1343,7 +1350,16 @@ impl Config {
     }
 
     pub fn is_ia_enabled(&self) -> bool {
-        self.is_remote_cop_enabled() && !self.data_dir.is_empty() && !self.ia.disk_cap.is_zero()
+        self.is_remote_cop_enabled()
+            && !self.data_dir.is_empty()
+            && !self.active_main_queue_cap().is_zero()
+    }
+
+    fn active_main_queue_cap(&self) -> AbsoluteOrPercentSize {
+        match self.ia_segment_store {
+            IaSegmentStore::Disk => self.ia.disk_cap,
+            IaSegmentStore::Memory => self.ia.memory_main_queue_cap,
+        }
     }
 }
 
@@ -1383,6 +1399,7 @@ mod tests {
             ia: IaConfig {
                 mem_cap: ReadableSize::mb(8).into(),
                 disk_cap: ReadableSize::mb(32).into(),
+                memory_main_queue_cap: ReadableSize::mb(32).into(),
                 dfs_concurrency: 2,
                 dfs_keyspace_concurrency: 2,
                 ..Default::default()
@@ -1419,14 +1436,11 @@ mod tests {
 
         config.ia_segment_store = IaSegmentStore::Memory;
         config.ia.disk_cap = AbsoluteOrPercentSize::Percent(90.0);
-        assert!(
-            config
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("absolute")
-        );
-        config.ia.disk_cap = ReadableSize::gb(4).into();
+        config.ia.memory_main_queue_cap = AbsoluteOrPercentSize::Percent(50.0);
+        // Percentages follow the process/container memory limit. The shared
+        // budget clamps the effective queue capacity during manager startup.
+        config.validate().unwrap();
+        config.ia.memory_main_queue_cap = ReadableSize::gb(4).into();
         // The main queue target may exceed the actual shared budget.
         config.validate().unwrap();
         let ctx = create_ia_ctx(
@@ -1437,7 +1451,6 @@ mod tests {
         )
         .unwrap();
         drop(ctx);
-        config.ia.disk_cap = ReadableSize::mb(32).into();
         // Reserve 4 MiB for blocks and 1 MiB for metadata. The remaining
         // budget must hold two reads as large as the 8 MiB small queue.
         config.memory_upper_threshold = ReadableSize(ReadableSize::mb(21).0 - 1).into();
@@ -1460,7 +1473,7 @@ mod tests {
                 .contains("static")
         );
         config.ia.dynamic_capacity = false;
-        config.ia.disk_cap = 0.into();
+        config.ia.memory_main_queue_cap = 0.into();
         assert!(
             config
                 .validate()
@@ -1475,6 +1488,9 @@ mod tests {
         let mut cfg = Config::default();
         cfg.addr = "127.0.0.1:1234".to_string();
         cfg.data_dir = "/tmp/worker-ia-test".to_string();
+        cfg.ia_segment_store = IaSegmentStore::Memory;
+        assert!(!cfg.is_ia_enabled());
+        cfg.ia_segment_store = IaSegmentStore::Disk;
         cfg.ia.mem_cap = 0_u64.into();
         cfg.ia.disk_cap = (1_u64 << 20).into();
         assert!(cfg.is_ia_enabled());
