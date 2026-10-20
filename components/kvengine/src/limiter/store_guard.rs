@@ -39,10 +39,15 @@ pub struct StoreMemoryGuard {
 }
 
 impl StoreMemoryGuard {
+    /// Pressure collection retains configured boundaries when enforcement is
+    /// disabled. Admission feedback must not disappear with the safety switch.
+    pub fn configured(&self) -> bool {
+        self.sample.is_some_and(|s| s.soft > 0 && s.hard > s.soft)
+    }
+
     /// Whether this Store has an enabled limiter and usable soft/hard limits.
     pub fn enabled(&self) -> bool {
-        self.sample
-            .is_some_and(|s| s.enabled && s.soft > 0 && s.hard > s.soft)
+        self.configured() && self.sample.is_some_and(|s| s.enabled)
     }
 
     /// Missing producer progress cannot authorize new foreground work. This

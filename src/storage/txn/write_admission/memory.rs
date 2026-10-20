@@ -38,6 +38,11 @@ pub struct MemoryPolicy {
 }
 
 impl MemoryPolicy {
+    /// Fast memory feedback remains available when only Store enforcement is
+    /// disabled for controlled experiments.
+    pub fn active(&self) -> bool {
+        self.guard.configured()
+    }
     /// Start without memory or capacity evidence.
     pub fn new(now: Instant) -> Self {
         Self {
@@ -105,7 +110,7 @@ impl MemoryPolicy {
         }
         self.grants = 0.0;
         self.grant_start = now;
-        if !self.guard.enabled() {
+        if !self.active() {
             return;
         }
         let pressured = self.guard.projected(now) >= s.soft as f64;
@@ -138,7 +143,7 @@ impl MemoryPolicy {
         demand: bool,
         now: Instant,
     ) -> Option<f64> {
-        if !self.guard.enabled() {
+        if !self.active() {
             return None;
         }
         if let Some(before) = self.pending_rollback.take() {
@@ -196,8 +201,9 @@ impl MemoryPolicy {
     /// Memory-only upward gate; callers still check IO, apply, old work and
     /// executable demand. Positive low-water oscillations are projected.
     pub fn recovery_ready(&self, now: Instant) -> bool {
-        !self.guard.enabled()
+        !self.active()
             || (!self.guard.blocked(now)
+                && self.guard.fresh(now)
                 && self.guard.projected(now) < self.guard.sample.unwrap().soft as f64
                 && (!self.regulated
                     || (self.healthy_since.is_some_and(|at| {
@@ -320,6 +326,33 @@ mod tests {
                 assert_eq!(candidate, 40.0);
             }
         }
+    }
+
+    #[test]
+    fn test_disabled_store_guard_retains_fast_admission_memory_feedback() {
+        let at = Instant::now();
+        let mut policy = MemoryPolicy::new(at);
+        for i in 0..=5 {
+            let now = at + Duration::from_secs(i);
+            policy.admitted(90);
+            policy.observe(
+                Some(MemorySample {
+                    at: now,
+                    bytes: 610,
+                    soft: 600,
+                    hard: 1000,
+                    enabled: false,
+                }),
+                false,
+                now,
+            );
+        }
+        assert!(policy.active());
+        assert!(!policy.guard.enabled());
+        assert_eq!(
+            policy.candidate(200.0, 40.0, true, at + Duration::from_secs(5)),
+            Some(72.0)
+        );
     }
 
     #[test]

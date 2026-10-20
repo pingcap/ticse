@@ -1385,7 +1385,7 @@ impl<T> Controller<T> {
             return;
         }
 
-        let combined = self.memory.guard.enabled();
+        let combined = self.memory.active();
         if !combined {
             self.recovery
                 .observe(pressure.lsm, pressure.store_lsm_ratio, now);
