@@ -13,14 +13,11 @@ use pd_client::PdClient;
 use raft_proto::eraftpb::Entry;
 use rfenginepb::{
     FileDependency, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
-    RaftEntrySegmentRegionBlock,
 };
 use tikv_util::{box_err, error, info, worker::Runnable};
 
 use super::{
-    super::format::{
-        RAFT_ENTRY_SEGMENT_VERSION, append_segment_region_block, encode_segment, record_entry,
-    },
+    super::format::{SegmentDataFileWriter, encode_segment},
     Published, load_export_state,
 };
 use crate::{
@@ -57,7 +54,7 @@ impl Display for Task {
 #[derive(Debug)]
 struct EncodedDataFile {
     data: Bytes,
-    region_blocks: Vec<RaftEntrySegmentRegionBlock>,
+    metadata: RaftEntrySegmentDataFile,
 }
 
 fn dependency(file_type: FileType, file_id: u64) -> (u32, u64) {
@@ -147,21 +144,23 @@ impl Publication {
         let mut data_files = BTreeMap::new();
         let mut updates = Vec::new();
         for keyspace in regions.chunk_by(|a, b| a.keyspace_id == b.keyspace_id) {
-            let mut data = Vec::new();
-            let mut region_blocks = Vec::new();
+            let mut writer =
+                SegmentDataFileWriter::new(resources.cluster_id, resources.compression_type);
             for region in keyspace {
                 let mut dependencies = BTreeMap::new();
-                let records = fetch_entries(&resources.raft, region).and_then(|entries| {
-                    entries
-                        .iter()
-                        .map(|entry| {
-                            record_dependencies(entry, &mut dependencies)?;
-                            Ok(record_entry(region.region_id, entry))
-                        })
-                        .collect::<Result<Vec<_>>>()
+                let encoded = fetch_entries(&resources.raft, region).and_then(|entries| {
+                    if entries.is_empty() {
+                        return Ok(false);
+                    }
+                    for entry in &entries {
+                        record_dependencies(entry, &mut dependencies)?;
+                    }
+                    writer.append(region.region_id, entries)?;
+                    Ok(true)
                 });
-                let records = match records {
-                    Ok(records) => records,
+                match encoded {
+                    Ok(true) => {}
+                    Ok(false) => continue,
                     Err(error) => {
                         router.send_casual_msg(
                             region.region_id,
@@ -172,9 +171,6 @@ impl Publication {
                         );
                         continue;
                     }
-                };
-                if records.is_empty() {
-                    continue;
                 }
                 updates.push((
                     region.region_id,
@@ -184,23 +180,10 @@ impl Publication {
                         new_file_deps: to_dependencies(dependencies),
                     },
                 ));
-                append_segment_region_block(
-                    &mut data,
-                    &mut region_blocks,
-                    region.region_id,
-                    records,
-                    resources.cluster_id,
-                    resources.compression_type,
-                );
             }
-            if !region_blocks.is_empty() {
-                data_files.insert(
-                    keyspace[0].keyspace_id,
-                    EncodedDataFile {
-                        data: data.into(),
-                        region_blocks,
-                    },
-                );
+            let (data, metadata) = writer.finish();
+            if !metadata.region_blocks.is_empty() {
+                data_files.insert(keyspace[0].keyspace_id, EncodedDataFile { data, metadata });
             }
         }
         Self {
@@ -216,14 +199,11 @@ impl Publication {
         object_ids: &PublishObjectIds,
     ) -> RaftEntrySegment {
         let mut segment = RaftEntrySegment::new();
-        segment.version = RAFT_ENTRY_SEGMENT_VERSION;
         segment.segment_id = object_ids.segment_id;
         segment.cluster_id = resources.cluster_id;
         for (keyspace_id, encoded) in &self.data_files {
-            let mut data_file = RaftEntrySegmentDataFile::new();
+            let mut data_file = encoded.metadata.clone();
             data_file.id = object_ids.data_file_ids[keyspace_id];
-            data_file.compression_type = resources.compression_type.to();
-            data_file.region_blocks = encoded.region_blocks.clone().into();
             let mut segment_data = RaftEntrySegmentData::new();
             segment_data.keyspace_id = *keyspace_id;
             segment_data.data_files.push(data_file);
@@ -390,8 +370,8 @@ async fn publish_objects(resources: &Resources, publication: &Publication) -> Re
         .await?;
     }
 
-    let mut segment = publication.render_segment(resources, object_ids);
-    let segment_data = encode_segment(&mut segment);
+    let segment = publication.render_segment(resources, object_ids);
+    let segment_data = encode_segment(segment)?;
     publish_object(
         resources,
         object_ids.segment_id,
@@ -456,7 +436,7 @@ mod tests {
             peer::ProposalContext,
             raft_group_backup::{
                 exporting::write_export_state,
-                format::{decode_blocks, decode_segment},
+                format::{decode_region_block, decode_segment},
                 test_entry as entry,
             },
         },
@@ -621,15 +601,14 @@ mod tests {
             let mut entries = BTreeMap::new();
             for keyspace in segment.segment_data.into_vec() {
                 for file in keyspace.data_files.into_vec() {
-                    let regions = file
-                        .region_blocks
-                        .iter()
-                        .map(|block| block.region_id)
-                        .collect();
                     let data = read_object(dfs, file.id, FileType::RaftLogSegmentData).await;
-                    for (region, history) in decode_blocks(data, &file, 0, &regions).unwrap() {
+                    for block in &file.region_blocks {
+                        let start = block.compressed_offset as usize;
+                        let end = start + block.compressed_length as usize;
+                        let history =
+                            decode_region_block(&data[start..end], file.compression_type).unwrap();
                         entries
-                            .entry((keyspace.keyspace_id, region))
+                            .entry((keyspace.keyspace_id, block.region_id))
                             .or_insert_with(Vec::new)
                             .extend(history);
                     }

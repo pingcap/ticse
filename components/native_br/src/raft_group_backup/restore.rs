@@ -197,7 +197,7 @@ fn replay_backup(
         session.load(backup_meta.regions.to_vec())?;
         session.next_completed().await?;
         let segment_ids = downloader.list_segments().await?;
-        let files = downloader.read_files(segment_ids, file_concurrency);
+        let files = downloader.read_blocks(segment_ids, file_concurrency);
         drive_replay(files, &mut session, file_concurrency).await?;
         for progress in session.regions() {
             let state = progress.export.get_state();
@@ -278,19 +278,20 @@ mod tests {
     use kvengine::ShardMeta;
     use kvproto::metapb;
     use protobuf::Message;
+    use raft::eraftpb::Entry;
     use rfenginepb::{
-        RaftEntryRecord, RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
+        RaftEntrySegment, RaftEntrySegmentData, RaftEntrySegmentDataFile,
         RaftEntrySegmentRegionBlock, RegionExport,
     };
     use rfstore::store::{
         TERM_KEY,
         peer_storage::{decode_snap_data, encode_snap_data},
-        raft_group_backup::format::segment_data_file_blocks,
+        raft_group_backup::format::{SegmentDataFileWriter, encode_segment},
     };
 
     use super::*;
     use crate::{
-        raft_group_backup::segment_trace::SegmentObjectTrace,
+        raft_group_backup::{segment_trace::SegmentObjectTrace, source::ReplayInput},
         restore_keyspace::{ReportRestoreStepTrait, RestoreStep},
         snapshot_test::{SnapshotTestEnv, key},
     };
@@ -346,7 +347,7 @@ mod tests {
     }
 
     fn replay_inputs(
-        batches: impl Stream<Item = Result<Vec<RaftEntryRecord>>> + Send + 'static,
+        batches: impl Stream<Item = Result<Vec<(u64, Entry)>>> + Send + 'static,
     ) -> impl Stream<Item = Result<impl Future<Output = Result<ReplayBatch>> + Send>> + Send {
         batches.map_ok(move |entries| {
             let (data, file) = encoded_data_file(0, entries);
@@ -356,77 +357,69 @@ mod tests {
 
     fn compressed_replay_batch(data: Bytes, file: RaftEntrySegmentDataFile) -> ReplayBatch {
         let trace = Arc::new(SegmentObjectTrace::segment(0, 0, Arc::new(TestReporter)));
-        let file_trace = SegmentObjectTrace::data_file(&trace, &file);
-        let region_ids = file
+        let file_trace = SegmentObjectTrace::data_file(&trace, file.id, &file.region_blocks[0]);
+        let inputs = file
             .region_blocks
-            .iter()
-            .map(|block| block.region_id)
+            .into_iter()
+            .map(|block| {
+                let start = block.compressed_offset as usize;
+                let end = start + block.compressed_length as usize;
+                ReplayInput {
+                    data: data.slice(start..end),
+                    region_id: block.region_id,
+                    file_id: file.id,
+                    compression_type: file.compression_type,
+                }
+            })
             .collect();
-        let blocks = segment_data_file_blocks(data, &file, 0, &region_ids).unwrap();
-        ReplayBatch::new(blocks, file_trace, trace)
+        ReplayBatch::new(inputs, file_trace, trace)
     }
 
-    fn write_record(id: u64, index: u64) -> RaftEntryRecord {
+    fn write_entry(id: u64, index: u64) -> (u64, Entry) {
         let key = [id.to_be_bytes(), index.to_be_bytes()].concat();
-        one_pc_record(id, index, &key, b"value", index + 1)
+        one_pc_entry(id, index, &key, b"value", index + 1)
     }
 
-    fn custom_record(
+    fn custom_entry(
         region_id: u64,
         index: u64,
         mut builder: rfstore::store::rlog::CustomBuilder,
-    ) -> RaftEntryRecord {
-        let mut record = empty_record(region_id, index);
+    ) -> (u64, Entry) {
         let mut request = kvproto::raft_cmdpb::RaftCmdRequest::default();
         request.mut_header().mut_region_epoch().set_version(1);
         request.set_custom_request(builder.build());
-        record.data = request.write_to_bytes().unwrap();
-        record
+        (
+            region_id,
+            Entry {
+                index,
+                term: 1,
+                data: request.write_to_bytes().unwrap().into(),
+                ..Default::default()
+            },
+        )
     }
 
-    fn one_pc_record(id: u64, index: u64, key: &[u8], value: &[u8], ts: u64) -> RaftEntryRecord {
+    fn one_pc_entry(id: u64, index: u64, key: &[u8], value: &[u8], ts: u64) -> (u64, Entry) {
         let mut builder = rfstore::store::rlog::CustomBuilder::new();
         builder.set_type(rfstore::store::rlog::CustomRaftLogType::OnePc);
         builder.append_one_pc(key, value, false, false, ts - 1, ts);
-        custom_record(id, index, builder)
-    }
-
-    fn encoded_segment(mut segment: RaftEntrySegment) -> Bytes {
-        segment.checksum = 0;
-        segment.checksum = crc32c::crc32c(&segment.write_to_bytes().unwrap());
-        segment.write_to_bytes().unwrap().into()
+        custom_entry(id, index, builder)
     }
 
     fn encoded_data_file(
         cluster_id: u64,
-        entries: Vec<RaftEntryRecord>,
+        entries: Vec<(u64, Entry)>,
     ) -> (Bytes, RaftEntrySegmentDataFile) {
         let mut regions = BTreeMap::<u64, Vec<_>>::new();
-        for entry in entries {
-            regions.entry(entry.region_id).or_default().push(entry);
+        for (region_id, entry) in entries {
+            regions.entry(region_id).or_default().push(entry);
         }
-        let mut file = RaftEntrySegmentDataFile::default();
-        file.compression_type = rfengine::CompressionType::Lz4Compression.to();
-        let mut data = Vec::new();
+        let mut writer =
+            SegmentDataFileWriter::new(cluster_id, rfengine::CompressionType::Lz4Compression);
         for (region_id, entries) in regions {
-            let mut block = RaftEntrySegment::default();
-            block.version = 1;
-            block.cluster_id = cluster_id;
-            let first_index = entries.first().unwrap().index;
-            let last_index = entries.last().unwrap().index;
-            block.entries = entries.into();
-            let start = data.len();
-            rfengine::compress_lz4(&encoded_segment(block), &mut data).unwrap();
-            file.region_blocks.push(RaftEntrySegmentRegionBlock {
-                region_id,
-                first_index,
-                last_index,
-                compressed_offset: start as u64,
-                compressed_length: (data.len() - start) as u64,
-                ..Default::default()
-            });
+            writer.append(region_id, entries).unwrap();
         }
-        (data.into(), file)
+        writer.finish()
     }
 
     fn snapshot_export(cs: &kvenginepb::ChangeSet, index: u64, target: u64) -> RegionExport {
@@ -449,27 +442,30 @@ mod tests {
         export
     }
 
-    fn empty_record(id: u64, index: u64) -> RaftEntryRecord {
-        let mut record = RaftEntryRecord::default();
-        record.region_id = id;
-        record.index = index;
-        record.term = 1;
-        record
+    fn empty_entry(id: u64, index: u64) -> (u64, Entry) {
+        (
+            id,
+            Entry {
+                index,
+                term: 1,
+                ..Default::default()
+            },
+        )
     }
 
-    fn lock_record(id: u64, index: u64, lock: &txn_types::Lock) -> RaftEntryRecord {
+    fn lock_entry(id: u64, index: u64, lock: &txn_types::Lock) -> (u64, Entry) {
         let mut builder = rfstore::store::rlog::CustomBuilder::new();
         builder.set_type(rfstore::store::rlog::CustomRaftLogType::Prewrite);
         builder.append_lock(&lock.primary, &lock.to_bytes());
-        custom_record(id, index, builder)
+        custom_entry(id, index, builder)
     }
 
-    fn txn_file_record(
+    fn txn_file_entry(
         env: &SnapshotTestEnv,
         id: u64,
         index: u64,
         lock: &txn_types::Lock,
-    ) -> RaftEntryRecord {
+    ) -> (u64, Entry) {
         use kvengine::{
             dfs::{FileType, Options},
             table::{InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder},
@@ -505,7 +501,7 @@ mod tests {
             ApiV2::get_keyspace_range_by_id(keyspace);
         let mut builder = rfstore::store::rlog::CustomBuilder::new();
         builder.set_txn_file(&txn_file);
-        custom_record(id, index, builder)
+        custom_entry(id, index, builder)
     }
 
     // This adapter preserves the production ownership boundary: only manifests
@@ -546,7 +542,7 @@ mod tests {
         env: &SnapshotTestEnv,
         id: u64,
         snapshots: &[kvenginepb::ChangeSet],
-        entries: Vec<RaftEntryRecord>,
+        entries: Vec<(u64, Entry)>,
         upload_data: bool,
     ) {
         use kvengine::dfs::{FileType, Options};
@@ -561,14 +557,13 @@ mod tests {
             })
             .collect::<BTreeMap<_, _>>();
         let mut groups = BTreeMap::<u32, Vec<_>>::new();
-        for entry in entries {
+        for (region_id, entry) in entries {
             groups
-                .entry(keyspaces[&entry.region_id])
+                .entry(keyspaces[&region_id])
                 .or_default()
-                .push(entry);
+                .push((region_id, entry));
         }
         let mut metadata = RaftEntrySegment::default();
-        metadata.version = 1;
         metadata.cluster_id = 1;
         metadata.segment_id = id;
         for (offset, (keyspace, entries)) in groups.into_iter().enumerate() {
@@ -593,7 +588,7 @@ mod tests {
             .get_runtime()
             .block_on(env.dfs.create(
                 id,
-                encoded_segment(metadata),
+                encode_segment(metadata).unwrap(),
                 Options::default().with_type(FileType::RaftLogSegment),
             ))
             .unwrap();
@@ -626,8 +621,8 @@ mod tests {
             1001,
             &snapshots,
             vec![
-                one_pc_record(701, 6, &key(42, b"a"), b"new a", 30),
-                one_pc_record(907, 6, &key(42, b"n"), b"already complete poison", 94),
+                one_pc_entry(701, 6, &key(42, b"a"), b"new a", 30),
+                one_pc_entry(907, 6, &key(42, b"n"), b"already complete poison", 94),
             ],
             true,
         );
@@ -642,9 +637,9 @@ mod tests {
                 indexes
                     .map(|index| {
                         if index == 8 {
-                            lock_record(701, index, &pending)
+                            lock_entry(701, index, &pending)
                         } else {
-                            empty_record(701, index)
+                            empty_entry(701, index)
                         }
                     })
                     .collect(),
@@ -658,7 +653,7 @@ mod tests {
                 &env,
                 segment,
                 &snapshots,
-                indexes.map(|index| empty_record(1203, index)).collect(),
+                indexes.map(|index| empty_entry(1203, index)).collect(),
                 false,
             );
         }
@@ -666,7 +661,7 @@ mod tests {
             &env,
             460,
             &snapshots,
-            vec![empty_record(1203, 8), empty_record(1203, 9)],
+            vec![empty_entry(1203, 8), empty_entry(1203, 9)],
             true,
         );
         // Committed duplicate entries agree; past-target poison stays unapplied.
@@ -676,13 +671,13 @@ mod tests {
             2003,
             &snapshots,
             vec![
-                one_pc_record(701, 6, &key(42, b"a"), b"new a", 30),
-                one_pc_record(701, 7, &key(42, b"b"), b"", 32),
-                lock_record(701, 8, &pending),
-                empty_record(701, 9),
-                one_pc_record(701, 10, &key(42, b"a"), b"past target poison", 92),
-                txn_file_record(&env, 1203, 6, &chunk_lock),
-                empty_record(1203, 7),
+                one_pc_entry(701, 6, &key(42, b"a"), b"new a", 30),
+                one_pc_entry(701, 7, &key(42, b"b"), b"", 32),
+                lock_entry(701, 8, &pending),
+                empty_entry(701, 9),
+                one_pc_entry(701, 10, &key(42, b"a"), b"past target poison", 92),
+                txn_file_entry(&env, 1203, 6, &chunk_lock),
+                empty_entry(1203, 7),
             ],
             true,
         );
@@ -718,7 +713,7 @@ mod tests {
                 .unwrap();
             let downloader =
                 SegmentDownloader::new(env.dfs.clone(), &input, Arc::new(TestReporter));
-            let files = downloader.read_files(vec![1001, invalid_id], 1);
+            let files = downloader.read_blocks(vec![1001, invalid_id], 1);
             futures::pin_mut!(files);
             let first = files.try_next().await.unwrap().unwrap();
             let batch = first.await.unwrap();
@@ -730,7 +725,7 @@ mod tests {
             ));
 
             // A deferred block whose prefix never arrives must fail at EOF.
-            let files = downloader.read_files(vec![450], 1);
+            let files = downloader.read_blocks(vec![450], 1);
             futures::pin_mut!(files);
             let error = files.try_next().await.err().unwrap();
             assert!(matches!(
@@ -743,7 +738,7 @@ mod tests {
     #[test]
     fn test_parallel_replay_returns_apply_error_while_source_is_pending() {
         let batches = replay_inputs(async_stream::try_stream! {
-            yield vec![write_record(10, 2)];
+            yield vec![write_entry(10, 2)];
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             panic!("replay waited for source after a worker failure");
         });

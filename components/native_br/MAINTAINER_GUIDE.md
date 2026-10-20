@@ -574,7 +574,8 @@ loads the materialized snapshots into the keyspace pipeline
 - `SegmentDownloader` selects Regions independently of Session execution. DFS
   owns file addressing; range requests read only selected compressed blocks.
   The driver bounds concurrent downloads and replay batches; this count limit
-  does not bound metadata or total process memory. Batches retain their bytes
+  does not bound metadata or total process memory. Selected blocks retain their
+  downloaded bytes until worker-side decoding; batches retain source traces
   through apply and flush. Complete snapshots require no archive reads. Apply
   resolves table and transaction-file references.
 - [Reference collection](src/raft_group_backup/stats.rs) keeps one inclusive replay

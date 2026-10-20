@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use rfenginepb::RaftEntrySegmentDataFile;
+use rfenginepb::RaftEntrySegmentRegionBlock;
 use slog_global::info;
 use tikv_util::time::Instant;
 
@@ -43,16 +43,16 @@ impl SegmentObjectTrace {
     }
 
     /// Starts a data-file download in the segment's span namespace.
-    pub fn data_file(segment: &Self, file: &RaftEntrySegmentDataFile) -> Self {
+    pub fn data_file(segment: &Self, file_id: u64, block: &RaftEntrySegmentRegionBlock) -> Self {
         info!("committed-log data file download started";
             "span_id" => format_args!("s{:016x}", segment.span_id),
             "segment_id" => segment.segment_id,
-            "data_file_id" => file.id,
-            "data_file" => ?file);
+            "data_file_id" => file_id,
+            "block" => ?block);
         Self {
             span_id: segment.span_id,
             segment_id: segment.segment_id,
-            file_id: Some(file.id),
+            file_id: Some(file_id),
             start: Instant::now(),
             reporter: None,
         }
