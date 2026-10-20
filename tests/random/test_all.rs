@@ -15,7 +15,10 @@ use futures::executor::block_on;
 use kvengine::{
     dfs::{self, DFSConfig, DFSConnOptions, FileType, new_dfs_from_config},
     ia::util::IaConfig,
-    metrics::{ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER},
+    metrics::{
+        ENGINE_IA_SYNC_READ_COUNTER, ENGINE_REMOTE_COMPACT_EXCEED_MEMORY_LIMIT_COUNTER,
+        ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER,
+    },
     table::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
     },
@@ -759,6 +762,11 @@ async fn verify_cluster(
 
     // TODO: check storage class property.
     assert_eq!(ENGINE_IA_SYNC_READ_COUNTER.get(), 0);
+    assert_eq!(
+        ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.get(),
+        0,
+        "unexpected EXTRA_CF entry in txn-file conflict scan"
+    );
 
     records_cnt
 }
