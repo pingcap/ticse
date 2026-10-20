@@ -1543,6 +1543,10 @@ Why:
   Crossbeam retained-object estimates until final readers release them. Shared
   split backing is charged once. Their O(1) snapshots include retired generations,
   exclude unapplied writes/RSS, and do not replace periodic usage-stat semantics.
+  The foreground scheduler exports a coherent source tuple with an independent
+  process-lifetime epoch/monotonic origin; scrapes age that tuple without sampling
+  again. Derive growth from source elapsed time, never scrape time minus a
+  separately published age gauge.
 - `EngineCore::write_pressure` shares Store-wide WAL/apply batch lifetime
   observations with the foreground scheduler. It never blocks engine work.
 - Each tracker also measures the union of outstanding-work intervals between

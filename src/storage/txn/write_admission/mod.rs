@@ -79,6 +79,7 @@ impl<T> Admission<T> {
         controller
             .memory
             .observe(Some(sample), process, Instant::now());
+        metrics::record_memory_source(controller.memory.guard.sample);
     }
     #[cfg(test)]
     pub fn new(

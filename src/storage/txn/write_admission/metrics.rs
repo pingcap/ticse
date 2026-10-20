@@ -2,15 +2,20 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use kvengine::limiter::store_guard::MemorySample;
 use lazy_static::lazy_static;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use prometheus::{
     Counter, CounterVec, GaugeVec, Histogram, HistogramVec, IntCounter, IntCounterVec,
-    exponential_buckets, register_counter_vec, register_gauge_vec, register_histogram,
-    register_histogram_vec, register_int_counter, register_int_counter_vec,
+    core::{Collector, Desc},
+    exponential_buckets,
+    proto::{Gauge, LabelPair, Metric, MetricFamily, MetricType},
+    register_counter_vec, register_gauge_vec, register_histogram, register_histogram_vec,
+    register_int_counter, register_int_counter_vec,
 };
 
 use super::{
@@ -21,6 +26,126 @@ use super::{
 // A lifetime bound, not an active-keyspace bound: tenant churn must not grow
 // Prometheus cardinality forever. Overflow remains visible as an aggregate.
 const MAX_METRIC_KEYSPACES: usize = 128;
+
+const MEMORY_SOURCE_NAME: &str = "tikv_storage_write_admission_store_memory_source";
+const MEMORY_SOURCE_HELP: &str = "One coherent Store memory source epoch: process-local generation, \
+    monotonic sample elapsed seconds, allocated bytes, and current source age seconds";
+
+#[derive(Clone, Copy)]
+struct MemorySourceSnapshot {
+    origin: Instant,
+    at: Instant,
+    generation: u64,
+    bytes: u64,
+}
+
+struct MemorySourceInner {
+    desc: Desc,
+    snapshot: Mutex<Option<MemorySourceSnapshot>>,
+}
+
+/// One Store per process, independent of admission controller lifetimes. A
+/// scrape copies the source tuple once; independent Gauge reads cannot provide
+/// this guarantee. Local tests must not share synthetic source clocks.
+#[derive(Clone)]
+struct MemorySourceCollector(Arc<MemorySourceInner>);
+
+impl MemorySourceCollector {
+    fn new() -> Self {
+        Self(Arc::new(MemorySourceInner {
+            desc: Desc::new(
+                MEMORY_SOURCE_NAME.to_owned(),
+                MEMORY_SOURCE_HELP.to_owned(),
+                vec!["kind".to_owned()],
+                Default::default(),
+            )
+            .unwrap(),
+            snapshot: Mutex::new(None),
+        }))
+    }
+
+    /// Keep the original source clock across mode and cost-model resets. A
+    /// repeated observation, including an older sampler cache, is not an epoch.
+    fn observe(&self, sample: Option<MemorySample>) {
+        let Some(sample) = sample else {
+            return;
+        };
+        let mut snapshot = self.0.snapshot.lock();
+        if snapshot.is_some_and(|old| sample.at <= old.at) {
+            return;
+        }
+        let (origin, generation) = snapshot.map_or((sample.at, 1), |old| {
+            (old.origin, old.generation.saturating_add(1))
+        });
+        *snapshot = Some(MemorySourceSnapshot {
+            origin,
+            at: sample.at,
+            generation,
+            bytes: sample.bytes,
+        });
+    }
+
+    fn collect_with_clock(&self, now: impl FnOnce() -> Instant) -> Vec<MetricFamily> {
+        let snapshot = *self.0.snapshot.lock();
+        let Some(snapshot) = snapshot else {
+            return Vec::new();
+        };
+        // No metrics lock is held while reading time or constructing protobufs.
+        // In particular, collection never calls a controller or a producer.
+        let now = now();
+        let mut family = MetricFamily::new();
+        family.set_name(MEMORY_SOURCE_NAME.to_owned());
+        family.set_help(MEMORY_SOURCE_HELP.to_owned());
+        family.set_field_type(MetricType::GAUGE);
+        for (kind, value) in [
+            ("generation", snapshot.generation as f64),
+            (
+                "sample_elapsed_seconds",
+                snapshot.at.duration_since(snapshot.origin).as_secs_f64(),
+            ),
+            ("allocated_bytes", snapshot.bytes as f64),
+            (
+                "source_age_seconds",
+                now.saturating_duration_since(snapshot.at).as_secs_f64(),
+            ),
+        ] {
+            let mut label = LabelPair::new();
+            label.set_name("kind".to_owned());
+            label.set_value(kind.to_owned());
+            let mut gauge = Gauge::new();
+            gauge.set_value(value);
+            let mut metric = Metric::new();
+            metric.mut_label().push(label);
+            metric.set_gauge(gauge);
+            family.mut_metric().push(metric);
+        }
+        vec![family]
+    }
+}
+
+impl Collector for MemorySourceCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.0.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.collect_with_clock(Instant::now)
+    }
+}
+
+lazy_static! {
+    static ref MEMORY_SOURCE: MemorySourceCollector = {
+        let collector = MemorySourceCollector::new();
+        prometheus::register(Box::new(collector.clone())).unwrap();
+        collector
+    };
+}
+
+/// Publish only the accepted source sample, including during mode handoffs.
+/// Missing observations leave the existing source epoch aging naturally.
+pub fn record_memory_source(sample: Option<MemorySample>) {
+    MEMORY_SOURCE.observe(sample);
+}
 
 #[derive(Clone, Copy)]
 pub enum WorkStage {
@@ -429,8 +554,19 @@ pub fn record_store_flow(action: &str, bytes: usize) {
 }
 
 pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
+    record_with_memory_source(c, p, now, detailed, &MEMORY_SOURCE);
+}
+
+fn record_with_memory_source<T>(
+    c: &Controller<T>,
+    p: Pressure,
+    now: Instant,
+    detailed: bool,
+    memory_source: &MemorySourceCollector,
+) {
     let memory = &c.memory;
     let guard = &memory.guard;
+    memory_source.observe(guard.sample);
     for (name, value) in [
         (
             "enabled",
@@ -953,6 +1089,8 @@ pub fn outcome(outcome: &str, waited: std::time::Duration) {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::mpsc, thread};
+
     use prometheus::{Opts, core::Collector};
 
     use super::*;
@@ -965,6 +1103,196 @@ mod tests {
             )
             .unwrap(),
         )
+    }
+
+    fn memory_sample(at: Instant, bytes: u64) -> MemorySample {
+        MemorySample {
+            at,
+            bytes,
+            soft: 600,
+            hard: 1000,
+            enabled: false,
+        }
+    }
+
+    fn memory_source_values(families: Vec<MetricFamily>) -> BTreeMap<String, f64> {
+        assert_eq!(families.len(), 1);
+        let family = &families[0];
+        assert_eq!(family.get_name(), MEMORY_SOURCE_NAME);
+        assert_eq!(family.get_field_type(), MetricType::GAUGE);
+        assert_eq!(family.get_metric().len(), 4);
+        family
+            .get_metric()
+            .iter()
+            .map(|metric| {
+                assert_eq!(metric.get_label().len(), 1);
+                assert_eq!(metric.get_label()[0].get_name(), "kind");
+                (
+                    metric.get_label()[0].get_value().to_owned(),
+                    metric.get_gauge().get_value(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_memory_source_elapsed_uses_source_time_and_scrapes_only_age_it() {
+        let collector = MemorySourceCollector::new();
+        assert!(collector.collect().is_empty());
+        let at = Instant::now();
+        collector.observe(Some(memory_sample(at, 100)));
+        let first = memory_source_values(collector.collect_with_clock(|| at));
+        assert_eq!(first["generation"], 1.0);
+        assert_eq!(first["sample_elapsed_seconds"], 0.0);
+        assert_eq!(first["allocated_bytes"], 100.0);
+
+        for seconds in [5, 10_000] {
+            let old = memory_source_values(
+                collector.collect_with_clock(|| at + Duration::from_secs(seconds)),
+            );
+            assert_eq!(old["generation"], first["generation"]);
+            assert_eq!(
+                old["sample_elapsed_seconds"],
+                first["sample_elapsed_seconds"]
+            );
+            assert_eq!(old["allocated_bytes"], first["allocated_bytes"]);
+            assert_eq!(old["source_age_seconds"], seconds as f64);
+        }
+
+        collector.observe(Some(memory_sample(at + Duration::from_secs(3), 400)));
+        let next =
+            memory_source_values(collector.collect_with_clock(|| at + Duration::from_secs(50_000)));
+        assert_eq!(next["generation"], 2.0);
+        assert_eq!(
+            next["sample_elapsed_seconds"] - first["sample_elapsed_seconds"],
+            3.0
+        );
+        assert_eq!(next["source_age_seconds"], 49_997.0);
+        assert_eq!(
+            (next["allocated_bytes"] - first["allocated_bytes"])
+                / (next["sample_elapsed_seconds"] - first["sample_elapsed_seconds"]),
+            100.0
+        );
+    }
+
+    #[test]
+    fn test_memory_source_ignores_missing_repeated_and_reordered_samples() {
+        let collector = MemorySourceCollector::new();
+        let at = Instant::now();
+        collector.observe(Some(memory_sample(at, 100)));
+        collector.observe(None);
+        collector.observe(Some(memory_sample(at, 999)));
+        collector.observe(Some(memory_sample(at - Duration::from_secs(1), 999)));
+        let unchanged =
+            memory_source_values(collector.collect_with_clock(|| at + Duration::from_secs(4)));
+        assert_eq!(unchanged["generation"], 1.0);
+        assert_eq!(unchanged["allocated_bytes"], 100.0);
+        assert_eq!(unchanged["source_age_seconds"], 4.0);
+
+        // Reclamation is a new observation even when the allocation decreases.
+        collector.observe(Some(memory_sample(at + Duration::from_secs(2), 50)));
+        collector.observe(Some(memory_sample(at + Duration::from_secs(1), 999)));
+        let next =
+            memory_source_values(collector.collect_with_clock(|| at + Duration::from_secs(4)));
+        assert_eq!(next["generation"], 2.0);
+        assert_eq!(next["sample_elapsed_seconds"], 2.0);
+        assert_eq!(next["allocated_bytes"], 50.0);
+        assert_eq!(next["source_age_seconds"], 2.0);
+    }
+
+    #[test]
+    fn test_memory_source_collect_keeps_one_epoch_during_concurrent_publication() {
+        let collector = MemorySourceCollector::new();
+        let at = Instant::now();
+        collector.observe(Some(memory_sample(at, 111)));
+        let writer = collector.clone();
+        let (publish, begin) = mpsc::channel();
+        let (published, done) = mpsc::channel();
+        let writer = thread::spawn(move || {
+            begin.recv_timeout(Duration::from_secs(5)).unwrap();
+            writer.observe(Some(memory_sample(at + Duration::from_secs(2), 222)));
+            published.send(()).unwrap();
+        });
+        let old = memory_source_values(collector.collect_with_clock(|| {
+            // The collector has copied and unlocked its tuple before asking
+            // for time. Publish a complete new epoch before rendering the old.
+            publish.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+            at + Duration::from_secs(10)
+        }));
+        writer.join().unwrap();
+        assert_eq!(old["generation"], 1.0);
+        assert_eq!(old["sample_elapsed_seconds"], 0.0);
+        assert_eq!(old["allocated_bytes"], 111.0);
+        assert_eq!(old["source_age_seconds"], 10.0);
+        let new =
+            memory_source_values(collector.collect_with_clock(|| at + Duration::from_secs(10)));
+        assert_eq!(new["generation"], 2.0);
+        assert_eq!(new["sample_elapsed_seconds"], 2.0);
+        assert_eq!(new["allocated_bytes"], 222.0);
+        assert_eq!(new["source_age_seconds"], 8.0);
+    }
+
+    #[test]
+    fn test_memory_source_registered_clone_exports_the_shared_snapshot() {
+        let collector = MemorySourceCollector::new();
+        let registry = prometheus::Registry::new();
+        registry.register(Box::new(collector.clone())).unwrap();
+        assert!(registry.gather().is_empty());
+        let at = Instant::now() - Duration::from_secs(3);
+        collector.observe(Some(memory_sample(at, 100)));
+        collector.observe(Some(memory_sample(at + Duration::from_secs(1), 200)));
+        let values = memory_source_values(registry.gather());
+        assert_eq!(values["generation"], 2.0);
+        assert_eq!(values["sample_elapsed_seconds"], 1.0);
+        assert_eq!(values["allocated_bytes"], 200.0);
+        assert!(values["source_age_seconds"] >= 2.0);
+    }
+
+    #[test]
+    fn test_memory_source_survives_modes_cost_resets_and_disabled_diagnostics() {
+        let collector = MemorySourceCollector::new();
+        let at = Instant::now();
+        let mut controller = Controller::<()>::new(
+            super::super::controller::Limits {
+                pending_bytes: 100_000,
+                tenant_pending_bytes: 30_000,
+                inflight_bytes: 50_000,
+                inflight_count: 8,
+            },
+            at,
+        );
+        let pressure = super::super::Sampler::new().sample_at(None, at).pressure;
+        controller
+            .memory
+            .observe(Some(memory_sample(at, 100)), false, at);
+        for mode in [Mode::Off, Mode::Auto, Mode::DryRun, Mode::Off] {
+            controller.set_mode(mode, at);
+            record_with_memory_source(&controller, pressure, at, false, &collector);
+            let values = memory_source_values(collector.collect_with_clock(|| at));
+            assert_eq!(values["generation"], 1.0);
+            assert_eq!(values["sample_elapsed_seconds"], 0.0);
+            assert_eq!(values["allocated_bytes"], 100.0);
+        }
+
+        let mut model = controller.cost_model;
+        model.key_cost += 1;
+        controller.set_cost_model(model, at).unwrap();
+        assert_eq!(controller.memory.samples, 0);
+        record_with_memory_source(&controller, pressure, at, false, &collector);
+        let unchanged = memory_source_values(collector.collect_with_clock(|| at));
+        assert_eq!(unchanged["generation"], 1.0);
+        assert_eq!(unchanged["sample_elapsed_seconds"], 0.0);
+
+        let next = at + Duration::from_secs(6);
+        controller
+            .memory
+            .observe(Some(memory_sample(next, 700)), false, next);
+        record_with_memory_source(&controller, pressure, next, false, &collector);
+        let values = memory_source_values(collector.collect_with_clock(|| next));
+        assert_eq!(values["generation"], 2.0);
+        assert_eq!(values["sample_elapsed_seconds"], 6.0);
+        assert_eq!(values["allocated_bytes"], 700.0);
     }
 
     #[test]
