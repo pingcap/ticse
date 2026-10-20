@@ -17,6 +17,7 @@ const RECOVER_INTERVAL: Duration = Duration::from_secs(20);
 /// Memory candidates and validation history for the one Store rate. Only the
 /// enclosing arbiter applies candidates; the guard never owns a token bucket.
 pub struct MemoryPolicy {
+    pub samples: u64,
     pub guard: StoreMemoryGuard,
     pub regulated: bool,
     pub grant_rate: Option<f64>,
@@ -46,6 +47,7 @@ impl MemoryPolicy {
     /// Start without memory or capacity evidence.
     pub fn new(now: Instant) -> Self {
         Self {
+            samples: 0,
             guard: StoreMemoryGuard::default(),
             regulated: false,
             grant_rate: None,
@@ -97,6 +99,7 @@ impl MemoryPolicy {
             return;
         }
         self.last_sample = Some(s.at);
+        self.samples = self.samples.saturating_add(1);
         let elapsed = now.saturating_duration_since(self.grant_start);
         if !elapsed.is_zero() {
             self.windows.push_back((elapsed, self.grants));
