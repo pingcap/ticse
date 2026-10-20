@@ -365,3 +365,24 @@ degradation, restoration, accounting and both mode handoffs with fixed topology.
 The `store_memory` gauges distinguish allocation bytes, projection, real grants,
 rate cuts/probes and guard state; `store_flow_total` separately counts admitted
 Store skips and legacy byte consume/refund visits. A skip is not a byte charge.
+
+## Admission timing diagnostics
+
+With detailed diagnostics and a write-path keyspace allowlist, request stages
+separate `admission_prepare`, `admission_enqueue_to_grant`,
+`admission_grant_to_dispatch`, and `admission_dispatch`. Preparation starts at
+the existing admission timer before latch hashing. Enqueue timing starts inside
+submit after acquiring the controller mutex; grant is observed immediately after
+its decision returns. Dispatch measures the synchronous scheduler handoff after
+the admission wait has been recorded. These boundaries overlap existing stages;
+none is a pure token wait, and their percentile values must not be added.
+
+`tikv_storage_write_admission_controller_lock_seconds{operation,phase}` records
+mutex wait/hold with fixed call-site labels, publishing only after unlock.
+`tikv_storage_write_admission_loop_duration_seconds{phase}` separates producer
+sampling, feedback, metrics publication, dispatch, and queue draining. Its
+`notify_to_resume` phase measures the earliest coalesced notification until the
+notify branch resumes, including work before the loop awaits; it is not a
+per-request runnable delay. The existing timer lateness remains a different
+boundary. Detailed tenant block gauges distinguish memory and in-flight resource
+gates, but periodic gauges cannot establish historical blocking durations.

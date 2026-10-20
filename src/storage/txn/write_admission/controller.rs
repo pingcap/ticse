@@ -530,10 +530,23 @@ impl<T> Controller<T> {
                     .sum();
                 let head = tenant.pending.first().map(|id| self.requests[id].request);
                 let reason = head.map_or("none", |r| {
+                    let (reserved_bytes, reserved_slots) = self.inflight_reserve(r);
                     if self.memory_pressure {
-                        "memory"
-                    } else if !self.fits(r) {
-                        "resources"
+                        "process_memory"
+                    } else if self.memory.guard.paused {
+                        "store_memory"
+                    } else if self.inflight_count
+                        >= self.limits.inflight_count.saturating_sub(reserved_slots)
+                    {
+                        "inflight_count"
+                    } else if r.memory
+                        > self
+                            .limits
+                            .inflight_bytes
+                            .saturating_sub(self.inflight_bytes)
+                            .saturating_sub(reserved_bytes)
+                    {
+                        "inflight_bytes"
                     } else if budget.guarantee_candidate(r.tenant, r.cost).is_some() {
                         "ready"
                     } else if !budget.elastic_eligible(r.tenant, r.cost) {
