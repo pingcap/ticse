@@ -2127,7 +2127,7 @@ impl SnapAccessCore {
         let mut outer_val_buf = vec![];
         while write_iter.valid() {
             if write_iter.key() >= upper_bound {
-                return None;
+                break;
             }
             let write_iter_val = write_iter.value();
             if !write_iter_val.is_deleted()
@@ -2150,6 +2150,72 @@ impl SnapAccessCore {
                 }
             }
             next!(write_iter).await;
+        }
+        self.get_txn_file_extra_cf_conflict_write(txn_file).await
+    }
+
+    #[maybe_async::both]
+    async fn get_txn_file_extra_cf_conflict_write(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, UserMeta)> {
+        self.check_sync(EXTRA_CF).await;
+        let mut stats = TsFilterStats::default();
+        let iters = self
+            .collect_cf_iters_above_ts(
+                EXTRA_CF,
+                txn_file.start_ts(),
+                None,
+                true,
+                |skl: &SkipListExt, _| skl.new_iterator(false),
+                &mut stats,
+            )
+            .into_iters();
+        let mut iter = AsyncMergeIterator::new(iters, false, false);
+        let lower_bound = txn_file
+            .smallest()
+            .max(txn_file.lower_bound())
+            .max(self.data.inner_start());
+        let upper_bound = txn_file.upper_bound().min(self.data.inner_end());
+        iter.seek(lower_bound).await;
+        while iter.valid() {
+            let status_key = iter.key();
+            let value = iter.value();
+            if value.is_deleted() {
+                next!(iter).await;
+                continue;
+            }
+            if status_key.len() < U64_SIZE {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let (raw_key, mut start_ts_suffix) = status_key.split_at(status_key.len() - U64_SIZE);
+            let meta = value.user_meta();
+            if meta.len() != USER_META_SIZE || meta[0] != USER_META_FORMAT_V1 {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let user_meta = UserMeta::from_slice(meta);
+            if user_meta.start_ts != !start_ts_suffix.get_u64() {
+                ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER.inc();
+                next!(iter).await;
+                continue;
+            }
+            let raw_key = InnerKey::from_inner_buf(raw_key);
+            if raw_key >= upper_bound || raw_key > txn_file.biggest() {
+                break;
+            }
+            if raw_key >= lower_bound
+                && user_meta.commit_ts > txn_file.start_ts()
+                && txn_file.contains_key(raw_key)
+            {
+                let mut outer_key = self.data.keyspace_prefix().to_vec();
+                outer_key.extend_from_slice(raw_key.as_ref());
+                return Some((outer_key, user_meta));
+            }
+            next!(iter).await;
         }
         None
     }

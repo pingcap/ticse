@@ -306,6 +306,12 @@ lazy_static! {
         "Number of transaction file locks",
     )
     .unwrap();
+    pub static ref ENGINE_TXN_FILE_EXTRA_CF_UNEXPECTED_ENTRY_COUNTER: IntCounter =
+        register_int_counter!(
+            "kv_engine_txn_file_extra_cf_unexpected_entries_total",
+            "Non-deleted EXTRA_CF entries skipped by txn-file conflict scans for a missing timestamp suffix, invalid user metadata, or mismatched start timestamp",
+        )
+        .unwrap();
     pub static ref ENGINE_COLUMNAR_FILES_COUNT: IntGaugeVec = register_int_gauge_vec!(
         "kv_engine_columnar_files_count",
         "Number of columnar files in the engine",
