@@ -437,6 +437,10 @@ pub fn record<T>(c: &Controller<T>, p: Pressure, now: Instant, detailed: bool) {
             f64::from(guard.enabled() && c.io_budget.is_some()),
         ),
         (
+            "feedback_enabled",
+            f64::from(memory.active() && c.io_budget.is_some()),
+        ),
+        (
             "allocated_bytes",
             guard.sample.map_or(f64::NAN, |s| s.bytes as f64),
         ),

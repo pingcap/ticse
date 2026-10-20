@@ -319,7 +319,7 @@ impl<T> Admission<T> {
                 _ => Health::Unknown,
             };
         }
-        if controller.io_budget.is_some() && controller.memory.guard.enabled() {
+        if controller.io_budget.is_some() && controller.memory.active() {
             let guard = &controller.memory.guard;
             let sample = guard.sample.unwrap();
             pressure.store_lsm_ratio = Some(sample.bytes as f64 / sample.soft as f64);

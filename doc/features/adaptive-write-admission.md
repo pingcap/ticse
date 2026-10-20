@@ -46,7 +46,8 @@ that does not mean the memtable usage or LSM pressure source is unavailable.
 This switch supports controlled validation and does not establish that the
 current AC policy safely replaces StoreLimiter.
 
-With dynamic admission and Store enforcement enabled, Auto instead combines
+Dynamic Auto retains fast memory feedback even when Store enforcement is disabled.
+With Store enforcement enabled, it additionally combines
 early memory regulation with the independent Store emergency guard. One-second
 O(1) observations count Arena allocation capacity and Crossbeam retained-object
 estimates, including reader-held retired generations, independently of the
@@ -168,7 +169,7 @@ reclaimed by their admission deadline or shutdown.
 | --- | --- |
 | Raft IO/WAL | The recent one-second physical persist, channel/pending wait, batch size, and live queue age are the preferred feedback. The coarse WAL batch lifetime/busy signal is a fallback in the same IO domain, not another independent cut vote. |
 | Apply | Committed batch lifetime through apply completion, including queued/paused/split work; age or completed interval peak >= 100 ms. |
-| LSM | Combined Auto uses one-second allocation observations: soft pressure first cuts elastic, continued growth/headroom exhaustion can reduce equal guarantees, and an independent guard pauses grants near hard. Uncombined experiments retain the roughly 10 s Store usage source. Region pressure stays with RegionLimiter. |
+| LSM | Combined Auto uses one-second allocation observations: soft pressure first cuts elastic, continued growth/headroom exhaustion can reduce equal guarantees, and an independent guard pauses grants near hard. Without dynamic admission, compatibility feedback retains the roughly 10 s Store usage source. Region pressure stays with RegionLimiter. |
 
 Fast observations run every 100 ms. Ordinary Raft IO cuts require three consecutive
 disjoint pressured one-second windows; missing or unpressured windows reset the
