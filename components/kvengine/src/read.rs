@@ -3292,16 +3292,19 @@ impl Iterator {
     ) -> bool {
         // Restrict the iterator range to the snapshot bounds, it's important to
         // ensure the iterator is within the snapshot range.
-        let snapshot_lower_bound = self.data.outer_start.clone();
-        let snapshot_upper_bound = self.data.outer_end.clone();
-        let inner_lower_bound = std::cmp::max(
-            InnerKey::from_outer_key(&snapshot_lower_bound),
-            InnerKey::from_outer_key(&outer_lower_bound_include),
+        // Own the clamped bounds before mutating the iterator, avoiding reference
+        // count contention on the snapshot's shared outer bounds.
+        let range = (
+            OwnedInnerKey::from(std::cmp::max(
+                self.data.inner_start(),
+                InnerKey::from_outer_key(&outer_lower_bound_include),
+            )),
+            OwnedInnerKey::from(std::cmp::min(
+                self.data.inner_end(),
+                InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
+            )),
         );
-        let inner_upper_bound = std::cmp::min(
-            InnerKey::from_outer_end_key(&snapshot_upper_bound),
-            InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
-        );
+        let (inner_lower_bound, inner_upper_bound) = (range.0.as_ref(), range.1.as_ref());
         let mut seeked = false;
         // reset monotonic range can be optimized to avoid seek, unless the writable
         // memtable has data in the new range. See `can_reuse_cursor_for_range`.
@@ -3348,7 +3351,7 @@ impl Iterator {
             }
             seeked = true;
         }
-        self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
+        self.range = Some(range);
         self.parse_item().await;
         seeked
     }
@@ -3378,10 +3381,11 @@ impl Iterator {
     ) -> bool {
         // Transaction files of the writable memtable are immutable, so only its
         // skiplist needs to be checked.
-        let skl = self.data.get_writable_mem_table().get_cf(self.cf).get_skl();
-        let mut iter = skl.new_iterator(false);
-        iter.seek(inner_lower_bound);
-        !(iter.valid() && iter.key() < inner_upper_bound)
+        !self
+            .data
+            .get_writable_mem_table()
+            .get_cf(self.cf)
+            .has_skl_key_in_range(inner_lower_bound, inner_upper_bound)
     }
 
     fn is_reset_monotonic_range(
