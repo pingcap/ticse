@@ -1,6 +1,7 @@
 // Copyright 2023 PingCAP, Inc.
 
 use std::{
+    convert::{Infallible, TryFrom},
     error::Error as StdError,
     future::Future,
     sync::{
@@ -17,11 +18,12 @@ use dashmap::DashMap;
 use flate2::{Compression, write::GzEncoder};
 use http::{
     HeaderValue, Method, Request, Response, StatusCode,
-    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE},
+    header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE},
     request::Parts,
 };
 use hyper::{
     Body,
+    body::HttpBody,
     server::accept::Accept,
     service::{make_service_fn, service_fn},
 };
@@ -63,7 +65,7 @@ use tikv_util::{
     defer, error,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
     http_response, info,
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryLimiterGuard},
     metrics::{dump, dump_to},
     time::Instant,
     warn,
@@ -507,6 +509,91 @@ fn memory_pressure_response() -> hyper::Response<hyper::Body> {
     )
 }
 
+struct CoprocessorBody {
+    data: Bytes,
+    _memory_guard: MemoryLimiterGuard,
+}
+
+impl AsRef<[u8]> for CoprocessorBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+async fn read_coprocessor_body(
+    body: Body,
+    limiter: &MemoryLimiter,
+    timeout: Duration,
+) -> Result<Bytes, Response<Body>> {
+    let length = body.size_hint().exact().ok_or_else(|| {
+        crate::common::make_response(StatusCode::LENGTH_REQUIRED, "body length required")
+    })?;
+    let memory_guard = limiter.acquire(length).map_err(|_| {
+        REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
+        crate::common::make_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "worker memory budget exhausted by request body",
+        )
+    })?;
+    let data = tokio::time::timeout(timeout, collect_coprocessor_body(body, length))
+        .await
+        .map_err(|_| {
+            REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.body_read_timeout.inc();
+            crate::common::make_response(StatusCode::SERVICE_UNAVAILABLE, "body read timeout")
+        })??;
+    Ok(Bytes::from_owner(CoprocessorBody {
+        data,
+        _memory_guard: memory_guard,
+    }))
+}
+
+async fn collect_coprocessor_body(mut body: Body, length: u64) -> Result<Bytes, Response<Body>> {
+    let mut first = Bytes::new();
+    let mut buffer: Option<Vec<u8>> = None;
+    let mut received = 0;
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(|_| {
+            crate::common::make_response(StatusCode::BAD_REQUEST, "failed to read request body")
+        })?;
+        if chunk.len() as u64 > length - received {
+            return Err(crate::common::make_response(
+                StatusCode::BAD_REQUEST,
+                "body length mismatch",
+            ));
+        }
+        received += chunk.len() as u64;
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(buffer) = &mut buffer {
+            buffer.extend_from_slice(&chunk);
+        } else if first.is_empty() {
+            first = chunk;
+        } else {
+            let mut joined = Vec::new();
+            let capacity = usize::try_from(length).unwrap_or(usize::MAX);
+            joined.try_reserve_exact(capacity).map_err(|_| {
+                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.body_allocation_failure.inc();
+                crate::common::make_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "failed to allocate request body",
+                )
+            })?;
+            joined.extend_from_slice(&first);
+            joined.extend_from_slice(&chunk);
+            first = Bytes::new();
+            buffer = Some(joined);
+        }
+    }
+    if received != length {
+        return Err(crate::common::make_response(
+            StatusCode::BAD_REQUEST,
+            "body length mismatch",
+        ));
+    }
+    Ok(buffer.map(Bytes::from).unwrap_or(first))
+}
+
 async fn handle_coprocessor(
     ctx: Arc<Context>,
     req: hyper::Request<hyper::Body>,
@@ -517,7 +604,16 @@ async fn handle_coprocessor(
         REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.memory_limiter.inc();
         return Ok(memory_pressure_response());
     }
-    let body = hyper::body::to_bytes(body).await?;
+    let body = match read_coprocessor_body(
+        body,
+        &ctx.memory_limiter,
+        ctx.config.cop_request_body_timeout.0,
+    )
+    .await
+    {
+        Ok(body) => body,
+        Err(response) => return Ok(response),
+    };
     let cancellation = CancellationToken::new();
     let cancel_on_disconnect = cancellation.clone();
     defer! {{
@@ -609,6 +705,33 @@ async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Respo
 
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
 const DEFAULT_COP_TIMEOUT: Duration = Duration::from_secs(60);
+const COP_RESPONSE_CHUNK_SIZE: usize = 1024 * 1024;
+
+fn make_coprocessor_response(data: Bytes) -> Response<Body> {
+    let content_length = data.len();
+    let body = if content_length <= COP_RESPONSE_CHUNK_SIZE {
+        Body::from(data)
+    } else {
+        Body::wrap_stream(futures::stream::unfold(data, |mut remaining| async move {
+            if remaining.is_empty() {
+                return None;
+            }
+            let chunk = if remaining.len() <= COP_RESPONSE_CHUNK_SIZE {
+                let chunk = Bytes::copy_from_slice(&remaining);
+                remaining = Bytes::new();
+                chunk
+            } else {
+                remaining.split_to(COP_RESPONSE_CHUNK_SIZE)
+            };
+            Some((Ok::<_, Infallible>(chunk), remaining))
+        }))
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_LENGTH, content_length)
+        .body(body)
+        .unwrap()
+}
 
 /// Records one terminal outcome and its failure reason across fair execution
 /// and HTTP cancellation. OFF keeps its existing direct accounting.
@@ -1151,7 +1274,7 @@ async fn handle_remote_coprocessor_internal(
                     control.check()?;
                 }
                 outcome.record_success();
-                http_response!(http::StatusCode::OK, response_data)
+                make_coprocessor_response(response_data.into())
             }
             Err(err) => {
                 error!("{} serialize response failed, error {:?}", tag, err);

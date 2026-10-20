@@ -984,6 +984,62 @@ fn test_http_worker_idle_pool_runs_queue_maintenance() {
 }
 
 #[test]
+fn test_http_worker_body_and_snapshot_share_memory_budget() {
+    for fairness in [false, true] {
+        let mut fixture = WorkerHttpFixture::new(fairness, WorkerSnapshot::Memtable, 2);
+        let mut config = fixture
+            .cluster
+            .tikv_worker_configs()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        fixture.cluster.stop_tikv_workers();
+        let body_size = fixture.body(1).len() as u64;
+        let memtable_size = fixture.requests[0].1.len() as u64;
+        assert!(memtable_size > 0);
+
+        // The body fits, but snapshot admission must fail without waiting for
+        // the body to release its reservation. Both fairness modes release it.
+        for (capacity, expected) in [
+            (body_size, http::StatusCode::SERVICE_UNAVAILABLE),
+            (body_size + memtable_size, http::StatusCode::OK),
+        ] {
+            config.memory_upper_threshold = ReadableSize(capacity).into();
+            let mut worker = cloud_worker::CloudWorker::new(
+                config.clone(),
+                None,
+                4,
+                fixture.cluster.get_pure_pd_client(),
+            );
+            worker.start();
+            let url = format!("http://{}/coprocessor", worker.addr());
+            let body = fixture.body(1);
+            let response = fixture.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let response = hyper::Client::new()
+                        .request(
+                            http::Request::post(url)
+                                .body(hyper::Body::from(body))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = response.status();
+                    hyper::body::to_bytes(response.into_body()).await.unwrap();
+                    status
+                })
+                .await
+            });
+            let used = worker_gauge("tikv_worker_memory_limiter_current_used");
+            worker.shutdown();
+            assert_eq!(response.unwrap(), expected, "fairness={fairness}");
+            assert_eq!(used, 0.0, "reservation retained after response");
+        }
+    }
+}
+
+#[test]
 fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
     use std::sync::mpsc;
     let fixture = WorkerHttpFixture::new(true, WorkerSnapshot::Sst, 2);
@@ -1002,7 +1058,7 @@ fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
     let first = fixture.connect(1);
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let held = worker_gauge("tikv_worker_memory_limiter_current_used");
-    assert!(held > 0.0);
+    assert!(held > fixture.body(1).len() as f64);
     drop(first);
     disconnected_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1031,6 +1087,27 @@ fn test_http_worker_disconnect_during_snapshot_keeps_admission() {
         || worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0,
         5,
         || "preparation released request admission before its downloads finished".to_owned(),
+    );
+    // A disconnected waiter releases its body without waiting for preparation.
+    let queued_bodies = worker_gauge("tikv_worker_memory_limiter_current_used");
+    let cancelled = fixture.connect(2);
+    must_wait(
+        || {
+            worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 2.0
+                && worker_gauge("tikv_worker_memory_limiter_current_used")
+                    == queued_bodies + fixture.body(2).len() as f64
+        },
+        5,
+        || "request did not enter the permit queue".to_owned(),
+    );
+    drop(cancelled);
+    must_wait(
+        || {
+            worker_gauge("tikv_worker_limiter_waiting_requests_counter") == 1.0
+                && worker_gauge("tikv_worker_memory_limiter_current_used") == queued_bodies
+        },
+        5,
+        || "disconnected waiter retained its body reservation".to_owned(),
     );
     assert_eq!(
         worker_gauge("tikv_worker_remote_cop_processing_requests_counter"),
