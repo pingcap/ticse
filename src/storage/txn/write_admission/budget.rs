@@ -172,6 +172,13 @@ pub struct IoDecision {
     pub probe_binding: bool,
     /// A one-shot upward exploration proposal after sustained safe demand.
     pub probe_ready: bool,
+    /// Sustained runnable demand blocked by either private or elastic credit.
+    /// Callers with independent memory protection may use this alternative
+    /// demand gate; it does not relax IO health or old-work retirement.
+    pub partition_binding: bool,
+    /// A one-shot probe using partition demand and the unchanged IO health
+    /// gate.
+    pub partition_probe_ready: bool,
     pub guarantee_overload: bool,
     pub safety_recoverable: bool,
     /// A fresh completed Raft queued-bytes window did not grow. A newer
@@ -191,6 +198,8 @@ impl Default for IoDecision {
             probe_safe: false,
             probe_binding: false,
             probe_ready: false,
+            partition_binding: false,
+            partition_probe_ready: false,
             guarantee_overload: false,
             safety_recoverable: false,
             queue_stable: false,
@@ -327,11 +336,15 @@ pub struct Budget {
     probe_healthy_since: Option<Instant>,
     demand_windows: usize,
     probe_demand_windows: usize,
+    partition_demand_windows: usize,
     backlog_since: Option<Instant>,
     backlog_time: Duration,
     private_backlog_since: Option<Instant>,
     private_backlog_time: Duration,
     window_private_backlog_ratio: f64,
+    partition_backlog_since: Option<Instant>,
+    partition_backlog_time: Duration,
+    window_partition_backlog_ratio: f64,
     granted_elastic: f64,
     granted_guarantee: f64,
     granted_probe: f64,
@@ -421,11 +434,15 @@ impl Budget {
             probe_healthy_since: None,
             demand_windows: 0,
             probe_demand_windows: 0,
+            partition_demand_windows: 0,
             backlog_since: None,
             backlog_time: Duration::ZERO,
             private_backlog_since: None,
             private_backlog_time: Duration::ZERO,
             window_private_backlog_ratio: 0.0,
+            partition_backlog_since: None,
+            partition_backlog_time: Duration::ZERO,
+            window_partition_backlog_ratio: 0.0,
             granted_elastic: 0.0,
             granted_guarantee: 0.0,
             granted_probe: 0.0,
@@ -514,6 +531,7 @@ impl Budget {
         self.probe_healthy_since = None;
         self.demand_windows = 0;
         self.probe_demand_windows = 0;
+        self.partition_demand_windows = 0;
         self.safety_command_blocked = false;
         self.last_window = now;
         self.granted_elastic = 0.0;
@@ -528,6 +546,9 @@ impl Budget {
         self.backlog_since = None;
         self.private_backlog_time = Duration::ZERO;
         self.private_backlog_since = None;
+        self.partition_backlog_time = Duration::ZERO;
+        self.partition_backlog_since = None;
+        self.window_partition_backlog_ratio = 0.0;
         self.queued_bytes_sum = 0.0;
         self.queue_samples = 0;
         self.previous_queue_mean = 0.0;
@@ -1055,6 +1076,12 @@ impl Budget {
             self.private_backlog_time += now.saturating_duration_since(start);
         }
         self.private_backlog_since = private.then_some(now);
+        if let Some(start) = self.partition_backlog_since.take() {
+            self.partition_backlog_time += now.saturating_duration_since(start);
+        }
+        // Count the union, so an alternating head cannot erase demand and
+        // simultaneous private/elastic waiting is never counted twice.
+        self.partition_backlog_since = (elastic || private).then_some(now);
     }
 
     /// Record an action after the caller has changed R and repartitioned it.
@@ -1073,6 +1100,7 @@ impl Budget {
         self.probe_healthy_since = None;
         self.demand_windows = 0;
         self.probe_demand_windows = 0;
+        self.partition_demand_windows = 0;
         if self.last_decision.cut {
             self.cut_persist = self
                 .decision_persist
@@ -1100,6 +1128,7 @@ impl Budget {
             cut: false,
             recover: false,
             probe_ready: false,
+            partition_probe_ready: false,
             ..self.last_decision
         }
     }
@@ -1286,6 +1315,7 @@ impl Budget {
             self.probe_healthy_since = None;
             self.demand_windows = 0;
             self.probe_demand_windows = 0;
+            self.partition_demand_windows = 0;
         }
         self.last_generation = sample.generation;
         self.last_submitted_through = sample.submitted_through;
@@ -1357,6 +1387,7 @@ impl Budget {
             self.probe_healthy_since = None;
             self.demand_windows = 0;
             self.probe_demand_windows = 0;
+            self.partition_demand_windows = 0;
         }
         if now.saturating_duration_since(self.last_window) < WINDOW {
             let mut decision = self.last_decision;
@@ -1369,6 +1400,7 @@ impl Budget {
             decision.cut = false;
             decision.recover = false;
             decision.probe_ready = false;
+            decision.partition_probe_ready = false;
             decision.stalled = self.stalled;
             decision.old_work_retired = old_work_retired;
             decision.safety_recoverable &=
@@ -1394,12 +1426,14 @@ impl Budget {
                 decision.binding = false;
                 decision.probe_safe = false;
                 decision.probe_binding = false;
+                decision.partition_binding = false;
                 decision.safety_recoverable = false;
                 decision.queue_stable = false;
             }
             if !decision.probe_safe {
                 self.probe_healthy_since = None;
                 self.probe_demand_windows = 0;
+                self.partition_demand_windows = 0;
             }
             self.last_decision = decision;
             self.last_decision_at = Some(sample.observed_at);
@@ -1412,6 +1446,7 @@ impl Budget {
         if elapsed > (WINDOW + FRESHNESS).as_secs_f64() {
             // Missing decision windows cannot join two separate IO bursts.
             self.high_windows = 0;
+            self.partition_demand_windows = 0;
         }
         self.pending_backlog(
             self.backlog_since.is_some(),
@@ -1425,9 +1460,12 @@ impl Budget {
         };
         let backlog = self.backlog_time.as_secs_f64() / elapsed;
         let private_backlog = self.private_backlog_time.as_secs_f64() / elapsed;
+        let partition_backlog =
+            (self.partition_backlog_time.as_secs_f64() / elapsed).clamp(0.0, 1.0);
         self.window_utilization = utilization;
         self.window_backlog_ratio = backlog;
         self.window_private_backlog_ratio = private_backlog;
+        self.window_partition_backlog_ratio = partition_backlog;
         self.window_rate = self.granted_elastic / elapsed;
         self.window_total_rate =
             (self.granted_elastic + self.granted_guarantee + self.granted_probe) / elapsed;
@@ -1450,6 +1488,7 @@ impl Budget {
         self.capacity_time = 0.0;
         self.backlog_time = Duration::ZERO;
         self.private_backlog_time = Duration::ZERO;
+        self.partition_backlog_time = Duration::ZERO;
         self.last_window = now;
         let persist = sample.persist.quantile(0.99).map(|v| v / 1e6);
         let queue = sample
@@ -1490,6 +1529,7 @@ impl Budget {
             self.probe_healthy_since = None;
             self.demand_windows = 0;
             self.probe_demand_windows = 0;
+            self.partition_demand_windows = 0;
             self.high_windows = 0;
             self.reason = if fresh {
                 "insufficient_samples"
@@ -1595,6 +1635,7 @@ impl Budget {
             || (self.safety_command_blocked && (backlog >= 0.8 || private_backlog >= 0.8));
         let probe_binding = binding
             || (self.effective_rate > 0.0 && utilization >= 0.95 && backlog >= PROBE_BACKLOG_RATIO);
+        let partition_binding = partition_backlog >= PROBE_BACKLOG_RATIO;
         let guarantee_overload = self.floor_action
             && self.effective_rate == 0.0
             && sample.generation > self.floor_evidence_generation
@@ -1646,9 +1687,15 @@ impl Budget {
             } else {
                 0
             };
+            self.partition_demand_windows = if partition_binding {
+                self.partition_demand_windows + 1
+            } else {
+                0
+            };
         } else {
             self.probe_healthy_since = None;
             self.probe_demand_windows = 0;
+            self.partition_demand_windows = 0;
         }
         let recover = healthy
             && old_work_retired
@@ -1659,14 +1706,15 @@ impl Budget {
             && self
                 .healthy_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY);
-        let probe_ready = probe_safe
+        let probe_health_ready = probe_safe
             && cooled
             && !self.stalled
             && !self.ineffective
-            && self.probe_demand_windows >= 3
             && self
                 .probe_healthy_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= HEALTHY);
+        let probe_ready = probe_health_ready && self.probe_demand_windows >= 3;
+        let partition_probe_ready = probe_health_ready && self.partition_demand_windows >= 3;
         self.last_decision = IoDecision {
             cut,
             recover,
@@ -1677,6 +1725,8 @@ impl Budget {
             probe_safe,
             probe_binding,
             probe_ready,
+            partition_binding,
+            partition_probe_ready,
             guarantee_overload,
             safety_recoverable,
             queue_stable: !growing,
@@ -1737,6 +1787,10 @@ impl Budget {
             ),
             ("elastic_backlog_ratio_1s", self.window_backlog_ratio),
             (
+                "partition_backlog_ratio_1s",
+                self.window_partition_backlog_ratio,
+            ),
+            (
                 "private_backlog_ratio_1s",
                 self.window_private_backlog_ratio,
             ),
@@ -1746,6 +1800,14 @@ impl Budget {
             ),
             ("demand_windows", self.demand_windows as f64),
             ("probe_demand_windows", self.probe_demand_windows as f64),
+            (
+                "partition_demand_windows",
+                self.partition_demand_windows as f64,
+            ),
+            (
+                "partition_binding",
+                f64::from(self.last_decision(now).partition_binding),
+            ),
             ("probe_safe", f64::from(self.last_decision(now).probe_safe)),
             (
                 "probe_binding",
@@ -1996,6 +2058,12 @@ pub(super) mod tests {
         budget.backlog_time += Duration::from_secs_f64(backlog);
     }
 
+    pub fn seed_alternating_partition_demand(budget: &mut Budget) {
+        seed_feedback_demand(budget, 0.6, 0.4);
+        budget.private_backlog_time += Duration::from_millis(500);
+        budget.partition_backlog_time += Duration::from_millis(900);
+    }
+
     pub fn periodic_sample(at: Instant, generation: u64, window: u64) -> RaftIoSample {
         let mut io = sample(at, generation, 100);
         io.queued_bytes = if window % 2 == 0 {
@@ -2094,6 +2162,68 @@ pub(super) mod tests {
         }
         assert_eq!(budget.demand_windows, 0);
         assert_eq!(budget.probe_demand_windows, 0);
+    }
+
+    #[test]
+    fn test_alternating_partition_wait_preserves_recovery_demand() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=6 {
+            let start = now + Duration::from_secs(second - 1);
+            budget.pending_backlog(true, false, start);
+            seed_feedback_demand(&mut budget, 0.6, 0.0);
+            let mut decision = IoDecision::default();
+            for tick in 1..=10 {
+                let at = start + Duration::from_millis(tick * 100);
+                if tick == 4 {
+                    budget.pending_backlog(false, true, at);
+                } else if tick == 9 {
+                    budget.pending_backlog(false, false, at);
+                }
+                decision = budget.update(sample(at, (second - 1) * 10 + tick, 100), at);
+            }
+            assert!((budget.window_backlog_ratio - 0.4).abs() < 1e-9);
+            assert!((budget.window_private_backlog_ratio - 0.5).abs() < 1e-9);
+            assert!((budget.window_partition_backlog_ratio - 0.9).abs() < 1e-9);
+            assert!(!decision.probe_binding);
+            assert!(!decision.probe_ready);
+            assert!(decision.partition_binding);
+            assert_eq!(decision.partition_probe_ready, second == 6);
+        }
+        let at = now + Duration::from_secs(6);
+        assert!(!budget.last_decision(at).partition_probe_ready);
+
+        // New physical pressure revokes health immediately, including the
+        // alternative demand gate. An old healthy window cannot authorize it.
+        let at = at + Duration::from_millis(100);
+        let mut pressured = sample(at, 61, 100);
+        pressured.oldest_age = Duration::from_millis(20);
+        pressured.submitted_through = 101;
+        let decision = budget.update(pressured, at);
+        assert!(!decision.probe_safe);
+        assert!(!decision.partition_probe_ready);
+        assert_eq!(budget.partition_demand_windows, 0);
+    }
+
+    #[test]
+    fn test_overlapping_partition_wait_is_counted_once() {
+        let now = Instant::now();
+        let mut budget = Budget::new(config(), now);
+        budget.set_active(1, true, now);
+        for second in 1..=8 {
+            let start = now + Duration::from_secs(second - 1);
+            budget.pending_backlog(true, true, start);
+            budget.pending_backlog(false, false, start + Duration::from_millis(200));
+            let mut decision = IoDecision::default();
+            for tick in 1..=10 {
+                let at = start + Duration::from_millis(tick * 100);
+                decision = budget.update(sample(at, (second - 1) * 10 + tick, 100), at);
+            }
+            assert!((budget.window_partition_backlog_ratio - 0.2).abs() < 1e-9);
+            assert!(!decision.partition_binding);
+            assert!(!decision.partition_probe_ready);
+        }
     }
 
     #[test]
